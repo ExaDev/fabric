@@ -2,7 +2,7 @@
 
 **Fabric** is a decentralized, three-tier execution fabric designed to span heterogeneous, non-co-located machines (and opportunistically exploit direct Thunderbolt, USB, and LAN links) with zero core repository changes for new runtimes or workloads. **Tier A** provides runtime-agnostic infrastructure (self-certifying `wg_vip` mesh, `CasLeaseStore`, contention scheduler, `StackRelease` multi-service DAGs, control/proxy/ledger/OTel, and `checkpoint_dag` recovery); **Tier B** provides open `ExecutionRuntime` & `StatePresenter` abstractions (`cas-direct`, `vm-attach`, `posix-fuse`), built-in `core.kvm` Progressive Levels `0`–`2` (running black-box kernels/unikernels such as Unikraft alongside Linux microVMs), and an out-of-tree `/run/fabric/runtimes/*.sock` `AF_UNIX`+`SCM_RIGHTS` plugin ABI (`ext.<org>/*`); and **Tier C** layers optional OCI, `/var/run/docker.sock`, K8s/K3s, and OCI-packaged `StackRelease` bundle import cleanly on top.
 
-> **Status:** Specification & Parallel Build Planning (Pass 60 specification refinement — converged via Pass 61 dual independent audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
+> **Status:** Specification & Parallel Build Planning (Pass 60 specification refinement — converged via Pass 61 dual independent audit; tracked in [`ExaDev/fabric#1`–`#29`](https://github.com/ExaDev/fabric/issues) & companion repo trackers).
 
 ---
 
@@ -32,10 +32,12 @@ Standalone public libraries initialized and published for Fabric ([the implement
 
 ---
 
-## Issue Tracker (`ExaDev/fabric#1`–`#28`)
+## Issue Tracker (`ExaDev/fabric#1`–`#29` & Companion Repos)
 
-- **Master Roadmap & Spec Convergence:** [`#1`](https://github.com/ExaDev/fabric/issues/1) (Master Roadmap), [`#2`](https://github.com/ExaDev/fabric/issues/2) (Architecture & Implementation Plan Convergence)
-- **Contract Freeze (`Track 0`):** [`#3`](https://github.com/ExaDev/fabric/issues/3) (`fabric-schema`, 17 `fabric-traits`, `conformance-tests`)
+- **Master Roadmap & Spec Convergence:** [`#1`](https://github.com/ExaDev/fabric/issues/1) (Master Roadmap), [`#2`](https://github.com/ExaDev/fabric/issues/2) (Architecture & Implementation Plan Convergence — Pass 61 converged)
+- **Contract Freeze (`Track 0` / `M0`):** [`#3`](https://github.com/ExaDev/fabric/issues/3) (`fabric-schema`, 17 `fabric-traits`, `conformance-tests`)
+- **Single-Host Local Vertical Slice (`M1`):** [`#29`](https://github.com/ExaDev/fabric/issues/29) (`core.kvm` Levels `0`–`2`, local `CasLeaseStore`, offline 4-signal `fabric explain`)
 - **Parallel Workstreams (`W1`–`W9`):** [`#4`](https://github.com/ExaDev/fabric/issues/4) (`W1`), [`#5`](https://github.com/ExaDev/fabric/issues/5) (`W2`), [`#6`](https://github.com/ExaDev/fabric/issues/6) (`W3`), [`#7`](https://github.com/ExaDev/fabric/issues/7) (`W4`), [`#8`](https://github.com/ExaDev/fabric/issues/8) (`W5`), [`#9`](https://github.com/ExaDev/fabric/issues/9) (`W6`), [`#10`](https://github.com/ExaDev/fabric/issues/10) (`W7`), [`#11`](https://github.com/ExaDev/fabric/issues/11) (`W8`), [`#12`](https://github.com/ExaDev/fabric/issues/12) (`W9`)
 - **Integration & Chaos Gates (`I1`–`I6`):** [`#13`](https://github.com/ExaDev/fabric/issues/13) (`I1`), [`#14`](https://github.com/ExaDev/fabric/issues/14) (`I2`), [`#15`](https://github.com/ExaDev/fabric/issues/15) (`I3`), [`#16`](https://github.com/ExaDev/fabric/issues/16) (`I4`), [`#17`](https://github.com/ExaDev/fabric/issues/17) (`I5`), [`#18`](https://github.com/ExaDev/fabric/issues/18) (`I6`)
 - **High-Risk Engineering Spikes (`S1`–`S10`):** [`#19`](https://github.com/ExaDev/fabric/issues/19)–[`#28`](https://github.com/ExaDev/fabric/issues/28)
+- **Companion Repository Issues:** [`ExaDev/overwire#1`–`#3`](https://github.com/ExaDev/overwire/issues), [`ExaDev/remexec#1`–`#4`](https://github.com/ExaDev/remexec/issues), [`ExaDev/sockbridge#1`–`#3`](https://github.com/ExaDev/sockbridge/issues), [`ExaDev/devlease#1`–`#4`](https://github.com/ExaDev/devlease/issues), [`ExaDev/ocishim#1`–`#2`](https://github.com/ExaDev/ocishim/issues), [`ExaDev/wire-mesh#470`–`#472`](https://github.com/ExaDev/wire-mesh/issues), [`ExaDev/cascade#206`–`#208`](https://github.com/ExaDev/cascade/issues), and [`Mearman/linkd#18`](https://github.com/Mearman/linkd/issues/18) (`M2` milestone `#1`)
