@@ -3,6 +3,8 @@
 //! `kvm_internal::VmmDriver`, `CloudHypervisorConfig` builder, `LocalSandboxVmmDriver`,
 //! and `SplitDaxPinTable` (`Spike S3`).
 
+pub mod remote_runner;
+
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{HostId, derive_wg_vip};

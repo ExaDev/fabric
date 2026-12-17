@@ -25,4 +25,6 @@ fabric-proxy = { path = "../fabric-proxy" }
 fabric-sched = { path = "../fabric-sched" }
 fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-otel = { path = "../fabric-otel" }
+fabric-vmm = { path = "../fabric-vmm" }
+fabric-guest-init = { path = "../fabric-guest-init" }
 serde_json.workspace = true

@@ -7,6 +7,8 @@
 //! SPDM verification gating KEK release, and `ClockSourceKind::QuorumSynchronizedFallback`
 //! consensus clock/entropy stamping using `CLOCK_BOOTTIME` (`BootTime`).
 
+pub mod route_table;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -14,11 +16,12 @@ use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use fabric_schema::clock::{BootTime, ClockSourceKind};
 use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, VerificationContext};
-use fabric_schema::identity::{HostId, MemberId};
+use fabric_schema::identity::{EntityId, HostId, MemberId};
 use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
 use fabric_schema::runtime::AttestationProfile;
 use fabric_traits::{
-    AttestationVerifier, FabricError, FabricResult, QuorumClockStamp, QuorumStore, RecoveryStatus,
+    AttestationVerifier, EndpointTuple, FabricError, FabricResult, ListenerState, QuorumClockStamp,
+    QuorumStore, RecoveryStatus, RouteTableSync,
 };
 use minicbor::{Decode, Encode};
 
@@ -56,6 +59,7 @@ struct QuorumState {
     global_ownership_epoch: u64,
     max_clock_skew_ms: u64,
     clock_override_ms: Option<u64>,
+    route_table: route_table::QuorumRouteTable,
 }
 
 /// Tier A N-node quorum consensus & attestation verifier (`QuorumStore` + `AttestationVerifier`).
@@ -96,6 +100,7 @@ impl ControlQuorum {
                 global_ownership_epoch: 1,
                 max_clock_skew_ms: 5_000,
                 clock_override_ms: None,
+                route_table: route_table::QuorumRouteTable::default(),
             }),
         }
     }
@@ -435,6 +440,55 @@ impl AttestationVerifier for ControlQuorum {
             timestamp_boot: BootTime::from_millis(median_ms),
             entropy_seed: *h.finalize().as_bytes(),
         })
+    }
+}
+
+#[async_trait]
+impl RouteTableSync for ControlQuorum {
+    async fn publish_bind(
+        &self,
+        entity_id: EntityId,
+        tuple: EndpointTuple,
+        port_zero: bool,
+    ) -> FabricResult<EndpointTuple> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        g.route_table.publish_bind(entity_id, tuple, port_zero)
+    }
+
+    async fn set_listen_refcount(&self, state: ListenerState) -> FabricResult<()> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        g.route_table.set_listen_refcount(state);
+        Ok(())
+    }
+
+    async fn query_endpoint(&self, entity_id: EntityId) -> FabricResult<Vec<ListenerState>> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Ok(g.route_table.query_endpoint(entity_id))
+    }
+
+    async fn invalidate_rejected(
+        &self,
+        entity_id: EntityId,
+        endpoint: EndpointTuple,
+    ) -> FabricResult<()> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        g.route_table.invalidate_rejected(entity_id, endpoint);
+        Ok(())
     }
 }
 
