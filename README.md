@@ -2,13 +2,13 @@
 
 **Fabric** is a decentralized, three-tier execution fabric designed to span heterogeneous, non-co-located machines (and opportunistically exploit direct Thunderbolt, USB, and LAN links) with zero core repository changes for new runtimes or workloads. **Tier A** provides runtime-agnostic infrastructure (self-certifying `wg_vip` mesh, `CasLeaseStore`, contention scheduler, `StackRelease` multi-service DAGs, control/proxy/ledger/OTel, and `checkpoint_dag` recovery); **Tier B** provides open `ExecutionRuntime` & `StatePresenter` abstractions (`cas-direct`, `vm-attach`, `posix-fuse`), built-in `core.kvm` Progressive Levels `0`–`2` (running black-box kernels/unikernels such as Unikraft alongside Linux microVMs), and an out-of-tree `/run/fabric/runtimes/*.sock` `AF_UNIX`+`SCM_RIGHTS` plugin ABI (`ext.<org>/*`); and **Tier C** layers optional OCI, `/var/run/docker.sock`, K8s/K3s, and OCI-packaged `StackRelease` bundle import cleanly on top.
 
-> **Status:** Specification & Parallel Build Planning (Pass 58 specification refinement — pending Pass 59 convergence audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
+> **Status:** Specification & Parallel Build Planning (Pass 60 specification refinement — pending Pass 61 convergence audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
 
 ---
 
 ## Documentation
 
-- **[Reference Architecture & Novelty Analysis](./docs/architecture.md)** — Three-tier implementation-agnostic reference architecture, quantitative latency/overhead budgets, security/checkpoint/ledger contracts, packaging modes, and prior-art gap analysis (`sha256: d5126922c0420301aded6e167c51a34ad0268797c4127a8cbafa0ce814df20cb`).
+- **[Reference Architecture & Novelty Analysis](./docs/architecture.md)** — Three-tier implementation-agnostic reference architecture, quantitative latency/overhead budgets, security/checkpoint/ledger contracts, packaging modes, and prior-art gap analysis (`sha256: 8c8d9fdea00693598b612e5cbf1afee9e7d2434c079be00403d08a0bb71b9c37`).
 - **[Implementation Plan & Parallel Build DAG](./docs/implementation-plan.md)** — Dependency-ordered parallel build plan covering `Track 0` contract freeze, Workstreams `W1`–`W9`, Integration Gates `I1`–`I6`, and High-Risk Engineering Spikes `S1`–`S10`.
 - **[Early Research Notes (`docs/research/`)](./docs/research/)** — Initial literature survey and draft prior-art analyses:
   - [Novelty & Prior-Art Gap Analysis (Initial Draft)](./docs/research/novelty-and-prior-art-gap-analysis-draft.md)
