@@ -4,6 +4,8 @@
 //!
 //! Strictly free of `VmmDriver`, `fabric-oci`, FUSE/POSIX kernel types, and `std::time::Instant`.
 
+pub mod loops;
+
 use async_trait::async_trait;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, StackReleaseSpec};

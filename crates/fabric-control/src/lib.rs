@@ -1,0 +1,613 @@
+#![forbid(unsafe_code)]
+//! Tier A control-plane quorum consensus (`ControlQuorum`) implementing
+//! [`QuorumStore`] and [`AttestationVerifier`].
+//!
+//! Enforces `(N / 2) + 1` majority voter quorum, `StackRelease` DAG admission,
+//! 0-RTT capability chain verification (Obligations 1–8), Ed25519 boot quote /
+//! SPDM verification gating KEK release, and `ClockSourceKind::QuorumSynchronizedFallback`
+//! consensus clock/entropy stamping using `CLOCK_BOOTTIME` (`BootTime`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use ed25519_dalek::VerifyingKey;
+use fabric_schema::clock::{BootTime, ClockSourceKind};
+use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, VerificationContext};
+use fabric_schema::identity::{HostId, MemberId};
+use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
+use fabric_schema::runtime::AttestationProfile;
+use fabric_traits::{
+    AttestationVerifier, FabricError, FabricResult, QuorumClockStamp, QuorumStore, RecoveryStatus,
+};
+use minicbor::{Decode, Encode};
+
+/// Signed CBOR payload inside a hardware/worker boot attestation quote.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct BootQuotePayload {
+    #[n(1)]
+    pub host_id: HostId,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub nonce: [u8; 32],
+    #[n(3)]
+    pub profile_kind: String,
+    #[n(4)]
+    pub measurements_digest: Digest32,
+}
+
+#[derive(Debug)]
+struct QuorumState {
+    local_host_id: HostId,
+    voters: Vec<HostId>,
+    offline_voters: BTreeSet<HostId>,
+    voter_boot_clocks: BTreeMap<HostId, BootTime>,
+    trusted_keys: BTreeMap<HostId, VerifyingKey>,
+    revoked_token_ids: BTreeSet<[u8; 16]>,
+    require_tee_profile: bool,
+    nonce_counter: u64,
+    active_nonces: BTreeMap<HostId, [u8; 32]>,
+    verified_quotes: BTreeMap<HostId, [u8; 32]>,
+    admitted_stacks: BTreeMap<(String, u64), Vec<String>>,
+    pinned_stacks: BTreeSet<(String, u64)>,
+    pinned_templates: BTreeMap<String, Digest32>,
+    root_refs: Vec<RootRefRecord>,
+    ownership_epochs: BTreeMap<MemberId, u64>,
+    global_ownership_epoch: u64,
+    max_clock_skew_ms: u64,
+    clock_override_ms: Option<u64>,
+}
+
+/// Tier A N-node quorum consensus & attestation verifier (`QuorumStore` + `AttestationVerifier`).
+#[derive(Debug)]
+pub struct ControlQuorum {
+    inner: Mutex<QuorumState>,
+}
+
+impl ControlQuorum {
+    /// Construct a quorum control instance across `voters` (requiring `(N / 2) + 1` online).
+    pub fn new(
+        local_host_id: HostId,
+        voters: Vec<HostId>,
+        trusted_keys: BTreeMap<HostId, VerifyingKey>,
+    ) -> Self {
+        let mut voter_boot_clocks = BTreeMap::new();
+        let initial_boot = BootTime::from_millis(1_000);
+        for v in &voters {
+            voter_boot_clocks.insert(*v, initial_boot);
+        }
+        Self {
+            inner: Mutex::new(QuorumState {
+                local_host_id,
+                voters,
+                offline_voters: BTreeSet::new(),
+                voter_boot_clocks,
+                trusted_keys,
+                revoked_token_ids: BTreeSet::new(),
+                require_tee_profile: false,
+                nonce_counter: 1,
+                active_nonces: BTreeMap::new(),
+                verified_quotes: BTreeMap::new(),
+                admitted_stacks: BTreeMap::new(),
+                pinned_stacks: BTreeSet::new(),
+                pinned_templates: BTreeMap::new(),
+                root_refs: Vec::new(),
+                ownership_epochs: BTreeMap::new(),
+                global_ownership_epoch: 1,
+                max_clock_skew_ms: 5_000,
+                clock_override_ms: None,
+            }),
+        }
+    }
+
+    /// Enforce strict hardware/worker attestation policy when set to `true`.
+    pub fn set_require_tee_profile(&self, require: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.require_tee_profile = require;
+        }
+    }
+
+    /// Partition or heal a control-plane voter node for split-brain/quorum tests.
+    pub fn set_voter_offline(&self, voter: HostId, offline: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            if offline {
+                g.offline_voters.insert(voter);
+            } else {
+                g.offline_voters.remove(&voter);
+            }
+        }
+    }
+
+    /// Record a peer voter's `CLOCK_BOOTTIME` reading for `QuorumMedian` calculation.
+    pub fn record_voter_clock(&self, voter: HostId, boot_time: BootTime) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.voter_boot_clocks.insert(voter, boot_time);
+        }
+    }
+
+    /// Override quorum wall/boot timestamp (`now_ms`) deterministically for capability tests.
+    pub fn set_now_ms_for_test(&self, now_ms: Option<u64>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.clock_override_ms = now_ms;
+        }
+    }
+
+    /// Revoke a token ID immediately across subsequent `verify_0rtt_proof` calls.
+    pub fn revoke_token(&self, token_id: [u8; 16]) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.revoked_token_ids.insert(token_id);
+        }
+    }
+
+    fn check_quorum_online(state: &QuorumState) -> FabricResult<usize> {
+        let total = state.voters.len().max(1);
+        let online = state
+            .voters
+            .iter()
+            .filter(|v| !state.offline_voters.contains(v))
+            .count();
+        let required = (total / 2) + 1;
+        if online < required {
+            return Err(FabricError::InvalidState(format!(
+                "control quorum lost: online={online} < majority={required} of {total}"
+            )));
+        }
+        Ok(online)
+    }
+
+    /// Query the latest committed `RootRefRecord` if present.
+    pub fn latest_root_ref(&self) -> Option<RootRefRecord> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.root_refs.last().cloned())
+    }
+}
+
+#[async_trait]
+impl QuorumStore for ControlQuorum {
+    async fn admit_stack_release(&self, spec: &StackReleaseSpec) -> FabricResult<Vec<String>> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let order = spec.validate_acyclic()?;
+        g.admitted_stacks
+            .insert((spec.stack_id.clone(), spec.release_epoch), order.clone());
+        Ok(order)
+    }
+
+    async fn append_root_ref(&self, record: RootRefRecord) -> FabricResult<u64> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        if let Some(prev) = g.root_refs.last() {
+            if record.gc_epoch < prev.gc_epoch {
+                return Err(FabricError::InvalidState(format!(
+                    "non-monotonic gc_epoch {} < prev {}",
+                    record.gc_epoch, prev.gc_epoch
+                )));
+            }
+        }
+        let epoch = record.gc_epoch;
+        g.root_refs.push(record);
+        Ok(epoch)
+    }
+
+    async fn pin_stack_release(&self, stack_id: &str, epoch: u64) -> FabricResult<()> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let key = (stack_id.to_string(), epoch);
+        if !g.admitted_stacks.contains_key(&key) {
+            return Err(FabricError::NotFound(format!(
+                "stack release ({stack_id}, {epoch}) not admitted"
+            )));
+        }
+        g.pinned_stacks.insert(key);
+        Ok(())
+    }
+
+    async fn pin_template_checkpoint(&self, template_id: &str, root: Digest32) -> FabricResult<()> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        g.pinned_templates.insert(template_id.to_string(), root);
+        Ok(())
+    }
+
+    async fn advance_ownership_epoch(
+        &self,
+        member_id: MemberId,
+        new_epoch: u64,
+    ) -> FabricResult<()> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let cur = g.ownership_epochs.get(&member_id).copied().unwrap_or(0);
+        if new_epoch <= cur {
+            return Err(FabricError::InvalidState(format!(
+                "ownership epoch must strictly increase ({new_epoch} <= {cur})"
+            )));
+        }
+        g.ownership_epochs.insert(member_id, new_epoch);
+        g.global_ownership_epoch = g.global_ownership_epoch.max(new_epoch);
+        Ok(())
+    }
+
+    async fn verify_0rtt_proof(&self, cap_chain: &[CoseSign1Envelope]) -> FabricResult<bool> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let now_ms = g
+            .clock_override_ms
+            .unwrap_or_else(|| BootTime::now().as_millis());
+        let ctx = VerificationContext {
+            now_ms,
+            max_clock_skew_ms: g.max_clock_skew_ms,
+            expected_audience: "fabric-quorum",
+            presenter_id: g.local_host_id,
+            target_region: None,
+            trusted_keys: &g.trusted_keys,
+            revoked_token_ids: &g.revoked_token_ids,
+            external_aad: b"fabric-cap",
+        };
+        let refs: Vec<&CoseSign1Envelope> = cap_chain.iter().collect();
+        let mut verifier = CapabilityVerifier::new();
+        verifier.verify_chain(&refs, &ctx)?;
+        Ok(true)
+    }
+
+    async fn break_glass_recover(&self, t_recovery: u32, _gen: u64) -> FabricResult<RecoveryStatus> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        let online = Self::check_quorum_online(&g)? as u32;
+        if t_recovery == 0 || online < t_recovery {
+            return Err(FabricError::Denied(format!(
+                "insufficient recovery shares: online={online} < t_recovery={t_recovery}"
+            )));
+        }
+        g.global_ownership_epoch = g.global_ownership_epoch.saturating_add(1);
+        Ok(RecoveryStatus {
+            recovered_shares: online,
+            required_shares: t_recovery,
+            new_ownership_epoch: g.global_ownership_epoch,
+        })
+    }
+}
+
+#[async_trait]
+impl AttestationVerifier for ControlQuorum {
+    async fn verify_profile(&self, profile: &AttestationProfile) -> FabricResult<bool> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        match profile {
+            AttestationProfile::LocalUnattested => Ok(!g.require_tee_profile),
+            AttestationProfile::HardwareTeeQuote { tee_kind } => {
+                Ok(!tee_kind.is_empty())
+            }
+            AttestationProfile::SignedArtifactOnly | AttestationProfile::SignedWorkerQuote => {
+                Ok(true)
+            }
+        }
+    }
+
+    async fn issue_attestation_nonce(&self, host_id: HostId) -> FabricResult<[u8; 32]> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let ctr = g.nonce_counter;
+        g.nonce_counter = g.nonce_counter.saturating_add(1);
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/attest_nonce/v1");
+        h.update(&host_id.0);
+        h.update(&ctr.to_le_bytes());
+        let nonce = *h.finalize().as_bytes();
+        g.active_nonces.insert(host_id, nonce);
+        Ok(nonce)
+    }
+
+    async fn verify_boot_quote(&self, quote_cbor: &[u8], nonce: &[u8; 32]) -> FabricResult<bool> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        let env: CoseSign1Envelope = minicbor::decode(quote_cbor)
+            .map_err(|e| FabricError::Denied(format!("decode quote COSE_Sign1: {e}")))?;
+        let payload: BootQuotePayload = minicbor::decode(&env.payload)
+            .map_err(|e| FabricError::Denied(format!("decode BootQuotePayload: {e}")))?;
+        let vk = g
+            .trusted_keys
+            .get(&payload.host_id)
+            .ok_or_else(|| FabricError::Denied("untrusted host signing key on quote".into()))?;
+        env.verify_ed25519(vk, b"fabric-boot-quote")?;
+
+        if payload.nonce != *nonce {
+            return Err(FabricError::Denied("boot quote nonce mismatch".into()));
+        }
+        let expected_active = g.active_nonces.get(&payload.host_id).copied();
+        if expected_active != Some(*nonce) {
+            return Err(FabricError::Denied(
+                "boot quote nonce stale or never issued".into(),
+            ));
+        }
+        g.verified_quotes.insert(payload.host_id, *nonce);
+        Ok(true)
+    }
+
+    async fn verify_device_spdm(&self, spdm_transcript: &[u8]) -> FabricResult<bool> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        let env: CoseSign1Envelope = minicbor::decode(spdm_transcript)
+            .map_err(|e| FabricError::Denied(format!("decode SPDM COSE_Sign1: {e}")))?;
+        let header: fabric_schema::cose::CoseProtectedHeader =
+            minicbor::decode(&env.protected_bytes)
+                .map_err(|e| FabricError::Denied(format!("decode SPDM header: {e}")))?;
+        let kid = header
+            .kid
+            .ok_or_else(|| FabricError::Denied("SPDM transcript missing kid".into()))?;
+        let vk = g
+            .trusted_keys
+            .get(&kid)
+            .ok_or_else(|| FabricError::Denied("SPDM signer key untrusted".into()))?;
+        env.verify_ed25519(vk, b"fabric-spdm")?;
+        Ok(!env.payload.is_empty())
+    }
+
+    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8]) -> FabricResult<Vec<u8>> {
+        let expected_nonce = {
+            let g = self
+                .inner
+                .lock()
+                .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+            Self::check_quorum_online(&g)?;
+            g.active_nonces.get(&host_id).copied().ok_or_else(|| {
+                FabricError::Denied("no active attestation nonce issued for KEK release".into())
+            })?
+        };
+
+        self.verify_boot_quote(quote_cbor, &expected_nonce).await?;
+
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        // Single-use nonce invalidation after KEK release prevents replay!
+        g.active_nonces.remove(&host_id);
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/cvm_kek_release/v1");
+        h.update(&host_id.0);
+        h.update(&expected_nonce);
+        Ok(h.finalize().as_bytes().to_vec())
+    }
+
+    async fn issue_quorum_clock_and_entropy(&self) -> FabricResult<QuorumClockStamp> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+
+        let mut readings: Vec<u64> = g
+            .voters
+            .iter()
+            .filter(|v| !g.offline_voters.contains(v))
+            .map(|v| {
+                g.voter_boot_clocks
+                    .get(v)
+                    .copied()
+                    .unwrap_or(BootTime::from_millis(0))
+                    .as_millis()
+            })
+            .collect();
+        readings.sort_unstable();
+        let median_ms = readings[readings.len() / 2];
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/quorum_entropy/v1");
+        h.update(&median_ms.to_le_bytes());
+        for v in &g.voters {
+            if !g.offline_voters.contains(v) {
+                h.update(&v.0);
+            }
+        }
+        Ok(QuorumClockStamp {
+            clock_source: ClockSourceKind::QuorumSynchronizedFallback,
+            timestamp_boot: BootTime::from_millis(median_ms),
+            entropy_seed: *h.finalize().as_bytes(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use fabric_schema::cose::{CoseAlgorithm, CoseProtectedHeader, CapabilityToken};
+    use fabric_schema::lease::{
+        SecretHandlingPolicy, StackEdgeSpec, StackNodeSpec, VolumeRollbackPolicy,
+    };
+    use fabric_schema::runtime::{ArtifactRoot, MediaType, RuntimeId};
+
+    fn make_key(seed: u8) -> (HostId, SigningKey) {
+        let sk = SigningKey::from_bytes(&[seed; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        (HostId(pk), sk)
+    }
+
+    fn sign_payload(
+        sk: &SigningKey,
+        kid: HostId,
+        payload: Vec<u8>,
+        aad: &[u8],
+    ) -> CoseSign1Envelope {
+        let hdr = CoseProtectedHeader {
+            alg: CoseAlgorithm::EdDsa,
+            kid: Some(kid),
+            content_type: None,
+            crit: vec![],
+        };
+        let protected_bytes = minicbor::to_vec(&hdr).unwrap();
+        // Match CoseSign1Envelope Sig_structure
+        let mut tbs = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut tbs);
+        enc.array(4)
+            .unwrap()
+            .str("Signature1")
+            .unwrap()
+            .bytes(&protected_bytes)
+            .unwrap()
+            .bytes(aad)
+            .unwrap()
+            .bytes(&payload)
+            .unwrap();
+        let sig = sk.sign(&tbs).to_bytes().to_vec();
+        CoseSign1Envelope {
+            protected_bytes,
+            unprotected: BTreeMap::new(),
+            payload,
+            signature: sig,
+        }
+    }
+
+    #[tokio::test]
+    async fn five_node_quorum_admits_stacks_checks_0rtt_and_gates_kek() {
+        let mut voters = Vec::new();
+        let mut sks = Vec::new();
+        let mut keys = BTreeMap::new();
+        for i in 1..=5u8 {
+            let (id, sk) = make_key(i);
+            voters.push(id);
+            keys.insert(id, sk.verifying_key());
+            sks.push((id, sk));
+        }
+
+        let quorum = ControlQuorum::new(voters[0], voters.clone(), keys);
+        quorum.set_now_ms_for_test(Some(5_000));
+
+        // 1. Quorum tolerate 2 offline voters (3/5 online), fails when 3rd drops (2/5).
+        quorum.set_voter_offline(voters[3], true);
+        quorum.set_voter_offline(voters[4], true);
+        let stamp = quorum.issue_quorum_clock_and_entropy().await.unwrap();
+        assert_eq!(stamp.clock_source, ClockSourceKind::QuorumSynchronizedFallback);
+
+        quorum.set_voter_offline(voters[2], true);
+        assert!(quorum.issue_quorum_clock_and_entropy().await.is_err());
+        quorum.set_voter_offline(voters[2], false);
+        quorum.set_voter_offline(voters[3], false);
+        quorum.set_voter_offline(voters[4], false);
+
+        // 2. StackRelease DAG admission + cycle rejection.
+        let art = ArtifactRoot {
+            root_hash: [0x11; 32],
+            media_type: MediaType(MediaType::RAW_CAS_DIR.into()),
+            size_bytes: 1024,
+            manifest_cbor: vec![0xA0],
+            boot_payload: None,
+            extra: BTreeMap::new(),
+        };
+        let stack = StackReleaseSpec {
+            stack_id: "ai-inference".into(),
+            release_epoch: 1,
+            membership_epoch: 1,
+            nodes: vec![
+                StackNodeSpec {
+                    node_id: "db".into(),
+                    runtime_id: RuntimeId::new("core.kvm").unwrap(),
+                    artifact_root: art.clone(),
+                    replicas: 1,
+                    volume_rollback: VolumeRollbackPolicy::RetainAcrossRollout,
+                    secret_policy: SecretHandlingPolicy::ForkStrip,
+                    extra: BTreeMap::new(),
+                },
+                StackNodeSpec {
+                    node_id: "api".into(),
+                    runtime_id: RuntimeId::new("ext.custom/wasm").unwrap(),
+                    artifact_root: art,
+                    replicas: 1,
+                    volume_rollback: VolumeRollbackPolicy::RollbackWithStack,
+                    secret_policy: SecretHandlingPolicy::ForkStrip,
+                    extra: BTreeMap::new(),
+                },
+            ],
+            edges: vec![StackEdgeSpec {
+                from_node: "db".into(),
+                to_node: "api".into(),
+                ready_condition: "healthy".into(),
+            }],
+        };
+        assert_eq!(
+            quorum.admit_stack_release(&stack).await.unwrap(),
+            vec!["db".to_string(), "api".to_string()]
+        );
+        quorum.pin_stack_release("ai-inference", 1).await.unwrap();
+
+        // 3. 0-RTT CapabilityVerifier (Obligations 1–8) + revocation check.
+        let cap = CapabilityToken {
+            token_id: [0x77; 16],
+            issuer_id: voters[0],
+            subject_id: voters[0],
+            capabilities: vec!["stack.admit".into()],
+            issued_at_ms: 1_000,
+            not_before_ms: 1_000,
+            expires_at_ms: 20_000,
+            hop_count: 0,
+            max_hops: 2,
+            audience: "fabric-quorum".into(),
+            residency_allow: vec![],
+            parent_token_digest: None,
+            charging_chain: vec![voters[0]],
+            memoize_scope: None,
+            nonce: [0x12; 16],
+            extra: BTreeMap::new(),
+        };
+        let cap_env = sign_payload(
+            &sks[0].1,
+            voters[0],
+            minicbor::to_vec(&cap).unwrap(),
+            b"fabric-cap",
+        );
+        assert!(quorum.verify_0rtt_proof(std::slice::from_ref(&cap_env)).await.unwrap());
+        quorum.revoke_token([0x77; 16]);
+        assert!(quorum.verify_0rtt_proof(&[cap_env]).await.is_err());
+
+        // 4. AttestationVerifier nonces + boot quote + KEK release + replay block.
+        let nonce = quorum.issue_attestation_nonce(voters[1]).await.unwrap();
+        let quote = BootQuotePayload {
+            host_id: voters[1],
+            nonce,
+            profile_kind: "sev-snp".into(),
+            measurements_digest: Digest32([0x44; 32]),
+        };
+        let quote_cbor = minicbor::to_vec(sign_payload(
+            &sks[1].1,
+            voters[1],
+            minicbor::to_vec(&quote).unwrap(),
+            b"fabric-boot-quote",
+        ))
+        .unwrap();
+        let kek = quorum.release_kek(voters[1], &quote_cbor).await.unwrap();
+        assert_eq!(kek.len(), 32);
+        // Replay with same quote fails closed!
+        assert!(quorum.release_kek(voters[1], &quote_cbor).await.is_err());
+    }
+}

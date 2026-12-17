@@ -20,4 +20,9 @@ serde.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+fabric-control = { path = "../fabric-control" }
+fabric-proxy = { path = "../fabric-proxy" }
+fabric-sched = { path = "../fabric-sched" }
+fabric-checkpoint = { path = "../fabric-checkpoint" }
+fabric-otel = { path = "../fabric-otel" }
 serde_json.workspace = true

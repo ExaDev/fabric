@@ -1,0 +1,526 @@
+#![forbid(unsafe_code)]
+//! Tier A open [`RuntimeId`] scheduler (`FabricScheduler`):
+//! - Matches arbitrary runtimes (`core.kvm` or `ext.<org>/<name>`) without closed enums
+//! - 5 workload synchronicity classes & preemption order
+//! - Lexicographic placement: hard predicates (`residency_allow`, arch/ABI, headroom, `max_debit`)
+//!   -> `FaultDomainTuple` anti-affinity -> `PairwiseLinkTier` locality -> sparse H-DRF
+//!   with `wait_age_boost` & `tier_ceiling`
+//! - Static-`site_id` gang HRW co-location & `4 KB` dirty-page live-migration deduplication
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
+use fabric_schema::lease::Digest32;
+use fabric_schema::resources::PairwiseLinkTier;
+use fabric_schema::runtime::RuntimeId;
+use fabric_traits::{FabricError, FabricResult};
+use serde::{Deserialize, Serialize};
+
+/// Five first-class workload synchronicity classes governing preemption and placement priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SynchronicityClass {
+    /// Highest-priority latency-sensitive interactive sessions.
+    RealTimeInteractive = 0,
+    /// Synchronous RPC/request-response microservices.
+    SynchronousRpc = 1,
+    /// Barrier-synchronized multi-node gang workloads.
+    GangBulkSynchronous = 2,
+    /// Elastic batch compute tolerating suspension/rescheduling.
+    ElasticBatch = 3,
+    /// Opportunistic background compaction/scrub/indexing.
+    PreemptibleScrub = 4,
+}
+
+/// Host resource & topology inventory published to the Tier A scheduler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCapacityProfile {
+    pub host_id: HostId,
+    pub supported_runtimes: Vec<RuntimeId>,
+    pub arch: String,
+    pub cpu_abi_profile: String,
+    pub region: String,
+    pub fault_domain: FaultDomainTuple,
+    pub cpu_total_millis: u64,
+    pub cpu_free_millis: u64,
+    pub mem_total_bytes: u64,
+    pub mem_free_bytes: u64,
+    pub storage_free_bytes: u64,
+    /// Fairness tier ceiling (`0..=100` normalized share cap per host/group).
+    pub tier_ceiling_pct: u32,
+    /// Current mutual-credit net debit (`< 0` owes work) vs `max_debit`.
+    pub net_credit_balance: i64,
+    pub max_debit: i64,
+    /// Best pairwise transport tier toward remote peer hosts.
+    pub peer_link_tiers: BTreeMap<HostId, PairwiseLinkTier>,
+}
+
+/// Placement request submitted to [`FabricScheduler::place_workload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadPlacementRequest {
+    pub entity_id: EntityId,
+    pub tenant_id: String,
+    pub runtime_id: RuntimeId,
+    pub synchronicity: SynchronicityClass,
+    pub required_arch: String,
+    pub required_abi: String,
+    pub cpu_millis: u64,
+    pub mem_bytes: u64,
+    pub storage_bytes: u64,
+    pub residency_allow: Vec<String>,
+    pub anti_affinity_sites: Vec<String>,
+    pub preferred_peer: Option<HostId>,
+    pub queued_since_boot: BootTime,
+}
+
+/// Record of an active colocated workload considered during preemption / H-DRF scoring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledWorkload {
+    pub entity_id: EntityId,
+    pub tenant_id: String,
+    pub host_id: HostId,
+    pub runtime_id: RuntimeId,
+    pub synchronicity: SynchronicityClass,
+    pub cpu_millis: u64,
+    pub mem_bytes: u64,
+}
+
+/// Placement decision emitted by [`FabricScheduler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementDecision {
+    pub entity_id: EntityId,
+    pub host_id: HostId,
+    pub link_tier: PairwiseLinkTier,
+    pub effective_hdrf_bps: u64,
+}
+
+/// Plan returned for `4 KB` dirty-page BLAKE3 deduplicated live migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveMigrationPlan {
+    pub total_pages: usize,
+    pub skipped_dedup_pages: usize,
+    pub dirty_page_indices: Vec<usize>,
+    pub transfer_digests: Vec<Digest32>,
+}
+
+impl LiveMigrationPlan {
+    /// Plan incremental `4 KB` dirty-page transfer, skipping any page already cached/matching
+    /// on the destination host by BLAKE3 content digest.
+    pub fn plan_4kb_dedup(pages_4k: &[&[u8]], remote_known: &BTreeSet<Digest32>) -> Self {
+        let mut dirty_page_indices = Vec::new();
+        let mut transfer_digests = Vec::new();
+        let mut skipped_dedup_pages = 0usize;
+
+        for (idx, page) in pages_4k.iter().enumerate() {
+            let dig = Digest32(*blake3::hash(page).as_bytes());
+            if remote_known.contains(&dig) {
+                skipped_dedup_pages = skipped_dedup_pages.saturating_add(1);
+            } else {
+                dirty_page_indices.push(idx);
+                transfer_digests.push(dig);
+            }
+        }
+        Self {
+            total_pages: pages_4k.len(),
+            skipped_dedup_pages,
+            dirty_page_indices,
+            transfer_digests,
+        }
+    }
+}
+
+fn link_tier_rank(tier: PairwiseLinkTier) -> u8 {
+    match tier {
+        PairwiseLinkTier::ThunderboltUsb4 => 0,
+        PairwiseLinkTier::LanDirect => 1,
+        PairwiseLinkTier::WanDirect => 2,
+        PairwiseLinkTier::BlindRelay => 3,
+    }
+}
+
+/// Tier A runtime-neutral Fabric scheduler.
+#[derive(Debug, Default)]
+pub struct FabricScheduler {
+    hosts: BTreeMap<HostId, HostCapacityProfile>,
+    active: Vec<ScheduledWorkload>,
+}
+
+impl FabricScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn upsert_host(&mut self, profile: HostCapacityProfile) {
+        self.hosts.insert(profile.host_id, profile);
+    }
+
+    pub fn record_active(&mut self, w: ScheduledWorkload) {
+        self.active.push(w);
+    }
+
+    fn hard_constraints_pass(host: &HostCapacityProfile, req: &WorkloadPlacementRequest) -> bool {
+        if !req.residency_allow.is_empty() && !req.residency_allow.iter().any(|r| r == &host.region)
+        {
+            return false;
+        }
+        if !host.supported_runtimes.iter().any(|rt| rt == &req.runtime_id) {
+            return false;
+        }
+        if host.arch != req.required_arch || host.cpu_abi_profile != req.required_abi {
+            return false;
+        }
+        if host.cpu_free_millis < req.cpu_millis
+            || host.mem_free_bytes < req.mem_bytes
+            || host.storage_free_bytes < req.storage_bytes
+        {
+            return false;
+        }
+        if host.net_credit_balance < -host.max_debit {
+            return false;
+        }
+        true
+    }
+
+    /// Compute effective dominant share in basis points (`0..=10_000`) with `wait_age_boost`.
+    fn effective_hdrf_bps(
+        &self,
+        host: &HostCapacityProfile,
+        req: &WorkloadPlacementRequest,
+        now_boot: BootTime,
+    ) -> Option<u64> {
+        let mut tenant_cpu: u64 = req.cpu_millis;
+        let mut tenant_mem: u64 = req.mem_bytes;
+        for w in &self.active {
+            if w.host_id == host.host_id && w.tenant_id == req.tenant_id {
+                tenant_cpu = tenant_cpu.saturating_add(w.cpu_millis);
+                tenant_mem = tenant_mem.saturating_add(w.mem_bytes);
+            }
+        }
+        let cpu_tot = host.cpu_total_millis.max(1);
+        let mem_tot = host.mem_total_bytes.max(1);
+        let cpu_bps = tenant_cpu.saturating_mul(10_000) / cpu_tot;
+        let mem_bps = tenant_mem.saturating_mul(10_000) / mem_tot;
+        let dominant_bps = cpu_bps.max(mem_bps);
+
+        let ceiling_bps = u64::from(host.tier_ceiling_pct).saturating_mul(100);
+        if ceiling_bps > 0 && dominant_bps > ceiling_bps {
+            return None;
+        }
+
+        // Wait-age boost gently lowers effective score for starved requests without inverting tier ceilings.
+        let wait_ms = now_boot.saturating_sub_ms(req.queued_since_boot);
+        let boost_pct = (wait_ms / 1_000).min(50);
+        let boosted = dominant_bps.saturating_mul(100) / (100 + boost_pct);
+        Some(boosted)
+    }
+
+    /// Lexicographic 4-tier placement:
+    /// 1) Hard constraints -> 2) Fault-domain anti-affinity -> 3) Pairwise link locality -> 4) Sparse H-DRF.
+    pub fn place_workload(
+        &mut self,
+        req: &WorkloadPlacementRequest,
+        now_boot: BootTime,
+    ) -> FabricResult<PlacementDecision> {
+        let mut candidates: Vec<(u8, u8, u64, HostId, PairwiseLinkTier)> = Vec::new();
+        for host in self.hosts.values() {
+            if !Self::hard_constraints_pass(host, req) {
+                continue;
+            }
+            let Some(hdrf_bps) = self.effective_hdrf_bps(host, req, now_boot) else {
+                continue;
+            };
+            let anti_affinity_penalty: u8 =
+                if req.anti_affinity_sites.contains(&host.fault_domain.site) {
+                    1
+                } else {
+                    0
+                };
+            let link_tier = req
+                .preferred_peer
+                .and_then(|peer| host.peer_link_tiers.get(&peer).copied())
+                .unwrap_or(PairwiseLinkTier::LanDirect);
+            candidates.push((
+                anti_affinity_penalty,
+                link_tier_rank(link_tier),
+                hdrf_bps,
+                host.host_id,
+                link_tier,
+            ));
+        }
+
+        if candidates.is_empty() {
+            return Err(FabricError::Denied(format!(
+                "no host satisfies hard placement constraints for runtime '{}' / residency {:?}",
+                req.runtime_id.as_str(),
+                req.residency_allow
+            )));
+        }
+
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let (_, _, hdrf_bps, winner_host, link_tier) = candidates[0];
+        if let Some(h) = self.hosts.get_mut(&winner_host) {
+            h.cpu_free_millis = h.cpu_free_millis.saturating_sub(req.cpu_millis);
+            h.mem_free_bytes = h.mem_free_bytes.saturating_sub(req.mem_bytes);
+            h.storage_free_bytes = h.storage_free_bytes.saturating_sub(req.storage_bytes);
+        }
+        self.active.push(ScheduledWorkload {
+            entity_id: req.entity_id,
+            tenant_id: req.tenant_id.clone(),
+            host_id: winner_host,
+            runtime_id: req.runtime_id.clone(),
+            synchronicity: req.synchronicity,
+            cpu_millis: req.cpu_millis,
+            mem_bytes: req.mem_bytes,
+        });
+
+        Ok(PlacementDecision {
+            entity_id: req.entity_id,
+            host_id: winner_host,
+            link_tier,
+            effective_hdrf_bps: hdrf_bps,
+        })
+    }
+}
+
+/// Request parameters for static-site gang HRW co-location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GangPlacementSpec {
+    pub gang_id: [u8; 16],
+    pub site_id: String,
+    pub runtime_id: RuntimeId,
+    pub per_member_cpu: u64,
+    pub per_member_mem: u64,
+    pub gang_size: usize,
+    pub residency_allow: Vec<String>,
+}
+
+impl FabricScheduler {
+    /// Deterministically place all `gang_size` members strictly within one static `site_id` using HRW.
+    pub fn place_gang_static_site(&self, spec: &GangPlacementSpec) -> FabricResult<Vec<HostId>> {
+        if spec.gang_size == 0 {
+            return Err(FabricError::InvalidState("gang_size must be > 0".into()));
+        }
+        let mut eligible: Vec<(u64, HostId)> = Vec::new();
+        for host in self.hosts.values() {
+            if host.fault_domain.site != spec.site_id {
+                continue;
+            }
+            if !spec.residency_allow.is_empty()
+                && !spec.residency_allow.iter().any(|r| r == &host.region)
+            {
+                continue;
+            }
+            if !host.supported_runtimes.iter().any(|r| r == &spec.runtime_id) {
+                continue;
+            }
+            if host.cpu_free_millis < spec.per_member_cpu
+                || host.mem_free_bytes < spec.per_member_mem
+            {
+                continue;
+            }
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"fabric/gang_hrw/v1");
+            hasher.update(&spec.gang_id);
+            hasher.update(spec.site_id.as_bytes());
+            hasher.update(&host.host_id.0);
+            let dig = hasher.finalize();
+            let score = u64::from_le_bytes(dig.as_bytes()[0..8].try_into().unwrap_or([0; 8]));
+            eligible.push((score, host.host_id));
+        }
+
+        if eligible.len() < spec.gang_size {
+            return Err(FabricError::Denied(format!(
+                "static site '{}' lacks {} qualifying hosts (found {})",
+                spec.site_id,
+                spec.gang_size,
+                eligible.len()
+            )));
+        }
+        eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(eligible
+            .into_iter()
+            .take(spec.gang_size)
+            .map(|(_, h)| h)
+            .collect())
+    }
+
+    /// Select lowest-priority preemptable workloads on `host_id` to free at least `need_cpu`/`need_mem`.
+    pub fn plan_preemption(
+        &self,
+        host_id: HostId,
+        incoming_class: SynchronicityClass,
+        need_cpu: u64,
+        need_mem: u64,
+    ) -> FabricResult<Vec<EntityId>> {
+        let mut victims: Vec<&ScheduledWorkload> = self
+            .active
+            .iter()
+            .filter(|w| w.host_id == host_id && w.synchronicity > incoming_class)
+            .collect();
+        // Preempt lowest importance (highest numeric SynchronicityClass) first.
+        victims.sort_by_key(|a| std::cmp::Reverse(a.synchronicity));
+
+        let mut reclaimed_cpu = 0u64;
+        let mut reclaimed_mem = 0u64;
+        let mut chosen = Vec::new();
+        for v in victims {
+            chosen.push(v.entity_id);
+            reclaimed_cpu = reclaimed_cpu.saturating_add(v.cpu_millis);
+            reclaimed_mem = reclaimed_mem.saturating_add(v.mem_bytes);
+            if reclaimed_cpu >= need_cpu && reclaimed_mem >= need_mem {
+                return Ok(chosen);
+            }
+        }
+        Err(FabricError::HeldNodeBound(
+            "insufficient lower-synchronicity workloads to preempt".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(b: u8) -> HostId {
+        HostId([b; 32])
+    }
+
+    fn entity(b: u8) -> EntityId {
+        EntityId([b; 32])
+    }
+
+    fn profile(
+        b: u8,
+        site: &str,
+        region: &str,
+        runtimes: Vec<RuntimeId>,
+        credit: i64,
+    ) -> HostCapacityProfile {
+        HostCapacityProfile {
+            host_id: host(b),
+            supported_runtimes: runtimes,
+            arch: "x86_64".into(),
+            cpu_abi_profile: "x86_64-v3".into(),
+            region: region.into(),
+            fault_domain: FaultDomainTuple {
+                site: site.into(),
+                host: format!("h-{b}"),
+                rack_or_switch: Some("rack-1".into()),
+                shared_domain_id: None,
+                asn: Some(64512),
+            },
+            cpu_total_millis: 16_000,
+            cpu_free_millis: 12_000,
+            mem_total_bytes: 64 * 1024 * 1024 * 1024,
+            mem_free_bytes: 32 * 1024 * 1024 * 1024,
+            storage_free_bytes: 500 * 1024 * 1024 * 1024,
+            tier_ceiling_pct: 80,
+            net_credit_balance: credit,
+            max_debit: 1000,
+            peer_link_tiers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn open_runtime_residency_anti_affinity_locality_gang_preempt_and_dedup() {
+        let mut sched = FabricScheduler::new();
+        let rt_kvm = RuntimeId::new("core.kvm").unwrap();
+        let rt_ext = RuntimeId::new("ext.acme/gpu-worker").unwrap();
+
+        let mut h1 = profile(1, "site-a", "eu-west", vec![rt_kvm.clone()], 0);
+        h1.peer_link_tiers.insert(host(9), PairwiseLinkTier::WanDirect);
+
+        let mut h2 = profile(2, "site-b", "eu-west", vec![rt_kvm.clone(), rt_ext.clone()], 0);
+        h2.peer_link_tiers.insert(host(9), PairwiseLinkTier::ThunderboltUsb4);
+
+        let h3 = profile(3, "site-b", "eu-west", vec![rt_kvm.clone(), rt_ext.clone()], -5000); // exceeds max_debit!
+        let h4 = profile(4, "site-c", "us-east", vec![rt_ext.clone()], 0);
+
+        sched.upsert_host(h1);
+        sched.upsert_host(h2);
+        sched.upsert_host(h3);
+        sched.upsert_host(h4);
+
+        // Placement of custom ext.acme/gpu-worker inside eu-west picks h2 (only valid + TB locality; h3 exceeds max_debit; h4 outside eu-west).
+        let dec = sched
+            .place_workload(
+                &WorkloadPlacementRequest {
+                    entity_id: entity(1),
+                    tenant_id: "t1".into(),
+                    runtime_id: rt_ext.clone(),
+                    synchronicity: SynchronicityClass::RealTimeInteractive,
+                    required_arch: "x86_64".into(),
+                    required_abi: "x86_64-v3".into(),
+                    cpu_millis: 2_000,
+                    mem_bytes: 1_000_000,
+                    storage_bytes: 10_000,
+                    residency_allow: vec!["eu-west".into()],
+                    anti_affinity_sites: vec!["site-a".into()],
+                    preferred_peer: Some(host(9)),
+                    queued_since_boot: BootTime::from_millis(100),
+                },
+                BootTime::from_millis(5_000),
+            )
+            .unwrap();
+        assert_eq!(dec.host_id, host(2));
+        assert_eq!(dec.link_tier, PairwiseLinkTier::ThunderboltUsb4);
+
+        // Static-site gang HRW co-location picks deterministically or fails closed if < gang_size.
+        assert!(
+            sched
+                .place_gang_static_site(&GangPlacementSpec {
+                    gang_id: [0xAA; 16],
+                    site_id: "site-b".into(),
+                    runtime_id: rt_kvm.clone(),
+                    per_member_cpu: 1_000,
+                    per_member_mem: 1_000,
+                    gang_size: 3,
+                    residency_allow: vec![],
+                })
+                .is_err()
+        );
+        let gang = sched
+            .place_gang_static_site(&GangPlacementSpec {
+                gang_id: [0xAA; 16],
+                site_id: "site-b".into(),
+                runtime_id: rt_kvm.clone(),
+                per_member_cpu: 1_000,
+                per_member_mem: 1_000,
+                gang_size: 2,
+                residency_allow: vec![],
+            })
+            .unwrap();
+        assert_eq!(gang.len(), 2);
+
+        // Preemption chooses PreemptibleScrub before SynchronousRpc.
+        sched.record_active(ScheduledWorkload {
+            entity_id: entity(99),
+            tenant_id: "bg".into(),
+            host_id: host(1),
+            runtime_id: rt_kvm,
+            synchronicity: SynchronicityClass::PreemptibleScrub,
+            cpu_millis: 4_000,
+            mem_bytes: 4_000,
+        });
+        let victims = sched
+            .plan_preemption(host(1), SynchronicityClass::RealTimeInteractive, 3_000, 1_000)
+            .unwrap();
+        assert_eq!(victims, vec![entity(99)]);
+
+        // 4KB live migration dedup skips clean/identical pages.
+        let p0 = [1u8; 4096];
+        let p1 = [2u8; 4096];
+        let mut known = BTreeSet::new();
+        known.insert(Digest32(*blake3::hash(&p0).as_bytes()));
+        let plan = LiveMigrationPlan::plan_4kb_dedup(&[&p0, &p1], &known);
+        assert_eq!(plan.total_pages, 2);
+        assert_eq!(plan.skipped_dedup_pages, 1);
+        assert_eq!(plan.dirty_page_indices, vec![1]);
+    }
+}

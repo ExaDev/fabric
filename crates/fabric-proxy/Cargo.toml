@@ -1,0 +1,15 @@
+[package]
+name = "fabric-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tier B L4/L7 sleep proxy, <10ms HRW dormant wake, 1-RTT STREAM_RESUME, HRW trigger claims, CoDel AQM, and packet tap"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+blake3.workspace = true
+serde.workspace = true

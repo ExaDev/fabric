@@ -204,6 +204,11 @@ dependencies = [
  "async-trait",
  "blake3",
  "ed25519-dalek",
+ "fabric-checkpoint",
+ "fabric-control",
+ "fabric-otel",
+ "fabric-proxy",
+ "fabric-sched",
  "fabric-schema",
  "fabric-traits",
  "minicbor",
@@ -371,6 +376,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-control"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "fabric-schema",
+ "fabric-traits",
+ "minicbor",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "fabric-guest-init"
 version = "0.1.0"
 dependencies = [
@@ -394,6 +413,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "fabric-proxy"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "fabric-schema",
+ "serde",
+]
+
+[[package]]
+name = "fabric-sched"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "fabric-schema",
+ "fabric-traits",
+ "serde",
 ]
 
 [[package]]

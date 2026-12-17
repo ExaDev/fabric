@@ -1,0 +1,16 @@
+[package]
+name = "fabric-sched"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tier A open RuntimeId scheduler, 5-class synchronicity, lexicographic anti-affinity/H-DRF placement, static-site gang HRW, and 4KB live migration dedup"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+fabric-traits = { path = "../fabric-traits" }
+blake3.workspace = true
+serde.workspace = true
