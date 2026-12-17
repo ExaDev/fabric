@@ -548,7 +548,11 @@ pub fn run_check_tier_isolation(root: &Path) -> Result<(), Vec<String>> {
             }
 
             // AST/source-token hygiene check on Tier A source files.
-            if pkg.name == "fabric-schema" || pkg.name == "fabric-sched" || pkg.name == "fabric-control" {
+            if pkg.name == "fabric-schema"
+                || pkg.name == "fabric-sched"
+                || pkg.name == "fabric-control"
+                || pkg.name == "fabric-checkpoint"
+            {
                 let src_dir = Path::new(pkg.manifest_path.as_str())
                     .parent()
                     .map(|p| p.join("src"));

@@ -4,6 +4,11 @@ members = [
     "crates/fabric-schema-macros",
     "crates/fabric-schema",
     "crates/fabric-traits",
+    "crates/fabric-otel",
+    "crates/fabric-checkpoint",
+    "crates/fabric-guest-init",
+    "crates/fabric-vmm",
+    "crates/fabric-cli",
     "crates/conformance-tests",
     "crates/xtask",
 ]

@@ -1,0 +1,18 @@
+[package]
+name = "fabric-guest-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Guest PID 1 protection, /run/fabric/pressure.sock protocol, CVM/non-CVM quiesce-restore state machine, and clone identity rotation"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+blake3.workspace = true
+minicbor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

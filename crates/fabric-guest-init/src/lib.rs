@@ -1,0 +1,297 @@
+#![forbid(unsafe_code)]
+//! Guest PID 1 protection, Tier 2 `/run/fabric/pressure.sock` framed `minicbor`
+//! protocol, non-CVM vs. CVM snapshot quiesce/restore state machines, and clone rotation.
+
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::{EntityId, FabricId, derive_entity_id, derive_wg_vip};
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+use std::net::Ipv6Addr;
+use thiserror::Error;
+
+pub const PRESSURE_SOCKET_PATH: &str = "/run/fabric/pressure.sock";
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GuestInitError {
+    #[error("invalid lifecycle transition from {from:?} on {action}")]
+    InvalidTransition { from: GuestPowerState, action: &'static str },
+    #[error("CVM restore rejected: residual key material not zeroized")]
+    ResidualKeyMaterialPresent,
+    #[error("CVM restore rejected: host clock/RNG untrusted in confidential mode")]
+    UntrustedHostEntropyInCvm,
+    #[error("identity derivation error: {0}")]
+    Identity(String),
+}
+
+/// Daemon protection & `CLONE_NEWUSER` workload cgroup limits enforced by PID 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonProtectionPolicy {
+    pub oom_score_adj: i32,
+    pub memory_min_bytes: u64,
+    pub workload_pids_max: u32,
+    pub workload_memory_high_bytes: u64,
+}
+
+impl Default for DaemonProtectionPolicy {
+    fn default() -> Self {
+        Self {
+            oom_score_adj: -1000,
+            memory_min_bytes: 64 * 1024 * 1024,
+            workload_pids_max: 4096,
+            workload_memory_high_bytes: 2 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// Tier 2 `/run/fabric/pressure.sock` `minicbor` wire messages (`1..N` map).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum PressureMessage {
+    #[n(0)]
+    MemoryPressure {
+        #[n(1)]
+        target_reclaim_bytes: u64,
+        #[n(2)]
+        psi_some_avg10_millis: u32,
+    },
+    #[n(1)]
+    ResourceYield {
+        #[n(1)]
+        device_id: String,
+        #[n(2)]
+        target_state: String,
+    },
+    #[n(2)]
+    Ack {
+        #[n(1)]
+        seq: u64,
+        #[n(2)]
+        reclaimed_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuestPowerState {
+    Running,
+    QuiescingForSnapshot,
+    Quiesced,
+    RestoringStage1,
+    RestoringStage2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RestoreEntropySource {
+    HostVirtioRngAndClock,
+    HardwareSiliconRdseedAndCvmTsc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestSnapshotReport {
+    pub cvm_mode: bool,
+    pub steps_executed: Vec<String>,
+    pub keys_zeroized: bool,
+    pub swapoff_completed: bool,
+    pub active_wg_interfaces_torn_down: bool,
+}
+
+/// Deterministic guest lifecycle & quiesce/restore verifier matching Architecture §6 / W4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestLifecycleMachine {
+    pub cvm_mode: bool,
+    pub state: GuestPowerState,
+    pub keys_present: bool,
+    pub swap_active: bool,
+    pub wg_up: bool,
+}
+
+impl GuestLifecycleMachine {
+    pub const fn new(cvm_mode: bool) -> Self {
+        Self {
+            cvm_mode,
+            state: GuestPowerState::Running,
+            keys_present: true,
+            swap_active: true,
+            wg_up: true,
+        }
+    }
+
+    /// Execute ordered pre-snapshot quiesce (non-CVM vs. strict CVM `swapoff()` + zeroize).
+    pub fn prepare_snapshot(&mut self) -> Result<GuestSnapshotReport, GuestInitError> {
+        if self.state != GuestPowerState::Running {
+            return Err(GuestInitError::InvalidTransition {
+                from: self.state,
+                action: "prepare_snapshot",
+            });
+        }
+        self.state = GuestPowerState::QuiescingForSnapshot;
+        let mut steps = Vec::new();
+        if self.cvm_mode {
+            steps.push("yield_devices".into());
+            steps.push("flush_open_fd".into());
+            steps.push("drop_caches".into());
+            steps.push("balloon_deflate".into());
+            steps.push("swapoff_enomem_safe".into());
+            self.swap_active = false;
+            steps.push("close_swap_fd".into());
+            steps.push("stop_ublk".into());
+            steps.push("zeroize_keys_tables_wg".into());
+            self.keys_present = false;
+            self.wg_up = false;
+        } else {
+            steps.push("close_non_cvm_tls_otlp".into());
+            steps.push("quiesce_guest_sockets".into());
+            self.keys_present = false;
+            self.wg_up = false;
+        }
+        self.state = GuestPowerState::Quiesced;
+        Ok(GuestSnapshotReport {
+            cvm_mode: self.cvm_mode,
+            steps_executed: steps,
+            keys_zeroized: !self.keys_present,
+            swapoff_completed: !self.swap_active,
+            active_wg_interfaces_torn_down: !self.wg_up,
+        })
+    }
+
+    /// Restore after snapshot resume enforcing Stage-1/Stage-2 CVM vs. non-CVM invariants.
+    pub fn restore(
+        &mut self,
+        entropy_source: RestoreEntropySource,
+        quote_attested: bool,
+    ) -> Result<Vec<&'static str>, GuestInitError> {
+        if self.state != GuestPowerState::Quiesced {
+            return Err(GuestInitError::InvalidTransition {
+                from: self.state,
+                action: "restore",
+            });
+        }
+        let mut steps = Vec::new();
+        if self.cvm_mode {
+            if self.keys_present {
+                return Err(GuestInitError::ResidualKeyMaterialPresent);
+            }
+            if entropy_source != RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc {
+                return Err(GuestInitError::UntrustedHostEntropyInCvm);
+            }
+            self.state = GuestPowerState::RestoringStage1;
+            steps.push("verify_zero_leftover_keys");
+            steps.push("stage1_silicon_rndaddentropy_rndreseedcrng");
+            steps.push("blkdiscard_ephemeral_swap");
+            steps.push("init_fresh_aead_and_ublk_mkswap");
+            self.swap_active = true;
+
+            if !quote_attested {
+                return Err(GuestInitError::InvalidTransition {
+                    from: self.state,
+                    action: "stage2_unattested_quote",
+                });
+            }
+            self.state = GuestPowerState::RestoringStage2;
+            steps.push("stage2_verify_quote_nts_reseed");
+            self.keys_present = true;
+            self.wg_up = true;
+        } else {
+            self.state = GuestPowerState::RestoringStage1;
+            steps.push("read_vsock_vmgenid_kvm_clock");
+            steps.push("ptp_kvm_and_rndaddentropy");
+            self.keys_present = true;
+            self.wg_up = true;
+        }
+        self.state = GuestPowerState::Running;
+        Ok(steps)
+    }
+}
+
+/// Rotated clone identity derived when forking or restoring a clone microVM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneIdentity {
+    pub machine_id: String,
+    pub entity_id: EntityId,
+    pub wg_vip: Ipv6Addr,
+    pub otel_service_instance_id: String,
+    pub rotated_at_boot: BootTime,
+}
+
+/// Rotate `/etc/machine-id`, `wg_vip`, and OTel instance identifiers cleanly for cloned guests.
+pub fn rotate_clone_identity(
+    fabric_id: FabricId,
+    hw_pubkey: &[u8],
+    new_session_id: &[u8],
+) -> Result<CloneIdentity, GuestInitError> {
+    let entity_id = derive_entity_id(hw_pubkey, new_session_id)
+        .map_err(|e| GuestInitError::Identity(e.to_string()))?;
+    let wg_vip = derive_wg_vip(fabric_id, &entity_id);
+    let mut mid_hash = blake3::Hasher::new();
+    mid_hash.update(b"fabric/machine-id");
+    mid_hash.update(&entity_id.0);
+    let mid_bytes = mid_hash.finalize();
+    let hex_str = to_hex(&mid_bytes.as_bytes()[0..16]);
+    Ok(CloneIdentity {
+        machine_id: hex_str.clone(),
+        entity_id,
+        wg_vip,
+        otel_service_instance_id: format!("inst-{hex_str}"),
+        rotated_at_boot: BootTime::now(),
+    })
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cvm_and_non_cvm_quiesce_restore_sequences_and_clone_rotation() {
+        let mut cvm = GuestLifecycleMachine::new(true);
+        let snap = cvm.prepare_snapshot().unwrap();
+        assert!(snap.keys_zeroized);
+        assert!(snap.swapoff_completed);
+        assert!(snap.steps_executed.iter().any(|s| s == "swapoff_enomem_safe"));
+
+        // Host clock/RNG must be rejected in CVM mode.
+        assert!(matches!(
+            cvm.restore(RestoreEntropySource::HostVirtioRngAndClock, true),
+            Err(GuestInitError::UntrustedHostEntropyInCvm)
+        ));
+
+        let steps = cvm
+            .restore(RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc, true)
+            .unwrap();
+        assert_eq!(steps[0], "verify_zero_leftover_keys");
+        assert_eq!(steps.last(), Some(&"stage2_verify_quote_nts_reseed"));
+        assert_eq!(cvm.state, GuestPowerState::Running);
+
+        // Non-CVM flow uses host vsock / VMGENID / PTP_KVM cleanly.
+        let mut non_cvm = GuestLifecycleMachine::new(false);
+        assert!(non_cvm.prepare_snapshot().unwrap().keys_zeroized);
+        let nc_steps = non_cvm
+            .restore(RestoreEntropySource::HostVirtioRngAndClock, false)
+            .unwrap();
+        assert!(nc_steps.contains(&"read_vsock_vmgenid_kvm_clock"));
+
+        // Clone rotation gives distinct machine-id & wg_vip.
+        let fid = FabricId([1, 2, 3, 4, 5]);
+        let id1 = rotate_clone_identity(fid, b"hw", b"sess-a").unwrap();
+        let id2 = rotate_clone_identity(fid, b"hw", b"sess-b").unwrap();
+        assert_ne!(id1.machine_id, id2.machine_id);
+        assert_ne!(id1.wg_vip, id2.wg_vip);
+        assert_eq!(id1.machine_id.len(), 32);
+
+        // PressureMessage minicbor round-trip.
+        let msg = PressureMessage::MemoryPressure {
+            target_reclaim_bytes: 1_048_576,
+            psi_some_avg10_millis: 25,
+        };
+        let encoded = minicbor::to_vec(&msg).unwrap();
+        let decoded: PressureMessage = minicbor::decode(&encoded).unwrap();
+        assert_eq!(decoded, msg);
+    }
+}

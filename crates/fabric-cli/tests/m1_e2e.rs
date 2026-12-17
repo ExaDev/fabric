@@ -1,0 +1,167 @@
+use std::fs;
+use std::process::Command;
+
+fn fabric_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_fabric")
+}
+
+#[test]
+fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("fabric-state");
+
+    // 1. fabric init
+    let init_out = Command::new(fabric_bin())
+        .args(["--state-dir", state.to_str().unwrap(), "init", "--node-name", "dev-lap"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "{}", String::from_utf8_lossy(&init_out.stderr));
+    let init_txt = String::from_utf8_lossy(&init_out.stdout);
+    assert!(init_txt.contains("node=dev-lap"));
+
+    // 2. Level 0 Unikraft declarative ELF payload run (<10 ms claim + HostFlowAndProxy + wg_vip)
+    let elf_path = dir.path().join("app.unikraft.elf");
+    fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00unikraft-sample").unwrap();
+    let uk_out = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "run",
+            "--unikernel",
+            elf_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(uk_out.status.success(), "{}", String::from_utf8_lossy(&uk_out.stderr));
+    let uk_json: serde_json::Value = serde_json::from_slice(&uk_out.stdout).unwrap();
+    assert_eq!(uk_json["runtime_id"], "core.kvm");
+    assert_eq!(uk_json["liveness_source"], "HostFlowAndProxy");
+    assert!(uk_json["claim_latency_ms"].as_u64().unwrap() < 10);
+    assert!(uk_json["wg_vip"].as_str().unwrap().starts_with("fd"));
+
+    // 3. Sandbox run -> exec -> exec (introducing BUG at step 3)
+    let r1 = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "echo v1 > state.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(r1.status.success(), "{}", String::from_utf8_lossy(&r1.stderr));
+    let r1_json: serde_json::Value = serde_json::from_slice(&r1.stdout).unwrap();
+    let sess = r1_json["session_id"].as_str().unwrap().to_string();
+    let ckpt1 = r1_json["head_checkpoint_id"].as_str().unwrap().to_string();
+    let trace_id = r1_json["trace_id"].as_str().unwrap().to_string();
+
+    let r2 = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "exec",
+            &sess,
+            "--",
+            "sh",
+            "-c",
+            "echo v2 >> state.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(r2.status.success());
+
+    let r3 = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "exec",
+            &sess,
+            "--",
+            "sh",
+            "-c",
+            "echo BUG >> state.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(r3.status.success());
+    let r3_json: serde_json::Value = serde_json::from_slice(&r3.stdout).unwrap();
+    let ckpt3 = r3_json["head_checkpoint_id"].as_str().unwrap().to_string();
+
+    // 4. fabric fork (strips vault secrets & rotates wg_vip)
+    let fk = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "fork",
+            &sess,
+        ])
+        .output()
+        .unwrap();
+    assert!(fk.status.success(), "{}", String::from_utf8_lossy(&fk.stderr));
+    let fk_json: serde_json::Value = serde_json::from_slice(&fk.stdout).unwrap();
+    assert_ne!(fk_json["wg_vip"], r1_json["wg_vip"]);
+    assert!(fk_json["vault_secret_refs"].as_object().unwrap().is_empty());
+
+    // 5. fabric diff
+    let df = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "diff",
+            &ckpt1,
+            &ckpt3,
+        ])
+        .output()
+        .unwrap();
+    assert!(df.status.success());
+    let df_json: serde_json::Value = serde_json::from_slice(&df.stdout).unwrap();
+    assert!(df_json["modified"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("state.txt")));
+
+    // 6. fabric bisect (pinpoints exact BUG checkpoint!)
+    let bs = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "bisect",
+            &ckpt1,
+            &ckpt3,
+            "--",
+            "sh",
+            "-c",
+            "! grep -q BUG state.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(bs.status.success(), "{}", String::from_utf8_lossy(&bs.stderr));
+    let bs_json: serde_json::Value = serde_json::from_slice(&bs.stdout).unwrap();
+    assert_eq!(bs_json["culprit_checkpoint_id"], ckpt3);
+
+    // 7. fabric explain <trace_id> verifies 4-signal OTel trace fanout
+    let ex = Command::new(fabric_bin())
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "explain",
+            &trace_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(ex.status.success());
+    let ex_json: serde_json::Value = serde_json::from_slice(&ex.stdout).unwrap();
+    assert_eq!(ex_json.as_array().unwrap().len(), 4);
+}

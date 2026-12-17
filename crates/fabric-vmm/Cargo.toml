@@ -1,0 +1,22 @@
+[package]
+name = "fabric-vmm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tier B core.kvm Levels 0-2 ExecutionRuntime, internal VmmDriver (CloudHypervisor + LocalSandbox), and Spike S3 split DAX pin table"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+fabric-traits = { path = "../fabric-traits" }
+async-trait.workspace = true
+blake3.workspace = true
+minicbor.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

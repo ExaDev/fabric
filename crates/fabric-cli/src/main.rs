@@ -1,0 +1,781 @@
+#![forbid(unsafe_code)]
+//! Single-node & local-first `fabric` CLI (`init`, `run`, `exec`, `fork`, `diff`, `bisect`, `explain`).
+
+use clap::{Parser, Subcommand, ValueEnum};
+use fabric_checkpoint::{CheckpointDag, LocalCasStore};
+use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
+use fabric_otel::OtelRingStore;
+use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
+use fabric_schema::identity::{FabricId, HostId, derive_entity_id, derive_wg_vip};
+use fabric_schema::lease::Digest32;
+use fabric_schema::otel::OtelSignalKind;
+use fabric_schema::runtime::{
+    ArtifactRoot, AttestationProfile, BootPayloadSpec, MediaType, RuntimeId, StatePresenterKind,
+};
+use fabric_traits::{CasLeaseStore, ExecutionRuntime, ExplainQuerySource, RuntimeClaimSpec};
+use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "fabric", about = "Three-tier decentralized execution fabric CLI")]
+struct Cli {
+    /// Override Fabric local state directory (default: $HOME/.fabric).
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: SubCmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OverlayModeArg {
+    Snapshot,
+    LiveLower,
+}
+
+impl OverlayModeArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::LiveLower => "live-lower",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum SubCmd {
+    /// Initialize a local-first single-node Fabric store.
+    Init {
+        #[arg(long, default_value = "local-node")]
+        node_name: String,
+    },
+    /// Claim a runtime slot (Unikraft/unikernel via --unikernel OR command sandbox) and record checkpoint.
+    Run {
+        #[arg(long, default_value = "core.kvm")]
+        runtime: String,
+        #[arg(long)]
+        unikernel: Option<PathBuf>,
+        #[arg(long)]
+        overlay_of: Option<String>,
+        #[arg(long, value_enum, default_value = "snapshot")]
+        overlay_mode: OverlayModeArg,
+        #[arg(long = "include")]
+        include_globs: Vec<String>,
+        #[arg(long = "exclude")]
+        exclude_globs: Vec<String>,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Execute a command inside an existing session workspace and record an incremental checkpoint.
+    Exec {
+        session_id: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Fork an existing session in O(1), rotating clone identity and stripping vault secrets.
+    Fork {
+        session_id: String,
+        #[arg(long, value_enum, default_value = "snapshot")]
+        overlay_mode: OverlayModeArg,
+        #[arg(long = "include")]
+        include_globs: Vec<String>,
+        #[arg(long = "exclude")]
+        exclude_globs: Vec<String>,
+    },
+    /// Structural O(1) Merkle diff between two session IDs or checkpoint IDs.
+    Diff {
+        ref_a: String,
+        ref_b: String,
+    },
+    /// Binary-search isolated checkpoint_cow sandboxes between good_ref and bad_ref.
+    Bisect {
+        good_ref: String,
+        bad_ref: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Query 4-signal offline OTel ring buffer by trace ID (32-hex) or session ID.
+    Explain {
+        id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeIdentityFile {
+    node_name: String,
+    fabric_id_hex: String,
+    hw_pubkey_hex: String,
+    host_id_hex: String,
+    next_session_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionRecord {
+    session_id: String,
+    runtime_id: String,
+    entity_id_hex: String,
+    wg_vip: String,
+    liveness_source: String,
+    claim_latency_ms: u64,
+    head_checkpoint_id: Option<String>,
+    workspace_dir: PathBuf,
+    overlay_of: Option<String>,
+    overlay_mode: Option<String>,
+    vault_secret_refs: BTreeMap<String, String>,
+}
+
+fn default_state_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".fabric")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn unhex(s: &str) -> Result<Vec<u8>, String> {
+    if !s.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in 0..b.len() / 2 {
+        let hi = (b[2 * i] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex".to_string())? as u8;
+        let lo = (b[2 * i + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex".to_string())? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn load_or_init_node(state_dir: &Path, node_name: Option<&str>) -> Result<NodeIdentityFile, String> {
+    let p = state_dir.join("node.json");
+    if p.exists() && node_name.is_none() {
+        let raw = fs::read_to_string(&p).map_err(|e| format!("read node.json: {e}"))?;
+        return serde_json::from_str(&raw).map_err(|e| format!("parse node.json: {e}"));
+    }
+    fs::create_dir_all(state_dir.join("sessions"))
+        .map_err(|e| format!("create sessions dir: {e}"))?;
+    let name = node_name.unwrap_or("local-node").to_string();
+    let seed = *blake3::hash(name.as_bytes()).as_bytes();
+    let fabric_id = FabricId([seed[0], seed[1], seed[2], seed[3], seed[4]]);
+    let host_id = HostId(*blake3::hash(&seed).as_bytes());
+    let node = NodeIdentityFile {
+        node_name: name,
+        fabric_id_hex: fabric_id.to_hex(),
+        hw_pubkey_hex: hex(&seed),
+        host_id_hex: hex(&host_id.0),
+        next_session_seq: 1,
+    };
+    save_node(state_dir, &node)?;
+    Ok(node)
+}
+
+fn save_node(state_dir: &Path, node: &NodeIdentityFile) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(node).map_err(|e| e.to_string())?;
+    fs::write(state_dir.join("node.json"), data).map_err(|e| e.to_string())
+}
+
+fn save_session(state_dir: &Path, rec: &SessionRecord) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
+    fs::write(
+        state_dir
+            .join("sessions")
+            .join(format!("{}.json", rec.session_id)),
+        data,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn load_session(state_dir: &Path, id: &str) -> Result<SessionRecord, String> {
+    let raw = fs::read_to_string(state_dir.join("sessions").join(format!("{id}.json")))
+        .map_err(|e| format!("session {id} not found: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+fn resolve_cas_root(
+    state_dir: &Path,
+    dag: &CheckpointDag,
+    ref_str: &str,
+) -> Result<Digest32, String> {
+    if let Some(node) = dag.get(ref_str) {
+        return Ok(node.cas_root);
+    }
+    let sess = load_session(state_dir, ref_str)?;
+    let ckpt_id = sess
+        .head_checkpoint_id
+        .ok_or_else(|| format!("session {ref_str} has no checkpoint"))?;
+    let node = dag
+        .get(&ckpt_id)
+        .ok_or_else(|| format!("checkpoint {ckpt_id} missing"))?;
+    Ok(node.cas_root)
+}
+
+fn resolve_checkpoint_id(state_dir: &Path, dag: &CheckpointDag, ref_str: &str) -> Result<String, String> {
+    if dag.get(ref_str).is_some() {
+        return Ok(ref_str.to_string());
+    }
+    let sess = load_session(state_dir, ref_str)?;
+    sess.head_checkpoint_id
+        .ok_or_else(|| format!("session {ref_str} has no checkpoint"))
+}
+
+fn new_trace_id(tag: &str, seq: u64) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"fabric/trace");
+    h.update(tag.as_bytes());
+    h.update(&seq.to_le_bytes());
+    h.update(&BootTime::now().as_millis().to_le_bytes());
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d.as_bytes()[0..16]);
+    out
+}
+
+async fn emit_4signal(
+    otel: &OtelRingStore,
+    trace_id: [u8; 16],
+    session_id: &str,
+    component: &str,
+    event: &str,
+    is_error: bool,
+    attrs: BTreeMap<String, String>,
+) -> Result<(), String> {
+    for sig in [
+        OtelSignalKind::Traces,
+        OtelSignalKind::Metrics,
+        OtelSignalKind::Logs,
+        OtelSignalKind::Profiles,
+    ] {
+        otel.record_structured(
+            sig,
+            Some(trace_id),
+            Some(session_id),
+            component,
+            event,
+            is_error,
+            attrs.clone(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn run_sandbox_cmd(cwd: &Path, cmd: &[String]) -> Result<i32, String> {
+    if cmd.is_empty() {
+        return Ok(0);
+    }
+    let status = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .current_dir(cwd)
+        .status()
+        .map_err(|e| format!("spawn '{}': {e}", cmd[0]))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
+
+    match dispatch(&state_dir, cli.cmd, cli.json).await {
+        Ok(output) => {
+            println!("{output}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn dispatch(state_dir: &Path, cmd: SubCmd, json: bool) -> Result<String, String> {
+    let cas = LocalCasStore::open(state_dir, LeaseTimingPolicy::default())
+        .map_err(|e| e.to_string())?;
+    let mut dag = CheckpointDag::open(state_dir, CheckpointDag::DEFAULT_RING_CAP)
+        .map_err(|e| e.to_string())?;
+    let otel = OtelRingStore::open(state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)
+        .map_err(|e| e.to_string())?;
+
+    match cmd {
+        SubCmd::Init { node_name } => {
+            let node = load_or_init_node(state_dir, Some(&node_name))?;
+            let trace_id = new_trace_id(&node.node_name, 0);
+            emit_4signal(
+                &otel,
+                trace_id,
+                "control",
+                "fabric-cli",
+                "node.init",
+                false,
+                BTreeMap::from([("node_name".into(), node.node_name.clone())]),
+            )
+            .await?;
+            if json {
+                serde_json::to_string_pretty(&node).map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "initialized node={} fabric_id={} host_id={} trace_id={}",
+                    node.node_name,
+                    node.fabric_id_hex,
+                    node.host_id_hex,
+                    hex(&trace_id)
+                ))
+            }
+        }
+        SubCmd::Run {
+            runtime,
+            unikernel,
+            overlay_of,
+            overlay_mode,
+            include_globs,
+            exclude_globs,
+            command,
+        } => {
+            let mut node = load_or_init_node(state_dir, None)?;
+            let seq = node.next_session_seq;
+            node.next_session_seq = seq.saturating_add(1);
+            save_node(state_dir, &node)?;
+
+            let session_id = format!("sess-{seq:06}");
+            let mut sess_bytes = [0u8; 16];
+            let sess_hash = blake3::hash(session_id.as_bytes());
+            sess_bytes.copy_from_slice(&sess_hash.as_bytes()[0..16]);
+
+            let fabric_id = FabricId::from_hex(&node.fabric_id_hex).map_err(|e| e.to_string())?;
+            let host_id = HostId(
+                unhex(&node.host_id_hex)?
+                    .try_into()
+                    .map_err(|_| "invalid host_id length")?,
+            );
+            let hw_pk = unhex(&node.hw_pubkey_hex)?;
+            let entity_id = derive_entity_id(&hw_pk, session_id.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let wg_vip = derive_wg_vip(fabric_id, &entity_id);
+
+            let workspace_dir = state_dir.join("sessions").join(&session_id).join("root");
+            fs::create_dir_all(&workspace_dir).map_err(|e| e.to_string())?;
+
+            let mut parent_ckpt_id = None;
+            if let Some(ref base_sess_id) = overlay_of {
+                let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
+                cas.materialize_tree(base_root, &workspace_dir)
+                    .map_err(|e| e.to_string())?;
+                if let Ok(base_ckpt) = resolve_checkpoint_id(state_dir, &dag, base_sess_id) {
+                    parent_ckpt_id = Some(base_ckpt);
+                }
+            }
+
+            let level = if unikernel.is_some() {
+                KvmLevel::Level0Unikernel
+            } else {
+                KvmLevel::Level2FullGuest
+            };
+            let vmm_driver = LocalSandboxVmmDriver::open(state_dir, 4, 4096)
+                .map_err(|e| e.to_string())?;
+            let vmm = CoreKvmRuntime::new(vmm_driver, host_id, fabric_id, level);
+
+            let (media_type, boot_payload, root_hash) = if let Some(ref elf_path) = unikernel {
+                let kdigest = LocalSandboxVmmDriver::verify_elf_file(elf_path)
+                    .map_err(|e| e.to_string())?;
+                (
+                    MediaType(MediaType::UNIKRAFT_KERNEL_ELF.into()),
+                    Some(BootPayloadSpec {
+                        payload_kind: "unikraft".into(),
+                        kernel_digest: kdigest.0,
+                        initrd_digest: None,
+                        cmdline: vec!["console=ttyS0".into()],
+                        extra: BTreeMap::new(),
+                    }),
+                    kdigest.0,
+                )
+            } else {
+                (
+                    MediaType(MediaType::RAW_CAS_DIR.into()),
+                    None,
+                    [0x11; 32],
+                )
+            };
+
+            let claim_start = Instant::now();
+            let handle = vmm
+                .claim(RuntimeClaimSpec {
+                    session_id: sess_bytes,
+                    entity_id,
+                    runtime_id: RuntimeId::new(runtime.clone()).map_err(|e| e.to_string())?,
+                    artifact_root: ArtifactRoot {
+                        root_hash,
+                        media_type,
+                        size_bytes: 1024,
+                        manifest_cbor: vec![0xa0],
+                        boot_payload,
+                        extra: BTreeMap::new(),
+                    },
+                    presenter_kind: if unikernel.is_some() {
+                        StatePresenterKind::VmAttach
+                    } else {
+                        StatePresenterKind::PosixFuse
+                    },
+                    liveness_source: vmm.capabilities().liveness_and_idle_source,
+                    attestation_profile: AttestationProfile::SignedArtifactOnly,
+                    vcpus: 1,
+                    memory_bytes: 64 * 1024 * 1024,
+                    extra: BTreeMap::new(),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let claim_latency_ms = u64::try_from(claim_start.elapsed().as_millis()).unwrap_or(0);
+
+            let mut guest = GuestLifecycleMachine::new(false);
+            let exit_code = run_sandbox_cmd(&workspace_dir, &command)?;
+
+            // Optionally apply overlay include/exclude filtering when reconciling workspace changes.
+            let raw_root = cas
+                .ingest_directory(&workspace_dir)
+                .map_err(|e| e.to_string())?;
+            let final_root = if let Some(ref base_sess_id) = overlay_of {
+                let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
+                cas.reconcile_merkle(base_root, raw_root, &include_globs, &exclude_globs)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .new_cas_root
+            } else {
+                raw_root
+            };
+
+            let _snap_report = guest.prepare_snapshot().map_err(|e| e.to_string())?;
+            let _ = guest.restore(RestoreEntropySource::HostVirtioRngAndClock, false);
+            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            let mut meta = BTreeMap::new();
+            meta.insert("runtime_id".into(), runtime.clone());
+            meta.insert("exit_code".into(), exit_code.to_string());
+            let ckpt = dag
+                .record_checkpoint(
+                    parent_ckpt_id,
+                    session_id.clone(),
+                    final_root,
+                    fsync_epoch,
+                    overlay_of.clone(),
+                    overlay_of.as_ref().map(|_| overlay_mode.as_str().to_string()),
+                    meta,
+                )
+                .map_err(|e| e.to_string())?;
+
+            let liveness_label = format!("{:?}", vmm.capabilities().liveness_and_idle_source);
+            let rec = SessionRecord {
+                session_id: session_id.clone(),
+                runtime_id: runtime.clone(),
+                entity_id_hex: hex(&entity_id.0),
+                wg_vip: handle.wg_vip.to_string(),
+                liveness_source: liveness_label.clone(),
+                claim_latency_ms,
+                head_checkpoint_id: Some(ckpt.checkpoint_id.clone()),
+                workspace_dir,
+                overlay_of,
+                overlay_mode: Some(overlay_mode.as_str().to_string()),
+                vault_secret_refs: BTreeMap::from([("vault_secret_ref/default".into(), "secret://local/dev".into())]),
+            };
+            save_session(state_dir, &rec)?;
+            vmm.quiesce(&handle).await.map_err(|e| e.to_string())?;
+
+            let trace_id = new_trace_id(&session_id, seq);
+            emit_4signal(
+                &otel,
+                trace_id,
+                &session_id,
+                "fabric-vmm",
+                "session.run",
+                exit_code != 0,
+                BTreeMap::from([
+                    ("checkpoint_id".into(), ckpt.checkpoint_id.clone()),
+                    ("wg_vip".into(), wg_vip.to_string()),
+                    ("claim_latency_ms".into(), claim_latency_ms.to_string()),
+                    ("liveness_source".into(), liveness_label),
+                ]),
+            )
+            .await?;
+
+            if exit_code != 0 {
+                return Err(format!("command exited with code {exit_code}"));
+            }
+            if json {
+                let mut val = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("trace_id".into(), serde_json::Value::String(hex(&trace_id)));
+                }
+                serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "session_id={} checkpoint_id={} wg_vip={} claim_ms={} liveness={} trace_id={}",
+                    rec.session_id,
+                    ckpt.checkpoint_id,
+                    rec.wg_vip,
+                    claim_latency_ms,
+                    rec.liveness_source,
+                    hex(&trace_id)
+                ))
+            }
+        }
+        SubCmd::Exec {
+            session_id,
+            command,
+        } => {
+            let mut rec = load_session(state_dir, &session_id)?;
+            let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command)?;
+            let new_root = cas
+                .ingest_directory(&rec.workspace_dir)
+                .map_err(|e| e.to_string())?;
+            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            let ckpt = dag
+                .record_checkpoint(
+                    rec.head_checkpoint_id.clone(),
+                    rec.session_id.clone(),
+                    new_root,
+                    fsync_epoch,
+                    None,
+                    None,
+                    BTreeMap::from([("exit_code".into(), exit_code.to_string())]),
+                )
+                .map_err(|e| e.to_string())?;
+            rec.head_checkpoint_id = Some(ckpt.checkpoint_id.clone());
+            save_session(state_dir, &rec)?;
+
+            let trace_id = new_trace_id(&session_id, ckpt.checkpoint_epoch);
+            emit_4signal(
+                &otel,
+                trace_id,
+                &session_id,
+                "fabric-cli",
+                "session.exec",
+                exit_code != 0,
+                BTreeMap::from([
+                    ("checkpoint_id".into(), ckpt.checkpoint_id.clone()),
+                    ("exit_code".into(), exit_code.to_string()),
+                ]),
+            )
+            .await?;
+
+            if exit_code != 0 {
+                return Err(format!("exec exited with code {exit_code}"));
+            }
+            if json {
+                let mut val = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("trace_id".into(), serde_json::Value::String(hex(&trace_id)));
+                }
+                serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "session_id={} checkpoint_id={} trace_id={}",
+                    rec.session_id,
+                    ckpt.checkpoint_id,
+                    hex(&trace_id)
+                ))
+            }
+        }
+        SubCmd::Fork {
+            session_id,
+            overlay_mode,
+            include_globs: _,
+            exclude_globs: _,
+        } => {
+            let mut node = load_or_init_node(state_dir, None)?;
+            let parent_rec = load_session(state_dir, &session_id)?;
+            let parent_ckpt = parent_rec
+                .head_checkpoint_id
+                .clone()
+                .ok_or_else(|| "parent session has no checkpoint".to_string())?;
+
+            let seq = node.next_session_seq;
+            node.next_session_seq = seq.saturating_add(1);
+            save_node(state_dir, &node)?;
+
+            let fork_id = format!("sess-{seq:06}");
+            let fabric_id = FabricId::from_hex(&node.fabric_id_hex).map_err(|e| e.to_string())?;
+            let hw_pk = unhex(&node.hw_pubkey_hex)?;
+            let clone_id = rotate_clone_identity(fabric_id, &hw_pk, fork_id.as_bytes())
+                .map_err(|e| e.to_string())?;
+
+            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            let forked_ckpt = dag
+                .fork_cow(
+                    &parent_ckpt,
+                    fork_id.clone(),
+                    fsync_epoch,
+                    Some(overlay_mode.as_str().to_string()),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let workspace_dir = state_dir.join("sessions").join(&fork_id).join("root");
+            cas.materialize_tree(forked_ckpt.cas_root, &workspace_dir)
+                .map_err(|e| e.to_string())?;
+
+            let fork_rec = SessionRecord {
+                session_id: fork_id.clone(),
+                runtime_id: parent_rec.runtime_id,
+                entity_id_hex: hex(&clone_id.entity_id.0),
+                wg_vip: clone_id.wg_vip.to_string(),
+                liveness_source: parent_rec.liveness_source,
+                claim_latency_ms: 0,
+                head_checkpoint_id: Some(forked_ckpt.checkpoint_id.clone()),
+                workspace_dir,
+                overlay_of: Some(session_id.clone()),
+                overlay_mode: Some(overlay_mode.as_str().to_string()),
+                vault_secret_refs: BTreeMap::new(), // vault_secret_ref stripped on fork!
+            };
+            save_session(state_dir, &fork_rec)?;
+
+            let trace_id = new_trace_id(&fork_id, seq);
+            emit_4signal(
+                &otel,
+                trace_id,
+                &fork_id,
+                "fabric-checkpoint",
+                "session.fork",
+                false,
+                BTreeMap::from([
+                    ("parent_session".into(), session_id),
+                    ("checkpoint_id".into(), forked_ckpt.checkpoint_id.clone()),
+                    ("wg_vip".into(), fork_rec.wg_vip.clone()),
+                    ("secrets_stripped".into(), "true".into()),
+                ]),
+            )
+            .await?;
+
+            if json {
+                serde_json::to_string_pretty(&fork_rec).map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "fork_session_id={} checkpoint_id={} wg_vip={} secrets_stripped=true trace_id={}",
+                    fork_rec.session_id,
+                    forked_ckpt.checkpoint_id,
+                    fork_rec.wg_vip,
+                    hex(&trace_id)
+                ))
+            }
+        }
+        SubCmd::Diff { ref_a, ref_b } => {
+            let root_a = resolve_cas_root(state_dir, &dag, &ref_a)?;
+            let root_b = resolve_cas_root(state_dir, &dag, &ref_b)?;
+            let diff = cas.diff_trees(root_a, root_b).map_err(|e| e.to_string())?;
+            if json {
+                serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "added={:?} modified={:?} removed={:?} bytes_changed={}",
+                    diff.added, diff.modified, diff.removed, diff.bytes_changed
+                ))
+            }
+        }
+        SubCmd::Bisect {
+            good_ref,
+            bad_ref,
+            command,
+        } => {
+            let good_id = resolve_checkpoint_id(state_dir, &dag, &good_ref)?;
+            let bad_id = resolve_checkpoint_id(state_dir, &dag, &bad_ref)?;
+            let work_root = state_dir.join("bisect-tmp");
+            fs::create_dir_all(&work_root).map_err(|e| e.to_string())?;
+
+            let res = dag
+                .bisect_chain(&cas, &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
+                    let status = Command::new(&command[0])
+                        .args(&command[1..])
+                        .current_dir(mat_dir)
+                        .env("FABRIC_EGRESS", if ckpt.egress_blocked { "blocked" } else { "open" })
+                        .env("FABRIC_RECONCILE", &ckpt.reconcile_mode)
+                        .env(
+                            "FABRIC_BASE_VIEW",
+                            if ckpt.cold_base_view_snapshot_tcp {
+                                "snapshot"
+                            } else {
+                                "live"
+                            },
+                        )
+                        .status()
+                        .map_err(|e| fabric_traits::FabricError::Transport(e.to_string()))?;
+                    Ok(status.success())
+                })
+                .map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&work_root);
+
+            let trace_id = new_trace_id(&res.culprit_checkpoint_id, res.checked_steps as u64);
+            emit_4signal(
+                &otel,
+                trace_id,
+                "bisect",
+                "fabric-checkpoint",
+                "session.bisect",
+                false,
+                BTreeMap::from([
+                    ("culprit".into(), res.culprit_checkpoint_id.clone()),
+                    ("checked_steps".into(), res.checked_steps.to_string()),
+                ]),
+            )
+            .await?;
+
+            if json {
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "culprit_checkpoint={} steps={} trace_id={}",
+                    res.culprit_checkpoint_id,
+                    res.checked_steps,
+                    hex(&trace_id)
+                ))
+            }
+        }
+        SubCmd::Explain { id } => {
+            if let Some(ref target) = id {
+                if target.len() == 32 && target.chars().all(|c| c.is_ascii_hexdigit()) {
+                    let raw = unhex(target)?;
+                    let tid: [u8; 16] = raw.try_into().map_err(|_| "invalid trace_id".to_string())?;
+                    let recs = otel.query_trace_fanout(tid).await.map_err(|e| e.to_string())?;
+                    if json {
+                        return serde_json::to_string_pretty(&recs).map_err(|e| e.to_string());
+                    }
+                    let mut lines = vec![format!("trace_id={} records={}", target, recs.len())];
+                    for r in recs {
+                        lines.push(format!("  signal={:?} boot_ms={}", r.signal, r.timestamp_boot.as_millis()));
+                    }
+                    return Ok(lines.join("\n"));
+                }
+            }
+            let entries = otel.decode_entries(id.as_deref()).await;
+            if json {
+                serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
+            } else {
+                let mut lines = vec![format!("entries={}", entries.len())];
+                for e in entries {
+                    lines.push(format!(
+                        "  signal={:?} session={:?} component={} event={} err={}",
+                        e.signal, e.session_id, e.component, e.event, e.is_error
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "fabric-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-node and mesh Fabric CLI (init, run, exec, fork, diff, bisect, explain)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fabric"
+path = "src/main.rs"
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+fabric-traits = { path = "../fabric-traits" }
+fabric-checkpoint = { path = "../fabric-checkpoint" }
+fabric-vmm = { path = "../fabric-vmm" }
+fabric-guest-init = { path = "../fabric-guest-init" }
+fabric-otel = { path = "../fabric-otel" }
+blake3.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
