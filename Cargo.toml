@@ -12,6 +12,8 @@ members = [
     "crates/fabric-guest-init",
     "crates/fabric-vmm",
     "crates/fabric-oci",
+    "crates/fabric-adopt",
+    "crates/fabric-node",
     "crates/fabric-cli",
     "crates/conformance-tests",
     "crates/xtask",

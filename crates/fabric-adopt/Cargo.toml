@@ -1,0 +1,23 @@
+[package]
+name = "fabric-adopt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tier B host resource adoption, COSE_Sign1 opt-in grants, io_uring lockstep, non-Linux accel bridge, and HID preemption"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+fabric-traits = { path = "../fabric-traits" }
+async-trait.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+minicbor.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true

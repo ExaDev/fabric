@@ -1,0 +1,419 @@
+//! Roaming session mobility (`fabric untether` / `fabric tether`), collision-free
+//! `wg_vip` + `SecondaryFleetBinding` (`IFA_F_DEPRECATED`), PQ DEK promotion, and
+//! `@offline` 3-way merge / 2-way conflict preservation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use ed25519_dalek::VerifyingKey;
+use fabric_schema::clock::BootTime;
+use fabric_schema::cose::CoseSign1Envelope;
+use fabric_schema::identity::{
+    EntityId, FabricId, SecondaryFleetBinding, derive_entity_id, derive_wg_vip,
+};
+use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::AttestationProfile;
+use fabric_traits::{FabricError, FabricResult};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+pub const FLEET_INVITE_AAD: &[u8] = b"fabric/roaming/fleet-invite/v1";
+
+/// Policy governing whether a local-first or untethered session may join a fleet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinPolicy {
+    Manual,
+    AutoOnTrustedFleet { allowed_fleets: BTreeSet<FabricId> },
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoamingPhase {
+    LocalFirstStandalone,
+    UntetheredOffline,
+    TetheredToFleet,
+}
+
+/// Sealed session data-encryption key re-wrapped across standalone <-> fleet KEKs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDekEnvelope {
+    pub kek_scope: String,
+    pub key_epoch: u64,
+    pub wrapped_dek: [u8; 32],
+}
+
+impl SessionDekEnvelope {
+    pub fn seal_with_kek(dek: &[u8; 32], kek: &[u8; 32], scope: String, epoch: u64) -> Self {
+        let pad = keystream_pad(kek, epoch);
+        let mut wrapped_dek = [0u8; 32];
+        for (idx, dst) in wrapped_dek.iter_mut().enumerate() {
+            *dst = dek[idx] ^ pad[idx];
+        }
+        Self {
+            kek_scope: scope,
+            key_epoch: epoch,
+            wrapped_dek,
+        }
+    }
+
+    #[must_use]
+    pub fn unwrap_with_kek(&self, kek: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        let pad = keystream_pad(kek, self.key_epoch);
+        let mut plain = Zeroizing::new([0u8; 32]);
+        for (idx, dst) in plain.iter_mut().enumerate() {
+            *dst = self.wrapped_dek[idx] ^ pad[idx];
+        }
+        plain
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UntetherReceipt {
+    pub session_id: [u8; 16],
+    pub phase: RoamingPhase,
+    pub hydrated_cas_root: Digest32,
+    pub untethered_at_boot: BootTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineSyncReport {
+    pub merged_paths: Vec<String>,
+    pub conflict_paths: Vec<String>,
+    pub new_cas_root: Digest32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TetherReceipt {
+    pub session_id: [u8; 16],
+    pub phase: RoamingPhase,
+    pub secondary_binding: SecondaryFleetBinding,
+    pub new_dek_scope: String,
+    pub new_key_epoch: u64,
+    pub sync_report: OfflineSyncReport,
+    pub tethered_at_boot: BootTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoamingSessionState {
+    pub session_id: [u8; 16],
+    pub entity_id: EntityId,
+    pub standalone_fabric_id: FabricId,
+    pub standalone_wg_vip: [u8; 16],
+    pub active_wg_vip: [u8; 16],
+    pub phase: RoamingPhase,
+    pub join_policy: JoinPolicy,
+    pub attestation_profile: AttestationProfile,
+    pub signed_digest_only: bool,
+    pub artifact_signed: bool,
+    pub node_bound_held: bool,
+    pub dek_envelope: SessionDekEnvelope,
+    pub base_snapshot: BTreeMap<String, Vec<u8>>,
+    pub local_overlay: BTreeMap<String, Vec<u8>>,
+    pub fleet_updates: BTreeMap<String, Vec<u8>>,
+}
+
+/// Manages local-first creation, `untether` (hydrate + detach), and `tether` (join + `@offline` sync).
+#[derive(Debug, Default)]
+pub struct RoamingSessionManager {
+    sessions: Mutex<BTreeMap<[u8; 16], RoamingSessionState>>,
+}
+
+impl RoamingSessionManager {
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_session(
+        &self,
+        session_id: [u8; 16],
+        hw_pubkey: &[u8],
+        standalone_fabric_id: FabricId,
+        join_policy: JoinPolicy,
+        attestation_profile: AttestationProfile,
+        signed_digest_only: bool,
+        artifact_signed: bool,
+        node_bound_held: bool,
+        standalone_kek: &[u8; 32],
+        plaintext_dek: &[u8; 32],
+        initial_files: BTreeMap<String, Vec<u8>>,
+    ) -> FabricResult<RoamingSessionState> {
+        let entity_id = derive_entity_id(hw_pubkey, &session_id)?;
+        let vip = derive_wg_vip(standalone_fabric_id, &entity_id).octets();
+        let state = RoamingSessionState {
+            session_id,
+            entity_id,
+            standalone_fabric_id,
+            standalone_wg_vip: vip,
+            active_wg_vip: vip,
+            phase: RoamingPhase::LocalFirstStandalone,
+            join_policy,
+            attestation_profile,
+            signed_digest_only,
+            artifact_signed,
+            node_bound_held,
+            dek_envelope: SessionDekEnvelope::seal_with_kek(
+                plaintext_dek,
+                standalone_kek,
+                format!("standalone:{}", standalone_fabric_id.to_hex()),
+                1,
+            ),
+            base_snapshot: initial_files.clone(),
+            local_overlay: initial_files,
+            fleet_updates: BTreeMap::new(),
+        };
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        guard.insert(session_id, state.clone());
+        Ok(state)
+    }
+
+    pub fn get_session(&self, session_id: [u8; 16]) -> FabricResult<RoamingSessionState> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        guard
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))
+    }
+
+    pub fn untether(&self, session_id: [u8; 16], now_boot: BootTime) -> FabricResult<UntetherReceipt> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+
+        if matches!(
+            sess.attestation_profile,
+            AttestationProfile::HardwareTeeQuote { .. }
+        ) {
+            return Err(FabricError::Denied(
+                "cannot untether hardware-attested Confidential VM to untrusted endpoint".into(),
+            ));
+        }
+        if sess.signed_digest_only && !sess.artifact_signed {
+            return Err(FabricError::Denied(
+                "signed_digest_only session rejects unsigned artifact during untether".into(),
+            ));
+        }
+        if sess.node_bound_held {
+            return Err(FabricError::HeldNodeBound(
+                "held node-bound device prevents untether until evacuated".into(),
+            ));
+        }
+
+        sess.base_snapshot = sess.local_overlay.clone();
+        sess.fleet_updates = sess.local_overlay.clone();
+        sess.phase = RoamingPhase::UntetheredOffline;
+        let hydrated_cas_root = hash_tree(&sess.local_overlay);
+
+        Ok(UntetherReceipt {
+            session_id,
+            phase: sess.phase,
+            hydrated_cas_root,
+            untethered_at_boot: now_boot,
+        })
+    }
+
+    pub fn record_offline_edit(
+        &self,
+        session_id: [u8; 16],
+        rel_path: &str,
+        content: Vec<u8>,
+    ) -> FabricResult<()> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+        sess.local_overlay.insert(rel_path.to_string(), content);
+        Ok(())
+    }
+
+    pub fn record_fleet_edit(
+        &self,
+        session_id: [u8; 16],
+        rel_path: &str,
+        content: Vec<u8>,
+    ) -> FabricResult<()> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+        sess.fleet_updates.insert(rel_path.to_string(), content);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tether(
+        &self,
+        session_id: [u8; 16],
+        target_fabric_id: FabricId,
+        explicit_user_approval: bool,
+        fleet_invite: &CoseSign1Envelope,
+        fleet_verifying_key: &VerifyingKey,
+        standalone_kek: &[u8; 32],
+        fleet_kek: &[u8; 32],
+        now_boot: BootTime,
+    ) -> FabricResult<TetherReceipt> {
+        fleet_invite.verify_ed25519(fleet_verifying_key, FLEET_INVITE_AAD)?;
+        if fleet_invite.payload != target_fabric_id.0 {
+            return Err(FabricError::Denied(
+                "fleet invitation payload mismatches target_fabric_id".into(),
+            ));
+        }
+
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+
+        match &sess.join_policy {
+            JoinPolicy::Never => {
+                return Err(FabricError::Denied(
+                    "session JoinPolicy::Never prohibits fleet tether".into(),
+                ));
+            }
+            JoinPolicy::Manual => {
+                if !explicit_user_approval {
+                    return Err(FabricError::Denied(
+                        "JoinPolicy::Manual requires explicit operator approval".into(),
+                    ));
+                }
+            }
+            JoinPolicy::AutoOnTrustedFleet { allowed_fleets } => {
+                if !allowed_fleets.contains(&target_fabric_id) {
+                    return Err(FabricError::Denied(format!(
+                        "target fleet '{}' is not in AutoOnTrustedFleet allowlist",
+                        target_fabric_id.to_hex()
+                    )));
+                }
+            }
+        }
+
+        if sess.signed_digest_only && !sess.artifact_signed {
+            return Err(FabricError::Denied(
+                "signed_digest_only session rejects unsigned artifact on tether".into(),
+            ));
+        }
+
+        // Collision-free target fleet wg_vip + IFA_F_DEPRECATED transition binding.
+        let fleet_vip = derive_wg_vip(target_fabric_id, &sess.entity_id).octets();
+        let secondary_binding = SecondaryFleetBinding {
+            standalone_ula: sess.standalone_wg_vip,
+            standalone_deprecated: true,
+            target_fabric_id,
+            fleet_wg_vip: fleet_vip,
+        };
+        sess.active_wg_vip = fleet_vip;
+
+        // Re-wrap session DEK cleanly into fleet KEK via zeroized buffer.
+        let plain_dek = sess.dek_envelope.unwrap_with_kek(standalone_kek);
+        let new_epoch = sess.dek_envelope.key_epoch.saturating_add(1);
+        let new_scope = format!("fleet:{}", target_fabric_id.to_hex());
+        sess.dek_envelope =
+            SessionDekEnvelope::seal_with_kek(&plain_dek, fleet_kek, new_scope.clone(), new_epoch);
+
+        // `@offline` 3-way merge against base_snapshot + 2-way conflict sibling preservation.
+        let sync_report =
+            three_way_reconcile(&sess.base_snapshot, &mut sess.local_overlay, &sess.fleet_updates);
+        sess.base_snapshot = sess.local_overlay.clone();
+        sess.fleet_updates = sess.local_overlay.clone();
+        sess.phase = RoamingPhase::TetheredToFleet;
+
+        Ok(TetherReceipt {
+            session_id,
+            phase: sess.phase,
+            secondary_binding,
+            new_dek_scope: new_scope,
+            new_key_epoch: new_epoch,
+            sync_report,
+            tethered_at_boot: now_boot,
+        })
+    }
+}
+
+fn three_way_reconcile(
+    base: &BTreeMap<String, Vec<u8>>,
+    local: &mut BTreeMap<String, Vec<u8>>,
+    remote: &BTreeMap<String, Vec<u8>>,
+) -> OfflineSyncReport {
+    let mut keys = BTreeSet::new();
+    keys.extend(base.keys().cloned());
+    keys.extend(local.keys().cloned());
+    keys.extend(remote.keys().cloned());
+
+    let mut merged_paths = Vec::new();
+    let mut conflict_paths = Vec::new();
+
+    for path in keys {
+        let b = base.get(&path);
+        let l = local.get(&path).cloned();
+        let r = remote.get(&path).cloned();
+
+        if l == r {
+            continue;
+        }
+        if l.as_ref() == b {
+            // Unchanged locally, edited in fleet -> take fleet edit.
+            match r {
+                Some(rv) => {
+                    local.insert(path.clone(), rv);
+                    merged_paths.push(path);
+                }
+                None => {
+                    local.remove(&path);
+                    merged_paths.push(path);
+                }
+            }
+        } else if r.as_ref() == b {
+            // Edited only locally -> keep local edit cleanly.
+            merged_paths.push(path);
+        } else {
+            // Both sides diverged relative to base -> preserve local file AND save deterministic
+            // 2-way conflict sibling so zero data is ever silently lost.
+            if let Some(rv) = r {
+                local.insert(format!("{path}.offline-conflict"), rv);
+            }
+            conflict_paths.push(path);
+        }
+    }
+
+    let new_cas_root = hash_tree(local);
+    OfflineSyncReport {
+        merged_paths,
+        conflict_paths,
+        new_cas_root,
+    }
+}
+
+fn keystream_pad(kek: &[u8; 32], epoch: u64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fabric/roaming/dek-wrap");
+    hasher.update(kek);
+    hasher.update(&epoch.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+fn hash_tree(files: &BTreeMap<String, Vec<u8>>) -> Digest32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fabric/roaming/cas-tree");
+    for (k, v) in files {
+        hasher.update(&(k.len() as u32).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update(&(v.len() as u64).to_le_bytes());
+        hasher.update(v);
+    }
+    Digest32(*hasher.finalize().as_bytes())
+}

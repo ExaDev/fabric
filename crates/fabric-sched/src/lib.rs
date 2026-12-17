@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod resize_consolidate;
+
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
 use fabric_schema::lease::Digest32;

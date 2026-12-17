@@ -104,6 +104,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
 name = "camino"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -204,9 +210,11 @@ dependencies = [
  "async-trait",
  "blake3",
  "ed25519-dalek",
+ "fabric-adopt",
  "fabric-checkpoint",
  "fabric-control",
  "fabric-guest-init",
+ "fabric-node",
  "fabric-oci",
  "fabric-otel",
  "fabric-proxy",
@@ -217,6 +225,7 @@ dependencies = [
  "minicbor",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -346,6 +355,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-adopt"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "fabric-schema",
+ "fabric-traits",
+ "minicbor",
+ "serde",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "fabric-checkpoint"
 version = "0.1.0"
 dependencies = [
@@ -402,6 +426,22 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "fabric-node"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "fabric-schema",
+ "fabric-traits",
+ "minicbor",
+ "serde",
+ "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -609,6 +649,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mio"
+version = "1.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
+dependencies = [
+ "libc",
+ "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -777,6 +828,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spki"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -859,8 +920,13 @@ version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
+ "bytes",
+ "libc",
+ "mio",
  "pin-project-lite",
+ "socket2",
  "tokio-macros",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
