@@ -2,13 +2,13 @@
 
 **Fabric** is a decentralized, OCI-compatible Linux execution fabric designed to span heterogeneous, non-co-located machines (and opportunistically exploit direct Thunderbolt, USB, and LAN links) while keeping each Linux guest kernel and its hot DRAM strictly local. It pools content-addressed erasure-coded storage with Adaptive Write-Delegation Leases, cold overflow memory, live KVM microVM mobility, depth-1 warm-pool child execution, self-certifying `wg_vip` mesh networking, native OCI / `/var/run/docker.sock` / K8s/K3s integration, and credential-isolated proxying.
 
-> **Status:** Specification & Parallel Build Planning (Pass 52 specification refinement — pending Pass 53 convergence audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
+> **Status:** Specification & Parallel Build Planning (Pass 54 specification refinement — pending Pass 55 convergence audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
 
 ---
 
 ## Documentation
 
-- **[Reference Architecture & Novelty Analysis](./docs/architecture.md)** — Seven-layer implementation-agnostic reference architecture, quantitative latency/overhead budgets, security/checkpoint/ledger contracts, packaging modes, and prior-art gap analysis (`sha256: 4fedf45f9663ea56406c00ac14ed3c79a87a997d16629a47e2bd06c020a2544e`).
+- **[Reference Architecture & Novelty Analysis](./docs/architecture.md)** — Seven-layer implementation-agnostic reference architecture, quantitative latency/overhead budgets, security/checkpoint/ledger contracts, packaging modes, and prior-art gap analysis (`sha256: 4095a32ebee35f907149f28e5642345ca3cc309f77f1710fbf40046292504b1d`).
 - **[Implementation Plan & Parallel Build DAG](./docs/implementation-plan.md)** — Dependency-ordered parallel build plan covering `Track 0` contract freeze, Workstreams `W1`–`W9`, Integration Gates `I1`–`I6`, and High-Risk Engineering Spikes `S1`–`S10`.
 - **[Early Research Notes (`docs/research/`)](./docs/research/)** — Initial literature survey and draft prior-art analyses:
   - [Novelty & Prior-Art Gap Analysis (Initial Draft)](./docs/research/novelty-and-prior-art-gap-analysis-draft.md)
@@ -28,7 +28,7 @@ Fabric composes three foundational public repositories alongside net-new standal
 | [`ExaDev/cascade`](https://github.com/ExaDev/cascade) | Erasure-coded CAS storage engine, `backend-local`, `exec`, and the hybrid `FUSE_IO_URING` / split-DAX `leasefs` crate | `W3` |
 | `ExaDev/fabric` *(this repository)* | Core 15-crate Fabric workspace (`fabric-schema`, `fabric-traits`, `conformance-tests`, `fabric-vmm`, `fabric-sched`, `fabric-control`, `fabric-proxy`, `fabric-oci`, `fabric-node`, `fabric-cli`, etc.) | `Track 0`, `W4`–`W9` |
 
-Net-new standalone libraries planned in [the implementation plan](./docs/implementation-plan.md): `overwire` (`W2`), `remexec` (`W4`), `sockbridge` (`W4`), `devlease` (`W5`), and `ocishim` (`W8`).
+Standalone private libraries initialized for Fabric ([the implementation plan](./docs/implementation-plan.md)): [`ExaDev/overwire`](https://github.com/ExaDev/overwire) (`W2`), [`ExaDev/remexec`](https://github.com/ExaDev/remexec) (`W4`), [`ExaDev/sockbridge`](https://github.com/ExaDev/sockbridge) (`W4`), [`ExaDev/devlease`](https://github.com/ExaDev/devlease) (`W5`), and [`ExaDev/ocishim`](https://github.com/ExaDev/ocishim) (`W8`).
 
 ---
 
