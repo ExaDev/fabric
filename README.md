@@ -2,13 +2,13 @@
 
 **Fabric** is a decentralized, OCI-compatible Linux execution fabric designed to span heterogeneous, non-co-located machines (and opportunistically exploit direct Thunderbolt, USB, and LAN links) while keeping each Linux guest kernel and its hot DRAM strictly local. It pools content-addressed erasure-coded storage with Adaptive Write-Delegation Leases, cold overflow memory, live KVM microVM mobility, depth-1 warm-pool child execution, self-certifying `wg_vip` mesh networking, native OCI / `/var/run/docker.sock` / K8s/K3s integration, and credential-isolated proxying.
 
-> **Status:** Specification & Parallel Build Planning (Pass 50 specification refinement (pending Pass 51 convergence audit); tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
+> **Status:** Specification & Parallel Build Planning (Pass 52 specification refinement — pending Pass 53 convergence audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
 
 ---
 
 ## Documentation
 
-- **[Reference Architecture & Novelty Analysis](./docs/architecture.md)** — Seven-layer implementation-agnostic reference architecture, quantitative latency/overhead budgets, security/checkpoint/ledger contracts, packaging modes, and prior-art gap analysis (`sha256: 3a89986537683fe4a4d6d1638fe8db4cdbaeec40ec50a6fb5dade61485dd07fc`).
+- **[Reference Architecture & Novelty Analysis](./docs/architecture.md)** — Seven-layer implementation-agnostic reference architecture, quantitative latency/overhead budgets, security/checkpoint/ledger contracts, packaging modes, and prior-art gap analysis (`sha256: 4fedf45f9663ea56406c00ac14ed3c79a87a997d16629a47e2bd06c020a2544e`).
 - **[Implementation Plan & Parallel Build DAG](./docs/implementation-plan.md)** — Dependency-ordered parallel build plan covering `Track 0` contract freeze, Workstreams `W1`–`W9`, Integration Gates `I1`–`I6`, and High-Risk Engineering Spikes `S1`–`S10`.
 - **[Early Research Notes (`docs/research/`)](./docs/research/)** — Initial literature survey and draft prior-art analyses:
   - [Novelty & Prior-Art Gap Analysis (Initial Draft)](./docs/research/novelty-and-prior-art-gap-analysis-draft.md)
