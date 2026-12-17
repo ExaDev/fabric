@@ -27,4 +27,5 @@ fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-otel = { path = "../fabric-otel" }
 fabric-vmm = { path = "../fabric-vmm" }
 fabric-guest-init = { path = "../fabric-guest-init" }
+fabric-oci = { path = "../fabric-oci" }
 serde_json.workspace = true

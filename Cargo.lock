@@ -207,6 +207,7 @@ dependencies = [
  "fabric-checkpoint",
  "fabric-control",
  "fabric-guest-init",
+ "fabric-oci",
  "fabric-otel",
  "fabric-proxy",
  "fabric-sched",
@@ -401,6 +402,23 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "fabric-oci"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "fabric-checkpoint",
+ "fabric-control",
+ "fabric-schema",
+ "fabric-traits",
+ "minicbor",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

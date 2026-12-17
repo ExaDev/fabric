@@ -8,6 +8,7 @@
 //! consensus clock/entropy stamping using `CLOCK_BOOTTIME` (`BootTime`).
 
 pub mod route_table;
+pub mod stack_release;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -60,6 +61,7 @@ struct QuorumState {
     max_clock_skew_ms: u64,
     clock_override_ms: Option<u64>,
     route_table: route_table::QuorumRouteTable,
+    stack_rollout: stack_release::StackRolloutController,
 }
 
 /// Tier A N-node quorum consensus & attestation verifier (`QuorumStore` + `AttestationVerifier`).
@@ -101,6 +103,7 @@ impl ControlQuorum {
                 max_clock_skew_ms: 5_000,
                 clock_override_ms: None,
                 route_table: route_table::QuorumRouteTable::default(),
+                stack_rollout: stack_release::StackRolloutController::default(),
             }),
         }
     }
@@ -166,6 +169,45 @@ impl ControlQuorum {
             .lock()
             .ok()
             .and_then(|g| g.root_refs.last().cloned())
+    }
+
+    /// Begin an HRW-leased `StackRelease` upgrade guarded by majority quorum and monotonic `release_epoch`.
+    pub fn begin_stack_upgrade(
+        &self,
+        spec: &StackReleaseSpec,
+        candidates: &[HostId],
+        now_boot: BootTime,
+        local_epoch_e_expiry_ms: u64,
+        pre_upgrade_ok: bool,
+    ) -> FabricResult<stack_release::StackRolloutRecord> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let rec = g.stack_rollout.begin_upgrade(
+            spec,
+            candidates,
+            now_boot,
+            local_epoch_e_expiry_ms,
+            pre_upgrade_ok,
+        )?;
+        g.admitted_stacks
+            .insert((spec.stack_id.clone(), spec.release_epoch), rec.topo_order.clone());
+        Ok(rec)
+    }
+
+    /// Produce a forked `StackReleaseSpec` stripping `vault_secret_ref*` and isolating network egress.
+    pub fn fork_stack_release(spec: &StackReleaseSpec, new_stack_id: &str) -> StackReleaseSpec {
+        stack_release::StackRolloutController::fork_stack_release(spec, new_stack_id)
+    }
+
+    /// Inspect latest rollout record for `stack_id`.
+    pub fn query_stack_rollout(&self, stack_id: &str) -> Option<stack_release::StackRolloutRecord> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.stack_rollout.query(stack_id).cloned())
     }
 }
 
