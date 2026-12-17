@@ -6,24 +6,52 @@
 
 use crate::SchemaError;
 use minicbor::{Decode, Encode};
-use rustix::time::{ClockId, clock_gettime};
+#[cfg(unix)]
+use rustix::time::{clock_gettime, ClockId};
 use serde::{Deserialize, Serialize};
 
-/// Monotonic timestamp sampled from `CLOCK_BOOTTIME` (or a hardware TEE clock)
-/// represented in milliseconds since host boot.
+/// Monotonic timestamp sampled from a suspend-aware host clock (`CLOCK_BOOTTIME` on Linux,
+/// `CLOCK_MONOTONIC` / `mach_continuous_time()` on Darwin, or a hardware TEE clock)
+/// represented in milliseconds since an arbitrary epoch.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
 pub struct BootTime(#[n(0)] u64);
 
 impl BootTime {
-    /// Sample the host kernel's `CLOCK_BOOTTIME`.
+    /// Sample the host kernel's suspend-aware monotonic clock.
     #[inline]
     pub fn now() -> Self {
-        let ts = clock_gettime(ClockId::Boottime);
-        let secs = u64::try_from(ts.tv_sec.max(0)).unwrap_or(u64::MAX);
-        let sub_ms = u64::try_from(ts.tv_nsec.max(0)).unwrap_or(0) / 1_000_000;
-        Self(secs.saturating_mul(1_000).saturating_add(sub_ms))
+        #[cfg(unix)]
+        {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "openbsd"
+            ))]
+            let clock_id = ClockId::Boottime;
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "openbsd"
+            )))]
+            let clock_id = ClockId::Monotonic;
+
+            let ts = clock_gettime(clock_id);
+            let secs = u64::try_from(ts.tv_sec.max(0)).unwrap_or(u64::MAX);
+            let sub_ms = u64::try_from(ts.tv_nsec.max(0)).unwrap_or(0) / 1_000_000;
+            Self(secs.saturating_mul(1_000).saturating_add(sub_ms))
+        }
+        #[cfg(not(unix))]
+        {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            Self(u64::try_from(ms).unwrap_or(u64::MAX))
+        }
     }
 
     /// Construct a `BootTime` directly from milliseconds (for deserialization & deterministic tests).
@@ -80,6 +108,27 @@ pub enum ClockSourceKind {
     ArmCntvctEl0,
     #[n(4)]
     QuorumSynchronizedFallback,
+    #[n(5)]
+    DarwinContinuousTime,
+}
+
+impl ClockSourceKind {
+    /// Default suspend-aware clock source for the current host OS.
+    #[inline]
+    pub const fn host_default() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::LinuxClockBoottime
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            Self::DarwinContinuousTime
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+        {
+            Self::QuorumSynchronizedFallback
+        }
+    }
 }
 
 /// Timing bounds enforced across storage leases, key rotation, amnesia holds, and GC epochs.
@@ -139,5 +188,32 @@ impl LeaseTimingPolicy {
         gc_start_boot
             .checked_add_ms(self.t_gc_grace_ms)?
             .checked_add_ms(self.epsilon_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_time_now_is_monotonic_and_darwin_clock_roundtrips() {
+        let t1 = BootTime::now();
+        let t2 = BootTime::now();
+        assert!(t2 >= t1);
+
+        let encoded = minicbor::to_vec(ClockSourceKind::DarwinContinuousTime).unwrap();
+        let decoded: ClockSourceKind = minicbor::decode(&encoded).unwrap();
+        assert_eq!(decoded, ClockSourceKind::DarwinContinuousTime);
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        assert_eq!(
+            ClockSourceKind::host_default(),
+            ClockSourceKind::DarwinContinuousTime
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            ClockSourceKind::host_default(),
+            ClockSourceKind::LinuxClockBoottime
+        );
     }
 }

@@ -14,10 +14,12 @@ fabric-schema-macros = { path = "../fabric-schema-macros" }
 minicbor.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
-rustix.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
