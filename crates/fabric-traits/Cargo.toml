@@ -1,0 +1,16 @@
+[package]
+name = "fabric-traits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-runtime-dependency frozen 17 cross-repository trait contracts for Fabric"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+async-trait.workspace = true
+thiserror.workspace = true
+serde.workspace = true

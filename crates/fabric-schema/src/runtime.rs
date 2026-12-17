@@ -1,0 +1,153 @@
+//! Runtime-neutral execution descriptions (`RuntimeId`, `ArtifactRoot`,
+//! `BootPayloadSpec`, `RuntimeCapabilities`).
+//!
+//! Strictly free of `VmmDriver`, OCI crate types, or FUSE/POSIX kernel structs
+//! so Tier A scheduling/control crates never couple to OCI or KVM internals.
+
+use crate::SchemaError;
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Open runtime identifier (`core.kvm` or `ext.<org>/<name>`). Never a closed enum.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+pub struct RuntimeId(#[n(0)] String);
+
+impl RuntimeId {
+    /// Core KVM microVM runtime identifier.
+    pub const CORE_KVM: &'static str = "core.kvm";
+
+    /// Validate and construct an open runtime identifier (`core.*` or `ext.<org>/<name>`).
+    pub fn new(raw: impl Into<String>) -> Result<Self, SchemaError> {
+        let s = raw.into();
+        if s.starts_with("core.") && s.len() > "core.".len() {
+            return Ok(Self(s));
+        }
+        if let Some(rest) = s.strip_prefix("ext.") {
+            if let Some((org, name)) = rest.split_once('/') {
+                if !org.is_empty() && !name.is_empty() {
+                    return Ok(Self(s));
+                }
+            }
+        }
+        Err(SchemaError::InvalidRuntimeId(s))
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How state artifacts are exposed to an execution runtime.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode)]
+pub enum StatePresenterKind {
+    #[n(0)]
+    CasDirect,
+    #[n(1)]
+    VmAttach,
+    #[n(2)]
+    PosixFuse,
+    #[n(3)]
+    Custom(#[n(0)] String),
+}
+
+/// How `fabric-sched` / `fabric-proxy` observe runtime liveness and idle transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum LivenessAndIdleSource {
+    /// Driven externally from network flow + proxy socket/stream timers (e.g. Unikraft / Level 0).
+    #[n(0)]
+    HostFlowAndProxy,
+    /// Driven by guest-side eBPF socket/exec hooks (`remexec`/`sockbridge`, e.g. `core.kvm` Level 2).
+    #[n(1)]
+    GuestSocketEbpf,
+    /// Explicitly pushed over `/run/fabric/runtimes/*.sock` by an out-of-tree plugin.
+    #[n(2)]
+    RuntimeReported,
+}
+
+/// Attestation mechanism expected by `AttestationVerifier` for a runtime/workload.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+pub enum AttestationProfile {
+    #[n(0)]
+    HardwareTeeQuote {
+        #[n(1)]
+        tee_kind: String,
+    },
+    #[n(1)]
+    SignedArtifactOnly,
+    #[n(2)]
+    SignedWorkerQuote,
+    #[n(3)]
+    LocalUnattested,
+}
+
+/// Open media type identifier (`application/vnd.*`) decoupling CAS artifacts from OCI.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+pub struct MediaType(#[n(0)] pub String);
+
+impl MediaType {
+    pub const UNIKRAFT_KERNEL_ELF: &'static str = "application/vnd.unikraft.kernel+elf";
+    pub const OCI_IMAGE_MANIFEST: &'static str = "application/vnd.oci.image.manifest.v1+json";
+    pub const RAW_CAS_DIR: &'static str = "application/vnd.fabric.cas.tree+cbor";
+}
+
+/// Declarative boot payload for Level 0–2 kernels / unikernels (Unikraft, Linux, etc.)
+/// so adding a new unikernel flavor requires zero repo/code changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct BootPayloadSpec {
+    #[n(1)]
+    pub payload_kind: String,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub kernel_digest: [u8; 32],
+    #[n(3)]
+    pub initrd_digest: Option<[u8; 32]>,
+    #[n(4)]
+    pub cmdline: Vec<String>,
+    #[n(5)]
+    pub extra: BTreeMap<String, Vec<u8>>,
+}
+
+/// Content-addressed artifact descriptor handed cleanly between Tier A, Tier B, and Tier C.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct ArtifactRoot {
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub root_hash: [u8; 32],
+    #[n(2)]
+    pub media_type: MediaType,
+    #[n(3)]
+    pub size_bytes: u64,
+    #[cbor(n(4), with = "minicbor::bytes")]
+    pub manifest_cbor: Vec<u8>,
+    #[n(5)]
+    pub boot_payload: Option<BootPayloadSpec>,
+    #[n(6)]
+    pub extra: BTreeMap<String, Vec<u8>>,
+}
+
+/// Capabilities reported by any `ExecutionRuntime` (`core.kvm` or `ext.<org>/*` plugin).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct RuntimeCapabilities {
+    #[n(1)]
+    pub runtime_id: RuntimeId,
+    #[n(2)]
+    pub supported_media_types: Vec<MediaType>,
+    #[n(3)]
+    pub state_presenters: Vec<StatePresenterKind>,
+    #[n(4)]
+    pub liveness_and_idle_source: LivenessAndIdleSource,
+    #[n(5)]
+    pub attestation_profile: AttestationProfile,
+    #[n(6)]
+    pub max_concurrent_claims: u32,
+    #[n(7)]
+    pub extra: BTreeMap<String, Vec<u8>>,
+}

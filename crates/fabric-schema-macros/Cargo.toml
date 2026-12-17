@@ -1,0 +1,18 @@
+[package]
+name = "fabric-schema-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Compile-time proc-macro registry emitting OTel metric/exemplar descriptors for fabric-schema"
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+syn.workspace = true
+quote.workspace = true
+proc-macro2.workspace = true

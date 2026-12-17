@@ -1,0 +1,141 @@
+{
+  "descriptor_count": 19,
+  "descriptors": [
+    {
+      "field_name": "cpu_free_millis",
+      "metric_name": "core.compute.cpu_free_millis",
+      "unit": "milli_cores",
+      "delta_publish": 100.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "cpu_psi_some_avg10",
+      "metric_name": "core.compute.cpu_psi_some_avg10",
+      "unit": "ratio",
+      "delta_publish": 0.02,
+      "exemplar_attribute": "fabric.workload_id"
+    },
+    {
+      "field_name": "free_bytes",
+      "metric_name": "core.memory.free_bytes",
+      "unit": "By",
+      "delta_publish": 67108864.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "mem_psi_some_avg10",
+      "metric_name": "core.memory.psi_some_avg10",
+      "unit": "ratio",
+      "delta_publish": 0.02,
+      "exemplar_attribute": "fabric.workload_id"
+    },
+    {
+      "field_name": "hugepages_2m_free",
+      "metric_name": "core.memory.hugepages_2m_free",
+      "unit": "1",
+      "delta_publish": 4.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "rand_iops",
+      "metric_name": "core.storage.pool.rand_iops",
+      "unit": "iops",
+      "delta_publish": 1000.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "seq_bw_bytes_sec",
+      "metric_name": "core.storage.pool.seq_bw_bytes_sec",
+      "unit": "By/s",
+      "delta_publish": 52428800.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "staging_space_bytes",
+      "metric_name": "core.storage.pool.staging_space_bytes",
+      "unit": "By",
+      "delta_publish": 134217728.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "tx_pps",
+      "metric_name": "core.net.adapter.tx_pps",
+      "unit": "pkt/s",
+      "delta_publish": 5000.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "ring_drops",
+      "metric_name": "core.net.adapter.ring_drops",
+      "unit": "pkt",
+      "delta_publish": 1.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "vram_bytes",
+      "metric_name": "core.device.vram_bytes",
+      "unit": "By",
+      "delta_publish": 268435456.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "sriov_slices",
+      "metric_name": "core.device.sriov_slices",
+      "unit": "1",
+      "delta_publish": 1.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "bw_up_bps",
+      "metric_name": "core.net.link.bw_up_bps",
+      "unit": "bit/s",
+      "delta_publish": 10000000.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "bw_down_bps",
+      "metric_name": "core.net.link.bw_down_bps",
+      "unit": "bit/s",
+      "delta_publish": 10000000.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "p95_rtt_ms",
+      "metric_name": "core.net.link.p95_rtt_ms",
+      "unit": "ms",
+      "delta_publish": 1.5,
+      "exemplar_attribute": "fabric.stream_id"
+    },
+    {
+      "field_name": "bufferbloat_ms",
+      "metric_name": "core.net.link.bufferbloat_ms",
+      "unit": "ms",
+      "delta_publish": 2.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "remote_wan_flow_bytes",
+      "metric_name": "core.net.link.remote_wan_flow_bytes",
+      "unit": "By",
+      "delta_publish": 1048576.0,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "shared_uplink_utilization",
+      "metric_name": "core.net.wan.shared_uplink_utilization",
+      "unit": "ratio",
+      "delta_publish": 0.05,
+      "exemplar_attribute": null
+    },
+    {
+      "field_name": "remaining_quota_bytes",
+      "metric_name": "core.net.wan.remaining_quota_bytes",
+      "unit": "By",
+      "delta_publish": 1073741824.0,
+      "exemplar_attribute": null
+    }
+  ],
+  "deadband_0_05_skip_delta_0_02": true,
+  "deadband_0_05_emit_delta_0_06": true,
+  "traceparent": "00-dededededededededededededededede-adadadadadadadad-01"
+}

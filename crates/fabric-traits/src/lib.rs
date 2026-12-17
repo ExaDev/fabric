@@ -1,0 +1,527 @@
+#![forbid(unsafe_code)]
+//! Frozen 17 cross-repository trait contracts (`fabric-traits`).
+//!
+//! Tier A crates (`fabric-schema`, `fabric-sched`, `fabric-control`, `fabric-checkpoint`)
+//! may consume Tier A traits cleanly without depending on Tier B/C implementation crates.
+//! KVM-specific driver methods are isolated inside `kvm_internal::VmmDriver` and must
+//! NEVER be imported by Tier A crates or OCI layers.
+
+use async_trait::async_trait;
+use fabric_schema::clock::{BootTime, ClockSourceKind};
+use fabric_schema::cose::{
+    BalanceCheckpoint, CoseSign1Envelope, CoseSignEnvelope, StorageSettlementReceipt, UsageReceipt,
+};
+use fabric_schema::identity::{EndpointRecord, EntityId, FabricId, HostId, MemberId};
+use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
+use fabric_schema::otel::{OtelSignalKind, W3cTraceContext};
+use fabric_schema::resources::{DeviceMetrics, EdgeLinkMetrics};
+use fabric_schema::runtime::{
+    ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
+    StatePresenterKind,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use thiserror::Error;
+
+/// Unified cross-repository error returned across all 17 Fabric trait boundaries.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum FabricError {
+    #[error("schema error: {0}")]
+    Schema(#[from] fabric_schema::SchemaError),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("already exists / collision: {0}")]
+    AlreadyExists(String),
+    #[error("permission or capability denied: {0}")]
+    Denied(String),
+    #[error("fencing stale (have {have:?}, incoming {incoming:?})")]
+    StaleFence {
+        have: FencingToken,
+        incoming: FencingToken,
+    },
+    #[error("invalid state transition: {0}")]
+    InvalidState(String),
+    #[error("address in use / sentinel bind rejected (-EADDRINUSE): {0}")]
+    AddrInUse(String),
+    #[error("pointer ioctl unsupported remotely; migrate node-bound: {0}")]
+    PointerIoctlFallback(String),
+    #[error("cross-device rename unsupported (-EXDEV): {0}")]
+    CrossDevice(String),
+    #[error("anti-affinity / node-bound hold prevents transition: {0}")]
+    HeldNodeBound(String),
+    #[error("transport / IO error: {0}")]
+    Transport(String),
+    #[error("unsupported operation for runtime: {0}")]
+    Unsupported(String),
+}
+
+pub type FabricResult<T> = Result<T, FabricError>;
+
+// ---------------------------------------------------------------------------
+// Supporting Contract Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum QosClass {
+    P0UrgentControl,
+    P1InteractiveRpc,
+    P2ForegroundStream,
+    P3Replication,
+    P4TelemetryBatch,
+    P5BackgroundScrub,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamHandle {
+    pub stream_id: [u8; 16],
+    pub peer_id: HostId,
+    pub domain_id: String,
+    pub qos_class: QosClass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransportEvent {
+    StreamOpened {
+        stream: StreamHandle,
+        trace: W3cTraceContext,
+    },
+    StreamData {
+        stream_id: [u8; 16],
+        seq: u64,
+        payload: Vec<u8>,
+    },
+    RelayPromoted {
+        peer_id: HostId,
+        relay_id: HostId,
+    },
+    PeerDisconnected {
+        peer_id: HostId,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderlayPath {
+    pub underlay_id: String,
+    pub interface_name: String,
+    pub kind: String,
+    pub local_addr: IpAddr,
+    pub mtu: u16,
+    pub p2p_direct: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyInference {
+    pub inferred_site: String,
+    pub inferred_asn: Option<u32>,
+    pub shared_domain_id: Option<String>,
+    pub observed_prefix_56: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkEventKind {
+    Up,
+    Down,
+    DegradedEcn,
+    PmtuChanged(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkEvent {
+    pub underlay_id: String,
+    pub kind: LinkEventKind,
+    pub observed_at_boot: BootTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PskProposal {
+    pub peer_id: HostId,
+    pub boot_nonce: [u8; 16],
+    pub psk_epoch: u64,
+    pub initiator_host_id: HostId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtentCommitResult {
+    pub applied_fence: FencingToken,
+    pub new_cas_root: Digest32,
+    pub active_rolled_c1_signed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub merged_files: u64,
+    pub conflicts_resolved: u64,
+    pub new_cas_root: Digest32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentedState {
+    pub presenter_kind: StatePresenterKind,
+    pub mount_or_fd_hint: String,
+    pub passed_fds_count: u32,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecSpec {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub pty: bool,
+    pub memoize_hermetic: bool,
+    pub trace: Option<W3cTraceContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecProcessHandle {
+    pub exec_id: [u8; 16],
+    pub remote_host_id: HostId,
+    pub cutthrough_upgraded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoopbackScope {
+    Isolated,
+    MeshShared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndpointTuple {
+    Ip {
+        ip: IpAddr,
+        port: u16,
+        protocol: String,
+        v6only: bool,
+    },
+    Unix {
+        sun_path: String,
+        abstract_ns: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerState {
+    pub entity_id: EntityId,
+    pub endpoint: EndpointTuple,
+    pub listen_refcount: u32,
+    pub is_registered_listener: bool,
+    pub loopback_scope: LoopbackScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAttachment {
+    pub device_id: String,
+    pub synthetic_sys_path: String,
+    pub dev_node_path: String,
+    pub arbiter_epoch: u64,
+    pub topology_seq: u64,
+    pub node_bound: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdoptionPosture {
+    ReadOnlySnapshot,
+    StrictLockstep,
+    ReconcileEager,
+    ReconcileLazy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreemptReason {
+    OwnerInputActivity,
+    BatteryOrThermalBudget,
+    ExplicitYield,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeClaimSpec {
+    pub session_id: [u8; 16],
+    pub entity_id: EntityId,
+    pub runtime_id: RuntimeId,
+    pub artifact_root: ArtifactRoot,
+    pub presenter_kind: StatePresenterKind,
+    pub liveness_source: LivenessAndIdleSource,
+    pub attestation_profile: AttestationProfile,
+    pub vcpus: u32,
+    pub memory_bytes: u64,
+    pub extra: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeHandle {
+    pub session_id: [u8; 16],
+    pub runtime_id: RuntimeId,
+    pub host_id: HostId,
+    pub wg_vip: Ipv6Addr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointHandle {
+    pub checkpoint_id: [u8; 16],
+    pub cas_root: Digest32,
+    pub taken_at_boot: BootTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuorumClockStamp {
+    pub clock_source: ClockSourceKind,
+    pub timestamp_boot: BootTime,
+    pub entropy_seed: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryStatus {
+    pub recovered_shares: u32,
+    pub required_shares: u32,
+    pub new_ownership_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtelRingRecord {
+    pub signal: OtelSignalKind,
+    pub timestamp_boot: BootTime,
+    pub trace_id: Option<[u8; 16]>,
+    pub payload_cbor: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// The 17 Frozen Cross-Repository Traits
+// ---------------------------------------------------------------------------
+
+/// Trait #1 (`wire-mesh-tokio` / `wire-mesh-kernel` -> `overwire`, `fabric-control`, `fabric-proxy`, `cascade`).
+#[async_trait]
+pub trait MeshTransport: Send + Sync {
+    async fn open_stream(
+        &self,
+        peer: HostId,
+        domain_id: &str,
+        qos_class: QosClass,
+        cap_token: &CoseSign1Envelope,
+        trace: W3cTraceContext,
+    ) -> FabricResult<StreamHandle>;
+
+    async fn resume_stream(
+        &self,
+        stream_id: [u8; 16],
+        resume_mac: &[u8; 32],
+        ack_seq: u64,
+    ) -> FabricResult<StreamHandle>;
+
+    async fn send_control(&self, peer: HostId, opcode: u8, payload: Vec<u8>) -> FabricResult<()>;
+
+    async fn poll_events(&self) -> FabricResult<Vec<TransportEvent>>;
+
+    async fn promote_emergency_relay(&self, peer: HostId, relay: HostId) -> FabricResult<()>;
+}
+
+/// Trait #2 (`linkd-core` -> `overwire`, `fabric-sched`, `cascade`).
+#[async_trait]
+pub trait UnderlayDiscovery: Send + Sync {
+    async fn discover_underlays(&self, host_id: HostId) -> FabricResult<Vec<UnderlayPath>>;
+    async fn measure_edge_metrics(
+        &self,
+        src: HostId,
+        dst: HostId,
+    ) -> FabricResult<EdgeLinkMetrics>;
+    async fn subscribe_link_events(&self) -> FabricResult<Vec<LinkEvent>>;
+    async fn infer_topology_domains(&self, host_id: HostId) -> FabricResult<TopologyInference>;
+}
+
+/// Trait #3 (`overwire` -> `fabric-proxy`, `fabric-sched`, `sockbridge`, `fabric-control`).
+#[async_trait]
+pub trait WgVipController: Send + Sync {
+    fn derive_ula_ip(&self, fabric_id: FabricId, host_id: HostId, underlay_id: &str) -> Ipv6Addr;
+    fn allocate_vip(&self, fabric_id: FabricId, entity_id: EntityId) -> Ipv6Addr;
+    async fn bind_vip(&self, record: EndpointRecord) -> FabricResult<()>;
+    async fn handoff_vip(&self, entity_id: EntityId, dst_host: HostId, epoch: u64) -> FabricResult<()>;
+    async fn notify_vip_moved(&self, entity_id: EntityId, dst_wg_vip: Ipv6Addr) -> FabricResult<()>;
+    async fn hrw_wake_dormant(&self, entity_id: EntityId) -> FabricResult<HostId>;
+    async fn propose_psk(&self, proposal: PskProposal) -> FabricResult<()>;
+    async fn ack_psk(&self, peer_id: HostId, boot_nonce: [u8; 16], psk_epoch: u64) -> FabricResult<()>;
+    async fn set_cidr_route(&self, cidr_v4: Ipv4Addr, prefix_len: u8, via_host: HostId) -> FabricResult<()>;
+}
+
+/// Trait #4 (`cascade` engine+leasefs -> `StatePresenter`, `fabric-checkpoint`, `fabric-adopt`).
+/// Strictly Tier A: contains ZERO FUSE/POSIX or OCI types.
+#[async_trait]
+pub trait CasLeaseStore: Send + Sync {
+    async fn fetch_range(&self, cas_root: Digest32, offset: u64, len: u64) -> FabricResult<Vec<u8>>;
+    async fn commit_extents_fenced(
+        &self,
+        lease: &LeaseRecord,
+        writes: &[(u64, Vec<u8>)],
+    ) -> FabricResult<ExtentCommitResult>;
+    async fn advance_fence(&self, lease_id: [u8; 16], next: FencingToken) -> FabricResult<FencingToken>;
+    async fn snapshot_cow(&self, source_root: Digest32) -> FabricResult<Digest32>;
+    async fn reconcile_merkle(
+        &self,
+        base_root: Digest32,
+        overlay_root: Digest32,
+        include_globs: &[String],
+        exclude_globs: &[String],
+    ) -> FabricResult<ReconcileReport>;
+    async fn pin_cas_pack(&self, root: &ArtifactRoot, ttl_ms: u64) -> FabricResult<Digest32>;
+}
+
+/// Trait #5 (`presenter-{cas-direct,vm-attach,fuse}` -> `ExecutionRuntime`, `fabric-adopt`).
+#[async_trait]
+pub trait StatePresenter: Send + Sync {
+    fn presenter_kind(&self) -> StatePresenterKind;
+    async fn present(
+        &self,
+        artifact: &ArtifactRoot,
+        mode: StatePresenterKind,
+        read_only: bool,
+    ) -> FabricResult<PresentedState>;
+    async fn quiesce_mount(&self, session_id: [u8; 16]) -> FabricResult<()>;
+}
+
+/// Trait #6 (`fabric-vmm` Level 2 -> `remexec`).
+#[async_trait]
+pub trait RemoteRunner: Send + Sync {
+    async fn spawn(&self, session_id: [u8; 16], spec: ExecSpec) -> FabricResult<ExecProcessHandle>;
+    async fn signal_pgroup(&self, exec_id: [u8; 16], sig: i32) -> FabricResult<()>;
+    async fn resize_pty(&self, exec_id: [u8; 16], rows: u16, cols: u16) -> FabricResult<()>;
+    async fn wait(&self, exec_id: [u8; 16]) -> FabricResult<i32>;
+    async fn upgrade_pipefs_cutthrough(&self, exec_id: [u8; 16], pid: u32) -> FabricResult<bool>;
+    async fn lookup_hermetic_memoize(&self, cache_key: Digest32) -> FabricResult<Option<Digest32>>;
+}
+
+/// Trait #7 (`fabric-control` / `overwire` -> `sockbridge`).
+#[async_trait]
+pub trait RouteTableSync: Send + Sync {
+    async fn publish_bind(
+        &self,
+        entity_id: EntityId,
+        tuple: EndpointTuple,
+        port_zero: bool,
+    ) -> FabricResult<EndpointTuple>;
+    async fn set_listen_refcount(&self, state: ListenerState) -> FabricResult<()>;
+    async fn query_endpoint(&self, entity_id: EntityId) -> FabricResult<Vec<ListenerState>>;
+    async fn invalidate_rejected(&self, entity_id: EntityId, endpoint: EndpointTuple) -> FabricResult<()>;
+}
+
+/// Trait #8 (`devlease` -> `fabric-node`, `fabric-vmm`).
+#[async_trait]
+pub trait RemoteDeviceTransport: Send + Sync {
+    async fn enumerate(&self) -> FabricResult<Vec<DeviceMetrics>>;
+    async fn open_stub(&self, device_id: &str, arbiter_epoch: u64) -> FabricResult<DeviceAttachment>;
+    async fn attach_remote(&self, session_id: [u8; 16], attachment: &DeviceAttachment) -> FabricResult<()>;
+    async fn reject_pointer_ioctl_to_node_bound(&self, device_id: &str, ioctl_nr: u64) -> FabricResult<()>;
+    async fn checkpoint_device_state(&self, device_id: &str) -> FabricResult<Digest32>;
+    async fn detach(&self, session_id: [u8; 16], device_id: &str) -> FabricResult<()>;
+}
+
+/// Trait #9 (`fabric-vmm`, `fabric-node` -> `devlease`).
+#[async_trait]
+pub trait NodeBoundHandler: Send + Sync {
+    async fn evacuate_to_host(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()>;
+    async fn vfio_hotplug(&self, session_id: [u8; 16], pci_bdf: &str, attach: bool) -> FabricResult<()>;
+    async fn emit_resource_yield(&self, device_id: &str, target_state: &str) -> FabricResult<()>;
+    async fn block_dormant_if_held(&self, session_id: [u8; 16]) -> FabricResult<bool>;
+}
+
+/// Trait #10 (`fabric-adopt` / `cascade::backend-local` -> `fabric-node`, `presenter-fuse`, `sockbridge`).
+#[async_trait]
+pub trait HostAdoptionBridge: Send + Sync {
+    async fn adopt_path(&self, host_path: &str, posture: AdoptionPosture) -> FabricResult<Digest32>;
+    async fn watch_external_mutations(&self, host_path: &str) -> FabricResult<Vec<String>>;
+    async fn mount_io_uring_lockstep(&self, host_path: &str, mount_point: &str) -> FabricResult<()>;
+    async fn project_host_socket(&self, host_sock: &str, guest_sock: &str) -> FabricResult<()>;
+    async fn bridge_non_linux_accel(&self, endpoint: &str) -> FabricResult<RuntimeCapabilities>;
+    async fn poll_owner_preempt_signals(&self) -> FabricResult<Option<PreemptReason>>;
+}
+
+/// Trait #11 (`fabric-vmm` & `/run/fabric/runtimes/*.sock` plugins -> `fabric-sched`, `fabric-checkpoint`, `fabric-proxy`).
+#[async_trait]
+pub trait ExecutionRuntime: Send + Sync {
+    fn capabilities(&self) -> &RuntimeCapabilities;
+    async fn claim(&self, spec: RuntimeClaimSpec) -> FabricResult<RuntimeHandle>;
+    async fn resize(&self, handle: &RuntimeHandle, vcpus: u32, memory_bytes: u64) -> FabricResult<()>;
+    async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle>;
+    async fn quiesce(&self, handle: &RuntimeHandle) -> FabricResult<()>;
+}
+
+/// Trait #12 (Tier B KVM internal — isolated inside `kvm_internal` away from Tier A).
+pub mod kvm_internal {
+    use super::*;
+
+    /// Internal VMM driver backend (`cloud-hypervisor`, `qemu`, `firecracker` `n-2` ABI).
+    #[async_trait]
+    pub trait VmmDriver: Send + Sync {
+        async fn claim_warm_vm(&self, vcpus: u32, mem_bytes: u64) -> FabricResult<[u8; 16]>;
+        async fn attach_vm_payload(&self, vm_id: [u8; 16], artifact: &ArtifactRoot) -> FabricResult<()>;
+        async fn attach_dax_pack(&self, vm_id: [u8; 16], pack_root: Digest32) -> FabricResult<()>;
+        async fn map_private_cow(&self, vm_id: [u8; 16], cow_root: Digest32) -> FabricResult<()>;
+        async fn resize_virtio_mem(&self, vm_id: [u8; 16], plugged_bytes: u64) -> FabricResult<()>;
+        async fn set_vcpu_acpi_psci(&self, vm_id: [u8; 16], enabled_vcpus: u32) -> FabricResult<()>;
+        async fn attach_display(&self, vm_id: [u8; 16], waypipe_socket: &str) -> FabricResult<()>;
+        async fn rotate_non_cvm_clock_vsock(&self, vm_id: [u8; 16], boot_time: BootTime) -> FabricResult<()>;
+        async fn multifd_precopy(&self, vm_id: [u8; 16], dst_host: HostId) -> FabricResult<()>;
+        async fn quiesce(&self, vm_id: [u8; 16]) -> FabricResult<()>;
+    }
+}
+
+/// Trait #13 (Tier C `fabric-oci` -> `ocishim` shim-v2, csi, cni, vk).
+#[async_trait]
+pub trait ContainerRuntime: Send + Sync {
+    async fn resolve_oci(&self, image_ref: &str) -> FabricResult<ArtifactRoot>;
+    async fn import_oci_stack_bundle(&self, bundle_ref: &str) -> FabricResult<StackReleaseSpec>;
+    async fn create_pod_microvm(&self, pod_id: &str, root: &ArtifactRoot) -> FabricResult<RuntimeHandle>;
+    async fn update_pod_secrets(&self, pod_id: &str, secrets: BTreeMap<String, Vec<u8>>) -> FabricResult<()>;
+    async fn commit_merkle(&self, pod_id: &str) -> FabricResult<Digest32>;
+    async fn exec(&self, pod_id: &str, spec: ExecSpec) -> FabricResult<ExecProcessHandle>;
+    async fn attach_bind_mount(&self, pod_id: &str, src: &str, dst: &str) -> FabricResult<()>;
+    async fn publish_port(&self, pod_id: &str, port: u16, scope: LoopbackScope) -> FabricResult<()>;
+}
+
+/// Trait #14 (Tier A `fabric-control` -> `fabric-proxy`, `fabric-ledger`, `ExecutionRuntime`).
+#[async_trait]
+pub trait AttestationVerifier: Send + Sync {
+    async fn verify_profile(&self, profile: &AttestationProfile) -> FabricResult<bool>;
+    async fn issue_attestation_nonce(&self, host_id: HostId) -> FabricResult<[u8; 32]>;
+    async fn verify_boot_quote(&self, quote_cbor: &[u8], nonce: &[u8; 32]) -> FabricResult<bool>;
+    async fn verify_device_spdm(&self, spdm_transcript: &[u8]) -> FabricResult<bool>;
+    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8]) -> FabricResult<Vec<u8>>;
+    async fn issue_quorum_clock_and_entropy(&self) -> FabricResult<QuorumClockStamp>;
+}
+
+/// Trait #15 (Tier A `fabric-control` -> `fabric-checkpoint`, `fabric-ledger`, `fabric-sched`).
+#[async_trait]
+pub trait QuorumStore: Send + Sync {
+    async fn admit_stack_release(&self, spec: &StackReleaseSpec) -> FabricResult<Vec<String>>;
+    async fn append_root_ref(&self, record: RootRefRecord) -> FabricResult<u64>;
+    async fn pin_stack_release(&self, stack_id: &str, epoch: u64) -> FabricResult<()>;
+    async fn pin_template_checkpoint(&self, template_id: &str, root: Digest32) -> FabricResult<()>;
+    async fn advance_ownership_epoch(&self, member_id: MemberId, new_epoch: u64) -> FabricResult<()>;
+    async fn verify_0rtt_proof(&self, cap_chain: &[CoseSign1Envelope]) -> FabricResult<bool>;
+    async fn break_glass_recover(
+        &self,
+        t_recovery: u32,
+        gen: u64,
+    ) -> FabricResult<RecoveryStatus>;
+}
+
+/// Trait #16 (Tier A `fabric-ledger` -> `fabric-sched`, `fabric-proxy`, `fabric-node`).
+#[async_trait]
+pub trait UsageLedger: Send + Sync {
+    async fn record_window_receipt(&self, receipt: UsageReceipt) -> FabricResult<()>;
+    async fn counter_sign_receipt(&self, receipt: &UsageReceipt) -> FabricResult<CoseSignEnvelope>;
+    async fn commit_balance_checkpoint(&self, checkpoint: BalanceCheckpoint) -> FabricResult<()>;
+    async fn settle_storage_byte_hours(&self, settlement: StorageSettlementReceipt) -> FabricResult<()>;
+    async fn query_balance(&self, a: HostId, b: HostId) -> FabricResult<i64>;
+    async fn check_bilateral_and_debit_caps(&self, a: HostId, b: HostId, delta: i64) -> FabricResult<bool>;
+}
+
+/// Trait #17 (Tier A `fabric-otel` -> `fabric-cli`, `fabric-node`).
+#[async_trait]
+pub trait ExplainQuerySource: Send + Sync {
+    async fn query_trace_fanout(&self, trace_id: [u8; 16]) -> FabricResult<Vec<OtelRingRecord>>;
+    async fn append_ring_record(&self, record: OtelRingRecord) -> FabricResult<()>;
+    async fn export_batch_qos_p4(&self, max_records: usize) -> FabricResult<usize>;
+    async fn ingest_guest_otlp(&self, signal: OtelSignalKind, payload: Vec<u8>) -> FabricResult<()>;
+}

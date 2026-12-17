@@ -1,0 +1,23 @@
+[package]
+name = "conformance-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Golden vector round-trip tests and 17-trait contract verification suite for Fabric"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+fabric-traits = { path = "../fabric-traits" }
+async-trait.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+minicbor.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

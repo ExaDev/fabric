@@ -1,0 +1,23 @@
+[package]
+name = "fabric-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tier A compiled schema, identity, lease/RootRef, minicbor/COSE, and OTel descriptors for Fabric"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema-macros = { path = "../fabric-schema-macros" }
+minicbor.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+rustix.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

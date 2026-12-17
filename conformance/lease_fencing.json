@@ -1,0 +1,18 @@
+{
+  "default_policy": {
+    "t_max_ms": 15000,
+    "t_roll_max_ms": 5000,
+    "t_gc_grace_ms": 60000,
+    "epsilon_ms": 500
+  },
+  "low_fence": {
+    "persisted_gen": 4,
+    "seq": 10
+  },
+  "high_fence": {
+    "persisted_gen": 5,
+    "seq": 0
+  },
+  "lease_cbor_hex": "aa01503333333333333333333333333333333302820180038158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c040c0519271006a20104020a07811913880881193a9809193a980aa0",
+  "root_ref_cbor_hex": "ab0150444444444444444444444444444444440258205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0314041305120615078158201b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b080309f50af50b81195208"
+}

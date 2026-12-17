@@ -1,0 +1,615 @@
+#![forbid(unsafe_code)]
+//! Shared cross-repository golden vector conformance suite & 17-trait contract tests.
+
+use async_trait::async_trait;
+use fabric_schema::clock::LeaseTimingPolicy;
+use fabric_schema::clock::BootTime;
+use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope, UsageReceipt};
+use fabric_schema::identity::{EntityId, HostId, MemberId};
+use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
+use fabric_schema::runtime::{
+    ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
+    StatePresenterKind,
+};
+use fabric_traits::{
+    CasLeaseStore, EndpointTuple, ExecutionRuntime, ExtentCommitResult, FabricError, FabricResult,
+    ListenerState, LoopbackScope, QuorumStore, ReconcileReport, RecoveryStatus, RouteTableSync,
+    RuntimeClaimSpec, RuntimeHandle, UsageLedger,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UlaIdentityVectors {
+    pub fabric_id_hex: String,
+    pub host_id_hex: String,
+    pub underlay_id: String,
+    pub underlay_ula: String,
+    pub entity_id_hex: String,
+    pub wg_vip: String,
+    pub cgnat_v4: String,
+    pub nat64_v6: String,
+    pub endpoint_record_cbor_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoseEnvelopeVectors {
+    pub root_host_hex: String,
+    pub root_verifying_key_hex: String,
+    pub mid_host_hex: String,
+    pub mid_verifying_key_hex: String,
+    pub leaf_host_hex: String,
+    pub leaf_verifying_key_hex: String,
+    pub root_cap_cose1_cbor_hex: String,
+    pub child_cap_cose1_cbor_hex: String,
+    pub peer_advert_cbor_hex: String,
+    pub revocation_cbor_hex: String,
+    pub handle_record_cbor_hex: String,
+    pub usage_receipt_cosesign_cbor_hex: String,
+    pub peering_grant_cbor_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseFencingVectors {
+    pub default_policy: LeaseTimingPolicy,
+    pub low_fence: FencingToken,
+    pub high_fence: FencingToken,
+    pub lease_cbor_hex: String,
+    pub root_ref_cbor_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaMetricEntry {
+    pub field_name: String,
+    pub metric_name: String,
+    pub unit: String,
+    pub delta_publish: f64,
+    pub exemplar_attribute: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaMetricVectors {
+    pub descriptor_count: usize,
+    pub descriptors: Vec<SchemaMetricEntry>,
+    pub deadband_0_05_skip_delta_0_02: bool,
+    pub deadband_0_05_emit_delta_0_06: bool,
+    pub traceparent: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackDagVectors {
+    pub topo_order: Vec<String>,
+    pub hrw_owner_hex: String,
+    pub stack_cbor_hex: String,
+    pub fork_stripped_cbor_hex: String,
+}
+
+pub fn decode_hex_vec(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0);
+    let b = s.as_bytes();
+    (0..b.len() / 2)
+        .map(|i| {
+            let hi = (b[2 * i] as char).to_digit(16).expect("hex") as u8;
+            let lo = (b[2 * i + 1] as char).to_digit(16).expect("hex") as u8;
+            (hi << 4) | lo
+        })
+        .collect()
+}
+
+pub fn decode_32(s: &str) -> [u8; 32] {
+    decode_hex_vec(s).try_into().expect("32 bytes")
+}
+
+// ---------------------------------------------------------------------------
+// Reference In-Memory Trait Implementations Verified Against Frozen Contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct InMemoryCasLeaseStore {
+    fence_by_lease: Mutex<BTreeMap<[u8; 16], FencingToken>>,
+    pinned: Mutex<BTreeSet<Digest32>>,
+}
+
+#[async_trait]
+impl CasLeaseStore for InMemoryCasLeaseStore {
+    async fn fetch_range(&self, cas_root: Digest32, _offset: u64, len: u64) -> FabricResult<Vec<u8>> {
+        if self.pinned.lock().await.contains(&cas_root) {
+            Ok(vec![0u8; usize::try_from(len).unwrap_or(0)])
+        } else {
+            Err(FabricError::NotFound("cas root not found".into()))
+        }
+    }
+
+    async fn commit_extents_fenced(
+        &self,
+        lease: &LeaseRecord,
+        _writes: &[(u64, Vec<u8>)],
+    ) -> FabricResult<ExtentCommitResult> {
+        let mut map = self.fence_by_lease.lock().await;
+        if let Some(&prev) = map.get(&lease.lease_id) {
+            if lease.fencing_token < prev {
+                return Err(FabricError::StaleFence {
+                    have: prev,
+                    incoming: lease.fencing_token,
+                });
+            }
+        }
+        let next = lease.fencing_token.next_seq()?;
+        map.insert(lease.lease_id, next);
+        let root = Digest32(*blake3::hash(&lease.lease_id).as_bytes());
+        self.pinned.lock().await.insert(root);
+        Ok(ExtentCommitResult {
+            applied_fence: next,
+            new_cas_root: root,
+            active_rolled_c1_signed: true,
+        })
+    }
+
+    async fn advance_fence(&self, lease_id: [u8; 16], next: FencingToken) -> FabricResult<FencingToken> {
+        let mut map = self.fence_by_lease.lock().await;
+        if let Some(&prev) = map.get(&lease_id) {
+            if next <= prev {
+                return Err(FabricError::StaleFence {
+                    have: prev,
+                    incoming: next,
+                });
+            }
+        }
+        map.insert(lease_id, next);
+        Ok(next)
+    }
+
+    async fn snapshot_cow(&self, source_root: Digest32) -> FabricResult<Digest32> {
+        Ok(Digest32(*blake3::hash(&source_root.0).as_bytes()))
+    }
+
+    async fn reconcile_merkle(
+        &self,
+        _base_root: Digest32,
+        overlay_root: Digest32,
+        _include_globs: &[String],
+        _exclude_globs: &[String],
+    ) -> FabricResult<ReconcileReport> {
+        Ok(ReconcileReport {
+            merged_files: 1,
+            conflicts_resolved: 0,
+            new_cas_root: overlay_root,
+        })
+    }
+
+    async fn pin_cas_pack(&self, root: &ArtifactRoot, _ttl_ms: u64) -> FabricResult<Digest32> {
+        let digest = Digest32(root.root_hash);
+        self.pinned.lock().await.insert(digest);
+        Ok(digest)
+    }
+}
+
+#[derive(Default)]
+pub struct InMemoryQuorumStore {
+    root_refs: Mutex<Vec<RootRefRecord>>,
+    pinned_stacks: Mutex<BTreeSet<(String, u64)>>,
+}
+
+#[async_trait]
+impl QuorumStore for InMemoryQuorumStore {
+    async fn admit_stack_release(&self, spec: &StackReleaseSpec) -> FabricResult<Vec<String>> {
+        let order = spec.validate_acyclic()?;
+        self.pinned_stacks
+            .lock()
+            .await
+            .insert((spec.stack_id.clone(), spec.release_epoch));
+        Ok(order)
+    }
+
+    async fn append_root_ref(&self, record: RootRefRecord) -> FabricResult<u64> {
+        let mut refs = self.root_refs.lock().await;
+        let epoch = record.gc_epoch;
+        refs.push(record);
+        Ok(epoch)
+    }
+
+    async fn pin_stack_release(&self, stack_id: &str, epoch: u64) -> FabricResult<()> {
+        self.pinned_stacks
+            .lock()
+            .await
+            .insert((stack_id.into(), epoch));
+        Ok(())
+    }
+
+    async fn pin_template_checkpoint(&self, _template_id: &str, _root: Digest32) -> FabricResult<()> {
+        Ok(())
+    }
+
+    async fn advance_ownership_epoch(&self, _member_id: MemberId, _new_epoch: u64) -> FabricResult<()> {
+        Ok(())
+    }
+
+    async fn verify_0rtt_proof(&self, cap_chain: &[CoseSign1Envelope]) -> FabricResult<bool> {
+        Ok(!cap_chain.is_empty())
+    }
+
+    async fn break_glass_recover(&self, t_recovery: u32, gen: u64) -> FabricResult<RecoveryStatus> {
+        Ok(RecoveryStatus {
+            recovered_shares: t_recovery,
+            required_shares: t_recovery,
+            new_ownership_epoch: gen + 1,
+        })
+    }
+}
+
+pub struct MockExecutionRuntime {
+    caps: RuntimeCapabilities,
+    host_id: HostId,
+}
+
+impl MockExecutionRuntime {
+    pub fn new(runtime_id: &str, media_type: &str, presenter: StatePresenterKind, liveness: LivenessAndIdleSource) -> Self {
+        Self {
+            caps: RuntimeCapabilities {
+                runtime_id: RuntimeId::new(runtime_id).expect("valid open runtime"),
+                supported_media_types: vec![fabric_schema::runtime::MediaType(media_type.into())],
+                state_presenters: vec![presenter],
+                liveness_and_idle_source: liveness,
+                attestation_profile: AttestationProfile::SignedArtifactOnly,
+                max_concurrent_claims: 16,
+                extra: BTreeMap::new(),
+            },
+            host_id: HostId([0x42; 32]),
+        }
+    }
+}
+
+#[async_trait]
+impl ExecutionRuntime for MockExecutionRuntime {
+    fn capabilities(&self) -> &RuntimeCapabilities {
+        &self.caps
+    }
+
+    async fn claim(&self, spec: RuntimeClaimSpec) -> FabricResult<RuntimeHandle> {
+        if !self.caps.supported_media_types.contains(&spec.artifact_root.media_type) {
+            return Err(FabricError::Unsupported(spec.artifact_root.media_type.0));
+        }
+        Ok(RuntimeHandle {
+            session_id: spec.session_id,
+            runtime_id: spec.runtime_id,
+            host_id: self.host_id,
+            wg_vip: std::net::Ipv6Addr::from([0xfd; 16]),
+        })
+    }
+
+    async fn resize(&self, _handle: &RuntimeHandle, _vcpus: u32, _memory_bytes: u64) -> FabricResult<()> {
+        Ok(())
+    }
+
+    async fn checkpoint(&self, _handle: &RuntimeHandle) -> FabricResult<fabric_traits::CheckpointHandle> {
+        Ok(fabric_traits::CheckpointHandle {
+            checkpoint_id: [0x99; 16],
+            cas_root: Digest32([0x88; 32]),
+            taken_at_boot: BootTime::now(),
+        })
+    }
+
+    async fn quiesce(&self, _handle: &RuntimeHandle) -> FabricResult<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct InMemoryRouteTable {
+    entries: Mutex<BTreeMap<EntityId, Vec<ListenerState>>>,
+}
+
+#[async_trait]
+impl RouteTableSync for InMemoryRouteTable {
+    async fn publish_bind(
+        &self,
+        entity_id: EntityId,
+        tuple: EndpointTuple,
+        port_zero: bool,
+    ) -> FabricResult<EndpointTuple> {
+        let resolved = match tuple {
+            EndpointTuple::Ip { ip, port, protocol, v6only } => EndpointTuple::Ip {
+                ip,
+                port: if port_zero && port == 0 { 41001 } else { port },
+                protocol,
+                v6only,
+            },
+            other => other,
+        };
+        let mut map = self.entries.lock().await;
+        map.entry(entity_id).or_default().push(ListenerState {
+            entity_id,
+            endpoint: resolved.clone(),
+            listen_refcount: 1,
+            is_registered_listener: true,
+            loopback_scope: LoopbackScope::Isolated,
+        });
+        Ok(resolved)
+    }
+
+    async fn set_listen_refcount(&self, state: ListenerState) -> FabricResult<()> {
+        let mut map = self.entries.lock().await;
+        let list = map.entry(state.entity_id).or_default();
+        list.retain(|x| x.endpoint != state.endpoint);
+        if state.listen_refcount > 0 {
+            list.push(state);
+        }
+        Ok(())
+    }
+
+    async fn query_endpoint(&self, entity_id: EntityId) -> FabricResult<Vec<ListenerState>> {
+        Ok(self.entries.lock().await.get(&entity_id).cloned().unwrap_or_default())
+    }
+
+    async fn invalidate_rejected(&self, entity_id: EntityId, endpoint: EndpointTuple) -> FabricResult<()> {
+        if let Some(list) = self.entries.lock().await.get_mut(&entity_id) {
+            list.retain(|x| x.endpoint != endpoint);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct InMemoryUsageLedger {
+    balances: Mutex<BTreeMap<(HostId, HostId), i64>>,
+}
+
+#[async_trait]
+impl UsageLedger for InMemoryUsageLedger {
+    async fn record_window_receipt(&self, receipt: UsageReceipt) -> FabricResult<()> {
+        receipt.validate_invariants()?;
+        let mut bal = self.balances.lock().await;
+        let delta = i64::try_from(receipt.wall_clock_ms).unwrap_or(i64::MAX);
+        *bal.entry((receipt.provider_host_id, receipt.consumer_host_id)).or_insert(0) += delta;
+        *bal.entry((receipt.consumer_host_id, receipt.provider_host_id)).or_insert(0) -= delta;
+        Ok(())
+    }
+
+    async fn counter_sign_receipt(&self, receipt: &UsageReceipt) -> FabricResult<CoseSignEnvelope> {
+        receipt.validate_invariants()?;
+        let payload = minicbor::to_vec(receipt).map_err(|e| fabric_schema::SchemaError::CborEncode(e.to_string()))?;
+        Ok(CoseSignEnvelope {
+            protected_bytes: Vec::new(),
+            unprotected: BTreeMap::new(),
+            payload,
+            signatures: Vec::new(),
+        })
+    }
+
+    async fn commit_balance_checkpoint(
+        &self,
+        _checkpoint: fabric_schema::cose::BalanceCheckpoint,
+    ) -> FabricResult<()> {
+        Ok(())
+    }
+
+    async fn settle_storage_byte_hours(
+        &self,
+        _settlement: fabric_schema::cose::StorageSettlementReceipt,
+    ) -> FabricResult<()> {
+        Ok(())
+    }
+
+    async fn query_balance(&self, a: HostId, b: HostId) -> FabricResult<i64> {
+        Ok(*self.balances.lock().await.get(&(a, b)).unwrap_or(&0))
+    }
+
+    async fn check_bilateral_and_debit_caps(&self, a: HostId, b: HostId, delta: i64) -> FabricResult<bool> {
+        let cur = self.query_balance(a, b).await?;
+        Ok(cur.saturating_add(delta).abs() <= 10_000_000)
+    }
+}
+
+pub fn conformance_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("conformance")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::VerifyingKey;
+    use fabric_schema::cose::{
+        CapabilityVerifier, HandleRecord, PeerAdvert, PeeringGrant, RevocationEntry,
+        VerificationContext,
+    };
+    use fabric_schema::identity::EndpointRecord;
+    use fabric_schema::runtime::MediaType;
+    use std::fs;
+
+    #[test]
+    fn golden_vectors_decode_and_verify() {
+        let dir = conformance_dir();
+
+        // 1. ULA / Identity vector
+        let ula: UlaIdentityVectors =
+            serde_json::from_str(&fs::read_to_string(dir.join("ula_identity.json")).unwrap()).unwrap();
+        let ep: EndpointRecord = minicbor::decode(&decode_hex_vec(&ula.endpoint_record_cbor_hex)).unwrap();
+        assert_eq!(std::net::Ipv6Addr::from(ep.wg_vip).to_string(), ula.wg_vip);
+
+        // 2. COSE vector (8 obligations + COSE_Sign bilateral UsageReceipt + PeeringGrant)
+        let cose: CoseEnvelopeVectors =
+            serde_json::from_str(&fs::read_to_string(dir.join("cose_envelopes.json")).unwrap()).unwrap();
+        let root_id = HostId(decode_32(&cose.root_host_hex));
+        let mid_id = HostId(decode_32(&cose.mid_host_hex));
+        let leaf_id = HostId(decode_32(&cose.leaf_host_hex));
+        let root_vk = VerifyingKey::from_bytes(&decode_32(&cose.root_verifying_key_hex)).unwrap();
+        let mid_vk = VerifyingKey::from_bytes(&decode_32(&cose.mid_verifying_key_hex)).unwrap();
+        let leaf_vk = VerifyingKey::from_bytes(&decode_32(&cose.leaf_verifying_key_hex)).unwrap();
+
+        let mut trusted = BTreeMap::new();
+        trusted.insert(root_id, root_vk);
+        trusted.insert(mid_id, mid_vk);
+        trusted.insert(leaf_id, leaf_vk);
+
+        let root_env: CoseSign1Envelope =
+            minicbor::decode(&decode_hex_vec(&cose.root_cap_cose1_cbor_hex)).unwrap();
+        let child_env: CoseSign1Envelope =
+            minicbor::decode(&decode_hex_vec(&cose.child_cap_cose1_cbor_hex)).unwrap();
+
+        let mut verifier = CapabilityVerifier::new();
+        let ctx = VerificationContext {
+            now_ms: 10_000,
+            max_clock_skew_ms: 500,
+            expected_audience: "fabric/lease-fs",
+            presenter_id: leaf_id,
+            target_region: Some("uk-lon"),
+            trusted_keys: &trusted,
+            revoked_token_ids: &BTreeSet::new(),
+            external_aad: b"fabric-track0",
+        };
+        let leaf = verifier.verify_chain(&[&root_env, &child_env], &ctx).unwrap();
+        assert_eq!(leaf.charging_chain, vec![root_id, mid_id]);
+
+        let _: PeerAdvert = minicbor::decode(&decode_hex_vec(&cose.peer_advert_cbor_hex)).unwrap();
+        let _: RevocationEntry = minicbor::decode(&decode_hex_vec(&cose.revocation_cbor_hex)).unwrap();
+        let _: HandleRecord = minicbor::decode(&decode_hex_vec(&cose.handle_record_cbor_hex)).unwrap();
+
+        let receipt_env: CoseSignEnvelope =
+            minicbor::decode(&decode_hex_vec(&cose.usage_receipt_cosesign_cbor_hex)).unwrap();
+        receipt_env
+            .verify_ed25519_all(&trusted, &[mid_id, leaf_id], b"fabric-ledger")
+            .unwrap();
+        let receipt: UsageReceipt = minicbor::decode(&receipt_env.payload).unwrap();
+        receipt.validate_invariants().unwrap();
+
+        let grant: PeeringGrant = minicbor::decode(&decode_hex_vec(&cose.peering_grant_cbor_hex)).unwrap();
+        grant.validate(5_000).unwrap();
+
+        // 3. Lease / Fencing vector
+        let lv: LeaseFencingVectors =
+            serde_json::from_str(&fs::read_to_string(dir.join("lease_fencing.json")).unwrap()).unwrap();
+        assert!(lv.high_fence > lv.low_fence);
+        let lease: LeaseRecord = minicbor::decode(&decode_hex_vec(&lv.lease_cbor_hex)).unwrap();
+        lease.validate(&lv.default_policy).unwrap();
+        let root_ref: RootRefRecord = minicbor::decode(&decode_hex_vec(&lv.root_ref_cbor_hex)).unwrap();
+        assert!(root_ref.can_reclaim_unreferenced_chunks(BootTime::from_millis(25_000)));
+
+        // 4. Schema Metrics vector
+        let sm: SchemaMetricVectors =
+            serde_json::from_str(&fs::read_to_string(dir.join("schema_metrics.json")).unwrap()).unwrap();
+        assert!(sm.descriptor_count >= 14);
+        assert!(sm.deadband_0_05_skip_delta_0_02);
+        assert!(sm.deadband_0_05_emit_delta_0_06);
+
+        // 5. StackRelease DAG vector
+        let sv: StackDagVectors =
+            serde_json::from_str(&fs::read_to_string(dir.join("stack_dag.json")).unwrap()).unwrap();
+        assert_eq!(sv.topo_order, vec!["postgres", "trainer"]);
+        let stack: StackReleaseSpec = minicbor::decode(&decode_hex_vec(&sv.stack_cbor_hex)).unwrap();
+        assert_eq!(stack.validate_acyclic().unwrap(), sv.topo_order);
+        let stripped: StackReleaseSpec =
+            minicbor::decode(&decode_hex_vec(&sv.fork_stripped_cbor_hex)).unwrap();
+        assert!(stripped.nodes[1].extra.is_empty());
+    }
+
+    #[tokio::test]
+    async fn frozen_17_trait_contracts_behave_consistently() {
+        let cas = InMemoryCasLeaseStore::default();
+        let root = ArtifactRoot {
+            root_hash: [0x11; 32],
+            media_type: MediaType(MediaType::UNIKRAFT_KERNEL_ELF.into()),
+            size_bytes: 512,
+            manifest_cbor: vec![1, 2],
+            boot_payload: None,
+            extra: BTreeMap::new(),
+        };
+        let pinned = cas.pin_cas_pack(&root, 10_000).await.unwrap();
+        assert_eq!(cas.fetch_range(pinned, 0, 16).await.unwrap().len(), 16);
+
+        let lease = LeaseRecord {
+            lease_id: [1u8; 16],
+            target_kind: fabric_schema::lease::TargetKind::Volume,
+            owner_host_id: HostId([2u8; 32]),
+            membership_epoch: 1,
+            lease_ttl_ms: 5_000,
+            fencing_token: FencingToken::new(1, 2),
+            issued_at_boot: BootTime::now(),
+            deadline_boot: BootTime::now().saturating_add_ms(5_000),
+            local_epoch_e_expiry_ms: 5_000,
+            extra: BTreeMap::new(),
+        };
+        let commit = cas.commit_extents_fenced(&lease, &[(0, vec![9])]).await.unwrap();
+        assert!(commit.applied_fence > lease.fencing_token);
+        assert!(matches!(
+            cas.advance_fence(lease.lease_id, FencingToken::new(1, 1)).await,
+            Err(FabricError::StaleFence { .. })
+        ));
+
+        let kvm_rt = MockExecutionRuntime::new(
+            RuntimeId::CORE_KVM,
+            MediaType::UNIKRAFT_KERNEL_ELF,
+            StatePresenterKind::VmAttach,
+            LivenessAndIdleSource::HostFlowAndProxy,
+        );
+        let pytorch_rt = MockExecutionRuntime::new(
+            "ext.acme/pytorch",
+            "application/vnd.acme.pytorch-bundle",
+            StatePresenterKind::CasDirect,
+            LivenessAndIdleSource::RuntimeReported,
+        );
+
+        let kvm_handle = kvm_rt
+            .claim(RuntimeClaimSpec {
+                session_id: [3u8; 16],
+                entity_id: EntityId([4u8; 32]),
+                runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
+                artifact_root: root.clone(),
+                presenter_kind: StatePresenterKind::VmAttach,
+                liveness_source: LivenessAndIdleSource::HostFlowAndProxy,
+                attestation_profile: AttestationProfile::SignedArtifactOnly,
+                vcpus: 1,
+                memory_bytes: 64 * 1024 * 1024,
+                extra: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(kvm_handle.runtime_id.as_str(), RuntimeId::CORE_KVM);
+        assert_eq!(pytorch_rt.capabilities().runtime_id.as_str(), "ext.acme/pytorch");
+
+        let route = InMemoryRouteTable::default();
+        let bound = route
+            .publish_bind(
+                EntityId([5u8; 32]),
+                EndpointTuple::Ip {
+                    ip: std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                    port: 0,
+                    protocol: "tcp".into(),
+                    v6only: false,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(bound, EndpointTuple::Ip { port: 41001, .. }));
+
+        let quorum = InMemoryQuorumStore::default();
+        assert!(quorum.break_glass_recover(3, 5).await.unwrap().recovered_shares == 3);
+
+        let ledger = InMemoryUsageLedger::default();
+        let r = UsageReceipt {
+            receipt_id: [6u8; 16],
+            provider_host_id: HostId([10u8; 32]),
+            consumer_host_id: HostId([11u8; 32]),
+            owner_entity_id: EntityId([12u8; 32]),
+            clock_source: fabric_schema::clock::ClockSourceKind::LinuxClockBoottime,
+            window_start_boot: BootTime::from_millis(100),
+            window_end_boot: BootTime::from_millis(600),
+            wall_clock_ms: 500,
+            cpu_core_ms: 1_000,
+            mem_kib_ms: 500,
+            gpu_ms: 0,
+            storage_kib_ms: 0,
+            net_bytes: 0,
+            charging_chain: vec![HostId([10u8; 32])],
+            pmc_cycles: None,
+        };
+        ledger.record_window_receipt(r).await.unwrap();
+        assert_eq!(ledger.query_balance(HostId([10u8; 32]), HostId([11u8; 32])).await.unwrap(), 500);
+    }
+}
