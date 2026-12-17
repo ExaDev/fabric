@@ -1,0 +1,22 @@
+[package]
+name = "fabric-ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tier A COSE_Sign UsageLedger, TEE SecureTSC/PMC metering verification, anti-wash-trading caps, and borrow-drain planner"
+
+[lints]
+workspace = true
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+fabric-traits = { path = "../fabric-traits" }
+async-trait.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+minicbor.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

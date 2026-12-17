@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv6Addr;
 use std::sync::Mutex;
 
+pub mod session_attach;
+
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, HostId};
 use fabric_schema::runtime::LivenessAndIdleSource;

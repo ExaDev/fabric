@@ -13,6 +13,7 @@ workspace = true
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
 async-trait.workspace = true
+ed25519-dalek.workspace = true
 minicbor.workspace = true
 serde.workspace = true
 serde_json.workspace = true

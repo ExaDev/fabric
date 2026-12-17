@@ -21,6 +21,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 fabric-control = { path = "../fabric-control" }
+fabric-ledger = { path = "../fabric-ledger" }
 fabric-proxy = { path = "../fabric-proxy" }
 fabric-sched = { path = "../fabric-sched" }
 fabric-checkpoint = { path = "../fabric-checkpoint" }

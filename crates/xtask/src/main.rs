@@ -552,6 +552,7 @@ pub fn run_check_tier_isolation(root: &Path) -> Result<(), Vec<String>> {
                 || pkg.name == "fabric-sched"
                 || pkg.name == "fabric-control"
                 || pkg.name == "fabric-checkpoint"
+                || pkg.name == "fabric-ledger"
             {
                 let src_dir = Path::new(pkg.manifest_path.as_str())
                     .parent()

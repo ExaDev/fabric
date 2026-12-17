@@ -9,6 +9,7 @@
 
 pub mod route_table;
 pub mod stack_release;
+pub mod zero_trust;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;

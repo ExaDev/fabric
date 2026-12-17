@@ -6,6 +6,7 @@
 
 pub mod plugin_supervisor;
 pub mod roaming;
+pub mod packaging;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;

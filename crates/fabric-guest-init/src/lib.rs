@@ -19,6 +19,8 @@ pub enum GuestInitError {
     ResidualKeyMaterialPresent,
     #[error("CVM restore rejected: host clock/RNG untrusted in confidential mode")]
     UntrustedHostEntropyInCvm,
+    #[error("CVM swap anti-rollback AEAD verification failed on page {page_idx}: {reason}")]
+    SwapAntiRollbackViolation { page_idx: u64, reason: &'static str },
     #[error("identity derivation error: {0}")]
     Identity(String),
 }
@@ -242,6 +244,104 @@ fn to_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0xf) as usize] as char);
     }
     out
+}
+
+/// In-DRAM Merkle / versioned AEAD table blocking encrypted `ublk` swap replay and `0xff` forgery.
+#[derive(Debug, Clone)]
+pub struct CvmSwapAntiRollbackTable {
+    key: [u8; 32],
+    page_versions: std::collections::BTreeMap<u64, u64>,
+}
+
+impl CvmSwapAntiRollbackTable {
+    pub const fn new(key: [u8; 32]) -> Self {
+        Self {
+            key,
+            page_versions: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn zeroize_and_reset(&mut self) {
+        self.key.fill(0);
+        self.page_versions.clear();
+    }
+
+    pub fn write_encrypted_page(
+        &mut self,
+        page_idx: u64,
+        plaintext: &[u8],
+    ) -> (u64, Vec<u8>, [u8; 32]) {
+        let next_ver = self
+            .page_versions
+            .get(&page_idx)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.page_versions.insert(page_idx, next_ver);
+        let pad = swap_keystream(&self.key, page_idx, next_ver, plaintext.len());
+        let ciphertext: Vec<u8> = plaintext
+            .iter()
+            .zip(pad.iter())
+            .map(|(p, k)| p ^ k)
+            .collect();
+        let tag = swap_aead_tag(&self.key, page_idx, next_ver, &ciphertext);
+        (next_ver, ciphertext, tag)
+    }
+
+    pub fn read_verified_page(
+        &self,
+        page_idx: u64,
+        ciphertext: &[u8],
+        claimed_version: u64,
+        claimed_tag: &[u8; 32],
+    ) -> Result<Vec<u8>, GuestInitError> {
+        let expected_ver = self
+            .page_versions
+            .get(&page_idx)
+            .copied()
+            .ok_or(GuestInitError::SwapAntiRollbackViolation {
+                page_idx,
+                reason: "untracked swap page",
+            })?;
+        if claimed_version != expected_ver {
+            return Err(GuestInitError::SwapAntiRollbackViolation {
+                page_idx,
+                reason: "stale or rolled-back swap page version",
+            });
+        }
+        let expected_tag = swap_aead_tag(&self.key, page_idx, expected_ver, ciphertext);
+        if &expected_tag != claimed_tag {
+            return Err(GuestInitError::SwapAntiRollbackViolation {
+                page_idx,
+                reason: "corrupt or forged AEAD tag",
+            });
+        }
+        let pad = swap_keystream(&self.key, page_idx, expected_ver, ciphertext.len());
+        Ok(ciphertext
+            .iter()
+            .zip(pad.iter())
+            .map(|(c, k)| c ^ k)
+            .collect())
+    }
+}
+
+fn swap_keystream(key: &[u8; 32], page_idx: u64, version: u64, len: usize) -> Vec<u8> {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"fabric/cvm-swap/stream");
+    h.update(&page_idx.to_le_bytes());
+    h.update(&version.to_le_bytes());
+    let mut out = vec![0u8; len];
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+fn swap_aead_tag(key: &[u8; 32], page_idx: u64, version: u64, ciphertext: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"fabric/cvm-swap/tag");
+    h.update(&page_idx.to_le_bytes());
+    h.update(&version.to_le_bytes());
+    h.update(ciphertext);
+    *h.finalize().as_bytes()
 }
 
 #[cfg(test)]

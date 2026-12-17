@@ -294,6 +294,42 @@ impl ExplainQuerySource for OtelRingStore {
     }
 }
 
+/// Attested OTLP mTLS exporter gating QoS `P4` collector egress on verified TEE collector quotes.
+#[derive(Debug, Clone)]
+pub struct AttestedOtlpExporter {
+    pub collector_vk: ed25519_dalek::VerifyingKey,
+    pub expected_tee_fingerprint: [u8; 32],
+    pub strict_cvm_mode: bool,
+}
+
+impl AttestedOtlpExporter {
+    pub const AAD: &'static [u8] = b"fabric/otel/collector-mtls/v1";
+
+    pub async fn export_attested_batch(
+        &self,
+        store: &OtelRingStore,
+        max_records: usize,
+        collector_attestation: Option<&fabric_schema::cose::CoseSign1Envelope>,
+        presented_fingerprint: [u8; 32],
+    ) -> FabricResult<usize> {
+        if self.strict_cvm_mode {
+            let env = collector_attestation.ok_or_else(|| {
+                FabricError::Denied(
+                    "strict CVM OTLP export blocked: missing collector COSE_Sign1 attestation"
+                        .into(),
+                )
+            })?;
+            env.verify_ed25519(&self.collector_vk, Self::AAD)?;
+            if presented_fingerprint != self.expected_tee_fingerprint {
+                return Err(FabricError::Denied(
+                    "OTLP collector TEE mTLS fingerprint mismatch".into(),
+                ));
+            }
+        }
+        store.export_batch_qos_p4(max_records).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,5 +11,6 @@ workspace = true
 
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
+fabric-traits = { path = "../fabric-traits" }
 blake3.workspace = true
 serde.workspace = true

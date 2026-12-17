@@ -214,6 +214,7 @@ dependencies = [
  "fabric-checkpoint",
  "fabric-control",
  "fabric-guest-init",
+ "fabric-ledger",
  "fabric-node",
  "fabric-oci",
  "fabric-otel",
@@ -391,8 +392,12 @@ dependencies = [
  "blake3",
  "clap",
  "fabric-checkpoint",
+ "fabric-control",
  "fabric-guest-init",
+ "fabric-ledger",
+ "fabric-node",
  "fabric-otel",
+ "fabric-proxy",
  "fabric-schema",
  "fabric-traits",
  "fabric-vmm",
@@ -426,6 +431,20 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "fabric-ledger"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "ed25519-dalek",
+ "fabric-schema",
+ "fabric-traits",
+ "minicbor",
+ "serde",
+ "tokio",
 ]
 
 [[package]]
@@ -466,6 +485,7 @@ name = "fabric-otel"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "ed25519-dalek",
  "fabric-schema",
  "fabric-traits",
  "minicbor",
@@ -481,6 +501,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "fabric-schema",
+ "fabric-traits",
  "serde",
 ]
 
