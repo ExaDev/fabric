@@ -2,7 +2,7 @@
 
 **Fabric** is a decentralized, three-tier execution fabric designed to span heterogeneous, non-co-located machines (and opportunistically exploit direct Thunderbolt, USB, and LAN links) with zero core repository changes for new runtimes or workloads. **Tier A** provides runtime-agnostic infrastructure (self-certifying `wg_vip` mesh, `CasLeaseStore`, contention scheduler, `StackRelease` multi-service DAGs, control/proxy/ledger/OTel, and `checkpoint_dag` recovery); **Tier B** provides open `ExecutionRuntime` & `StatePresenter` abstractions (`cas-direct`, `vm-attach`, `posix-fuse`), built-in `core.kvm` Progressive Levels `0`–`2` (running black-box kernels/unikernels such as Unikraft alongside Linux microVMs), and an out-of-tree `/run/fabric/runtimes/*.sock` `AF_UNIX`+`SCM_RIGHTS` plugin ABI (`ext.<org>/*`); and **Tier C** layers optional OCI, `/var/run/docker.sock`, K8s/K3s, and OCI-packaged `StackRelease` bundle import cleanly on top.
 
-> **Status:** Specification & Parallel Build Planning (Pass 60 specification refinement — pending Pass 61 convergence audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
+> **Status:** Specification & Parallel Build Planning (Pass 60 specification refinement — converged via Pass 61 dual independent audit; tracked in [`ExaDev/fabric#1`–`#28`](https://github.com/ExaDev/fabric/issues)).
 
 ---
 
