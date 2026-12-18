@@ -3,6 +3,9 @@
 //! `FSKit` / `FileProvider`, `Security.framework`, `utun*` / `bridge*`,
 //! `CLOCK_MONOTONIC_RAW`, and APFS `F_FULLFSYNC`).
 
+pub mod hvf_driver;
+pub mod vz_driver;
+
 use std::path::Path;
 
 use fabric_schema::clock::{BootTime, ClockSourceKind};

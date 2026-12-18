@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 //! Guest PID 1 daemon entrypoint (`fabric-guest-init`).
 
-use fabric_guest_init::{DaemonProtectionPolicy, GuestLifecycleMachine, PRESSURE_SOCKET_PATH};
+use std::process::ExitCode;
 
-fn main() {
+use fabric_guest_init::DaemonProtectionPolicy;
+use fabric_guest_init::pid1::run_guest_init;
+
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check-policy") {
         let policy = DaemonProtectionPolicy::default();
@@ -11,13 +14,14 @@ fn main() {
             "{}",
             serde_json::to_string(&policy).expect("serialize policy")
         );
-        return;
+        return ExitCode::SUCCESS;
     }
 
-    let cvm = args.iter().any(|a| a == "--cvm");
-    let machine = GuestLifecycleMachine::new(cvm);
-    println!(
-        "fabric-guest-init ready (cvm={}, pressure_sock={}, state={:?})",
-        machine.cvm_mode, PRESSURE_SOCKET_PATH, machine.state
-    );
+    match run_guest_init(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fabric-guest-init failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

@@ -1,0 +1,958 @@
+#![forbid(unsafe_code)]
+//! Live `/dev/kvm` `CloudHypervisorDriver` over `AF_UNIX` HTTP/1.1 REST API (`v55.0`),
+//! 4 KB BLAKE3 CAS snapshot chunking, `multifd` migration helpers, and QEMU KVM launcher parity.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::ArtifactRoot;
+use fabric_traits::kvm_internal::VmmDriver;
+use fabric_traits::{FabricError, FabricResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+const CAS_CHUNK_SIZE: usize = 4096;
+
+/// Pure-Rust HTTP/1.1 client over an `AF_UNIX` stream socket for `cloud-hypervisor --api-socket`.
+#[derive(Debug, Clone)]
+pub struct ChApiClient {
+    socket_path: PathBuf,
+}
+
+impl ChApiClient {
+    pub fn new(socket_path: impl AsRef<Path>) -> Self {
+        Self {
+            socket_path: socket_path.as_ref().to_path_buf(),
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> FabricResult<(u16, String)> {
+        let mut stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
+            FabricError::Transport(format!("connect CH api socket {}: {e}", self.socket_path.display()))
+        })?;
+        let payload = match body {
+            Some(v) => serde_json::to_string(v)
+                .map_err(|e| FabricError::InvalidState(format!("serialize CH JSON: {e}")))?,
+            None => String::new(),
+        };
+        let req = if payload.is_empty() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| FabricError::Transport(format!("write CH request: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| FabricError::Transport(format!("flush CH request: {e}")))?;
+
+        let raw = read_http_message(&mut stream).await.map_err(|e| {
+            FabricError::Transport(format!("read CH response ({method} {path}): {e}"))
+        })?;
+        parse_http_response(&raw, method, path)
+    }
+
+    pub async fn vm_create(&self, config: &Value) -> FabricResult<()> {
+        let _ = self.request("PUT", "/api/v1/vm.create", Some(config)).await?;
+        Ok(())
+    }
+
+    pub async fn vm_boot(&self) -> FabricResult<()> {
+        let _ = self.request("PUT", "/api/v1/vm.boot", None).await?;
+        Ok(())
+    }
+
+    pub async fn vm_info(&self) -> FabricResult<Value> {
+        let (_, body) = self.request("GET", "/api/v1/vm.info", None).await?;
+        serde_json::from_str(&body)
+            .map_err(|e| FabricError::InvalidState(format!("parse vm.info JSON: {e}")))
+    }
+
+    pub async fn vm_pause(&self) -> FabricResult<()> {
+        let _ = self.request("PUT", "/api/v1/vm.pause", None).await?;
+        Ok(())
+    }
+
+    pub async fn vm_resume(&self) -> FabricResult<()> {
+        let _ = self.request("PUT", "/api/v1/vm.resume", None).await?;
+        Ok(())
+    }
+
+    pub async fn vm_resize(
+        &self,
+        desired_vcpus: Option<u32>,
+        desired_ram_bytes: Option<u64>,
+    ) -> FabricResult<()> {
+        let mut obj = serde_json::Map::new();
+        if let Some(c) = desired_vcpus {
+            obj.insert("desired_vcpus".into(), json!(c));
+        }
+        if let Some(r) = desired_ram_bytes {
+            obj.insert("desired_ram".into(), json!(r));
+        }
+        let _ = self
+            .request("PUT", "/api/v1/vm.resize", Some(&Value::Object(obj)))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn vm_snapshot(&self, dest_dir: &Path) -> FabricResult<()> {
+        let url = format!("file://{}", dest_dir.display());
+        let _ = self
+            .request(
+                "PUT",
+                "/api/v1/vm.snapshot",
+                Some(&json!({ "destination_url": url })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn vm_restore(&self, src_dir: &Path) -> FabricResult<()> {
+        let url = format!("file://{}", src_dir.display());
+        let _ = self
+            .request(
+                "PUT",
+                "/api/v1/vm.restore",
+                Some(&json!({ "source_url": url })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn vm_send_migration(&self, dest_url: &str) -> FabricResult<()> {
+        let _ = self
+            .request(
+                "PUT",
+                "/api/v1/vm.send-migration",
+                Some(&json!({ "destination_url": dest_url })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn vm_receive_migration(&self, receiver_url: &str) -> FabricResult<()> {
+        let _ = self
+            .request(
+                "PUT",
+                "/api/v1/vm.receive-migration",
+                Some(&json!({ "receiver_url": receiver_url })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn vm_shutdown(&self) -> FabricResult<()> {
+        let _ = self.request("PUT", "/api/v1/vm.shutdown", None).await?;
+        Ok(())
+    }
+}
+
+fn parse_http_response(raw: &[u8], method: &str, path: &str) -> FabricResult<(u16, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status_line = head.lines().next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            FabricError::Transport(format!(
+                "invalid CH HTTP status line for {method} {path}: '{status_line}'"
+            ))
+        })?;
+    if !(200..300).contains(&status) {
+        return Err(FabricError::Transport(format!(
+            "CH {method} {path} returned HTTP {status}: {}",
+            body.trim()
+        )));
+    }
+    Ok((status, body.to_string()))
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn parse_content_length(head_bytes: &[u8]) -> Option<usize> {
+    let head = String::from_utf8_lossy(head_bytes);
+    for line in head.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.trim().parse::<usize>() {
+                    return Some(len);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn read_http_message(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut hdr_end = None;
+    while hdr_end.is_none() {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(raw);
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        hdr_end = find_crlf_crlf(&raw);
+    }
+    let Some(end) = hdr_end else {
+        return Ok(raw);
+    };
+    let head = &raw[..end];
+    let head_str = String::from_utf8_lossy(head);
+    let status_or_method = head_str.lines().next().unwrap_or("");
+    let is_no_content_response = status_or_method.starts_with("HTTP/")
+        && status_or_method
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|code| code == "204" || code == "304");
+
+    if is_no_content_response {
+        return Ok(raw);
+    }
+
+    if let Some(content_len) = parse_content_length(head) {
+        let target = end + content_len;
+        while raw.len() < target {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        raw.truncate(target.min(raw.len()));
+        return Ok(raw);
+    }
+
+    // Request with no Content-Length has no body; response with Connection: keep-alive without Content-Length stops here, otherwise read to EOF.
+    let is_request = !status_or_method.starts_with("HTTP/");
+    let keep_alive = head_str
+        .lines()
+        .any(|l| l.to_ascii_lowercase().contains("connection:") && l.to_ascii_lowercase().contains("keep-alive"));
+    if is_request || keep_alive {
+        return Ok(raw);
+    }
+    stream.read_to_end(&mut raw).await?;
+    Ok(raw)
+}
+
+/// Live VM launch specification for `CloudHypervisorDriver::boot_live_vm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveKvmVmSpec {
+    pub kernel_path: PathBuf,
+    pub initrd_path: Option<PathBuf>,
+    pub cmdline: String,
+    pub vcpus: u32,
+    pub memory_bytes: u64,
+    pub seccomp: bool,
+    pub enable_vsock: bool,
+    pub disks: Vec<(PathBuf, bool)>,
+    pub pmem_files: Vec<PathBuf>,
+    pub virtiofs_sockets: Vec<(String, PathBuf)>,
+}
+
+/// Snapshot manifest capturing 4 KB BLAKE3 CAS chunk digests over Cloud Hypervisor state files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, minicbor::Encode, minicbor::Decode)]
+#[cbor(map)]
+pub struct CasSnapshotManifest {
+    #[n(0)]
+    pub snapshot_root: Digest32,
+    #[n(1)]
+    pub files: Vec<CasSnapshotFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, minicbor::Encode, minicbor::Decode)]
+#[cbor(map)]
+pub struct CasSnapshotFile {
+    #[n(0)]
+    pub relative_name: String,
+    #[n(1)]
+    pub total_bytes: u64,
+    #[n(2)]
+    pub file_digest: Digest32,
+    #[n(3)]
+    pub chunk_digests_4kb: Vec<Digest32>,
+}
+
+struct LiveChSlot {
+    slot_dir: PathBuf,
+    api_socket: PathBuf,
+    serial_log: PathBuf,
+    vsock_socket: PathBuf,
+    vcpus: u32,
+    mem_bytes: u64,
+    artifact: Option<ArtifactRoot>,
+    dax_packs: Vec<Digest32>,
+    cow_root: Option<Digest32>,
+    display_socket: Option<String>,
+    child: Option<Child>,
+}
+
+impl std::fmt::Debug for LiveChSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveChSlot")
+            .field("slot_dir", &self.slot_dir)
+            .field("vcpus", &self.vcpus)
+            .field("mem_bytes", &self.mem_bytes)
+            .field("running", &self.child.is_some())
+            .finish()
+    }
+}
+
+/// Real Tier B `VmmDriver` managing `cloud-hypervisor` processes via `--api-socket` & `ChApiClient`.
+#[derive(Debug)]
+pub struct CloudHypervisorDriver {
+    state_dir: PathBuf,
+    binary_path: PathBuf,
+    slots: Mutex<BTreeMap<[u8; 16], LiveChSlot>>,
+}
+
+impl CloudHypervisorDriver {
+    pub fn open(state_dir: impl AsRef<Path>, binary_path: impl AsRef<Path>) -> FabricResult<Self> {
+        let base = state_dir.as_ref().to_path_buf();
+        fs::create_dir_all(base.join("ch-vms"))
+            .map_err(|e| FabricError::Transport(format!("mkdir ch-vms: {e}")))?;
+        Ok(Self {
+            state_dir: base,
+            binary_path: binary_path.as_ref().to_path_buf(),
+            slots: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn is_binary_available(&self) -> bool {
+        if self.binary_path.is_file() {
+            return true;
+        }
+        std::process::Command::new(&self.binary_path)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Spawn `cloud-hypervisor --api-socket <sock>`, `vm.create`, and `vm.boot`.
+    pub async fn boot_live_vm(&self, vm_id: [u8; 16], spec: &LiveKvmVmSpec) -> FabricResult<ChApiClient> {
+        let (slot_dir, api_sock, serial_log, vsock_sock) = {
+            let slots = self.slots.lock().await;
+            let s = slots
+                .get(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not claimed".into()))?;
+            (
+                s.slot_dir.clone(),
+                s.api_socket.clone(),
+                s.serial_log.clone(),
+                s.vsock_socket.clone(),
+            )
+        };
+
+        let _ = fs::remove_file(&api_sock);
+        let _ = fs::remove_file(&vsock_sock);
+
+        let stderr_path = slot_dir.join("vmm.stderr.log");
+        let stderr_log = fs::File::create(&stderr_path)
+            .map_err(|e| FabricError::Transport(format!("create vmm.stderr.log: {e}")))?;
+
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("--api-socket")
+            .arg(&api_sock)
+            .arg("--seccomp")
+            .arg(if spec.seccomp { "true" } else { "false" })
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log));
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| FabricError::Transport(format!("spawn cloud-hypervisor: {e}")))?;
+
+        let client = ChApiClient::new(&api_sock);
+        if let Err(e) = wait_for_unix_socket(&api_sock, Duration::from_secs(5)).await {
+            let _ = child.kill().await;
+            let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(FabricError::Transport(format!(
+                "{e}; vmm.stderr={}",
+                stderr_msg.trim()
+            )));
+        }
+
+        let mem_aligned = ((spec.memory_bytes.max(64 * 1024 * 1024)) / (2 * 1024 * 1024))
+            * (2 * 1024 * 1024);
+        let mut payload = json!({
+            "kernel": spec.kernel_path.display().to_string(),
+            "cmdline": spec.cmdline,
+        });
+        if let Some(initrd) = &spec.initrd_path {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("initramfs".into(), json!(initrd.display().to_string()));
+            }
+        }
+
+        let mut cfg = json!({
+            "payload": payload,
+            "cpus": {
+                "boot_vcpus": spec.vcpus.max(1),
+                "max_vcpus": spec.vcpus.max(1).max(4),
+            },
+            "memory": {
+                "size": mem_aligned,
+                "shared": true,
+            },
+            "serial": {
+                "mode": "File",
+                "file": serial_log.display().to_string(),
+            },
+            "console": {
+                "mode": "Off",
+            },
+        });
+
+        if let Some(obj) = cfg.as_object_mut() {
+            if spec.enable_vsock {
+                obj.insert(
+                    "vsock".into(),
+                    json!({ "cid": 3, "socket": vsock_sock.display().to_string() }),
+                );
+            }
+            if !spec.disks.is_empty() {
+                let disks: Vec<Value> = spec
+                    .disks
+                    .iter()
+                    .map(|(p, ro)| json!({ "path": p.display().to_string(), "readonly": ro }))
+                    .collect();
+                obj.insert("disks".into(), Value::Array(disks));
+            }
+            if !spec.pmem_files.is_empty() {
+                let pmem: Vec<Value> = spec
+                    .pmem_files
+                    .iter()
+                    .map(|p| json!({ "file": p.display().to_string(), "discard_writes": true }))
+                    .collect();
+                obj.insert("pmem".into(), Value::Array(pmem));
+            }
+            if !spec.virtiofs_sockets.is_empty() {
+                let fs_list: Vec<Value> = spec
+                    .virtiofs_sockets
+                    .iter()
+                    .map(|(tag, sock)| {
+                        json!({
+                            "tag": tag,
+                            "socket": sock.display().to_string(),
+                            "num_queues": 1,
+                            "queue_size": 1024,
+                        })
+                    })
+                    .collect();
+                obj.insert("fs".into(), Value::Array(fs_list));
+            }
+        }
+
+        if let Err(e) = async {
+            client.vm_create(&cfg).await?;
+            client.vm_boot().await?;
+            Ok::<(), FabricError>(())
+        }
+        .await
+        {
+            let mut c = child;
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+            let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
+            let detail = if stderr_msg.trim().is_empty() {
+                e.to_string()
+            } else {
+                format!("{e}; vmm.stderr={}", stderr_msg.trim())
+            };
+            return Err(FabricError::Transport(detail));
+        }
+
+        let mut slots = self.slots.lock().await;
+        if let Some(s) = slots.get_mut(&vm_id) {
+            s.vcpus = spec.vcpus.max(1);
+            s.mem_bytes = mem_aligned;
+            s.child = Some(child);
+        }
+        Ok(client)
+    }
+
+    pub async fn api_client(&self, vm_id: [u8; 16]) -> FabricResult<ChApiClient> {
+        let slots = self.slots.lock().await;
+        let s = slots
+            .get(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        Ok(ChApiClient::new(&s.api_socket))
+    }
+
+    pub async fn read_serial_log(&self, vm_id: [u8; 16]) -> FabricResult<String> {
+        let path = {
+            let slots = self.slots.lock().await;
+            let s = slots
+                .get(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            s.serial_log.clone()
+        };
+        Ok(fs::read_to_string(&path).unwrap_or_default())
+    }
+
+    /// Wait up to `timeout` for the running Cloud Hypervisor child to exit cleanly (e.g. guest poweroff).
+    pub async fn wait_exit(&self, vm_id: [u8; 16], timeout: Duration) -> FabricResult<bool> {
+        let mut child = {
+            let mut slots = self.slots.lock().await;
+            let s = slots
+                .get_mut(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            s.child.take()
+        };
+        let Some(ref mut proc_handle) = child else {
+            return Ok(true);
+        };
+        match tokio::time::timeout(timeout, proc_handle.wait()).await {
+            Ok(Ok(_status)) => Ok(true),
+            Ok(Err(e)) => Err(FabricError::Transport(format!("wait CH exit: {e}"))),
+            Err(_) => {
+                let mut slots = self.slots.lock().await;
+                if let Some(s) = slots.get_mut(&vm_id) {
+                    s.child = child;
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Snapshot live VM via `vm.snapshot` and chunk resulting snapshot artifacts into 4 KB BLAKE3 CAS.
+    pub async fn snapshot_to_4kb_cas(
+        &self,
+        vm_id: [u8; 16],
+        snap_name: &str,
+    ) -> FabricResult<(PathBuf, CasSnapshotManifest)> {
+        let (client, snap_dir) = {
+            let slots = self.slots.lock().await;
+            let s = slots
+                .get(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            (
+                ChApiClient::new(&s.api_socket),
+                s.slot_dir.join("snapshots").join(snap_name),
+            )
+        };
+        fs::create_dir_all(&snap_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir snapshot dir: {e}")))?;
+        client.vm_snapshot(&snap_dir).await?;
+        let manifest = chunk_directory_4kb_cas(&snap_dir)?;
+        Ok((snap_dir, manifest))
+    }
+}
+
+/// Chunk all files in `dir` into 4 KB BLAKE3 CAS blocks cleanly and return a root manifest digest.
+pub fn chunk_directory_4kb_cas(dir: &Path) -> FabricResult<CasSnapshotManifest> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map_err(|e| FabricError::Transport(format!("read snapshot dir: {e}")))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    names.sort();
+
+    let cas_blobs = dir.join("cas-4kb");
+    fs::create_dir_all(&cas_blobs)
+        .map_err(|e| FabricError::Transport(format!("mkdir cas-4kb: {e}")))?;
+
+    let mut files = Vec::with_capacity(names.len());
+    let mut root_hasher = blake3::Hasher::new();
+    root_hasher.update(b"fabric/kvm-snap/v1");
+
+    for name in names {
+        let data = fs::read(dir.join(&name))
+            .map_err(|e| FabricError::Transport(format!("read snapshot file {name}: {e}")))?;
+        let file_digest = Digest32(*blake3::hash(&data).as_bytes());
+        let mut chunk_digests = Vec::with_capacity(data.len().div_ceil(CAS_CHUNK_SIZE).max(1));
+        for chunk in data.chunks(CAS_CHUNK_SIZE) {
+            let d = Digest32(*blake3::hash(chunk).as_bytes());
+            let blob_path = cas_blobs.join(crate::hex(&d.0));
+            if !blob_path.exists() {
+                fs::write(&blob_path, chunk)
+                    .map_err(|e| FabricError::Transport(format!("write cas chunk: {e}")))?;
+            }
+            chunk_digests.push(d);
+        }
+        root_hasher.update(name.as_bytes());
+        root_hasher.update(&file_digest.0);
+        files.push(CasSnapshotFile {
+            relative_name: name,
+            total_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            file_digest,
+            chunk_digests_4kb: chunk_digests,
+        });
+    }
+
+    Ok(CasSnapshotManifest {
+        snapshot_root: Digest32(*root_hasher.finalize().as_bytes()),
+        files,
+    })
+}
+
+async fn wait_for_unix_socket(path: &Path, timeout: Duration) -> FabricResult<()> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if path.exists() && UnixStream::connect(path).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    Err(FabricError::Transport(format!(
+        "timed out waiting for API socket {}",
+        path.display()
+    )))
+}
+
+#[async_trait]
+impl VmmDriver for CloudHypervisorDriver {
+    async fn claim_warm_vm(&self, vcpus: u32, mem_bytes: u64) -> FabricResult<[u8; 16]> {
+        let mut vm_id = [0u8; 16];
+        vm_id[0] = 0xc4;
+        let nonce = BootTime::now().as_millis();
+        vm_id[1..9].copy_from_slice(&nonce.to_le_bytes());
+        let id_len = u64::try_from(self.slots.lock().await.len()).unwrap_or(0) + 1;
+        vm_id[9..16].copy_from_slice(&id_len.to_le_bytes()[0..7]);
+
+        let slot_dir = self.state_dir.join(format!("ch-vms/{}", crate::hex(&vm_id)));
+        fs::create_dir_all(&slot_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir ch slot: {e}")))?;
+
+        let slot = LiveChSlot {
+            api_socket: slot_dir.join("ch-api.sock"),
+            serial_log: slot_dir.join("serial.log"),
+            vsock_socket: slot_dir.join("vmm.vsock"),
+            slot_dir,
+            vcpus: vcpus.max(1),
+            mem_bytes: mem_bytes.max(64 * 1024 * 1024),
+            artifact: None,
+            dax_packs: Vec::new(),
+            cow_root: None,
+            display_socket: None,
+            child: None,
+        };
+        self.slots.lock().await.insert(vm_id, slot);
+        Ok(vm_id)
+    }
+
+    async fn attach_vm_payload(&self, vm_id: [u8; 16], artifact: &ArtifactRoot) -> FabricResult<()> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        let encoded =
+            minicbor::to_vec(artifact).map_err(|e| FabricError::Transport(e.to_string()))?;
+        fs::write(slot.slot_dir.join("artifact_root.cbor"), encoded)
+            .map_err(|e| FabricError::Transport(format!("write artifact manifest: {e}")))?;
+        slot.artifact = Some(artifact.clone());
+        Ok(())
+    }
+
+    async fn attach_dax_pack(&self, vm_id: [u8; 16], pack_root: Digest32) -> FabricResult<()> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        slot.dax_packs.push(pack_root);
+        Ok(())
+    }
+
+    async fn map_private_cow(&self, vm_id: [u8; 16], cow_root: Digest32) -> FabricResult<()> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        slot.cow_root = Some(cow_root);
+        Ok(())
+    }
+
+    async fn resize_virtio_mem(&self, vm_id: [u8; 16], plugged_bytes: u64) -> FabricResult<()> {
+        let (client, live) = {
+            let mut slots = self.slots.lock().await;
+            let slot = slots
+                .get_mut(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            slot.mem_bytes = plugged_bytes;
+            (ChApiClient::new(&slot.api_socket), slot.child.is_some())
+        };
+        if live {
+            client.vm_resize(None, Some(plugged_bytes)).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_vcpu_acpi_psci(&self, vm_id: [u8; 16], enabled_vcpus: u32) -> FabricResult<()> {
+        let count = enabled_vcpus.max(1);
+        let (client, live) = {
+            let mut slots = self.slots.lock().await;
+            let slot = slots
+                .get_mut(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            slot.vcpus = count;
+            (ChApiClient::new(&slot.api_socket), slot.child.is_some())
+        };
+        if live {
+            client.vm_resize(Some(count), None).await?;
+        }
+        Ok(())
+    }
+
+    async fn attach_display(&self, vm_id: [u8; 16], waypipe_socket: &str) -> FabricResult<()> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        slot.display_socket = Some(waypipe_socket.to_string());
+        Ok(())
+    }
+
+    async fn rotate_non_cvm_clock_vsock(
+        &self,
+        vm_id: [u8; 16],
+        boot_time: BootTime,
+    ) -> FabricResult<()> {
+        let slot_dir = {
+            let slots = self.slots.lock().await;
+            let slot = slots
+                .get(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            slot.slot_dir.clone()
+        };
+        fs::write(
+            slot_dir.join("last_clock_sync_ms"),
+            boot_time.as_millis().to_string(),
+        )
+        .map_err(|e| FabricError::Transport(format!("write clock stamp: {e}")))?;
+        Ok(())
+    }
+
+    async fn multifd_precopy(&self, vm_id: [u8; 16], _dst_host: HostId) -> FabricResult<()> {
+        let snap_dir = {
+            let slots = self.slots.lock().await;
+            let slot = slots
+                .get(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            if slot.child.is_some() {
+                let client = ChApiClient::new(&slot.api_socket);
+                let target = slot.slot_dir.join("snapshots/precopy");
+                fs::create_dir_all(&target)
+                    .map_err(|e| FabricError::Transport(format!("mkdir precopy: {e}")))?;
+                drop(slots);
+                client.vm_snapshot(&target).await?;
+                target
+            } else {
+                slot.slot_dir.clone()
+            }
+        };
+        let manifest = chunk_directory_4kb_cas(&snap_dir)?;
+        // Self-loopback multifd TCP frame test verifying non-zero transfer when local snapshot exists.
+        if !manifest.files.is_empty() {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| FabricError::Transport(format!("bind multifd: {e}")))?;
+            let addr: SocketAddr = listener
+                .local_addr()
+                .map_err(|e| FabricError::Transport(format!("local_addr: {e}")))?;
+            let bytes = minicbor::to_vec(&manifest)
+                .map_err(|e| FabricError::InvalidState(format!("encode manifest: {e}")))?;
+            let srv = tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = Vec::new();
+                    let _ = s.read_to_end(&mut buf).await;
+                    return buf.len();
+                }
+                0
+            });
+            let mut cli = TcpStream::connect(addr)
+                .await
+                .map_err(|e| FabricError::Transport(format!("connect multifd: {e}")))?;
+            cli.write_all(&bytes)
+                .await
+                .map_err(|e| FabricError::Transport(format!("send multifd: {e}")))?;
+            let _ = cli.shutdown().await;
+            let _ = srv.await;
+        }
+        Ok(())
+    }
+
+    async fn quiesce(&self, vm_id: [u8; 16]) -> FabricResult<()> {
+        let slot = {
+            let mut slots = self.slots.lock().await;
+            slots
+                .remove(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?
+        };
+        if let Some(mut child) = slot.child {
+            let client = ChApiClient::new(&slot.api_socket);
+            let _ = client.vm_shutdown().await;
+            if tokio::time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        let _ = fs::remove_file(&slot.api_socket);
+        let _ = fs::remove_file(&slot.vsock_socket);
+        Ok(())
+    }
+}
+
+/// QEMU `/dev/kvm` fallback launcher matching Cloud Hypervisor guest flags on ARM64 & x86_64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuKvmLauncher {
+    pub binary_path: PathBuf,
+    pub arch: String,
+}
+
+impl QemuKvmLauncher {
+    pub fn host_default() -> Self {
+        let arch = std::env::consts::ARCH.to_string();
+        let bin = match arch.as_str() {
+            "x86_64" => "qemu-system-x86_64",
+            _ => "qemu-system-aarch64",
+        };
+        Self {
+            binary_path: PathBuf::from(bin),
+            arch,
+        }
+    }
+
+    pub fn build_args(&self, spec: &LiveKvmVmSpec) -> Vec<String> {
+        let mem_mib = (spec.memory_bytes / (1024 * 1024)).max(128);
+        let mut args = match self.arch.as_str() {
+            "x86_64" => vec![
+                "-machine".into(),
+                "q35,accel=kvm".into(),
+                "-cpu".into(),
+                "host".into(),
+            ],
+            _ => vec![
+                "-machine".into(),
+                "virt,accel=kvm".into(),
+                "-cpu".into(),
+                "host".into(),
+            ],
+        };
+        args.extend([
+            "-nographic".into(),
+            "-no-reboot".into(),
+            "-smp".into(),
+            spec.vcpus.max(1).to_string(),
+            "-m".into(),
+            mem_mib.to_string(),
+            "-kernel".into(),
+            spec.kernel_path.display().to_string(),
+            "-append".into(),
+            spec.cmdline.clone(),
+        ]);
+        if let Some(initrd) = &spec.initrd_path {
+            args.push("-initrd".into());
+            args.push(initrd.display().to_string());
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn ch_api_client_exercises_all_rest_endpoints_against_mock_unix_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mock-ch.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let buf = read_http_message(&mut stream).await.unwrap();
+                let text = String::from_utf8_lossy(&buf);
+                let first_line = text.lines().next().unwrap_or("").to_string();
+                let (status, body) = if first_line.contains("/api/v1/vm.info") {
+                    ("200 OK", r#"{"state":"Running"}"#)
+                } else {
+                    ("204 No Content", "")
+                };
+                seen.push(first_line);
+                let resp = if body.is_empty() {
+                    format!("HTTP/1.1 {status}\r\nConnection: keep-alive\r\n\r\n")
+                } else {
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+            seen
+        });
+
+        let client = ChApiClient::new(&sock);
+        client.vm_create(&json!({"memory":{"size":67108864}})).await.unwrap();
+        client.vm_boot().await.unwrap();
+        let info = client.vm_info().await.unwrap();
+        assert_eq!(info["state"], "Running");
+        client.vm_pause().await.unwrap();
+        client.vm_resize(Some(2), Some(134_217_728)).await.unwrap();
+        client.vm_snapshot(dir.path()).await.unwrap();
+        client.vm_resume().await.unwrap();
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 7);
+        assert!(seen[0].starts_with("PUT /api/v1/vm.create "));
+        assert!(seen[2].starts_with("GET /api/v1/vm.info "));
+        assert!(seen[4].starts_with("PUT /api/v1/vm.resize "));
+        assert!(seen[5].starts_with("PUT /api/v1/vm.snapshot "));
+
+        // Verify 4 KB BLAKE3 CAS chunking produces deterministic digests.
+        let cas_dir = dir.path().join("cas-sample");
+        fs::create_dir_all(&cas_dir).unwrap();
+        fs::write(cas_dir.join("memory-ranges"), vec![0xab; 10_000]).unwrap();
+        let m = chunk_directory_4kb_cas(&cas_dir).unwrap();
+        assert_eq!(m.files.len(), 1);
+        assert_eq!(m.files[0].chunk_digests_4kb.len(), 3); // 4096 + 4096 + 1808
+
+        // Verify CloudHypervisorDriver VmmDriver contract cleanly without /dev/kvm.
+        let drv = CloudHypervisorDriver::open(dir.path(), "/nonexistent/ch").unwrap();
+        let vm_id = drv.claim_warm_vm(2, 128 * 1024 * 1024).await.unwrap();
+        drv.set_vcpu_acpi_psci(vm_id, 4).await.unwrap();
+        drv.resize_virtio_mem(vm_id, 256 * 1024 * 1024).await.unwrap();
+        drv.multifd_precopy(vm_id, HostId([9; 32])).await.unwrap();
+        drv.quiesce(vm_id).await.unwrap();
+    }
+}

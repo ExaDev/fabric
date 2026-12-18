@@ -3,6 +3,9 @@
 //! `kvm_internal::VmmDriver`, `CloudHypervisorConfig` builder, `LocalSandboxVmmDriver`,
 //! and `SplitDaxPinTable` (`Spike S3`).
 
+pub mod cloud_hypervisor;
+pub mod initramfs;
+pub mod macos_runtimes;
 pub mod remote_runner;
 
 use async_trait::async_trait;

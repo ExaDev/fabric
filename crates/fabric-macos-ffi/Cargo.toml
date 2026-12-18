@@ -14,11 +14,51 @@ dbg_macro = "deny"
 
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
+blake3.workspace = true
 serde.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-virtualization = { version = "0.3.2", default-features = false, features = ["std", "VZVirtualMachine", "VZLinuxRosettaDirectoryShare", "VZDirectoryShare"] }
-rustix = { version = "1", features = ["fs"] }
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSFileHandle", "NSObject", "NSString", "NSURL"] }
+objc2-virtualization = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "VZVirtualMachine",
+    "VZVirtualMachineConfiguration",
+    "VZBootLoader",
+    "VZLinuxBootLoader",
+    "VZPlatformConfiguration",
+    "VZGenericPlatformConfiguration",
+    "VZGenericMachineIdentifier",
+    "VZSerialPortConfiguration",
+    "VZSerialPortAttachment",
+    "VZVirtioConsoleDeviceSerialPortConfiguration",
+    "VZFileHandleSerialPortAttachment",
+    "VZEntropyDeviceConfiguration",
+    "VZVirtioEntropyDeviceConfiguration",
+    "VZSocketDeviceConfiguration",
+    "VZVirtioSocketDeviceConfiguration",
+    "VZDirectorySharingDeviceConfiguration",
+    "VZVirtioFileSystemDeviceConfiguration",
+    "VZDirectoryShare",
+    "VZSharedDirectory",
+    "VZSingleDirectoryShare",
+    "VZLinuxRosettaDirectoryShare",
+    "VZStorageDeviceConfiguration",
+    "VZStorageDeviceAttachment",
+    "VZVirtioBlockDeviceConfiguration",
+    "VZDiskImageStorageDeviceAttachment",
+    "VZNetworkDeviceConfiguration",
+    "VZNetworkDeviceAttachment",
+    "VZVirtioNetworkDeviceConfiguration",
+    "VZFileHandleNetworkDeviceAttachment",
+    "VZMemoryBalloonDeviceConfiguration",
+    "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",
+] }
+rustix = { version = "1", features = ["fs", "pipe"] }
 
 [dev-dependencies]
 tempfile = "3"

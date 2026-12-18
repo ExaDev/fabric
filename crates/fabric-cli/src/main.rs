@@ -170,6 +170,40 @@ enum SubCmd {
     },
     /// Probe native macOS host dataplane (objc2 Virtualization, FSKit, APFS F_FULLFSYNC).
     ProbeMacos,
+    /// Manage microVMs via local fabricd daemon (boot, list, snapshot, stop).
+    Vm {
+        #[command(subcommand)]
+        action: VmSubCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum VmSubCmd {
+    /// Boot a microVM or claim a warm slot on the local fabricd node.
+    Boot {
+        #[arg(long, default_value = "sandbox")]
+        kernel: String,
+        #[arg(long)]
+        initrd: Option<String>,
+        #[arg(long, default_value = "quiet")]
+        cmdline: String,
+        #[arg(long, default_value_t = 1)]
+        vcpus: u32,
+        #[arg(long, default_value_t = 134_217_728)]
+        memory_bytes: u64,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// List active microVMs managed by fabricd.
+    List,
+    /// Snapshot a running or claimed microVM into 4 KB BLAKE3 CAS.
+    Snapshot {
+        vm_id: String,
+        #[arg(long, default_value = "snap-1")]
+        name: String,
+    },
+    /// Stop and quiesce a microVM managed by fabricd.
+    Stop { vm_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +595,109 @@ async fn dispatch_daemon_or_probe(
                 other => Err(format!("unexpected remote-exec response: {other:?}")),
             }
         }
+        SubCmd::Vm { action } => match action {
+            VmSubCmd::Boot {
+                kernel,
+                initrd,
+                cmdline,
+                vcpus,
+                memory_bytes,
+                runtime,
+            } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmBoot {
+                        kernel_path: kernel,
+                        initrd_path: initrd,
+                        cmdline,
+                        vcpus,
+                        memory_bytes,
+                        runtime_id: runtime,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmInfo(info) => {
+                        if json {
+                            serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+                        } else {
+                            Ok(format!(
+                                "vm booted id={} runtime={} state={} vcpus={} mem_bytes={}",
+                                info.vm_id_hex, info.runtime_id, info.state, info.vcpus, info.memory_bytes
+                            ))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm boot response: {other:?}")),
+                }
+            }
+            VmSubCmd::List => {
+                let resp = send_daemon_request(socket_path, &DaemonControlReq::VmList)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmList(list) => {
+                        if json {
+                            serde_json::to_string_pretty(&list).map_err(|e| e.to_string())
+                        } else {
+                            Ok(format!("vms={}", list.len()))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm list response: {other:?}")),
+                }
+            }
+            VmSubCmd::Snapshot { vm_id, name } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmSnapshot {
+                        vm_id_hex: vm_id,
+                        snap_name: name,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmSnapshotted {
+                        vm_id_hex,
+                        snapshot_root,
+                    } => {
+                        let root_hex = hex(&snapshot_root.0);
+                        if json {
+                            Ok(serde_json::json!({
+                                "vm_id_hex": vm_id_hex,
+                                "snapshot_root": root_hex,
+                            })
+                            .to_string())
+                        } else {
+                            Ok(format!("vm snapshot id={vm_id_hex} root={root_hex}"))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm snapshot response: {other:?}")),
+                }
+            }
+            VmSubCmd::Stop { vm_id } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmStop { vm_id_hex: vm_id },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::Ack => {
+                        if json {
+                            Ok(serde_json::json!({ "stopped": true }).to_string())
+                        } else {
+                            Ok("vm stopped".into())
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm stop response: {other:?}")),
+                }
+            }
+        },
         _ => unreachable!(),
     }
 }
@@ -579,6 +716,7 @@ async fn dispatch(
             | SubCmd::CasPut { .. }
             | SubCmd::CasGet { .. }
             | SubCmd::RemoteExec { .. }
+            | SubCmd::Vm { .. }
     ) {
         return dispatch_daemon_or_probe(state_dir, socket_path, cmd, json).await;
     }
@@ -1203,6 +1341,7 @@ async fn dispatch(
         | SubCmd::Join { .. }
         | SubCmd::CasPut { .. }
         | SubCmd::CasGet { .. }
-        | SubCmd::RemoteExec { .. } => unreachable!("handled above"),
+        | SubCmd::RemoteExec { .. }
+        | SubCmd::Vm { .. } => unreachable!("handled above"),
     }
 }

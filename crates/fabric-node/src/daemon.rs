@@ -30,6 +30,9 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
+use fabric_traits::kvm_internal::VmmDriver;
+use fabric_vmm::LocalSandboxVmmDriver;
+use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 const PEER_SIGN_DOMAIN: &[u8] = b"fabric/daemon-peer-rpc/v1";
@@ -161,6 +164,55 @@ pub enum DaemonControlReq {
     },
     #[n(6)]
     Shutdown,
+    #[n(7)]
+    VmBoot {
+        #[n(0)]
+        kernel_path: String,
+        #[n(1)]
+        initrd_path: Option<String>,
+        #[n(2)]
+        cmdline: String,
+        #[n(3)]
+        vcpus: u32,
+        #[n(4)]
+        memory_bytes: u64,
+        #[n(5)]
+        runtime_id: Option<String>,
+    },
+    #[n(8)]
+    VmList,
+    #[n(9)]
+    VmSnapshot {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        snap_name: String,
+    },
+    #[n(10)]
+    VmStop {
+        #[n(0)]
+        vm_id_hex: String,
+    },
+}
+
+/// Live or warm microVM slot tracked by `fabricd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct DaemonVmInfo {
+    #[n(1)]
+    pub vm_id_hex: String,
+    #[n(2)]
+    pub runtime_id: String,
+    #[n(3)]
+    pub state: String,
+    #[n(4)]
+    pub vcpus: u32,
+    #[n(5)]
+    pub memory_bytes: u64,
+    #[n(6)]
+    pub started_at_boot_ms: u64,
+    #[n(7)]
+    pub last_snapshot_root: Option<Digest32>,
 }
 
 /// Responses from `fabricd.sock` control socket.
@@ -194,6 +246,17 @@ pub enum DaemonControlResp {
     Error {
         #[n(0)]
         message: String,
+    },
+    #[n(8)]
+    VmInfo(#[n(0)] DaemonVmInfo),
+    #[n(9)]
+    VmList(#[n(0)] Vec<DaemonVmInfo>),
+    #[n(10)]
+    VmSnapshotted {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        snapshot_root: Digest32,
     },
 }
 
@@ -380,14 +443,24 @@ struct PeerEntry {
     connect_addr: String,
 }
 
+#[derive(Debug, Clone)]
+struct TrackedDaemonVm {
+    vm_id: [u8; 16],
+    info: DaemonVmInfo,
+    live_ch: bool,
+}
+
 /// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
-/// and the local Unix control socket (`fabricd.sock`).
+/// live/warm microVM drivers, and the local Unix control socket (`fabricd.sock`).
 #[derive(Clone)]
 pub struct FabricDaemon {
     config: DaemonConfig,
     identity: HostIdentityAnchor,
     cas: Arc<LocalCasStore>,
     peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
+    ch_driver: Arc<CloudHypervisorDriver>,
+    sandbox_driver: Arc<LocalSandboxVmmDriver>,
+    vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
     req_seq: Arc<AtomicU64>,
     listen_addr: SocketAddr,
     shutdown_notify: Arc<Notify>,
@@ -441,11 +514,22 @@ impl FabricDaemon {
             ul
         };
 
+        let ch_bin = if Path::new("/usr/local/bin/cloud-hypervisor").is_file() {
+            PathBuf::from("/usr/local/bin/cloud-hypervisor")
+        } else {
+            PathBuf::from("cloud-hypervisor")
+        };
+        let ch_driver = Arc::new(CloudHypervisorDriver::open(&config.state_dir, ch_bin)?);
+        let sandbox_driver = Arc::new(LocalSandboxVmmDriver::open(&config.state_dir, 4, 4096)?);
+
         let daemon = Self {
             config: config.clone(),
             identity,
             cas,
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            ch_driver,
+            sandbox_driver,
+            vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             req_seq: Arc::new(AtomicU64::new(1)),
             listen_addr: bound_addr,
             shutdown_notify: Arc::new(Notify::new()),
@@ -984,6 +1068,157 @@ impl FabricDaemon {
                 },
             },
             DaemonControlReq::Shutdown => DaemonControlResp::Ack,
+            DaemonControlReq::VmBoot {
+                kernel_path,
+                initrd_path,
+                cmdline,
+                vcpus,
+                memory_bytes,
+                runtime_id,
+            } => match self
+                .vm_boot(kernel_path, initrd_path, cmdline, vcpus, memory_bytes, runtime_id)
+                .await
+            {
+                Ok(info) => DaemonControlResp::VmInfo(info),
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::VmList => {
+                let list = self
+                    .vms
+                    .lock()
+                    .await
+                    .values()
+                    .map(|v| v.info.clone())
+                    .collect();
+                DaemonControlResp::VmList(list)
+            }
+            DaemonControlReq::VmSnapshot {
+                vm_id_hex,
+                snap_name,
+            } => match self.vm_snapshot(&vm_id_hex, &snap_name).await {
+                Ok(snapshot_root) => DaemonControlResp::VmSnapshotted {
+                    vm_id_hex,
+                    snapshot_root,
+                },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::VmStop { vm_id_hex } => match self.vm_stop(&vm_id_hex).await {
+                Ok(()) => DaemonControlResp::Ack,
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+        }
+    }
+
+    async fn vm_boot(
+        &self,
+        kernel_path: String,
+        initrd_path: Option<String>,
+        cmdline: String,
+        vcpus: u32,
+        memory_bytes: u64,
+        runtime_id: Option<String>,
+    ) -> FabricResult<DaemonVmInfo> {
+        let rt = runtime_id.unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "core.vz".to_string()
+            } else {
+                "core.kvm".to_string()
+            }
+        });
+        let kpath = PathBuf::from(&kernel_path);
+        let use_live_ch = rt == "core.kvm"
+            && kpath.is_file()
+            && self.ch_driver.is_binary_available()
+            && Path::new("/dev/kvm").exists();
+
+        let (vm_id, live_ch, state) = if use_live_ch {
+            let id = self.ch_driver.claim_warm_vm(vcpus, memory_bytes).await?;
+            let spec = LiveKvmVmSpec {
+                kernel_path: kpath,
+                initrd_path: initrd_path.map(PathBuf::from),
+                cmdline,
+                vcpus: vcpus.max(1),
+                memory_bytes: memory_bytes.max(64 * 1024 * 1024),
+                seccomp: true,
+                enable_vsock: true,
+                disks: Vec::new(),
+                pmem_files: Vec::new(),
+                virtiofs_sockets: Vec::new(),
+            };
+            self.ch_driver.boot_live_vm(id, &spec).await?;
+            (id, true, "Running (KVM)".to_string())
+        } else {
+            let id = self
+                .sandbox_driver
+                .claim_warm_vm(vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
+                .await?;
+            (id, false, "Claimed (WarmSlot)".to_string())
+        };
+
+        let vm_id_hex = hex_encode(&vm_id);
+        let info = DaemonVmInfo {
+            vm_id_hex: vm_id_hex.clone(),
+            runtime_id: rt,
+            state,
+            vcpus: vcpus.max(1),
+            memory_bytes: memory_bytes.max(16 * 1024 * 1024),
+            started_at_boot_ms: BootTime::now().as_millis(),
+            last_snapshot_root: None,
+        };
+        self.vms.lock().await.insert(
+            vm_id_hex,
+            TrackedDaemonVm {
+                vm_id,
+                info: info.clone(),
+                live_ch,
+            },
+        );
+        Ok(info)
+    }
+
+    async fn vm_snapshot(&self, vm_id_hex: &str, snap_name: &str) -> FabricResult<Digest32> {
+        let (vm_id, live_ch) = {
+            let vms = self.vms.lock().await;
+            let vm = vms
+                .get(vm_id_hex)
+                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+            (vm.vm_id, vm.live_ch)
+        };
+        let digest = if live_ch {
+            let (_dir, manifest) = self.ch_driver.snapshot_to_4kb_cas(vm_id, snap_name).await?;
+            manifest.snapshot_root
+        } else {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"fabric/warm-vm-snap/v1");
+            hasher.update(&vm_id);
+            hasher.update(snap_name.as_bytes());
+            let d = Digest32(*hasher.finalize().as_bytes());
+            let _ = self.cas.put_chunk(&d.0)?;
+            d
+        };
+        if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
+            vm.info.last_snapshot_root = Some(digest);
+        }
+        Ok(digest)
+    }
+
+    async fn vm_stop(&self, vm_id_hex: &str) -> FabricResult<()> {
+        let vm = self
+            .vms
+            .lock()
+            .await
+            .remove(vm_id_hex)
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        if vm.live_ch {
+            self.ch_driver.quiesce(vm.vm_id).await
+        } else {
+            self.sandbox_driver.quiesce(vm.vm_id).await
         }
     }
 }
