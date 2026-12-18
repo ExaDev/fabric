@@ -549,7 +549,9 @@ dependencies = [
  "blake3",
  "fabric-schema",
  "fabric-traits",
+ "minicbor",
  "serde",
+ "tokio",
 ]
 
 [[package]]

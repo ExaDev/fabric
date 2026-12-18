@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv6Addr;
 use std::sync::Mutex;
 
+pub mod live_server;
 pub mod session_attach;
 
 use fabric_schema::clock::BootTime;
@@ -180,6 +181,14 @@ impl SessionProxyController {
             .lock()
             .ok()
             .and_then(|g| g.sessions.get(&entity_id).map(|s| s.liveness_source))
+    }
+
+    /// Return the `wg_vip` assigned to a tracked session.
+    pub fn session_vip(&self, entity_id: EntityId) -> Option<Ipv6Addr> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.sessions.get(&entity_id).map(|s| s.wg_vip))
     }
 
     /// Single-flight `< 10 ms` `HRW(wg_vip, epoch)` dormant wake returning `(winner_host, already_waking)`.
