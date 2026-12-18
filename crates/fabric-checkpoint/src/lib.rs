@@ -134,6 +134,10 @@ impl LocalCasStore {
         self.state.lock().await.latest_fsync_epoch
     }
 
+    pub async fn persisted_gen(&self) -> u64 {
+        self.state.lock().await.persisted_gen
+    }
+
     pub async fn bump_fsync_epoch(&self) -> FabricResult<u64> {
         let (next, bytes) = {
             let mut guard = self.state.lock().await;
@@ -770,6 +774,26 @@ impl CheckpointDag {
     }
 }
 
+fn sync_file_durable(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        match rustix::fs::fcntl_fullfsync(file).map_err(std::io::Error::from) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    || e.kind() == std::io::ErrorKind::InvalidInput =>
+            {
+                file.sync_all()
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_all()
+    }
+}
+
 fn write_atomic_sync(target: &Path, bytes: &[u8]) -> FabricResult<()> {
     let tmp = target.with_extension("tmp");
     {
@@ -780,11 +804,17 @@ fn write_atomic_sync(target: &Path, bytes: &[u8]) -> FabricResult<()> {
             .open(&tmp)
             .map_err(|e| FabricError::Transport(format!("open tmp {}: {e}", tmp.display())))?;
         f.write_all(bytes)
-            .and_then(|()| f.sync_all())
+            .and_then(|()| sync_file_durable(&f))
             .map_err(|e| FabricError::Transport(format!("sync tmp {}: {e}", tmp.display())))?;
     }
     fs::rename(&tmp, target)
         .map_err(|e| FabricError::Transport(format!("rename {}: {e}", target.display())))?;
+    #[cfg(unix)]
+    if let Some(parent) = target.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 

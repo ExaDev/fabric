@@ -6,6 +6,8 @@ use fabric_checkpoint::{CheckpointDag, LocalCasStore};
 use fabric_control::zero_trust::ShredCoordinator;
 use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
 use fabric_ledger::{FabricLedger, LedgerPolicy};
+use fabric_macos_ffi::probe_macos_dataplane;
+use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::session_attach::SessionAttachController;
@@ -33,6 +35,10 @@ struct Cli {
     /// Override Fabric local state directory (default: $HOME/.fabric).
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
+
+    /// Override fabricd Unix control socket path (default: <state-dir>/fabricd.sock).
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -147,6 +153,23 @@ enum SubCmd {
         #[arg(long, default_value_t = 5)]
         peer_abi: u32,
     },
+    /// Query live fabricd daemon status and joined cluster peers via fabricd.sock.
+    DaemonStatus,
+    /// Join a remote fabricd peer over TCP via local fabricd.sock.
+    Join { addr: String },
+    /// Store and replicate a file via local fabricd.sock and print its CAS manifest digest.
+    CasPut { file: PathBuf },
+    /// Retrieve a replicated CAS object from fabricd.sock (or peer fallback) to a file.
+    CasGet { digest_hex: String, out: PathBuf },
+    /// Execute a sandboxed command locally or on a remote joined fabricd peer.
+    RemoteExec {
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Probe native macOS host dataplane (objc2 Virtualization, FSKit, APFS F_FULLFSYNC).
+    ProbeMacos,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,8 +361,9 @@ fn run_sandbox_cmd(cwd: &Path, cmd: &[String]) -> Result<i32, String> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
+    let socket_path = cli.socket.unwrap_or_else(|| state_dir.join("fabricd.sock"));
 
-    match dispatch(&state_dir, cli.cmd, cli.json).await {
+    match dispatch(&state_dir, &socket_path, cli.cmd, cli.json).await {
         Ok(output) => {
             println!("{output}");
             ExitCode::SUCCESS
@@ -351,7 +375,214 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(state_dir: &Path, cmd: SubCmd, json: bool) -> Result<String, String> {
+async fn dispatch_daemon_or_probe(
+    state_dir: &Path,
+    socket_path: &Path,
+    cmd: SubCmd,
+    json: bool,
+) -> Result<String, String> {
+    match cmd {
+        SubCmd::ProbeMacos => {
+            let report = probe_macos_dataplane(state_dir);
+            if json {
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "is_macos={} os={} arch={} page_size={} vz_supported={} rosetta={} fskit={} apfs_fullfsync={}",
+                    report.is_macos,
+                    report.os_version,
+                    report.arch,
+                    report.host_page_size,
+                    report.vz_supported,
+                    report.rosetta_availability,
+                    report.fskit_present,
+                    report.apfs_fullfsync_ok
+                ))
+            }
+        }
+        SubCmd::DaemonStatus => {
+            let resp = send_daemon_request(socket_path, &DaemonControlReq::Status)
+                .await
+                .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::Status(s) => {
+                    if json {
+                        serde_json::to_string_pretty(&s).map_err(|e| e.to_string())
+                    } else {
+                        let peer_desc: Vec<String> = s
+                            .peers
+                            .iter()
+                            .map(|p| {
+                                format!(
+                                    "{}({}/{}/{:?})",
+                                    p.node_name, p.os, p.arch, p.clock_source
+                                )
+                            })
+                            .collect();
+                        Ok(format!(
+                            "node={} host_id={} os={}/{} clock={:?} persisted_gen={} fsync_epoch={} peers=[{}]",
+                            s.node_name,
+                            &s.host_id_hex[..16],
+                            s.os,
+                            s.arch,
+                            s.clock_source,
+                            s.persisted_gen,
+                            s.fsync_epoch,
+                            peer_desc.join(", ")
+                        ))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected daemon status response: {other:?}")),
+            }
+        }
+        SubCmd::Join { addr } => {
+            let resp = send_daemon_request(socket_path, &DaemonControlReq::JoinPeer { addr })
+                .await
+                .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::Joined(p) => {
+                    if json {
+                        serde_json::to_string_pretty(&p).map_err(|e| e.to_string())
+                    } else {
+                        Ok(format!(
+                            "joined peer={} os={}/{} clock={:?} addr={}",
+                            p.node_name, p.os, p.arch, p.clock_source, p.listen_addr
+                        ))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected join response: {other:?}")),
+            }
+        }
+        SubCmd::CasPut { file } => {
+            let data = fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+            let resp = send_daemon_request(socket_path, &DaemonControlReq::CasPut { data })
+                .await
+                .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::CasPutAck {
+                    manifest_digest,
+                    payload_digest,
+                    replicated_peers,
+                } => {
+                    let manifest_hex = hex(&manifest_digest.0);
+                    let payload_hex = hex(&payload_digest.0);
+                    if json {
+                        Ok(serde_json::json!({
+                            "manifest_digest_hex": manifest_hex,
+                            "payload_digest_hex": payload_hex,
+                            "replicated_peers": replicated_peers,
+                        })
+                        .to_string())
+                    } else {
+                        Ok(format!(
+                            "cas-put manifest={manifest_hex} payload={payload_hex} replicated_peers={replicated_peers}"
+                        ))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected cas-put response: {other:?}")),
+            }
+        }
+        SubCmd::CasGet { digest_hex, out } => {
+            let raw = unhex(&digest_hex)?;
+            if raw.len() != 32 {
+                return Err(format!("digest must be 64 hex chars, got {}", digest_hex.len()));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            let resp = send_daemon_request(
+                socket_path,
+                &DaemonControlReq::CasGet {
+                    digest: Digest32(arr),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::CasData { data } => {
+                    fs::write(&out, &data)
+                        .map_err(|e| format!("write {}: {e}", out.display()))?;
+                    if json {
+                        Ok(serde_json::json!({
+                            "digest_hex": digest_hex,
+                            "bytes": data.len(),
+                            "out": out,
+                        })
+                        .to_string())
+                    } else {
+                        Ok(format!("cas-get wrote {} bytes to {}", data.len(), out.display()))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected cas-get response: {other:?}")),
+            }
+        }
+        SubCmd::RemoteExec { peer, command } => {
+            let resp = send_daemon_request(
+                socket_path,
+                &DaemonControlReq::ExecRemote {
+                    target_peer: peer,
+                    command,
+                    timeout_secs: 30,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::Exec(outcome) => {
+                    let stdout_s = String::from_utf8_lossy(&outcome.stdout).into_owned();
+                    let stderr_s = String::from_utf8_lossy(&outcome.stderr).into_owned();
+                    if json {
+                        Ok(serde_json::json!({
+                            "exit_code": outcome.exit_code,
+                            "executed_on_node": outcome.executed_on_node,
+                            "executed_on_host_id": hex(&outcome.executed_on_host_id.0),
+                            "stdout": stdout_s,
+                            "stderr": stderr_s,
+                        })
+                        .to_string())
+                    } else {
+                        Ok(format!(
+                            "remote-exec node={} exit={} stdout={}{}",
+                            outcome.executed_on_node,
+                            outcome.exit_code,
+                            stdout_s.trim_end(),
+                            if stderr_s.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" stderr={}", stderr_s.trim_end())
+                            }
+                        ))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected remote-exec response: {other:?}")),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn dispatch(
+    state_dir: &Path,
+    socket_path: &Path,
+    cmd: SubCmd,
+    json: bool,
+) -> Result<String, String> {
+    if matches!(
+        cmd,
+        SubCmd::ProbeMacos
+            | SubCmd::DaemonStatus
+            | SubCmd::Join { .. }
+            | SubCmd::CasPut { .. }
+            | SubCmd::CasGet { .. }
+            | SubCmd::RemoteExec { .. }
+    ) {
+        return dispatch_daemon_or_probe(state_dir, socket_path, cmd, json).await;
+    }
+
     let cas = LocalCasStore::open(state_dir, LeaseTimingPolicy::default())
         .map_err(|e| e.to_string())?;
     let mut dag = CheckpointDag::open(state_dir, CheckpointDag::DEFAULT_RING_CAP)
@@ -967,5 +1198,11 @@ async fn dispatch(state_dir: &Path, cmd: SubCmd, json: bool) -> Result<String, S
                 ))
             }
         }
+        SubCmd::ProbeMacos
+        | SubCmd::DaemonStatus
+        | SubCmd::Join { .. }
+        | SubCmd::CasPut { .. }
+        | SubCmd::CasGet { .. }
+        | SubCmd::RemoteExec { .. } => unreachable!("handled above"),
     }
 }

@@ -1,0 +1,1016 @@
+//! Long-running `fabricd` cluster daemon:
+//! - Authenticated peer TCP server + outbound peer join (`Ed25519` signed CBOR frames)
+//! - Distributed `LocalCasStore` chunk replication & peer fallback fetch (BLAKE3 verified)
+//! - Sandboxed `ExecRemote` execution across cluster peers
+//! - Unix domain control socket (`fabricd.sock`, mode `0600`) for `fabric` CLI
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use fabric_checkpoint::{CAS_CHUNK_BYTES, LocalCasStore};
+use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_traits::{FabricError, FabricResult};
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
+
+const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
+const PEER_SIGN_DOMAIN: &[u8] = b"fabric/daemon-peer-rpc/v1";
+const MANIFEST_MAGIC: [u8; 4] = *b"FM7C";
+
+/// Configuration for starting a `FabricDaemon` instance.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub state_dir: PathBuf,
+    pub node_name: String,
+    pub listen_addr: SocketAddr,
+    pub socket_path: PathBuf,
+    pub bootstrap_peers: Vec<String>,
+}
+
+/// Metadata exchanged during mutually-authenticated `PeerHello` / `PeerHelloAck`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct PeerMeta {
+    #[n(1)]
+    pub node_name: String,
+    #[n(2)]
+    pub host_id: HostId,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub hw_pubkey: [u8; 32],
+    #[n(4)]
+    pub os: String,
+    #[n(5)]
+    pub arch: String,
+    #[n(6)]
+    pub clock_source: ClockSourceKind,
+    #[n(7)]
+    pub listen_addr: String,
+}
+
+/// Live status snapshot returned by `DaemonControlReq::Status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct DaemonStatusReport {
+    #[n(1)]
+    pub node_name: String,
+    #[n(2)]
+    pub host_id_hex: String,
+    #[n(3)]
+    pub fabric_id_hex: String,
+    #[n(4)]
+    pub os: String,
+    #[n(5)]
+    pub arch: String,
+    #[n(6)]
+    pub clock_source: ClockSourceKind,
+    #[n(7)]
+    pub boot_time_ms: u64,
+    #[n(8)]
+    pub persisted_gen: u64,
+    #[n(9)]
+    pub fsync_epoch: u64,
+    #[n(10)]
+    pub hardware_backend: HardwareKeyBackend,
+    #[n(11)]
+    pub hardware_backed: bool,
+    #[n(12)]
+    pub listen_addr: String,
+    #[n(13)]
+    pub socket_path: String,
+    #[n(14)]
+    pub peers: Vec<PeerMeta>,
+}
+
+/// Output of local or peer-routed `ExecRemote` invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct RemoteExecOutcome {
+    #[n(1)]
+    pub exit_code: i32,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub stdout: Vec<u8>,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub stderr: Vec<u8>,
+    #[n(4)]
+    pub executed_on_host_id: HostId,
+    #[n(5)]
+    pub executed_on_node: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct CasObjectManifest {
+    #[cbor(n(1), with = "minicbor::bytes")]
+    magic: [u8; 4],
+    #[n(2)]
+    total_bytes: u64,
+    #[n(3)]
+    payload_digest: Digest32,
+    #[n(4)]
+    chunks: Vec<Digest32>,
+}
+
+/// Operations on the `fabricd.sock` Unix control socket.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub enum DaemonControlReq {
+    #[n(0)]
+    Status,
+    #[n(1)]
+    Peers,
+    #[n(2)]
+    JoinPeer {
+        #[n(0)]
+        addr: String,
+    },
+    #[n(3)]
+    CasPut {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    #[n(4)]
+    CasGet {
+        #[n(0)]
+        digest: Digest32,
+    },
+    #[n(5)]
+    ExecRemote {
+        #[n(0)]
+        target_peer: Option<String>,
+        #[n(1)]
+        command: Vec<String>,
+        #[n(2)]
+        timeout_secs: u64,
+    },
+    #[n(6)]
+    Shutdown,
+}
+
+/// Responses from `fabricd.sock` control socket.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub enum DaemonControlResp {
+    #[n(0)]
+    Status(#[n(0)] DaemonStatusReport),
+    #[n(1)]
+    Peers(#[n(0)] Vec<PeerMeta>),
+    #[n(2)]
+    Joined(#[n(0)] PeerMeta),
+    #[n(3)]
+    CasPutAck {
+        #[n(0)]
+        manifest_digest: Digest32,
+        #[n(1)]
+        payload_digest: Digest32,
+        #[n(2)]
+        replicated_peers: u32,
+    },
+    #[n(4)]
+    CasData {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    #[n(5)]
+    Exec(#[n(0)] RemoteExecOutcome),
+    #[n(6)]
+    Ack,
+    #[n(7)]
+    Error {
+        #[n(0)]
+        message: String,
+    },
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(index_only)]
+enum PeerFrameOp {
+    #[n(1)]
+    PeerHello = 1,
+    #[n(2)]
+    PeerHelloAck = 2,
+    #[n(3)]
+    CasPutChunk = 3,
+    #[n(4)]
+    CasGetChunk = 4,
+    #[n(5)]
+    ExecRun = 5,
+    #[n(6)]
+    ExecResult = 6,
+    #[n(7)]
+    Ack = 7,
+    #[n(8)]
+    Error = 8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct PeerFrameEnvelope {
+    #[n(1)]
+    request_id: u64,
+    #[n(2)]
+    sender_host_id: HostId,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    sender_pubkey: [u8; 32],
+    #[n(4)]
+    op: PeerFrameOp,
+    #[cbor(n(5), with = "minicbor::bytes")]
+    payload: Vec<u8>,
+    #[cbor(n(6), with = "minicbor::bytes")]
+    signature: [u8; 64],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct CasPutChunkPayload {
+    #[n(1)]
+    digest: Digest32,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct ExecRunPayload {
+    #[n(1)]
+    command: Vec<String>,
+    #[n(2)]
+    timeout_secs: u64,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn peer_frame_signing_digest(
+    request_id: u64,
+    sender_host_id: &HostId,
+    sender_pubkey: &[u8; 32],
+    op: PeerFrameOp,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(PEER_SIGN_DOMAIN);
+    h.update(&request_id.to_be_bytes());
+    h.update(&sender_host_id.0);
+    h.update(sender_pubkey);
+    h.update(&[op as u8]);
+    let len_u64 = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+    h.update(&len_u64.to_be_bytes());
+    h.update(payload);
+    *h.finalize().as_bytes()
+}
+
+fn sign_peer_frame(
+    identity: &HostIdentityAnchor,
+    request_id: u64,
+    op: PeerFrameOp,
+    payload: Vec<u8>,
+) -> PeerFrameEnvelope {
+    let sk = identity.signing_key();
+    let digest = peer_frame_signing_digest(
+        request_id,
+        &identity.host_id,
+        &identity.hw_pubkey,
+        op,
+        &payload,
+    );
+    let sig = sk.sign(&digest);
+    PeerFrameEnvelope {
+        request_id,
+        sender_host_id: identity.host_id,
+        sender_pubkey: identity.hw_pubkey,
+        op,
+        payload,
+        signature: sig.to_bytes(),
+    }
+}
+
+fn verify_peer_frame(env: &PeerFrameEnvelope) -> FabricResult<()> {
+    if HostId(env.sender_pubkey) != env.sender_host_id {
+        return Err(FabricError::Denied(
+            "peer frame sender_host_id does not match sender_pubkey".into(),
+        ));
+    }
+    let vk = VerifyingKey::from_bytes(&env.sender_pubkey)
+        .map_err(|e| FabricError::Denied(format!("invalid peer ed25519 pubkey: {e}")))?;
+    let digest = peer_frame_signing_digest(
+        env.request_id,
+        &env.sender_host_id,
+        &env.sender_pubkey,
+        env.op,
+        &env.payload,
+    );
+    let sig = Signature::from_bytes(&env.signature);
+    vk.verify(&digest, &sig)
+        .map_err(|e| FabricError::Denied(format!("invalid peer frame signature: {e}")))
+}
+
+async fn write_framed_bytes<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> FabricResult<()> {
+    if bytes.len() > MAX_DAEMON_FRAME_LEN {
+        return Err(FabricError::InvalidState(format!(
+            "frame size {} exceeds limit {MAX_DAEMON_FRAME_LEN}",
+            bytes.len()
+        )));
+    }
+    let len_u32 = u32::try_from(bytes.len())
+        .map_err(|_| FabricError::InvalidState("frame length overflow".into()))?;
+    writer
+        .write_all(&len_u32.to_be_bytes())
+        .await
+        .map_err(|e| FabricError::Transport(format!("write frame len: {e}")))?;
+    writer
+        .write_all(bytes)
+        .await
+        .map_err(|e| FabricError::Transport(format!("write frame body: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| FabricError::Transport(format!("flush frame: {e}")))
+}
+
+async fn read_framed_bytes<R: AsyncReadExt + Unpin>(reader: &mut R) -> FabricResult<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| FabricError::Transport(format!("read frame len: {e}")))?;
+    let body_len = u32::from_be_bytes(len_buf) as usize;
+    if body_len == 0 || body_len > MAX_DAEMON_FRAME_LEN {
+        return Err(FabricError::InvalidState(format!(
+            "invalid frame length {body_len}"
+        )));
+    }
+    let mut buf = vec![0u8; body_len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| FabricError::Transport(format!("read frame body: {e}")))?;
+    Ok(buf)
+}
+
+#[derive(Debug, Clone)]
+struct PeerEntry {
+    meta: PeerMeta,
+    connect_addr: String,
+}
+
+/// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
+/// and the local Unix control socket (`fabricd.sock`).
+#[derive(Clone)]
+pub struct FabricDaemon {
+    config: DaemonConfig,
+    identity: HostIdentityAnchor,
+    cas: Arc<LocalCasStore>,
+    peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
+    req_seq: Arc<AtomicU64>,
+    listen_addr: SocketAddr,
+    shutdown_notify: Arc<Notify>,
+}
+
+impl std::fmt::Debug for FabricDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FabricDaemon")
+            .field("node_name", &self.identity.node_name)
+            .field("host_id", &self.identity.host_id)
+            .field("listen_addr", &self.listen_addr)
+            .field("socket_path", &self.config.socket_path)
+            .finish()
+    }
+}
+
+impl FabricDaemon {
+    /// Start `FabricDaemon`, bind TCP + Unix sockets, join bootstrap peers, and spawn accept loops.
+    pub async fn start(config: DaemonConfig) -> FabricResult<Self> {
+        fs::create_dir_all(&config.state_dir)
+            .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
+        fs::create_dir_all(config.state_dir.join("exec-work"))
+            .map_err(|e| FabricError::Transport(format!("create exec-work dir: {e}")))?;
+
+        let identity = load_or_create_host_identity(&config.state_dir, &config.node_name)?;
+        let cas = Arc::new(LocalCasStore::open(
+            &config.state_dir,
+            LeaseTimingPolicy::default(),
+        )?);
+
+        let tcp_listener = TcpListener::bind(config.listen_addr)
+            .await
+            .map_err(|e| FabricError::Transport(format!("bind fabricd tcp: {e}")))?;
+        let bound_addr = tcp_listener
+            .local_addr()
+            .map_err(|e| FabricError::Transport(format!("fabricd local_addr: {e}")))?;
+
+        #[cfg(unix)]
+        let unix_listener = {
+            if let Some(parent) = config.socket_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| FabricError::Transport(format!("mkdir socket parent: {e}")))?;
+            }
+            if config.socket_path.exists() {
+                let _ = fs::remove_file(&config.socket_path);
+            }
+            let ul = UnixListener::bind(&config.socket_path)
+                .map_err(|e| FabricError::Transport(format!("bind fabricd.sock: {e}")))?;
+            fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| FabricError::Transport(format!("chmod fabricd.sock: {e}")))?;
+            ul
+        };
+
+        let daemon = Self {
+            config: config.clone(),
+            identity,
+            cas,
+            peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            req_seq: Arc::new(AtomicU64::new(1)),
+            listen_addr: bound_addr,
+            shutdown_notify: Arc::new(Notify::new()),
+        };
+
+        let tcp_daemon = daemon.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tcp_daemon.shutdown_notify.notified() => break,
+                    res = tcp_listener.accept() => {
+                        let Ok((stream, _)) = res else { break; };
+                        let d = tcp_daemon.clone();
+                        tokio::spawn(async move {
+                            let _ = stream.set_nodelay(true);
+                            let _ = d.serve_peer_stream(stream).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        #[cfg(unix)]
+        {
+            let unix_daemon = daemon.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = unix_daemon.shutdown_notify.notified() => break,
+                        res = unix_listener.accept() => {
+                            let Ok((stream, _)) = res else { break; };
+                            let d = unix_daemon.clone();
+                            tokio::spawn(async move {
+                                let _ = d.serve_unix_control(stream).await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        for peer_addr in &config.bootstrap_peers {
+            daemon.join_peer(peer_addr).await?;
+        }
+
+        Ok(daemon)
+    }
+
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.config.socket_path
+    }
+
+    pub fn identity(&self) -> &HostIdentityAnchor {
+        &self.identity
+    }
+
+    pub fn local_meta(&self) -> PeerMeta {
+        PeerMeta {
+            node_name: self.identity.node_name.clone(),
+            host_id: self.identity.host_id,
+            hw_pubkey: self.identity.hw_pubkey,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            clock_source: ClockSourceKind::host_default(),
+            listen_addr: self.listen_addr.to_string(),
+        }
+    }
+
+    /// Wait until shutdown is triggered via control RPC or external signal.
+    pub async fn wait_shutdown(&self) {
+        self.shutdown_notify.notified().await;
+    }
+
+    /// Signal clean daemon shutdown and remove `fabricd.sock`.
+    pub fn shutdown(&self) {
+        self.shutdown_notify.notify_waiters();
+        #[cfg(unix)]
+        if self.config.socket_path.exists() {
+            let _ = fs::remove_file(&self.config.socket_path);
+        }
+    }
+
+    /// Return current daemon status including clock source, hardware backend, and joined peers.
+    pub async fn status(&self) -> DaemonStatusReport {
+        let peers = self
+            .peers
+            .lock()
+            .await
+            .values()
+            .map(|p| p.meta.clone())
+            .collect();
+        DaemonStatusReport {
+            node_name: self.identity.node_name.clone(),
+            host_id_hex: hex_encode(&self.identity.host_id.0),
+            fabric_id_hex: self.identity.fabric_id.to_hex(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            clock_source: ClockSourceKind::host_default(),
+            boot_time_ms: BootTime::now().as_millis(),
+            persisted_gen: self.cas.persisted_gen().await,
+            fsync_epoch: self.cas.latest_fsync_epoch().await,
+            hardware_backend: self.identity.backend,
+            hardware_backed: self.identity.hardware_backed,
+            listen_addr: self.listen_addr.to_string(),
+            socket_path: self.config.socket_path.display().to_string(),
+            peers,
+        }
+    }
+
+    /// Connect to a remote peer TCP address and complete authenticated `PeerHello` exchange.
+    pub async fn join_peer(&self, addr: &str) -> FabricResult<PeerMeta> {
+        let hello_bytes = minicbor::to_vec(self.local_meta())
+            .map_err(|e| FabricError::InvalidState(format!("encode hello: {e}")))?;
+        let resp = self
+            .call_peer_addr(addr, PeerFrameOp::PeerHello, hello_bytes)
+            .await?;
+        let peer_meta: PeerMeta = minicbor::decode(&resp.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode hello ack: {e}")))?;
+        if peer_meta.host_id != resp.sender_host_id || peer_meta.hw_pubkey != resp.sender_pubkey {
+            return Err(FabricError::Denied("peer metadata identity mismatch".into()));
+        }
+        self.peers.lock().await.insert(
+            peer_meta.host_id,
+            PeerEntry {
+                meta: peer_meta.clone(),
+                connect_addr: addr.to_string(),
+            },
+        );
+        Ok(peer_meta)
+    }
+
+    /// Store payload as `4 KB` BLAKE3 chunks + manifest locally and replicate to connected peers.
+    pub async fn cas_put(&self, data: &[u8]) -> FabricResult<(Digest32, Digest32, u32)> {
+        let payload_digest = Digest32(*blake3::hash(data).as_bytes());
+        let mut chunks = Vec::new();
+        for slice in data.chunks(CAS_CHUNK_BYTES) {
+            chunks.push(self.cas.put_chunk(slice)?);
+        }
+        if chunks.is_empty() {
+            chunks.push(self.cas.put_chunk(&[])?);
+        }
+        let manifest = CasObjectManifest {
+            magic: MANIFEST_MAGIC,
+            total_bytes: u64::try_from(data.len())
+                .map_err(|_| FabricError::InvalidState("cas payload overflow".into()))?,
+            payload_digest,
+            chunks: chunks.clone(),
+        };
+        let manifest_bytes = minicbor::to_vec(&manifest)
+            .map_err(|e| FabricError::InvalidState(format!("encode cas manifest: {e}")))?;
+        let manifest_digest = self.cas.put_chunk(&manifest_bytes)?;
+        self.cas.bump_fsync_epoch().await?;
+
+        let peers_snapshot: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let mut replicated_peers = 0u32;
+        for peer in peers_snapshot {
+            let mut peer_ok = true;
+            for ch in &chunks {
+                let raw = self.cas.get_chunk(*ch)?;
+                if self.push_chunk_to_addr(&peer.connect_addr, *ch, raw).await.is_err() {
+                    peer_ok = false;
+                    break;
+                }
+            }
+            if peer_ok
+                && self
+                    .push_chunk_to_addr(&peer.connect_addr, manifest_digest, manifest_bytes.clone())
+                    .await
+                    .is_ok()
+            {
+                replicated_peers = replicated_peers.saturating_add(1);
+            }
+        }
+        Ok((manifest_digest, payload_digest, replicated_peers))
+    }
+
+    async fn push_chunk_to_addr(
+        &self,
+        addr: &str,
+        digest: Digest32,
+        data: Vec<u8>,
+    ) -> FabricResult<()> {
+        let req = CasPutChunkPayload { digest, data };
+        let req_bytes = minicbor::to_vec(&req)
+            .map_err(|e| FabricError::InvalidState(format!("encode CasPutChunk: {e}")))?;
+        let resp = self
+            .call_peer_addr(addr, PeerFrameOp::CasPutChunk, req_bytes)
+            .await?;
+        if resp.op != PeerFrameOp::Ack {
+            return Err(FabricError::Transport("unexpected chunk put reply".into()));
+        }
+        Ok(())
+    }
+
+    async fn fetch_verified_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        if let Ok(local) = self.cas.get_chunk(digest) {
+            if *blake3::hash(&local).as_bytes() == digest.0 {
+                return Ok(local);
+            }
+            return Err(FabricError::InvalidState(format!(
+                "local CAS chunk corrupt for {}",
+                hex_encode(&digest.0)
+            )));
+        }
+
+        let peers_snapshot: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let req_bytes = minicbor::to_vec(digest)
+            .map_err(|e| FabricError::InvalidState(format!("encode CasGetChunk: {e}")))?;
+        for peer in peers_snapshot {
+            if let Ok(resp) = self
+                .call_peer_addr(&peer.connect_addr, PeerFrameOp::CasGetChunk, req_bytes.clone())
+                .await
+            {
+                if *blake3::hash(&resp.payload).as_bytes() != digest.0 {
+                    return Err(FabricError::Denied(format!(
+                        "peer {} returned corrupted chunk for {}",
+                        peer.meta.node_name,
+                        hex_encode(&digest.0)
+                    )));
+                }
+                let _ = self.cas.put_chunk(&resp.payload);
+                return Ok(resp.payload);
+            }
+        }
+        Err(FabricError::NotFound(format!(
+            "chunk {} missing locally and on {} peer(s)",
+            hex_encode(&digest.0),
+            self.peers.lock().await.len()
+        )))
+    }
+
+    /// Retrieve a CAS object or raw verified chunk locally or via connected cluster peers.
+    pub async fn cas_get(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        let root_bytes = self.fetch_verified_chunk(digest).await?;
+        if let Ok(manifest) = minicbor::decode::<CasObjectManifest>(&root_bytes) {
+            if manifest.magic == MANIFEST_MAGIC {
+                let cap = usize::try_from(manifest.total_bytes).unwrap_or(0);
+                let mut assembled = Vec::with_capacity(cap);
+                for ch in &manifest.chunks {
+                    let part = self.fetch_verified_chunk(*ch).await?;
+                    assembled.extend_from_slice(&part);
+                }
+                if *blake3::hash(&assembled).as_bytes() != manifest.payload_digest.0 {
+                    return Err(FabricError::Denied(
+                        "assembled CAS object failed BLAKE3 payload_digest check".into(),
+                    ));
+                }
+                return Ok(assembled);
+            }
+        }
+        Ok(root_bytes)
+    }
+
+    async fn resolve_target_peer(&self, target: &str) -> FabricResult<PeerEntry> {
+        let peers = self.peers.lock().await;
+        for entry in peers.values() {
+            let hex_id = hex_encode(&entry.meta.host_id.0);
+            if entry.meta.node_name == target || hex_id.starts_with(target) {
+                return Ok(entry.clone());
+            }
+        }
+        Err(FabricError::NotFound(format!("unknown peer target '{target}'")))
+    }
+
+    async fn run_local_sandboxed_exec(
+        &self,
+        command: &[String],
+        timeout_secs: u64,
+    ) -> FabricResult<RemoteExecOutcome> {
+        if command.is_empty() {
+            return Err(FabricError::InvalidState(
+                "remote exec command must not be empty".into(),
+            ));
+        }
+        let work_dir = self.config.state_dir.join("exec-work");
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| FabricError::Transport(format!("create exec-work: {e}")))?;
+
+        let mut cmd = tokio::process::Command::new(&command[0]);
+        cmd.args(&command[1..]);
+        cmd.current_dir(&work_dir);
+        cmd.env_clear();
+        cmd.env(
+            "PATH",
+            std::env::var_os("PATH")
+                .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+        );
+        cmd.env("HOME", &self.config.state_dir);
+        cmd.env("TMPDIR", std::env::temp_dir());
+
+        let dur = Duration::from_secs(timeout_secs.clamp(1, 300));
+        let output = tokio::time::timeout(dur, cmd.output())
+            .await
+            .map_err(|_| FabricError::Transport("sandboxed remote exec timed out".into()))?
+            .map_err(|e| FabricError::Transport(format!("spawn '{}': {e}", command[0])))?;
+
+        Ok(RemoteExecOutcome {
+            exit_code: output.status.code().unwrap_or(1),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            executed_on_host_id: self.identity.host_id,
+            executed_on_node: self.identity.node_name.clone(),
+        })
+    }
+
+    /// Execute a command locally or forward over authenticated TCP RPC to a target peer.
+    pub async fn exec_remote(
+        &self,
+        target_peer: Option<String>,
+        command: Vec<String>,
+        timeout_secs: u64,
+    ) -> FabricResult<RemoteExecOutcome> {
+        let local_hex = hex_encode(&self.identity.host_id.0);
+        match target_peer {
+            None => self.run_local_sandboxed_exec(&command, timeout_secs).await,
+            Some(ref target)
+                if target == &self.identity.node_name || local_hex.starts_with(target) =>
+            {
+                self.run_local_sandboxed_exec(&command, timeout_secs).await
+            }
+            Some(target) => {
+                let peer = self.resolve_target_peer(&target).await?;
+                let payload = minicbor::to_vec(ExecRunPayload {
+                    command,
+                    timeout_secs,
+                })
+                .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
+                let resp = self
+                    .call_peer_addr(&peer.connect_addr, PeerFrameOp::ExecRun, payload)
+                    .await?;
+                minicbor::decode(&resp.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode ExecResult: {e}")))
+            }
+        }
+    }
+
+    async fn call_peer_addr(
+        &self,
+        addr: &str,
+        op: PeerFrameOp,
+        payload: Vec<u8>,
+    ) -> FabricResult<PeerFrameEnvelope> {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
+        let _ = stream.set_nodelay(true);
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let env = sign_peer_frame(&self.identity, req_id, op, payload);
+        let raw = minicbor::to_vec(&env)
+            .map_err(|e| FabricError::InvalidState(format!("encode peer env: {e}")))?;
+        write_framed_bytes(&mut stream, &raw).await?;
+
+        let reply_raw = read_framed_bytes(&mut stream).await?;
+        let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
+            .map_err(|e| FabricError::InvalidState(format!("decode peer reply: {e}")))?;
+        verify_peer_frame(&reply)?;
+        if reply.op == PeerFrameOp::Error {
+            return Err(FabricError::Denied(
+                String::from_utf8_lossy(&reply.payload).into_owned(),
+            ));
+        }
+        Ok(reply)
+    }
+
+    async fn serve_peer_stream(&self, mut stream: TcpStream) -> FabricResult<()> {
+        loop {
+            let raw = match read_framed_bytes(&mut stream).await {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
+            };
+            let env: PeerFrameEnvelope = match minicbor::decode(&raw) {
+                Ok(e) => e,
+                Err(e) => {
+                    let err_env = sign_peer_frame(
+                        &self.identity,
+                        0,
+                        PeerFrameOp::Error,
+                        format!("decode peer envelope: {e}").into_bytes(),
+                    );
+                    if let Ok(bytes) = minicbor::to_vec(&err_env) {
+                        let _ = write_framed_bytes(&mut stream, &bytes).await;
+                    }
+                    return Ok(());
+                }
+            };
+            let req_id = env.request_id;
+            let resp_env = match self.handle_peer_envelope(env).await {
+                Ok((op, payload)) => sign_peer_frame(&self.identity, req_id, op, payload),
+                Err(e) => {
+                    sign_peer_frame(&self.identity, req_id, PeerFrameOp::Error, e.to_string().into_bytes())
+                }
+            };
+            let out_bytes = minicbor::to_vec(&resp_env)
+                .map_err(|e| FabricError::InvalidState(format!("encode peer resp: {e}")))?;
+            write_framed_bytes(&mut stream, &out_bytes).await?;
+        }
+    }
+
+    async fn handle_peer_envelope(
+        &self,
+        env: PeerFrameEnvelope,
+    ) -> FabricResult<(PeerFrameOp, Vec<u8>)> {
+        verify_peer_frame(&env)?;
+        match env.op {
+            PeerFrameOp::PeerHello => {
+                let remote: PeerMeta = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode PeerHello: {e}")))?;
+                if remote.host_id != env.sender_host_id || remote.hw_pubkey != env.sender_pubkey {
+                    return Err(FabricError::Denied("PeerHello identity mismatch".into()));
+                }
+                let connect_addr = remote.listen_addr.clone();
+                self.peers.lock().await.insert(
+                    remote.host_id,
+                    PeerEntry {
+                        meta: remote,
+                        connect_addr,
+                    },
+                );
+                let ack = minicbor::to_vec(self.local_meta())
+                    .map_err(|e| FabricError::InvalidState(format!("encode PeerHelloAck: {e}")))?;
+                Ok((PeerFrameOp::PeerHelloAck, ack))
+            }
+            PeerFrameOp::CasPutChunk => {
+                let put: CasPutChunkPayload = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode CasPutChunk: {e}")))?;
+                let actual = *blake3::hash(&put.data).as_bytes();
+                if actual != put.digest.0 {
+                    return Err(FabricError::Denied("CAS chunk BLAKE3 digest mismatch".into()));
+                }
+                let _ = self.cas.put_chunk(&put.data)?;
+                let _ = self.cas.bump_fsync_epoch().await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::CasGetChunk => {
+                let digest: Digest32 = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode CasGetChunk: {e}")))?;
+                let data = self.cas.get_chunk(digest)?;
+                Ok((PeerFrameOp::CasGetChunk, data))
+            }
+            PeerFrameOp::ExecRun => {
+                let req: ExecRunPayload = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode ExecRun: {e}")))?;
+                let outcome = self
+                    .run_local_sandboxed_exec(&req.command, req.timeout_secs)
+                    .await?;
+                let bytes = minicbor::to_vec(&outcome)
+                    .map_err(|e| FabricError::InvalidState(format!("encode ExecResult: {e}")))?;
+                Ok((PeerFrameOp::ExecResult, bytes))
+            }
+            other => Err(FabricError::Unsupported(format!(
+                "unsupported inbound peer frame op {other:?}"
+            ))),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn serve_unix_control(&self, mut stream: UnixStream) -> FabricResult<()> {
+        loop {
+            let raw = match read_framed_bytes(&mut stream).await {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
+            };
+            let req: DaemonControlReq = match minicbor::decode(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = DaemonControlResp::Error {
+                        message: format!("decode control request: {e}"),
+                    };
+                    if let Ok(bytes) = minicbor::to_vec(&err) {
+                        let _ = write_framed_bytes(&mut stream, &bytes).await;
+                    }
+                    return Ok(());
+                }
+            };
+            let shutdown_after = matches!(req, DaemonControlReq::Shutdown);
+            let resp = self.handle_control_req(req).await;
+            let bytes = minicbor::to_vec(&resp)
+                .map_err(|e| FabricError::InvalidState(format!("encode control resp: {e}")))?;
+            write_framed_bytes(&mut stream, &bytes).await?;
+            if shutdown_after {
+                self.shutdown();
+                return Ok(());
+            }
+        }
+    }
+
+    async fn handle_control_req(&self, req: DaemonControlReq) -> DaemonControlResp {
+        match req {
+            DaemonControlReq::Status => DaemonControlResp::Status(self.status().await),
+            DaemonControlReq::Peers => {
+                let peers = self
+                    .peers
+                    .lock()
+                    .await
+                    .values()
+                    .map(|p| p.meta.clone())
+                    .collect();
+                DaemonControlResp::Peers(peers)
+            }
+            DaemonControlReq::JoinPeer { addr } => match self.join_peer(&addr).await {
+                Ok(meta) => DaemonControlResp::Joined(meta),
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::CasPut { data } => match self.cas_put(&data).await {
+                Ok((manifest_digest, payload_digest, replicated_peers)) => {
+                    DaemonControlResp::CasPutAck {
+                        manifest_digest,
+                        payload_digest,
+                        replicated_peers,
+                    }
+                }
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::CasGet { digest } => match self.cas_get(digest).await {
+                Ok(data) => DaemonControlResp::CasData { data },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::ExecRemote {
+                target_peer,
+                command,
+                timeout_secs,
+            } => match self.exec_remote(target_peer, command, timeout_secs).await {
+                Ok(outcome) => DaemonControlResp::Exec(outcome),
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::Shutdown => DaemonControlResp::Ack,
+        }
+    }
+}
+
+/// Send a single `DaemonControlReq` over the local `fabricd.sock` Unix domain socket.
+#[cfg(unix)]
+pub async fn send_daemon_request(
+    socket_path: &Path,
+    req: &DaemonControlReq,
+) -> FabricResult<DaemonControlResp> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| FabricError::Transport(format!("connect {}: {e}", socket_path.display())))?;
+    let bytes = minicbor::to_vec(req)
+        .map_err(|e| FabricError::InvalidState(format!("encode control req: {e}")))?;
+    write_framed_bytes(&mut stream, &bytes).await?;
+    let resp_raw = read_framed_bytes(&mut stream).await?;
+    minicbor::decode(&resp_raw)
+        .map_err(|e| FabricError::InvalidState(format!("decode control resp: {e}")))
+}
+
+#[cfg(not(unix))]
+pub async fn send_daemon_request(
+    _socket_path: &Path,
+    _req: &DaemonControlReq,
+) -> FabricResult<DaemonControlResp> {
+    Err(FabricError::Unsupported(
+        "Unix control sockets are only supported on Unix hosts".into(),
+    ))
+}

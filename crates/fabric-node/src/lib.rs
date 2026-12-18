@@ -4,9 +4,12 @@
 //! - [`NodeBoundController`] implementing [`NodeBoundHandler`]
 //! - [`RoamingSessionManager`] (`fabric untether` / `fabric tether` + `@offline` reconciliation)
 
+pub mod daemon;
+pub mod hw_identity;
+pub mod packaging;
 pub mod plugin_supervisor;
 pub mod roaming;
-pub mod packaging;
+pub mod service_units;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;

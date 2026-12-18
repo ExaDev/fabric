@@ -1,0 +1,24 @@
+[package]
+name = "fabric-macos-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated pure-Rust objc2 macOS host dataplane bindings (Virtualization.framework, FSKit, APFS F_FULLFSYNC, CLOCK_MONOTONIC_RAW)"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+serde.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-virtualization = { version = "0.3.2", default-features = false, features = ["std", "VZVirtualMachine", "VZLinuxRosettaDirectoryShare", "VZDirectoryShare"] }
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

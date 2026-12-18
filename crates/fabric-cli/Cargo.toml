@@ -24,6 +24,7 @@ fabric-proxy = { path = "../fabric-proxy" }
 fabric-vmm = { path = "../fabric-vmm" }
 fabric-guest-init = { path = "../fabric-guest-init" }
 fabric-otel = { path = "../fabric-otel" }
+fabric-macos-ffi = { path = "../fabric-macos-ffi" }
 blake3.workspace = true
 clap.workspace = true
 serde.workspace = true

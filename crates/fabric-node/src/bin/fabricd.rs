@@ -1,0 +1,122 @@
+#![forbid(unsafe_code)]
+//! Long-running `fabricd` cluster daemon binary (`systemd` / `launchd`).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use fabric_node::daemon::{DaemonConfig, FabricDaemon};
+use fabric_node::service_units::{render_launchd_plist, render_systemd_unit};
+
+#[derive(Parser)]
+#[command(name = "fabricd", about = "Fabric decentralized cluster node daemon")]
+struct Args {
+    /// Persistent state directory (default: $HOME/.fabric).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+
+    /// Human-readable node name advertised in PeerHello.
+    #[arg(long, default_value = "fabric-node")]
+    node_name: String,
+
+    /// Peer TCP listen address.
+    #[arg(long, default_value = "127.0.0.1:9471")]
+    listen: SocketAddr,
+
+    /// Control Unix domain socket path (default: <state-dir>/fabricd.sock).
+    #[arg(long)]
+    socket: Option<PathBuf>,
+
+    /// Bootstrap peer TCP address(es) to join immediately (repeatable).
+    #[arg(long = "peer")]
+    peers: Vec<String>,
+
+    /// Print a hardened Linux systemd unit file and exit.
+    #[arg(long)]
+    print_systemd: bool,
+
+    /// Print a native macOS launchd property list and exit.
+    #[arg(long)]
+    print_launchd: bool,
+}
+
+fn default_state_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".fabric")
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
+    let socket_path = args.socket.unwrap_or_else(|| state_dir.join("fabricd.sock"));
+
+    if args.print_systemd {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/fabricd"));
+        print!(
+            "{}",
+            render_systemd_unit(&exe, &state_dir, args.listen, &socket_path)
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    if args.print_launchd {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/fabricd"));
+        print!(
+            "{}",
+            render_launchd_plist(&exe, &state_dir, args.listen, &socket_path)
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let cfg = DaemonConfig {
+        state_dir,
+        node_name: args.node_name,
+        listen_addr: args.listen,
+        socket_path,
+        bootstrap_peers: args.peers,
+    };
+
+    let daemon = match FabricDaemon::start(cfg).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("fabricd startup failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!(
+        "fabricd listening peer_tcp={} control_sock={}",
+        daemon.listen_addr(),
+        daemon.socket_path().display()
+    );
+
+    #[cfg(unix)]
+    {
+        let sig_daemon = daemon.clone();
+        tokio::spawn(async move {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            sig_daemon.shutdown();
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let sig_daemon = daemon.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            sig_daemon.shutdown();
+        });
+    }
+
+    daemon.wait_shutdown().await;
+    ExitCode::SUCCESS
+}
