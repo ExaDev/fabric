@@ -18,6 +18,12 @@ ed25519-dalek.workspace = true
 minicbor.workspace = true
 serde.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+fabric-macos-ffi = { path = "../fabric-macos-ffi" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = "3"
 tokio.workspace = true

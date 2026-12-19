@@ -3,7 +3,9 @@
 //! `FSKit` / `FileProvider`, `Security.framework`, `utun*` / `bridge*`,
 //! `CLOCK_MONOTONIC_RAW`, and APFS `F_FULLFSYNC`).
 
+pub mod fsevents_watch;
 pub mod hvf_driver;
+pub mod iokit_preempt;
 pub mod vz_driver;
 
 use std::path::Path;

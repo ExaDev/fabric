@@ -3,6 +3,9 @@
 //! `@offline` 3-way merge / 2-way conflict preservation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::sync::Mutex;
 
 use ed25519_dalek::VerifyingKey;
@@ -73,6 +76,8 @@ pub struct UntetherReceipt {
     pub phase: RoamingPhase,
     pub hydrated_cas_root: Digest32,
     pub untethered_at_boot: BootTime,
+    #[serde(default)]
+    pub stripped_vault_secret_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +85,8 @@ pub struct OfflineSyncReport {
     pub merged_paths: Vec<String>,
     pub conflict_paths: Vec<String>,
     pub new_cas_root: Digest32,
+    #[serde(default)]
+    pub used_two_way_post_ttl_fallback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +99,8 @@ pub struct TetherReceipt {
     pub sync_report: OfflineSyncReport,
     pub tethered_at_boot: BootTime,
 }
+
+pub const DEFAULT_OFFLINE_RETENTION_TTL_MS: u64 = 86_400_000;
 
 #[derive(Debug, Clone)]
 pub struct RoamingSessionState {
@@ -110,6 +119,9 @@ pub struct RoamingSessionState {
     pub base_snapshot: BTreeMap<String, Vec<u8>>,
     pub local_overlay: BTreeMap<String, Vec<u8>>,
     pub fleet_updates: BTreeMap<String, Vec<u8>>,
+    pub offline_retention_ttl_ms: u64,
+    pub untethered_at_boot: Option<BootTime>,
+    pub vault_secret_refs: Vec<String>,
 }
 
 /// Manages local-first creation, `untether` (hydrate + detach), and `tether` (join + `@offline` sync).
@@ -157,6 +169,9 @@ impl RoamingSessionManager {
             base_snapshot: initial_files.clone(),
             local_overlay: initial_files,
             fleet_updates: BTreeMap::new(),
+            offline_retention_ttl_ms: DEFAULT_OFFLINE_RETENTION_TTL_MS,
+            untethered_at_boot: None,
+            vault_secret_refs: Vec::new(),
         };
         let mut guard = self
             .sessions
@@ -164,6 +179,38 @@ impl RoamingSessionManager {
             .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
         guard.insert(session_id, state.clone());
         Ok(state)
+    }
+
+    pub fn set_offline_retention_ttl(
+        &self,
+        session_id: [u8; 16],
+        ttl_ms: u64,
+    ) -> FabricResult<()> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+        sess.offline_retention_ttl_ms = ttl_ms;
+        Ok(())
+    }
+
+    pub fn set_vault_secret_refs(
+        &self,
+        session_id: [u8; 16],
+        refs: Vec<String>,
+    ) -> FabricResult<()> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+        sess.vault_secret_refs = refs;
+        Ok(())
     }
 
     pub fn get_session(&self, session_id: [u8; 16]) -> FabricResult<RoamingSessionState> {
@@ -208,6 +255,8 @@ impl RoamingSessionManager {
         sess.base_snapshot = sess.local_overlay.clone();
         sess.fleet_updates = sess.local_overlay.clone();
         sess.phase = RoamingPhase::UntetheredOffline;
+        sess.untethered_at_boot = Some(now_boot);
+        let stripped_vault_secret_refs = std::mem::take(&mut sess.vault_secret_refs);
         let hydrated_cas_root = hash_tree(&sess.local_overlay);
 
         Ok(UntetherReceipt {
@@ -215,7 +264,21 @@ impl RoamingSessionManager {
             phase: sess.phase,
             hydrated_cas_root,
             untethered_at_boot: now_boot,
+            stripped_vault_secret_refs,
         })
+    }
+
+    /// Hydrate session overlay files durably to `hydration_dir` (`F_FULLFSYNC` on APFS) on untether.
+    pub fn untether_to_disk(
+        &self,
+        session_id: [u8; 16],
+        hydration_dir: &Path,
+        now_boot: BootTime,
+    ) -> FabricResult<UntetherReceipt> {
+        let receipt = self.untether(session_id, now_boot)?;
+        let snapshot = self.get_session(session_id)?;
+        write_tree_durable(hydration_dir, &snapshot.local_overlay)?;
+        Ok(receipt)
     }
 
     pub fn record_offline_edit(
@@ -325,9 +388,15 @@ impl RoamingSessionManager {
         sess.dek_envelope =
             SessionDekEnvelope::seal_with_kek(&plain_dek, fleet_kek, new_scope.clone(), new_epoch);
 
-        // `@offline` 3-way merge against base_snapshot + 2-way conflict sibling preservation.
-        let sync_report =
-            three_way_reconcile(&sess.base_snapshot, &mut sess.local_overlay, &sess.fleet_updates);
+        // `@offline` 3-way merge against base_snapshot OR 2-way conflict fallback past retention TTL.
+        let past_ttl = sess.untethered_at_boot.is_some_and(|at| {
+            now_boot.as_millis().saturating_sub(at.as_millis()) > sess.offline_retention_ttl_ms
+        });
+        let sync_report = if past_ttl {
+            two_way_post_ttl_reconcile(&mut sess.local_overlay, &sess.fleet_updates)
+        } else {
+            three_way_reconcile(&sess.base_snapshot, &mut sess.local_overlay, &sess.fleet_updates)
+        };
         sess.base_snapshot = sess.local_overlay.clone();
         sess.fleet_updates = sess.local_overlay.clone();
         sess.phase = RoamingPhase::TetheredToFleet;
@@ -341,6 +410,46 @@ impl RoamingSessionManager {
             sync_report,
             tethered_at_boot: now_boot,
         })
+    }
+
+    /// Scan local edits from `hydration_dir`, reconcile against fleet updates, and flush durably.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tether_from_disk(
+        &self,
+        session_id: [u8; 16],
+        hydration_dir: &Path,
+        target_fabric_id: FabricId,
+        explicit_user_approval: bool,
+        fleet_invite: &CoseSign1Envelope,
+        fleet_verifying_key: &VerifyingKey,
+        standalone_kek: &[u8; 32],
+        fleet_kek: &[u8; 32],
+        now_boot: BootTime,
+    ) -> FabricResult<TetherReceipt> {
+        if hydration_dir.exists() {
+            let disk_tree = read_tree_from_disk(hydration_dir)?;
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+            let sess = guard
+                .get_mut(&session_id)
+                .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+            sess.local_overlay = disk_tree;
+        }
+        let receipt = self.tether(
+            session_id,
+            target_fabric_id,
+            explicit_user_approval,
+            fleet_invite,
+            fleet_verifying_key,
+            standalone_kek,
+            fleet_kek,
+            now_boot,
+        )?;
+        let snapshot = self.get_session(session_id)?;
+        write_tree_durable(hydration_dir, &snapshot.local_overlay)?;
+        Ok(receipt)
     }
 }
 
@@ -381,8 +490,7 @@ fn three_way_reconcile(
             // Edited only locally -> keep local edit cleanly.
             merged_paths.push(path);
         } else {
-            // Both sides diverged relative to base -> preserve local file AND save deterministic
-            // 2-way conflict sibling so zero data is ever silently lost.
+            // Both sides diverged relative to base -> preserve local file AND save deterministic 2-way conflict sibling so zero data is ever silently lost.
             if let Some(rv) = r {
                 local.insert(format!("{path}.offline-conflict"), rv);
             }
@@ -395,7 +503,137 @@ fn three_way_reconcile(
         merged_paths,
         conflict_paths,
         new_cas_root,
+        used_two_way_post_ttl_fallback: false,
     }
+}
+
+fn two_way_post_ttl_reconcile(
+    local: &mut BTreeMap<String, Vec<u8>>,
+    remote: &BTreeMap<String, Vec<u8>>,
+) -> OfflineSyncReport {
+    let mut keys = BTreeSet::new();
+    keys.extend(local.keys().cloned());
+    keys.extend(remote.keys().cloned());
+
+    let mut merged_paths = Vec::new();
+    let mut conflict_paths = Vec::new();
+
+    for path in keys {
+        if path.ends_with(".offline-conflict") {
+            continue;
+        }
+        match (local.get(&path).cloned(), remote.get(&path).cloned()) {
+            (Some(lv), Some(rv)) if lv == rv => {}
+            (Some(_), Some(rv)) => {
+                local.insert(format!("{path}.offline-conflict"), rv);
+                conflict_paths.push(path);
+            }
+            (None, Some(rv)) => {
+                local.insert(path.clone(), rv);
+                merged_paths.push(path);
+            }
+            (Some(_), None) => {
+                merged_paths.push(path);
+            }
+            (None, None) => {}
+        }
+    }
+
+    let new_cas_root = hash_tree(local);
+    OfflineSyncReport {
+        merged_paths,
+        conflict_paths,
+        new_cas_root,
+        used_two_way_post_ttl_fallback: true,
+    }
+}
+
+fn durable_sync_file(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        match rustix::fs::fcntl_fullfsync(file).map_err(std::io::Error::from) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    || e.kind() == std::io::ErrorKind::InvalidInput =>
+            {
+                file.sync_all()
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_all()
+    }
+}
+
+fn write_tree_durable(root: &Path, tree: &BTreeMap<String, Vec<u8>>) -> FabricResult<()> {
+    fs::create_dir_all(root)
+        .map_err(|e| FabricError::Transport(format!("create hydration dir '{}': {e}", root.display())))?;
+    for (rel, bytes) in tree {
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                FabricError::Transport(format!("create parent '{}': {e}", parent.display()))
+            })?;
+        }
+        let tmp = dest.with_extension("fabric-tmp");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| FabricError::Transport(format!("open tmp '{}': {e}", tmp.display())))?;
+            f.write_all(bytes)
+                .map_err(|e| FabricError::Transport(format!("write tmp '{}': {e}", tmp.display())))?;
+            durable_sync_file(&f)
+                .map_err(|e| FabricError::Transport(format!("sync tmp '{}': {e}", tmp.display())))?;
+        }
+        fs::rename(&tmp, &dest).map_err(|e| {
+            FabricError::Transport(format!("rename '{}' -> '{}': {e}", tmp.display(), dest.display()))
+        })?;
+    }
+    Ok(())
+}
+
+fn read_tree_from_disk(root: &Path) -> FabricResult<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    collect_disk_tree(root, root, &mut files)?;
+    Ok(files)
+}
+
+fn collect_disk_tree(
+    base: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> FabricResult<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| FabricError::Transport(format!("read_dir '{}': {e}", dir.display())))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| FabricError::Transport(format!("dir entry '{}': {e}", dir.display())))?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_disk_tree(base, &p, out)?;
+        } else if p.is_file() {
+            let ext = p.extension().and_then(|e| e.to_str());
+            if ext == Some("fabric-tmp") {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(base)
+                .map_err(|e| FabricError::InvalidState(format!("strip_prefix: {e}")))?
+                .to_string_lossy()
+                .to_string();
+            let data = fs::read(&p)
+                .map_err(|e| FabricError::Transport(format!("read '{}': {e}", p.display())))?;
+            out.insert(rel, data);
+        }
+    }
+    Ok(())
 }
 
 fn keystream_pad(kek: &[u8; 32], epoch: u64) -> [u8; 32] {

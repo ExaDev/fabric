@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
+fabric-adopt = { path = "../fabric-adopt" }
 fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
 fabric-vmm = { path = "../fabric-vmm" }
@@ -24,6 +25,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "signal"] }
 zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [[bin]]
 name = "fabricd"

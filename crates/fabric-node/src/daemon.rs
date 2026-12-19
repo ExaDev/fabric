@@ -30,7 +30,13 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
+use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use fabric_adopt::FabricAdoptBridge;
+use fabric_schema::cose::CoseSign1Envelope;
+use fabric_schema::identity::FabricId;
+use fabric_schema::runtime::AttestationProfile;
 use fabric_traits::kvm_internal::VmmDriver;
+use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
 use fabric_vmm::LocalSandboxVmmDriver;
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 
@@ -193,6 +199,40 @@ pub enum DaemonControlReq {
         #[n(0)]
         vm_id_hex: String,
     },
+    #[n(11)]
+    RoamingUntether {
+        #[n(0)]
+        session_id: String,
+        #[n(1)]
+        hydration_dir: Option<String>,
+        #[n(2)]
+        offline_retention_ttl_ms: Option<u64>,
+    },
+    #[n(12)]
+    RoamingTether {
+        #[n(0)]
+        session_id: String,
+        #[n(1)]
+        target_fabric_id_hex: String,
+        #[n(2)]
+        hydration_dir: Option<String>,
+        #[n(3)]
+        explicit_approval: bool,
+    },
+    #[n(13)]
+    AdoptPath {
+        #[n(0)]
+        host_path: String,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        grant_cbor: Vec<u8>,
+    },
+    #[n(14)]
+    AdoptWatch {
+        #[n(0)]
+        host_path: String,
+    },
+    #[n(15)]
+    HostPreemptPoll,
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -258,6 +298,43 @@ pub enum DaemonControlResp {
         #[n(1)]
         snapshot_root: Digest32,
     },
+    #[n(11)]
+    Untethered {
+        #[n(0)]
+        session_id: String,
+        #[n(1)]
+        hydrated_cas_root: Digest32,
+        #[n(2)]
+        stripped_secrets: Vec<String>,
+    },
+    #[n(12)]
+    Tethered {
+        #[n(0)]
+        session_id: String,
+        #[n(1)]
+        standalone_deprecated: bool,
+        #[n(2)]
+        fleet_wg_vip: String,
+        #[n(3)]
+        new_key_epoch: u64,
+        #[n(4)]
+        merged_paths: Vec<String>,
+        #[n(5)]
+        conflict_paths: Vec<String>,
+        #[n(6)]
+        used_two_way_fallback: bool,
+    },
+    #[n(13)]
+    Adopted {
+        #[n(0)]
+        host_path: String,
+        #[n(1)]
+        root_digest: Digest32,
+    },
+    #[n(14)]
+    Mutations(#[n(0)] Vec<String>),
+    #[n(15)]
+    PreemptSignals(#[n(0)] Vec<String>),
 }
 
 #[repr(u8)]
@@ -461,6 +538,8 @@ pub struct FabricDaemon {
     ch_driver: Arc<CloudHypervisorDriver>,
     sandbox_driver: Arc<LocalSandboxVmmDriver>,
     vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
+    roaming: Arc<RoamingSessionManager>,
+    adopt: Arc<FabricAdoptBridge>,
     req_seq: Arc<AtomicU64>,
     listen_addr: SocketAddr,
     shutdown_notify: Arc<Notify>,
@@ -484,6 +563,8 @@ impl FabricDaemon {
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
             .map_err(|e| FabricError::Transport(format!("create exec-work dir: {e}")))?;
+        fs::create_dir_all(config.state_dir.join("roaming"))
+            .map_err(|e| FabricError::Transport(format!("create roaming dir: {e}")))?;
 
         let identity = load_or_create_host_identity(&config.state_dir, &config.node_name)?;
         let cas = Arc::new(LocalCasStore::open(
@@ -522,6 +603,9 @@ impl FabricDaemon {
         let ch_driver = Arc::new(CloudHypervisorDriver::open(&config.state_dir, ch_bin)?);
         let sandbox_driver = Arc::new(LocalSandboxVmmDriver::open(&config.state_dir, 4, 4096)?);
 
+        let roaming = Arc::new(RoamingSessionManager::default());
+        let adopt = Arc::new(FabricAdoptBridge::default());
+
         let daemon = Self {
             config: config.clone(),
             identity,
@@ -530,6 +614,8 @@ impl FabricDaemon {
             ch_driver,
             sandbox_driver,
             vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            roaming,
+            adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
             listen_addr: bound_addr,
             shutdown_notify: Arc::new(Notify::new()),
@@ -1112,6 +1198,68 @@ impl FabricDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonControlReq::RoamingUntether {
+                session_id,
+                hydration_dir,
+                offline_retention_ttl_ms,
+            } => match self
+                .daemon_roaming_untether(&session_id, hydration_dir.as_deref(), offline_retention_ttl_ms)
+            {
+                Ok((hydrated_cas_root, stripped_secrets)) => DaemonControlResp::Untethered {
+                    session_id,
+                    hydrated_cas_root,
+                    stripped_secrets,
+                },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::RoamingTether {
+                session_id,
+                target_fabric_id_hex,
+                hydration_dir,
+                explicit_approval,
+            } => match self.daemon_roaming_tether(
+                &session_id,
+                &target_fabric_id_hex,
+                hydration_dir.as_deref(),
+                explicit_approval,
+            ) {
+                Ok(resp) => resp,
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::AdoptPath {
+                host_path,
+                grant_cbor,
+            } => match self.daemon_adopt_path(&host_path, &grant_cbor).await {
+                Ok(root_digest) => DaemonControlResp::Adopted {
+                    host_path,
+                    root_digest,
+                },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::AdoptWatch { host_path } => {
+                match self.adopt.watch_external_mutations(&host_path).await {
+                    Ok(mutated) => DaemonControlResp::Mutations(mutated),
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonControlReq::HostPreemptPoll => {
+                match self.adopt.poll_live_host_preempt_signals() {
+                    Ok(signals) => DaemonControlResp::PreemptSignals(
+                        signals.into_iter().map(|s| format!("{s:?}")).collect(),
+                    ),
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
     }
 
@@ -1220,6 +1368,212 @@ impl FabricDaemon {
         } else {
             self.sandbox_driver.quiesce(vm.vm_id).await
         }
+    }
+
+    /// Access the daemon's [`RoamingSessionManager`].
+    #[must_use]
+    pub fn roaming(&self) -> &Arc<RoamingSessionManager> {
+        &self.roaming
+    }
+
+    /// Access the daemon's [`FabricAdoptBridge`].
+    #[must_use]
+    pub fn adopt(&self) -> &Arc<FabricAdoptBridge> {
+        &self.adopt
+    }
+
+    fn parse_roaming_session_id(session_id: &str) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        if session_id.len() == 32 && session_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut ok = true;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let s = &session_id[i * 2..i * 2 + 2];
+                match u8::from_str_radix(s, 16) {
+                    Ok(v) => *slot = v,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return out;
+            }
+        }
+        let h = blake3::hash(session_id.as_bytes());
+        out.copy_from_slice(&h.as_bytes()[0..16]);
+        out
+    }
+
+    fn derive_standalone_kek(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/roaming/daemon-standalone-kek");
+        h.update(&self.identity.hw_pubkey);
+        *h.finalize().as_bytes()
+    }
+
+    fn derive_fleet_kek(fabric_id: FabricId) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/roaming/daemon-fleet-kek");
+        h.update(&fabric_id.0);
+        *h.finalize().as_bytes()
+    }
+
+    fn persist_roaming_state(
+        &self,
+        session_id: &str,
+        id: [u8; 16],
+        phase: RoamingPhase,
+        hydration_dir: Option<&str>,
+    ) -> FabricResult<()> {
+        let dir = self.config.state_dir.join("roaming");
+        fs::create_dir_all(&dir)
+            .map_err(|e| FabricError::Transport(format!("create roaming state dir: {e}")))?;
+        let sess = self.roaming.get_session(id)?;
+        let record = serde_json::json!({
+            "session_id": session_id,
+            "session_id_hex": hex_encode(&id),
+            "phase": phase,
+            "active_wg_vip": std::net::Ipv6Addr::from(sess.active_wg_vip).to_string(),
+            "key_epoch": sess.dek_envelope.key_epoch,
+            "offline_retention_ttl_ms": sess.offline_retention_ttl_ms,
+            "hydration_dir": hydration_dir,
+        });
+        let data = serde_json::to_vec_pretty(&record)
+            .map_err(|e| FabricError::InvalidState(format!("serialize roaming meta: {e}")))?;
+        let dest = dir.join(format!("{}.json", hex_encode(&id)));
+        fs::write(&dest, data)
+            .map_err(|e| FabricError::Transport(format!("write roaming meta: {e}")))
+    }
+
+    fn daemon_roaming_untether(
+        &self,
+        session_id: &str,
+        hydration_dir: Option<&str>,
+        ttl_ms: Option<u64>,
+    ) -> FabricResult<(Digest32, Vec<String>)> {
+        let id = Self::parse_roaming_session_id(session_id);
+        let standalone_kek = self.derive_standalone_kek();
+        if self.roaming.get_session(id).is_err() {
+            let mut dek = [0u8; 32];
+            dek.copy_from_slice(
+                blake3::hash(&[session_id.as_bytes(), b":dek"].concat()).as_bytes(),
+            );
+            let mut init_files = BTreeMap::new();
+            if let Some(hdir) = hydration_dir {
+                let p = Path::new(hdir);
+                if p.exists() {
+                    if let Ok(entries) = fs::read_dir(p) {
+                        for ent in entries.flatten() {
+                            let ep = ent.path();
+                            if ep.is_file() {
+                                if let (Some(name), Ok(bytes)) = (
+                                    ep.file_name().and_then(|n| n.to_str()),
+                                    fs::read(&ep),
+                                ) {
+                                    init_files.insert(name.to_string(), bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.roaming.register_session(
+                id,
+                &self.identity.hw_pubkey,
+                self.identity.fabric_id,
+                JoinPolicy::Manual,
+                AttestationProfile::SignedArtifactOnly,
+                false,
+                true,
+                false,
+                &standalone_kek,
+                &dek,
+                init_files,
+            )?;
+            self.roaming
+                .set_vault_secret_refs(id, vec!["vault_secret_ref/daemon-session".into()])?;
+        }
+        if let Some(ttl) = ttl_ms {
+            self.roaming.set_offline_retention_ttl(id, ttl)?;
+        }
+        let now = BootTime::now();
+        let receipt = match hydration_dir {
+            Some(dir) => self.roaming.untether_to_disk(id, Path::new(dir), now)?,
+            None => self.roaming.untether(id, now)?,
+        };
+        self.persist_roaming_state(session_id, id, receipt.phase, hydration_dir)?;
+        Ok((receipt.hydrated_cas_root, receipt.stripped_vault_secret_refs))
+    }
+
+    fn daemon_roaming_tether(
+        &self,
+        session_id: &str,
+        target_fabric_id_hex: &str,
+        hydration_dir: Option<&str>,
+        explicit_approval: bool,
+    ) -> FabricResult<DaemonControlResp> {
+        let id = Self::parse_roaming_session_id(session_id);
+        let target_fabric = FabricId::from_hex(target_fabric_id_hex)?;
+        let standalone_kek = self.derive_standalone_kek();
+        let fleet_kek = Self::derive_fleet_kek(target_fabric);
+        let sk = self.identity.signing_key();
+        let invite = CoseSign1Envelope::sign_ed25519(
+            &sk,
+            self.identity.host_id,
+            None,
+            target_fabric.0.to_vec(),
+            FLEET_INVITE_AAD,
+        )?;
+        let now = BootTime::now();
+        let receipt = match hydration_dir {
+            Some(dir) => self.roaming.tether_from_disk(
+                id,
+                Path::new(dir),
+                target_fabric,
+                explicit_approval,
+                &invite,
+                &sk.verifying_key(),
+                &standalone_kek,
+                &fleet_kek,
+                now,
+            )?,
+            None => self.roaming.tether(
+                id,
+                target_fabric,
+                explicit_approval,
+                &invite,
+                &sk.verifying_key(),
+                &standalone_kek,
+                &fleet_kek,
+                now,
+            )?,
+        };
+        self.persist_roaming_state(session_id, id, receipt.phase, hydration_dir)?;
+        let fleet_wg_vip = std::net::Ipv6Addr::from(receipt.secondary_binding.fleet_wg_vip).to_string();
+        Ok(DaemonControlResp::Tethered {
+            session_id: session_id.to_string(),
+            standalone_deprecated: receipt.secondary_binding.standalone_deprecated,
+            fleet_wg_vip,
+            new_key_epoch: receipt.new_key_epoch,
+            merged_paths: receipt.sync_report.merged_paths,
+            conflict_paths: receipt.sync_report.conflict_paths,
+            used_two_way_fallback: receipt.sync_report.used_two_way_post_ttl_fallback,
+        })
+    }
+
+    async fn daemon_adopt_path(
+        &self,
+        host_path: &str,
+        grant_cbor: &[u8],
+    ) -> FabricResult<Digest32> {
+        let env: CoseSign1Envelope = minicbor::decode(grant_cbor)
+            .map_err(|e| FabricError::InvalidState(format!("decode AdoptionGrant CBOR: {e}")))?;
+        let vk = self.identity.verifying_key();
+        self.adopt.authorize_grant(&env, &vk, BootTime::now())?;
+        self.adopt
+            .adopt_path(host_path, AdoptionPosture::ReconcileEager)
+            .await
     }
 }
 

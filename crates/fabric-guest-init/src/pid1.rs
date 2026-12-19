@@ -88,7 +88,7 @@ fn kernel_release_string() -> String {
         let sys = u.sysname().to_string_lossy();
         let rel = u.release().to_string_lossy();
         let mach = u.machine().to_string_lossy();
-        return format!("{sys}-{rel}-{mach}");
+        format!("{sys}-{rel}-{mach}")
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -198,10 +198,7 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     apply_oom_protection(&policy);
 
     #[cfg(unix)]
-    let listener = match bind_pressure_listener(&flags.pressure_socket) {
-        Ok(l) => Some(l),
-        Err(_) => None,
-    };
+    let listener = bind_pressure_listener(&flags.pressure_socket).ok();
 
     let kernel = kernel_release_string();
     let banner = format!(

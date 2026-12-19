@@ -170,6 +170,32 @@ enum SubCmd {
     },
     /// Probe native macOS host dataplane (objc2 Virtualization, FSKit, APFS F_FULLFSYNC).
     ProbeMacos,
+    /// Detach a roaming session offline, hydrating its files to local disk (via fabricd.sock).
+    Untether {
+        session_id: String,
+        #[arg(long)]
+        hydrate_dir: Option<PathBuf>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// Rejoin a fleet with `@offline` reconciliation (via fabricd.sock).
+    Tether {
+        session_id: String,
+        #[arg(long)]
+        target_fabric_id: String,
+        #[arg(long)]
+        hydrate_dir: Option<PathBuf>,
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Adopt a host path (signed grant required) or poll its external mutations (via fabricd.sock).
+    Adopt {
+        path: String,
+        #[arg(long)]
+        grant_file: Option<PathBuf>,
+        #[arg(long)]
+        watch: bool,
+    },
     /// Manage microVMs via local fabricd daemon (boot, list, snapshot, stop).
     Vm {
         #[command(subcommand)]
@@ -432,6 +458,150 @@ async fn dispatch_daemon_or_probe(
                     report.fskit_present,
                     report.apfs_fullfsync_ok
                 ))
+            }
+        }
+        SubCmd::Untether {
+            session_id,
+            hydrate_dir,
+            ttl_ms,
+        } => {
+            let resp = send_daemon_request(
+                socket_path,
+                &DaemonControlReq::RoamingUntether {
+                    session_id,
+                    hydration_dir: hydrate_dir.map(|p| p.to_string_lossy().into_owned()),
+                    offline_retention_ttl_ms: ttl_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::Untethered {
+                    session_id,
+                    hydrated_cas_root,
+                    stripped_secrets,
+                } => {
+                    let root = hex(&hydrated_cas_root.0);
+                    if json {
+                        Ok(serde_json::json!({
+                            "session_id": session_id,
+                            "hydrated_cas_root": root,
+                            "stripped_vault_secret_refs": stripped_secrets,
+                        })
+                        .to_string())
+                    } else {
+                        Ok(format!(
+                            "untethered session={session_id} root={root} stripped_secrets={}",
+                            stripped_secrets.len()
+                        ))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected untether response: {other:?}")),
+            }
+        }
+        SubCmd::Tether {
+            session_id,
+            target_fabric_id,
+            hydrate_dir,
+            approve,
+        } => {
+            let resp = send_daemon_request(
+                socket_path,
+                &DaemonControlReq::RoamingTether {
+                    session_id,
+                    target_fabric_id_hex: target_fabric_id,
+                    hydration_dir: hydrate_dir.map(|p| p.to_string_lossy().into_owned()),
+                    explicit_approval: approve,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::Tethered {
+                    session_id,
+                    standalone_deprecated,
+                    fleet_wg_vip,
+                    new_key_epoch,
+                    merged_paths,
+                    conflict_paths,
+                    used_two_way_fallback,
+                } => {
+                    if json {
+                        Ok(serde_json::json!({
+                            "session_id": session_id,
+                            "standalone_deprecated": standalone_deprecated,
+                            "fleet_wg_vip": fleet_wg_vip,
+                            "new_key_epoch": new_key_epoch,
+                            "merged_paths": merged_paths,
+                            "conflict_paths": conflict_paths,
+                            "used_two_way_post_ttl_fallback": used_two_way_fallback,
+                        })
+                        .to_string())
+                    } else {
+                        Ok(format!(
+                            "tethered session={session_id} fleet_vip={fleet_wg_vip} epoch={new_key_epoch} merged={} conflicts={} two_way={used_two_way_fallback}",
+                            merged_paths.len(),
+                            conflict_paths.len()
+                        ))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected tether response: {other:?}")),
+            }
+        }
+        SubCmd::Adopt {
+            path,
+            grant_file,
+            watch,
+        } => {
+            if let Some(gf) = grant_file {
+                let grant_cbor =
+                    fs::read(&gf).map_err(|e| format!("read {}: {e}", gf.display()))?;
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::AdoptPath {
+                        host_path: path.clone(),
+                        grant_cbor,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::Adopted {
+                        host_path,
+                        root_digest,
+                    } => {
+                        let root = hex(&root_digest.0);
+                        if json {
+                            return Ok(serde_json::json!({
+                                "host_path": host_path,
+                                "root_digest": root,
+                            })
+                            .to_string());
+                        }
+                        if !watch {
+                            return Ok(format!("adopted path={host_path} root={root}"));
+                        }
+                    }
+                    DaemonControlResp::Error { message } => return Err(message),
+                    other => return Err(format!("unexpected adopt response: {other:?}")),
+                }
+            }
+            let resp =
+                send_daemon_request(socket_path, &DaemonControlReq::AdoptWatch { host_path: path })
+                    .await
+                    .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::Mutations(mutated) => {
+                    if json {
+                        Ok(serde_json::json!({ "mutated": mutated }).to_string())
+                    } else {
+                        Ok(format!("adopt-watch mutated={mutated:?}"))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected adopt-watch response: {other:?}")),
             }
         }
         SubCmd::DaemonStatus => {
@@ -711,6 +881,9 @@ async fn dispatch(
     if matches!(
         cmd,
         SubCmd::ProbeMacos
+            | SubCmd::Untether { .. }
+            | SubCmd::Tether { .. }
+            | SubCmd::Adopt { .. }
             | SubCmd::DaemonStatus
             | SubCmd::Join { .. }
             | SubCmd::CasPut { .. }
@@ -1337,6 +1510,9 @@ async fn dispatch(
             }
         }
         SubCmd::ProbeMacos
+        | SubCmd::Untether { .. }
+        | SubCmd::Tether { .. }
+        | SubCmd::Adopt { .. }
         | SubCmd::DaemonStatus
         | SubCmd::Join { .. }
         | SubCmd::CasPut { .. }

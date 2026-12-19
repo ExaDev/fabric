@@ -7,6 +7,8 @@
 //! - Authenticated host socket projection & non-Linux accelerator bridges (`macos://`, `windows://`)
 //! - Owner HID / thermal / yield preemption queue (`poll_owner_preempt_signals`)
 
+pub mod linux_watch;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -14,6 +16,10 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
+#[cfg(target_os = "macos")]
+use fabric_macos_ffi::fsevents_watch::MacOsFsEventsWatcher;
+#[cfg(target_os = "macos")]
+use fabric_macos_ffi::iokit_preempt::probe_macos_owner_preempt;
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::lease::Digest32;
@@ -50,11 +56,71 @@ struct AdoptedEntry {
     root_digest: Digest32,
 }
 
+struct ActivePathWatcher {
+    #[cfg(target_os = "linux")]
+    linux: linux_watch::LinuxInotifyWatcher,
+    #[cfg(target_os = "macos")]
+    macos: MacOsFsEventsWatcher,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    _phantom: (),
+}
+
+impl std::fmt::Debug for ActivePathWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivePathWatcher").finish()
+    }
+}
+
+impl ActivePathWatcher {
+    fn start(path: &Path) -> FabricResult<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let linux = linux_watch::LinuxInotifyWatcher::start(path).map_err(|e| {
+                FabricError::Transport(format!("start Linux inotify '{}': {e}", path.display()))
+            })?;
+            Ok(Self { linux })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let target = if path.is_file() {
+                path.parent().unwrap_or_else(|| Path::new("."))
+            } else {
+                path
+            };
+            let macos = MacOsFsEventsWatcher::start(target).map_err(|e| {
+                FabricError::Transport(format!("start macOS FSEvents '{}': {e}", path.display()))
+            })?;
+            Ok(Self { macos })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            Ok(Self { _phantom: () })
+        }
+    }
+
+    fn drain_events(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux.drain_mutated_paths()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.macos.flush_and_drain()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Vec::new()
+        }
+    }
+}
+
 /// Host adoption bridge enforcing explicit owner opt-in and owner-preempt priority.
 #[derive(Debug, Default)]
 pub struct FabricAdoptBridge {
     authorized: Mutex<BTreeMap<String, AdoptionGrant>>,
     adopted: Mutex<BTreeMap<String, AdoptedEntry>>,
+    watchers: Mutex<BTreeMap<String, ActivePathWatcher>>,
     lockstep_mounts: Mutex<Vec<(String, String)>>,
     socket_projections: Mutex<Vec<(String, String)>>,
     preempt_signals: Mutex<VecDeque<PreemptReason>>,
@@ -95,6 +161,51 @@ impl FabricAdoptBridge {
             .map_err(|_| FabricError::Transport("preempt_signals lock poisoned".into()))?;
         sigs.push_back(reason);
         Ok(())
+    }
+
+    /// Poll queued preemption signals combined with live Linux `sysfs` / macOS `IOKit` probes.
+    pub fn poll_live_host_preempt_signals(&self) -> FabricResult<Vec<PreemptReason>> {
+        let mut out = Vec::new();
+        {
+            let mut sigs = self
+                .preempt_signals
+                .lock()
+                .map_err(|_| FabricError::Transport("preempt_signals lock poisoned".into()))?;
+            while let Some(reason) = sigs.pop_front() {
+                out.push(reason);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let snap = linux_watch::probe_linux_sysfs_power_thermal();
+            if let Some(reason) = snap.preempt_reason {
+                if !out.contains(&reason) {
+                    out.push(reason);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let snap = probe_macos_owner_preempt();
+            if snap.owner_hid_active && !out.contains(&PreemptReason::OwnerInputActivity) {
+                out.push(PreemptReason::OwnerInputActivity);
+            }
+            if snap.power_or_thermal_pressure && !out.contains(&PreemptReason::BatteryOrThermalBudget) {
+                out.push(PreemptReason::BatteryOrThermalBudget);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drain raw OS kernel watcher notifications (`inotify` on Linux, `FSEvents` on macOS).
+    pub fn poll_kernel_watch_events(&self, host_path: &str) -> FabricResult<Vec<String>> {
+        let guard = self
+            .watchers
+            .lock()
+            .map_err(|_| FabricError::Transport("watchers lock poisoned".into()))?;
+        Ok(guard
+            .get(host_path)
+            .map_or_else(Vec::new, ActivePathWatcher::drain_events))
     }
 
     pub fn lockstep_mounts(&self) -> FabricResult<Vec<(String, String)>> {
@@ -156,11 +267,21 @@ impl HostAdoptionBridge for FabricAdoptBridge {
                 root_digest,
             },
         );
+        drop(adopted);
+
+        if let Ok(watcher) = ActivePathWatcher::start(Path::new(host_path)) {
+            let mut watchers = self
+                .watchers
+                .lock()
+                .map_err(|_| FabricError::Transport("watchers lock poisoned".into()))?;
+            watchers.insert(host_path.to_string(), watcher);
+        }
         Ok(root_digest)
     }
 
     async fn watch_external_mutations(&self, host_path: &str) -> FabricResult<Vec<String>> {
         self.require_grant(host_path, false)?;
+        let kernel_events = self.poll_kernel_watch_events(host_path).unwrap_or_default();
         let (new_hashes, new_root) = scan_tree_hashes(Path::new(host_path))?;
 
         let mut adopted = self
@@ -171,7 +292,7 @@ impl HostAdoptionBridge for FabricAdoptBridge {
             FabricError::NotFound(format!("path '{host_path}' is not currently adopted"))
         })?;
 
-        let mut changed = Vec::new();
+        let mut changed = kernel_events;
         for (rel, new_h) in &new_hashes {
             match entry.file_hashes.get(rel) {
                 Some(old_h) if old_h == new_h => {}
@@ -334,4 +455,69 @@ fn collect_dir_hashes(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use fabric_schema::cose::CoseSign1Envelope;
+    use fabric_schema::identity::HostId;
+
+    #[tokio::test]
+    async fn bridge_detects_external_mutation_and_polls_live_preempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alpha.txt");
+        std::fs::write(&file, b"v1").unwrap();
+
+        let bridge = FabricAdoptBridge::default();
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let host = HostId(sk.verifying_key().to_bytes());
+        let now = BootTime::now();
+        let grant = AdoptionGrant {
+            path_or_socket: dir.path().to_string_lossy().to_string(),
+            allow_socket: false,
+            issued_at_boot: now,
+            expires_at_boot: now.saturating_add_ms(60_000),
+        };
+        let payload = minicbor::to_vec(&grant).unwrap();
+        let env = CoseSign1Envelope::sign_ed25519(&sk, host, None, payload, ADOPTION_GRANT_AAD)
+            .unwrap();
+        bridge
+            .authorize_grant(&env, &sk.verifying_key(), now)
+            .unwrap();
+
+        let root_before = bridge
+            .adopt_path(
+                &grant.path_or_socket,
+                AdoptionPosture::ReconcileEager,
+            )
+            .await
+            .unwrap();
+
+        std::fs::write(dir.path().join("beta.txt"), b"v2").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let changed = bridge
+            .watch_external_mutations(&grant.path_or_socket)
+            .await
+            .unwrap();
+        assert!(
+            changed.iter().any(|p| p == "beta.txt"),
+            "expected beta.txt in changed list, got {changed:?}"
+        );
+        let root_after = bridge
+            .adopt_path(
+                &grant.path_or_socket,
+                AdoptionPosture::ReconcileEager,
+            )
+            .await
+            .unwrap();
+        assert_ne!(root_before, root_after);
+
+        bridge
+            .push_owner_preempt_signal(PreemptReason::ExplicitYield)
+            .unwrap();
+        let signals = bridge.poll_live_host_preempt_signals().unwrap();
+        assert!(signals.contains(&PreemptReason::ExplicitYield));
+    }
 }
