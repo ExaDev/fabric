@@ -19,6 +19,12 @@ impl RuntimeId {
     /// Core KVM microVM runtime identifier.
     pub const CORE_KVM: &'static str = "core.kvm";
 
+    /// macOS `Virtualization.framework` microVM runtime identifier.
+    pub const CORE_VZ: &'static str = "core.vz";
+
+    /// macOS `Hypervisor.framework` Level 0 runtime identifier.
+    pub const CORE_HVF: &'static str = "core.hvf";
+
     /// Validate and construct an open runtime identifier (`core.*` or `ext.<org>/<name>`).
     pub fn new(raw: impl Into<String>) -> Result<Self, SchemaError> {
         let s = raw.into();

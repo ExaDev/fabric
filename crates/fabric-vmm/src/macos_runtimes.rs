@@ -21,8 +21,8 @@ use fabric_traits::{
 };
 use tokio::sync::Mutex;
 
-pub const CORE_VZ_RUNTIME_ID: &str = "core.vz";
-pub const CORE_HVF_RUNTIME_ID: &str = "core.hvf";
+pub const CORE_VZ_RUNTIME_ID: &str = RuntimeId::CORE_VZ;
+pub const CORE_HVF_RUNTIME_ID: &str = RuntimeId::CORE_HVF;
 
 #[derive(Debug, Clone)]
 struct VzSlotState {

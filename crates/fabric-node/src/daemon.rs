@@ -34,7 +34,7 @@ use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionM
 use fabric_adopt::FabricAdoptBridge;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::FabricId;
-use fabric_schema::runtime::AttestationProfile;
+use fabric_schema::runtime::{AttestationProfile, RuntimeId};
 use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
 use fabric_vmm::LocalSandboxVmmDriver;
@@ -1274,9 +1274,9 @@ impl FabricDaemon {
     ) -> FabricResult<DaemonVmInfo> {
         let rt = runtime_id.unwrap_or_else(|| {
             if cfg!(target_os = "macos") {
-                "core.vz".to_string()
+                RuntimeId::CORE_VZ.to_string()
             } else {
-                "core.kvm".to_string()
+                RuntimeId::CORE_KVM.to_string()
             }
         });
         let kpath = PathBuf::from(&kernel_path);
