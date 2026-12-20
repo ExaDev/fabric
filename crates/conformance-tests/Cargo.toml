@@ -32,5 +32,8 @@ fabric-oci = { path = "../fabric-oci" }
 fabric-adopt = { path = "../fabric-adopt" }
 fabric-node = { path = "../fabric-node" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
+sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "74026600a0080777afd4cbe5d2bd07d795579c4d" }
+remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6" }
+devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }
 tempfile = "3"
 serde_json.workspace = true

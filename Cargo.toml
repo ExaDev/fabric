@@ -49,3 +49,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
+
+[patch."https://github.com/ExaDev/fabric.git"]
+fabric-schema = { path = "crates/fabric-schema" }
+fabric-traits = { path = "crates/fabric-traits" }
