@@ -41,6 +41,10 @@ use fabric_vmm::LocalSandboxVmmDriver;
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Upper bound on one live `core.vz` guest run: the driver stops the guest when it elapses.
+#[cfg(target_os = "macos")]
+const LIVE_VZ_TIMEOUT_SECS: u64 = 600;
 const PEER_SIGN_DOMAIN: &[u8] = b"fabric/daemon-peer-rpc/v1";
 const MANIFEST_MAGIC: [u8; 4] = *b"FM7C";
 
@@ -233,6 +237,14 @@ pub enum DaemonControlReq {
     },
     #[n(15)]
     HostPreemptPoll,
+    /// Wait up to `timeout_ms` for a live guest to power off, then return its serial output.
+    #[n(16)]
+    VmWait {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        timeout_ms: u64,
+    },
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -335,6 +347,14 @@ pub enum DaemonControlResp {
     Mutations(#[n(0)] Vec<String>),
     #[n(15)]
     PreemptSignals(#[n(0)] Vec<String>),
+    /// Guest console output so far; `exited` is false when the wait timed out first.
+    #[n(16)]
+    VmOutput {
+        #[n(0)]
+        exited: bool,
+        #[n(1)]
+        serial: String,
+    },
 }
 
 #[repr(u8)]
@@ -520,11 +540,16 @@ struct PeerEntry {
     connect_addr: String,
 }
 
+/// Final result of a blocking `core.vz` boot: the guest's serial output, or the driver error.
+type VzOutcome = Result<String, String>;
+
 #[derive(Debug, Clone)]
 struct TrackedDaemonVm {
     vm_id: [u8; 16],
     info: DaemonVmInfo,
     live_ch: bool,
+    /// Present for a live `core.vz` guest; carries the outcome once the guest has powered off.
+    vz_outcome: Option<tokio::sync::watch::Receiver<Option<VzOutcome>>>,
 }
 
 /// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
@@ -1192,6 +1217,15 @@ impl FabricDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonControlReq::VmWait {
+                vm_id_hex,
+                timeout_ms,
+            } => match self.vm_wait(&vm_id_hex, timeout_ms).await {
+                Ok((exited, serial)) => DaemonControlResp::VmOutput { exited, serial },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
             DaemonControlReq::VmStop { vm_id_hex } => match self.vm_stop(&vm_id_hex).await {
                 Ok(()) => DaemonControlResp::Ack,
                 Err(e) => DaemonControlResp::Error {
@@ -1285,7 +1319,28 @@ impl FabricDaemon {
             && self.ch_driver.is_binary_available()
             && Path::new("/dev/kvm").exists();
 
-        let (vm_id, live_ch, state) = if use_live_ch {
+        let use_live_vz = rt == RuntimeId::CORE_VZ && kpath.is_file();
+        if use_live_vz && !cfg!(target_os = "macos") {
+            return Err(FabricError::Unsupported(
+                "core.vz requires Virtualization.framework on a macOS host".into(),
+            ));
+        }
+
+        let mut vz_outcome = None;
+        let (vm_id, live_ch, state) = if use_live_vz {
+            let id = self
+                .sandbox_driver
+                .claim_warm_vm(vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
+                .await?;
+            vz_outcome = Some(Self::spawn_live_vz(
+                kpath,
+                initrd_path.map(PathBuf::from),
+                cmdline,
+                vcpus.max(1),
+                memory_bytes.max(64 * 1024 * 1024),
+            ));
+            (id, false, "Running (VZ)".to_string())
+        } else if use_live_ch {
             let id = self.ch_driver.claim_warm_vm(vcpus, memory_bytes).await?;
             let spec = LiveKvmVmSpec {
                 kernel_path: kpath,
@@ -1325,9 +1380,91 @@ impl FabricDaemon {
                 vm_id,
                 info: info.clone(),
                 live_ch,
+                vz_outcome,
             },
         );
         Ok(info)
+    }
+
+    /// Boot a Linux guest under `Virtualization.framework` on a blocking thread; the returned
+    /// channel yields the serial output once the guest powers off or the driver gives up.
+    #[cfg(target_os = "macos")]
+    fn spawn_live_vz(
+        kernel_path: PathBuf,
+        initrd_path: Option<PathBuf>,
+        cmdline: String,
+        vcpus: u32,
+        memory_bytes: u64,
+    ) -> tokio::sync::watch::Receiver<Option<VzOutcome>> {
+        use fabric_macos_ffi::vz_driver::{AppleVirtualizationDriver, VzVmConfig};
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let cfg = VzVmConfig {
+            kernel_path,
+            initrd_path,
+            cmdline,
+            vcpus,
+            memory_bytes,
+            virtiofs_shares: Vec::new(),
+            disk_images: Vec::new(),
+            enable_rosetta: false,
+            enable_vsock: true,
+            enable_nested_virt: false,
+            timeout_secs: LIVE_VZ_TIMEOUT_SECS,
+        };
+        tokio::task::spawn_blocking(move || {
+            let outcome = AppleVirtualizationDriver::boot_and_collect_serial(&cfg, None)
+                .map(|report| report.serial_output);
+            let _ = tx.send(Some(outcome));
+        });
+        rx
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn spawn_live_vz(
+        _kernel_path: PathBuf,
+        _initrd_path: Option<PathBuf>,
+        _cmdline: String,
+        _vcpus: u32,
+        _memory_bytes: u64,
+    ) -> tokio::sync::watch::Receiver<Option<VzOutcome>> {
+        unreachable!("vm_boot rejects core.vz on non-macOS hosts before spawning")
+    }
+
+    /// Wait for a live guest to power off (bounded by `timeout_ms`) and return its serial output.
+    async fn vm_wait(&self, vm_id_hex: &str, timeout_ms: u64) -> FabricResult<(bool, String)> {
+        let (vm_id, live_ch, vz_outcome) = {
+            let vms = self.vms.lock().await;
+            let vm = vms
+                .get(vm_id_hex)
+                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+            (vm.vm_id, vm.live_ch, vm.vz_outcome.clone())
+        };
+        let timeout = Duration::from_millis(timeout_ms);
+        if live_ch {
+            let exited = self.ch_driver.wait_exit(vm_id, timeout).await?;
+            let serial = self.ch_driver.read_serial_log(vm_id).await?;
+            return Ok((exited, serial));
+        }
+        let Some(mut rx) = vz_outcome else {
+            return Err(FabricError::Unsupported(format!(
+                "vm {vm_id_hex} is a warm slot with no live guest console"
+            )));
+        };
+        let wait = async {
+            loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    return Err("core.vz boot task ended without a result".to_string());
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, wait).await {
+            Ok(Ok(serial)) => Ok((true, serial)),
+            Ok(Err(e)) => Err(FabricError::Transport(format!("core.vz boot: {e}"))),
+            Err(_) => Ok((false, String::new())),
+        }
     }
 
     async fn vm_snapshot(&self, vm_id_hex: &str, snap_name: &str) -> FabricResult<Digest32> {
@@ -1602,4 +1739,71 @@ pub async fn send_daemon_request(
     Err(FabricError::Unsupported(
         "Unix control sockets are only supported on Unix hosts".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn vm_wait_returns_not_found_and_unsupported_for_warm_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("node");
+        let sock = state.join("fabricd.sock");
+        let daemon = FabricDaemon::start(DaemonConfig {
+            state_dir: state,
+            node_name: "vm-wait-test".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: sock.clone(),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        let missing = send_daemon_request(
+            &sock,
+            &DaemonControlReq::VmWait {
+                vm_id_hex: "00000000000000000000000000000000".into(),
+                timeout_ms: 500,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(missing, DaemonControlResp::Error { message } if message.contains("not found")));
+
+        let boot_resp = send_daemon_request(
+            &sock,
+            &DaemonControlReq::VmBoot {
+                kernel_path: "sandbox".into(),
+                initrd_path: None,
+                cmdline: "quiet".into(),
+                vcpus: 1,
+                memory_bytes: 134_217_728,
+                runtime_id: Some(RuntimeId::CORE_KVM.into()),
+            },
+        )
+        .await
+        .unwrap();
+        let vm_id_hex = match boot_resp {
+            DaemonControlResp::VmInfo(info) => info.vm_id_hex,
+            other => panic!("unexpected boot resp: {other:?}"),
+        };
+
+        let wait_resp = send_daemon_request(
+            &sock,
+            &DaemonControlReq::VmWait {
+                vm_id_hex: vm_id_hex.clone(),
+                timeout_ms: 500,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(wait_resp, DaemonControlResp::Error { message } if message.contains("warm slot")));
+
+        assert!(matches!(
+            send_daemon_request(&sock, &DaemonControlReq::VmStop { vm_id_hex }).await.unwrap(),
+            DaemonControlResp::Ack
+        ));
+        daemon.shutdown();
+    }
 }

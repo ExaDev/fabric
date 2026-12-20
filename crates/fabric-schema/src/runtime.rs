@@ -120,6 +120,27 @@ pub struct BootPayloadSpec {
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 
+/// Path inside a guest initramfs where the host writes the [`GuestRunSpec`] JSON document that
+/// `fabric-guest-init` executes when the kernel command line carries `fabric.run=<path>`.
+pub const GUEST_RUN_SPEC_PATH: &str = "/fabric/run.json";
+
+/// Line prefixes `fabric-guest-init` writes to the guest console while running a [`GuestRunSpec`].
+/// Each stream line is `<prefix><lowercase hex of up to 4096 payload bytes>`; the exit line carries
+/// the decimal exit status (`128 + signal` when the process was killed by a signal).
+pub const GUEST_RUN_STDOUT_PREFIX: &str = "FABRIC_STDOUT:";
+pub const GUEST_RUN_STDERR_PREFIX: &str = "FABRIC_STDERR:";
+pub const GUEST_RUN_EXIT_PREFIX: &str = "FABRIC_EXIT:";
+
+/// Command a guest PID 1 runs to completion before powering the microVM off.
+///
+/// Serialised as JSON (not CBOR) because it is a human-inspectable file inside the initramfs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestRunSpec {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+}
+
 /// Content-addressed artifact descriptor handed cleanly between Tier A, Tier B, and Tier C.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]

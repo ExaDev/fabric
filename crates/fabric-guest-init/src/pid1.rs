@@ -10,12 +10,17 @@ use std::time::Duration;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::{DaemonProtectionPolicy, PRESSURE_SOCKET_PATH, PressureMessage};
+use fabric_schema::runtime::{
+    GUEST_RUN_EXIT_PREFIX, GUEST_RUN_STDERR_PREFIX, GUEST_RUN_STDOUT_PREFIX, GuestRunSpec,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelCmdlineFlags {
     pub cvm: bool,
     pub selftest_poweroff: bool,
     pub pressure_socket: PathBuf,
+    /// `fabric.run=<path>`: JSON `GuestRunSpec` to execute to completion, then power off.
+    pub run_spec: Option<PathBuf>,
 }
 
 impl Default for KernelCmdlineFlags {
@@ -24,6 +29,7 @@ impl Default for KernelCmdlineFlags {
             cvm: false,
             selftest_poweroff: false,
             pressure_socket: PathBuf::from(PRESSURE_SOCKET_PATH),
+            run_spec: None,
         }
     }
 }
@@ -36,6 +42,10 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
             out.cvm = true;
         } else if tok == "fabric.selftest=poweroff" {
             out.selftest_poweroff = true;
+        } else if let Some(path) = tok.strip_prefix("fabric.run=") {
+            if !path.is_empty() {
+                out.run_spec = Some(PathBuf::from(path));
+            }
         } else if let Some(sock) = tok.strip_prefix("fabric.pressure_sock=") {
             if !sock.is_empty() {
                 out.pressure_socket = PathBuf::from(sock);
@@ -182,6 +192,87 @@ fn poweroff_if_pid1(is_pid1: bool) {
 #[cfg(not(target_os = "linux"))]
 fn poweroff_if_pid1(_is_pid1: bool) {}
 
+fn emit_stream_line(prefix: &str, payload: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut line = String::with_capacity(prefix.len() + payload.len() * 2 + 1);
+    line.push_str(prefix);
+    for &b in payload {
+        line.push(HEX[usize::from(b >> 4)] as char);
+        line.push(HEX[usize::from(b & 0xf)] as char);
+    }
+    line.push('\n');
+    // Whole-line writes under the stdout lock keep the two stream threads from interleaving.
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+}
+
+fn pump_stream<R: Read>(mut reader: R, prefix: &'static str) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => emit_stream_line(prefix, &buf[..n]),
+        }
+    }
+}
+
+/// Execute the [`GuestRunSpec`] at `spec_path`, mirroring its stdout and stderr onto the console as
+/// hex lines, and return its exit status (`127` when the spec or the executable is unusable).
+pub fn run_guest_command(spec_path: &Path) -> i32 {
+    use std::process::{Command, Stdio};
+
+    let spec: GuestRunSpec = match fs::read_to_string(spec_path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+    {
+        Ok(s) => s,
+        Err(e) => {
+            emit_stream_line(GUEST_RUN_STDERR_PREFIX, format!("run spec: {e}\n").as_bytes());
+            return 127;
+        }
+    };
+    let Some((program, args)) = spec.argv.split_first() else {
+        emit_stream_line(GUEST_RUN_STDERR_PREFIX, b"run spec: empty argv\n");
+        return 127;
+    };
+    let mut child = match Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            emit_stream_line(GUEST_RUN_STDERR_PREFIX, format!("exec {program}: {e}\n").as_bytes());
+            return 127;
+        }
+    };
+    let out_thread = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || pump_stream(s, GUEST_RUN_STDOUT_PREFIX)));
+    let err_thread = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || pump_stream(s, GUEST_RUN_STDERR_PREFIX)));
+    let status = child.wait();
+    for t in [out_thread, err_thread].into_iter().flatten() {
+        let _ = t.join();
+    }
+    match status {
+        Ok(st) => {
+            use std::os::unix::process::ExitStatusExt;
+            st.code().or_else(|| st.signal().map(|s| 128 + s)).unwrap_or(1)
+        }
+        Err(_) => 1,
+    }
+}
+
 /// Run the guest init lifecycle: early mounts when PID 1, `pressure.sock` listener, readiness banner.
 pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     let pid = std::process::id();
@@ -209,6 +300,15 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     );
     println!("{banner}");
     let _ = io::stdout().flush();
+
+    if let Some(spec_path) = &flags.run_spec {
+        let code = run_guest_command(spec_path);
+        println!("{GUEST_RUN_EXIT_PREFIX}{code}");
+        let _ = io::stdout().flush();
+        std::thread::sleep(Duration::from_millis(50));
+        poweroff_if_pid1(is_pid1);
+        return Ok(());
+    }
 
     if flags.selftest_poweroff {
         std::thread::sleep(Duration::from_millis(50));
@@ -238,6 +338,33 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_flag_selects_spec_path_and_command_exit_status_is_returned() {
+        let flags = parse_guest_flags("console=hvc0 fabric.run=/fabric/run.json quiet", &[]);
+        assert_eq!(flags.run_spec, Some(PathBuf::from("/fabric/run.json")));
+        assert_eq!(parse_guest_flags("quiet", &[]).run_spec, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("run.json");
+        let write = |argv: &[&str]| {
+            let spec = GuestRunSpec {
+                argv: argv.iter().map(|s| (*s).to_string()).collect(),
+                env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                cwd: "/".into(),
+            };
+            fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        };
+        write(&["/bin/sh", "-c", "echo out; echo err >&2; exit 3"]);
+        assert_eq!(run_guest_command(&spec_path), 3);
+        write(&["/bin/sh", "-c", "kill -9 $$"]);
+        assert_eq!(run_guest_command(&spec_path), 137);
+        write(&["/nonexistent/binary"]);
+        assert_eq!(run_guest_command(&spec_path), 127);
+        write(&[]);
+        assert_eq!(run_guest_command(&spec_path), 127);
+        assert_eq!(run_guest_command(&dir.path().join("missing.json")), 127);
+    }
 
     #[test]
     fn parse_flags_and_pressure_socket_round_trip() {
