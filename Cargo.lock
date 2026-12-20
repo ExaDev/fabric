@@ -423,6 +423,7 @@ dependencies = [
  "fabric-ledger",
  "fabric-macos-ffi",
  "fabric-node",
+ "fabric-oci",
  "fabric-otel",
  "fabric-proxy",
  "fabric-schema",

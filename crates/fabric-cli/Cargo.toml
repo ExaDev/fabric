@@ -21,6 +21,7 @@ fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-control = { path = "../fabric-control" }
 fabric-ledger = { path = "../fabric-ledger" }
 fabric-node = { path = "../fabric-node" }
+fabric-oci = { path = "../fabric-oci" }
 fabric-proxy = { path = "../fabric-proxy" }
 fabric-vmm = { path = "../fabric-vmm" }
 fabric-guest-init = { path = "../fabric-guest-init" }

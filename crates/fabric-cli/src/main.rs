@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 //! Single-node & local-first `fabric` CLI (`init`, `run`, `exec`, `fork`, `diff`, `bisect`, `explain`).
 
+mod stack_cmd;
+
 use clap::{Parser, Subcommand, ValueEnum};
+use stack_cmd::{StackSubCmd, run_stack_cmd};
 use fabric_checkpoint::{CheckpointDag, LocalCasStore};
 use fabric_control::zero_trust::ShredCoordinator;
 use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
@@ -200,6 +203,11 @@ enum SubCmd {
     Vm {
         #[command(subcommand)]
         action: VmSubCmd,
+    },
+    /// Manage Tier A StackRelease DAGs (up, upgrade, rollback, fork, diff, import-oci).
+    Stack {
+        #[command(subcommand)]
+        action: StackSubCmd,
     },
 }
 
@@ -1508,6 +1516,23 @@ async fn dispatch(
                     "upgrade ABI negotiated={negotiated} (local={local_abi}, peer={peer_abi})"
                 ))
             }
+        }
+        SubCmd::Stack { action } => {
+            let node = load_or_init_node(state_dir, None)?;
+            let local_bytes: [u8; 32] = unhex(&node.host_id_hex)?
+                .try_into()
+                .map_err(|_| "invalid local host_id".to_string())?;
+            let fid_bytes: [u8; 5] = unhex(&node.fabric_id_hex)?
+                .try_into()
+                .map_err(|_| "invalid local fabric_id".to_string())?;
+            run_stack_cmd(
+                state_dir,
+                HostId(local_bytes),
+                FabricId(fid_bytes),
+                action,
+                json,
+            )
+            .await
         }
         SubCmd::ProbeMacos
         | SubCmd::Untether { .. }
