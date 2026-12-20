@@ -600,6 +600,7 @@ name = "fabric-otel"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "ed25519-dalek",
  "fabric-schema",
  "fabric-traits",
@@ -682,6 +683,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "ed25519-dalek",
  "fabric-macos-ffi",
  "fabric-schema",
  "fabric-traits",
@@ -690,6 +692,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

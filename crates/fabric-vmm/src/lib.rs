@@ -4,6 +4,7 @@
 //! and `SplitDaxPinTable` (`Spike S3`).
 
 pub mod cloud_hypervisor;
+pub mod confidential;
 pub mod initramfs;
 pub mod macos_runtimes;
 pub mod remote_runner;
