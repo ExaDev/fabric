@@ -203,6 +203,58 @@ pub enum GuestFleetReq {
         #[n(6)]
         sync_workspace: bool,
     },
+    #[n(8)]
+    SwapWrite {
+        #[n(0)]
+        offset: u64,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    #[n(9)]
+    SwapRead {
+        #[n(0)]
+        offset: u64,
+        #[n(1)]
+        len: u32,
+    },
+    #[n(10)]
+    SwapDiscard {
+        #[n(0)]
+        offset: u64,
+        #[n(1)]
+        len: u32,
+    },
+    #[n(11)]
+    PipeExec {
+        #[n(0)]
+        stages: Vec<Vec<String>>,
+        #[n(1)]
+        peer_a: Option<String>,
+        #[n(2)]
+        peer_b: Option<String>,
+        #[n(3)]
+        sync_workspace: bool,
+    },
+    #[n(12)]
+    FleetUdpExchange {
+        #[n(0)]
+        peer: String,
+        #[n(1)]
+        vm_id: Option<String>,
+        #[n(2)]
+        port: u16,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        payload: Vec<u8>,
+    },
+    #[n(13)]
+    FleetUnixConnect {
+        #[n(0)]
+        peer: String,
+        #[n(1)]
+        vm_id: Option<String>,
+        #[n(2)]
+        sun_path: String,
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
@@ -253,6 +305,12 @@ pub enum GuestFleetResp {
     },
     #[n(7)]
     LoopbackRoutes(#[n(0)] Vec<GuestLoopbackRoute>),
+    #[n(8)]
+    SwapData(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    #[n(9)]
+    SwapAck,
+    #[n(10)]
+    UdpReply(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
 }
 
 /// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).

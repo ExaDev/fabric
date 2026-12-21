@@ -331,6 +331,7 @@ pub fn spawn_loopback_mesh_thread() {
                         wanted.insert(r.port, r);
                     }
                 }
+                crate::ebpf::update_reserved_ports(wanted.keys().copied().collect());
                 // Tear down proxies whose route disappeared or changed owner.
                 let mut to_remove = Vec::new();
                 for (&port, (owner, vm_id, stop_flag)) in &active_proxies {

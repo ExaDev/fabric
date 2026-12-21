@@ -17,6 +17,8 @@ members = [
     "crates/fabric-node",
     "crates/fabric-cli",
     "crates/fabric-macos-ffi",
+    "crates/fabric-linux-ffi",
+    "crates/fabric-remexec-preload",
     "crates/fabric-cuda-shim",
     "crates/conformance-tests",
     "crates/xtask",

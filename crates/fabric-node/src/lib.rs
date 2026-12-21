@@ -7,6 +7,7 @@
 pub mod bundle;
 pub mod daemon;
 mod daemon_m16;
+pub mod daemon_m17;
 pub mod durable_disk;
 pub mod failover;
 pub mod hw_identity;

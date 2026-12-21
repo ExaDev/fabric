@@ -3,8 +3,11 @@
 //! protocol, non-CVM vs. CVM snapshot quiesce/restore state machines, and clone rotation.
 
 pub mod agent;
+pub mod ebpf;
 pub mod pid1;
+pub mod remexec_ctl;
 pub mod seams;
+pub mod swap;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FabricId, derive_entity_id, derive_wg_vip};

@@ -107,6 +107,14 @@ pub struct PeerMeta {
     pub default_rootfs: Option<String>,
     #[n(15)]
     pub underlays: Option<Vec<UnderlayAddr>>,
+    #[n(16)]
+    pub mem_free_bytes: Option<u64>,
+    #[n(17)]
+    pub psi_mem_some_avg10_bp: Option<u32>,
+    #[n(18)]
+    pub psi_cpu_some_avg10_bp: Option<u32>,
+    #[n(19)]
+    pub warm_slots_ready: Option<u32>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -658,6 +666,18 @@ pub(crate) enum PeerFrameOp {
     VmTcpProxy = 33,
     #[n(34)]
     ClusterLeaseSync = 34,
+    #[n(35)]
+    SwapPutExtent = 35,
+    #[n(36)]
+    SwapGetExtent = 36,
+    #[n(37)]
+    SwapDiscardExtent = 37,
+    #[n(38)]
+    PipeCutThrough = 38,
+    #[n(39)]
+    UdpExchangeRemote = 39,
+    #[n(40)]
+    UnixConnectRemote = 40,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -1109,6 +1129,9 @@ pub struct FabricDaemon {
     pub(crate) multipath: Arc<AsyncMutex<MultipathRouter>>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
+    pub(crate) swap_extents: Arc<AsyncMutex<BTreeMap<u64, Vec<u8>>>>,
+    pub(crate) warm_pool_size: usize,
+    pub(crate) warm_slots: Arc<AsyncMutex<Vec<String>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
     local_underlays: Vec<UnderlayAddr>,
@@ -1206,6 +1229,10 @@ impl FabricDaemon {
         );
         let ssh_proxy = SshSessionProxy::new(identity.host_id);
 
+        let warm_pool_size = std::env::var("FABRIC_WARM_POOL_SIZE")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
         let daemon = Self {
             config: config.clone(),
             identity,
@@ -1215,6 +1242,9 @@ impl FabricDaemon {
             multipath: Arc::new(AsyncMutex::new(MultipathRouter::default())),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            swap_extents: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            warm_pool_size,
+            warm_slots: Arc::new(AsyncMutex::new(Vec::new())),
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
             local_underlays,
@@ -1350,6 +1380,19 @@ impl FabricDaemon {
         }
 
         // Background ClusterVmLease gossip, standby_shadow P3 warm sync, and T_max failover watchdog.
+        let warm_daemon = daemon.clone();
+        warm_daemon.maintain_warm_pool_once().await;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = warm_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_secs(10)) => {
+                        warm_daemon.maintain_warm_pool_once().await;
+                    }
+                }
+            }
+        });
+
         let failover_daemon = daemon.clone();
         tokio::spawn(async move {
             loop {
@@ -1588,6 +1631,14 @@ impl FabricDaemon {
             mem_total_bytes: Some(self.host_caps.mem_total_bytes),
             default_rootfs: self.host_caps.default_rootfs.clone(),
             underlays: Some(self.local_underlays.clone()),
+            mem_free_bytes: Some(crate::workspace::probe_mem_free_bytes()),
+            psi_mem_some_avg10_bp: Some(crate::workspace::probe_psi_some_avg10_bp(
+                "/proc/pressure/memory",
+            )),
+            psi_cpu_some_avg10_bp: Some(crate::workspace::probe_psi_some_avg10_bp(
+                "/proc/pressure/cpu",
+            )),
+            warm_slots_ready: self.warm_slots.try_lock().ok().map(|g| g.len() as u32),
         }
     }
 
@@ -1786,7 +1837,7 @@ impl FabricDaemon {
         Ok(root_bytes)
     }
 
-    async fn resolve_target_peer(&self, target: &str) -> FabricResult<PeerEntry> {
+    pub(crate) async fn resolve_target_peer(&self, target: &str) -> FabricResult<PeerEntry> {
         let peers = self.peers.lock().await;
         for entry in peers.values() {
             let hex_id = hex_encode(&entry.meta.host_id.0);
@@ -1844,7 +1895,12 @@ impl FabricDaemon {
         };
 
         let work_dir = temp_run_dir.as_deref().unwrap_or(&work_root);
-        let mut cmd = tokio::process::Command::new(&command[0]);
+        let eff_prog = if command[0].starts_with('/') && !Path::new(&command[0]).exists() {
+            command[0].rsplit('/').next().unwrap_or(&command[0])
+        } else {
+            command[0].as_str()
+        };
+        let mut cmd = tokio::process::Command::new(eff_prog);
         cmd.args(&command[1..]);
         cmd.current_dir(work_dir);
         cmd.env_clear();
@@ -2262,6 +2318,8 @@ impl FabricDaemon {
                     .handle_m16_peer_op(env.sender_host_id, other, &env.payload)
                     .await
                 {
+                    res
+                } else if let Some(res) = self.handle_m17_peer_op(other, &env.payload).await {
                     res
                 } else {
                     Err(FabricError::Unsupported(format!(
@@ -3141,6 +3199,9 @@ impl FabricDaemon {
                 if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                     full_cmdline.push_str(&format!(" fabric.epoch={}", dur.as_secs()));
                 }
+            }
+            if !full_cmdline.contains("lsm=") {
+                full_cmdline.push_str(" lsm=landlock,lockdown,yama,integrity,apparmor,bpf");
             }
         }
         let eff_initrd = if unmodified {
@@ -5049,14 +5110,8 @@ impl FabricDaemon {
                 let target_res: FabricResult<Option<String>> = if let Some(p) = peer {
                     Ok(Some(p))
                 } else if let Some(a) = arch {
-                    let peers: Vec<PeerEntry> =
-                        self.peers.lock().await.values().cloned().collect();
-                    let found = peers
-                        .iter()
-                        .find(|p| p.meta.arch == a && p.meta.os == "linux")
-                        .or_else(|| peers.iter().find(|p| p.meta.arch == a));
-                    if let Some(p) = found {
-                        Ok(Some(p.meta.node_name.clone()))
+                    if let Some(p) = self.select_best_offload_peer(Some(&a)).await {
+                        Ok(Some(p.meta.node_name))
                     } else if std::env::consts::ARCH == a {
                         Ok(None)
                     } else {
@@ -5065,14 +5120,10 @@ impl FabricDaemon {
                         )))
                     }
                 } else {
-                    let first = self
-                        .peers
-                        .lock()
+                    Ok(self
+                        .select_best_offload_peer(None)
                         .await
-                        .values()
-                        .next()
-                        .map(|p| p.meta.node_name.clone());
-                    Ok(first)
+                        .map(|p| p.meta.node_name))
                 };
                 let resp = match target_res {
                     Ok(target) => {
@@ -5657,6 +5708,14 @@ impl FabricDaemon {
                     let _ = sw.shutdown().await;
                     let _ = t1.await;
                 }
+            }
+            other @ (GuestFleetReq::SwapWrite { .. }
+            | GuestFleetReq::SwapRead { .. }
+            | GuestFleetReq::SwapDiscard { .. }
+            | GuestFleetReq::PipeExec { .. }
+            | GuestFleetReq::FleetUdpExchange { .. }
+            | GuestFleetReq::FleetUnixConnect { .. }) => {
+                let _ = self.handle_m17_guest_req(other, &mut stream).await?;
             }
         }
         Ok(())

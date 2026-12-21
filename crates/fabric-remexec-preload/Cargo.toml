@@ -1,0 +1,19 @@
+[package]
+name = "fabric-remexec-preload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated pure-Rust fail-open LD_PRELOAD depth-1 execve interceptor for transparent remexec offloading"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -1,0 +1,16 @@
+[package]
+name = "fabric-linux-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated Tier B pure-Rust Linux kernel FFI helpers (NBD ioctls, seccomp_unotify, dynamic libcuda.so.1 loader)"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

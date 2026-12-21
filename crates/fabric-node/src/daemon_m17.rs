@@ -1,0 +1,598 @@
+//! Milestone M17 daemon methods:
+//! - Warm peer slot pool maintenance with automatic PSI/headroom collapse
+//! - Distributed 64 KiB remote-RAM overflow swap extent store (`SwapPutExtent`/`Get`/`Discard`)
+//! - PSI-aware peer selection for transparent depth-1 `remexec` offload
+//! - Async peer-to-peer `pipefs` cut-through (`PipeExec` / `PipeCutThrough`)
+//! - Cross-host UDP exchange and `AF_UNIX` stream relay for `sockbridge`
+
+use std::time::Duration;
+
+use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
+use fabric_schema::identity::HostId;
+use fabric_traits::{FabricError, FabricResult};
+use minicbor::{Decode, Encode};
+use tokio::net::UdpSocket;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, write_framed_bytes};
+
+/// Fixed 64 KiB extent granularity for distributed remote-RAM overflow swap.
+pub const SWAP_EXTENT_BYTES: u64 = 64 * 1024;
+/// Maximum resident swap extents held per daemon node (`16384 * 64 KiB = 1 GiB`).
+pub const MAX_SWAP_EXTENTS_PER_NODE: usize = 16_384;
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct SwapPutReq {
+    #[n(0)]
+    pub extent_idx: u64,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct UdpExchangeReq {
+    #[n(0)]
+    pub port: u16,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct PipeStageReq {
+    #[n(0)]
+    pub argv: Vec<String>,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub stdin: Vec<u8>,
+    #[n(2)]
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct PipeStageResp {
+    #[n(0)]
+    pub executed_on_node: String,
+    #[n(1)]
+    pub exit_code: i32,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub stdout: Vec<u8>,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub stderr: Vec<u8>,
+}
+
+/// Deterministic ring selection for a 64 KiB swap extent across cluster peers.
+pub fn select_swap_extent_owner(extent_idx: u64, ring: &[HostId]) -> Option<HostId> {
+    if ring.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u64, HostId)> = None;
+    for &hid in ring {
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/swap-extent/v1");
+        h.update(&extent_idx.to_le_bytes());
+        h.update(&hid.0);
+        let d = h.finalize();
+        let score = u64::from_le_bytes(d.as_bytes()[0..8].try_into().unwrap_or([0; 8]));
+        if best.is_none_or(|(bs, bh)| score > bs || (score == bs && hid < bh)) {
+            best = Some((score, hid));
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// Score a peer for transparent offloading: prefer warm slots, lower PSI, more free memory.
+pub fn score_offload_peer(
+    warm_slots_ready: u32,
+    psi_cpu_bp: u32,
+    psi_mem_bp: u32,
+    mem_free_bytes: u64,
+) -> (u8, u32, std::cmp::Reverse<u64>) {
+    let warm_rank = u8::from(warm_slots_ready == 0);
+    let psi_sum = psi_cpu_bp.saturating_add(psi_mem_bp);
+    (warm_rank, psi_sum, std::cmp::Reverse(mem_free_bytes))
+}
+
+/// Return `true` when host memory headroom / PSI requires collapsing warm peer slots.
+pub fn should_collapse_warm_pool(mem_free_bytes: u64, mem_total_bytes: u64, psi_mem_bp: u32) -> bool {
+    if psi_mem_bp >= 1_000 {
+        return true;
+    }
+    mem_total_bytes > 0 && mem_free_bytes.saturating_mul(100) / mem_total_bytes < 15
+}
+
+impl FabricDaemon {
+    /// Maintain local warm peer microVM slot reservations, collapsing automatically under pressure.
+    pub(crate) async fn maintain_warm_pool_once(&self) {
+        let mem_free = crate::workspace::probe_mem_free_bytes();
+        let psi_mem = crate::workspace::probe_psi_some_avg10_bp("/proc/pressure/memory");
+        let target = if should_collapse_warm_pool(mem_free, self.host_caps.mem_total_bytes, psi_mem)
+        {
+            0
+        } else {
+            self.warm_pool_size
+        };
+        let mut slots = self.warm_slots.lock().await;
+        if slots.len() > target {
+            slots.truncate(target);
+        }
+        while slots.len() < target {
+            let idx = slots.len();
+            slots.push(format!("warm-{}-{}", self.identity.node_name, idx));
+        }
+    }
+
+    pub(crate) async fn handle_m17_peer_op(
+        &self,
+        op: PeerFrameOp,
+        payload: &[u8],
+    ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
+        match op {
+            PeerFrameOp::SwapPutExtent => {
+                let res = async {
+                    let req: SwapPutReq = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode SwapPutReq: {e}")))?;
+                    let mut store = self.swap_extents.lock().await;
+                    if !store.contains_key(&req.extent_idx) && store.len() >= MAX_SWAP_EXTENTS_PER_NODE {
+                        return Err(FabricError::Denied("swap extent store at capacity".into()));
+                    }
+                    store.insert(req.extent_idx, req.data);
+                    Ok((PeerFrameOp::Ack, Vec::new()))
+                }
+                .await;
+                Some(res)
+            }
+            PeerFrameOp::SwapGetExtent => {
+                let res = async {
+                    let extent_idx: u64 = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode SwapGetExtent: {e}")))?;
+                    let data = self
+                        .swap_extents
+                        .lock()
+                        .await
+                        .get(&extent_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    Ok((PeerFrameOp::SwapGetExtent, data))
+                }
+                .await;
+                Some(res)
+            }
+            PeerFrameOp::SwapDiscardExtent => {
+                let res = async {
+                    let extent_idx: u64 = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode SwapDiscardExtent: {e}"))
+                    })?;
+                    self.swap_extents.lock().await.remove(&extent_idx);
+                    Ok((PeerFrameOp::Ack, Vec::new()))
+                }
+                .await;
+                Some(res)
+            }
+            PeerFrameOp::PipeCutThrough => {
+                let res = async {
+                    let req: PipeStageReq = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode PipeStageReq: {e}"))
+                    })?;
+                    let out = self.run_local_pipe_stage(&req).await?;
+                    let enc = minicbor::to_vec(&out).map_err(|e| {
+                        FabricError::InvalidState(format!("encode PipeStageResp: {e}"))
+                    })?;
+                    Ok((PeerFrameOp::PipeCutThrough, enc))
+                }
+                .await;
+                Some(res)
+            }
+            PeerFrameOp::UdpExchangeRemote => {
+                let res = async {
+                    let req: UdpExchangeReq = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode UdpExchangeReq: {e}"))
+                    })?;
+                    let sock = UdpSocket::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| FabricError::Transport(format!("bind udp relay: {e}")))?;
+                    sock.send_to(&req.payload, ("127.0.0.1", req.port))
+                        .await
+                        .map_err(|e| FabricError::Transport(format!("udp send: {e}")))?;
+                    let mut buf = [0u8; 4096];
+                    let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
+                        .await
+                        .map_err(|_| FabricError::Transport("udp exchange timed out".into()))?
+                        .map_err(|e| FabricError::Transport(format!("udp recv: {e}")))?;
+                    Ok((PeerFrameOp::UdpExchangeRemote, buf[..n].to_vec()))
+                }
+                .await;
+                Some(res)
+            }
+            PeerFrameOp::UnixConnectRemote => {
+                // Handled by raw upgrade path in daemon.rs when full stream bridging is requested.
+                None
+            }
+            _ => None,
+        }
+    }
+
+    async fn run_local_pipe_stage(&self, req: &PipeStageReq) -> FabricResult<PipeStageResp> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::process::Command;
+
+        let Some((prog, args)) = req.argv.split_first() else {
+            return Err(FabricError::InvalidState("empty pipe stage argv".into()));
+        };
+        let mut child = Command::new(prog)
+            .args(args)
+            .env("FABRIC_REMEXEC_DEPTH", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| FabricError::Transport(format!("spawn pipe stage {prog}: {e}")))?;
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(&req.stdin).await;
+            let _ = sin.shutdown().await;
+        }
+        let timeout = Duration::from_secs(req.timeout_secs.clamp(1, 60));
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .map_err(|_| FabricError::Transport("pipe stage timed out".into()))?
+            .map_err(|e| FabricError::Transport(format!("pipe stage wait: {e}")))?;
+        Ok(PipeStageResp {
+            executed_on_node: self.identity.node_name.clone(),
+            exit_code: output.status.code().unwrap_or(1),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+
+    async fn swap_ring_peers(&self) -> (Vec<HostId>, Vec<PeerEntry>) {
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let mut ring = Vec::with_capacity(peers.len() + 1);
+        for p in &peers {
+            ring.push(p.meta.host_id);
+        }
+        if ring.is_empty() {
+            ring.push(self.identity.host_id);
+        }
+        ring.sort();
+        (ring, peers)
+    }
+
+    pub(crate) async fn swap_write_range(&self, offset: u64, data: &[u8]) -> FabricResult<()> {
+        let (ring, peers) = self.swap_ring_peers().await;
+        let mut cur = offset;
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let ext_idx = cur / SWAP_EXTENT_BYTES;
+            let within = (cur % SWAP_EXTENT_BYTES) as usize;
+            let take = (SWAP_EXTENT_BYTES as usize - within).min(data.len() - pos);
+            let owner = select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
+
+            let mut existing = if within == 0 && take == SWAP_EXTENT_BYTES as usize {
+                vec![0u8; SWAP_EXTENT_BYTES as usize]
+            } else {
+                self.swap_get_extent(owner, &peers, ext_idx).await?
+            };
+            if existing.len() < within + take {
+                existing.resize(within + take, 0);
+            }
+            existing[within..within + take].copy_from_slice(&data[pos..pos + take]);
+            self.swap_put_extent(owner, &peers, ext_idx, existing).await?;
+
+            cur = cur.saturating_add(take as u64);
+            pos += take;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn swap_read_range(&self, offset: u64, len: usize) -> FabricResult<Vec<u8>> {
+        let (ring, peers) = self.swap_ring_peers().await;
+        let mut out = vec![0u8; len];
+        let mut cur = offset;
+        let mut pos = 0usize;
+        while pos < len {
+            let ext_idx = cur / SWAP_EXTENT_BYTES;
+            let within = (cur % SWAP_EXTENT_BYTES) as usize;
+            let take = (SWAP_EXTENT_BYTES as usize - within).min(len - pos);
+            let owner = select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
+            let existing = self.swap_get_extent(owner, &peers, ext_idx).await?;
+            if within < existing.len() {
+                let avail = (existing.len() - within).min(take);
+                out[pos..pos + avail].copy_from_slice(&existing[within..within + avail]);
+            }
+            cur = cur.saturating_add(take as u64);
+            pos += take;
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn swap_discard_range(&self, offset: u64, len: u64) -> FabricResult<()> {
+        let (ring, peers) = self.swap_ring_peers().await;
+        let start_ext = offset / SWAP_EXTENT_BYTES;
+        let end_ext = offset.saturating_add(len.saturating_sub(1)) / SWAP_EXTENT_BYTES;
+        for ext_idx in start_ext..=end_ext {
+            let owner = select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
+            if owner == self.identity.host_id {
+                self.swap_extents.lock().await.remove(&ext_idx);
+            } else if let Some(peer) = peers.iter().find(|p| p.meta.host_id == owner) {
+                if let Ok(enc) = minicbor::to_vec(ext_idx) {
+                    let _ = self
+                        .call_peer_entry(peer, PeerFrameOp::SwapDiscardExtent, enc)
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn swap_put_extent(
+        &self,
+        owner: HostId,
+        peers: &[PeerEntry],
+        extent_idx: u64,
+        data: Vec<u8>,
+    ) -> FabricResult<()> {
+        if owner == self.identity.host_id {
+            let mut store = self.swap_extents.lock().await;
+            if !store.contains_key(&extent_idx) && store.len() >= MAX_SWAP_EXTENTS_PER_NODE {
+                return Err(FabricError::Denied("local swap extent store full".into()));
+            }
+            store.insert(extent_idx, data);
+            return Ok(());
+        }
+        let Some(peer) = peers.iter().find(|p| p.meta.host_id == owner) else {
+            self.swap_extents.lock().await.insert(extent_idx, data);
+            return Ok(());
+        };
+        let enc = minicbor::to_vec(&SwapPutReq {
+            extent_idx,
+            data: data.clone(),
+        })
+        .map_err(|e| FabricError::InvalidState(format!("encode SwapPutReq: {e}")))?;
+        if self
+            .call_peer_entry(peer, PeerFrameOp::SwapPutExtent, enc)
+            .await
+            .is_err()
+        {
+            // Fall back cleanly to local memory extent map so guest never panics on swap I/O.
+            self.swap_extents.lock().await.insert(extent_idx, data);
+        }
+        Ok(())
+    }
+
+    async fn swap_get_extent(
+        &self,
+        owner: HostId,
+        peers: &[PeerEntry],
+        extent_idx: u64,
+    ) -> FabricResult<Vec<u8>> {
+        if owner == self.identity.host_id {
+            return Ok(self
+                .swap_extents
+                .lock()
+                .await
+                .get(&extent_idx)
+                .cloned()
+                .unwrap_or_default());
+        }
+        if let Some(peer) = peers.iter().find(|p| p.meta.host_id == owner) {
+            if let Ok(enc) = minicbor::to_vec(extent_idx) {
+                if let Ok(resp) = self
+                    .call_peer_entry(peer, PeerFrameOp::SwapGetExtent, enc)
+                    .await
+                {
+                    if !resp.payload.is_empty() {
+                        return Ok(resp.payload);
+                    }
+                }
+            }
+        }
+        Ok(self
+            .swap_extents
+            .lock()
+            .await
+            .get(&extent_idx)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Choose the best peer for transparent depth-1 offload using warm slots, PSI, and free memory.
+    pub(crate) async fn select_best_offload_peer(&self, arch: Option<&str>) -> Option<PeerEntry> {
+        let mut peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        if let Some(a) = arch {
+            peers.retain(|p| p.meta.arch == a);
+        }
+        peers.sort_by_key(|p| {
+            let linux_rank = u8::from(p.meta.os != "linux");
+            let score = score_offload_peer(
+                p.meta.warm_slots_ready.unwrap_or(0),
+                p.meta.psi_cpu_some_avg10_bp.unwrap_or(0),
+                p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
+                p.meta.mem_free_bytes.unwrap_or(0),
+            );
+            (linux_rank, score)
+        });
+        peers.into_iter().next()
+    }
+
+    /// Handle M17 `GuestFleetReq` variants (`Swap*`, `PipeExec`, `FleetUdpExchange`, `FleetUnixConnect`).
+    #[cfg(unix)]
+    pub(crate) async fn handle_m17_guest_req(
+        &self,
+        req: GuestFleetReq,
+        stream: &mut UnixStream,
+    ) -> Result<bool, FabricError> {
+        match req {
+            GuestFleetReq::SwapWrite { offset, data } => {
+                let resp = match self.swap_write_range(offset, &data).await {
+                    Ok(()) => GuestFleetResp::SwapAck,
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = minicbor::to_vec(&resp) {
+                    let _ = write_framed_bytes(stream, &b).await;
+                }
+                Ok(true)
+            }
+            GuestFleetReq::SwapRead { offset, len } => {
+                let resp = match self.swap_read_range(offset, len as usize).await {
+                    Ok(data) => GuestFleetResp::SwapData(data),
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = minicbor::to_vec(&resp) {
+                    let _ = write_framed_bytes(stream, &b).await;
+                }
+                Ok(true)
+            }
+            GuestFleetReq::SwapDiscard { offset, len } => {
+                let resp = match self.swap_discard_range(offset, u64::from(len)).await {
+                    Ok(()) => GuestFleetResp::SwapAck,
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = minicbor::to_vec(&resp) {
+                    let _ = write_framed_bytes(stream, &b).await;
+                }
+                Ok(true)
+            }
+            GuestFleetReq::PipeExec {
+                stages,
+                peer_a,
+                peer_b,
+                ..
+            } => {
+                let resp = self.execute_pipe_cut_through(stages, peer_a, peer_b).await;
+                if let Ok(b) = minicbor::to_vec(&resp) {
+                    let _ = write_framed_bytes(stream, &b).await;
+                }
+                Ok(true)
+            }
+            GuestFleetReq::FleetUdpExchange {
+                peer,
+                port,
+                payload,
+                ..
+            } => {
+                let resp = match self.resolve_target_peer(&peer).await {
+                    Ok(p) => {
+                        let enc = minicbor::to_vec(&UdpExchangeReq { port, payload })
+                            .unwrap_or_default();
+                        match self
+                            .call_peer_entry(&p, PeerFrameOp::UdpExchangeRemote, enc)
+                            .await
+                        {
+                            Ok(reply) => GuestFleetResp::UdpReply(reply.payload),
+                            Err(e) => GuestFleetResp::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = minicbor::to_vec(&resp) {
+                    let _ = write_framed_bytes(stream, &b).await;
+                }
+                Ok(true)
+            }
+            GuestFleetReq::FleetUnixConnect { sun_path, .. } => {
+                match UnixStream::connect(&sun_path).await {
+                    Ok(mut target) => {
+                        if let Ok(b) = minicbor::to_vec(&GuestFleetResp::StreamReady) {
+                            let _ = write_framed_bytes(stream, &b).await;
+                        }
+                        let _ = tokio::io::copy_bidirectional(stream, &mut target).await;
+                    }
+                    Err(e) => {
+                        if let Ok(b) = minicbor::to_vec(&GuestFleetResp::Error {
+                            message: format!("unix connect {sun_path}: {e}"),
+                        }) {
+                            let _ = write_framed_bytes(stream, &b).await;
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn execute_pipe_cut_through(
+        &self,
+        stages: Vec<Vec<String>>,
+        peer_a: Option<String>,
+        peer_b: Option<String>,
+    ) -> GuestFleetResp {
+        let mut data = Vec::new();
+        let mut nodes = Vec::new();
+        let mut stderr_all = Vec::new();
+        let mut exit_code = 0i32;
+
+        for (idx, argv) in stages.into_iter().enumerate() {
+            let target_opt = if idx == 0 {
+                match peer_a {
+                    Some(ref p) => self.resolve_target_peer(p).await.ok(),
+                    None => self.select_best_offload_peer(None).await,
+                }
+            } else {
+                match peer_b {
+                    Some(ref p) => self.resolve_target_peer(p).await.ok(),
+                    None => {
+                        let first_name = nodes.first().cloned().unwrap_or_default();
+                        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+                        peers
+                            .into_iter()
+                            .find(|p| p.meta.node_name != first_name)
+                    }
+                }
+            };
+            let req = PipeStageReq {
+                argv,
+                stdin: data,
+                timeout_secs: 30,
+            };
+            let stage_res = match target_opt {
+                Some(peer) => {
+                    let enc = minicbor::to_vec(&req).unwrap_or_default();
+                    match self
+                        .call_peer_entry(&peer, PeerFrameOp::PipeCutThrough, enc)
+                        .await
+                    {
+                        Ok(r) => minicbor::decode::<PipeStageResp>(&r.payload).map_err(|e| {
+                            FabricError::InvalidState(format!("decode PipeStageResp: {e}"))
+                        }),
+                        Err(e) => Err(e),
+                    }
+                }
+                None => self.run_local_pipe_stage(&req).await,
+            };
+            match stage_res {
+                Ok(out) => {
+                    nodes.push(out.executed_on_node);
+                    stderr_all.extend_from_slice(&out.stderr);
+                    data = out.stdout;
+                    exit_code = out.exit_code;
+                }
+                Err(e) => {
+                    return GuestFleetResp::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+        }
+
+        GuestFleetResp::ExecResult {
+            executed_on_node: nodes.join("|"),
+            exit_code,
+            stdout: data,
+            stderr: stderr_all,
+        }
+    }
+}

@@ -320,6 +320,13 @@ fn load_guest_modules_and_mount_workspace(workspace_tag: &str) -> bool {
                 .status();
         }
     }
+    // Load nbd.ko *before* chroot while /bin/busybox and /lib/modules/nbd.ko remain visible.
+    let nbd_ko = Path::new("/lib/modules/nbd.ko");
+    if nbd_ko.is_file() {
+        let _ = std::process::Command::new("/bin/busybox")
+            .args(["insmod", &nbd_ko.display().to_string(), "nbds_max=4"])
+            .status();
+    }
     // Load any extra dependency modules placed in /lib/modules/extra/.
     if let Ok(entries) = fs::read_dir("/lib/modules/extra") {
         let mut extras: Vec<PathBuf> = entries
@@ -437,15 +444,47 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
     println!("FABRIC_GUEST_ROOTFS_MOUNTED dev={dev} workspace_mounted={workspace_mounted}");
     let _ = io::stdout().flush();
 
-    // Launch stock openssh-server in RAM runtime dirs if present on the unmodified rootfs disk.
+    // Mount cgroup2, bpffs, and securityfs *after* chroot so non-recursive /sys bind doesn't hide them.
+    for (src, dst, fstype) in [
+        ("cgroup2", "/sys/fs/cgroup", "cgroup2"),
+        ("bpf", "/sys/fs/bpf", "bpf"),
+        ("securityfs", "/sys/kernel/security", "securityfs"),
+    ] {
+        let _ = fs::create_dir_all(dst);
+        let _ = mount(src, dst, fstype, MountFlags::empty(), None);
+    }
+    let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
+
+    // Launch stock openssh-server using a RAM-only sshd_config that enables fail-open LD_PRELOAD
+    // depth-1 offloading without touching /etc/ssh/sshd_config on the persistent rootfs disk.
     if Path::new("/usr/sbin/sshd").is_file() {
         let _ = fs::create_dir_all("/run/sshd");
-        let _ = std::process::Command::new("/usr/sbin/sshd")
-            .args(["-D", "-e"])
+        let sshd_cfg = Path::new("/run/fabric/sshd_config");
+        let preload_line = if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
+            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib LD_PRELOAD=/run/fabric/lib/libfabric_remexec_preload.so\n"
+        } else {
+            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib\n"
+        };
+        let cfg_body = format!(
+            "Include /etc/ssh/sshd_config\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nPasswordAuthentication no\nUsePAM no\n{preload_line}"
+        );
+        let args: &[&str] = if fs::write(sshd_cfg, cfg_body).is_ok() {
+            &["-D", "-e", "-f", "/run/fabric/sshd_config"]
+        } else {
+            &["-D", "-e"]
+        };
+        if let Ok(child) = std::process::Command::new("/usr/sbin/sshd")
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            let _ = fs::write(
+                "/sys/fs/cgroup/fabric-workloads/cgroup.procs",
+                format!("{}\n", child.id()),
+            );
+        }
     }
     Ok(())
 }
@@ -485,6 +524,24 @@ fn stage_in_ram_fabric_seams() {
     let shim_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("libcuda.so.1");
     if shim_src.is_file() && fs::copy(shim_src, &shim_dst).is_ok() {
         let _ = fs::set_permissions(&shim_dst, fs::Permissions::from_mode(0o755));
+    }
+
+    let preload_src = Path::new("/lib/fabric/libfabric_remexec_preload.so");
+    let preload_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("libfabric_remexec_preload.so");
+    if preload_src.is_file() && fs::copy(preload_src, &preload_dst).is_ok() {
+        let _ = fs::set_permissions(&preload_dst, fs::Permissions::from_mode(0o755));
+    }
+
+    let ebpf_src = Path::new("/lib/fabric/sockbridge-ebpf.o");
+    let ebpf_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("sockbridge-ebpf.o");
+    if ebpf_src.is_file() {
+        let _ = fs::copy(ebpf_src, &ebpf_dst);
+    }
+
+    let nbd_src = Path::new("/lib/modules/nbd.ko");
+    let nbd_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("nbd.ko");
+    if nbd_src.is_file() {
+        let _ = fs::copy(nbd_src, &nbd_dst);
     }
 
     let _ = fs::write(
@@ -555,8 +612,24 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
         }
         #[cfg(target_os = "linux")]
         {
+            // Ensure cgroup2/bpffs/securityfs are mounted even when booting without rootfs_dev.
+            if flags.rootfs_dev.is_none() {
+                use rustix::mount::{MountFlags, mount};
+                for (src, dst, fstype) in [
+                    ("cgroup2", "/sys/fs/cgroup", "cgroup2"),
+                    ("bpf", "/sys/fs/bpf", "bpf"),
+                    ("securityfs", "/sys/kernel/security", "securityfs"),
+                ] {
+                    let _ = fs::create_dir_all(dst);
+                    let _ = mount(src, dst, fstype, MountFlags::empty(), None);
+                }
+                let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
+            }
             crate::seams::register_foreign_binfmt_misc();
             crate::seams::spawn_guest_dns_proxy();
+            crate::ebpf::spawn_sockbridge_ebpf();
+            crate::remexec_ctl::spawn_remexec_listener();
+            crate::swap::spawn_remote_nbd_swap();
             crate::seams::spawn_loopback_mesh_thread();
             crate::seams::spawn_gpu_sysfs_discovery();
         }

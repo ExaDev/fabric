@@ -32,6 +32,8 @@ fabric-oci = { path = "../fabric-oci" }
 fabric-adopt = { path = "../fabric-adopt" }
 fabric-node = { path = "../fabric-node" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
+fabric-linux-ffi = { path = "../fabric-linux-ffi" }
+fabric-remexec-preload = { path = "../fabric-remexec-preload" }
 fabric-cuda-shim = { path = "../fabric-cuda-shim" }
 sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "74026600a0080777afd4cbe5d2bd07d795579c4d" }
 remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6" }

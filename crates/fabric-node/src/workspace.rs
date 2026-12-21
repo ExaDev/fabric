@@ -298,3 +298,40 @@ pub fn probe_mem_total_bytes() -> u64 {
     }
     8 << 30
 }
+
+/// Probe currently available/free host RAM in bytes for PSI/headroom-aware scheduling.
+pub fn probe_mem_free_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    probe_mem_total_bytes() / 2
+}
+
+/// Read `/proc/pressure/{cpu,memory}` `some avg10=` into basis points (`0..=10_000`).
+pub fn probe_psi_some_avg10_bp(path: &str) -> u32 {
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("some ") {
+                for tok in rest.split_whitespace() {
+                    if let Some(val) = tok.strip_prefix("avg10=") {
+                        if let Ok(f) = val.parse::<f64>() {
+                            return (f.clamp(0.0, 100.0) * 100.0).round() as u32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}

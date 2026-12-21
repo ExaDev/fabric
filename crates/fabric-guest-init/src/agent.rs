@@ -17,6 +17,13 @@ pub const DEFAULT_GUEST_PATH: &str =
     "/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const DEFAULT_GUEST_LD_LIBRARY_PATH: &str = "/run/fabric/lib";
 
+fn place_pid_in_workload_cgroup(pid: u32) {
+    let _ = std::fs::write(
+        "/sys/fs/cgroup/fabric-workloads/cgroup.procs",
+        format!("{pid}\n"),
+    );
+}
+
 /// Bidirectional byte stream that can be split via OS handle duplication for concurrent I/O.
 pub trait DuplexStream: Read + Write + Send + 'static {
     fn try_clone_stream(&self) -> io::Result<Self>
@@ -142,12 +149,18 @@ fn execute_oneshot(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
+        cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
 
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => {
+            place_pid_in_workload_cgroup(c.id());
+            c
+        }
         Err(e) => {
             return GuestAgentResp::ExecResult {
                 exit_code: 127,
@@ -364,9 +377,15 @@ fn serve_shell_session_pty<S: DuplexStream>(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
+        cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
+    }
 
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => {
+            place_pid_in_workload_cgroup(c.id());
+            c
+        }
         Err(e) => {
             drop(slave_keepalive);
             if let Ok(mut w) = writer.lock() {
@@ -490,7 +509,8 @@ fn serve_shell_session<S: DuplexStream>(
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
 
-    let mut child = match Command::new(prog)
+    let mut cmd_sh = Command::new(prog);
+    cmd_sh
         .args(args)
         .env_clear()
         .env("PATH", DEFAULT_GUEST_PATH)
@@ -500,10 +520,15 @@ fn serve_shell_session<S: DuplexStream>(
         .current_dir(cwd.unwrap_or_else(|| default_cwd(workspace_mounted)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
+        .stderr(Stdio::piped());
+    if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
+        cmd_sh.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
+    }
+    let mut child = match cmd_sh.spawn() {
+        Ok(c) => {
+            place_pid_in_workload_cgroup(c.id());
+            c
+        }
         Err(e) => {
             if let Ok(mut w) = writer.lock() {
                 let _ = write_frame(
@@ -806,6 +831,59 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 addr: addr.clone(),
             }
         }
+        "pipe-exec" => {
+            let joined = tail.join(" ");
+            let stages: Vec<Vec<String>> = joined
+                .split('|')
+                .map(|seg| seg.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .collect();
+            if stages.len() < 2 {
+                eprintln!("usage: fabric-ctl pipe-exec <stage1 ...> | <stage2 ...>");
+                return 2;
+            }
+            GuestFleetReq::PipeExec {
+                stages,
+                peer_a: None,
+                peer_b: None,
+                sync_workspace: false,
+            }
+        }
+        "udp-exchange" => {
+            let Some((peer, rest_u)) = tail.split_first() else {
+                eprintln!("usage: fabric-ctl udp-exchange <peer> <port> <msg>");
+                return 2;
+            };
+            let Some((port_s, rest_m)) = rest_u.split_first() else {
+                eprintln!("usage: fabric-ctl udp-exchange <peer> <port> <msg>");
+                return 2;
+            };
+            let Ok(port) = port_s.parse::<u16>() else {
+                eprintln!("invalid port: {port_s}");
+                return 2;
+            };
+            GuestFleetReq::FleetUdpExchange {
+                peer: peer.clone(),
+                vm_id: None,
+                port,
+                payload: rest_m.join(" ").into_bytes(),
+            }
+        }
+        "unix-dial" => {
+            let Some((peer, rest_u)) = tail.split_first() else {
+                eprintln!("usage: fabric-ctl unix-dial <peer> <sun_path>");
+                return 2;
+            };
+            let Some(sun_path) = rest_u.first() else {
+                eprintln!("usage: fabric-ctl unix-dial <peer> <sun_path>");
+                return 2;
+            };
+            GuestFleetReq::FleetUnixConnect {
+                peer: peer.clone(),
+                vm_id: None,
+                sun_path: sun_path.clone(),
+            }
+        }
         other => {
             eprintln!("fabric-offload: unknown subcommand '{other}'");
             return 2;
@@ -871,6 +949,15 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
             }
             0
         }
+        Ok(GuestFleetResp::SwapAck) => 0,
+        Ok(GuestFleetResp::SwapData(bytes)) => {
+            let _ = io::stdout().write_all(&bytes);
+            0
+        }
+        Ok(GuestFleetResp::UdpReply(bytes)) => {
+            let _ = io::stdout().write_all(&bytes);
+            0
+        }
         Ok(GuestFleetResp::Error { message }) => {
             eprintln!("fabric-offload error: {message}");
             1
@@ -886,7 +973,10 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
 fn send_fleet_unix(path: &str, req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
     let mut s = std::os::unix::net::UnixStream::connect(path)?;
     write_frame(&mut s, req)?;
-    if matches!(req, GuestFleetReq::FleetTcpConnect { .. }) {
+    if matches!(
+        req,
+        GuestFleetReq::FleetTcpConnect { .. } | GuestFleetReq::FleetUnixConnect { .. }
+    ) {
         let resp: GuestFleetResp = read_frame(&mut s)?;
         if matches!(resp, GuestFleetResp::StreamReady) {
             bridge_stdio_stream(s)?;
@@ -913,7 +1003,10 @@ fn send_fleet_vsock(req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
         HOST_FLEET_VSOCK_PORT,
     )?;
     write_frame(&mut s, req)?;
-    if matches!(req, GuestFleetReq::FleetTcpConnect { .. }) {
+    if matches!(
+        req,
+        GuestFleetReq::FleetTcpConnect { .. } | GuestFleetReq::FleetUnixConnect { .. }
+    ) {
         let resp: GuestFleetResp = read_frame(&mut s)?;
         if matches!(resp, GuestFleetResp::StreamReady) {
             bridge_stdio_stream(s)?;
