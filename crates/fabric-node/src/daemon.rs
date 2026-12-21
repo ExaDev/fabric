@@ -2991,16 +2991,16 @@ impl FabricDaemon {
             fs::create_dir_all(&ws_dir).map_err(|e| {
                 FabricError::Transport(format!("mkdir workspace {}: {e}", ws_dir.display()))
             })?;
-            let short_id = &id_hex[..id_hex.len().min(16)];
+            let sock_stem = hex_encode(&blake3::hash(id_hex.as_bytes()).as_bytes()[..8]);
             let sock_dir = self.config.state_dir.join("vz");
             fs::create_dir_all(&sock_dir).map_err(|e| {
                 FabricError::Transport(format!("mkdir vz slot {}: {e}", sock_dir.display()))
             })?;
-            let candidate = sock_dir.join(format!("{short_id}.sock"));
+            let candidate = sock_dir.join(format!("{sock_stem}.sock"));
             let vsock_path = if candidate.as_os_str().len() <= 90 {
                 candidate
             } else {
-                PathBuf::from(format!("/tmp/fbv-{short_id}.sock"))
+                PathBuf::from(format!("/tmp/fbv-{sock_stem}.sock"))
             };
             #[cfg(unix)]
             let (fleet_path, fleet_listener) = if unmodified {

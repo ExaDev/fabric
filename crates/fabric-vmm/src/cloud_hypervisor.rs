@@ -843,7 +843,8 @@ impl VmmDriver for CloudHypervisorDriver {
 
         let vsock_candidate = slot_dir.join("vmm.vsock");
         let vsock_socket = if vsock_candidate.as_os_str().len() > 95 {
-            PathBuf::from(format!("/tmp/fbch-{}.sock", &crate::hex(&vm_id)[..16]))
+            let stem = blake3::hash(&vm_id);
+            PathBuf::from(format!("/tmp/fbch-{}.sock", crate::hex(&stem.as_bytes()[..8])))
         } else {
             vsock_candidate
         };
