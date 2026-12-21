@@ -274,6 +274,9 @@ async fn gate_phase3_live_guest_offload_e2e() {
             runtime_id: None,
             workspace_dir: Some(ws_dir.display().to_string()),
             enable_rosetta: false,
+            vm_name: None,
+            rootfs_image: None,
+            persistent: Some(false),
         },
     )
     .await

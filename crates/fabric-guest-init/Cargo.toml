@@ -17,8 +17,11 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["mount", "system", "process", "fs"] }
+rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty", "termios", "stdio"] }
 vsock = "0.5"
 
 [dev-dependencies]

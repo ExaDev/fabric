@@ -4,11 +4,15 @@
 use std::process::ExitCode;
 
 use fabric_guest_init::DaemonProtectionPolicy;
-use fabric_guest_init::agent::run_offload_cli;
+use fabric_guest_init::agent::{run_offload_cli, run_pty_exec_helper};
 use fabric_guest_init::pid1::run_guest_init;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("__pty-exec") {
+        let code = run_pty_exec_helper(&args[2..]);
+        return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+    }
     if let Some(arg0) = args.first() {
         let base = std::path::Path::new(arg0)
             .file_name()

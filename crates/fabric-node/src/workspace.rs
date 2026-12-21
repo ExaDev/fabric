@@ -42,6 +42,7 @@ pub struct LocalHostCapabilities {
     pub gpus: Vec<String>,
     pub default_kernel: Option<String>,
     pub default_initrd: Option<String>,
+    pub default_rootfs: Option<String>,
     pub cpu_cores: u32,
     pub mem_total_bytes: u64,
 }
@@ -53,6 +54,7 @@ impl LocalHostCapabilities {
             gpus: probe_host_gpus(),
             default_kernel: probe_default_kernel(),
             default_initrd: probe_default_initrd(),
+            default_rootfs: probe_default_rootfs(),
             cpu_cores: probe_cpu_cores(),
             mem_total_bytes: probe_mem_total_bytes(),
         }
@@ -247,6 +249,17 @@ pub fn probe_default_initrd() -> Option<String> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let p = home.join(".local/share/fabric/initrd.cpio");
+    p.is_file().then(|| p.display().to_string())
+}
+
+pub fn probe_default_rootfs() -> Option<String> {
+    if let Ok(r) = std::env::var("FABRIC_DEFAULT_ROOTFS") {
+        if !r.is_empty() && Path::new(&r).is_file() {
+            return Some(r);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let p = home.join(".local/share/fabric/rootfs.ext4");
     p.is_file().then(|| p.display().to_string())
 }
 

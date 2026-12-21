@@ -25,6 +25,8 @@ pub struct KernelCmdlineFlags {
     pub daemon_mode: bool,
     /// `fabric.workspace_tag=<tag>`: virtio-fs mount tag for `/workspace`.
     pub workspace_tag: String,
+    /// `fabric.rootfs=<dev>`: persistent ext4 block device (e.g. `/dev/vda`) to pivot/chroot into.
+    pub rootfs_dev: Option<String>,
 }
 
 impl Default for KernelCmdlineFlags {
@@ -36,6 +38,7 @@ impl Default for KernelCmdlineFlags {
             run_spec: None,
             daemon_mode: false,
             workspace_tag: "workspace".to_string(),
+            rootfs_dev: None,
         }
     }
 }
@@ -53,6 +56,10 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
         } else if let Some(tag) = tok.strip_prefix("fabric.workspace_tag=") {
             if !tag.is_empty() {
                 out.workspace_tag = tag.to_string();
+            }
+        } else if let Some(dev) = tok.strip_prefix("fabric.rootfs=") {
+            if !dev.is_empty() {
+                out.rootfs_dev = Some(dev.to_string());
             }
         } else if let Some(path) = tok.strip_prefix("fabric.run=") {
             if !path.is_empty() {
@@ -336,6 +343,112 @@ fn load_guest_modules_and_mount_workspace(_workspace_tag: &str) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result<()> {
+    use rustix::mount::{MountFlags, mount, mount_bind};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dev_path = Path::new(dev);
+    for _ in 0..60 {
+        if dev_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !dev_path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("persistent rootfs device {dev} did not appear"),
+        ));
+    }
+
+    fs::create_dir_all("/sysroot")?;
+    let mut last_err = None;
+    let mut mounted = false;
+    for _ in 0..20 {
+        match mount(dev, "/sysroot", "ext4", MountFlags::empty(), None) {
+            Ok(()) => {
+                mounted = true;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    if !mounted {
+        return Err(io::Error::other(format!(
+            "mount ext4 {dev} on /sysroot failed: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".into())
+        )));
+    }
+
+    for sub in [
+        "proc",
+        "sys",
+        "dev",
+        "dev/pts",
+        "run",
+        "tmp",
+        "workspace",
+        "usr/local/bin",
+        "root",
+        "etc",
+    ] {
+        let _ = fs::create_dir_all(Path::new("/sysroot").join(sub));
+    }
+
+    // Bind pseudo-filesystems and /workspace into /sysroot so chroot sees live kernel interfaces.
+    for (src, dst) in [
+        ("/proc", "/sysroot/proc"),
+        ("/sys", "/sysroot/sys"),
+        ("/dev", "/sysroot/dev"),
+        ("/dev/pts", "/sysroot/dev/pts"),
+        ("/run", "/sysroot/run"),
+        ("/tmp", "/sysroot/tmp"),
+    ] {
+        mount_bind(src, dst).map_err(|e| io::Error::other(format!("bind {src} -> {dst}: {e}")))?;
+    }
+    if workspace_mounted {
+        mount_bind("/workspace", "/sysroot/workspace")
+            .map_err(|e| io::Error::other(format!("bind /workspace: {e}")))?;
+    }
+
+    // Keep /usr/local/bin/fabric-offload (and __pty-exec helper) synchronized with initrd /init.
+    let init_path = Path::new("/init");
+    if init_path.is_file() {
+        let dst_tmp = Path::new("/sysroot/usr/local/bin/fabric-offload.new");
+        let dst = Path::new("/sysroot/usr/local/bin/fabric-offload");
+        if fs::copy(init_path, dst_tmp).is_ok() {
+            let _ = fs::set_permissions(dst_tmp, fs::Permissions::from_mode(0o755));
+            let _ = fs::rename(dst_tmp, dst);
+        }
+    }
+
+    let hosts_path = Path::new("/sysroot/etc/hosts");
+    if !hosts_path.exists() {
+        let _ = fs::write(hosts_path, "127.0.0.1 localhost fabric-vm\n");
+    }
+
+    rustix::process::chroot("/sysroot").map_err(|e| io::Error::other(format!("chroot: {e}")))?;
+    std::env::set_current_dir(if workspace_mounted { "/workspace" } else { "/" })?;
+
+    println!("FABRIC_GUEST_ROOTFS_MOUNTED dev={dev} workspace_mounted={workspace_mounted}");
+    let _ = io::stdout().flush();
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn switch_to_persistent_rootfs(dev: &str, _workspace_mounted: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("persistent ext4 rootfs ({dev}) requires Linux"),
+    ))
+}
+
 /// Run the guest init lifecycle: early mounts when PID 1, `pressure.sock` listener, readiness banner.
 pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     let pid = std::process::id();
@@ -356,6 +469,12 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     } else {
         false
     };
+
+    if flags.daemon_mode && (is_pid1 || force_pid1) {
+        if let Some(ref dev) = flags.rootfs_dev {
+            switch_to_persistent_rootfs(dev, workspace_mounted)?;
+        }
+    }
 
     #[cfg(unix)]
     let listener = bind_pressure_listener(&flags.pressure_socket).ok();
@@ -458,6 +577,8 @@ fn run_vsock_daemon_loop(is_pid1: bool, workspace_mounted: bool, kernel: &str) -
     loop {
         if shutdown_rx.try_recv().is_ok() {
             rustix::fs::sync();
+            let _ = rustix::mount::mount_remount("/", rustix::mount::MountFlags::RDONLY, "");
+            rustix::fs::sync();
             std::thread::sleep(Duration::from_millis(50));
             poweroff_if_pid1(is_pid1);
             return Ok(());
@@ -497,6 +618,18 @@ fn run_vsock_daemon_loop(_is_pid1: bool, _workspace_mounted: bool, _kernel: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_flags_rootfs_dev() {
+        let flags = parse_guest_flags(
+            "console=hvc0 quiet fabric.mode=daemon fabric.rootfs=/dev/vda fabric.workspace_tag=ws",
+            &[],
+        );
+        assert!(flags.daemon_mode);
+        assert_eq!(flags.rootfs_dev.as_deref(), Some("/dev/vda"));
+        assert_eq!(flags.workspace_tag, "ws");
+        assert_eq!(parse_guest_flags("quiet", &[]).rootfs_dev, None);
+    }
 
     #[test]
     fn run_flag_selects_spec_path_and_command_exit_status_is_returned() {

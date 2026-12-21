@@ -35,6 +35,12 @@ pub enum GuestAgentReq {
         argv: Vec<String>,
         #[n(1)]
         cwd: Option<String>,
+        #[n(2)]
+        tty: Option<bool>,
+        #[n(3)]
+        rows: Option<u16>,
+        #[n(4)]
+        cols: Option<u16>,
     },
     #[n(3)]
     TcpDial {
@@ -94,6 +100,13 @@ pub enum ShellFrame {
     Eof,
     #[n(4)]
     Exit(#[n(0)] i32),
+    #[n(5)]
+    Resize {
+        #[n(0)]
+        rows: u16,
+        #[n(1)]
+        cols: u16,
+    },
 }
 
 /// Compact cluster peer descriptor returned to guests querying `FleetStatus`.

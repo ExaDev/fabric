@@ -164,6 +164,9 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
             workspace_dir: None,
             workspace_id: Some("ws-migrate-test".into()),
             enable_rosetta: false,
+            vm_name: None,
+            rootfs_image: None,
+            persistent: Some(false),
         },
     )
     .await
@@ -225,7 +228,15 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
         other => panic!("unexpected exec resp: {other:?}"),
     }
 
-    let sh = open_daemon_vm_shell(&sock, &vm_id, vec!["/bin/sh".into()], None)
+    let sh = open_daemon_vm_shell(
+        &sock,
+        &vm_id,
+        vec!["/bin/sh".into()],
+        None,
+        Some(false),
+        None,
+        None,
+    )
         .await
         .expect("remote shell");
     let (mut sr, mut sw) = sh.into_split();
@@ -239,7 +250,7 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
             ShellFrame::Stdout(d) => sout.extend_from_slice(&d),
             ShellFrame::Stderr(_) => {}
             ShellFrame::Exit(c) => break c,
-            ShellFrame::Stdin(_) | ShellFrame::Eof => {}
+            ShellFrame::Stdin(_) | ShellFrame::Eof | ShellFrame::Resize { .. } => {}
         }
     };
     assert_eq!(scode, 0);

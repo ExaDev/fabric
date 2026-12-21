@@ -195,16 +195,288 @@ fn execute_oneshot(
     }
 }
 
+/// Multi-call child helper: creates a new session, attaches `<slave_pts>` as controlling TTY,
+/// dup2s stdin/stdout/stderr onto it, chdirs into `<cwd>`, and execs `<prog> [args...]`.
+#[cfg(unix)]
+pub fn run_pty_exec_helper(args: &[String]) -> i32 {
+    use std::os::unix::process::CommandExt;
+
+    if args.len() < 3 {
+        eprintln!("__pty-exec: expected <slave_pts> <cwd> <prog> [args...]");
+        return 127;
+    }
+    let slave_path = &args[0];
+    let cwd = &args[1];
+    let prog = &args[2];
+    let prog_args = &args[3..];
+
+    let _ = rustix::process::setsid();
+    let slave = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(slave_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("__pty-exec open {slave_path}: {e}");
+            return 127;
+        }
+    };
+    let _ = rustix::process::ioctl_tiocsctty(&slave);
+    if rustix::stdio::dup2_stdin(&slave).is_err()
+        || rustix::stdio::dup2_stdout(&slave).is_err()
+        || rustix::stdio::dup2_stderr(&slave).is_err()
+    {
+        return 127;
+    }
+    drop(slave);
+    let _ = std::env::set_current_dir(cwd);
+    let err = Command::new(prog).args(prog_args).exec();
+    eprintln!("__pty-exec exec {prog}: {err}");
+    127
+}
+
+#[cfg(not(unix))]
+pub fn run_pty_exec_helper(_args: &[String]) -> i32 {
+    127
+}
+
+fn default_shell_argv() -> Vec<String> {
+    if Path::new("/bin/bash").is_file() {
+        vec!["/bin/bash".to_string()]
+    } else {
+        vec!["/bin/sh".to_string()]
+    }
+}
+
+#[cfg(unix)]
+fn pty_helper_binary() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("FABRIC_PTY_HELPER_BIN") {
+        if !p.is_empty() && Path::new(&p).is_file() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    for cand in ["/usr/local/bin/fabric-offload", "/init"] {
+        let p = Path::new(cand);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("/init"))
+}
+
+#[cfg(unix)]
+fn serve_shell_session_pty<S: DuplexStream>(
+    stream: S,
+    argv: &[String],
+    cwd: Option<&str>,
+    workspace_mounted: bool,
+    rows: Option<u16>,
+    cols: Option<u16>,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{Winsize, tcsetwinsize};
+
+    let mut reader = stream.try_clone_stream()?;
+    let writer = Arc::new(Mutex::new(stream));
+
+    let fallback_argv = default_shell_argv();
+    let chosen = if argv.is_empty() {
+        fallback_argv.as_slice()
+    } else {
+        argv
+    };
+    let (prog, args) = chosen
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
+    let eff_cwd = cwd.unwrap_or_else(|| default_cwd(workspace_mounted));
+
+    let init_pty = (|| -> io::Result<(std::fs::File, String, std::fs::File)> {
+        let master_fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
+            .map_err(|e| io::Error::other(format!("openpt: {e}")))?;
+        let _ = fcntl_setfd(&master_fd, FdFlags::CLOEXEC);
+        grantpt(&master_fd).map_err(|e| io::Error::other(format!("grantpt: {e}")))?;
+        unlockpt(&master_fd).map_err(|e| io::Error::other(format!("unlockpt: {e}")))?;
+        let slave_cstr = ptsname(&master_fd, Vec::new())
+            .map_err(|e| io::Error::other(format!("ptsname: {e}")))?;
+        let slave_path = slave_cstr
+            .into_string()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("ptsname utf8: {e}")))?;
+        // Keep slave open across spawn so Linux PTY never reports spurious EIO before the child opens it.
+        let keepalive_fd = open(
+            slave_path.as_str(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io::Error::other(format!("open slave {slave_path}: {e}")))?;
+        let ws = Winsize {
+            ws_row: rows.unwrap_or(24).max(1),
+            ws_col: cols.unwrap_or(80).max(1),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // Set winsize after opening the slave so BSD/macOS PTYs do not reset it to 0x0.
+        if let Err(e) = tcsetwinsize(&master_fd, ws) {
+            let _ = tcsetwinsize(&keepalive_fd, ws);
+            let _ = e;
+        }
+        Ok((
+            std::fs::File::from(master_fd),
+            slave_path,
+            std::fs::File::from(keepalive_fd),
+        ))
+    })();
+
+    let (master_file, slave_path, slave_keepalive) = match init_pty {
+        Ok(triple) => triple,
+        Err(e) => {
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_frame(
+                    &mut *w,
+                    &GuestAgentResp::Error {
+                        message: format!("allocate pty: {e}"),
+                    },
+                );
+            }
+            return Ok(());
+        }
+    };
+
+    let helper_bin = pty_helper_binary();
+    let mut cmd = Command::new(&helper_bin);
+    cmd.arg("__pty-exec")
+        .arg(&slave_path)
+        .arg(eff_cwd)
+        .arg(prog)
+        .args(args)
+        .env_clear()
+        .env("PATH", DEFAULT_GUEST_PATH)
+        .env("HOME", "/root")
+        .env("USER", "root")
+        .env("SHELL", prog)
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(slave_keepalive);
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_frame(
+                    &mut *w,
+                    &GuestAgentResp::Error {
+                        message: format!("spawn pty helper {}: {e}", helper_bin.display()),
+                    },
+                );
+            }
+            return Ok(());
+        }
+    };
+
+    // Wait until child runs dup2_stdout(&slave) (or exits), closing the barrier pipe.
+    if let Some(mut barrier) = child.stdout.take() {
+        let mut sink = [0u8; 16];
+        while let Ok(n) = barrier.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    drop(slave_keepalive);
+
+    let mut master_reader = master_file.try_clone()?;
+    let master_writer = Arc::new(Mutex::new(master_file));
+
+    if let Ok(mut w) = writer.lock() {
+        write_frame(&mut *w, &GuestAgentResp::StreamReady)?;
+    }
+
+    let mw_in = Arc::clone(&master_writer);
+    let stdin_thread = std::thread::spawn(move || loop {
+        match read_frame::<_, ShellFrame>(&mut reader) {
+            Ok(ShellFrame::Stdin(data)) => {
+                if let Ok(mut m) = mw_in.lock() {
+                    if m.write_all(&data).is_err() || m.flush().is_err() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            Ok(ShellFrame::Resize { rows, cols }) => {
+                if let Ok(m) = mw_in.lock() {
+                    let _ = tcsetwinsize(
+                        &*m,
+                        Winsize {
+                            ws_row: rows.max(1),
+                            ws_col: cols.max(1),
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        },
+                    );
+                }
+            }
+            Ok(ShellFrame::Eof) => break,
+            Ok(ShellFrame::Exit(_)) | Ok(ShellFrame::Stdout(_)) | Ok(ShellFrame::Stderr(_)) => {
+                break;
+            }
+            Err(_) => break,
+        }
+    });
+
+    let out_w = Arc::clone(&writer);
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match master_reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut w) = out_w.lock() {
+                        if write_frame(&mut *w, &ShellFrame::Stdout(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let code = exit_code_of(child.wait());
+    let _ = stdout_thread.join();
+    if let Ok(mut w) = writer.lock() {
+        let _ = write_frame(&mut *w, &ShellFrame::Exit(code));
+        w.shutdown_write();
+    }
+    drop(master_writer);
+    drop(stdin_thread);
+    Ok(())
+}
+
 fn serve_shell_session<S: DuplexStream>(
     stream: S,
     argv: &[String],
     cwd: Option<&str>,
     workspace_mounted: bool,
+    tty: Option<bool>,
+    rows: Option<u16>,
+    cols: Option<u16>,
 ) -> io::Result<()> {
+    #[cfg(unix)]
+    if tty == Some(true) {
+        return serve_shell_session_pty(stream, argv, cwd, workspace_mounted, rows, cols);
+    }
+    let _ = (tty, rows, cols);
+
     let mut reader = stream.try_clone_stream()?;
     let writer = Arc::new(Mutex::new(stream));
 
-    let fallback_argv = vec!["/bin/sh".to_string()];
+    let fallback_argv = default_shell_argv();
     let chosen = if argv.is_empty() {
         fallback_argv.as_slice()
     } else {
@@ -256,6 +528,7 @@ fn serve_shell_session<S: DuplexStream>(
                         }
                     }
                 }
+                Ok(ShellFrame::Resize { .. }) => {}
                 Ok(ShellFrame::Eof) => {
                     drop(stdin_opt.take());
                     break;
@@ -389,8 +662,22 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             let resp = execute_oneshot(&argv, cwd.as_deref(), &env, stdin, workspace_mounted);
             write_frame(&mut stream, &resp)?;
         }
-        GuestAgentReq::ShellStart { argv, cwd } => {
-            serve_shell_session(stream, &argv, cwd.as_deref(), workspace_mounted)?;
+        GuestAgentReq::ShellStart {
+            argv,
+            cwd,
+            tty,
+            rows,
+            cols,
+        } => {
+            serve_shell_session(
+                stream,
+                &argv,
+                cwd.as_deref(),
+                workspace_mounted,
+                tty,
+                rows,
+                cols,
+            )?;
         }
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;

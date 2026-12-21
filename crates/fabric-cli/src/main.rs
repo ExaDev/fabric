@@ -253,6 +253,15 @@ enum VmSubCmd {
         /// Logical workspace identifier preserved across migrations.
         #[arg(long)]
         workspace_id: Option<String>,
+        /// Human-readable VM name for login/exec/migrate resolution (e.g. "default").
+        #[arg(long)]
+        name: Option<String>,
+        /// Persistent ext4 rootfs image path, "auto" (clone default distro), or "none".
+        #[arg(long)]
+        rootfs: Option<String>,
+        /// Persist rootfs disk and auto-reconcile VM across fabricd restarts.
+        #[arg(long)]
+        persistent: bool,
     },
     /// Migrate an interactive microVM and its /workspace to another fleet peer.
     Migrate {
@@ -273,6 +282,24 @@ enum VmSubCmd {
         vm_id: String,
         #[arg(long)]
         cwd: Option<String>,
+        /// Force PTY allocation even when stdin is not a terminal.
+        #[arg(long)]
+        tty: bool,
+        /// Disable PTY allocation and use raw piped streams.
+        #[arg(long)]
+        no_tty: bool,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Log into a persistent interactive Linux microVM with a true PTY shell (default: "default").
+    Login {
+        #[arg(default_value = "default")]
+        vm: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Disable PTY allocation and use raw piped streams.
+        #[arg(long)]
+        no_tty: bool,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -494,13 +521,177 @@ async fn main() -> ExitCode {
 
     match dispatch(&state_dir, &socket_path, cli.cmd, cli.json).await {
         Ok(output) => {
-            println!("{output}");
+            if !output.is_empty() {
+                println!("{output}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(unix)]
+struct RawTerminalGuard {
+    orig: rustix::termios::Termios,
+}
+
+#[cfg(unix)]
+impl RawTerminalGuard {
+    fn enter() -> Result<Self, String> {
+        let stdin = std::io::stdin();
+        let orig = rustix::termios::tcgetattr(&stdin)
+            .map_err(|e| format!("tcgetattr stdin: {e}"))?;
+        let mut raw = orig.clone();
+        raw.make_raw();
+        rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &raw)
+            .map_err(|e| format!("tcsetattr raw stdin: {e}"))?;
+        Ok(Self { orig })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawTerminalGuard {
+    fn drop(&mut self) {
+        let _ = rustix::termios::tcsetattr(
+            std::io::stdin(),
+            rustix::termios::OptionalActions::Now,
+            &self.orig,
+        );
+    }
+}
+
+async fn run_interactive_vm_shell(
+    socket_path: &Path,
+    vm_id: &str,
+    command: Vec<String>,
+    cwd: Option<String>,
+    tty_flag: bool,
+    no_tty_flag: bool,
+) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        let stdin_is_tty = rustix::termios::isatty(std::io::stdin());
+        let use_tty = !no_tty_flag && (tty_flag || stdin_is_tty);
+        let (rows, cols) = if stdin_is_tty {
+            rustix::termios::tcgetwinsize(std::io::stdin())
+                .map(|ws| (ws.ws_row.max(1), ws.ws_col.max(1)))
+                .unwrap_or((24, 80))
+        } else {
+            (24, 80)
+        };
+        let stream = open_daemon_vm_shell(
+            socket_path,
+            vm_id,
+            command,
+            cwd,
+            Some(use_tty),
+            Some(rows),
+            Some(cols),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let raw_guard = if use_tty && stdin_is_tty {
+            Some(RawTerminalGuard::enter()?)
+        } else {
+            None
+        };
+        let (mut reader, mut writer) = stream.into_split();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ShellFrame>(64);
+        let tx_stdin = tx.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx_stdin.blocking_send(ShellFrame::Eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx_stdin
+                            .blocking_send(ShellFrame::Stdin(buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx_stdin.blocking_send(ShellFrame::Eof);
+                        break;
+                    }
+                }
+            }
+        });
+        let winch_task = if use_tty && stdin_is_tty {
+            let tx_winch = tx.clone();
+            Some(tokio::spawn(async move {
+                let Ok(mut sig) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+                else {
+                    return;
+                };
+                while sig.recv().await.is_some() {
+                    if let Ok(ws) = rustix::termios::tcgetwinsize(std::io::stdin()) {
+                        let frame = ShellFrame::Resize {
+                            rows: ws.ws_row.max(1),
+                            cols: ws.ws_col.max(1),
+                        };
+                        if tx_winch.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+        drop(tx);
+        let write_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if write_cbor_frame(&mut writer, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut exit_code = 0i32;
+        loop {
+            match read_cbor_frame::<_, ShellFrame>(&mut reader).await {
+                Ok(ShellFrame::Stdout(data)) => {
+                    use std::io::Write;
+                    let _ = std::io::stdout().write_all(&data);
+                    let _ = std::io::stdout().flush();
+                }
+                Ok(ShellFrame::Stderr(data)) => {
+                    use std::io::Write;
+                    let _ = std::io::stderr().write_all(&data);
+                    let _ = std::io::stderr().flush();
+                }
+                Ok(ShellFrame::Exit(code)) => {
+                    exit_code = code;
+                    break;
+                }
+                Ok(ShellFrame::Eof) | Ok(ShellFrame::Stdin(_)) | Ok(ShellFrame::Resize { .. }) => {}
+                Err(_) => break,
+            }
+        }
+        write_task.abort();
+        if let Some(wt) = winch_task {
+            wt.abort();
+        }
+        drop(raw_guard);
+        if exit_code != 0 {
+            return Err(format!("guest shell exited with code {exit_code}"));
+        }
+        Ok(String::new())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, vm_id, command, cwd, tty_flag, no_tty_flag);
+        Err("vm shell requires Unix sockets".into())
     }
 }
 
@@ -849,12 +1040,18 @@ async fn dispatch_daemon_or_probe(
                 arch,
                 gpu,
                 workspace_id,
+                name,
+                rootfs,
+                persistent,
             } => {
                 let use_fleet = interactive
                     || peer.is_some()
                     || arch.is_some()
                     || gpu
-                    || workspace_id.is_some();
+                    || workspace_id.is_some()
+                    || name.is_some()
+                    || rootfs.is_some()
+                    || persistent;
                 let req = if use_fleet {
                     DaemonControlReq::VmBootFleet {
                         target_peer: peer,
@@ -868,6 +1065,9 @@ async fn dispatch_daemon_or_probe(
                         workspace_dir: workspace.map(|p| p.display().to_string()),
                         workspace_id,
                         enable_rosetta: rosetta,
+                        vm_name: name,
+                        rootfs_image: rootfs,
+                        persistent: Some(persistent),
                     }
                 } else {
                     DaemonControlReq::VmBoot {
@@ -887,8 +1087,18 @@ async fn dispatch_daemon_or_probe(
                         if json {
                             serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
                         } else {
+                            let name_part = info
+                                .vm_name
+                                .as_deref()
+                                .map(|n| format!(" name={n}"))
+                                .unwrap_or_default();
+                            let persist_part = if info.persistent == Some(true) {
+                                " persistent=true"
+                            } else {
+                                ""
+                            };
                             Ok(format!(
-                                "vm booted id={} owner={} runtime={} state={} vcpus={} mem_bytes={}",
+                                "vm booted id={}{name_part}{persist_part} owner={} runtime={} state={} vcpus={} mem_bytes={}",
                                 info.vm_id_hex,
                                 info.owner_node.as_deref().unwrap_or("local"),
                                 info.runtime_id,
@@ -1026,77 +1236,16 @@ async fn dispatch_daemon_or_probe(
             VmSubCmd::Shell {
                 vm_id,
                 cwd,
+                tty,
+                no_tty,
                 command,
-            } => {
-                #[cfg(unix)]
-                {
-                    let stream = open_daemon_vm_shell(socket_path, &vm_id, command, cwd)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let (mut reader, mut writer) = stream.into_split();
-                    let (tx, mut rx) = tokio::sync::mpsc::channel::<ShellFrame>(32);
-                    std::thread::spawn(move || {
-                        use std::io::Read;
-                        let mut stdin = std::io::stdin().lock();
-                        let mut buf = [0u8; 4096];
-                        loop {
-                            match stdin.read(&mut buf) {
-                                Ok(0) => {
-                                    let _ = tx.blocking_send(ShellFrame::Eof);
-                                    break;
-                                }
-                                Ok(n) => {
-                                    if tx.blocking_send(ShellFrame::Stdin(buf[..n].to_vec())).is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(_) => {
-                                    let _ = tx.blocking_send(ShellFrame::Eof);
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                    let write_task = tokio::spawn(async move {
-                        while let Some(frame) = rx.recv().await {
-                            if write_cbor_frame(&mut writer, &frame).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    let mut exit_code = 0i32;
-                    loop {
-                        match read_cbor_frame::<_, ShellFrame>(&mut reader).await {
-                            Ok(ShellFrame::Stdout(data)) => {
-                                use std::io::Write;
-                                let _ = std::io::stdout().write_all(&data);
-                                let _ = std::io::stdout().flush();
-                            }
-                            Ok(ShellFrame::Stderr(data)) => {
-                                use std::io::Write;
-                                let _ = std::io::stderr().write_all(&data);
-                                let _ = std::io::stderr().flush();
-                            }
-                            Ok(ShellFrame::Exit(code)) => {
-                                exit_code = code;
-                                break;
-                            }
-                            Ok(ShellFrame::Eof) | Ok(ShellFrame::Stdin(_)) => {}
-                            Err(_) => break,
-                        }
-                    }
-                    write_task.abort();
-                    if exit_code != 0 {
-                        return Err(format!("guest shell exited with code {exit_code}"));
-                    }
-                    Ok(String::new())
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = (vm_id, cwd, command);
-                    Err("vm shell requires Unix sockets".into())
-                }
-            }
+            } => run_interactive_vm_shell(socket_path, &vm_id, command, cwd, tty, no_tty).await,
+            VmSubCmd::Login {
+                vm,
+                cwd,
+                no_tty,
+                command,
+            } => run_interactive_vm_shell(socket_path, &vm, command, cwd, true, no_tty).await,
             VmSubCmd::BuildBundle {
                 init_bin,
                 busybox,
@@ -1126,8 +1275,18 @@ async fn dispatch_daemon_or_probe(
                         } else {
                             let mut lines = vec![format!("vms={}", list.len())];
                             for v in list {
+                                let name_part = v
+                                    .vm_name
+                                    .as_deref()
+                                    .map(|n| format!(" name={n}"))
+                                    .unwrap_or_default();
+                                let persist_part = if v.persistent == Some(true) {
+                                    " persistent=true"
+                                } else {
+                                    ""
+                                };
                                 lines.push(format!(
-                                    "  {} owner={} runtime={} state={} vcpus={} mem_bytes={}",
+                                    "  {}{name_part}{persist_part} owner={} runtime={} state={} vcpus={} mem_bytes={}",
                                     v.vm_id_hex,
                                     v.owner_node.as_deref().unwrap_or("local"),
                                     v.runtime_id,

@@ -35,6 +35,9 @@ fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
         GuestAgentReq::ShellStart {
             argv: vec!["/bin/sh".into()],
             cwd: None,
+            tty: None,
+            rows: None,
+            cols: None,
         },
         GuestAgentReq::TcpDial {
             addr: "127.0.0.1:8080".into(),
@@ -141,6 +144,9 @@ fn phase1_guest_agent_stream_ping_exec_shell_dial_shutdown() {
         &GuestAgentReq::ShellStart {
             argv: vec!["/bin/sh".into()],
             cwd: Some("/tmp".into()),
+            tty: Some(false),
+            rows: None,
+            cols: None,
         },
     )
     .unwrap();
@@ -156,7 +162,7 @@ fn phase1_guest_agent_stream_ping_exec_shell_dial_shutdown() {
             ShellFrame::Stdout(d) => out.extend_from_slice(&d),
             ShellFrame::Stderr(_) => {}
             ShellFrame::Exit(c) => break c,
-            ShellFrame::Stdin(_) | ShellFrame::Eof => {}
+            ShellFrame::Stdin(_) | ShellFrame::Eof | ShellFrame::Resize { .. } => {}
         }
     };
     assert_eq!(code, 0);
@@ -244,6 +250,9 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             runtime_id: None,
             workspace_dir: Some(ws_dir.display().to_string()),
             enable_rosetta: false,
+            vm_name: None,
+            rootfs_image: None,
+            persistent: Some(false),
         },
     )
     .await
@@ -314,7 +323,15 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     assert_eq!(from_guest.trim(), "hello-from-guest");
 
     // 3. Interactive VmShell round-trip.
-    let shell_stream = open_daemon_vm_shell(&sock, &vm_id_hex, vec!["/bin/sh".into()], None)
+    let shell_stream = open_daemon_vm_shell(
+        &sock,
+        &vm_id_hex,
+        vec!["/bin/sh".into()],
+        None,
+        Some(false),
+        None,
+        None,
+    )
         .await
         .expect("open_daemon_vm_shell");
     let (mut sr, mut sw) = shell_stream.into_split();
@@ -331,7 +348,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             ShellFrame::Stdout(d) => shell_out.extend_from_slice(&d),
             ShellFrame::Stderr(_) => {}
             ShellFrame::Exit(c) => break c,
-            ShellFrame::Stdin(_) | ShellFrame::Eof => {}
+            ShellFrame::Stdin(_) | ShellFrame::Eof | ShellFrame::Resize { .. } => {}
         }
     };
     let shell_s = String::from_utf8_lossy(&shell_out);

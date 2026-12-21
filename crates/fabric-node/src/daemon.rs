@@ -99,6 +99,8 @@ pub struct PeerMeta {
     pub cpu_cores: Option<u32>,
     #[n(13)]
     pub mem_total_bytes: Option<u64>,
+    #[n(14)]
+    pub default_rootfs: Option<String>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -287,6 +289,12 @@ pub enum DaemonControlReq {
         workspace_dir: Option<String>,
         #[n(7)]
         enable_rosetta: bool,
+        #[n(8)]
+        vm_name: Option<String>,
+        #[n(9)]
+        rootfs_image: Option<String>,
+        #[n(10)]
+        persistent: Option<bool>,
     },
     /// Execute a command inside an interactive microVM over `AF_VSOCK`.
     #[n(18)]
@@ -311,6 +319,12 @@ pub enum DaemonControlReq {
         argv: Vec<String>,
         #[n(2)]
         cwd: Option<String>,
+        #[n(3)]
+        tty: Option<bool>,
+        #[n(4)]
+        rows: Option<u16>,
+        #[n(5)]
+        cols: Option<u16>,
     },
     /// Ping the guest `AF_VSOCK` agent inside a running interactive microVM.
     #[n(20)]
@@ -343,6 +357,12 @@ pub enum DaemonControlReq {
         workspace_id: Option<String>,
         #[n(10)]
         enable_rosetta: bool,
+        #[n(11)]
+        vm_name: Option<String>,
+        #[n(12)]
+        rootfs_image: Option<String>,
+        #[n(13)]
+        persistent: Option<bool>,
     },
     /// Migrate a running interactive VM's `/workspace` and session to another fleet peer.
     #[n(22)]
@@ -376,6 +396,12 @@ pub struct DaemonVmInfo {
     pub owner_node: Option<String>,
     #[n(9)]
     pub workspace_id: Option<String>,
+    #[n(10)]
+    pub vm_name: Option<String>,
+    #[n(11)]
+    pub rootfs_image: Option<String>,
+    #[n(12)]
+    pub persistent: Option<bool>,
 }
 
 /// Responses from `fabricd.sock` control socket.
@@ -612,6 +638,12 @@ struct RemoteVmBootReq {
     workspace_id: Option<String>,
     #[n(8)]
     enable_rosetta: bool,
+    #[n(9)]
+    vm_name: Option<String>,
+    #[n(10)]
+    rootfs_image: Option<String>,
+    #[n(11)]
+    persistent: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -638,6 +670,12 @@ struct RemoteVmShellReq {
     argv: Vec<String>,
     #[n(2)]
     cwd: Option<String>,
+    #[n(3)]
+    tty: Option<bool>,
+    #[n(4)]
+    rows: Option<u16>,
+    #[n(5)]
+    cols: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -822,8 +860,22 @@ struct RemoteVmRoute {
     info: DaemonVmInfo,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistentVmRecord {
+    vm_name: String,
+    kernel_path: String,
+    initrd_path: Option<String>,
+    rootfs_image: Option<String>,
+    cmdline: String,
+    vcpus: u32,
+    memory_bytes: u64,
+    workspace_dir: Option<String>,
+    workspace_id: Option<String>,
+    enable_rosetta: bool,
+}
+
 enum VmLocation {
-    Local,
+    Local(String),
     Remote(Box<RemoteVmRoute>),
 }
 
@@ -844,6 +896,8 @@ struct TrackedDaemonVm {
     fleet_shutdown: Option<Arc<Notify>>,
     /// Shared host workspace directory mounted at `/workspace` inside the guest.
     workspace_dir: Option<PathBuf>,
+    /// Temporary cloned ext4 rootfs image removed on stop (never set for persistent disks).
+    ephemeral_rootfs: Option<PathBuf>,
     interactive: bool,
 }
 
@@ -1018,6 +1072,39 @@ impl FabricDaemon {
             }
         });
 
+        let reconcile_daemon = daemon.clone();
+        tokio::spawn(async move {
+            let records = reconcile_daemon.load_persistent_vm_records();
+            for rec in records {
+                eprintln!(
+                    "fabricd: auto-reconciling persistent vm '{}' (rootfs={:?})",
+                    rec.vm_name, rec.rootfs_image
+                );
+                if let Err(e) = reconcile_daemon
+                    .vm_boot_interactive(
+                        rec.kernel_path,
+                        rec.initrd_path,
+                        rec.cmdline,
+                        rec.vcpus,
+                        rec.memory_bytes,
+                        None,
+                        rec.workspace_dir,
+                        rec.workspace_id,
+                        rec.enable_rosetta,
+                        Some(rec.vm_name.clone()),
+                        rec.rootfs_image,
+                        true,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "fabricd: failed to auto-reconcile persistent vm '{}': {e}",
+                        rec.vm_name
+                    );
+                }
+            }
+        });
+
         Ok(daemon)
     }
 
@@ -1103,6 +1190,7 @@ impl FabricDaemon {
             default_initrd: self.host_caps.default_initrd.clone(),
             cpu_cores: Some(self.host_caps.cpu_cores),
             mem_total_bytes: Some(self.host_caps.mem_total_bytes),
+            default_rootfs: self.host_caps.default_rootfs.clone(),
         }
     }
 
@@ -1644,6 +1732,9 @@ impl FabricDaemon {
                         req.workspace_dir,
                         req.workspace_id,
                         req.enable_rosetta,
+                        req.vm_name,
+                        req.rootfs_image,
+                        req.persistent.unwrap_or(false),
                     )
                     .await?;
                 let bytes = minicbor::to_vec(&info)
@@ -1741,10 +1832,13 @@ impl FabricDaemon {
                 vm_id_hex,
                 argv,
                 cwd,
+                tty,
+                rows,
+                cols,
             } = req
             {
                 let _ = self
-                    .serve_vm_shell_upgrade(stream, &vm_id_hex, argv, cwd)
+                    .serve_vm_shell_upgrade(stream, &vm_id_hex, argv, cwd, tty, rows, cols)
                     .await;
                 return Ok(());
             }
@@ -1860,6 +1954,9 @@ impl FabricDaemon {
                 runtime_id,
                 workspace_dir,
                 enable_rosetta,
+                vm_name,
+                rootfs_image,
+                persistent,
             } => match self
                 .vm_boot_interactive(
                     kernel_path,
@@ -1871,6 +1968,9 @@ impl FabricDaemon {
                     workspace_dir,
                     None,
                     enable_rosetta,
+                    vm_name,
+                    rootfs_image,
+                    persistent.unwrap_or(false),
                 )
                 .await
             {
@@ -1891,6 +1991,9 @@ impl FabricDaemon {
                 workspace_dir,
                 workspace_id,
                 enable_rosetta,
+                vm_name,
+                rootfs_image,
+                persistent,
             } => match self
                 .vm_boot_fleet(
                     target_peer,
@@ -1904,6 +2007,9 @@ impl FabricDaemon {
                     workspace_dir,
                     workspace_id,
                     enable_rosetta,
+                    vm_name,
+                    rootfs_image,
+                    persistent.unwrap_or(false),
                 )
                 .await
             {
@@ -2094,6 +2200,9 @@ impl FabricDaemon {
             last_snapshot_root: None,
             owner_node: Some(self.identity.node_name.clone()),
             workspace_id: None,
+            vm_name: None,
+            rootfs_image: None,
+            persistent: Some(false),
         };
         self.vms.lock().await.insert(
             vm_id_hex,
@@ -2107,6 +2216,7 @@ impl FabricDaemon {
                 fleet_socket: None,
                 fleet_shutdown: None,
                 workspace_dir: None,
+                ephemeral_rootfs: None,
                 interactive: false,
             },
         );
@@ -2194,11 +2304,152 @@ impl FabricDaemon {
         }
     }
 
+    fn persistent_vms_path(&self) -> PathBuf {
+        self.config.state_dir.join("persistent-vms.json")
+    }
+
+    fn load_persistent_vm_records(&self) -> Vec<PersistentVmRecord> {
+        let path = self.persistent_vms_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save_persistent_vm_records(&self, records: &[PersistentVmRecord]) -> FabricResult<()> {
+        let path = self.persistent_vms_path();
+        let tmp = path.with_extension("json.tmp");
+        let data = serde_json::to_vec_pretty(records)
+            .map_err(|e| FabricError::InvalidState(format!("serialize persistent-vms: {e}")))?;
+        fs::write(&tmp, &data)
+            .map_err(|e| FabricError::Transport(format!("write {}: {e}", tmp.display())))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| FabricError::Transport(format!("rename {}: {e}", path.display())))
+    }
+
+    fn upsert_persistent_vm_record(&self, rec: PersistentVmRecord) -> FabricResult<()> {
+        let mut records = self.load_persistent_vm_records();
+        records.retain(|r| r.vm_name != rec.vm_name);
+        records.push(rec);
+        self.save_persistent_vm_records(&records)
+    }
+
+    fn remove_persistent_vm_record(&self, vm_name: &str) {
+        let mut records = self.load_persistent_vm_records();
+        let before = records.len();
+        records.retain(|r| r.vm_name != vm_name);
+        if records.len() != before {
+            let _ = self.save_persistent_vm_records(&records);
+        }
+    }
+
+    fn validate_safe_vm_name(name: &str) -> FabricResult<()> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || name.starts_with('.')
+        {
+            return Err(FabricError::InvalidState(format!(
+                "invalid vm name '{name}' (allowed: [A-Za-z0-9._-], max 64 chars)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn prepare_rootfs_disk(
+        &self,
+        vm_id_hex: &str,
+        vm_name: Option<&str>,
+        rootfs_image: Option<&str>,
+        persistent: bool,
+    ) -> FabricResult<(Option<PathBuf>, Option<PathBuf>)> {
+        if rootfs_image == Some("none") {
+            return Ok((None, None));
+        }
+        if let Some(spec) = rootfs_image {
+            if spec != "auto" {
+                let p = PathBuf::from(spec);
+                if !p.is_file() {
+                    return Err(FabricError::NotFound(format!(
+                        "missing rootfs image: {}",
+                        p.display()
+                    )));
+                }
+                return Ok((Some(p), None));
+            }
+        }
+        if !persistent && rootfs_image != Some("auto") {
+            return Ok((None, None));
+        }
+        let default_src = self
+            .host_caps
+            .default_rootfs
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .ok_or_else(|| {
+                FabricError::NotFound(format!(
+                    "no default ext4 rootfs configured on {} (set FABRIC_DEFAULT_ROOTFS or install ~/.local/share/fabric/rootfs.ext4)",
+                    self.identity.node_name
+                ))
+            })?;
+        let disks_dir = self.config.state_dir.join("disks");
+        fs::create_dir_all(&disks_dir).map_err(|e| {
+            FabricError::Transport(format!("mkdir disks {}: {e}", disks_dir.display()))
+        })?;
+        if persistent {
+            if let Some(name) = vm_name {
+                Self::validate_safe_vm_name(name)?;
+                let dst = disks_dir.join(format!("{name}.ext4"));
+                if dst.is_file() {
+                    return Ok((Some(dst), None));
+                }
+                let tmp = disks_dir.join(format!("{name}.ext4.tmp"));
+                fs::copy(&default_src, &tmp).map_err(|e| {
+                    FabricError::Transport(format!(
+                        "copy rootfs {} -> {}: {e}",
+                        default_src.display(),
+                        tmp.display()
+                    ))
+                })?;
+                fs::rename(&tmp, &dst).map_err(|e| {
+                    FabricError::Transport(format!("rename {}: {e}", dst.display()))
+                })?;
+                return Ok((Some(dst), None));
+            }
+        }
+        let dst = disks_dir.join(format!("ephemeral-{vm_id_hex}.ext4"));
+        fs::copy(&default_src, &dst).map_err(|e| {
+            FabricError::Transport(format!(
+                "copy ephemeral rootfs {} -> {}: {e}",
+                default_src.display(),
+                dst.display()
+            ))
+        })?;
+        Ok((Some(dst.clone()), Some(dst)))
+    }
+
+    async fn resolve_local_vm_id(&self, id_or_name: &str) -> Option<String> {
+        let vms = self.vms.lock().await;
+        if vms.contains_key(id_or_name) {
+            return Some(id_or_name.to_string());
+        }
+        vms.iter()
+            .find(|(_, v)| v.info.vm_name.as_deref() == Some(id_or_name))
+            .map(|(k, _)| k.clone())
+    }
+
     async fn vm_snapshot(&self, vm_id_hex: &str, snap_name: &str) -> FabricResult<Digest32> {
+        let resolved_id = self
+            .resolve_local_vm_id(vm_id_hex)
+            .await
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
         let (vm_id, live_ch) = {
             let vms = self.vms.lock().await;
             let vm = vms
-                .get(vm_id_hex)
+                .get(&resolved_id)
                 .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
             (vm.vm_id, vm.live_ch)
         };
@@ -2214,7 +2465,7 @@ impl FabricDaemon {
             let _ = self.cas.put_chunk(&d.0)?;
             d
         };
-        if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
+        if let Some(vm) = self.vms.lock().await.get_mut(&resolved_id) {
             vm.info.last_snapshot_root = Some(digest);
         }
         Ok(digest)
@@ -2300,7 +2551,26 @@ impl FabricDaemon {
         workspace_dir: Option<String>,
         workspace_id: Option<String>,
         enable_rosetta: bool,
+        vm_name: Option<String>,
+        rootfs_image: Option<String>,
+        persistent: bool,
     ) -> FabricResult<DaemonVmInfo> {
+        if let Some(ref name) = vm_name {
+            Self::validate_safe_vm_name(name)?;
+            if self
+                .vms
+                .lock()
+                .await
+                .values()
+                .any(|v| v.info.vm_name.as_deref() == Some(name.as_str()))
+            {
+                return Err(FabricError::InvalidState(format!(
+                    "vm named '{name}' is already running on {}",
+                    self.identity.node_name
+                )));
+            }
+        }
+
         let rt = runtime_id.unwrap_or_else(|| {
             if cfg!(target_os = "macos") {
                 RuntimeId::CORE_VZ.to_string()
@@ -2316,6 +2586,7 @@ impl FabricDaemon {
             )));
         }
 
+        let orig_cmdline = cmdline.clone();
         let mut full_cmdline = cmdline;
         if !full_cmdline.contains("console=") {
             let console = if cfg!(target_os = "macos") {
@@ -2335,149 +2606,235 @@ impl FabricDaemon {
         }
 
         let eff_vcpus = vcpus.max(1);
-        let eff_mem = memory_bytes.max(128 * 1024 * 1024);
-
-        let (vm_id, vm_id_hex, live_ch, live_vz, vsock_sock, fleet_sock, fleet_listener, ws_dir, state) =
-            if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
-                let id = self
-                    .sandbox_driver
-                    .claim_warm_vm(eff_vcpus, eff_mem)
-                    .await?;
-                let id_hex = hex_encode(&id);
-                let ws_dir = workspace_dir.map(PathBuf::from).unwrap_or_else(|| {
-                    self.config.state_dir.join("workspaces").join(&id_hex)
-                });
-                fs::create_dir_all(&ws_dir).map_err(|e| {
-                    FabricError::Transport(format!("mkdir workspace {}: {e}", ws_dir.display()))
-                })?;
-                let short_id = &id_hex[..id_hex.len().min(16)];
-                let sock_dir = self.config.state_dir.join("vz");
-                fs::create_dir_all(&sock_dir).map_err(|e| {
-                    FabricError::Transport(format!("mkdir vz slot {}: {e}", sock_dir.display()))
-                })?;
-                let candidate = sock_dir.join(format!("{short_id}.sock"));
-                let vsock_path = if candidate.as_os_str().len() <= 90 {
-                    candidate
-                } else {
-                    PathBuf::from(format!("/tmp/fbv-{short_id}.sock"))
-                };
-                #[cfg(unix)]
-                let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_path) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let _ = self.sandbox_driver.quiesce(id).await;
-                        return Err(e);
-                    }
-                };
-                let vz_cfg = fabric_macos_ffi::vz_driver::VzVmConfig {
-                    kernel_path: kpath,
-                    initrd_path: initrd_path.map(PathBuf::from),
-                    cmdline: full_cmdline,
-                    vcpus: eff_vcpus,
-                    memory_bytes: eff_mem,
-                    virtiofs_shares: vec![("workspace".to_string(), ws_dir.clone(), false)],
-                    disk_images: Vec::new(),
-                    enable_rosetta,
-                    enable_vsock: true,
-                    enable_nested_virt: false,
-                    timeout_secs: 86_400,
-                };
-                let vsock_clone = vsock_path.clone();
-                let handle = tokio::task::spawn_blocking(move || {
-                    fabric_macos_ffi::vz_driver::AppleVirtualizationDriver::start_live_vm(
-                        &vz_cfg,
-                        &vsock_clone,
-                        &[HOST_FLEET_VSOCK_PORT],
-                    )
+        let requested_rootfs_hint = rootfs_image.is_some() && rootfs_image.as_deref() != Some("none");
+        let eff_mem = if persistent || requested_rootfs_hint {
+            memory_bytes.max(512 * 1024 * 1024)
+        } else {
+            memory_bytes.max(128 * 1024 * 1024)
+        };
+        let persistent_ws_dir = if persistent {
+            workspace_dir.clone().or_else(|| {
+                vm_name.as_deref().map(|n| {
+                    self.config
+                        .state_dir
+                        .join("workspaces")
+                        .join(n)
+                        .display()
+                        .to_string()
                 })
-                .await
-                .map_err(|e| FabricError::Transport(format!("join vz start: {e}")))?;
-                let handle = match handle {
-                    Ok(h) => h,
-                    Err(e) => {
-                        #[cfg(unix)]
-                        let _ = fs::remove_file(&fleet_path);
-                        let _ = self.sandbox_driver.quiesce(id).await;
-                        return Err(FabricError::Transport(e));
-                    }
-                };
-                (
-                    id,
-                    id_hex,
-                    false,
-                    Some(Arc::new(handle)),
-                    vsock_path,
-                    Some(fleet_path),
-                    Some(fleet_listener),
-                    ws_dir,
-                    "Running (VZ-Interactive)".to_string(),
-                )
-            } else if rt == RuntimeId::CORE_KVM
-                && self.ch_driver.is_binary_available()
-                && Path::new("/dev/kvm").exists()
-            {
-                let id = self.ch_driver.claim_warm_vm(eff_vcpus, eff_mem).await?;
-                let id_hex = hex_encode(&id);
-                let ws_dir = workspace_dir.map(PathBuf::from).unwrap_or_else(|| {
-                    self.config.state_dir.join("workspaces").join(&id_hex)
-                });
-                fs::create_dir_all(&ws_dir).map_err(|e| {
-                    FabricError::Transport(format!("mkdir workspace {}: {e}", ws_dir.display()))
-                })?;
-                let mut virtiofs_sockets = Vec::new();
-                if CloudHypervisorDriver::find_virtiofsd().is_some() {
-                    let fs_sock = self
-                        .ch_driver
-                        .spawn_virtiofsd(id, "workspace", &ws_dir)
-                        .await?;
-                    virtiofs_sockets.push(("workspace".to_string(), fs_sock));
+            })
+        } else {
+            workspace_dir.clone()
+        };
+
+        let (
+            vm_id,
+            vm_id_hex,
+            live_ch,
+            live_vz,
+            vsock_sock,
+            fleet_sock,
+            fleet_listener,
+            ws_dir,
+            attached_rootfs,
+            ephemeral_rootfs,
+            state,
+        ) = if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
+            let id = self
+                .sandbox_driver
+                .claim_warm_vm(eff_vcpus, eff_mem)
+                .await?;
+            let id_hex = hex_encode(&id);
+            let (attached_disk, eph_disk) = match self.prepare_rootfs_disk(
+                &id_hex,
+                vm_name.as_deref(),
+                rootfs_image.as_deref(),
+                persistent,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = self.sandbox_driver.quiesce(id).await;
+                    return Err(e);
                 }
-                let vsock_pre = self.ch_driver.vsock_socket_path(id).await?;
-                #[cfg(unix)]
-                let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_pre) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let _ = self.ch_driver.quiesce(id).await;
-                        return Err(e);
+            };
+            if attached_disk.is_some() && !full_cmdline.contains("fabric.rootfs=") {
+                full_cmdline.push_str(" fabric.rootfs=/dev/vda");
+            }
+            let ws_dir = persistent_ws_dir
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.config.state_dir.join("workspaces").join(&id_hex));
+            fs::create_dir_all(&ws_dir).map_err(|e| {
+                FabricError::Transport(format!("mkdir workspace {}: {e}", ws_dir.display()))
+            })?;
+            let short_id = &id_hex[..id_hex.len().min(16)];
+            let sock_dir = self.config.state_dir.join("vz");
+            fs::create_dir_all(&sock_dir).map_err(|e| {
+                FabricError::Transport(format!("mkdir vz slot {}: {e}", sock_dir.display()))
+            })?;
+            let candidate = sock_dir.join(format!("{short_id}.sock"));
+            let vsock_path = if candidate.as_os_str().len() <= 90 {
+                candidate
+            } else {
+                PathBuf::from(format!("/tmp/fbv-{short_id}.sock"))
+            };
+            #[cfg(unix)]
+            let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if let Some(ref p) = eph_disk {
+                        let _ = fs::remove_file(p);
                     }
-                };
-                let spec = LiveKvmVmSpec {
-                    kernel_path: kpath,
-                    initrd_path: initrd_path.map(PathBuf::from),
-                    cmdline: full_cmdline,
-                    vcpus: eff_vcpus,
-                    memory_bytes: eff_mem,
-                    seccomp: true,
-                    enable_vsock: true,
-                    disks: Vec::new(),
-                    pmem_files: Vec::new(),
-                    virtiofs_sockets,
-                };
-                if let Err(e) = self.ch_driver.boot_live_vm(id, &spec).await {
+                    let _ = self.sandbox_driver.quiesce(id).await;
+                    return Err(e);
+                }
+            };
+            let disk_images = attached_disk
+                .iter()
+                .map(|p| (p.clone(), false))
+                .collect();
+            let vz_cfg = fabric_macos_ffi::vz_driver::VzVmConfig {
+                kernel_path: kpath,
+                initrd_path: initrd_path.clone().map(PathBuf::from),
+                cmdline: full_cmdline,
+                vcpus: eff_vcpus,
+                memory_bytes: eff_mem,
+                virtiofs_shares: vec![("workspace".to_string(), ws_dir.clone(), false)],
+                disk_images,
+                enable_rosetta,
+                enable_vsock: true,
+                enable_nested_virt: false,
+                timeout_secs: 86_400,
+            };
+            let vsock_clone = vsock_path.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                fabric_macos_ffi::vz_driver::AppleVirtualizationDriver::start_live_vm(
+                    &vz_cfg,
+                    &vsock_clone,
+                    &[HOST_FLEET_VSOCK_PORT],
+                )
+            })
+            .await
+            .map_err(|e| FabricError::Transport(format!("join vz start: {e}")))?;
+            let handle = match handle {
+                Ok(h) => h,
+                Err(e) => {
                     #[cfg(unix)]
                     let _ = fs::remove_file(&fleet_path);
+                    if let Some(ref p) = eph_disk {
+                        let _ = fs::remove_file(p);
+                    }
+                    let _ = self.sandbox_driver.quiesce(id).await;
+                    return Err(FabricError::Transport(e));
+                }
+            };
+            (
+                id,
+                id_hex,
+                false,
+                Some(Arc::new(handle)),
+                vsock_path,
+                Some(fleet_path),
+                Some(fleet_listener),
+                ws_dir,
+                attached_disk,
+                eph_disk,
+                "Running (VZ-Interactive)".to_string(),
+            )
+        } else if rt == RuntimeId::CORE_KVM
+            && self.ch_driver.is_binary_available()
+            && Path::new("/dev/kvm").exists()
+        {
+            let id = self.ch_driver.claim_warm_vm(eff_vcpus, eff_mem).await?;
+            let id_hex = hex_encode(&id);
+            let (attached_disk, eph_disk) = match self.prepare_rootfs_disk(
+                &id_hex,
+                vm_name.as_deref(),
+                rootfs_image.as_deref(),
+                persistent,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
                     let _ = self.ch_driver.quiesce(id).await;
                     return Err(e);
                 }
-                let vsock_path = self.ch_driver.vsock_socket_path(id).await?;
-                (
-                    id,
-                    id_hex,
-                    true,
-                    None,
-                    vsock_path,
-                    Some(fleet_path),
-                    Some(fleet_listener),
-                    ws_dir,
-                    "Running (KVM-Interactive)".to_string(),
-                )
-            } else {
-                return Err(FabricError::Unsupported(format!(
-                    "interactive microVM runtime '{rt}' unavailable on {}/{}",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                )));
             };
+            if attached_disk.is_some() && !full_cmdline.contains("fabric.rootfs=") {
+                full_cmdline.push_str(" fabric.rootfs=/dev/vda");
+            }
+            let ws_dir = persistent_ws_dir
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.config.state_dir.join("workspaces").join(&id_hex));
+            fs::create_dir_all(&ws_dir).map_err(|e| {
+                FabricError::Transport(format!("mkdir workspace {}: {e}", ws_dir.display()))
+            })?;
+            let mut virtiofs_sockets = Vec::new();
+            if CloudHypervisorDriver::find_virtiofsd().is_some() {
+                let fs_sock = self
+                    .ch_driver
+                    .spawn_virtiofsd(id, "workspace", &ws_dir)
+                    .await?;
+                virtiofs_sockets.push(("workspace".to_string(), fs_sock));
+            }
+            let vsock_pre = self.ch_driver.vsock_socket_path(id).await?;
+            #[cfg(unix)]
+            let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_pre) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if let Some(ref p) = eph_disk {
+                        let _ = fs::remove_file(p);
+                    }
+                    let _ = self.ch_driver.quiesce(id).await;
+                    return Err(e);
+                }
+            };
+            let disks = attached_disk
+                .iter()
+                .map(|p| (p.clone(), false))
+                .collect();
+            let spec = LiveKvmVmSpec {
+                kernel_path: kpath,
+                initrd_path: initrd_path.clone().map(PathBuf::from),
+                cmdline: full_cmdline,
+                vcpus: eff_vcpus,
+                memory_bytes: eff_mem,
+                seccomp: true,
+                enable_vsock: true,
+                disks,
+                pmem_files: Vec::new(),
+                virtiofs_sockets,
+            };
+            if let Err(e) = self.ch_driver.boot_live_vm(id, &spec).await {
+                #[cfg(unix)]
+                let _ = fs::remove_file(&fleet_path);
+                if let Some(ref p) = eph_disk {
+                    let _ = fs::remove_file(p);
+                }
+                let _ = self.ch_driver.quiesce(id).await;
+                return Err(e);
+            }
+            let vsock_path = self.ch_driver.vsock_socket_path(id).await?;
+            (
+                id,
+                id_hex,
+                true,
+                None,
+                vsock_path,
+                Some(fleet_path),
+                Some(fleet_listener),
+                ws_dir,
+                attached_disk,
+                eph_disk,
+                "Running (KVM-Interactive)".to_string(),
+            )
+        } else {
+            return Err(FabricError::Unsupported(format!(
+                "interactive microVM runtime '{rt}' unavailable on {}/{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )));
+        };
 
         let fleet_shutdown = Arc::new(Notify::new());
         let info = DaemonVmInfo {
@@ -2489,7 +2846,10 @@ impl FabricDaemon {
             started_at_boot_ms: BootTime::now().as_millis(),
             last_snapshot_root: None,
             owner_node: Some(self.identity.node_name.clone()),
-            workspace_id,
+            workspace_id: workspace_id.clone(),
+            vm_name: vm_name.clone(),
+            rootfs_image: attached_rootfs.as_ref().map(|p| p.display().to_string()),
+            persistent: Some(persistent),
         };
         self.vms.lock().await.insert(
             vm_id_hex.clone(),
@@ -2502,7 +2862,8 @@ impl FabricDaemon {
                 vsock_socket: Some(vsock_sock),
                 fleet_socket: fleet_sock,
                 fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
-                workspace_dir: Some(ws_dir),
+                workspace_dir: Some(ws_dir.clone()),
+                ephemeral_rootfs,
                 interactive: true,
             },
         );
@@ -2511,12 +2872,29 @@ impl FabricDaemon {
             self.spawn_guest_fleet_proxy(vm_id_hex.clone(), listener, fleet_shutdown);
         }
 
-        // Wait up to 25s for the guest AF_VSOCK agent to answer Ping.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        // Wait up to 40s for the guest AF_VSOCK agent (plus optional ext4 rootfs mount) to answer Ping.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut last_err = String::new();
         while tokio::time::Instant::now() < deadline {
-            match self.vm_ping(&vm_id_hex).await {
-                Ok(_) => return Ok(info),
+            match self.vm_ping_local(&vm_id_hex).await {
+                Ok(_) => {
+                    if persistent {
+                        let rec = PersistentVmRecord {
+                            vm_name: vm_name.clone().unwrap_or_else(|| vm_id_hex.clone()),
+                            kernel_path,
+                            initrd_path,
+                            rootfs_image,
+                            cmdline: orig_cmdline,
+                            vcpus: eff_vcpus,
+                            memory_bytes: eff_mem,
+                            workspace_dir: Some(ws_dir.display().to_string()),
+                            workspace_id,
+                            enable_rosetta,
+                        };
+                        let _ = self.upsert_persistent_vm_record(rec);
+                    }
+                    return Ok(info);
+                }
                 Err(e) => {
                     last_err = e.to_string();
                     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2537,7 +2915,7 @@ impl FabricDaemon {
                 .and_then(|v| v.live_vz.as_ref().map(|h| h.serial_output()))
                 .unwrap_or_default()
         };
-        let _ = self.vm_stop(&vm_id_hex).await;
+        let _ = self.stop_local_vm_internal(&vm_id_hex, false).await;
         let tail: String = serial_tail
             .chars()
             .rev()
@@ -2686,6 +3064,9 @@ impl FabricDaemon {
         workspace_dir: Option<String>,
         workspace_id: Option<String>,
         enable_rosetta: bool,
+        vm_name: Option<String>,
+        rootfs_image: Option<String>,
+        persistent: bool,
     ) -> FabricResult<DaemonVmInfo> {
         let target = self
             .select_placement_peer(
@@ -2717,6 +3098,9 @@ impl FabricDaemon {
                     workspace_dir,
                     workspace_id,
                     enable_rosetta,
+                    vm_name,
+                    rootfs_image,
+                    persistent,
                 )
                 .await
             }
@@ -2731,6 +3115,9 @@ impl FabricDaemon {
                     workspace_dir,
                     workspace_id,
                     enable_rosetta,
+                    vm_name,
+                    rootfs_image,
+                    persistent: Some(persistent),
                 };
                 let payload = minicbor::to_vec(&req)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmBootRemote: {e}")))?;
@@ -2793,25 +3180,47 @@ impl FabricDaemon {
         all
     }
 
-    async fn resolve_vm_owner(&self, vm_id_hex: &str) -> FabricResult<VmLocation> {
-        if self.vms.lock().await.contains_key(vm_id_hex) {
-            return Ok(VmLocation::Local);
+    async fn resolve_vm_owner(&self, id_or_name: &str) -> FabricResult<VmLocation> {
+        if let Some(id) = self.resolve_local_vm_id(id_or_name).await {
+            return Ok(VmLocation::Local(id));
         }
-        if let Some(route) = self.remote_vms.lock().await.get(vm_id_hex).cloned() {
-            return Ok(VmLocation::Remote(Box::new(route)));
+        {
+            let remote = self.remote_vms.lock().await;
+            if let Some(route) = remote.get(id_or_name).cloned() {
+                return Ok(VmLocation::Remote(Box::new(route)));
+            }
+            if let Some(route) = remote
+                .values()
+                .find(|r| r.info.vm_name.as_deref() == Some(id_or_name))
+                .cloned()
+            {
+                return Ok(VmLocation::Remote(Box::new(route)));
+            }
         }
         let _ = self.vm_list_fleet().await;
-        if let Some(route) = self.remote_vms.lock().await.get(vm_id_hex).cloned() {
-            return Ok(VmLocation::Remote(Box::new(route)));
+        {
+            let remote = self.remote_vms.lock().await;
+            if let Some(route) = remote.get(id_or_name).cloned() {
+                return Ok(VmLocation::Remote(Box::new(route)));
+            }
+            if let Some(route) = remote
+                .values()
+                .find(|r| r.info.vm_name.as_deref() == Some(id_or_name))
+                .cloned()
+            {
+                return Ok(VmLocation::Remote(Box::new(route)));
+            }
         }
-        Err(FabricError::NotFound(format!("vm {vm_id_hex} not found on fleet")))
+        Err(FabricError::NotFound(format!(
+            "vm '{id_or_name}' not found on fleet"
+        )))
     }
 
     async fn vm_ping(&self, vm_id_hex: &str) -> FabricResult<(String, String, bool)> {
         match self.resolve_vm_owner(vm_id_hex).await? {
-            VmLocation::Local => self.vm_ping_local(vm_id_hex).await,
+            VmLocation::Local(id) => self.vm_ping_local(&id).await,
             VmLocation::Remote(route) => {
-                let payload = minicbor::to_vec(vm_id_hex)
+                let payload = minicbor::to_vec(&route.info.vm_id_hex)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmPingRemote: {e}")))?;
                 let resp = self
                     .call_peer_addr(&route.connect_addr, PeerFrameOp::VmPingRemote, payload)
@@ -2857,10 +3266,10 @@ impl FabricDaemon {
         stdin: Vec<u8>,
     ) -> FabricResult<(i32, Vec<u8>, Vec<u8>)> {
         match self.resolve_vm_owner(vm_id_hex).await? {
-            VmLocation::Local => self.vm_exec_local(vm_id_hex, argv, cwd, env, stdin).await,
+            VmLocation::Local(id) => self.vm_exec_local(&id, argv, cwd, env, stdin).await,
             VmLocation::Remote(route) => {
                 let payload = minicbor::to_vec(&RemoteVmExecReq {
-                    vm_id_hex: vm_id_hex.to_string(),
+                    vm_id_hex: route.info.vm_id_hex.clone(),
                     argv,
                     cwd,
                     env,
@@ -3000,18 +3409,22 @@ impl FabricDaemon {
             Some(self.resolve_target_peer(target_peer).await?)
         };
 
-        let (src_node, src_info) = match &src_loc {
-            VmLocation::Local => {
+        let (src_vm_id_hex, src_node, src_info) = match &src_loc {
+            VmLocation::Local(id) => {
                 let info = self
                     .vms
                     .lock()
                     .await
-                    .get(vm_id_hex)
+                    .get(id)
                     .map(|v| v.info.clone())
                     .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
-                (local_name.clone(), info)
+                (id.clone(), local_name.clone(), info)
             }
-            VmLocation::Remote(r) => (r.owner_node.clone(), r.info.clone()),
+            VmLocation::Remote(r) => (
+                r.info.vm_id_hex.clone(),
+                r.owner_node.clone(),
+                r.info.clone(),
+            ),
         };
 
         let dst_node = dst_peer
@@ -3020,15 +3433,15 @@ impl FabricDaemon {
             .unwrap_or_else(|| local_name.clone());
         if src_node == dst_node {
             return Err(FabricError::InvalidState(format!(
-                "vm {vm_id_hex} is already running on {dst_node}"
+                "vm {src_vm_id_hex} is already running on {dst_node}"
             )));
         }
 
         // 1. Pack source workspace into CAS.
         let manifest = match &src_loc {
-            VmLocation::Local => self.pack_local_workspace(vm_id_hex).await?,
+            VmLocation::Local(_) => self.pack_local_workspace(&src_vm_id_hex).await?,
             VmLocation::Remote(r) => {
-                let payload = minicbor::to_vec(vm_id_hex).map_err(|e| {
+                let payload = minicbor::to_vec(&src_vm_id_hex).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspacePackRemote: {e}"))
                 })?;
                 let resp = self
@@ -3053,7 +3466,13 @@ impl FabricDaemon {
             }
         }
 
-        // 3. Boot new interactive VM on destination.
+        // 3. Boot new interactive VM on destination (preserving name, persistent disk policy, and workspace_id).
+        let dst_persistent = src_info.persistent.unwrap_or(false);
+        let dst_rootfs = if dst_persistent || src_info.rootfs_image.is_some() {
+            Some("auto".to_string())
+        } else {
+            None
+        };
         let new_info = self
             .vm_boot_fleet(
                 Some(dst_node.clone()),
@@ -3067,6 +3486,9 @@ impl FabricDaemon {
                 None,
                 manifest.workspace_id.clone().or(src_info.workspace_id),
                 false,
+                src_info.vm_name.clone(),
+                dst_rootfs,
+                dst_persistent,
             )
             .await?;
 
@@ -3089,11 +3511,11 @@ impl FabricDaemon {
             }
         };
 
-        // 5. Stop source VM.
-        let _ = self.vm_stop(vm_id_hex).await;
+        // 5. Stop exact old VM on source host.
+        let _ = self.vm_stop_by_location(&src_loc, &src_vm_id_hex).await;
 
         Ok(DaemonControlResp::VmMigrated {
-            old_vm_id_hex: vm_id_hex.to_string(),
+            old_vm_id_hex: src_vm_id_hex,
             new_vm_id_hex: new_info.vm_id_hex,
             source_node: src_node,
             target_node: dst_node,
@@ -4095,6 +4517,9 @@ impl FabricDaemon {
         let start_bytes = minicbor::to_vec(&GuestAgentReq::ShellStart {
             argv: req.argv,
             cwd: req.cwd,
+            tty: req.tty,
+            rows: req.rows,
+            cols: req.cols,
         })
         .map_err(|e| FabricError::InvalidState(format!("encode ShellStart: {e}")))?;
         write_framed_bytes(&mut guest, &start_bytes).await?;
@@ -4131,12 +4556,16 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     async fn serve_vm_shell_upgrade(
         &self,
         mut client: UnixStream,
         vm_id_hex: &str,
         argv: Vec<String>,
         cwd: Option<String>,
+        tty: Option<bool>,
+        rows: Option<u16>,
+        cols: Option<u16>,
     ) -> FabricResult<()> {
         let loc = match self.resolve_vm_owner(vm_id_hex).await {
             Ok(l) => l,
@@ -4150,89 +4579,95 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        if let VmLocation::Remote(route) = loc {
-            let mut peer_tcp = match tokio::time::timeout(
-                Duration::from_secs(5),
-                TcpStream::connect(&route.connect_addr),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
+        let local_id = match loc {
+            VmLocation::Remote(route) => {
+                let mut peer_tcp = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    TcpStream::connect(&route.connect_addr),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        let err = DaemonControlResp::Error {
+                            message: format!("connect peer {}: {e}", route.connect_addr),
+                        };
+                        if let Ok(b) = minicbor::to_vec(&err) {
+                            let _ = write_framed_bytes(&mut client, &b).await;
+                        }
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        let err = DaemonControlResp::Error {
+                            message: format!(
+                                "connect peer {}: timed out after 5s",
+                                route.connect_addr
+                            ),
+                        };
+                        if let Ok(b) = minicbor::to_vec(&err) {
+                            let _ = write_framed_bytes(&mut client, &b).await;
+                        }
+                        return Ok(());
+                    }
+                };
+                let _ = peer_tcp.set_nodelay(true);
+                let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                let payload = minicbor::to_vec(&RemoteVmShellReq {
+                    vm_id_hex: route.info.vm_id_hex.clone(),
+                    argv,
+                    cwd,
+                    tty,
+                    rows,
+                    cols,
+                })
+                .map_err(|e| FabricError::InvalidState(format!("encode VmShellRemote: {e}")))?;
+                let env = sign_peer_frame(&self.identity, req_id, PeerFrameOp::VmShellRemote, payload);
+                let raw = minicbor::to_vec(&env)
+                    .map_err(|e| FabricError::InvalidState(format!("encode env: {e}")))?;
+                write_framed_bytes(&mut peer_tcp, &raw).await?;
+                let reply_raw = read_framed_bytes(&mut peer_tcp).await?;
+                let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
+                    .map_err(|e| FabricError::InvalidState(format!("decode shell ack: {e}")))?;
+                if let Err(e) = verify_peer_frame(&reply) {
                     let err = DaemonControlResp::Error {
-                        message: format!("connect peer {}: {e}", route.connect_addr),
+                        message: e.to_string(),
                     };
                     if let Ok(b) = minicbor::to_vec(&err) {
                         let _ = write_framed_bytes(&mut client, &b).await;
                     }
                     return Ok(());
                 }
-                Err(_) => {
+                if reply.op != PeerFrameOp::Ack {
                     let err = DaemonControlResp::Error {
-                        message: format!(
-                            "connect peer {}: timed out after 5s",
-                            route.connect_addr
-                        ),
+                        message: String::from_utf8_lossy(&reply.payload).into_owned(),
                     };
                     if let Ok(b) = minicbor::to_vec(&err) {
                         let _ = write_framed_bytes(&mut client, &b).await;
                     }
                     return Ok(());
                 }
-            };
-            let _ = peer_tcp.set_nodelay(true);
-            let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-            let payload = minicbor::to_vec(&RemoteVmShellReq {
-                vm_id_hex: vm_id_hex.to_string(),
-                argv,
-                cwd,
-            })
-            .map_err(|e| FabricError::InvalidState(format!("encode VmShellRemote: {e}")))?;
-            let env = sign_peer_frame(&self.identity, req_id, PeerFrameOp::VmShellRemote, payload);
-            let raw = minicbor::to_vec(&env)
-                .map_err(|e| FabricError::InvalidState(format!("encode env: {e}")))?;
-            write_framed_bytes(&mut peer_tcp, &raw).await?;
-            let reply_raw = read_framed_bytes(&mut peer_tcp).await?;
-            let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
-                .map_err(|e| FabricError::InvalidState(format!("decode shell ack: {e}")))?;
-            if let Err(e) = verify_peer_frame(&reply) {
-                let err = DaemonControlResp::Error {
-                    message: e.to_string(),
-                };
-                if let Ok(b) = minicbor::to_vec(&err) {
-                    let _ = write_framed_bytes(&mut client, &b).await;
-                }
+                let ready = minicbor::to_vec(&DaemonControlResp::StreamReady)
+                    .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
+                write_framed_bytes(&mut client, &ready).await?;
+                let (mut cli_r, mut cli_w) = client.into_split();
+                let (mut pr, mut pw) = peer_tcp.into_split();
+                let t1 = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut cli_r, &mut pw).await;
+                    let _ = pw.shutdown().await;
+                });
+                let _ = tokio::io::copy(&mut pr, &mut cli_w).await;
+                let _ = cli_w.shutdown().await;
+                let _ = t1.await;
                 return Ok(());
             }
-            if reply.op != PeerFrameOp::Ack {
-                let err = DaemonControlResp::Error {
-                    message: String::from_utf8_lossy(&reply.payload).into_owned(),
-                };
-                if let Ok(b) = minicbor::to_vec(&err) {
-                    let _ = write_framed_bytes(&mut client, &b).await;
-                }
-                return Ok(());
-            }
-            let ready = minicbor::to_vec(&DaemonControlResp::StreamReady)
-                .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
-            write_framed_bytes(&mut client, &ready).await?;
-            let (mut cli_r, mut cli_w) = client.into_split();
-            let (mut pr, mut pw) = peer_tcp.into_split();
-            let t1 = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut cli_r, &mut pw).await;
-                let _ = pw.shutdown().await;
-            });
-            let _ = tokio::io::copy(&mut pr, &mut cli_w).await;
-            let _ = cli_w.shutdown().await;
-            let _ = t1.await;
-            return Ok(());
-        }
+            VmLocation::Local(id) => id,
+        };
 
         let sock = match self
             .vms
             .lock()
             .await
-            .get(vm_id_hex)
+            .get(&local_id)
             .and_then(|v| v.vsock_socket.clone())
         {
             Some(s) => s,
@@ -4258,7 +4693,13 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let req_bytes = minicbor::to_vec(&GuestAgentReq::ShellStart { argv, cwd })
+        let req_bytes = minicbor::to_vec(&GuestAgentReq::ShellStart {
+            argv,
+            cwd,
+            tty,
+            rows,
+            cols,
+        })
             .map_err(|e| FabricError::InvalidState(format!("encode ShellStart: {e}")))?;
         write_framed_bytes(&mut guest, &req_bytes).await?;
         let resp_raw = read_framed_bytes(&mut guest).await?;
@@ -4300,28 +4741,53 @@ impl FabricDaemon {
         Ok(())
     }
 
-    async fn vm_stop(&self, vm_id_hex: &str) -> FabricResult<()> {
-        match self.resolve_vm_owner(vm_id_hex).await? {
-            VmLocation::Local => self.vm_stop_local(vm_id_hex).await,
+    async fn vm_stop_by_location(&self, loc: &VmLocation, exact_id: &str) -> FabricResult<()> {
+        match loc {
+            VmLocation::Local(id) => self.stop_local_vm_internal(id, true).await,
             VmLocation::Remote(route) => {
-                let payload = minicbor::to_vec(vm_id_hex)
+                let payload = minicbor::to_vec(exact_id)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmStopRemote: {e}")))?;
                 let _ = self
                     .call_peer_addr(&route.connect_addr, PeerFrameOp::VmStopRemote, payload)
                     .await?;
-                self.remote_vms.lock().await.remove(vm_id_hex);
+                self.remote_vms.lock().await.remove(exact_id);
                 Ok(())
             }
         }
     }
 
+    async fn vm_stop(&self, vm_id_hex: &str) -> FabricResult<()> {
+        let loc = self.resolve_vm_owner(vm_id_hex).await?;
+        let exact_id = match &loc {
+            VmLocation::Local(id) => id.clone(),
+            VmLocation::Remote(r) => r.info.vm_id_hex.clone(),
+        };
+        self.vm_stop_by_location(&loc, &exact_id).await
+    }
+
     async fn vm_stop_local(&self, vm_id_hex: &str) -> FabricResult<()> {
+        let resolved_id = self
+            .resolve_local_vm_id(vm_id_hex)
+            .await
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        self.stop_local_vm_internal(&resolved_id, true).await
+    }
+
+    async fn stop_local_vm_internal(
+        &self,
+        vm_id_hex: &str,
+        forget_persistent: bool,
+    ) -> FabricResult<()> {
         let vm = self
             .vms
             .lock()
             .await
             .remove(vm_id_hex)
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        if forget_persistent && vm.info.persistent == Some(true) {
+            let key = vm.info.vm_name.as_deref().unwrap_or(vm_id_hex);
+            self.remove_persistent_vm_record(key);
+        }
         if let Some(notify) = vm.fleet_shutdown {
             notify.notify_waiters();
         }
@@ -4340,15 +4806,17 @@ impl FabricDaemon {
                     if let Ok(b) = minicbor::to_vec(&GuestAgentReq::Shutdown) {
                         let _ = write_framed_bytes(&mut s, &b).await;
                         let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
+                            Duration::from_secs(2),
                             read_framed_bytes(&mut s),
                         )
                         .await;
                     }
+                    // Give PID 1 a moment to sync/remount ext4 read-only and power off cleanly.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
         }
-        if let Some(vz) = vm.live_vz {
+        let res = if let Some(vz) = vm.live_vz {
             let _ = tokio::task::spawn_blocking(move || vz.stop()).await;
             let _ = self.sandbox_driver.quiesce(vm.vm_id).await;
             Ok(())
@@ -4356,6 +4824,19 @@ impl FabricDaemon {
             self.ch_driver.quiesce(vm.vm_id).await
         } else {
             self.sandbox_driver.quiesce(vm.vm_id).await
+        };
+        if let Some(ref eph) = vm.ephemeral_rootfs {
+            let _ = fs::remove_file(eph);
+        }
+        res
+    }
+
+    /// Gracefully shut down all local microVMs so persistent ext4 rootfs disks flush cleanly
+    /// while preserving `persistent-vms.json` for automatic startup reconciliation.
+    pub async fn stop_all_local_vms_for_shutdown(&self) {
+        let ids: Vec<String> = self.vms.lock().await.keys().cloned().collect();
+        for id in ids {
+            let _ = self.stop_local_vm_internal(&id, false).await;
         }
     }
 
@@ -4573,6 +5054,9 @@ pub async fn open_daemon_vm_shell(
     vm_id_hex: &str,
     argv: Vec<String>,
     cwd: Option<String>,
+    tty: Option<bool>,
+    rows: Option<u16>,
+    cols: Option<u16>,
 ) -> FabricResult<UnixStream> {
     let mut stream = UnixStream::connect(socket_path)
         .await
@@ -4581,6 +5065,9 @@ pub async fn open_daemon_vm_shell(
         vm_id_hex: vm_id_hex.to_string(),
         argv,
         cwd,
+        tty,
+        rows,
+        cols,
     };
     let bytes = minicbor::to_vec(&req)
         .map_err(|e| FabricError::InvalidState(format!("encode VmShell req: {e}")))?;
@@ -4707,5 +5194,102 @@ mod tests {
             DaemonControlResp::Ack
         ));
         daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn named_vm_resolution_and_persistent_record_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_a = tmp.path().join("node-a");
+        let state_b = tmp.path().join("node-b");
+        let daemon_a = FabricDaemon::start(DaemonConfig {
+            state_dir: state_a,
+            node_name: "node-a".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: tmp.path().join("a.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let daemon_b = FabricDaemon::start(DaemonConfig {
+            state_dir: state_b,
+            node_name: "node-b".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: tmp.path().join("b.sock"),
+            bootstrap_peers: vec![daemon_a.listen_addr().to_string()],
+        })
+        .await
+        .unwrap();
+
+        // PersistentVmRecord atomic save/load/remove round-trip.
+        let rec = PersistentVmRecord {
+            vm_name: "default".into(),
+            kernel_path: "/boot/Image".into(),
+            initrd_path: Some("/boot/initrd.cpio".into()),
+            rootfs_image: Some("auto".into()),
+            cmdline: "quiet".into(),
+            vcpus: 2,
+            memory_bytes: 512 << 20,
+            workspace_dir: Some("/tmp/ws".into()),
+            workspace_id: Some("fleet-default".into()),
+            enable_rosetta: false,
+        };
+        daemon_a.upsert_persistent_vm_record(rec.clone()).unwrap();
+        assert_eq!(daemon_a.load_persistent_vm_records(), vec![rec]);
+        daemon_a.remove_persistent_vm_record("default");
+        assert!(daemon_a.load_persistent_vm_records().is_empty());
+
+        // Safe VM name validation.
+        assert!(FabricDaemon::validate_safe_vm_name("default").is_ok());
+        assert!(FabricDaemon::validate_safe_vm_name("dev-box_1.0").is_ok());
+        assert!(FabricDaemon::validate_safe_vm_name("../escape").is_err());
+        assert!(FabricDaemon::validate_safe_vm_name("").is_err());
+
+        // Inject a named VM record on node-a and verify node-b resolves it by name "default".
+        let fake_id = [0xab; 16];
+        let fake_hex = hex_encode(&fake_id);
+        daemon_a.vms.lock().await.insert(
+            fake_hex.clone(),
+            TrackedDaemonVm {
+                vm_id: fake_id,
+                info: DaemonVmInfo {
+                    vm_id_hex: fake_hex.clone(),
+                    runtime_id: RuntimeId::CORE_KVM.into(),
+                    state: "Running".into(),
+                    vcpus: 1,
+                    memory_bytes: 256 << 20,
+                    started_at_boot_ms: 1,
+                    last_snapshot_root: None,
+                    owner_node: Some("node-a".into()),
+                    workspace_id: Some("fleet-default".into()),
+                    vm_name: Some("default".into()),
+                    rootfs_image: Some("/tmp/default.ext4".into()),
+                    persistent: Some(true),
+                },
+                live_ch: false,
+                vz_outcome: None,
+                live_vz: None,
+                vsock_socket: None,
+                fleet_socket: None,
+                fleet_shutdown: None,
+                workspace_dir: None,
+                ephemeral_rootfs: None,
+                interactive: false,
+            },
+        );
+        match daemon_b.resolve_vm_owner("default").await.unwrap() {
+            VmLocation::Remote(route) => {
+                assert_eq!(route.owner_node, "node-a");
+                assert_eq!(route.info.vm_id_hex, fake_hex);
+                assert_eq!(route.info.vm_name.as_deref(), Some("default"));
+            }
+            VmLocation::Local(_) => panic!("expected remote resolution on node-b"),
+        }
+        match daemon_a.resolve_vm_owner("default").await.unwrap() {
+            VmLocation::Local(id) => assert_eq!(id, fake_hex),
+            VmLocation::Remote(_) => panic!("expected local resolution on node-a"),
+        }
+
+        daemon_a.shutdown();
+        daemon_b.shutdown();
     }
 }

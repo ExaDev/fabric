@@ -503,6 +503,7 @@ dependencies = [
  "fabric-traits",
  "fabric-vmm",
  "minicbor",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
