@@ -241,6 +241,24 @@ enum VmSubCmd {
         /// Attach Rosetta 2 Linux directory share on macOS Apple Silicon hosts.
         #[arg(long)]
         rosetta: bool,
+        /// Target a specific fleet peer node name (or host_id prefix).
+        #[arg(long)]
+        peer: Option<String>,
+        /// Schedule onto a fleet node matching this CPU architecture (aarch64, x86_64).
+        #[arg(long)]
+        arch: Option<String>,
+        /// Schedule onto a fleet node exposing GPU/accelerator hardware.
+        #[arg(long)]
+        gpu: bool,
+        /// Logical workspace identifier preserved across migrations.
+        #[arg(long)]
+        workspace_id: Option<String>,
+    },
+    /// Migrate an interactive microVM and its /workspace to another fleet peer.
+    Migrate {
+        vm_id: String,
+        #[arg(long)]
+        to: String,
     },
     /// Execute a command inside a running interactive microVM over AF_VSOCK.
     Exec {
@@ -827,44 +845,34 @@ async fn dispatch_daemon_or_probe(
                 interactive,
                 workspace,
                 rosetta,
+                peer,
+                arch,
+                gpu,
+                workspace_id,
             } => {
-                let home_share = std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|h| h.join(".local/share/fabric"));
-                let eff_kernel = if interactive && kernel == "sandbox" {
-                    home_share
-                        .as_ref()
-                        .map(|d| d.join("vmlinuz"))
-                        .filter(|p| p.is_file())
-                        .map(|p| p.display().to_string())
-                        .unwrap_or(kernel)
-                } else {
-                    kernel
-                };
-                let eff_initrd = if interactive && initrd.is_none() {
-                    home_share
-                        .as_ref()
-                        .map(|d| d.join("initrd.cpio"))
-                        .filter(|p| p.is_file())
-                        .map(|p| p.display().to_string())
-                } else {
-                    initrd
-                };
-                let req = if interactive {
-                    DaemonControlReq::VmBootInteractive {
-                        kernel_path: eff_kernel,
-                        initrd_path: eff_initrd,
+                let use_fleet = interactive
+                    || peer.is_some()
+                    || arch.is_some()
+                    || gpu
+                    || workspace_id.is_some();
+                let req = if use_fleet {
+                    DaemonControlReq::VmBootFleet {
+                        target_peer: peer,
+                        required_arch: arch,
+                        required_gpu: gpu,
+                        kernel_path: (kernel != "sandbox").then_some(kernel),
+                        initrd_path: initrd,
                         cmdline,
                         vcpus,
                         memory_bytes,
-                        runtime_id: runtime,
                         workspace_dir: workspace.map(|p| p.display().to_string()),
+                        workspace_id,
                         enable_rosetta: rosetta,
                     }
                 } else {
                     DaemonControlReq::VmBoot {
-                        kernel_path: eff_kernel,
-                        initrd_path: eff_initrd,
+                        kernel_path: kernel,
+                        initrd_path: initrd,
                         cmdline,
                         vcpus,
                         memory_bytes,
@@ -880,13 +888,57 @@ async fn dispatch_daemon_or_probe(
                             serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
                         } else {
                             Ok(format!(
-                                "vm booted id={} runtime={} state={} vcpus={} mem_bytes={}",
-                                info.vm_id_hex, info.runtime_id, info.state, info.vcpus, info.memory_bytes
+                                "vm booted id={} owner={} runtime={} state={} vcpus={} mem_bytes={}",
+                                info.vm_id_hex,
+                                info.owner_node.as_deref().unwrap_or("local"),
+                                info.runtime_id,
+                                info.state,
+                                info.vcpus,
+                                info.memory_bytes
                             ))
                         }
                     }
                     DaemonControlResp::Error { message } => Err(message),
                     other => Err(format!("unexpected vm boot response: {other:?}")),
+                }
+            }
+            VmSubCmd::Migrate { vm_id, to } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmMigrate {
+                        vm_id_hex: vm_id,
+                        target_peer: to,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmMigrated {
+                        old_vm_id_hex,
+                        new_vm_id_hex,
+                        source_node,
+                        target_node,
+                        workspace_root_hex,
+                        files_migrated,
+                    } => {
+                        if json {
+                            Ok(serde_json::json!({
+                                "old_vm_id_hex": old_vm_id_hex,
+                                "new_vm_id_hex": new_vm_id_hex,
+                                "source_node": source_node,
+                                "target_node": target_node,
+                                "workspace_root_hex": workspace_root_hex,
+                                "files_migrated": files_migrated,
+                            })
+                            .to_string())
+                        } else {
+                            Ok(format!(
+                                "vm migrated {old_vm_id_hex} ({source_node}) -> {new_vm_id_hex} ({target_node}) files={files_migrated} root={workspace_root_hex}"
+                            ))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm migrate response: {other:?}")),
                 }
             }
             VmSubCmd::Ping { vm_id } => {
@@ -1072,7 +1124,19 @@ async fn dispatch_daemon_or_probe(
                         if json {
                             serde_json::to_string_pretty(&list).map_err(|e| e.to_string())
                         } else {
-                            Ok(format!("vms={}", list.len()))
+                            let mut lines = vec![format!("vms={}", list.len())];
+                            for v in list {
+                                lines.push(format!(
+                                    "  {} owner={} runtime={} state={} vcpus={} mem_bytes={}",
+                                    v.vm_id_hex,
+                                    v.owner_node.as_deref().unwrap_or("local"),
+                                    v.runtime_id,
+                                    v.state,
+                                    v.vcpus,
+                                    v.memory_bytes
+                                ));
+                            }
+                            Ok(lines.join("\n"))
                         }
                     }
                     DaemonControlResp::Error { message } => Err(message),

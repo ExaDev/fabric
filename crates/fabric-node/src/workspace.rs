@@ -1,0 +1,275 @@
+//! Workspace bundle packing/hydration (with traversal validation) and local host capability
+//! probing for `PeerMeta` advertisements and `FabricScheduler` placement.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use fabric_schema::lease::Digest32;
+use fabric_traits::{FabricError, FabricResult};
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+
+/// Single regular file inside a packed VM `/workspace` snapshot manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct WorkspaceFileEntry {
+    #[n(0)]
+    pub rel_path: String,
+    #[n(1)]
+    pub mode: u32,
+    #[n(2)]
+    pub digest: Digest32,
+    #[n(3)]
+    pub size_bytes: u64,
+}
+
+/// Content-addressed manifest capturing all regular files inside a VM `/workspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct WorkspaceBundleManifest {
+    #[n(0)]
+    pub workspace_id: Option<String>,
+    #[n(1)]
+    pub root_digest: Digest32,
+    #[n(2)]
+    pub files: Vec<WorkspaceFileEntry>,
+}
+
+/// Cached local host capabilities advertised in `PeerMeta`.
+#[derive(Debug, Clone)]
+pub struct LocalHostCapabilities {
+    pub runtimes: Vec<String>,
+    pub gpus: Vec<String>,
+    pub default_kernel: Option<String>,
+    pub default_initrd: Option<String>,
+    pub cpu_cores: u32,
+    pub mem_total_bytes: u64,
+}
+
+impl LocalHostCapabilities {
+    pub fn probe() -> Self {
+        Self {
+            runtimes: probe_host_runtimes(),
+            gpus: probe_host_gpus(),
+            default_kernel: probe_default_kernel(),
+            default_initrd: probe_default_initrd(),
+            cpu_cores: probe_cpu_cores(),
+            mem_total_bytes: probe_mem_total_bytes(),
+        }
+    }
+}
+
+/// Validate a relative workspace path, rejecting absolute paths, `..`, or backslash escapes.
+pub fn validate_safe_rel_path(rel: &str) -> FabricResult<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return Err(FabricError::Denied(format!(
+            "invalid workspace relative path '{rel}'"
+        )));
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(FabricError::Denied(format!(
+            "absolute workspace path rejected: '{rel}'"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(FabricError::Denied(format!(
+                    "path traversal rejected in workspace path '{rel}'"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(FabricError::Denied(format!(
+            "empty normalized workspace path '{rel}'"
+        )));
+    }
+    Ok(clean)
+}
+
+/// Collect regular files under `root` deterministically (skipping symlinks and special files).
+pub fn collect_workspace_files(root: &Path) -> FabricResult<Vec<(String, u32, Vec<u8>)>> {
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return Ok(out);
+    }
+    walk_regular_files(root, root, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn walk_regular_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, u32, Vec<u8>)>,
+) -> FabricResult<()> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| FabricError::Transport(format!("read workspace {}: {e}", dir.display())))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            walk_regular_files(root, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| FabricError::InvalidState(format!("strip_prefix: {e}")))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let data = fs::read(&path)
+                .map_err(|e| FabricError::Transport(format!("read {}: {e}", path.display())))?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(&path)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0o644)
+            };
+            #[cfg(not(unix))]
+            let mode = 0o644;
+            out.push((rel, mode, data));
+        }
+    }
+    Ok(())
+}
+
+/// Compute a deterministic BLAKE3 root digest over sorted `WorkspaceFileEntry` items.
+pub fn compute_workspace_root_digest(files: &[WorkspaceFileEntry]) -> Digest32 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"fabric/workspace-manifest/v1");
+    for f in files {
+        h.update(&(f.rel_path.len() as u64).to_le_bytes());
+        h.update(f.rel_path.as_bytes());
+        h.update(&f.mode.to_le_bytes());
+        h.update(&f.size_bytes.to_le_bytes());
+        h.update(&f.digest.0);
+    }
+    Digest32(*h.finalize().as_bytes())
+}
+
+pub fn probe_host_runtimes() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec![
+            "core.vm".to_string(),
+            "core.vz".to_string(),
+            "ext.apple/metal-objc2".to_string(),
+        ]
+    } else {
+        let mut rts = vec!["core.vm".to_string(), "core.kvm".to_string()];
+        if Path::new("/dev/nvidia0").exists() {
+            rts.push("ext.nvidia/cuda-rpc".to_string());
+        }
+        rts
+    }
+}
+
+pub fn probe_host_gpus() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        let brand = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        match brand {
+            Some(b) => vec![format!("{b} (Metal)")],
+            None => vec!["Apple Metal".to_string()],
+        }
+    } else if Path::new("/dev/nvidia0").exists() {
+        let names = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=name", "--format=csv,noheader"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if names.is_empty() {
+            vec!["NVIDIA GPU".to_string()]
+        } else {
+            names
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn probe_default_kernel() -> Option<String> {
+    if let Ok(k) = std::env::var("FABRIC_DEFAULT_KERNEL") {
+        if !k.is_empty() && Path::new(&k).is_file() {
+            return Some(k);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    for cand in ["Image", "vmlinuz"] {
+        let p = home.join(".local/share/fabric").join(cand);
+        if p.is_file() {
+            return Some(p.display().to_string());
+        }
+    }
+    None
+}
+
+pub fn probe_default_initrd() -> Option<String> {
+    if let Ok(i) = std::env::var("FABRIC_DEFAULT_INITRD") {
+        if !i.is_empty() && Path::new(&i).is_file() {
+            return Some(i);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let p = home.join(".local/share/fabric/initrd.cpio");
+    p.is_file().then(|| p.display().to_string())
+}
+
+pub fn probe_cpu_cores() -> u32 {
+    std::thread::available_parallelism()
+        .ok()
+        .and_then(|n| u32::try_from(n.get()).ok())
+        .unwrap_or(2)
+}
+
+pub fn probe_mem_total_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                return bytes;
+            }
+        }
+    }
+    8 << 30
+}

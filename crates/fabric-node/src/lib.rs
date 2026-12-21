@@ -12,6 +12,7 @@ pub mod packaging;
 pub mod plugin_supervisor;
 pub mod roaming;
 pub mod service_units;
+pub mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;

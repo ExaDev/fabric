@@ -15,6 +15,7 @@ fabric-traits = { path = "../fabric-traits" }
 fabric-adopt = { path = "../fabric-adopt" }
 fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
+fabric-sched = { path = "../fabric-sched" }
 fabric-vmm = { path = "../fabric-vmm" }
 async-trait.workspace = true
 blake3.workspace = true
