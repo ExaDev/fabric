@@ -436,6 +436,17 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
 
     println!("FABRIC_GUEST_ROOTFS_MOUNTED dev={dev} workspace_mounted={workspace_mounted}");
     let _ = io::stdout().flush();
+
+    // Launch stock openssh-server in RAM runtime dirs if present on the unmodified rootfs disk.
+    if Path::new("/usr/sbin/sshd").is_file() {
+        let _ = fs::create_dir_all("/run/sshd");
+        let _ = std::process::Command::new("/usr/sbin/sshd")
+            .args(["-D", "-e"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
     Ok(())
 }
 

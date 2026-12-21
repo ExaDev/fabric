@@ -185,6 +185,7 @@ async fn gate_m14_auto_workspace_replication_hash_and_unmodified_configs() {
         timeout_secs: 60,
         enable_net: true,
         enable_gpu: true,
+        mac_address: None,
     };
     let vz_json = serde_json::to_string(&vz).unwrap();
     let vz_back: VzVmConfig = serde_json::from_str(&vz_json).unwrap();

@@ -23,6 +23,8 @@ pub struct VzVmConfig {
     pub enable_net: bool,
     #[serde(default)]
     pub enable_gpu: bool,
+    #[serde(default)]
+    pub mac_address: Option<String>,
 }
 
 /// Structured live execution report produced by `AppleVirtualizationDriver`.
@@ -234,7 +236,8 @@ fn boot_macos_vz(
         VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
         VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration,
         VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
-        VZLinuxRosettaDirectoryShare, VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment,
+        VZLinuxRosettaDirectoryShare, VZMACAddress, VZNATNetworkDeviceAttachment,
+        VZNetworkDeviceAttachment,
         VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortAttachment,
         VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
         VZSocketDeviceConfiguration, VZStorageDeviceAttachment, VZStorageDeviceConfiguration,
@@ -359,6 +362,14 @@ fn boot_macos_vz(
 
                 if cfg.enable_net {
                     let net_dev = VZVirtioNetworkDeviceConfiguration::new();
+                    if let Some(ref mac_str) = cfg.mac_address {
+                        if let Some(mac) = VZMACAddress::initWithString(
+                            VZMACAddress::alloc(),
+                            &NSString::from_str(mac_str),
+                        ) {
+                            net_dev.setMACAddress(&mac);
+                        }
+                    }
                     let nat_attach = VZNATNetworkDeviceAttachment::new();
                     let attach_super: Retained<VZNetworkDeviceAttachment> =
                         Retained::into_super(nat_attach);
@@ -659,7 +670,8 @@ fn start_live_macos_vz(
         VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
         VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration,
         VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
-        VZLinuxRosettaDirectoryShare, VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment,
+        VZLinuxRosettaDirectoryShare, VZMACAddress, VZNATNetworkDeviceAttachment,
+        VZNetworkDeviceAttachment,
         VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortAttachment,
         VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
         VZSocketDeviceConfiguration, VZStorageDeviceAttachment, VZStorageDeviceConfiguration,
@@ -835,6 +847,14 @@ fn start_live_macos_vz(
 
                 if cfg_owned.enable_net {
                     let net_dev = VZVirtioNetworkDeviceConfiguration::new();
+                    if let Some(ref mac_str) = cfg_owned.mac_address {
+                        if let Some(mac) = VZMACAddress::initWithString(
+                            VZMACAddress::alloc(),
+                            &NSString::from_str(mac_str),
+                        ) {
+                            net_dev.setMACAddress(&mac);
+                        }
+                    }
                     let nat_attach = VZNATNetworkDeviceAttachment::new();
                     let attach_super: Retained<VZNetworkDeviceAttachment> =
                         Retained::into_super(nat_attach);

@@ -36,6 +36,10 @@ struct Args {
     #[arg(long = "peer")]
     peers: Vec<String>,
 
+    /// Optional local TCP address for Layer 6 SSH proxy (default: 127.0.0.1:2222, "off" to disable).
+    #[arg(long, default_value = "127.0.0.1:2222")]
+    ssh_proxy_listen: String,
+
     /// Print a hardened Linux systemd unit file and exit.
     #[arg(long)]
     print_systemd: bool,
@@ -74,6 +78,10 @@ async fn main() -> ExitCode {
             render_launchd_plist(&exe, &state_dir, args.listen, &socket_path)
         );
         return ExitCode::SUCCESS;
+    }
+
+    if std::env::var_os("FABRIC_SSH_PROXY_LISTEN").is_none() {
+        std::env::set_var("FABRIC_SSH_PROXY_LISTEN", &args.ssh_proxy_listen);
     }
 
     let cfg = DaemonConfig {

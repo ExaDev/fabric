@@ -29,8 +29,12 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::durable_disk::DurableDiskStore;
+use crate::failover::ClusterVmLease;
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
+use crate::multipath::{MultipathRouter, UnderlayAddr, derive_vm_vip, discover_local_underlays};
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry, collect_workspace_files,
     compute_workspace_root_digest, validate_safe_rel_path,
@@ -101,6 +105,8 @@ pub struct PeerMeta {
     pub mem_total_bytes: Option<u64>,
     #[n(14)]
     pub default_rootfs: Option<String>,
+    #[n(15)]
+    pub underlays: Option<Vec<UnderlayAddr>>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -135,6 +141,10 @@ pub struct DaemonStatusReport {
     pub socket_path: String,
     #[n(14)]
     pub peers: Vec<PeerMeta>,
+    #[n(15)]
+    pub active_underlays: Option<Vec<String>>,
+    #[n(16)]
+    pub ssh_proxy_addr: Option<String>,
 }
 
 /// Output of local or peer-routed `ExecRemote` invocation.
@@ -380,6 +390,20 @@ pub enum DaemonControlReq {
         #[n(1)]
         target_peer: String,
     },
+    /// Force a GF(256) `(k, m)` durable erasure-coded disk sync for a persistent VM.
+    #[n(23)]
+    VmDiskSync {
+        #[n(0)]
+        vm_id_hex: String,
+    },
+    /// Stream TCP traffic through Layer 6 `fabric-proxy` to a VM's `eth0:<port>` (or vsock fallback).
+    #[n(24)]
+    VmTcpProxy {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        port: u16,
+    },
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -414,6 +438,14 @@ pub struct DaemonVmInfo {
     pub unmodified: Option<bool>,
     #[n(14)]
     pub enable_gpu: Option<bool>,
+    #[n(15)]
+    pub wg_vip: Option<String>,
+    #[n(16)]
+    pub standby_shadow: Option<String>,
+    #[n(17)]
+    pub durable_disk_root_hex: Option<String>,
+    #[n(18)]
+    pub guest_ip: Option<String>,
 }
 
 /// Responses from `fabricd.sock` control socket.
@@ -541,12 +573,23 @@ pub enum DaemonControlResp {
         #[n(5)]
         files_migrated: u32,
     },
+    #[n(21)]
+    VmDiskSynced {
+        #[n(0)]
+        vm_name: String,
+        #[n(1)]
+        disk_root_hex: String,
+        #[n(2)]
+        blocks_synced: u64,
+        #[n(3)]
+        epoch: u64,
+    },
 }
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 #[cbor(index_only)]
-enum PeerFrameOp {
+pub(crate) enum PeerFrameOp {
     #[n(1)]
     PeerHello = 1,
     #[n(2)]
@@ -597,6 +640,24 @@ enum PeerFrameOp {
     RootfsWriteBlocks = 24,
     #[n(25)]
     RootfsReadBlocks = 25,
+    #[n(26)]
+    CasHasChunks = 26,
+    #[n(27)]
+    CasPutChunkBatch = 27,
+    #[n(28)]
+    CasGetChunkBatch = 28,
+    #[n(29)]
+    DurableDiskPutShard = 29,
+    #[n(30)]
+    DurableDiskGetShard = 30,
+    #[n(31)]
+    DurableDiskCommitRoot = 31,
+    #[n(32)]
+    DurableDiskGetRoot = 32,
+    #[n(33)]
+    VmTcpProxy = 33,
+    #[n(34)]
+    ClusterLeaseSync = 34,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -816,19 +877,19 @@ struct WorkspaceHydrateReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct PeerFrameEnvelope {
+pub(crate) struct PeerFrameEnvelope {
     #[n(1)]
-    request_id: u64,
+    pub(crate) request_id: u64,
     #[n(2)]
-    sender_host_id: HostId,
+    pub(crate) sender_host_id: HostId,
     #[cbor(n(3), with = "minicbor::bytes")]
-    sender_pubkey: [u8; 32],
+    pub(crate) sender_pubkey: [u8; 32],
     #[n(4)]
-    op: PeerFrameOp,
+    pub(crate) op: PeerFrameOp,
     #[cbor(n(5), with = "minicbor::bytes")]
-    payload: Vec<u8>,
+    pub(crate) payload: Vec<u8>,
     #[cbor(n(6), with = "minicbor::bytes")]
-    signature: [u8; 64],
+    pub(crate) signature: [u8; 64],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -851,7 +912,7 @@ struct ExecRunPayload {
     workspace_manifest: Option<WorkspaceBundleManifest>,
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -880,7 +941,7 @@ fn peer_frame_signing_digest(
     *h.finalize().as_bytes()
 }
 
-fn sign_peer_frame(
+pub(crate) fn sign_peer_frame(
     identity: &HostIdentityAnchor,
     request_id: u64,
     op: PeerFrameOp,
@@ -905,7 +966,7 @@ fn sign_peer_frame(
     }
 }
 
-fn verify_peer_frame(env: &PeerFrameEnvelope) -> FabricResult<()> {
+pub(crate) fn verify_peer_frame(env: &PeerFrameEnvelope) -> FabricResult<()> {
     if HostId(env.sender_pubkey) != env.sender_host_id {
         return Err(FabricError::Denied(
             "peer frame sender_host_id does not match sender_pubkey".into(),
@@ -925,7 +986,7 @@ fn verify_peer_frame(env: &PeerFrameEnvelope) -> FabricResult<()> {
         .map_err(|e| FabricError::Denied(format!("invalid peer frame signature: {e}")))
 }
 
-async fn write_framed_bytes<W: AsyncWriteExt + Unpin>(
+pub(crate) async fn write_framed_bytes<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     bytes: &[u8],
 ) -> FabricResult<()> {
@@ -951,7 +1012,7 @@ async fn write_framed_bytes<W: AsyncWriteExt + Unpin>(
         .map_err(|e| FabricError::Transport(format!("flush frame: {e}")))
 }
 
-async fn read_framed_bytes<R: AsyncReadExt + Unpin>(reader: &mut R) -> FabricResult<Vec<u8>> {
+pub(crate) async fn read_framed_bytes<R: AsyncReadExt + Unpin>(reader: &mut R) -> FabricResult<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     reader
         .read_exact(&mut len_buf)
@@ -1011,16 +1072,16 @@ enum VmLocation {
 }
 
 #[derive(Debug, Clone)]
-struct TrackedDaemonVm {
-    vm_id: [u8; 16],
-    info: DaemonVmInfo,
+pub(crate) struct TrackedDaemonVm {
+    pub(crate) vm_id: [u8; 16],
+    pub(crate) info: DaemonVmInfo,
     live_ch: bool,
     /// Present for a live `core.vz` batch guest; carries the outcome once the guest powers off.
     vz_outcome: Option<tokio::sync::watch::Receiver<Option<VzOutcome>>>,
     /// Present for a live interactive `core.vz` guest on macOS.
     live_vz: Option<Arc<fabric_macos_ffi::vz_driver::LiveVzVmHandle>>,
     /// Host `AF_UNIX` vsock proxy socket speaking Cloud Hypervisor `CONNECT <port>\n` handshake.
-    vsock_socket: Option<PathBuf>,
+    pub(crate) vsock_socket: Option<PathBuf>,
     /// Host `AF_UNIX` listener socket (`{vsock_socket}_5001`) serving guest-to-host fleet RPCs.
     fleet_socket: Option<PathBuf>,
     /// Shutdown signal stopping the per-VM `HOST_FLEET_VSOCK_PORT` accept task.
@@ -1040,22 +1101,29 @@ struct TrackedDaemonVm {
 /// live/warm microVM drivers, and the local Unix control socket (`fabricd.sock`).
 #[derive(Clone)]
 pub struct FabricDaemon {
-    config: DaemonConfig,
-    identity: HostIdentityAnchor,
-    host_caps: Arc<LocalHostCapabilities>,
-    cas: Arc<LocalCasStore>,
-    peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
+    pub(crate) config: DaemonConfig,
+    pub(crate) identity: HostIdentityAnchor,
+    pub(crate) host_caps: Arc<LocalHostCapabilities>,
+    pub(crate) cas: Arc<LocalCasStore>,
+    pub(crate) disk_store: Arc<DurableDiskStore>,
+    pub(crate) multipath: Arc<AsyncMutex<MultipathRouter>>,
+    pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
+    pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
+    pub(crate) ssh_proxy: SshSessionProxy,
+    ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
+    local_underlays: Vec<UnderlayAddr>,
+    pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
     ch_driver: Arc<CloudHypervisorDriver>,
     sandbox_driver: Arc<LocalSandboxVmmDriver>,
-    vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
+    pub(crate) vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
     roaming: Arc<RoamingSessionManager>,
     adopt: Arc<FabricAdoptBridge>,
-    req_seq: Arc<AtomicU64>,
+    pub(crate) req_seq: Arc<AtomicU64>,
     listen_addr: SocketAddr,
     advertise_addr: String,
-    shutdown_notify: Arc<Notify>,
+    pub(crate) shutdown_notify: Arc<Notify>,
 }
 
 impl std::fmt::Debug for FabricDaemon {
@@ -1126,12 +1194,30 @@ impl FabricDaemon {
 
         let roaming = Arc::new(RoamingSessionManager::default());
         let adopt = Arc::new(FabricAdoptBridge::default());
+        let disk_store = Arc::new(DurableDiskStore::open(&config.state_dir)?);
+        let eff_advertise = advertise_addr
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| bound_addr.to_string());
+        let local_underlays = discover_local_underlays(
+            identity.fabric_id,
+            &identity.host_id,
+            bound_addr.port(),
+            &eff_advertise,
+        );
+        let ssh_proxy = SshSessionProxy::new(identity.host_id);
 
         let daemon = Self {
             config: config.clone(),
             identity,
             host_caps: Arc::new(LocalHostCapabilities::probe()),
             cas,
+            disk_store,
+            multipath: Arc::new(AsyncMutex::new(MultipathRouter::default())),
+            dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
+            cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            ssh_proxy,
+            ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
+            local_underlays,
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -1142,9 +1228,7 @@ impl FabricDaemon {
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
             listen_addr: bound_addr,
-            advertise_addr: advertise_addr
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| bound_addr.to_string()),
+            advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(Notify::new()),
         };
 
@@ -1228,8 +1312,12 @@ impl FabricDaemon {
                 {
                     eprintln!("fabricd: bridge DNS 10.200.0.1:53 skipped: {e}");
                 }
-                if let Err(e) =
-                    crate::net::spawn_bridge_dhcp_server(&bridge, Arc::clone(&dns_shutdown)).await
+                if let Err(e) = crate::net::spawn_bridge_dhcp_server_with_leases(
+                    &bridge,
+                    Arc::clone(&dns_daemon.dhcp_leases),
+                    Arc::clone(&dns_shutdown),
+                )
+                .await
                 {
                     eprintln!("fabricd: bridge DHCP on {bridge} skipped: {e}");
                 }
@@ -1246,10 +1334,93 @@ impl FabricDaemon {
             .await;
         });
 
+        // Optional Layer 6 SSH proxy listener (enabled by default in `fabricd` via FABRIC_SSH_PROXY_LISTEN).
+        #[cfg(unix)]
+        if let Ok(raw_addr) = std::env::var("FABRIC_SSH_PROXY_LISTEN") {
+            if !raw_addr.is_empty() && raw_addr != "off" {
+                if let Ok(bind_sa) = raw_addr.parse::<SocketAddr>() {
+                    match daemon.spawn_ssh_proxy_listener(bind_sa).await {
+                        Ok(bound) => {
+                            *daemon.ssh_proxy_addr.lock().await = Some(bound);
+                        }
+                        Err(e) => eprintln!("fabricd: SSH proxy listener skipped: {e}"),
+                    }
+                }
+            }
+        }
+
+        // Background ClusterVmLease gossip, standby_shadow P3 warm sync, and T_max failover watchdog.
+        let failover_daemon = daemon.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = failover_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {
+                        failover_daemon.gossip_and_check_failover_once().await;
+                    }
+                }
+            }
+        });
+
+        // Background durable GF(256) (k=2, m=2) disk sync loop for active persistent VMs
+        // (caches `(disk_len, mtime)` to skip hashing idle disks).
+        let disk_daemon = daemon.clone();
+        tokio::spawn(async move {
+            let mut last_sig: BTreeMap<String, (u64, Option<std::time::SystemTime>)> = BTreeMap::new();
+            loop {
+                tokio::select! {
+                    () = disk_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_secs(10)) => {
+                        let names: Vec<String> = disk_daemon
+                            .vms
+                            .lock()
+                            .await
+                            .values()
+                            .filter(|v| v.info.persistent == Some(true))
+                            .filter_map(|v| v.info.vm_name.clone())
+                            .collect();
+                        for vm_name in names {
+                            let disk_path = disk_daemon
+                                .config
+                                .state_dir
+                                .join("disks")
+                                .join(format!("{vm_name}.ext4"));
+                            let Ok(meta) = fs::metadata(&disk_path) else {
+                                continue;
+                            };
+                            let sig = (meta.len(), meta.modified().ok());
+                            if last_sig.get(&vm_name) == Some(&sig) {
+                                continue;
+                            }
+                            if disk_daemon.sync_durable_disk_once(&vm_name).await.is_ok() {
+                                last_sig.insert(vm_name, sig);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let reconcile_daemon = daemon.clone();
         tokio::spawn(async move {
             let records = reconcile_daemon.load_persistent_vm_records();
+            if !records.is_empty() && !reconcile_daemon.config.bootstrap_peers.is_empty() {
+                for _ in 0..3 {
+                    reconcile_daemon.gossip_and_check_failover_once().await;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
+            }
             for rec in records {
+                if reconcile_daemon
+                    .startup_remote_lease_blocks_boot(&rec.vm_name)
+                    .await
+                {
+                    eprintln!(
+                        "fabricd: skipping local auto-reconcile for '{}'; active remote lease exists (anti-split-brain)",
+                        rec.vm_name
+                    );
+                    continue;
+                }
                 eprintln!(
                     "fabricd: auto-reconciling persistent vm '{}' (rootfs={:?})",
                     rec.vm_name, rec.rootfs_image
@@ -1290,6 +1461,11 @@ impl FabricDaemon {
         let Some(label) = crate::net::extract_fabric_node_label(name) else {
             return Vec::new();
         };
+        if let Some(vip_rec) = self.multipath.lock().await.get_vip(label).cloned() {
+            if let Ok(v4) = vip_rec.nat46_v4.parse::<std::net::Ipv4Addr>() {
+                return vec![v4.octets()];
+            }
+        }
         let target_listen = {
             let local = self.local_meta();
             if local.node_name.eq_ignore_ascii_case(label) {
@@ -1411,6 +1587,7 @@ impl FabricDaemon {
             cpu_cores: Some(self.host_caps.cpu_cores),
             mem_total_bytes: Some(self.host_caps.mem_total_bytes),
             default_rootfs: self.host_caps.default_rootfs.clone(),
+            underlays: Some(self.local_underlays.clone()),
         }
     }
 
@@ -1430,13 +1607,28 @@ impl FabricDaemon {
 
     /// Return current daemon status including clock source, hardware backend, and joined peers.
     pub async fn status(&self) -> DaemonStatusReport {
-        let peers = self
+        let peers: Vec<PeerMeta> = self
             .peers
             .lock()
             .await
             .values()
             .map(|p| p.meta.clone())
             .collect();
+        let active_underlays = {
+            let mp = self.multipath.lock().await;
+            let mut list = Vec::new();
+            for p in &peers {
+                let u = p.underlays.clone().unwrap_or_default();
+                if let Some((tier, rtt_us, addr)) = mp.active_summary(&u, &p.listen_addr) {
+                    let rtt_str = rtt_us
+                        .map(|r| format!("{r}us"))
+                        .unwrap_or_else(|| "probe".into());
+                    list.push(format!("{}:{}@{}({rtt_str})", p.node_name, tier.as_str(), addr));
+                }
+            }
+            list
+        };
+        let ssh_proxy_addr = self.ssh_proxy_addr.lock().await.map(|a| a.to_string());
         DaemonStatusReport {
             node_name: self.identity.node_name.clone(),
             host_id_hex: hex_encode(&self.identity.host_id.0),
@@ -1452,6 +1644,8 @@ impl FabricDaemon {
             listen_addr: self.advertise_addr.clone(),
             socket_path: self.config.socket_path.display().to_string(),
             peers,
+            active_underlays: Some(active_underlays),
+            ssh_proxy_addr,
         }
     }
 
@@ -1500,21 +1694,14 @@ impl FabricDaemon {
         self.cas.bump_fsync_epoch().await?;
 
         let peers_snapshot: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let mut all_digests = chunks.clone();
+        all_digests.push(manifest_digest);
         let mut replicated_peers = 0u32;
         for peer in peers_snapshot {
-            let mut peer_ok = true;
-            for ch in &chunks {
-                let raw = self.cas.get_chunk(*ch)?;
-                if self.push_chunk_to_addr(&peer.connect_addr, *ch, raw).await.is_err() {
-                    peer_ok = false;
-                    break;
-                }
-            }
-            if peer_ok
-                && self
-                    .push_chunk_to_addr(&peer.connect_addr, manifest_digest, manifest_bytes.clone())
-                    .await
-                    .is_ok()
+            if self
+                .replicate_chunks_batched_to_peer(&peer, &all_digests)
+                .await
+                .is_ok()
             {
                 replicated_peers = replicated_peers.saturating_add(1);
             }
@@ -1522,7 +1709,7 @@ impl FabricDaemon {
         Ok((manifest_digest, payload_digest, replicated_peers))
     }
 
-    async fn push_chunk_to_addr(
+    pub(crate) async fn push_chunk_to_addr(
         &self,
         addr: &str,
         digest: Digest32,
@@ -1749,29 +1936,17 @@ impl FabricDaemon {
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<PeerFrameEnvelope> {
-        let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        let matched = self
+            .peers
+            .lock()
             .await
-            .map_err(|_| {
-                FabricError::Transport(format!("connect peer {addr}: timed out after 5s"))
-            })?
-            .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
-        let _ = stream.set_nodelay(true);
-        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-        let env = sign_peer_frame(&self.identity, req_id, op, payload);
-        let raw = minicbor::to_vec(&env)
-            .map_err(|e| FabricError::InvalidState(format!("encode peer env: {e}")))?;
-        write_framed_bytes(&mut stream, &raw).await?;
-
-        let reply_raw = read_framed_bytes(&mut stream).await?;
-        let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
-            .map_err(|e| FabricError::InvalidState(format!("decode peer reply: {e}")))?;
-        verify_peer_frame(&reply)?;
-        if reply.op == PeerFrameOp::Error {
-            return Err(FabricError::Denied(
-                String::from_utf8_lossy(&reply.payload).into_owned(),
-            ));
+            .values()
+            .find(|p| p.connect_addr == addr || p.meta.listen_addr == addr)
+            .cloned();
+        if let Some(peer) = matched {
+            return self.call_peer_entry(&peer, op, payload).await;
         }
-        Ok(reply)
+        self.call_peer_addr_raw(addr, op, payload).await
     }
 
     async fn serve_peer_stream(&self, mut stream: TcpStream) -> FabricResult<()> {
@@ -1802,6 +1977,10 @@ impl FabricDaemon {
             }
             if env.op == PeerFrameOp::PeerTcpTunnel {
                 let _ = self.serve_remote_tcp_tunnel_upgrade(stream, env).await;
+                return Ok(());
+            }
+            if env.op == PeerFrameOp::VmTcpProxy {
+                let _ = self.serve_remote_vm_tcp_proxy_upgrade(stream, env).await;
                 return Ok(());
             }
             let resp_env = match self.handle_peer_envelope(env).await {
@@ -2078,9 +2257,15 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode hydrate count: {e}")))?;
                 Ok((PeerFrameOp::WorkspaceHydrateRemote, bytes))
             }
-            other => Err(FabricError::Unsupported(format!(
-                "unsupported inbound peer frame op {other:?}"
-            ))),
+            other => {
+                if let Some(res) = self.handle_m16_peer_op(other, &env.payload).await {
+                    res
+                } else {
+                    Err(FabricError::Unsupported(format!(
+                        "unsupported inbound peer frame op {other:?}"
+                    )))
+                }
+            }
         }
     }
 
@@ -2115,6 +2300,12 @@ impl FabricDaemon {
             {
                 let _ = self
                     .serve_vm_shell_upgrade(stream, &vm_id_hex, argv, cwd, tty, rows, cols)
+                    .await;
+                return Ok(());
+            }
+            if let DaemonControlReq::VmTcpProxy { vm_id_hex, port } = req {
+                let _ = self
+                    .serve_control_vm_tcp_proxy_upgrade(stream, &vm_id_hex, port)
                     .await;
                 return Ok(());
             }
@@ -2311,6 +2502,33 @@ impl FabricDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonControlReq::VmDiskSync { vm_id_hex } => {
+                let vm_name = self
+                    .vms
+                    .lock()
+                    .await
+                    .values()
+                    .find(|v| {
+                        v.info.vm_id_hex == vm_id_hex
+                            || v.info.vm_name.as_deref() == Some(vm_id_hex.as_str())
+                    })
+                    .and_then(|v| v.info.vm_name.clone())
+                    .unwrap_or_else(|| vm_id_hex.clone());
+                match self.sync_durable_disk_once(&vm_name).await {
+                    Ok((root, blocks_synced, epoch)) => DaemonControlResp::VmDiskSynced {
+                        vm_name,
+                        disk_root_hex: hex_encode(&root.0),
+                        blocks_synced,
+                        epoch,
+                    },
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonControlReq::VmTcpProxy { .. } => DaemonControlResp::Error {
+                message: "VmTcpProxy must be handled as a streaming upgrade".into(),
+            },
             DaemonControlReq::VmPing { vm_id_hex } => match self.vm_ping(&vm_id_hex).await {
                 Ok((kernel, arch, workspace_mounted)) => DaemonControlResp::VmPong {
                     vm_id_hex,
@@ -2490,6 +2708,10 @@ impl FabricDaemon {
             persistent: Some(false),
             unmodified: Some(false),
             enable_gpu: Some(false),
+            wg_vip: None,
+            standby_shadow: None,
+            durable_disk_root_hex: None,
+            guest_ip: None,
         };
         self.vms.lock().await.insert(
             vm_id_hex,
@@ -2538,6 +2760,7 @@ impl FabricDaemon {
             timeout_secs: LIVE_VZ_TIMEOUT_SECS,
             enable_net: true,
             enable_gpu: false,
+            mac_address: None,
         };
         tokio::task::spawn_blocking(move || {
             let outcome = AppleVirtualizationDriver::boot_and_collect_serial(&cfg, None)
@@ -2735,7 +2958,7 @@ impl FabricDaemon {
         Ok((Some(dst.clone()), Some(dst)))
     }
 
-    async fn resolve_local_vm_id(&self, id_or_name: &str) -> Option<String> {
+    pub(crate) async fn resolve_local_vm_id(&self, id_or_name: &str) -> Option<String> {
         let vms = self.vms.lock().await;
         if vms.contains_key(id_or_name) {
             return Some(id_or_name.to_string());
@@ -2776,7 +2999,7 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
-    async fn vsock_connect_stream(
+    pub(crate) async fn vsock_connect_stream(
         vsock_sock: &Path,
         port: u32,
     ) -> FabricResult<UnixStream> {
@@ -2844,7 +3067,7 @@ impl FabricDaemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn vm_boot_interactive(
+    pub(crate) async fn vm_boot_interactive(
         &self,
         kernel_path: String,
         initrd_path: Option<String>,
@@ -3035,6 +3258,7 @@ impl FabricDaemon {
                 timeout_secs: 86_400,
                 enable_net: true,
                 enable_gpu,
+                mac_address: Some(format_mac(derive_vm_mac(&id))),
             };
             let vsock_clone = vsock_path.clone();
             let g2h_ports: Vec<u32> = if unmodified {
@@ -3211,6 +3435,11 @@ impl FabricDaemon {
         let last_local_ws_hash = Arc::new(AsyncMutex::new(
             compute_local_ws_hash(&ws_dir).ok(),
         ));
+        let (vm_vip, _nat46) = vm_name
+            .as_deref()
+            .map(|n| derive_vm_vip(self.identity.fabric_id, n))
+            .map(|(v6, v4)| (Some(v6.to_string()), Some(v4.to_string())))
+            .unwrap_or((None, None));
         let info = DaemonVmInfo {
             vm_id_hex: vm_id_hex.clone(),
             runtime_id: rt,
@@ -3226,6 +3455,10 @@ impl FabricDaemon {
             persistent: Some(persistent),
             unmodified: Some(unmodified),
             enable_gpu: Some(enable_gpu),
+            wg_vip: vm_vip,
+            standby_shadow: None,
+            durable_disk_root_hex: None,
+            guest_ip: None,
         };
         self.vms.lock().await.insert(
             vm_id_hex.clone(),
@@ -3573,6 +3806,17 @@ impl FabricDaemon {
                 info
             })
             .collect();
+        for info in &mut all {
+            info.guest_ip = self.resolve_local_guest_ip(&info.vm_id_hex).await;
+            if let Some(ref name) = info.vm_name {
+                if let Some((lease, _)) = self.cluster_leases.lock().await.get(name) {
+                    info.wg_vip = Some(lease.wg_vip.clone());
+                    info.standby_shadow = lease.standby_shadow_node.clone();
+                    info.durable_disk_root_hex =
+                        lease.latest_disk_root.map(|d| hex_encode(&d.0));
+                }
+            }
+        }
 
         let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
         let mut refreshed = BTreeMap::new();
@@ -3747,7 +3991,7 @@ impl FabricDaemon {
     }
 
     /// Pack a local VM's `/workspace` files into replicated CAS and return its manifest.
-    pub async fn pack_local_workspace(
+    pub(crate) async fn pack_local_workspace(
         &self,
         vm_id_hex: &str,
     ) -> FabricResult<WorkspaceBundleManifest> {
@@ -3784,7 +4028,7 @@ impl FabricDaemon {
 
     /// Hydrate a `WorkspaceBundleManifest` into a local VM's `/workspace` directory via CAS
     /// with loop-free digest guards (skips identical on-disk files).
-    pub async fn hydrate_local_workspace(
+    pub(crate) async fn hydrate_local_workspace(
         &self,
         vm_id_hex: &str,
         manifest: &WorkspaceBundleManifest,
@@ -4070,8 +4314,25 @@ impl FabricDaemon {
                 }
             }
             if changed {
+                let prev_entries: BTreeMap<String, WorkspaceFileEntry> = req
+                    .workspace_manifest
+                    .as_ref()
+                    .map(|m| {
+                        m.files
+                            .iter()
+                            .map(|e| (e.rel_path.clone(), e.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut entries = Vec::with_capacity(raw_files.len());
                 for (rel_path, mode, data) in raw_files {
+                    let h = *blake3::hash(&data).as_bytes();
+                    if orig_hashes.get(&rel_path).copied() == Some((mode & 0o777, h)) {
+                        if let Some(prev) = prev_entries.get(&rel_path) {
+                            entries.push(prev.clone());
+                            continue;
+                        }
+                    }
                     if let Ok((dig, _, _)) = self.cas_put(&data).await {
                         entries.push(WorkspaceFileEntry {
                             rel_path,
@@ -5943,6 +6204,11 @@ impl FabricDaemon {
         if let Some(ref eph) = vm.ephemeral_rootfs {
             let _ = fs::remove_file(eph);
         }
+        if vm.info.persistent == Some(true) {
+            if let Some(ref vm_name) = vm.info.vm_name {
+                let _ = self.sync_durable_disk_once(vm_name).await;
+            }
+        }
         res
     }
 
@@ -6488,6 +6754,10 @@ mod tests {
                     persistent: Some(true),
                     unmodified: Some(false),
                     enable_gpu: Some(false),
+                    wg_vip: None,
+                    standby_shadow: None,
+                    durable_disk_root_hex: None,
+                    guest_ip: None,
                 },
                 live_ch: false,
                 vz_outcome: None,
@@ -6572,6 +6842,10 @@ mod tests {
                         persistent: Some(false),
                         unmodified: Some(false),
                         enable_gpu: Some(false),
+                        wg_vip: None,
+                        standby_shadow: None,
+                        durable_disk_root_hex: None,
+                        guest_ip: None,
                     },
                     live_ch: false,
                     vz_outcome: None,

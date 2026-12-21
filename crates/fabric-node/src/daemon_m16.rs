@@ -1,0 +1,1328 @@
+//! Milestone M16 daemon methods: batched/deduplicated CAS, GF(256) durable `(k, m)` VM disk
+//! sync/reconstruction, multi-path peer RPC dialing, Layer 6 `fabric-proxy` SSH proxying,
+//! `ClusterVmLease` gossip, `standby_shadow` pre-sync, and `T_max` automatic host-loss failover.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use fabric_schema::clock::BootTime;
+use fabric_schema::guest_rpc::{GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp};
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_traits::{FabricError, FabricResult};
+use minicbor::{Decode, Encode};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+use crate::daemon::{
+    FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp, read_framed_bytes,
+    sign_peer_frame, verify_peer_frame, write_framed_bytes,
+};
+use crate::durable_disk::{
+    CasChunkEntry, CasGetChunkBatchReq, CasGetChunkBatchResp, CasHasChunksReq, CasHasChunksResp,
+    CasPutChunkBatchReq, DEFAULT_PARITY_K, DEFAULT_PARITY_M, DURABLE_BLOCK_SIZE, DiskRootManifest,
+    DiskShardGetReq, DiskShardPayload, MAX_CAS_BATCH_CHUNKS, rs_decode_block, rs_encode_block,
+};
+use crate::failover::{
+    ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, elect_standby_shadow,
+    remote_lease_blocks_local_boot, should_take_over_expired_lease,
+};
+use crate::multipath::{VipMovedRecord, derive_vm_vip};
+use crate::ssh_proxy::{VmTcpProxyReq, derive_vm_mac};
+#[cfg(target_os = "macos")]
+use crate::ssh_proxy::{format_mac, parse_macos_dhcpd_lease_ip};
+
+fn is_all_zero_block(buf: &[u8]) -> bool {
+    buf.iter().all(|&b| b == 0)
+}
+
+fn hash_file_blocks(path: &std::path::Path) -> FabricResult<(u64, Vec<Digest32>)> {
+    let mut f = File::open(path)
+        .map_err(|e| FabricError::Transport(format!("open disk {}: {e}", path.display())))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| FabricError::Transport(format!("stat disk {}: {e}", path.display())))?;
+    let mut buf = vec![0u8; DURABLE_BLOCK_SIZE];
+    let mut out = Vec::new();
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| FabricError::Transport(format!("read disk {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        out.push(Digest32(*blake3::hash(&buf[..n]).as_bytes()));
+    }
+    Ok((meta.len(), out))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct ClusterLeaseSyncPayload {
+    #[n(0)]
+    pub leases: Vec<ClusterVmLease>,
+    #[n(1)]
+    pub vips: Vec<VipMovedRecord>,
+}
+
+impl FabricDaemon {
+    /// Call a peer using `MultipathRouter` ordering (`direct-thunderbolt` -> `direct-lan` -> `wan`)
+    /// with automatic RTT measurement and instant failover onto the next healthy path.
+    pub(crate) async fn call_peer_entry(
+        &self,
+        peer: &PeerEntry,
+        op: PeerFrameOp,
+        payload: Vec<u8>,
+    ) -> FabricResult<PeerFrameEnvelope> {
+        let underlays = peer.meta.underlays.clone().unwrap_or_default();
+        let candidates = {
+            let mp = self.multipath.lock().await;
+            mp.rank_candidates(&underlays, &peer.connect_addr)
+        };
+        let mut last_err = FabricError::Transport(format!(
+            "no reachable underlay for peer {}",
+            peer.meta.node_name
+        ));
+        for (_tier, addr) in candidates {
+            let t0 = BootTime::now();
+            match self.call_peer_addr_raw(&addr, op, payload.clone()).await {
+                Ok(reply) => {
+                    let rtt_us = BootTime::now().saturating_sub_ms(t0).saturating_mul(1000);
+                    self.multipath.lock().await.record_success(&addr, rtt_us);
+                    return Ok(reply);
+                }
+                Err(FabricError::Denied(msg)) => {
+                    return Err(FabricError::Denied(msg));
+                }
+                Err(e) => {
+                    self.multipath.lock().await.record_failure(&addr);
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Replicate a set of unique CAS chunks (plus manifest) to one peer using `CasHasChunks`
+    /// deduplication and batched `CasPutChunkBatch` uploads (falling back cleanly to legacy
+    /// single-chunk `CasPutChunk` if the peer does not support batch ops).
+    pub(crate) async fn replicate_chunks_batched_to_peer(
+        &self,
+        peer: &PeerEntry,
+        digests: &[Digest32],
+    ) -> FabricResult<u32> {
+        let mut unique = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &d in digests {
+            if seen.insert(d.0) {
+                unique.push(d);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(0);
+        }
+
+        let mut missing: Vec<Digest32> = Vec::new();
+        let mut batch_supported = true;
+        for chunk_ids in unique.chunks(MAX_CAS_BATCH_CHUNKS * 4) {
+            let req = CasHasChunksReq {
+                digests: chunk_ids.to_vec(),
+            };
+            let req_bytes = minicbor::to_vec(&req)
+                .map_err(|e| FabricError::InvalidState(format!("encode CasHasChunks: {e}")))?;
+            match self
+                .call_peer_entry(peer, PeerFrameOp::CasHasChunks, req_bytes)
+                .await
+            {
+                Ok(resp) => {
+                    let parsed: CasHasChunksResp = minicbor::decode(&resp.payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode CasHasChunksResp: {e}"))
+                    })?;
+                    let present: BTreeSet<[u8; 32]> =
+                        parsed.present.into_iter().map(|d| d.0).collect();
+                    for &d in chunk_ids {
+                        if !present.contains(&d.0) {
+                            missing.push(d);
+                        }
+                    }
+                }
+                Err(FabricError::Unsupported(_)) => {
+                    batch_supported = false;
+                    missing = unique.clone();
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        if batch_supported {
+            let mut uploaded = 0u32;
+            for group in missing.chunks(MAX_CAS_BATCH_CHUNKS) {
+                let mut entries = Vec::with_capacity(group.len());
+                for &d in group {
+                    let data = self.cas.get_chunk(d)?;
+                    entries.push(CasChunkEntry { digest: d, data });
+                }
+                let count = entries.len() as u32;
+                let payload = minicbor::to_vec(&CasPutChunkBatchReq { entries }).map_err(|e| {
+                    FabricError::InvalidState(format!("encode CasPutChunkBatch: {e}"))
+                })?;
+                self.call_peer_entry(peer, PeerFrameOp::CasPutChunkBatch, payload)
+                    .await?;
+                uploaded = uploaded.saturating_add(count);
+            }
+            return Ok(uploaded);
+        }
+
+        for &d in &missing {
+            let raw = self.cas.get_chunk(d)?;
+            self.push_chunk_to_addr(&peer.connect_addr, d, raw).await?;
+        }
+        Ok(missing.len() as u32)
+    }
+
+    /// Handle M16 CAS-batch, durable disk shard/root, and cluster-lease peer frames.
+    pub(crate) async fn handle_m16_peer_op(
+        &self,
+        op: PeerFrameOp,
+        payload: &[u8],
+    ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
+        match op {
+            PeerFrameOp::CasHasChunks => Some(
+                (|| {
+                    let req: CasHasChunksReq = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode CasHasChunksReq: {e}"))
+                    })?;
+                    let mut present = Vec::new();
+                    for d in req.digests {
+                        if self.cas.get_chunk(d).is_ok() {
+                            present.push(d);
+                        }
+                    }
+                    let out = minicbor::to_vec(&CasHasChunksResp { present }).map_err(|e| {
+                        FabricError::InvalidState(format!("encode CasHasChunksResp: {e}"))
+                    })?;
+                    Ok((PeerFrameOp::CasHasChunks, out))
+                })(),
+            ),
+            PeerFrameOp::CasPutChunkBatch => {
+                let res = async {
+                    let req: CasPutChunkBatchReq = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode CasPutChunkBatchReq: {e}"))
+                    })?;
+                    for entry in req.entries {
+                        if *blake3::hash(&entry.data).as_bytes() != entry.digest.0 {
+                            return Err(FabricError::Denied(
+                                "batched CAS chunk BLAKE3 mismatch".into(),
+                            ));
+                        }
+                        let _ = self.cas.put_chunk(&entry.data)?;
+                    }
+                    let _ = self.cas.bump_fsync_epoch().await?;
+                    Ok((PeerFrameOp::Ack, Vec::new()))
+                }
+                .await;
+                Some(res)
+            }
+            PeerFrameOp::CasGetChunkBatch => Some(
+                (|| {
+                    let req: CasGetChunkBatchReq = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode CasGetChunkBatchReq: {e}"))
+                    })?;
+                    let mut entries = Vec::new();
+                    for d in req.digests {
+                        if let Ok(data) = self.cas.get_chunk(d) {
+                            entries.push(CasChunkEntry { digest: d, data });
+                        }
+                    }
+                    let out = minicbor::to_vec(&CasGetChunkBatchResp { entries }).map_err(|e| {
+                        FabricError::InvalidState(format!("encode CasGetChunkBatchResp: {e}"))
+                    })?;
+                    Ok((PeerFrameOp::CasGetChunkBatch, out))
+                })(),
+            ),
+            PeerFrameOp::DurableDiskPutShard => Some(
+                (|| {
+                    let shard: DiskShardPayload = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode DiskShardPayload: {e}"))
+                    })?;
+                    self.disk_store.put_shard(&shard)?;
+                    Ok((PeerFrameOp::Ack, Vec::new()))
+                })(),
+            ),
+            PeerFrameOp::DurableDiskGetShard => Some(
+                (|| {
+                    let req: DiskShardGetReq = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode DiskShardGetReq: {e}"))
+                    })?;
+                    let shard = self.disk_store.get_shard(req.block_digest, req.shard_index)?;
+                    let out = minicbor::to_vec(&shard).map_err(|e| {
+                        FabricError::InvalidState(format!("encode DiskShardPayload: {e}"))
+                    })?;
+                    Ok((PeerFrameOp::DurableDiskGetShard, out))
+                })(),
+            ),
+            PeerFrameOp::DurableDiskCommitRoot => Some(
+                (|| {
+                    let manifest: DiskRootManifest = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode DiskRootManifest: {e}"))
+                    })?;
+                    let _ = self.disk_store.commit_root(&manifest)?;
+                    Ok((PeerFrameOp::Ack, Vec::new()))
+                })(),
+            ),
+            PeerFrameOp::DurableDiskGetRoot => Some(
+                (|| {
+                    let vm_name: String = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode DurableDiskGetRoot: {e}"))
+                    })?;
+                    let opt = self.disk_store.get_root(&vm_name)?;
+                    let out = minicbor::to_vec(&opt).map_err(|e| {
+                        FabricError::InvalidState(format!("encode Option<DiskRootManifest>: {e}"))
+                    })?;
+                    Ok((PeerFrameOp::DurableDiskGetRoot, out))
+                })(),
+            ),
+            PeerFrameOp::ClusterLeaseSync => {
+                let res = async {
+                    let incoming: ClusterLeaseSyncPayload =
+                        minicbor::decode(payload).map_err(|e| {
+                            FabricError::InvalidState(format!("decode ClusterLeaseSync: {e}"))
+                        })?;
+                    let reply = self.merge_cluster_lease_sync(incoming).await;
+                    let out = minicbor::to_vec(&reply).map_err(|e| {
+                        FabricError::InvalidState(format!("encode ClusterLeaseSync reply: {e}"))
+                    })?;
+                    Ok((PeerFrameOp::ClusterLeaseSync, out))
+                }
+                .await;
+                Some(res)
+            }
+            _ => None,
+        }
+    }
+
+    /// Encode dirty 1 MiB blocks of local `disks/<vm_name>.ext4` into GF(256) `(k=2, m=2)` shards,
+    /// distribute them across distinct cluster peers (+ local store), and quorum-commit the fenced
+    /// `DiskRootManifest`.
+    pub async fn sync_durable_disk_once(&self, vm_name: &str) -> FabricResult<(Digest32, u64, u64)> {
+        let disk_path = self.config.state_dir.join("disks").join(format!("{vm_name}.ext4"));
+        if !disk_path.is_file() {
+            return Err(FabricError::NotFound(format!(
+                "persistent disk missing for vm '{vm_name}'"
+            )));
+        }
+        let disk_path_clone = disk_path.clone();
+        let (disk_size, hashes) = tokio::task::spawn_blocking(move || hash_file_blocks(&disk_path_clone))
+            .await
+            .map_err(|e| FabricError::Transport(format!("join disk hash: {e}")))??;
+
+        let zero_full_digest = Digest32(*blake3::hash(&vec![0u8; DURABLE_BLOCK_SIZE]).as_bytes());
+        let prev = self.disk_store.get_root(vm_name)?;
+        let base_hashes: Vec<Digest32> = if prev.is_none() {
+            if let Some(ref base_str) = self.host_caps.default_rootfs {
+                let bp = std::path::PathBuf::from(base_str);
+                if bp.is_file() {
+                    tokio::task::spawn_blocking(move || hash_file_blocks(&bp).map(|(_, h)| h))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let prev_epoch = prev.as_ref().map_or(0, |m| m.epoch);
+        let prev_token = prev.as_ref().map_or(0, |m| m.fencing_token);
+        let mut dirty_indices = Vec::new();
+        for (idx, h) in hashes.iter().enumerate() {
+            if *h == zero_full_digest {
+                continue;
+            }
+            if prev.is_none() && base_hashes.get(idx) == Some(h) {
+                continue;
+            }
+            let unchanged = prev
+                .as_ref()
+                .and_then(|m| m.block_digests.get(idx))
+                .is_some_and(|old| old == h);
+            if !unchanged || (prev.is_some() && !self.disk_store.has_shard(*h, 0) && base_hashes.get(idx) != Some(h)) {
+                dirty_indices.push(idx);
+            }
+        }
+
+        if dirty_indices.is_empty() {
+            if let Some(m) = prev {
+                return Ok((m.digest()?, 0, m.epoch));
+            }
+        }
+
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let total_shards = usize::from(DEFAULT_PARITY_K) + usize::from(DEFAULT_PARITY_M);
+        let mut blocks_synced = 0u64;
+
+        for idx in dirty_indices {
+            let digest = hashes[idx];
+            let offset = (idx as u64) * (DURABLE_BLOCK_SIZE as u64);
+            let p_clone = disk_path.clone();
+            let block = tokio::task::spawn_blocking(move || -> FabricResult<Vec<u8>> {
+                let mut f = File::open(&p_clone)
+                    .map_err(|e| FabricError::Transport(format!("open disk block: {e}")))?;
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|e| FabricError::Transport(format!("seek disk block: {e}")))?;
+                let mut buf = vec![0u8; DURABLE_BLOCK_SIZE];
+                let n = f
+                    .read(&mut buf)
+                    .map_err(|e| FabricError::Transport(format!("read disk block: {e}")))?;
+                buf.truncate(n);
+                Ok(buf)
+            })
+            .await
+            .map_err(|e| FabricError::Transport(format!("join read block: {e}")))??;
+            if is_all_zero_block(&block) {
+                continue;
+            }
+
+            let orig_len = u32::try_from(block.len()).unwrap_or(u32::MAX);
+            let shards = rs_encode_block(&block, DEFAULT_PARITY_K, DEFAULT_PARITY_M)?;
+
+            // Deterministic placement across local node + distinct healthy peers.
+            let mut ring: Vec<(HostId, Option<PeerEntry>)> = vec![(self.identity.host_id, None)];
+            for p in &peers {
+                ring.push((p.meta.host_id, Some(p.clone())));
+            }
+            ring.sort_by_key(|(hid, _)| {
+                let mut h = blake3::Hasher::new();
+                h.update(&digest.0);
+                h.update(&hid.0);
+                *h.finalize().as_bytes()
+            });
+
+            for (s_idx, s_data) in shards.into_iter().enumerate().take(total_shards) {
+                let shard_payload = DiskShardPayload {
+                    block_digest: digest,
+                    shard_index: s_idx as u8,
+                    orig_len,
+                    parity_k: DEFAULT_PARITY_K,
+                    parity_m: DEFAULT_PARITY_M,
+                    data: s_data,
+                };
+                // Store locally for shard 0 AND distribute all shards across distinct ring nodes.
+                if s_idx == 0 {
+                    let _ = self.disk_store.put_shard(&shard_payload);
+                }
+                let (_, ref target_opt) = ring[s_idx % ring.len()];
+                match target_opt {
+                    None => {
+                        let _ = self.disk_store.put_shard(&shard_payload);
+                    }
+                    Some(peer) => {
+                        if let Ok(enc) = minicbor::to_vec(&shard_payload) {
+                            let _ = self
+                                .call_peer_entry(peer, PeerFrameOp::DurableDiskPutShard, enc)
+                                .await;
+                        }
+                    }
+                }
+            }
+            blocks_synced = blocks_synced.saturating_add(1);
+        }
+
+        let next_epoch = prev_epoch.max(1);
+        let next_token = prev_token.saturating_add(1);
+        let manifest = DiskRootManifest {
+            vm_name: vm_name.to_string(),
+            disk_size,
+            epoch: next_epoch,
+            fencing_token: next_token,
+            block_size: DURABLE_BLOCK_SIZE as u32,
+            parity_k: DEFAULT_PARITY_K,
+            parity_m: DEFAULT_PARITY_M,
+            block_digests: hashes,
+        };
+        let _ = self.disk_store.commit_root(&manifest)?;
+        let root_digest = manifest.digest()?;
+
+        if let Ok(enc) = minicbor::to_vec(&manifest) {
+            for peer in &peers {
+                let _ = self
+                    .call_peer_entry(peer, PeerFrameOp::DurableDiskCommitRoot, enc.clone())
+                    .await;
+            }
+        }
+        Ok((root_digest, blocks_synced, next_epoch))
+    }
+
+    /// Reconstruct local `disks/<vm_name>.ext4` from the highest-fencing-token `DiskRootManifest`
+    /// and any `k` surviving `(k, m)` shards across local + surviving cluster peers.
+    pub async fn reconstruct_durable_disk(&self, vm_name: &str) -> FabricResult<u64> {
+        let mut best: Option<DiskRootManifest> = self.disk_store.get_root(vm_name)?;
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        if let Ok(req_bytes) = minicbor::to_vec(vm_name) {
+            for peer in &peers {
+                if let Ok(resp) = self
+                    .call_peer_entry(peer, PeerFrameOp::DurableDiskGetRoot, req_bytes.clone())
+                    .await
+                {
+                    if let Ok(Some(cand)) =
+                        minicbor::decode::<Option<DiskRootManifest>>(&resp.payload)
+                    {
+                        let better = best
+                            .as_ref()
+                            .is_none_or(|b| (cand.epoch, cand.fencing_token) > (b.epoch, b.fencing_token));
+                        if better {
+                            best = Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(manifest) = best else {
+            return Ok(0);
+        };
+
+        let disks_dir = self.config.state_dir.join("disks");
+        fs::create_dir_all(&disks_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir disks: {e}")))?;
+        let dst_path = disks_dir.join(format!("{vm_name}.ext4"));
+        // Seed new failover target from identical local base rootfs image when present.
+        if !dst_path.is_file() {
+            if let Some(ref base_str) = self.host_caps.default_rootfs {
+                let bp = std::path::Path::new(base_str);
+                if bp.is_file() {
+                    let _ = fs::copy(bp, &dst_path);
+                }
+            }
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&dst_path)
+            .map_err(|e| FabricError::Transport(format!("open dst disk: {e}")))?;
+        file.set_len(manifest.disk_size)
+            .map_err(|e| FabricError::Transport(format!("set_len dst disk: {e}")))?;
+
+        let bsz = manifest.block_size as usize;
+        let k = manifest.parity_k;
+        let total = usize::from(k) + usize::from(manifest.parity_m);
+        let mut repaired = 0u64;
+        let mut read_buf = vec![0u8; bsz];
+        let zero_block = vec![0u8; bsz];
+
+        for (idx, expected) in manifest.block_digests.iter().enumerate() {
+            let offset = (idx as u64) * (bsz as u64);
+            let expected_len = (manifest.disk_size.saturating_sub(offset)).min(bsz as u64) as usize;
+            let mut local_match = false;
+            if file.seek(SeekFrom::Start(offset)).is_ok() {
+                if let Ok(n) = file.read(&mut read_buf[..expected_len]) {
+                    if n == expected_len && *blake3::hash(&read_buf[..n]).as_bytes() == expected.0 {
+                        local_match = true;
+                    }
+                }
+            }
+            if local_match {
+                continue;
+            }
+            // Fast path: all-zero block (full or short tail) requires zero shard fetches.
+            if *blake3::hash(&zero_block[..expected_len]).as_bytes() == expected.0 {
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|e| FabricError::Transport(format!("seek zero block: {e}")))?;
+                file.write_all(&zero_block[..expected_len])
+                    .map_err(|e| FabricError::Transport(format!("write zero block: {e}")))?;
+                repaired = repaired.saturating_add(1);
+                continue;
+            }
+
+            let mut avail: Vec<(u8, Vec<u8>)> = Vec::new();
+            let mut seen_idx = BTreeSet::new();
+            for s_idx in 0..total {
+                if avail.len() >= usize::from(k) {
+                    break;
+                }
+                if let Ok(sh) = self.disk_store.get_shard(*expected, s_idx as u8) {
+                    if seen_idx.insert(sh.shard_index) {
+                        avail.push((sh.shard_index, sh.data));
+                    }
+                }
+            }
+            if avail.len() < usize::from(k) {
+                for s_idx in 0..total {
+                    if avail.len() >= usize::from(k) {
+                        break;
+                    }
+                    if seen_idx.contains(&(s_idx as u8)) {
+                        continue;
+                    }
+                    let req = DiskShardGetReq {
+                        block_digest: *expected,
+                        shard_index: s_idx as u8,
+                    };
+                    let Ok(req_bytes) = minicbor::to_vec(&req) else {
+                        continue;
+                    };
+                    for peer in &peers {
+                        if let Ok(resp) = self
+                            .call_peer_entry(peer, PeerFrameOp::DurableDiskGetShard, req_bytes.clone())
+                            .await
+                        {
+                            if let Ok(sh) = minicbor::decode::<DiskShardPayload>(&resp.payload) {
+                                if seen_idx.insert(sh.shard_index) {
+                                    avail.push((sh.shard_index, sh.data));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if avail.len() < usize::from(k) {
+                return Err(FabricError::NotFound(format!(
+                    "durable disk '{vm_name}' block {idx} missing shards (have {}, need {k})",
+                    avail.len()
+                )));
+            }
+            let recovered = rs_decode_block(&avail, k, expected_len)?;
+            if *blake3::hash(&recovered).as_bytes() != expected.0 {
+                return Err(FabricError::Denied(format!(
+                    "durable disk '{vm_name}' block {idx} failed BLAKE3 verification"
+                )));
+            }
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| FabricError::Transport(format!("seek write block: {e}")))?;
+            file.write_all(&recovered)
+                .map_err(|e| FabricError::Transport(format!("write recovered block: {e}")))?;
+            repaired = repaired.saturating_add(1);
+        }
+        let _ = file.sync_all();
+        let _ = self.disk_store.commit_root(&manifest);
+        Ok(repaired)
+    }
+
+    pub(crate) async fn merge_cluster_lease_sync(
+        &self,
+        incoming: ClusterLeaseSyncPayload,
+    ) -> ClusterLeaseSyncPayload {
+        let now_ms = BootTime::now().as_millis();
+        {
+            let mut mp = self.multipath.lock().await;
+            for v in incoming.vips {
+                mp.apply_vip_moved(v);
+            }
+        }
+        {
+            let mut leases = self.cluster_leases.lock().await;
+            for cand in incoming.leases {
+                match leases.get(&cand.vm_name) {
+                    None => {
+                        leases.insert(cand.vm_name.clone(), (cand, now_ms));
+                    }
+                    Some((existing, _)) => {
+                        let incoming_key = (cand.epoch, cand.fencing_token);
+                        let existing_key = (existing.epoch, existing.fencing_token);
+                        if incoming_key > existing_key
+                            || (incoming_key == existing_key
+                                && cand.owner_host_id == existing.owner_host_id)
+                        {
+                            leases.insert(cand.vm_name.clone(), (cand, now_ms));
+                        }
+                    }
+                }
+            }
+        }
+        let out_leases: Vec<ClusterVmLease> = self
+            .cluster_leases
+            .lock()
+            .await
+            .values()
+            .map(|(l, _)| l.clone())
+            .collect();
+        let out_vips = self.multipath.lock().await.all_vips();
+        ClusterLeaseSyncPayload {
+            leases: out_leases,
+            vips: out_vips,
+        }
+    }
+
+    pub(crate) async fn refresh_local_persistent_leases(&self) {
+        let now_ms = BootTime::now().as_millis();
+        let mut all_nodes: Vec<(HostId, String, String)> = vec![(
+            self.identity.host_id,
+            self.identity.node_name.clone(),
+            std::env::consts::ARCH.to_string(),
+        )];
+        for p in self.peers.lock().await.values() {
+            all_nodes.push((p.meta.host_id, p.meta.node_name.clone(), p.meta.arch.clone()));
+        }
+
+        struct LocalPersistentVm {
+            vm_id_hex: String,
+            vm_name: String,
+            persistent: bool,
+            unmodified: bool,
+            enable_gpu: bool,
+            vcpus: u32,
+            memory_bytes: u64,
+            workspace_id: Option<String>,
+        }
+        let locals: Vec<LocalPersistentVm> = self
+            .vms
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, v)| v.info.persistent == Some(true) && v.info.vm_name.is_some())
+            .map(|(id, v)| LocalPersistentVm {
+                vm_id_hex: id.clone(),
+                vm_name: v.info.vm_name.clone().unwrap_or_default(),
+                persistent: v.info.persistent.unwrap_or(false),
+                unmodified: v.info.unmodified.unwrap_or(false),
+                enable_gpu: v.info.enable_gpu.unwrap_or(false),
+                vcpus: v.info.vcpus,
+                memory_bytes: v.info.memory_bytes,
+                workspace_id: v.info.workspace_id.clone(),
+            })
+            .collect();
+
+        for LocalPersistentVm {
+            vm_id_hex,
+            vm_name,
+            persistent,
+            unmodified,
+            enable_gpu,
+            vcpus,
+            memory_bytes: mem,
+            workspace_id: ws_id,
+        } in locals
+        {
+            let (vip, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
+            let vip_str = vip.to_string();
+            let ws_bytes = self
+                .pack_local_workspace(&vm_id_hex)
+                .await
+                .ok()
+                .and_then(|m| minicbor::to_vec(&m).ok())
+                .unwrap_or_default();
+            let disk_root = self
+                .disk_store
+                .get_root(&vm_name)
+                .ok()
+                .flatten()
+                .and_then(|m| m.digest().ok());
+
+            let (epoch, token) = {
+                let mut leases = self.cluster_leases.lock().await;
+                let prev = leases.get(&vm_name).map(|(l, _)| l.clone());
+                let (ep, tok) = match prev {
+                    Some(p) if p.owner_host_id == self.identity.host_id => {
+                        (p.epoch, p.fencing_token.saturating_add(1))
+                    }
+                    Some(p) => (p.epoch.saturating_add(1), 1),
+                    None => (1, 1),
+                };
+                let shadow = elect_standby_shadow(
+                    &vip_str,
+                    ep,
+                    self.identity.host_id,
+                    &all_nodes,
+                    std::env::consts::ARCH,
+                );
+                let lease = ClusterVmLease {
+                    vm_name: vm_name.clone(),
+                    wg_vip: vip_str.clone(),
+                    owner_host_id: self.identity.host_id,
+                    owner_node: self.identity.node_name.clone(),
+                    owner_arch: std::env::consts::ARCH.to_string(),
+                    epoch: ep,
+                    fencing_token: tok,
+                    lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
+                    standby_shadow_node: shadow.clone(),
+                    latest_disk_root: disk_root,
+                    workspace_id: ws_id.clone(),
+                    persistent,
+                    unmodified,
+                    enable_gpu,
+                    vcpus,
+                    memory_bytes: mem,
+                    active_vm_id_hex: Some(vm_id_hex.clone()),
+                    workspace_manifest_cbor: ws_bytes,
+                };
+                leases.insert(vm_name.clone(), (lease, now_ms));
+                (ep, tok)
+            };
+            let _ = token;
+            self.ssh_proxy
+                .register_vm_endpoint(&vm_name, vip, self.identity.host_id);
+            let mut mp = self.multipath.lock().await;
+            mp.apply_vip_moved(VipMovedRecord {
+                vm_name,
+                wg_vip: vip_str,
+                nat46_v4: nat46.to_string(),
+                owner_host_id: self.identity.host_id,
+                owner_node: self.identity.node_name.clone(),
+                epoch,
+            });
+        }
+    }
+
+    pub(crate) async fn gossip_and_check_failover_once(&self) {
+        self.refresh_local_persistent_leases().await;
+        let payload_obj = ClusterLeaseSyncPayload {
+            leases: self
+                .cluster_leases
+                .lock()
+                .await
+                .values()
+                .map(|(l, _)| l.clone())
+                .collect(),
+            vips: self.multipath.lock().await.all_vips(),
+        };
+        let Ok(enc) = minicbor::to_vec(&payload_obj) else {
+            return;
+        };
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let mut live_peer_ids = BTreeSet::new();
+        let mut live_peers: Vec<(HostId, String, String)> = Vec::new();
+        for peer in &peers {
+            if let Ok(resp) = self
+                .call_peer_entry(peer, PeerFrameOp::ClusterLeaseSync, enc.clone())
+                .await
+            {
+                live_peer_ids.insert(peer.meta.host_id);
+                live_peers.push((
+                    peer.meta.host_id,
+                    peer.meta.node_name.clone(),
+                    peer.meta.arch.clone(),
+                ));
+                if let Ok(reply) = minicbor::decode::<ClusterLeaseSyncPayload>(&resp.payload) {
+                    let _ = self.merge_cluster_lease_sync(reply).await;
+                }
+            }
+        }
+
+        // Proactively keep standby_shadow local disk warm (P3).
+        let now_ms = BootTime::now().as_millis();
+        let snapshot: Vec<(ClusterVmLease, u64)> = self
+            .cluster_leases
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for (lease, last_seen_ms) in snapshot {
+            if lease.owner_host_id == self.identity.host_id {
+                continue;
+            }
+            if lease.standby_shadow_node.as_deref() == Some(self.identity.node_name.as_str())
+                && live_peer_ids.contains(&lease.owner_host_id)
+            {
+                let _ = self.reconstruct_durable_disk(&lease.vm_name).await;
+            }
+            if live_peer_ids.contains(&lease.owner_host_id) {
+                continue;
+            }
+            let elapsed = now_ms.saturating_sub(last_seen_ms);
+            if should_take_over_expired_lease(
+                &lease,
+                self.identity.host_id,
+                &self.identity.node_name,
+                std::env::consts::ARCH,
+                &live_peers,
+                elapsed,
+            ) {
+                eprintln!(
+                    "fabricd: T_max expired ({elapsed}ms >= {}ms) for '{}' on {}; initiating automatic failover",
+                    lease.lease_ttl_ms, lease.vm_name, lease.owner_node
+                );
+                if let Err(e) = self.execute_automatic_failover(&lease).await {
+                    eprintln!(
+                        "fabricd: automatic failover for '{}' failed: {e}",
+                        lease.vm_name
+                    );
+                }
+            }
+        }
+    }
+
+    async fn execute_automatic_failover(&self, expired: &ClusterVmLease) -> FabricResult<()> {
+        let already_local = self
+            .vms
+            .lock()
+            .await
+            .values()
+            .any(|v| v.info.vm_name.as_deref() == Some(expired.vm_name.as_str()));
+        if already_local {
+            return Ok(());
+        }
+        let repaired = self.reconstruct_durable_disk(&expired.vm_name).await?;
+        eprintln!(
+            "fabricd: reconstructed {repaired} durable block(s) for failover vm '{}'",
+            expired.vm_name
+        );
+        let kernel = self.host_caps.default_kernel.clone().ok_or_else(|| {
+            FabricError::NotFound("no default kernel for failover boot".into())
+        })?;
+        let initrd = if expired.unmodified {
+            None
+        } else {
+            self.host_caps.default_initrd.clone()
+        };
+        let info = self
+            .vm_boot_interactive(
+                kernel,
+                initrd,
+                "quiet".to_string(),
+                expired.vcpus,
+                expired.memory_bytes,
+                None,
+                None,
+                expired.workspace_id.clone(),
+                false,
+                Some(expired.vm_name.clone()),
+                Some("auto".to_string()),
+                true,
+                expired.unmodified,
+                expired.enable_gpu,
+            )
+            .await?;
+
+        if !expired.workspace_manifest_cbor.is_empty() {
+            if let Ok(manifest) = minicbor::decode::<crate::workspace::WorkspaceBundleManifest>(
+                &expired.workspace_manifest_cbor,
+            ) {
+                let _ = self
+                    .hydrate_local_workspace(&info.vm_id_hex, &manifest)
+                    .await;
+            }
+        }
+
+        let next_epoch = expired.epoch.saturating_add(1);
+        let now_ms = BootTime::now().as_millis();
+        let (vip, nat46) = derive_vm_vip(self.identity.fabric_id, &expired.vm_name);
+        let new_lease = ClusterVmLease {
+            owner_host_id: self.identity.host_id,
+            owner_node: self.identity.node_name.clone(),
+            owner_arch: std::env::consts::ARCH.to_string(),
+            epoch: next_epoch,
+            fencing_token: 1,
+            active_vm_id_hex: Some(info.vm_id_hex.clone()),
+            ..expired.clone()
+        };
+        self.cluster_leases
+            .lock()
+            .await
+            .insert(expired.vm_name.clone(), (new_lease, now_ms));
+        self.multipath.lock().await.apply_vip_moved(VipMovedRecord {
+            vm_name: expired.vm_name.clone(),
+            wg_vip: vip.to_string(),
+            nat46_v4: nat46.to_string(),
+            owner_host_id: self.identity.host_id,
+            owner_node: self.identity.node_name.clone(),
+            epoch: next_epoch,
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn startup_remote_lease_blocks_boot(&self, vm_name: &str) -> bool {
+        let local_epoch = self
+            .cluster_leases
+            .lock()
+            .await
+            .get(vm_name)
+            .map_or(0, |(l, _)| l.epoch);
+        let leases = self.cluster_leases.lock().await;
+        if let Some((remote, _)) = leases.get(vm_name) {
+            return remote_lease_blocks_local_boot(self.identity.host_id, local_epoch, remote);
+        }
+        false
+    }
+
+    /// Resolve a local VM's guest TCP endpoint (`<guest_ip>:<port>` for Level 0 black-box guests).
+    pub(crate) async fn resolve_local_guest_ip(&self, vm_id_hex: &str) -> Option<String> {
+        let vm_id = self.vms.lock().await.get(vm_id_hex).map(|v| v.vm_id)?;
+        let mac = derive_vm_mac(&vm_id);
+        #[cfg(target_os = "linux")]
+        {
+            self.dhcp_leases
+                .lock()
+                .ok()
+                .and_then(|tbl| tbl.lookup(mac))
+                .map(|ip| ip.to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mac_str = format_mac(mac);
+            let raw = fs::read_to_string("/var/db/dhcpd_leases").ok()?;
+            parse_macos_dhcpd_lease_ip(&raw, &mac_str).map(|ip| ip.to_string())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = mac;
+            None
+        }
+    }
+
+    /// Connect a TCP stream to a local VM's `port` (trying direct `eth0` `<guest_ip>:<port>`
+    /// first for Level 0 black-box unmodified guests, falling back to `AF_VSOCK` `TcpDial`).
+    #[cfg(unix)]
+    async fn open_local_vm_tcp(&self, vm_name_or_id: &str, port: u16) -> FabricResult<TcpStreamOrUnix> {
+        let resolved_id = self
+            .resolve_local_vm_id(vm_name_or_id)
+            .await
+            .ok_or_else(|| FabricError::NotFound(format!("vm '{vm_name_or_id}' not found")))?;
+        if let Some(guest_ip) = self.resolve_local_guest_ip(&resolved_id).await {
+            let addr = format!("{guest_ip}:{port}");
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(&addr)).await
+            {
+                let _ = stream.set_nodelay(true);
+                return Ok(TcpStreamOrUnix::Tcp(stream));
+            }
+        }
+        let sock = self
+            .vms
+            .lock()
+            .await
+            .get(&resolved_id)
+            .and_then(|v| v.vsock_socket.clone())
+            .ok_or_else(|| {
+                FabricError::NotFound(format!(
+                    "vm '{vm_name_or_id}' has neither reachable guest IP nor AF_VSOCK socket"
+                ))
+            })?;
+        let mut guest = Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await?;
+        let dial_bytes = minicbor::to_vec(&GuestAgentReq::TcpDial {
+            addr: format!("127.0.0.1:{port}"),
+        })
+        .map_err(|e| FabricError::InvalidState(format!("encode TcpDial: {e}")))?;
+        write_framed_bytes(&mut guest, &dial_bytes).await?;
+        let resp_raw = read_framed_bytes(&mut guest).await?;
+        let resp: GuestAgentResp = minicbor::decode(&resp_raw)
+            .map_err(|e| FabricError::InvalidState(format!("decode TcpDial resp: {e}")))?;
+        if !matches!(resp, GuestAgentResp::StreamReady) {
+            return Err(FabricError::Transport(format!(
+                "guest TcpDial rejected port {port}: {resp:?}"
+            )));
+        }
+        Ok(TcpStreamOrUnix::Unix(guest))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn serve_remote_vm_tcp_proxy_upgrade(
+        &self,
+        mut peer_stream: TcpStream,
+        env: PeerFrameEnvelope,
+    ) -> FabricResult<()> {
+        if let Err(e) = verify_peer_frame(&env) {
+            let err = sign_peer_frame(
+                &self.identity,
+                env.request_id,
+                PeerFrameOp::Error,
+                e.to_string().into_bytes(),
+            );
+            if let Ok(b) = minicbor::to_vec(&err) {
+                let _ = write_framed_bytes(&mut peer_stream, &b).await;
+            }
+            return Ok(());
+        }
+        let req: VmTcpProxyReq = match minicbor::decode(&env.payload) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = sign_peer_frame(
+                    &self.identity,
+                    env.request_id,
+                    PeerFrameOp::Error,
+                    format!("decode VmTcpProxyReq: {e}").into_bytes(),
+                );
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                }
+                return Ok(());
+            }
+        };
+        let target = match self.open_local_vm_tcp(&req.vm_name_or_id, req.port).await {
+            Ok(t) => t,
+            Err(e) => {
+                let err = sign_peer_frame(
+                    &self.identity,
+                    env.request_id,
+                    PeerFrameOp::Error,
+                    e.to_string().into_bytes(),
+                );
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                }
+                return Ok(());
+            }
+        };
+        let ack = sign_peer_frame(&self.identity, env.request_id, PeerFrameOp::Ack, Vec::new());
+        let ack_bytes = minicbor::to_vec(&ack)
+            .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
+        write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
+        bridge_tcp_and_target(peer_stream, target).await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn serve_control_vm_tcp_proxy_upgrade(
+        &self,
+        mut cli: UnixStream,
+        vm_name_or_id: &str,
+        port: u16,
+    ) -> FabricResult<()> {
+        let mut sid = [0u8; 16];
+        let h = blake3::hash(format!("{vm_name_or_id}:{port}:{}", self.req_seq.fetch_add(1, Ordering::Relaxed)).as_bytes());
+        sid.copy_from_slice(&h.as_bytes()[..16]);
+
+        match self.open_proxy_backend_with_retry(vm_name_or_id, port, sid).await {
+            Ok(target) => {
+                let ok_b = minicbor::to_vec(&crate::daemon::DaemonControlResp::StreamReady)
+                    .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
+                write_framed_bytes(&mut cli, &ok_b).await?;
+                bridge_unix_and_target(cli, target).await;
+                Ok(())
+            }
+            Err(e) => {
+                let err_b = minicbor::to_vec(&crate::daemon::DaemonControlResp::Error {
+                    message: e.to_string(),
+                })
+                .map_err(|err| FabricError::InvalidState(format!("encode Error: {err}")))?;
+                write_framed_bytes(&mut cli, &err_b).await?;
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn open_proxy_backend_with_retry(
+        &self,
+        vm_name_or_id: &str,
+        port: u16,
+        stream_id: [u8; 16],
+    ) -> FabricResult<TcpStreamOrUnix> {
+        let mut last_err = FabricError::NotFound(format!("vm '{vm_name_or_id}' unreachable"));
+        for _attempt in 0..8 {
+            if let Ok(t) = self.open_local_vm_tcp(vm_name_or_id, port).await {
+                return Ok(t);
+            }
+            // Resolve current owner via VIP-Moved / fleet list and dial over multi-path.
+            let target_peer = {
+                let vip_owner = self
+                    .multipath
+                    .lock()
+                    .await
+                    .get_vip(vm_name_or_id)
+                    .map(|v| v.owner_host_id);
+                if let Some(hid) = vip_owner {
+                    self.peers.lock().await.get(&hid).cloned()
+                } else {
+                    None
+                }
+            };
+            let peers_to_try = if let Some(p) = target_peer {
+                vec![p]
+            } else {
+                self.peers.lock().await.values().cloned().collect()
+            };
+            let req = VmTcpProxyReq {
+                vm_name_or_id: vm_name_or_id.to_string(),
+                port,
+                stream_id,
+            };
+            let req_bytes = minicbor::to_vec(&req)
+                .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
+            for peer in peers_to_try {
+                let underlays = peer.meta.underlays.clone().unwrap_or_default();
+                let cands = {
+                    self.multipath
+                        .lock()
+                        .await
+                        .rank_candidates(&underlays, &peer.connect_addr)
+                };
+                for (_tier, addr) in cands {
+                    let Ok(Ok(mut s)) =
+                        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
+                            .await
+                    else {
+                        self.multipath.lock().await.record_failure(&addr);
+                        continue;
+                    };
+                    let _ = s.set_nodelay(true);
+                    let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                    let env = sign_peer_frame(
+                        &self.identity,
+                        req_id,
+                        PeerFrameOp::VmTcpProxy,
+                        req_bytes.clone(),
+                    );
+                    let Ok(raw) = minicbor::to_vec(&env) else {
+                        continue;
+                    };
+                    if write_framed_bytes(&mut s, &raw).await.is_err() {
+                        continue;
+                    }
+                    let Ok(reply_raw) = read_framed_bytes(&mut s).await else {
+                        continue;
+                    };
+                    let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
+                        continue;
+                    };
+                    if verify_peer_frame(&reply).is_ok() && reply.op == PeerFrameOp::Ack {
+                        return Ok(TcpStreamOrUnix::Tcp(s));
+                    }
+                    if reply.op == PeerFrameOp::Error {
+                        last_err = FabricError::Transport(
+                            String::from_utf8_lossy(&reply.payload).into_owned(),
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+        Err(last_err)
+    }
+
+    /// Spawn the local Layer 6 SSH proxy TCP listener forwarding incoming SSH to `default`.
+    #[cfg(unix)]
+    pub(crate) async fn spawn_ssh_proxy_listener(&self, bind_addr: SocketAddr) -> FabricResult<SocketAddr> {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|e| FabricError::Transport(format!("bind ssh proxy {bind_addr}: {e}")))?;
+        let local = listener
+            .local_addr()
+            .map_err(|e| FabricError::Transport(format!("ssh proxy local_addr: {e}")))?;
+        let daemon = self.clone();
+        let default_vm = std::env::var("FABRIC_SSH_PROXY_VM").unwrap_or_else(|_| "default".into());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = daemon.shutdown_notify.notified() => break,
+                    res = listener.accept() => {
+                        let Ok((client, _)) = res else { break; };
+                        let _ = client.set_nodelay(true);
+                        let d = daemon.clone();
+                        let vm = default_vm.clone();
+                        tokio::spawn(async move {
+                            let mut sid = [0u8; 16];
+                            let seq = d.req_seq.fetch_add(1, Ordering::Relaxed);
+                            let h = blake3::hash(format!("ssh:{vm}:{seq}").as_bytes());
+                            sid.copy_from_slice(&h.as_bytes()[..16]);
+                            if let Ok(target) = d.open_proxy_backend_with_retry(&vm, 22, sid).await {
+                                bridge_tcp_and_target(client, target).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Ok(local)
+    }
+
+    /// Helper performing raw single-address peer RPC (used by `MultipathRouter` candidate loop).
+    pub(crate) async fn call_peer_addr_raw(
+        &self,
+        addr: &str,
+        op: PeerFrameOp,
+        payload: Vec<u8>,
+    ) -> FabricResult<PeerFrameEnvelope> {
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                FabricError::Transport(format!("connect peer {addr}: timed out after 5s"))
+            })?
+            .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
+        let _ = stream.set_nodelay(true);
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let env = sign_peer_frame(&self.identity, req_id, op, payload);
+        let raw = minicbor::to_vec(&env)
+            .map_err(|e| FabricError::InvalidState(format!("encode peer env: {e}")))?;
+        write_framed_bytes(&mut stream, &raw).await?;
+
+        let reply_raw = read_framed_bytes(&mut stream).await?;
+        let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
+            .map_err(|e| FabricError::InvalidState(format!("decode peer reply: {e}")))?;
+        verify_peer_frame(&reply)?;
+        if reply.op == PeerFrameOp::Error {
+            return Err(FabricError::Denied(
+                String::from_utf8_lossy(&reply.payload).into_owned(),
+            ));
+        }
+        Ok(reply)
+    }
+}
+
+#[cfg(unix)]
+enum TcpStreamOrUnix {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+#[cfg(unix)]
+async fn bridge_tcp_and_target(a: TcpStream, b: TcpStreamOrUnix) {
+    let (mut ar, mut aw) = a.into_split();
+    match b {
+        TcpStreamOrUnix::Tcp(tb) => {
+            let (mut br, mut bw) = tb.into_split();
+            let t1 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut ar, &mut bw).await;
+                let _ = bw.shutdown().await;
+            });
+            let _ = tokio::io::copy(&mut br, &mut aw).await;
+            let _ = aw.shutdown().await;
+            let _ = t1.await;
+        }
+        TcpStreamOrUnix::Unix(ub) => {
+            let (mut br, mut bw) = ub.into_split();
+            let t1 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut ar, &mut bw).await;
+                let _ = bw.shutdown().await;
+            });
+            let _ = tokio::io::copy(&mut br, &mut aw).await;
+            let _ = aw.shutdown().await;
+            let _ = t1.await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn bridge_unix_and_target(a: UnixStream, b: TcpStreamOrUnix) {
+    let (mut ar, mut aw) = a.into_split();
+    match b {
+        TcpStreamOrUnix::Tcp(tb) => {
+            let (mut br, mut bw) = tb.into_split();
+            let t1 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut ar, &mut bw).await;
+                let _ = bw.shutdown().await;
+            });
+            let _ = tokio::io::copy(&mut br, &mut aw).await;
+            let _ = aw.shutdown().await;
+            let _ = t1.await;
+        }
+        TcpStreamOrUnix::Unix(ub) => {
+            let (mut br, mut bw) = ub.into_split();
+            let t1 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut ar, &mut bw).await;
+                let _ = bw.shutdown().await;
+            });
+            let _ = tokio::io::copy(&mut br, &mut aw).await;
+            let _ = aw.shutdown().await;
+            let _ = t1.await;
+        }
+    }
+}

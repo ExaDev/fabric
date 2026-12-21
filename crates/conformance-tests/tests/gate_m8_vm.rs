@@ -243,6 +243,7 @@ async fn gate_m8_live_macos_vz_and_hvf() {
                 timeout_secs: 45,
                 enable_net: false,
                 enable_gpu: false,
+                mac_address: None,
             },
             None,
         )

@@ -591,6 +591,7 @@ dependencies = [
  "fabric-adopt",
  "fabric-checkpoint",
  "fabric-macos-ffi",
+ "fabric-proxy",
  "fabric-sched",
  "fabric-schema",
  "fabric-traits",

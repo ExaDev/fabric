@@ -209,6 +209,17 @@ enum SubCmd {
         #[command(subcommand)]
         action: VmSubCmd,
     },
+    /// Open an SSH connection to a persistent VM through Layer 6 fabric-proxy (works from any peer).
+    Ssh {
+        #[arg(default_value = "default")]
+        vm: String,
+        #[arg(long, default_value = "root")]
+        user: String,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Manage Tier A StackRelease DAGs (up, upgrade, rollback, fork, diff, import-oci).
     Stack {
         #[command(subcommand)]
@@ -280,6 +291,18 @@ enum VmSubCmd {
         vm_id: String,
         #[arg(long)]
         to: String,
+    },
+    /// Force a GF(256) (k, m) durable erasure-coded disk sync for a persistent VM.
+    DiskSync {
+        #[arg(default_value = "default")]
+        vm_id: String,
+    },
+    /// Bridge stdin/stdout over Layer 6 fabric-proxy to a VM TCP port (OpenSSH ProxyCommand).
+    ProxyStdio {
+        #[arg(default_value = "default")]
+        vm_id: String,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
     },
     /// Execute a command inside a running interactive microVM over AF_VSOCK.
     Exec {
@@ -898,8 +921,19 @@ async fn dispatch_daemon_or_probe(
                                 )
                             })
                             .collect();
+                        let underlay_part = s
+                            .active_underlays
+                            .as_ref()
+                            .filter(|u| !u.is_empty())
+                            .map(|u| format!(" underlays=[{}]", u.join(", ")))
+                            .unwrap_or_default();
+                        let ssh_part = s
+                            .ssh_proxy_addr
+                            .as_deref()
+                            .map(|a| format!(" ssh_proxy={a}"))
+                            .unwrap_or_default();
                         Ok(format!(
-                            "node={} host_id={} os={}/{} clock={:?} persisted_gen={} fsync_epoch={} peers=[{}]",
+                            "node={} host_id={} os={}/{} clock={:?} persisted_gen={} fsync_epoch={} peers=[{}]{underlay_part}{ssh_part}",
                             s.node_name,
                             &s.host_id_hex[..16],
                             s.os,
@@ -913,6 +947,40 @@ async fn dispatch_daemon_or_probe(
                 }
                 DaemonControlResp::Error { message } => Err(message),
                 other => Err(format!("unexpected daemon status response: {other:?}")),
+            }
+        }
+        SubCmd::Ssh {
+            vm,
+            user,
+            port,
+            args,
+        } => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let proxy_cmd = format!(
+                "{} --socket {} vm proxy-stdio {} --port {}",
+                exe.display(),
+                socket_path.display(),
+                vm,
+                port
+            );
+            let mut cmd = std::process::Command::new("ssh");
+            cmd.args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "LogLevel=ERROR",
+                "-o",
+                &format!("ProxyCommand={proxy_cmd}"),
+                &format!("{user}@{vm}.fabric.internal"),
+            ]);
+            cmd.args(&args);
+            let status = cmd.status().map_err(|e| format!("spawn ssh: {e}"))?;
+            if status.success() {
+                Ok(String::new())
+            } else {
+                Err(format!("ssh exited with status {}", status.code().unwrap_or(1)))
             }
         }
         SubCmd::Join { addr } => {
@@ -1133,6 +1201,79 @@ async fn dispatch_daemon_or_probe(
                     other => Err(format!("unexpected vm boot response: {other:?}")),
                 }
             }
+            VmSubCmd::DiskSync { vm_id } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmDiskSync { vm_id_hex: vm_id },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmDiskSynced {
+                        vm_name,
+                        disk_root_hex,
+                        blocks_synced,
+                        epoch,
+                    } => {
+                        if json {
+                            Ok(serde_json::json!({
+                                "vm_name": vm_name,
+                                "disk_root_hex": disk_root_hex,
+                                "blocks_synced": blocks_synced,
+                                "epoch": epoch,
+                            })
+                            .to_string())
+                        } else {
+                            Ok(format!(
+                                "vm disk-sync {vm_name} epoch={epoch} blocks={blocks_synced} root={disk_root_hex}"
+                            ))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm disk-sync response: {other:?}")),
+                }
+            }
+            VmSubCmd::ProxyStdio { vm_id, port } => {
+                #[cfg(unix)]
+                {
+                    let mut sock = tokio::net::UnixStream::connect(socket_path)
+                        .await
+                        .map_err(|e| format!("connect {}: {e}", socket_path.display()))?;
+                    write_cbor_frame(
+                        &mut sock,
+                        &DaemonControlReq::VmTcpProxy {
+                            vm_id_hex: vm_id,
+                            port,
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    let resp: DaemonControlResp =
+                        read_cbor_frame(&mut sock).await.map_err(|e| e.to_string())?;
+                    match resp {
+                        DaemonControlResp::StreamReady => {}
+                        DaemonControlResp::Error { message } => return Err(message),
+                        other => return Err(format!("unexpected proxy response: {other:?}")),
+                    }
+                    use tokio::io::AsyncWriteExt;
+                    let (mut sr, mut sw) = sock.into_split();
+                    let mut stdin = tokio::io::stdin();
+                    let mut stdout = tokio::io::stdout();
+                    let up = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut stdin, &mut sw).await;
+                        let _ = sw.shutdown().await;
+                    });
+                    let _ = tokio::io::copy(&mut sr, &mut stdout).await;
+                    let _ = stdout.flush().await;
+                    up.abort();
+                    Ok(String::new())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (vm_id, port);
+                    Err("proxy-stdio requires Unix domain sockets".into())
+                }
+            }
             VmSubCmd::Migrate { vm_id, to } => {
                 let resp = send_daemon_request(
                     socket_path,
@@ -1342,8 +1483,23 @@ async fn dispatch_daemon_or_probe(
                                 } else {
                                     ""
                                 };
+                                let vip_part = v
+                                    .wg_vip
+                                    .as_deref()
+                                    .map(|x| format!(" vip={x}"))
+                                    .unwrap_or_default();
+                                let shadow_part = v
+                                    .standby_shadow
+                                    .as_deref()
+                                    .map(|x| format!(" shadow={x}"))
+                                    .unwrap_or_default();
+                                let ip_part = v
+                                    .guest_ip
+                                    .as_deref()
+                                    .map(|x| format!(" ip={x}"))
+                                    .unwrap_or_default();
                                 lines.push(format!(
-                                    "  {}{name_part}{persist_part} owner={} runtime={} state={} vcpus={} mem_bytes={}",
+                                    "  {}{name_part}{persist_part} owner={} runtime={} state={} vcpus={} mem_bytes={}{ip_part}{vip_part}{shadow_part}",
                                     v.vm_id_hex,
                                     v.owner_node.as_deref().unwrap_or("local"),
                                     v.runtime_id,
@@ -1431,6 +1587,7 @@ async fn dispatch(
             | SubCmd::CasGet { .. }
             | SubCmd::RemoteExec { .. }
             | SubCmd::Vm { .. }
+            | SubCmd::Ssh { .. }
     ) {
         return dispatch_daemon_or_probe(state_dir, socket_path, cmd, json).await;
     }
@@ -2076,6 +2233,7 @@ async fn dispatch(
         | SubCmd::CasPut { .. }
         | SubCmd::CasGet { .. }
         | SubCmd::RemoteExec { .. }
-        | SubCmd::Vm { .. } => unreachable!("handled above"),
+        | SubCmd::Vm { .. }
+        | SubCmd::Ssh { .. } => unreachable!("handled above"),
     }
 }

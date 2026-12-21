@@ -6,13 +6,18 @@
 
 pub mod bundle;
 pub mod daemon;
+mod daemon_m16;
+pub mod durable_disk;
+pub mod failover;
 pub mod hw_identity;
 pub mod macos_pkg;
+pub mod multipath;
 pub mod net;
 pub mod packaging;
 pub mod plugin_supervisor;
 pub mod roaming;
 pub mod service_units;
+pub mod ssh_proxy;
 pub mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -256,6 +256,11 @@ impl DhcpLeaseTable {
         }
         None
     }
+
+    /// Look up an already-leased IPv4 address for a guest MAC.
+    pub fn lookup(&self, mac: [u8; 6]) -> Option<Ipv4Addr> {
+        self.leases.get(&mac).copied()
+    }
 }
 
 /// Handle one raw DHCPv4 packet and return `(response_bytes, broadcast_dest_port_68)` if the
@@ -339,6 +344,21 @@ pub async fn spawn_bridge_dhcp_server(
     bridge_name: &str,
     shutdown: Arc<Notify>,
 ) -> std::io::Result<()> {
+    spawn_bridge_dhcp_server_with_leases(
+        bridge_name,
+        Arc::new(Mutex::new(DhcpLeaseTable::default())),
+        shutdown,
+    )
+    .await
+}
+
+/// Spawn a bridge-scoped DHCPv4 server sharing `leases` with `fabricd` for Level-0 guest IP lookup.
+#[cfg(target_os = "linux")]
+pub async fn spawn_bridge_dhcp_server_with_leases(
+    bridge_name: &str,
+    leases: Arc<Mutex<DhcpLeaseTable>>,
+    shutdown: Arc<Notify>,
+) -> std::io::Result<()> {
     if !std::path::Path::new("/sys/class/net").join(bridge_name).exists() {
         return Ok(());
     }
@@ -355,7 +375,6 @@ pub async fn spawn_bridge_dhcp_server(
     sock2.bind(&bind_addr.into())?;
     let std_sock: std::net::UdpSocket = sock2.into();
     let sock = UdpSocket::from_std(std_sock)?;
-    let leases = Arc::new(Mutex::new(DhcpLeaseTable::default()));
     tokio::spawn(async move {
         let mut buf = [0u8; 1500];
         let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 68);
@@ -381,6 +400,15 @@ pub async fn spawn_bridge_dhcp_server(
 #[cfg(not(target_os = "linux"))]
 pub async fn spawn_bridge_dhcp_server(
     _bridge_name: &str,
+    _shutdown: Arc<Notify>,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn spawn_bridge_dhcp_server_with_leases(
+    _bridge_name: &str,
+    _leases: Arc<std::sync::Mutex<DhcpLeaseTable>>,
     _shutdown: Arc<Notify>,
 ) -> std::io::Result<()> {
     Ok(())
