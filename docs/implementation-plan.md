@@ -1,6 +1,6 @@
 # Fabric: Implementation Plan — Three-Tier Decentralized Execution Fabric
 
-> **Architecture Baseline:** [architecture.md](./architecture.md) (baseline sha256: `236822e8b31796eb4d2a59fa83cc0e188aa77065efb43e30e923041891a303d9`)
+> **Architecture Baseline:** [architecture.md](./architecture.md) (baseline sha256: `585aa9c131630fd84f8201611da1bb60a9af7d86518e86d6b42534a4bd9fc937`)
 
 **Table of Contents:** [1. Engineering Strategy & Prerequisites](#1-engineering-strategy-platform-prerequisites--non-phased-build-model) · [2. Repository Topology & Parallel Build DAG](#2-ecosystem-repository-topology--dependency-ordered-parallel-build-dag) · [3. Track 0: Frozen Contracts & Wire Specs](#3-track-0--frozen-contracts-compiled-schema--wire-specifications) · [4. Parallel Workstreams (W1–W9)](#4-parallel-implementation-workstreams-w1w9) · [5. Integration Gates & Chaos Verification](#5-integration-bring-up-gates-i1i6-quantitative-benchmarks--chaos-verification-matrix) · [6. High-Risk Engineering Spikes](#6-high-risk-engineering-spikes--mitigation-plan) · [7. Delivery Status (M0–M6) & Live Fleet Bring-Up (M7–M13)](#7-delivery-status-m0m6-verified--live-fleet-bring-up-roadmap-m7m13-linux--macos)
 
@@ -335,7 +335,7 @@ Unlike sequential or partial-feature delivery, **Integration Gates `I1–I6`** a
 
 ## 6. High-Risk Engineering Spikes & Mitigation Plan
 
-Execute these eleven short, isolated kernel, hypervisor, and hardware prototype spikes in parallel across Track 0, `W1–W9`, and `M7–M13` (`B1–B7`) to retire OS/firmware surprises before full integration:
+Execute these fourteen short, isolated kernel, hypervisor, and hardware prototype spikes in parallel across Track 0, `W1–W9`, `M7–M13` (`B1–B7`), and `M19–M21` to retire OS/firmware surprises before full integration:
 
 | Risk Spike | Target Subsystems | Concrete Technical Risk | Early Verification Experiment & Mitigation Fallback |
 |---|---|---|---|
@@ -350,6 +350,9 @@ Execute these eleven short, isolated kernel, hypervisor, and hardware prototype 
 | **9. `devlease` Synthetic `/sys`/`udev` + Hot-Plug, Display, & Pointer-`ioctl`** | `W5` (`devlease`) | Apps probing `/sys/class` before `openat()`, renaming `/dev/*`, hot-plugging `remoteable`/sliced devices (`arbiter_epoch` failover), CVM scanout leaks, or nested-pointer `ioctl`s | Build `libudev`/compute-API/USB/`virtio-gpu` 2D/SW (CVM SW/`VKMS` DTLS/SRTP)/`waypipe` + **`/run/fabric/pressure.sock`** hot-add/drain harness validating synthetic `/sys`, `udev` `add`/`remove`, `topology_changed(arbiter_epoch, seq, grace_ttl_ms)`/`topology_ack(arbiter_epoch, seq)` (0 un-acked FD yank), FD stubs, & VFIO fallback before `I4`. |
 | **10. Pure-Rust `xtask` Cross-Language Binding Emission (`UniFFI`, `cbindgen`, `wasm-bindgen`)** | `W1`, `Track 0` (`wire-mesh`, `fabric-traits`) | API/ABI skew across `npm`, `PyPI`, `SwiftPM`, `Maven`, `Go`, and `C` generated strictly in CI without checked-in `.udl`/`.ts`/`.h` | Build automated CI matrix compiling all 6 emitted targets against `conformance/*.json` round-trips + rejecting any non-Rust source file committed to git. |
 | **11. Native macOS Host Dataplane (`objc2` `core.vz`/`core.hvf`, `utun`, FSKit, & `IOKit`)** | `M7–M13` (`fabric`, `overwire`, `linkd`, `cascade`) | Swift/Obj-C FFI ban, `Virtualization`/`Hypervisor`/FSKit entitlements, Darwin `utun` vs Linux `ip6tnl`, `bridge*` Thunderbolt flaps, FSKit (`>= 15.4`) vs File Provider (`14`), lid-sleep `CLOCK_MONOTONIC_RAW` skew, & APFS `F_FULLFSYNC` | Validate pure-Rust `objc2` (`core.vz` + Rosetta 2, `core.hvf` direct-ELF), userspace WG/`utun` interop with Linux `ip6tnl`, `F_FULLFSYNC` WAL, `CLOCK_MONOTONIC_RAW` across lid sleep, FSKit/FSEvents coherence, & `IOKit` Metal/MLX preemption in `S11`/`M7–M10`. |
+| **12. Rootfs-Matched Warm Peer MicroVMs, Headroom Right-Sizing, & Expanded GPU Remoting (`S12`)** | `M19` (`fabric`, `remexec`, `devlease`) | Mounting active VM's live Layer 2 rootfs/overlay inside peer microVMs without stale OS package views; safe headroom sizing across failover peers; CUDA Runtime/Driver + Metal shader coverage | Validate `apt`-installed binary execution inside a peer microVM seeing the parent VM's live `/usr`/`/etc`/`/workspace`, dynamic vCPU/RAM/swap ceiling clamped to eligible failover peer headroom, and expanded CUDA Driver/Runtime + Metal compute RPC dispatch. |
+| **13. `core.kvm` Live Pre-Copy Migration & 1-to-1 Active/Shadow COLO Failover (`S13`)** | `M20` (`fabric`, `overwire`, `wire-mesh`) | Dirty-rate convergence on `core.kvm` pre-copy; bounded `5–20 ms` outbound I/O buffering & TCP/disk consistency on 1-to-1 Active/Shadow crash cutover (vs. $N$-way DSM $N$-SPOF) | Run live pre-copy RAM migration over direct underlay with `VIP-Moved`/`STREAM_RESUME`, then verify abrupt active-host daemon loss promotes the single shadow peer with zero reboot (`RTO < 1 s`, `RPO = 0`, live PID and SSH session intact). |
+| **14. Unified Pure-Rust `rust-vmm` (`kvm` + `hvf`) VMM, GICv3/Timer/Feature Parity, & Level 0 Paging (`S14`)** | `M21` (`fabric-vmm`, `fabric-macos-ffi`, `fabric-linux-ffi`) | Architectural GICv3 translation (`hv_gic_*` ↔ `KVM_DEV_TYPE_ARM_VGIC_V3`), heterogeneous `CNTFRQ_EL0` (`24 MHz` Apple Silicon ↔ `1 GHz` ARMv9 Linux, `41.67×` warp), `ID_AA64*` masking (`SIGILL` on migrate), `HV_IPA_GRANULE_4KB` vs `16 KiB` `hv_vm_protect` split, & Level 0 `userfaultfd`/`hv_vm_protect` paging | Boot shared virtual motherboard (FDT, GICv3, PL011, PSCI 1.1, `arm,armv7-timer-mem`, 5 in-process virtio devices) on Linux KVM + macOS HVF; verify masked `ID_AA64*` + cmdline guards, zero time-warp across `24 MHz`↔`1 GHz`, `16 KiB`↔`4 KiB` dirty-chunk round-trips, and live cross-OS migration + shadow failover on Level 2 and Level 0 black-box guests. |
 
 ---
 
@@ -462,5 +465,79 @@ Every deliverable across all `9` repositories is bound into a contiguous `M0 -> 
 | **`M13-1`** | **`M13 (B7)`** | `ExaDev/fabric` | `Linux HW` | Live `/dev/sev-guest`, `/dev/tdx_guest`, Arm CCA, GPU SPDM, offline PCCS/CRL, `ublk` AEAD swap, `SW`/`VKMS` DTLS/SRTP, attested OTLP mTLS, & signed A/B OS (`/dev/tpmrm0`) | `M9-3`, `M10-3`, `M11-3`, `M12-4` | `M13-3` |
 | **`M13-2`** | **`M13 (B7)`** | `ExaDev/fabric` | `macOS` | Signed/notarized `.pkg`, Homebrew cask, `launchd` service (`com.apple.security.virtualization` & FSKit entitlements), & optional M3+ nested-KVM appliance bundle | `M12-4` | `M13-3` |
 | **`M13-3`** | **`M13 (B7)`** | `ExaDev/fabric`, `ExaDev/wire-mesh` | `Linux + macOS` | **Gate `M13 (B7)`:** Real-hardware mixed-OS chaos (`macos-arm64` + `linux-x86_64` + `linux-arm64`, **`Seam 17`** + all `18` Chaos Scenarios + `§3.1/§5` SLAs) & close `ExaDev/fabric#1` | `M13-1`, `M13-2` | `ExaDev/fabric#1` *(Close)* |
+
+### 7.5 Verified Zero-SPOF / Zero-Siloing Baseline (`M14`–`M18`) & Staged Unified VMM / Live Mobility Roadmap (`M19`–`M21`)
+
+Milestones **`M14`–`M18`** are closed and live-verified across a heterogeneous multi-node fleet (`ExaDev/fabric` `main` `69e98d1`): durable `(k=2, m=2)` Reed-Solomon `CasLeaseStore` storage, multipath direct-LAN/Thunderbolt/WAN networking, `fabric-proxy` `STREAM_RESUME` SSH, Level 0 `--unmodified` boot and automatic `T_max` host-loss failover, persistent raw binary `AF_VSOCK` `SwapStream` remote overflow memory with cgroup2 `memory.high` headroom and async peer RAM replication, RAM-staged `LD_PRELOAD` depth-1 offload + foreign-ISA `x86_64` execution + async `pipefs` cut-through, compiled `sockbridge` `aya-ebpf` guest cgroup programs (`BpfLsmSocketBind`, `-EADDRINUSE`), `seccomp_unotify(2)` `/dev/*` traps (`poll(POLLIN | POLLHUP)` clean exit, supervised root-cgroup `sshd`), real remote CUDA PTX compute execution, and real Apple Metal MSL compute dispatch.
+
+The next staged roadmap (`M19` -> `M20` -> `M21`) closes the remaining fleet-transparency gaps on today's stack first, proves live pre-copy migration and 1-to-1 Active/Shadow crash survival on `core.kvm` second, and replaces external `cloud-hypervisor` and `core.vz` default paths with Fabric's unified pure-Rust `rust-vmm` (`kvm` + macOS `hvf`) microVM VMM third (retaining `core.vz` and QEMU as optional Tier B plugins):
+
+```mermaid
+flowchart TD
+    subgraph M19["M19: Fleet-Wide Transparency on Current Stack"]
+        M19_1["M19-1: Rootfs-Matched Warm Peer MicroVMs"]
+        M19_2["M19-2: Headroom-Aware VM Right-Sizing"]
+        M19_3["M19-3: Expanded CUDA & Metal GPU Remoting"]
+        M19_4["M19-4: Gate M19 Multi-Node Verification"]
+        M19_1 --> M19_4
+        M19_2 --> M19_4
+        M19_3 --> M19_4
+    end
+
+    subgraph M20["M20: core.kvm Live Pre-Copy & 1-to-1 Active/Shadow"]
+        M20_1["M20-1: core.kvm Live Pre-Copy RAM Migration"]
+        M20_2["M20-2: 1-to-1 Active/Shadow Micro-Checkpointing"]
+        M20_3["M20-3: Zero-Reboot Shadow Crash Failover"]
+        M20_4["M20-4: Gate M20 core.kvm Live Mobility"]
+        M20_1 --> M20_2
+        M20_2 --> M20_3
+        M20_1 --> M20_4
+        M20_2 --> M20_4
+        M20_3 --> M20_4
+    end
+
+    subgraph M21["M21: Unified Pure-Rust VMM (rust-vmm: kvm + hvf)"]
+        M21_1["M21-1: Shared Virtual Motherboard + In-Process Virtio"]
+        M21_2["M21-2: ARM64 ID_AA64 Masking, Timer, & 16K/4K Translation"]
+        M21_3["M21-3: Level 0 Host-Level Remote RAM Paging"]
+        M21_4["M21-4: Cross-OS Pre-Copy RAM Migration"]
+        M21_5["M21-5: Cross-OS 1-to-1 Active/Shadow Failover"]
+        M21_6["M21-6: Gate M21 E2E, Privacy Audit, & Closeout"]
+        M21_1 --> M21_2
+        M21_1 --> M21_3
+        M21_2 --> M21_3
+        M21_2 --> M21_4
+        M21_4 --> M21_5
+        M21_3 --> M21_6
+        M21_4 --> M21_6
+        M21_5 --> M21_6
+    end
+
+    M19_4 --> M20_1
+    M19_4 --> M21_6
+    M20_4 --> M21_1
+    M20_4 --> M21_6
+    M20_1 --> M21_4
+    M20_3 --> M21_5
+```
+
+#### Table C — Staged Unified VMM, Live Mobility, & Fleet Transparency Milestones (`M19`–`M21`, `14` Planned Interlinked Issues)
+
+| Planned ID | Milestone | Target Repo(s) | Platform | Deliverable & Verification Gate | Blocked By | Blocks |
+|---|---|---|---|---|---|---|
+| **`M19-1`** | **`M19`** | `ExaDev/fabric`, `ExaDev/remexec` | `Linux + macOS` | Rootfs-matched warm peer microVMs for `remexec` mounting the session's live Layer 2 rootfs/overlay so installed OS packages (`/usr`, `/etc`, shared libs), `/workspace`, loopback, and GPUs match the active VM transparently (alongside transparent `x86_64` execution) | `—` | `M19-4` |
+| **`M19-2`** | **`M19`** | `ExaDev/fabric` | `Linux + macOS` | Dynamic headroom-aware default VM right-sizing (vCPU, local RAM, and remote swap ceilings bounded safely across all eligible failover peers) | `—` | `M19-4` |
+| **`M19-3`** | **`M19`** | `ExaDev/fabric`, `ExaDev/devlease` | `Linux + macOS` | Expanded transparent CUDA Driver/Runtime API remoting (beyond minimal vector-add PTX) and seamless Linux-to-Apple-Metal compute dispatch | `—` | `M19-4` |
+| **`M19-4`** | **`M19`** | `ExaDev/fabric` | `Linux + macOS` | **Gate `M19`:** Live multi-node verification (rootfs-matched OS-package offload across peers, right-sized VM failover fit, expanded CUDA + Metal compute) | `M19-1`, `M19-2`, `M19-3` | `M20-1`, `M21-6` |
+| **`M20-1`** | **`M20`** | `ExaDev/fabric`, `ExaDev/overwire` | `Linux (core.kvm)` | `core.kvm` live pre-copy RAM migration protocol (`checkpoint_dag` + dirty-page bitmap streaming over direct underlay/WireGuard + `VIP-Moved`/`STREAM_RESUME` zero-drop SSH continuity) | `M19-4` | `M20-2`, `M20-4`, `M21-4` |
+| **`M20-2`** | **`M20`** | `ExaDev/fabric` | `Linux (core.kvm)` | 1-to-1 Active/Shadow continuous micro-checkpointing (COLO/Remus-style bounded `5–20 ms` outbound I/O buffering + shadow RAM mirror) on `core.kvm` | `M20-1` | `M20-3`, `M20-4` |
+| **`M20-3`** | **`M20`** | `ExaDev/fabric` | `Linux (core.kvm)` | Automated shadow crash-failover cutover preserving live in-memory processes and SSH sessions without cold reboot | `M20-2` | `M20-4`, `M21-5` |
+| **`M20-4`** | **`M20`** | `ExaDev/fabric` | `Linux (core.kvm)` | **Gate `M20`:** Live `core.kvm` pre-copy migration and zero-reboot 1-to-1 shadow crash-survival verification | `M20-1`, `M20-2`, `M20-3` | `M21-1`, `M21-6` |
+| **`M21-1`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 + macOS ARM64` | Core shared pure-Rust virtual motherboard (`core.vmm` on `rust-vmm`: direct Linux boot + FDT, GICv3 / macOS `hv_gic`, PL011, PSCI 1.1, timer, 5 in-process virtio devices `blk`/`net`/`vsock`/`fs-pmem`/`rng` wired to `CasLeaseStore`/mesh/`SwapStream`; keeps `core.vz`/QEMU as Tier B plugins) | `M20-4` | `M21-2`, `M21-3` |
+| **`M21-2`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 + macOS ARM64` | Cross-silicon ARM64 `ID_AA64*` CPU feature baseline masking (`hv_vcpu_set_sys_reg`/`KVM_SET_ONE_REG` + cmdline guards), canonical `24 MHz` `arm,armv7-timer-mem` virtual timer, and `HV_IPA_GRANULE_4KB` (`>= 26.0`) / `16 KiB` `hv_vm_protect` <-> `4 KiB` dirty-page chunk translation | `M21-1` | `M21-3`, `M21-4` |
+| **`M21-3`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 + macOS ARM64` | Host-level remote RAM paging (`userfaultfd` on KVM / `hv_vm_protect` on HVF) supporting Level 0 black-box unmodified guests without a guest agent | `M21-1`, `M21-2` | `M21-6` |
+| **`M21-4`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 <-> macOS ARM64` | Live cross-OS (`macOS ARM64 <-> Linux ARM64`) pre-copy RAM migration across unified `core.vmm` `kvm` + `hvf` backends preserving live processes and SSH (Level 2 and Level 0 black-box guests) | `M21-2`, `M20-1` | `M21-5`, `M21-6` |
+| **`M21-5`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 <-> macOS ARM64` | Live cross-OS 1-to-1 Active/Shadow continuous micro-checkpointing and zero-reboot crash failover across macOS and Linux ARM64 hosts | `M21-4`, `M20-3` | `M21-6` |
+| **`M21-6`** | **`M21`** | `ExaDev/fabric` | `Linux + macOS` | **Gate `M21`:** End-to-end live multi-node verification (`M19`–`M21` incl. cross-OS Level 0 & Level 2 live mobility and shadow survival), automated zero-fleet-mention privacy audit, & Epic closeout | `M19-4`, `M20-4`, `M21-3`, `M21-4`, `M21-5` | `Epic` *(Close)* |
 
 
