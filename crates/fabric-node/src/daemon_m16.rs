@@ -362,7 +362,7 @@ impl FabricDaemon {
                 .as_ref()
                 .and_then(|m| m.block_digests.get(idx))
                 .is_some_and(|old| old == h);
-            if !unchanged || (prev.is_some() && !self.disk_store.has_shard(*h, 0) && base_hashes.get(idx) != Some(h)) {
+            if !unchanged {
                 dirty_indices.push(idx);
             }
         }
@@ -501,6 +501,16 @@ impl FabricDaemon {
         fs::create_dir_all(&disks_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir disks: {e}")))?;
         let dst_path = disks_dir.join(format!("{vm_name}.ext4"));
+        if let Ok(Some(local_m)) = self.disk_store.get_root(vm_name) {
+            if (local_m.epoch, local_m.fencing_token) == (manifest.epoch, manifest.fencing_token)
+                && dst_path.is_file()
+                && dst_path
+                    .metadata()
+                    .is_ok_and(|md| md.len() == manifest.disk_size)
+            {
+                return Ok(0);
+            }
+        }
         // Seed new failover target from identical local base rootfs image when present.
         if !dst_path.is_file() {
             if let Some(ref base_str) = self.host_caps.default_rootfs {
