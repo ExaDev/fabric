@@ -496,18 +496,23 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
         } else {
             &["-D", "-e"]
         };
-        if let Ok(child) = std::process::Command::new("/usr/sbin/sshd")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            let _ = fs::write(
-                "/sys/fs/cgroup/fabric-workloads/cgroup.procs",
-                format!("{}\n", child.id()),
-            );
-        }
+        let sshd_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        std::thread::spawn(move || loop {
+            if let Ok(mut child) = std::process::Command::new("/usr/sbin/sshd")
+                .args(&sshd_args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let _ = fs::write(
+                    format!("/proc/{}/oom_score_adj", child.id()),
+                    "-500",
+                );
+                let _ = child.wait();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        });
     }
     Ok(())
 }

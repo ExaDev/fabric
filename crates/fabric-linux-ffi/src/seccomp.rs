@@ -239,6 +239,27 @@ mod linux_seccomp {
             std::thread::spawn(move || {
                 let raw = notify_fd.as_raw_fd();
                 loop {
+                    let mut pfd = libc::pollfd {
+                        fd: raw,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to one valid `pollfd` for the live `seccomp_unotify` descriptor.
+                    let prc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                    if prc < 0 {
+                        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                        && (pfd.revents & libc::POLLIN) == 0
+                    {
+                        break;
+                    }
+                    if (pfd.revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
                     let mut req = SeccompNotif::default();
                     // SAFETY: `raw` is a live `seccomp_unotify` fd; `req` matches `struct seccomp_notif`.
                     let rc = unsafe { libc::ioctl(raw, SECCOMP_IOCTL_NOTIF_RECV, &mut req) };
