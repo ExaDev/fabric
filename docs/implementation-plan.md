@@ -1,6 +1,6 @@
 # Fabric: Implementation Plan — Three-Tier Decentralized Execution Fabric
 
-> **Architecture Baseline:** [architecture.md](./architecture.md) (baseline sha256: `7b47aeb0cee408c8f5fdd670641bdfe2851e8ad2aab0b7aeb86afd15ed47cc1b`)
+> **Architecture Baseline:** [architecture.md](./architecture.md) (baseline sha256: `19acd157ba799c72dc401e0c489c2031d441a856064d1800cbd09a4f6e0f3e9a`)
 
 **Table of Contents:** [1. Engineering Strategy & Prerequisites](#1-engineering-strategy-platform-prerequisites--non-phased-build-model) · [2. Repository Topology & Parallel Build DAG](#2-ecosystem-repository-topology--dependency-ordered-parallel-build-dag) · [3. Track 0: Frozen Contracts & Wire Specs](#3-track-0--frozen-contracts-compiled-schema--wire-specifications) · [4. Parallel Workstreams (W1–W9)](#4-parallel-implementation-workstreams-w1w9) · [5. Integration Gates & Chaos Verification](#5-integration-bring-up-gates-i1i6-quantitative-benchmarks--chaos-verification-matrix) · [6. High-Risk Engineering Spikes](#6-high-risk-engineering-spikes--mitigation-plan) · [7. Delivery Status (M0–M6) & Live Fleet Bring-Up (M7–M13)](#7-delivery-status-m0m6-verified--live-fleet-bring-up-roadmap-m7m13-linux--macos)
 
