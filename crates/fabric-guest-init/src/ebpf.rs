@@ -81,7 +81,7 @@ mod linux_ebpf {
                     .try_into()
                     .map_err(|e| format!("cast {}: {e}", $name))?;
                 prog.load().map_err(|e| format!("load {}: {e}", $name))?;
-                prog.attach(&cg_file, CgroupAttachMode::AllowOverride)
+                prog.attach(&cg_file, CgroupAttachMode::Single)
                     .map_err(|e| format!("attach {}: {e}", $name))?;
                 attached.push($name.to_string());
             }};
