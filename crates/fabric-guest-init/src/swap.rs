@@ -28,74 +28,141 @@ pub fn split_swap_range(offset: u64, len: usize, chunk_size: usize) -> Vec<(u64,
 mod linux_swap {
     use super::*;
     use std::fs::{self, OpenOptions};
-    use std::io::{self, Seek, SeekFrom, Write};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
     use std::path::Path;
     use std::process::Command;
     use std::time::Duration;
 
     use fabric_linux_ffi::nbd::{NBD_BLOCK_SIZE, NbdBackend, attach_nbd_device, build_swap_v1_header};
-    use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
+    use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, HOST_FLEET_VSOCK_PORT};
 
-    use crate::seams::send_fleet_rpc;
+    use crate::agent::{read_frame, write_frame};
 
-    struct VsockSwapBackend;
+    const SWAP_OP_READ: u8 = 0;
+    const SWAP_OP_WRITE: u8 = 1;
+    const SWAP_OP_DISCARD: u8 = 2;
 
-    impl NbdBackend for VsockSwapBackend {
-        fn read(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-            let mut out = vec![0u8; len];
-            for (chunk_off, buf_pos, take) in split_swap_range(offset, len, REMOTE_SWAP_CHUNK_BYTES) {
-                let req = GuestFleetReq::SwapRead {
-                    offset: chunk_off,
-                    len: u32::try_from(take).unwrap_or(u32::MAX),
-                };
-                match send_fleet_rpc(&req, None)? {
-                    GuestFleetResp::SwapData(data) => {
-                        let copy_len = data.len().min(take);
-                        out[buf_pos..buf_pos + copy_len].copy_from_slice(&data[..copy_len]);
+    struct VsockSwapBackend {
+        stream: Option<vsock::VsockStream>,
+    }
+
+    impl VsockSwapBackend {
+        const fn new() -> Self {
+            Self { stream: None }
+        }
+
+        fn ensure_stream(&mut self) -> io::Result<&mut vsock::VsockStream> {
+            if self.stream.is_none() {
+                let mut s = vsock::VsockStream::connect_with_cid_port(
+                    vsock::VMADDR_CID_HOST,
+                    HOST_FLEET_VSOCK_PORT,
+                )?;
+                write_frame(&mut s, &GuestFleetReq::SwapStream)?;
+                match read_frame::<_, GuestFleetResp>(&mut s)? {
+                    GuestFleetResp::StreamReady => {
+                        self.stream = Some(s);
                     }
                     GuestFleetResp::Error { message } => {
-                        return Err(io::Error::other(format!("SwapRead: {message}")));
+                        return Err(io::Error::other(format!("SwapStream rejected: {message}")));
                     }
                     other => {
-                        return Err(io::Error::other(format!("SwapRead unexpected: {other:?}")));
+                        return Err(io::Error::other(format!("SwapStream unexpected: {other:?}")));
                     }
                 }
+            }
+            self.stream
+                .as_mut()
+                .ok_or_else(|| io::Error::other("swap stream unavailable"))
+        }
+
+        fn send_hdr(
+            stream: &mut vsock::VsockStream,
+            op: u8,
+            offset: u64,
+            len: usize,
+        ) -> io::Result<()> {
+            let mut hdr = [0u8; 13];
+            hdr[0] = op;
+            hdr[1..9].copy_from_slice(&offset.to_le_bytes());
+            hdr[9..13].copy_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
+            stream.write_all(&hdr)
+        }
+
+        fn recv_hdr(stream: &mut vsock::VsockStream) -> io::Result<(u8, usize)> {
+            let mut rhdr = [0u8; 5];
+            stream.read_exact(&mut rhdr)?;
+            let status = rhdr[0];
+            let rlen = u32::from_le_bytes([rhdr[1], rhdr[2], rhdr[3], rhdr[4]]) as usize;
+            Ok((status, rlen))
+        }
+
+        fn read_once(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            let s = self.ensure_stream()?;
+            Self::send_hdr(s, SWAP_OP_READ, offset, len)?;
+            s.flush()?;
+            let (status, rlen) = Self::recv_hdr(s)?;
+            if status != 0 {
+                return Err(io::Error::other("SwapStream read error"));
+            }
+            let mut out = vec![0u8; rlen];
+            if rlen > 0 {
+                s.read_exact(&mut out)?;
             }
             Ok(out)
         }
 
-        fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-            for (chunk_off, buf_pos, take) in
-                split_swap_range(offset, data.len(), REMOTE_SWAP_CHUNK_BYTES)
-            {
-                let req = GuestFleetReq::SwapWrite {
-                    offset: chunk_off,
-                    data: data[buf_pos..buf_pos + take].to_vec(),
-                };
-                match send_fleet_rpc(&req, None)? {
-                    GuestFleetResp::SwapAck => {}
-                    GuestFleetResp::Error { message } => {
-                        return Err(io::Error::other(format!("SwapWrite: {message}")));
-                    }
-                    other => {
-                        return Err(io::Error::other(format!("SwapWrite unexpected: {other:?}")));
-                    }
-                }
+        fn write_once(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            let s = self.ensure_stream()?;
+            Self::send_hdr(s, SWAP_OP_WRITE, offset, data.len())?;
+            s.write_all(data)?;
+            s.flush()?;
+            let (status, _rlen) = Self::recv_hdr(s)?;
+            if status != 0 {
+                return Err(io::Error::other("SwapStream write error"));
             }
             Ok(())
         }
 
-        fn trim(&mut self, offset: u64, len: usize) -> io::Result<()> {
-            let req = GuestFleetReq::SwapDiscard {
-                offset,
-                len: u32::try_from(len).unwrap_or(u32::MAX),
-            };
-            match send_fleet_rpc(&req, None)? {
-                GuestFleetResp::SwapAck => Ok(()),
-                GuestFleetResp::Error { message } => {
-                    Err(io::Error::other(format!("SwapDiscard: {message}")))
+        fn trim_once(&mut self, offset: u64, len: usize) -> io::Result<()> {
+            let s = self.ensure_stream()?;
+            Self::send_hdr(s, SWAP_OP_DISCARD, offset, len)?;
+            s.flush()?;
+            let (status, _rlen) = Self::recv_hdr(s)?;
+            if status != 0 {
+                return Err(io::Error::other("SwapStream discard error"));
+            }
+            Ok(())
+        }
+    }
+
+    impl NbdBackend for VsockSwapBackend {
+        fn read(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            match self.read_once(offset, len) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    self.stream = None;
+                    self.read_once(offset, len)
                 }
-                other => Err(io::Error::other(format!("SwapDiscard unexpected: {other:?}"))),
+            }
+        }
+
+        fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            match self.write_once(offset, data) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    self.stream = None;
+                    self.write_once(offset, data)
+                }
+            }
+        }
+
+        fn trim(&mut self, offset: u64, len: usize) -> io::Result<()> {
+            match self.trim_once(offset, len) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    self.stream = None;
+                    self.trim_once(offset, len)
+                }
             }
         }
     }
@@ -139,7 +206,7 @@ mod linux_swap {
                 REMOTE_SWAP_DEVICE,
                 REMOTE_SWAP_SIZE_BYTES,
                 NBD_BLOCK_SIZE,
-                VsockSwapBackend,
+                VsockSwapBackend::new(),
             ) {
                 write_status(false, 0, &format!("attach_nbd_device failed: {e}"));
                 return;

@@ -5734,7 +5734,8 @@ impl FabricDaemon {
             | GuestFleetReq::SwapDiscard { .. }
             | GuestFleetReq::PipeExec { .. }
             | GuestFleetReq::FleetUdpExchange { .. }
-            | GuestFleetReq::FleetUnixConnect { .. }) => {
+            | GuestFleetReq::FleetUnixConnect { .. }
+            | GuestFleetReq::SwapStream) => {
                 let _ = self.handle_m17_guest_req(other, &mut stream).await?;
             }
             other @ (GuestFleetReq::CudaRpc { .. } | GuestFleetReq::MetalCompute { .. }) => {

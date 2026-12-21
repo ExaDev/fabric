@@ -158,6 +158,7 @@ mod linux_impl {
         // Userspace NBD server loop.
         std::thread::spawn(move || {
             let mut hdr = [0u8; 28];
+            let mut write_buf = Vec::new();
             loop {
                 if server_sock.read_exact(&mut hdr).is_err() {
                     break;
@@ -190,11 +191,11 @@ mod linux_impl {
                         }
                     },
                     NBD_CMD_WRITE => {
-                        let mut data = vec![0u8; n];
-                        if server_sock.read_exact(&mut data).is_err() {
+                        write_buf.resize(n, 0);
+                        if server_sock.read_exact(&mut write_buf[..n]).is_err() {
                             break;
                         }
-                        let err = match backend.write(offset, &data) {
+                        let err = match backend.write(offset, &write_buf[..n]) {
                             Ok(()) => 0,
                             Err(_) => libc::EIO as u32,
                         };

@@ -366,6 +366,8 @@ pub enum GuestFleetReq {
         #[n(3)]
         input_b_bits: Vec<u32>,
     },
+    #[n(16)]
+    SwapStream,
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.

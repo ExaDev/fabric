@@ -359,6 +359,28 @@ fn load_guest_modules_and_mount_workspace(_workspace_tag: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn configure_workload_cgroup_memory_headroom() {
+    let _ = fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+memory");
+    let _ = fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+pids");
+    let mem_total_kib = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|txt| {
+            txt.lines().find_map(|line| {
+                line.strip_prefix("MemTotal:")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|num| num.parse::<u64>().ok())
+            })
+        })
+        .unwrap_or(512 * 1024);
+    let mem_total_bytes = mem_total_kib.saturating_mul(1024);
+    let high_bytes = (mem_total_bytes.saturating_mul(75) / 100).max(128 * 1024 * 1024);
+    let _ = fs::write(
+        "/sys/fs/cgroup/fabric-workloads/memory.high",
+        high_bytes.to_string(),
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result<()> {
     use rustix::mount::{MountFlags, mount, mount_bind};
 
@@ -454,6 +476,7 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
         let _ = mount(src, dst, fstype, MountFlags::empty(), None);
     }
     let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
+    configure_workload_cgroup_memory_headroom();
 
     // Launch stock openssh-server using a RAM-only sshd_config that enables fail-open LD_PRELOAD
     // depth-1 offloading without touching /etc/ssh/sshd_config on the persistent rootfs disk.
@@ -624,6 +647,7 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
                     let _ = mount(src, dst, fstype, MountFlags::empty(), None);
                 }
                 let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
+                configure_workload_cgroup_memory_headroom();
             }
             crate::seams::register_foreign_binfmt_misc();
             crate::seams::spawn_guest_dns_proxy();
