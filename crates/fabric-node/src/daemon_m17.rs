@@ -114,12 +114,8 @@ impl FabricDaemon {
     pub(crate) async fn maintain_warm_pool_once(&self) {
         let mem_free = crate::workspace::probe_mem_free_bytes();
         let psi_mem = crate::workspace::probe_psi_some_avg10_bp("/proc/pressure/memory");
-        let target = if should_collapse_warm_pool(mem_free, self.host_caps.mem_total_bytes, psi_mem)
-        {
-            0
-        } else {
-            self.warm_pool_size
-        };
+        let collapse = should_collapse_warm_pool(mem_free, self.host_caps.mem_total_bytes, psi_mem);
+        let target = if collapse { 0 } else { self.warm_pool_size };
         let mut slots = self.warm_slots.lock().await;
         if slots.len() > target {
             slots.truncate(target);
@@ -127,6 +123,10 @@ impl FabricDaemon {
         while slots.len() < target {
             let idx = slots.len();
             slots.push(format!("warm-{}-{}", self.identity.node_name, idx));
+        }
+        drop(slots);
+        if collapse {
+            self.collapse_warm_peer_vms().await;
         }
     }
 

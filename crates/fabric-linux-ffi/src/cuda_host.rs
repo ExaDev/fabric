@@ -34,6 +34,10 @@ pub enum HostCudaOp {
         shared_mem_bytes: u32,
         args: Vec<HostCudaArg>,
     },
+    MemGetInfo,
+    MemcpyDtoD { dst_ptr: u64, src_ptr: u64, size: u64 },
+    MemsetD8 { dev_ptr: u64, value: u8, count: u64 },
+    MemsetD32 { dev_ptr: u64, value: u32, count: u64 },
 }
 
 /// Result returned from the dedicated host CUDA context thread.
@@ -45,6 +49,7 @@ pub enum HostCudaReply {
     Data(Vec<u8>),
     Handle(u64),
     CudaErr(i32),
+    MemInfo { free: u64, total: u64 },
 }
 
 #[cfg(target_os = "linux")]
@@ -72,8 +77,12 @@ mod linux_cuda {
         cu_ctx_synchronize: unsafe extern "C" fn() -> CuResult,
         cu_mem_alloc_v2: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
         cu_mem_free_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
+        cu_mem_get_info_v2: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
         cu_memcpy_htod_v2: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
         cu_memcpy_dtoh_v2: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
+        cu_memcpy_dtod_v2: unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize) -> CuResult,
+        cu_memset_d8_v2: unsafe extern "C" fn(CuDevicePtr, u8, usize) -> CuResult,
+        cu_memset_d32_v2: unsafe extern "C" fn(CuDevicePtr, u32, usize) -> CuResult,
         cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult,
         cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
         cu_module_get_function:
@@ -133,8 +142,12 @@ mod linux_cuda {
                     cu_ctx_synchronize: sym(lib, c"cuCtxSynchronize")?,
                     cu_mem_alloc_v2: sym(lib, c"cuMemAlloc_v2")?,
                     cu_mem_free_v2: sym(lib, c"cuMemFree_v2")?,
+                    cu_mem_get_info_v2: sym(lib, c"cuMemGetInfo_v2")?,
                     cu_memcpy_htod_v2: sym(lib, c"cuMemcpyHtoD_v2")?,
                     cu_memcpy_dtoh_v2: sym(lib, c"cuMemcpyDtoH_v2")?,
+                    cu_memcpy_dtod_v2: sym(lib, c"cuMemcpyDtoD_v2")?,
+                    cu_memset_d8_v2: sym(lib, c"cuMemsetD8_v2")?,
+                    cu_memset_d32_v2: sym(lib, c"cuMemsetD32_v2")?,
                     cu_module_load_data: sym(lib, c"cuModuleLoadData")?,
                     cu_module_unload: sym(lib, c"cuModuleUnload")?,
                     cu_module_get_function: sym(lib, c"cuModuleGetFunction")?,
@@ -321,6 +334,55 @@ mod linux_cuda {
                                         ptrs.as_mut_ptr(),
                                         std::ptr::null_mut(),
                                     );
+                                    Ok(if rc == 0 {
+                                        HostCudaReply::Ok
+                                    } else {
+                                        HostCudaReply::CudaErr(rc)
+                                    })
+                                }
+                                HostCudaOp::MemGetInfo => {
+                                    let mut free: usize = 0;
+                                    let mut total: usize = 0;
+                                    let rc = (api.cu_mem_get_info_v2)(&mut free, &mut total);
+                                    Ok(if rc == 0 {
+                                        HostCudaReply::MemInfo {
+                                            free: free as u64,
+                                            total: total as u64,
+                                        }
+                                    } else {
+                                        HostCudaReply::CudaErr(rc)
+                                    })
+                                }
+                                HostCudaOp::MemcpyDtoD {
+                                    dst_ptr,
+                                    src_ptr,
+                                    size,
+                                } => {
+                                    let rc = (api.cu_memcpy_dtod_v2)(dst_ptr, src_ptr, size as usize);
+                                    Ok(if rc == 0 {
+                                        HostCudaReply::Ok
+                                    } else {
+                                        HostCudaReply::CudaErr(rc)
+                                    })
+                                }
+                                HostCudaOp::MemsetD8 {
+                                    dev_ptr,
+                                    value,
+                                    count,
+                                } => {
+                                    let rc = (api.cu_memset_d8_v2)(dev_ptr, value, count as usize);
+                                    Ok(if rc == 0 {
+                                        HostCudaReply::Ok
+                                    } else {
+                                        HostCudaReply::CudaErr(rc)
+                                    })
+                                }
+                                HostCudaOp::MemsetD32 {
+                                    dev_ptr,
+                                    value,
+                                    count,
+                                } => {
+                                    let rc = (api.cu_memset_d32_v2)(dev_ptr, value, count as usize);
                                     Ok(if rc == 0 {
                                         HostCudaReply::Ok
                                     } else {

@@ -3,7 +3,7 @@
 //! - Real remote Apple Metal compute shader execution (`PeerFrameOp::GpuMetalCompute` -> `objc2-metal`)
 
 use fabric_schema::guest_rpc::{
-    CudaKernelArg, CudaRpcOp, CudaRpcReply, GuestFleetReq, GuestFleetResp,
+    CudaKernelArg, CudaRpcOp, CudaRpcReply, GuestFleetReq, GuestFleetResp, RawBuffer,
 };
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
@@ -36,6 +36,34 @@ pub(crate) struct MetalComputeResp {
     pub device_name: String,
     #[n(2)]
     pub output_bits: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct MetalComputeMultiReq {
+    #[n(0)]
+    pub msl_source: String,
+    #[n(1)]
+    pub fn_name: String,
+    #[n(2)]
+    pub input_buffers: Vec<RawBuffer>,
+    #[n(3)]
+    pub output_buffer_lens: Vec<u32>,
+    #[n(4)]
+    pub grid_dim: [u32; 3],
+    #[n(5)]
+    pub threadgroup_dim: [u32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct MetalComputeMultiResp {
+    #[n(0)]
+    pub executed_on_node: String,
+    #[n(1)]
+    pub device_name: String,
+    #[n(2)]
+    pub outputs: Vec<RawBuffer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -84,6 +112,34 @@ fn to_host_cuda_op(op: CudaRpcOp) -> fabric_linux_ffi::cuda_host::HostCudaOp {
                 })
                 .collect(),
         },
+        CudaRpcOp::MemGetInfo => HostCudaOp::MemGetInfo,
+        CudaRpcOp::MemcpyDtoD {
+            dst_ptr,
+            src_ptr,
+            size,
+        } => HostCudaOp::MemcpyDtoD {
+            dst_ptr,
+            src_ptr,
+            size,
+        },
+        CudaRpcOp::MemsetD8 {
+            dev_ptr,
+            value,
+            count,
+        } => HostCudaOp::MemsetD8 {
+            dev_ptr,
+            value,
+            count,
+        },
+        CudaRpcOp::MemsetD32 {
+            dev_ptr,
+            value,
+            count,
+        } => HostCudaOp::MemsetD32 {
+            dev_ptr,
+            value,
+            count,
+        },
     }
 }
 
@@ -97,6 +153,7 @@ fn from_host_cuda_reply(reply: fabric_linux_ffi::cuda_host::HostCudaReply) -> Cu
         HostCudaReply::Data(data) => CudaRpcReply::Data(data),
         HostCudaReply::Handle(h) => CudaRpcReply::Handle(h),
         HostCudaReply::CudaErr(code) => CudaRpcReply::CudaErr(code),
+        HostCudaReply::MemInfo { free, total } => CudaRpcReply::MemInfo { free, total },
     }
 }
 
@@ -161,6 +218,58 @@ impl FabricDaemon {
         }
     }
 
+    async fn execute_local_metal_compute_multi(
+        &self,
+        req: MetalComputeMultiReq,
+    ) -> FabricResult<MetalComputeMultiResp> {
+        #[cfg(target_os = "macos")]
+        {
+            let node_name = self.identity.node_name.clone();
+            let _preempt = devlease::probe_apple_owner_preempt();
+            let (device_name, outputs) = tokio::task::spawn_blocking(move || {
+                let inputs: Vec<Vec<u8>> = req.input_buffers.into_iter().map(|b| b.data).collect();
+                let out_lens: Vec<usize> = req
+                    .output_buffer_lens
+                    .into_iter()
+                    .map(|l| l as usize)
+                    .collect();
+                let grid = [
+                    req.grid_dim[0] as usize,
+                    req.grid_dim[1] as usize,
+                    req.grid_dim[2] as usize,
+                ];
+                let tg = [
+                    req.threadgroup_dim[0] as usize,
+                    req.threadgroup_dim[1] as usize,
+                    req.threadgroup_dim[2] as usize,
+                ];
+                fabric_macos_ffi::metal_compute::run_metal_compute_multi(
+                    &req.msl_source,
+                    &req.fn_name,
+                    &inputs,
+                    &out_lens,
+                    grid,
+                    tg,
+                )
+            })
+            .await
+            .map_err(|e| FabricError::Transport(format!("metal multi worker join: {e}")))?
+            .map_err(FabricError::Transport)?;
+            Ok(MetalComputeMultiResp {
+                executed_on_node: node_name,
+                device_name,
+                outputs: outputs.into_iter().map(|data| RawBuffer { data }).collect(),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = req;
+            Err(FabricError::Unsupported(
+                "local Apple Metal compute requires macOS host".into(),
+            ))
+        }
+    }
+
     async fn find_runtime_peer(&self, runtime_id: &str) -> Option<PeerEntry> {
         let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
         peers.into_iter().find(|entry| {
@@ -205,6 +314,20 @@ impl FabricDaemon {
                         FabricError::InvalidState(format!("encode MetalComputeResp: {e}"))
                     })?;
                     Ok((PeerFrameOp::GpuMetalCompute, enc))
+                }
+                .await;
+                Some(res)
+            }
+            PeerFrameOp::GpuMetalComputeMulti => {
+                let res = async {
+                    let req: MetalComputeMultiReq = minicbor::decode(payload).map_err(|e| {
+                        FabricError::InvalidState(format!("decode MetalComputeMultiReq: {e}"))
+                    })?;
+                    let out = self.execute_local_metal_compute_multi(req).await?;
+                    let enc = minicbor::to_vec(&out).map_err(|e| {
+                        FabricError::InvalidState(format!("encode MetalComputeMultiResp: {e}"))
+                    })?;
+                    Ok((PeerFrameOp::GpuMetalComputeMulti, enc))
                 }
                 .await;
                 Some(res)
@@ -307,6 +430,110 @@ impl FabricDaemon {
                             },
                             Err(e) => GuestFleetResp::Error {
                                 message: format!("decode MetalComputeResp: {e}"),
+                            },
+                        },
+                        Err(e) => GuestFleetResp::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                } else {
+                    GuestFleetResp::Error {
+                        message: "no fleet node exposes ext.apple/metal-objc2".into(),
+                    }
+                };
+                if let Ok(b) = minicbor::to_vec(&resp) {
+                    let _ = write_framed_bytes(stream, &b).await;
+                }
+                Ok(true)
+            }
+            GuestFleetReq::MetalComputeMulti {
+                peer,
+                msl_source,
+                fn_name,
+                input_buffers,
+                output_buffer_lens,
+                grid_dim,
+                threadgroup_dim,
+            } => {
+                let mreq = MetalComputeMultiReq {
+                    msl_source,
+                    fn_name,
+                    input_buffers,
+                    output_buffer_lens,
+                    grid_dim,
+                    threadgroup_dim,
+                };
+                let local_meta = self.local_meta();
+                let local_name = local_meta.node_name.clone();
+                let local_has_metal = local_meta
+                    .runtimes
+                    .as_ref()
+                    .is_some_and(|rts| rts.iter().any(|r| r == "ext.apple/metal-objc2"));
+                let resp = if let Some(ref target_name) = peer {
+                    if target_name == &local_name || target_name == "local" || target_name == "self" {
+                        match self.execute_local_metal_compute_multi(mreq).await {
+                            Ok(out) => GuestFleetResp::MetalComputeMultiResult {
+                                executed_on_node: out.executed_on_node,
+                                device_name: out.device_name,
+                                outputs: out.outputs,
+                            },
+                            Err(e) => GuestFleetResp::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    } else {
+                        match self.resolve_target_peer(target_name).await {
+                            Ok(p) => {
+                                let enc = minicbor::to_vec(&mreq).unwrap_or_default();
+                                match self
+                                    .call_peer_entry(&p, PeerFrameOp::GpuMetalComputeMulti, enc)
+                                    .await
+                                {
+                                    Ok(r) => match minicbor::decode::<MetalComputeMultiResp>(&r.payload) {
+                                        Ok(out) => GuestFleetResp::MetalComputeMultiResult {
+                                            executed_on_node: out.executed_on_node,
+                                            device_name: out.device_name,
+                                            outputs: out.outputs,
+                                        },
+                                        Err(e) => GuestFleetResp::Error {
+                                            message: format!("decode MetalComputeMultiResp: {e}"),
+                                        },
+                                    },
+                                    Err(e) => GuestFleetResp::Error {
+                                        message: e.to_string(),
+                                    },
+                                }
+                            }
+                            Err(e) => GuestFleetResp::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                } else if local_has_metal {
+                    match self.execute_local_metal_compute_multi(mreq).await {
+                        Ok(out) => GuestFleetResp::MetalComputeMultiResult {
+                            executed_on_node: out.executed_on_node,
+                            device_name: out.device_name,
+                            outputs: out.outputs,
+                        },
+                        Err(e) => GuestFleetResp::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                } else if let Some(p) = self.find_runtime_peer("ext.apple/metal-objc2").await {
+                    let enc = minicbor::to_vec(&mreq).unwrap_or_default();
+                    match self
+                        .call_peer_entry(&p, PeerFrameOp::GpuMetalComputeMulti, enc)
+                        .await
+                    {
+                        Ok(r) => match minicbor::decode::<MetalComputeMultiResp>(&r.payload) {
+                            Ok(out) => GuestFleetResp::MetalComputeMultiResult {
+                                executed_on_node: out.executed_on_node,
+                                device_name: out.device_name,
+                                outputs: out.outputs,
+                            },
+                            Err(e) => GuestFleetResp::Error {
+                                message: format!("decode MetalComputeMultiResp: {e}"),
                             },
                         },
                         Err(e) => GuestFleetResp::Error {

@@ -106,6 +106,151 @@ pub fn run_metal_compute_msl(
     }
 }
 
+/// Compile `msl_source` and execute compute kernel `fn_name` with arbitrary input buffers
+/// bound at `[[buffer(0..N)]]` and zero-initialized output buffers at `[[buffer(N..N+M)]]`,
+/// dispatched across `grid_dim` with clamped `threadgroup_dim`.
+pub fn run_metal_compute_multi(
+    msl_source: &str,
+    fn_name: &str,
+    inputs: &[Vec<u8>],
+    output_lens: &[usize],
+    grid_dim: [usize; 3],
+    threadgroup_dim: [usize; 3],
+) -> Result<(String, Vec<Vec<u8>>), String> {
+    if output_lens.is_empty() || grid_dim.contains(&0) {
+        return Err("output_lens must be non-empty and grid_dim components must be > 0".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ptr::NonNull;
+
+        use objc2_foundation::NSString;
+        use objc2_metal::{
+            MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+            MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
+            MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
+        };
+
+        let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device available")?;
+        let dev_name = dev.name().to_string();
+        let src_ns = NSString::from_str(msl_source);
+        let library = dev
+            .newLibraryWithSource_options_error(&src_ns, None)
+            .map_err(|e| format!("Metal compile error: {e}"))?;
+        let fn_ns = NSString::from_str(fn_name);
+        let func = library
+            .newFunctionWithName(&fn_ns)
+            .ok_or_else(|| format!("Metal function '{fn_name}' not found"))?;
+        let pipeline = dev
+            .newComputePipelineStateWithFunction_error(&func)
+            .map_err(|e| format!("Metal pipeline error: {e}"))?;
+        let queue = dev
+            .newCommandQueue()
+            .ok_or("failed to create Metal command queue")?;
+
+        let opts = MTLResourceOptions::StorageModeShared;
+        let mut in_bufs = Vec::with_capacity(inputs.len());
+        for data in inputs {
+            let alloc_len = data.len().max(4);
+            let buf = if data.is_empty() {
+                dev.newBufferWithLength_options(alloc_len, opts)
+                    .ok_or("failed to allocate empty Metal input buffer")?
+            } else {
+                // SAFETY: `StorageModeShared` buffer matches readable slice length.
+                unsafe {
+                    let ptr = NonNull::new(data.as_ptr() as *mut std::ffi::c_void)
+                        .ok_or("null Metal input ptr")?;
+                    dev.newBufferWithBytes_length_options(ptr, data.len(), opts)
+                }
+                .ok_or("failed to allocate Metal input buffer")?
+            };
+            in_bufs.push(buf);
+        }
+
+        let mut out_bufs = Vec::with_capacity(output_lens.len());
+        for &olen in output_lens {
+            let alloc_len = olen.max(4);
+            let buf = dev
+                .newBufferWithLength_options(alloc_len, opts)
+                .ok_or("failed to allocate Metal output buffer")?;
+            out_bufs.push(buf);
+        }
+
+        let cmd_buf = queue
+            .commandBuffer()
+            .ok_or("failed to create Metal command buffer")?;
+        let encoder = cmd_buf
+            .computeCommandEncoder()
+            .ok_or("failed to create Metal compute encoder")?;
+        encoder.setComputePipelineState(&pipeline);
+        for (idx, buf) in in_bufs.iter().enumerate() {
+            // SAFETY: Input buffer index `idx` maps to `[[buffer(idx)]]`.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(buf), 0, idx);
+            }
+        }
+        let base_out = in_bufs.len();
+        for (idx, buf) in out_bufs.iter().enumerate() {
+            // SAFETY: Output buffer index `base_out + idx` maps to `[[buffer(N + idx)]]`.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(buf), 0, base_out + idx);
+            }
+        }
+
+        let max_tg = pipeline.maxTotalThreadsPerThreadgroup().max(1);
+        let mut tgx = threadgroup_dim[0].max(1).min(grid_dim[0]).min(max_tg);
+        let mut tgy = threadgroup_dim[1].max(1).min(grid_dim[1]).min(max_tg / tgx.max(1)).max(1);
+        let mut tgz = threadgroup_dim[2]
+            .max(1)
+            .min(grid_dim[2])
+            .min(max_tg / tgx.saturating_mul(tgy).max(1))
+            .max(1);
+        if tgx == 0 {
+            tgx = 1;
+        }
+        if tgy == 0 {
+            tgy = 1;
+        }
+        if tgz == 0 {
+            tgz = 1;
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            MTLSize {
+                width: grid_dim[0],
+                height: grid_dim[1],
+                depth: grid_dim[2],
+            },
+            MTLSize {
+                width: tgx,
+                height: tgy,
+                depth: tgz,
+            },
+        );
+        encoder.endEncoding();
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+
+        let mut outputs = Vec::with_capacity(output_lens.len());
+        for (buf, &olen) in out_bufs.iter().zip(output_lens.iter()) {
+            let mut out = vec![0u8; olen];
+            if olen > 0 {
+                // SAFETY: Completed `StorageModeShared` buffer holds at least `olen` bytes.
+                unsafe {
+                    let src = buf.contents().as_ptr() as *const u8;
+                    std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), olen);
+                }
+            }
+            outputs.push(out);
+        }
+        Ok((dev_name, outputs))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (msl_source, fn_name, inputs, output_lens, grid_dim, threadgroup_dim);
+        Err("Apple Metal compute requires macOS".into())
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -128,5 +273,46 @@ kernel void vec_add(
         let (dev, out) = run_metal_compute_msl(msl, "vec_add", &a, &b).unwrap();
         assert!(!dev.is_empty());
         assert_eq!(out, vec![11.5, 22.25, 33.0, 44.75]);
+    }
+
+    #[test]
+    fn metal_multi_buffer_2d_matmul_executes_on_apple_gpu() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void matmul_2x2(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    device float* diag [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint col = gid.x;
+    float sum = 0.0f;
+    for (uint k = 0; k < 2; ++k) {
+        sum += a[row * 2 + k] * b[k * 2 + col];
+    }
+    c[row * 2 + col] = sum;
+    if (row == col) {
+        diag[row] = sum;
+    }
+}
+"#;
+        let to_bytes = |xs: &[f32]| xs.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let from_bytes = |bs: &[u8]| -> Vec<f32> {
+            bs.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+        let a = to_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let b = to_bytes(&[5.0, 6.0, 7.0, 8.0]);
+        let (dev, outs) =
+            run_metal_compute_multi(msl, "matmul_2x2", &[a, b], &[16, 8], [2, 2, 1], [2, 2, 1])
+                .unwrap();
+        assert!(!dev.is_empty());
+        assert_eq!(from_bytes(&outs[0]), vec![19.0, 22.0, 43.0, 50.0]);
+        assert_eq!(from_bytes(&outs[1]), vec![19.0, 50.0]);
     }
 }

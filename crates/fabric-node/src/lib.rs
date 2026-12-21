@@ -9,6 +9,7 @@ pub mod daemon;
 mod daemon_m16;
 pub mod daemon_m17;
 pub mod daemon_m18;
+pub mod daemon_m19;
 pub mod durable_disk;
 pub mod failover;
 pub mod hw_identity;
@@ -19,6 +20,7 @@ pub mod packaging;
 pub mod plugin_supervisor;
 pub mod roaming;
 pub mod service_units;
+pub mod sizing;
 pub mod ssh_proxy;
 pub mod workspace;
 

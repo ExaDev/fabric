@@ -49,6 +49,19 @@ pub enum GuestAgentReq {
     },
     #[n(4)]
     Shutdown,
+    #[n(5)]
+    ExecIsolated {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        cwd: Option<String>,
+        #[n(2)]
+        env: Vec<(String, String)>,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+        #[n(4)]
+        rootfs_epoch: u64,
+    },
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.
@@ -213,6 +226,35 @@ pub enum CudaRpcOp {
         #[n(4)]
         args: Vec<CudaKernelArg>,
     },
+    #[n(11)]
+    MemGetInfo,
+    #[n(12)]
+    MemcpyDtoD {
+        #[n(0)]
+        dst_ptr: u64,
+        #[n(1)]
+        src_ptr: u64,
+        #[n(2)]
+        size: u64,
+    },
+    #[n(13)]
+    MemsetD8 {
+        #[n(0)]
+        dev_ptr: u64,
+        #[n(1)]
+        value: u8,
+        #[n(2)]
+        count: u64,
+    },
+    #[n(14)]
+    MemsetD32 {
+        #[n(0)]
+        dev_ptr: u64,
+        #[n(1)]
+        value: u32,
+        #[n(2)]
+        count: u64,
+    },
 }
 
 /// CUDA Driver API RPC reply returned from the executing GPU host.
@@ -230,6 +272,21 @@ pub enum CudaRpcReply {
     Handle(#[n(0)] u64),
     #[n(5)]
     CudaErr(#[n(0)] i32),
+    #[n(6)]
+    MemInfo {
+        #[n(0)]
+        free: u64,
+        #[n(1)]
+        total: u64,
+    },
+}
+
+/// Compact raw byte buffer wrapper for multi-buffer GPU compute RPCs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct RawBuffer {
+    #[cbor(n(0), with = "minicbor::bytes")]
+    pub data: Vec<u8>,
 }
 
 /// Request sent from inside a guest VM (`fabric-offload` / in-RAM seams) to host `fabricd` port `5001`.
@@ -368,6 +425,23 @@ pub enum GuestFleetReq {
     },
     #[n(16)]
     SwapStream,
+    #[n(17)]
+    MetalComputeMulti {
+        #[n(0)]
+        peer: Option<String>,
+        #[n(1)]
+        msl_source: String,
+        #[n(2)]
+        fn_name: String,
+        #[n(3)]
+        input_buffers: Vec<RawBuffer>,
+        #[n(4)]
+        output_buffer_lens: Vec<u32>,
+        #[n(5)]
+        grid_dim: [u32; 3],
+        #[n(6)]
+        threadgroup_dim: [u32; 3],
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
@@ -439,6 +513,15 @@ pub enum GuestFleetResp {
         device_name: String,
         #[n(2)]
         output_bits: Vec<u32>,
+    },
+    #[n(13)]
+    MetalComputeMultiResult {
+        #[n(0)]
+        executed_on_node: String,
+        #[n(1)]
+        device_name: String,
+        #[n(2)]
+        outputs: Vec<RawBuffer>,
     },
 }
 

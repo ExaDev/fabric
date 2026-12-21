@@ -297,6 +297,14 @@ enum VmSubCmd {
         #[arg(default_value = "default")]
         vm_id: String,
     },
+    /// Compute (or apply) headroom-aware right-sizing bounded across eligible failover peers.
+    Sizing {
+        #[arg(default_value = "default")]
+        vm_id: String,
+        /// Persist and apply the computed vCPU/RAM/swap ceiling via clean quiesced reboot.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Bridge stdin/stdout over Layer 6 fabric-proxy to a VM TCP port (OpenSSH ProxyCommand).
     ProxyStdio {
         #[arg(default_value = "default")]
@@ -1231,6 +1239,38 @@ async fn dispatch_daemon_or_probe(
                     }
                     DaemonControlResp::Error { message } => Err(message),
                     other => Err(format!("unexpected vm disk-sync response: {other:?}")),
+                }
+            }
+            VmSubCmd::Sizing { vm_id, apply } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmSizing {
+                        vm_name: vm_id,
+                        apply,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmSizing(s) => {
+                        if json {
+                            Ok(serde_json::to_string(&s).map_err(|e| e.to_string())?)
+                        } else {
+                            Ok(format!(
+                                "vm sizing {} vcpus={} mem_bytes={} swap_ceiling_bytes={} committed_swap_bytes={} limiting_peer={} eligible_peers=[{}] standby_reserved=0/0 applied={}",
+                                s.vm_name,
+                                s.vcpus,
+                                s.memory_bytes,
+                                s.swap_ceiling_bytes,
+                                s.committed_swap_bytes,
+                                s.limiting_peer,
+                                s.eligible_failover_peers.join(","),
+                                s.applied,
+                            ))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm sizing response: {other:?}")),
                 }
             }
             VmSubCmd::ProxyStdio { vm_id, port } => {

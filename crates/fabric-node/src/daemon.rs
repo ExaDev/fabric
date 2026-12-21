@@ -169,6 +169,12 @@ pub struct RemoteExecOutcome {
     pub executed_on_host_id: HostId,
     #[n(5)]
     pub executed_on_node: String,
+    #[n(6)]
+    pub updated_workspace: Option<WorkspaceBundleManifest>,
+    #[n(7)]
+    pub executed_in_peer_vm: Option<bool>,
+    #[n(8)]
+    pub rootfs_digest_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -412,6 +418,14 @@ pub enum DaemonControlReq {
         #[n(1)]
         port: u16,
     },
+    /// Compute (and optionally apply) dynamic headroom-aware VM right-sizing bounded across peers.
+    #[n(25)]
+    VmSizing {
+        #[n(0)]
+        vm_name: String,
+        #[n(1)]
+        apply: bool,
+    },
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -592,6 +606,8 @@ pub enum DaemonControlResp {
         #[n(3)]
         epoch: u64,
     },
+    #[n(22)]
+    VmSizing(#[n(0)] crate::sizing::ComputedVmSizing),
 }
 
 #[repr(u8)]
@@ -682,6 +698,8 @@ pub(crate) enum PeerFrameOp {
     GpuCudaRpc = 41,
     #[n(42)]
     GpuMetalCompute = 42,
+    #[n(43)]
+    GpuMetalComputeMulti = 43,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -699,34 +717,34 @@ struct LoopbackRouteSyncPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct ExecBinaryPayload {
+pub(crate) struct ExecBinaryPayload {
     #[cbor(n(0), with = "minicbor::bytes")]
-    binary_bytes: Vec<u8>,
+    pub(crate) binary_bytes: Vec<u8>,
     #[n(1)]
-    argv: Vec<String>,
+    pub(crate) argv: Vec<String>,
     #[n(2)]
-    env: Vec<(String, String)>,
+    pub(crate) env: Vec<(String, String)>,
     #[n(3)]
-    cwd: Option<String>,
+    pub(crate) cwd: Option<String>,
     #[cbor(n(4), with = "minicbor::bytes")]
-    stdin: Vec<u8>,
+    pub(crate) stdin: Vec<u8>,
     #[n(5)]
-    workspace_manifest: Option<WorkspaceBundleManifest>,
+    pub(crate) workspace_manifest: Option<WorkspaceBundleManifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct ExecBinaryOutcome {
+pub(crate) struct ExecBinaryOutcome {
     #[n(0)]
-    executed_on_node: String,
+    pub(crate) executed_on_node: String,
     #[n(1)]
-    exit_code: i32,
+    pub(crate) exit_code: i32,
     #[cbor(n(2), with = "minicbor::bytes")]
-    stdout: Vec<u8>,
+    pub(crate) stdout: Vec<u8>,
     #[cbor(n(3), with = "minicbor::bytes")]
-    stderr: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
     #[n(4)]
-    updated_workspace: Option<WorkspaceBundleManifest>,
+    pub(crate) updated_workspace: Option<WorkspaceBundleManifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -927,13 +945,23 @@ struct CasPutChunkPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct ExecRunPayload {
+pub(crate) struct ExecRunPayload {
     #[n(1)]
-    command: Vec<String>,
+    pub(crate) command: Vec<String>,
     #[n(2)]
-    timeout_secs: u64,
+    pub(crate) timeout_secs: u64,
     #[n(3)]
-    workspace_manifest: Option<WorkspaceBundleManifest>,
+    pub(crate) workspace_manifest: Option<WorkspaceBundleManifest>,
+    #[n(4)]
+    pub(crate) source_vm_name: Option<String>,
+    #[n(5)]
+    pub(crate) rootfs_digest: Option<Digest32>,
+    #[n(6)]
+    pub(crate) rootfs_epoch: Option<u64>,
+    #[n(7)]
+    pub(crate) env: Option<Vec<(String, String)>>,
+    #[n(8)]
+    pub(crate) cwd: Option<String>,
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -1073,21 +1101,21 @@ struct RemoteVmRoute {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistentVmRecord {
-    vm_name: String,
-    kernel_path: String,
-    initrd_path: Option<String>,
-    rootfs_image: Option<String>,
-    cmdline: String,
-    vcpus: u32,
-    memory_bytes: u64,
-    workspace_dir: Option<String>,
-    workspace_id: Option<String>,
-    enable_rosetta: bool,
+pub(crate) struct PersistentVmRecord {
+    pub(crate) vm_name: String,
+    pub(crate) kernel_path: String,
+    pub(crate) initrd_path: Option<String>,
+    pub(crate) rootfs_image: Option<String>,
+    pub(crate) cmdline: String,
+    pub(crate) vcpus: u32,
+    pub(crate) memory_bytes: u64,
+    pub(crate) workspace_dir: Option<String>,
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) enable_rosetta: bool,
     #[serde(default)]
-    unmodified: bool,
+    pub(crate) unmodified: bool,
     #[serde(default)]
-    enable_gpu: bool,
+    pub(crate) enable_gpu: bool,
 }
 
 enum VmLocation {
@@ -1121,6 +1149,8 @@ pub(crate) struct TrackedDaemonVm {
     last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
 }
 
+type RootfsSyncSig = (u64, Option<std::time::SystemTime>, Digest32, u64);
+
 /// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
 /// live/warm microVM drivers, and the local Unix control socket (`fabricd.sock`).
 #[derive(Clone)]
@@ -1137,6 +1167,9 @@ pub struct FabricDaemon {
     pub(crate) dirty_swap_extents: Arc<AsyncMutex<std::collections::BTreeSet<u64>>>,
     pub(crate) warm_pool_size: usize,
     pub(crate) warm_slots: Arc<AsyncMutex<Vec<String>>>,
+    pub(crate) warm_peer_vms: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m19::WarmPeerVm>>>,
+    pub(crate) warm_peer_boot_lock: Arc<AsyncMutex<()>>,
+    pub(crate) last_rootfs_sync_sig: Arc<AsyncMutex<BTreeMap<String, RootfsSyncSig>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
     local_underlays: Vec<UnderlayAddr>,
@@ -1251,6 +1284,9 @@ impl FabricDaemon {
             dirty_swap_extents: Arc::new(AsyncMutex::new(std::collections::BTreeSet::new())),
             warm_pool_size,
             warm_slots: Arc::new(AsyncMutex::new(Vec::new())),
+            warm_peer_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            warm_peer_boot_lock: Arc::new(AsyncMutex::new(())),
+            last_rootfs_sync_sig: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
             local_underlays,
@@ -1866,7 +1902,7 @@ impl FabricDaemon {
         Err(FabricError::NotFound(format!("unknown peer target '{target}'")))
     }
 
-    async fn run_local_sandboxed_exec(
+    pub(crate) async fn run_local_sandboxed_exec(
         &self,
         command: &[String],
         timeout_secs: u64,
@@ -1945,6 +1981,9 @@ impl FabricDaemon {
             stderr: output.stderr,
             executed_on_host_id: self.identity.host_id,
             executed_on_node: self.identity.node_name.clone(),
+            updated_workspace: None,
+            executed_in_peer_vm: Some(false),
+            rootfs_digest_hex: None,
         })
     }
 
@@ -1982,6 +2021,11 @@ impl FabricDaemon {
                     command,
                     timeout_secs,
                     workspace_manifest,
+                    source_vm_name: None,
+                    rootfs_digest: None,
+                    rootfs_epoch: None,
+                    env: None,
+                    cwd: None,
                 })
                 .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
                 let resp = self
@@ -2113,13 +2157,7 @@ impl FabricDaemon {
             PeerFrameOp::ExecRun => {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode ExecRun: {e}")))?;
-                let outcome = self
-                    .run_local_sandboxed_exec(
-                        &req.command,
-                        req.timeout_secs,
-                        req.workspace_manifest.as_ref(),
-                    )
-                    .await?;
+                let outcome = self.execute_in_rootfs_matched_warm_peer_vm(&req).await?;
                 let bytes = minicbor::to_vec(&outcome)
                     .map_err(|e| FabricError::InvalidState(format!("encode ExecResult: {e}")))?;
                 Ok((PeerFrameOp::ExecResult, bytes))
@@ -2191,7 +2229,7 @@ impl FabricDaemon {
                 let req: ExecBinaryPayload = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode ExecBinaryRemote: {e}"))
                 })?;
-                let outcome = self.run_local_exec_binary(&req).await?;
+                let outcome = self.execute_in_warm_x86_peer_vm(&req).await?;
                 let bytes = minicbor::to_vec(&outcome).map_err(|e| {
                     FabricError::InvalidState(format!("encode ExecBinaryOutcome: {e}"))
                 })?;
@@ -2610,6 +2648,14 @@ impl FabricDaemon {
             DaemonControlReq::VmTcpProxy { .. } => DaemonControlResp::Error {
                 message: "VmTcpProxy must be handled as a streaming upgrade".into(),
             },
+            DaemonControlReq::VmSizing { vm_name, apply } => {
+                match self.vm_sizing_compute_and_apply(&vm_name, apply).await {
+                    Ok(s) => DaemonControlResp::VmSizing(s),
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             DaemonControlReq::VmPing { vm_id_hex } => match self.vm_ping(&vm_id_hex).await {
                 Ok((kernel, arch, workspace_mounted)) => DaemonControlResp::VmPong {
                     vm_id_hex,
@@ -2916,7 +2962,7 @@ impl FabricDaemon {
         self.config.state_dir.join("persistent-vms.json")
     }
 
-    fn load_persistent_vm_records(&self) -> Vec<PersistentVmRecord> {
+    pub(crate) fn load_persistent_vm_records(&self) -> Vec<PersistentVmRecord> {
         let path = self.persistent_vms_path();
         let Ok(raw) = fs::read_to_string(&path) else {
             return Vec::new();
@@ -2924,7 +2970,7 @@ impl FabricDaemon {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
-    fn save_persistent_vm_records(&self, records: &[PersistentVmRecord]) -> FabricResult<()> {
+    pub(crate) fn save_persistent_vm_records(&self, records: &[PersistentVmRecord]) -> FabricResult<()> {
         let path = self.persistent_vms_path();
         let tmp = path.with_extension("json.tmp");
         let data = serde_json::to_vec_pretty(records)
@@ -3122,7 +3168,7 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
-    async fn send_guest_agent_rpc(
+    pub(crate) async fn send_guest_agent_rpc(
         &self,
         vm_id_hex: &str,
         req: &GuestAgentReq,
@@ -3980,7 +4026,7 @@ impl FabricDaemon {
         }
     }
 
-    async fn vm_ping_local(&self, vm_id_hex: &str) -> FabricResult<(String, String, bool)> {
+    pub(crate) async fn vm_ping_local(&self, vm_id_hex: &str) -> FabricResult<(String, String, bool)> {
         #[cfg(unix)]
         {
             match self
@@ -4288,7 +4334,7 @@ impl FabricDaemon {
         }
     }
 
-    async fn run_local_exec_binary(&self, req: &ExecBinaryPayload) -> FabricResult<ExecBinaryOutcome> {
+    pub(crate) async fn run_local_exec_binary(&self, req: &ExecBinaryPayload) -> FabricResult<ExecBinaryOutcome> {
         let work_root = self.config.state_dir.join("exec-work");
         fs::create_dir_all(&work_root)
             .map_err(|e| FabricError::Transport(format!("create exec-work: {e}")))?;
@@ -5127,9 +5173,24 @@ impl FabricDaemon {
                 argv,
                 sync_workspace,
             } => {
+                let source_vm_name = if let Some(vid) = vm_id_hex {
+                    self.vms
+                        .lock()
+                        .await
+                        .get(vid)
+                        .and_then(|v| v.info.vm_name.clone())
+                        .filter(|n| !n.starts_with("warm-exec-"))
+                } else {
+                    None
+                };
+                let eff_arch = arch.or_else(|| {
+                    source_vm_name
+                        .is_some()
+                        .then(|| self.local_meta().arch)
+                });
                 let target_res: FabricResult<Option<String>> = if let Some(p) = peer {
                     Ok(Some(p))
-                } else if let Some(a) = arch {
+                } else if let Some(a) = eff_arch {
                     if let Some(p) = self.select_best_offload_peer(Some(&a)).await {
                         Ok(Some(p.meta.node_name))
                     } else if std::env::consts::ARCH == a {
@@ -5166,16 +5227,81 @@ impl FabricDaemon {
                         } else {
                             None
                         };
-                        match self
-                            .exec_remote_with_workspace(target, argv, 60, manifest)
-                            .await
-                        {
-                            Ok(outcome) => GuestFleetResp::ExecResult {
-                                executed_on_node: outcome.executed_on_node,
-                                exit_code: outcome.exit_code,
-                                stdout: outcome.stdout,
-                                stderr: outcome.stderr,
-                            },
+                        let rootfs_meta = match (vm_id_hex, source_vm_name.as_deref()) {
+                            (Some(vid), Some(name)) => {
+                                self.flush_and_sync_parent_rootfs(vid, name).await.ok()
+                            }
+                            _ => None,
+                        };
+                        let local_hex = hex_encode(&self.identity.host_id.0);
+                        let exec_res = match target {
+                            Some(ref t)
+                                if t != &self.identity.node_name && !local_hex.starts_with(t) =>
+                            {
+                                match self.resolve_target_peer(t).await {
+                                    Ok(peer_entry) => {
+                                        let payload = minicbor::to_vec(ExecRunPayload {
+                                            command: argv,
+                                            timeout_secs: 60,
+                                            workspace_manifest: manifest,
+                                            source_vm_name: source_vm_name.clone(),
+                                            rootfs_digest: rootfs_meta.map(|(d, _)| d),
+                                            rootfs_epoch: rootfs_meta.map(|(_, e)| e),
+                                            env: None,
+                                            cwd: Some("/workspace".to_string()),
+                                        });
+                                        match payload {
+                                            Ok(bytes) => {
+                                                match self
+                                                    .call_peer_addr(
+                                                        &peer_entry.connect_addr,
+                                                        PeerFrameOp::ExecRun,
+                                                        bytes,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(reply) => {
+                                                        minicbor::decode::<RemoteExecOutcome>(
+                                                            &reply.payload,
+                                                        )
+                                                        .map_err(|e| {
+                                                            FabricError::InvalidState(format!(
+                                                                "decode ExecResult: {e}"
+                                                            ))
+                                                        })
+                                                    }
+                                                    Err(e) => Err(e),
+                                                }
+                                            }
+                                            Err(e) => Err(FabricError::InvalidState(format!(
+                                                "encode ExecRun: {e}"
+                                            ))),
+                                        }
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            _ => {
+                                self.run_local_sandboxed_exec(&argv, 60, manifest.as_ref())
+                                    .await
+                            }
+                        };
+                        match exec_res {
+                            Ok(outcome) => {
+                                if sync_workspace {
+                                    if let (Some(vid), Some(updated)) =
+                                        (vm_id_hex, outcome.updated_workspace)
+                                    {
+                                        let _ = self.hydrate_local_workspace(vid, &updated).await;
+                                    }
+                                }
+                                GuestFleetResp::ExecResult {
+                                    executed_on_node: outcome.executed_on_node,
+                                    exit_code: outcome.exit_code,
+                                    stdout: outcome.stdout,
+                                    stderr: outcome.stderr,
+                                }
+                            }
                             Err(e) => GuestFleetResp::Error {
                                 message: e.to_string(),
                             },
@@ -5738,7 +5864,9 @@ impl FabricDaemon {
             | GuestFleetReq::SwapStream) => {
                 let _ = self.handle_m17_guest_req(other, &mut stream).await?;
             }
-            other @ (GuestFleetReq::CudaRpc { .. } | GuestFleetReq::MetalCompute { .. }) => {
+            other @ (GuestFleetReq::CudaRpc { .. }
+            | GuestFleetReq::MetalCompute { .. }
+            | GuestFleetReq::MetalComputeMulti { .. }) => {
                 let _ = self.handle_m18_guest_req(other, &mut stream).await?;
             }
         }
@@ -6224,7 +6352,7 @@ impl FabricDaemon {
         self.stop_local_vm_internal(&resolved_id, true).await
     }
 
-    async fn stop_local_vm_internal(
+    pub(crate) async fn stop_local_vm_internal(
         &self,
         vm_id_hex: &str,
         forget_persistent: bool,

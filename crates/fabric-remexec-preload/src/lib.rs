@@ -4,6 +4,39 @@
 pub const REMEXEC_CTL_SOCK: &str = "/run/fabric/remexec.sock";
 pub const STUB_EXEC_PATH: &str = "/run/fabric/stub-exec";
 
+/// Maximum ELF prefix scanned for pre-`execve()` `node-bound` CUDA heuristics (`4 MiB`).
+pub const ELF_SCAN_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
+const NODE_BOUND_CUDA_MARKERS: &[&[u8]] = &[
+    b"cudaMallocManaged",
+    b"cudaHostAlloc",
+    b"cuMemHostRegister",
+    b"cuGetExportTable",
+    b"libcudart_static",
+];
+
+/// Pre-`execve()` ELF/dependency heuristic detecting binaries that require an unshimmed
+/// `node-bound` vendor CUDA stack (managed/UVA memory, host registration, private export tables,
+/// or statically linked `libcudart`).
+pub fn requires_node_bound_cuda_elf(elf_bytes: &[u8]) -> bool {
+    if elf_bytes.len() < 4 || &elf_bytes[0..4] != b"\x7fELF" {
+        return false;
+    }
+    let slice = &elf_bytes[..elf_bytes.len().min(ELF_SCAN_LIMIT_BYTES)];
+    NODE_BOUND_CUDA_MARKERS
+        .iter()
+        .any(|marker| slice.windows(marker.len()).any(|w| w == *marker))
+}
+
+/// Strip `/run/fabric/lib` entries from an `LD_LIBRARY_PATH` value prior to `execve()`.
+pub fn strip_fabric_lib_from_ld_path(ld_path: &str) -> String {
+    ld_path
+        .split(':')
+        .filter(|seg| !seg.is_empty() && seg.trim_end_matches('/') != "/run/fabric/lib")
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// Returns `true` for shells, system/network tools, and Fabric helpers that must always run locally.
 pub fn should_skip_basename(base: &str) -> bool {
     matches!(
@@ -113,7 +146,7 @@ mod linux_hook {
         }
     }
 
-    unsafe fn build_env_with_depth_one(envp: *const *const c_char) -> Vec<CString> {
+    unsafe fn build_env_with_depth_one(envp: *const *const c_char, node_bound: bool) -> Vec<CString> {
         let mut out = Vec::new();
         if !envp.is_null() {
             let mut idx = 0usize;
@@ -125,16 +158,70 @@ mod linux_hook {
                 }
                 // SAFETY: Each non-null `envp[idx]` is a NUL-terminated C string.
                 let bytes = unsafe { CStr::from_ptr(p).to_bytes() };
-                if !bytes.starts_with(b"FABRIC_REMEXEC_DEPTH=") {
-                    if let Ok(cs) = CString::new(bytes) {
-                        out.push(cs);
+                if bytes.starts_with(b"FABRIC_REMEXEC_DEPTH=") {
+                    idx += 1;
+                    continue;
+                }
+                if node_bound {
+                    if bytes.starts_with(b"FABRIC_NODE_BOUND_ACTIVE=") {
+                        idx += 1;
+                        continue;
                     }
+                    if let Some(val) = bytes.strip_prefix(b"LD_LIBRARY_PATH=") {
+                        if let Ok(s) = std::str::from_utf8(val) {
+                            let stripped = strip_fabric_lib_from_ld_path(s);
+                            if !stripped.is_empty() {
+                                if let Ok(cs) = CString::new(format!("LD_LIBRARY_PATH={stripped}")) {
+                                    out.push(cs);
+                                }
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(cs) = CString::new(bytes) {
+                    out.push(cs);
                 }
                 idx += 1;
             }
         }
         out.push(CString::new("FABRIC_REMEXEC_DEPTH=1").expect("static env"));
+        if node_bound {
+            out.push(CString::new("FABRIC_NODE_BOUND_ACTIVE=1").expect("static env"));
+        }
         out
+    }
+
+    fn elf_requests_node_bound(path: &str) -> bool {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0usize;
+        while total < ELF_SCAN_LIMIT_BYTES {
+            let chunk_cap = buf.len().min(ELF_SCAN_LIMIT_BYTES - total);
+            match f.read(&mut buf[..chunk_cap]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if total == 0 && (n < 4 || &buf[0..4] != b"\x7fELF") {
+                        return false;
+                    }
+                    if requires_node_bound_cuda_elf(&buf[..n])
+                        || (total > 0
+                            && NODE_BOUND_CUDA_MARKERS
+                                .iter()
+                                .any(|m| buf[..n].windows(m.len()).any(|w| w == *m)))
+                    {
+                        return true;
+                    }
+                    total += n;
+                }
+                Err(_) => break,
+            }
+        }
+        false
     }
 
     fn query_remexec_decision(basename: &str, force: bool) -> bool {
@@ -198,13 +285,20 @@ mod linux_hook {
                 return unsafe { real(pathname, argv, envp) };
             }
         }
+        // Authoritative declared `node-bound` policy OR pre-`execve()` ELF heuristic:
+        // strip `/run/fabric/lib` before `execve()` so unshimmed vendor libraries load cleanly.
+        // SAFETY: Caller passes NUL-terminated `envp`.
+        let declared_node_bound = unsafe { env_value(envp, b"FABRIC_GPU_POLICY=") }
+            .is_some_and(|v| v == b"node-bound");
+        let node_bound = declared_node_bound || elf_requests_node_bound(path_str);
+
         // SAFETY: Caller passes NUL-terminated `envp`.
         let force = unsafe { env_value(envp, b"FABRIC_REMEXEC_FORCE_OFFLOAD=") }
             .is_some_and(|v| v == b"1");
 
-        let offload = query_remexec_decision(base, force);
+        let offload = !node_bound && query_remexec_decision(base, force);
         // SAFETY: Builds owned CStrings from NUL-terminated `envp`.
-        let new_envs = unsafe { build_env_with_depth_one(envp) };
+        let new_envs = unsafe { build_env_with_depth_one(envp, node_bound) };
         let mut new_envp: Vec<*const c_char> = new_envs.iter().map(|s| s.as_ptr()).collect();
         new_envp.push(std::ptr::null());
 
@@ -254,5 +348,18 @@ mod tests {
         for name in ["uname", "sleep", "python3", "cc", "cargo", "make"] {
             assert!(!should_skip_basename(name), "expected eligible for {name}");
         }
+    }
+
+    #[test]
+    fn detects_node_bound_cuda_elf_markers_and_strips_fabric_lib() {
+        let mut fake_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        fake_elf.extend_from_slice(b"...symtab...cudaMallocManaged...");
+        assert!(requires_node_bound_cuda_elf(&fake_elf));
+        assert!(!requires_node_bound_cuda_elf(b"\x7fELF\x02\x01\x01\x00cuLaunchKernel"));
+        assert!(!requires_node_bound_cuda_elf(b"#!/bin/sh\ncudaMallocManaged\n"));
+        assert_eq!(
+            strip_fabric_lib_from_ld_path("/run/fabric/lib:/usr/local/cuda/lib64:/run/fabric/lib/"),
+            "/usr/local/cuda/lib64"
+        );
     }
 }

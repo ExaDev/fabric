@@ -299,6 +299,54 @@ pub fn probe_mem_total_bytes() -> u64 {
     8 << 30
 }
 
+/// Parse macOS `vm_stat` output and return reclaimable/available RAM in bytes
+/// (`(Pages free + Pages inactive + Pages speculative + Pages purgeable) * page_size`).
+pub fn parse_macos_vm_stat_available_bytes(vm_stat_output: &str) -> Option<u64> {
+    let mut page_size: u64 = 16_384;
+    let mut pages_free: u64 = 0;
+    let mut pages_inactive: u64 = 0;
+    let mut pages_spec: u64 = 0;
+    let mut pages_purgeable: u64 = 0;
+    let mut saw_any = false;
+    for line in vm_stat_output.lines() {
+        if let Some(rest) = line.split("page size of ").nth(1) {
+            if let Some(num) = rest.split_whitespace().next() {
+                if let Ok(ps) = num.parse::<u64>() {
+                    if ps >= 4096 {
+                        page_size = ps;
+                    }
+                }
+            }
+            continue;
+        }
+        let parse_val = |prefix: &str| -> Option<u64> {
+            line.strip_prefix(prefix)
+                .map(|r| r.trim().trim_end_matches('.'))
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        if let Some(v) = parse_val("Pages free:") {
+            pages_free = v;
+            saw_any = true;
+        } else if let Some(v) = parse_val("Pages inactive:") {
+            pages_inactive = v;
+            saw_any = true;
+        } else if let Some(v) = parse_val("Pages speculative:") {
+            pages_spec = v;
+            saw_any = true;
+        } else if let Some(v) = parse_val("Pages purgeable:") {
+            pages_purgeable = v;
+            saw_any = true;
+        }
+    }
+    saw_any.then(|| {
+        pages_free
+            .saturating_add(pages_inactive)
+            .saturating_add(pages_spec)
+            .saturating_add(pages_purgeable)
+            .saturating_mul(page_size)
+    })
+}
+
 /// Probe currently available/free host RAM in bytes for PSI/headroom-aware scheduling.
 pub fn probe_mem_free_bytes() -> u64 {
     #[cfg(target_os = "linux")]
@@ -312,6 +360,16 @@ pub fn probe_mem_free_bytes() -> u64 {
                 {
                     return kb.saturating_mul(1024);
                 }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("vm_stat").output() {
+        if out.status.success() {
+            if let Some(bytes) =
+                parse_macos_vm_stat_available_bytes(&String::from_utf8_lossy(&out.stdout))
+            {
+                return bytes;
             }
         }
     }

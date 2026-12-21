@@ -552,6 +552,11 @@ fn stage_in_ram_fabric_seams() {
     let shim_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("libcuda.so.1");
     if shim_src.is_file() && fs::copy(shim_src, &shim_dst).is_ok() {
         let _ = fs::set_permissions(&shim_dst, fs::Permissions::from_mode(0o755));
+        for alias in ["libcudart.so", "libcudart.so.12"] {
+            let alias_path = Path::new(crate::seams::FABRIC_LIB_DIR).join(alias);
+            let _ = fs::remove_file(&alias_path);
+            let _ = std::os::unix::fs::symlink("libcuda.so.1", &alias_path);
+        }
     }
 
     let preload_src = Path::new("/lib/fabric/libfabric_remexec_preload.so");

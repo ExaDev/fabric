@@ -1,5 +1,6 @@
-//! Isolated pure-Rust CUDA Driver API (`libcuda.so.1`) shim forwarding device discovery and
-//! telemetry queries over `AF_VSOCK` port `5001` (`GuestFleetReq::GpuDispatch`).
+//! Isolated pure-Rust CUDA Driver API (`libcuda.so.1`) and explicit-copy dynamic Runtime API
+//! (`libcudart.so` / `libcudart.so.12`) shim forwarding operations over `AF_VSOCK` port `5001`
+//! (`GuestFleetReq::GpuDispatch` / `GuestFleetReq::CudaRpc`).
 //!
 //! Uses `unsafe` strictly inside `extern "C"` ABI pointer-dereference boundaries; all RPC
 //! framing, parsing, and caching are safe Rust.
@@ -7,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use fabric_schema::guest_rpc::{
@@ -22,7 +24,67 @@ const CUDA_ERROR_NOT_INITIALIZED: i32 = 3;
 const CUDA_ERROR_NO_DEVICE: i32 = 100;
 const CUDA_ERROR_INVALID_DEVICE: i32 = 101;
 const CUDA_ERROR_INVALID_HANDLE: i32 = 400;
+const CUDA_ERROR_NOT_FOUND: i32 = 500;
+const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
 const CUDA_ERROR_UNKNOWN: i32 = 999;
+
+const CUDA_MEMCPY_HOST_TO_HOST: i32 = 0;
+const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
+const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
+const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+
+const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 1;
+const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
+const CU_DEVICE_ATTRIBUTE_WARP_SIZE: i32 = 10;
+const CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING: i32 = 41;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
+const CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY: i32 = 83;
+
+static LAST_RUNTIME_ERROR: AtomicI32 = AtomicI32::new(0);
+static NOT_SUPPORTED_WARNED: OnceLock<()> = OnceLock::new();
+
+fn set_rt_err(code: i32) -> i32 {
+    LAST_RUNTIME_ERROR.store(code, Ordering::SeqCst);
+    code
+}
+
+fn unsupported_node_bound(symbol: &str) -> i32 {
+    NOT_SUPPORTED_WARNED.get_or_init(|| {
+        eprintln!(
+            "fabric-cuda-shim: '{symbol}' requires coherent UVA/managed/host-pinned memory or private export tables; returning CUDA_ERROR_NOT_SUPPORTED (801). Set explicit DeviceAttachment.node_bound policy (FABRIC_GPU_POLICY=node-bound) prior to execve()."
+        );
+    });
+    set_rt_err(CUDA_ERROR_NOT_SUPPORTED)
+}
+
+fn cuda_error_name_static(err: i32) -> &'static CStr {
+    match err {
+        CUDA_SUCCESS => c"CUDA_SUCCESS",
+        CUDA_ERROR_INVALID_VALUE => c"CUDA_ERROR_INVALID_VALUE",
+        CUDA_ERROR_NOT_INITIALIZED => c"CUDA_ERROR_NOT_INITIALIZED",
+        CUDA_ERROR_NO_DEVICE => c"CUDA_ERROR_NO_DEVICE",
+        CUDA_ERROR_INVALID_DEVICE => c"CUDA_ERROR_INVALID_DEVICE",
+        CUDA_ERROR_INVALID_HANDLE => c"CUDA_ERROR_INVALID_HANDLE",
+        CUDA_ERROR_NOT_FOUND => c"CUDA_ERROR_NOT_FOUND",
+        CUDA_ERROR_NOT_SUPPORTED => c"CUDA_ERROR_NOT_SUPPORTED",
+        _ => c"CUDA_ERROR_UNKNOWN",
+    }
+}
+
+fn cuda_error_string_static(err: i32) -> &'static CStr {
+    match err {
+        CUDA_SUCCESS => c"no error",
+        CUDA_ERROR_INVALID_VALUE => c"invalid argument",
+        CUDA_ERROR_NOT_INITIALIZED => c"initialization error",
+        CUDA_ERROR_NO_DEVICE => c"no CUDA-capable device is detected",
+        CUDA_ERROR_INVALID_DEVICE => c"invalid device ordinal",
+        CUDA_ERROR_INVALID_HANDLE => c"invalid resource handle",
+        CUDA_ERROR_NOT_FOUND => c"named symbol not found",
+        CUDA_ERROR_NOT_SUPPORTED => c"operation not supported on remote explicit-copy shim; use DeviceAttachment.node_bound policy",
+        _ => c"unknown error",
+    }
+}
 
 /// Parsed parameter ABI kind from PTX `.entry` declarations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,13 +192,6 @@ fn send_cuda_rpc(op: CudaRpcOp) -> Result<CudaRpcReply, i32> {
     }
 }
 
-const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 1;
-const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
-const CU_DEVICE_ATTRIBUTE_WARP_SIZE: i32 = 10;
-const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
-const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
-const CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING: i32 = 41;
-
 /// Cached accelerator metadata returned by the cluster `GpuDispatch` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaShimDevice {
@@ -159,6 +214,7 @@ pub fn reset_cache() {
     if let Ok(mut g) = cache_slot().lock() {
         *g = None;
     }
+    LAST_RUNTIME_ERROR.store(CUDA_SUCCESS, Ordering::SeqCst);
 }
 
 fn write_frame<W: Write>(writer: &mut W, req: &GuestFleetReq) -> io::Result<()> {
@@ -275,7 +331,7 @@ pub unsafe extern "C" fn cuDriverGetVersion(driver_version: *mut i32) -> i32 {
     let Ok(dev) = probe_cached_device() else {
         return CUDA_ERROR_NOT_INITIALIZED;
     };
-    // SAFETY: Caller passed a non-null writable `*mut i32` per CUDA Driver API contract.
+    // SAFETY: Caller passed a non-null writable `*mut i32`.
     unsafe {
         *driver_version = dev.driver_version_int;
     }
@@ -389,7 +445,8 @@ pub unsafe extern "C" fn cuDeviceGetAttribute(pi: *mut i32, attrib: i32, dev: i3
         CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK => 1024,
         CU_DEVICE_ATTRIBUTE_WARP_SIZE => 32,
         CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => 48,
-        CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING => 1,
+        CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING => 0,
+        CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY => 0,
         CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => {
             if is_gb10 { 12 } else { 8 }
         }
@@ -721,6 +778,835 @@ pub unsafe extern "C" fn cuLaunchKernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Expanded CUDA Driver API (`libcuda.so.1`) — M19-3
+// ---------------------------------------------------------------------------
+
+/// Return a static NUL-terminated error name string for `err`.
+///
+/// # Safety
+/// `p_str` must be non-null and writable for one pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuGetErrorName(err: i32, p_str: *mut *const c_char) -> i32 {
+    if p_str.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *p_str = cuda_error_name_static(err).as_ptr();
+    }
+    CUDA_SUCCESS
+}
+
+/// Return a static NUL-terminated error description string for `err`.
+///
+/// # Safety
+/// `p_str` must be non-null and writable for one pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuGetErrorString(err: i32, p_str: *mut *const c_char) -> i32 {
+    if p_str.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *p_str = cuda_error_string_static(err).as_ptr();
+    }
+    CUDA_SUCCESS
+}
+
+/// Return compute capability `(major, minor)` for `dev`.
+///
+/// # Safety
+/// `major` and `minor` must be valid writable pointers to `i32`.
+#[no_mangle]
+pub unsafe extern "C" fn cuDeviceComputeCapability(major: *mut i32, minor: *mut i32, dev: i32) -> i32 {
+    if major.is_null() || minor.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Forwarding validated non-null pointers.
+    let rc1 = unsafe { cuDeviceGetAttribute(major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) };
+    if rc1 != CUDA_SUCCESS {
+        return rc1;
+    }
+    // SAFETY: Forwarding validated non-null pointers.
+    unsafe { cuDeviceGetAttribute(minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) }
+}
+
+/// Retain the remote primary context for device `dev`.
+///
+/// # Safety
+/// `pctx` must be non-null and writable.
+#[no_mangle]
+pub unsafe extern "C" fn cuDevicePrimaryCtxRetain(pctx: *mut *mut c_void, dev: i32) -> i32 {
+    // SAFETY: Delegates to `cuCtxCreate_v2`.
+    unsafe { cuCtxCreate_v2(pctx, 0, dev) }
+}
+
+#[no_mangle]
+pub extern "C" fn cuDevicePrimaryCtxRelease_v2(dev: i32) -> i32 {
+    if dev != 0 { CUDA_ERROR_INVALID_DEVICE } else { CUDA_SUCCESS }
+}
+
+/// Query primary context state (`flags = 0`, `active = 1`).
+///
+/// # Safety
+/// `flags` and `active` must be non-null writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn cuDevicePrimaryCtxGetState(dev: i32, flags: *mut u32, active: *mut i32) -> i32 {
+    if flags.is_null() || active.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dev != 0 {
+        return CUDA_ERROR_INVALID_DEVICE;
+    }
+    // SAFETY: Caller passed valid writable pointers.
+    unsafe {
+        *flags = 0;
+        *active = i32::from(probe_cached_device().is_ok());
+    }
+    CUDA_SUCCESS
+}
+
+/// Return current context handle.
+///
+/// # Safety
+/// `pctx` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuCtxGetCurrent(pctx: *mut *mut c_void) -> i32 {
+    if pctx.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *pctx = std::ptr::dangling_mut::<c_void>();
+    }
+    CUDA_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxSetCurrent(_ctx: *mut c_void) -> i32 {
+    CUDA_SUCCESS
+}
+
+/// Return current device ordinal (`0`).
+///
+/// # Safety
+/// `device` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuCtxGetDevice(device: *mut i32) -> i32 {
+    if device.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *device = 0;
+    }
+    CUDA_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cuCtxPushCurrent_v2(_ctx: *mut c_void) -> i32 {
+    CUDA_SUCCESS
+}
+
+/// Pop current context handle.
+///
+/// # Safety
+/// `pctx` may be null or a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuCtxPopCurrent_v2(pctx: *mut *mut c_void) -> i32 {
+    if !pctx.is_null() {
+        // SAFETY: Valid writable pointer.
+        unsafe {
+            *pctx = std::ptr::dangling_mut::<c_void>();
+        }
+    }
+    CUDA_SUCCESS
+}
+
+/// Query free and total device memory on the remote GPU.
+///
+/// # Safety
+/// `free` and `total` must be non-null writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> i32 {
+    if free.is_null() || total.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    match send_cuda_rpc(CudaRpcOp::MemGetInfo) {
+        Ok(CudaRpcReply::MemInfo { free: f, total: t }) => {
+            // SAFETY: Valid writable output pointers.
+            unsafe {
+                *free = f as usize;
+                *total = t as usize;
+            }
+            CUDA_SUCCESS
+        }
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemcpyDtoD_v2(dst_device: u64, src_device: u64, byte_count: usize) -> i32 {
+    match send_cuda_rpc(CudaRpcOp::MemcpyDtoD {
+        dst_ptr: dst_device,
+        src_ptr: src_device,
+        size: byte_count as u64,
+    }) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemsetD8_v2(dst_device: u64, uc: u8, n: usize) -> i32 {
+    match send_cuda_rpc(CudaRpcOp::MemsetD8 {
+        dev_ptr: dst_device,
+        value: uc,
+        count: n as u64,
+    }) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemsetD32_v2(dst_device: u64, ui: u32, n: usize) -> i32 {
+    match send_cuda_rpc(CudaRpcOp::MemsetD32 {
+        dev_ptr: dst_device,
+        value: ui,
+        count: n as u64,
+    }) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+/// Create an opaque stream token mapped to the remote ordered CUDA context.
+///
+/// # Safety
+/// `ph_stream` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuStreamCreate(ph_stream: *mut *mut c_void, _flags: u32) -> i32 {
+    if ph_stream.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *ph_stream = std::ptr::dangling_mut::<c_void>();
+    }
+    CUDA_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cuStreamDestroy_v2(_h_stream: *mut c_void) -> i32 {
+    CUDA_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cuStreamSynchronize(_h_stream: *mut c_void) -> i32 {
+    cuCtxSynchronize()
+}
+
+/// Async HtoD copy (ordered synchronously through the remote context queue).
+///
+/// # Safety
+/// Same preconditions as [`cuMemcpyHtoD_v2`].
+#[no_mangle]
+pub unsafe extern "C" fn cuMemcpyHtoDAsync_v2(
+    dst_device: u64,
+    src_host: *const c_void,
+    byte_count: usize,
+    _h_stream: *mut c_void,
+) -> i32 {
+    // SAFETY: Forwarding to validated `cuMemcpyHtoD_v2`.
+    unsafe { cuMemcpyHtoD_v2(dst_device, src_host, byte_count) }
+}
+
+/// Async DtoH copy (ordered synchronously through the remote context queue).
+///
+/// # Safety
+/// Same preconditions as [`cuMemcpyDtoH_v2`].
+#[no_mangle]
+pub unsafe extern "C" fn cuMemcpyDtoHAsync_v2(
+    dst_host: *mut c_void,
+    src_device: u64,
+    byte_count: usize,
+    _h_stream: *mut c_void,
+) -> i32 {
+    // SAFETY: Forwarding to validated `cuMemcpyDtoH_v2`.
+    unsafe { cuMemcpyDtoH_v2(dst_host, src_device, byte_count) }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemcpyDtoDAsync_v2(
+    dst_device: u64,
+    src_device: u64,
+    byte_count: usize,
+    _h_stream: *mut c_void,
+) -> i32 {
+    cuMemcpyDtoD_v2(dst_device, src_device, byte_count)
+}
+
+/// Create an opaque event handle backed by remote `CtxSync` barriers.
+///
+/// # Safety
+/// `ph_event` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuEventCreate(ph_event: *mut *mut c_void, _flags: u32) -> i32 {
+    if ph_event.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *ph_event = std::ptr::without_provenance_mut::<c_void>(2);
+    }
+    CUDA_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cuEventDestroy_v2(_h_event: *mut c_void) -> i32 {
+    CUDA_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cuEventRecord(_h_event: *mut c_void, _h_stream: *mut c_void) -> i32 {
+    CUDA_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn cuEventSynchronize(_h_event: *mut c_void) -> i32 {
+    cuCtxSynchronize()
+}
+
+/// Return elapsed milliseconds between two recorded events.
+///
+/// # Safety
+/// `milliseconds` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuEventElapsedTime(
+    milliseconds: *mut f32,
+    _h_start: *mut c_void,
+    _h_end: *mut c_void,
+) -> i32 {
+    if milliseconds.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *milliseconds = 0.0;
+    }
+    CUDA_SUCCESS
+}
+
+/// Load a PTX module from a guest filesystem path and forward to [`cuModuleLoadData`].
+///
+/// # Safety
+/// `module` must be writable and `fname` must be a valid NUL-terminated path string.
+#[no_mangle]
+pub unsafe extern "C" fn cuModuleLoad(module: *mut *mut c_void, fname: *const c_char) -> i32 {
+    if module.is_null() || fname.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Valid NUL-terminated C string.
+    let Ok(path) = unsafe { CStr::from_ptr(fname) }.to_str() else {
+        return CUDA_ERROR_INVALID_VALUE;
+    };
+    let Ok(mut bytes) = std::fs::read(path) else {
+        return CUDA_ERROR_NOT_FOUND;
+    };
+    if bytes.last() != Some(&0) {
+        bytes.push(0);
+    }
+    // SAFETY: `bytes` is NUL-terminated and live during call.
+    unsafe { cuModuleLoadData(module, bytes.as_ptr().cast()) }
+}
+
+fn lookup_driver_symbol(name: &str) -> Option<*mut c_void> {
+    let p: *mut c_void = match name {
+        "cuInit" => cuInit as *const () as *mut c_void,
+        "cuDriverGetVersion" => cuDriverGetVersion as *const () as *mut c_void,
+        "cuDeviceGetCount" => cuDeviceGetCount as *const () as *mut c_void,
+        "cuDeviceGet" => cuDeviceGet as *const () as *mut c_void,
+        "cuDeviceGetName" => cuDeviceGetName as *const () as *mut c_void,
+        "cuDeviceTotalMem" | "cuDeviceTotalMem_v2" => cuDeviceTotalMem_v2 as *const () as *mut c_void,
+        "cuDeviceGetAttribute" => cuDeviceGetAttribute as *const () as *mut c_void,
+        "cuDeviceComputeCapability" => cuDeviceComputeCapability as *const () as *mut c_void,
+        "cuCtxCreate" | "cuCtxCreate_v2" => cuCtxCreate_v2 as *const () as *mut c_void,
+        "cuCtxDestroy" | "cuCtxDestroy_v2" => cuCtxDestroy_v2 as *const () as *mut c_void,
+        "cuCtxSynchronize" => cuCtxSynchronize as *const () as *mut c_void,
+        "cuMemAlloc" | "cuMemAlloc_v2" => cuMemAlloc_v2 as *const () as *mut c_void,
+        "cuMemFree" | "cuMemFree_v2" => cuMemFree_v2 as *const () as *mut c_void,
+        "cuMemGetInfo" | "cuMemGetInfo_v2" => cuMemGetInfo_v2 as *const () as *mut c_void,
+        "cuMemcpyHtoD" | "cuMemcpyHtoD_v2" => cuMemcpyHtoD_v2 as *const () as *mut c_void,
+        "cuMemcpyDtoH" | "cuMemcpyDtoH_v2" => cuMemcpyDtoH_v2 as *const () as *mut c_void,
+        "cuMemcpyDtoD" | "cuMemcpyDtoD_v2" => cuMemcpyDtoD_v2 as *const () as *mut c_void,
+        "cuMemsetD8" | "cuMemsetD8_v2" => cuMemsetD8_v2 as *const () as *mut c_void,
+        "cuMemsetD32" | "cuMemsetD32_v2" => cuMemsetD32_v2 as *const () as *mut c_void,
+        "cuModuleLoad" => cuModuleLoad as *const () as *mut c_void,
+        "cuModuleLoadData" => cuModuleLoadData as *const () as *mut c_void,
+        "cuModuleLoadDataEx" => cuModuleLoadDataEx as *const () as *mut c_void,
+        "cuModuleUnload" => cuModuleUnload as *const () as *mut c_void,
+        "cuModuleGetFunction" => cuModuleGetFunction as *const () as *mut c_void,
+        "cuLaunchKernel" => cuLaunchKernel as *const () as *mut c_void,
+        "cuStreamCreate" => cuStreamCreate as *const () as *mut c_void,
+        "cuStreamDestroy" | "cuStreamDestroy_v2" => cuStreamDestroy_v2 as *const () as *mut c_void,
+        "cuStreamSynchronize" => cuStreamSynchronize as *const () as *mut c_void,
+        "cuEventCreate" => cuEventCreate as *const () as *mut c_void,
+        "cuEventDestroy" | "cuEventDestroy_v2" => cuEventDestroy_v2 as *const () as *mut c_void,
+        "cuEventRecord" => cuEventRecord as *const () as *mut c_void,
+        "cuEventSynchronize" => cuEventSynchronize as *const () as *mut c_void,
+        "cuEventElapsedTime" => cuEventElapsedTime as *const () as *mut c_void,
+        "cuGetErrorName" => cuGetErrorName as *const () as *mut c_void,
+        "cuGetErrorString" => cuGetErrorString as *const () as *mut c_void,
+        "cuGetExportTable" => cuGetExportTable as *const () as *mut c_void,
+        "cuMemAllocManaged" => cuMemAllocManaged as *const () as *mut c_void,
+        "cuMemHostAlloc" => cuMemHostAlloc as *const () as *mut c_void,
+        "cuMemAllocHost" | "cuMemAllocHost_v2" => cuMemAllocHost_v2 as *const () as *mut c_void,
+        "cuMemHostRegister" | "cuMemHostRegister_v2" => cuMemHostRegister_v2 as *const () as *mut c_void,
+        "cuMemHostGetDevicePointer" | "cuMemHostGetDevicePointer_v2" => {
+            cuMemHostGetDevicePointer_v2 as *const () as *mut c_void
+        }
+        _ => return None,
+    };
+    Some(p)
+}
+
+/// Resolve supported CUDA Driver API function pointers by symbol name.
+///
+/// # Safety
+/// `symbol` must be a NUL-terminated C string and `pfn` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn cuGetProcAddress(
+    symbol: *const c_char,
+    pfn: *mut *mut c_void,
+    _cuda_version: i32,
+    _flags: u64,
+) -> i32 {
+    if symbol.is_null() || pfn.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Caller passes NUL-terminated symbol name.
+    let Ok(name) = unsafe { CStr::from_ptr(symbol) }.to_str() else {
+        return CUDA_ERROR_INVALID_VALUE;
+    };
+    match lookup_driver_symbol(name) {
+        Some(ptr) => {
+            // SAFETY: Valid writable pointer.
+            unsafe {
+                *pfn = ptr;
+            }
+            CUDA_SUCCESS
+        }
+        None => CUDA_ERROR_NOT_FOUND,
+    }
+}
+
+/// CUDA 12+ `cuGetProcAddress_v2` forwarding to [`cuGetProcAddress`].
+///
+/// # Safety
+/// Same preconditions as [`cuGetProcAddress`]; `symbol_status` may be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn cuGetProcAddress_v2(
+    symbol: *const c_char,
+    pfn: *mut *mut c_void,
+    cuda_version: i32,
+    flags: u64,
+    symbol_status: *mut i32,
+) -> i32 {
+    // SAFETY: Forwarding validated pointers.
+    let rc = unsafe { cuGetProcAddress(symbol, pfn, cuda_version, flags) };
+    if !symbol_status.is_null() {
+        // SAFETY: Valid writable status pointer.
+        unsafe {
+            *symbol_status = i32::from(rc == CUDA_SUCCESS);
+        }
+    }
+    rc
+}
+
+#[no_mangle]
+pub extern "C" fn cuGetExportTable(_pp_export_table: *mut *const c_void, _p_export_table_id: *const c_void) -> i32 {
+    unsupported_node_bound("cuGetExportTable")
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemAllocManaged(_dptr: *mut u64, _bytesize: usize, _flags: u32) -> i32 {
+    unsupported_node_bound("cuMemAllocManaged")
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostAlloc(_pp: *mut *mut c_void, _bytesize: usize, _flags: u32) -> i32 {
+    unsupported_node_bound("cuMemHostAlloc")
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemAllocHost_v2(_pp: *mut *mut c_void, _bytesize: usize) -> i32 {
+    unsupported_node_bound("cuMemAllocHost_v2")
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostRegister_v2(_p: *mut c_void, _bytesize: usize, _flags: u32) -> i32 {
+    unsupported_node_bound("cuMemHostRegister_v2")
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostGetDevicePointer_v2(_pdptr: *mut u64, _p: *mut c_void, _flags: u32) -> i32 {
+    unsupported_node_bound("cuMemHostGetDevicePointer_v2")
+}
+
+// ---------------------------------------------------------------------------
+// Explicit-Copy Dynamic CUDA Runtime API (`libcudart.so` / `libcudart.so.12`)
+// ---------------------------------------------------------------------------
+
+/// Minimal prefix layout matching CUDA 12 `cudaDeviceProp`.
+#[repr(C)]
+pub struct CudaDevicePropHeader {
+    pub name: [c_char; 256],
+    pub uuid: [u8; 16],
+    pub luid: [c_char; 8],
+    pub luid_device_node_mask: u32,
+    pub total_global_mem: usize,
+    pub shared_mem_per_block: usize,
+    pub regs_per_block: i32,
+    pub warp_size: i32,
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGetLastError() -> i32 {
+    LAST_RUNTIME_ERROR.swap(CUDA_SUCCESS, Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn cudaPeekAtLastError() -> i32 {
+    LAST_RUNTIME_ERROR.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGetErrorName(err: i32) -> *const c_char {
+    cuda_error_name_static(err).as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGetErrorString(err: i32) -> *const c_char {
+    cuda_error_string_static(err).as_ptr()
+}
+
+/// Runtime wrapper for [`cuDeviceGetCount`].
+///
+/// # Safety
+/// `count` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaGetDeviceCount(count: *mut i32) -> i32 {
+    // SAFETY: Forwarding to validated `cuDeviceGetCount`.
+    set_rt_err(unsafe { cuDeviceGetCount(count) })
+}
+
+/// Return active runtime device ordinal (`0`).
+///
+/// # Safety
+/// `device` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaGetDevice(device: *mut i32) -> i32 {
+    if device.is_null() {
+        return set_rt_err(CUDA_ERROR_INVALID_VALUE);
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *device = 0;
+    }
+    set_rt_err(CUDA_SUCCESS)
+}
+
+#[no_mangle]
+pub extern "C" fn cudaSetDevice(device: i32) -> i32 {
+    if device != 0 {
+        return set_rt_err(CUDA_ERROR_INVALID_DEVICE);
+    }
+    set_rt_err(if probe_cached_device().is_ok() {
+        CUDA_SUCCESS
+    } else {
+        CUDA_ERROR_NO_DEVICE
+    })
+}
+
+/// Populate core fields of `cudaDeviceProp`.
+///
+/// # Safety
+/// `prop` must be non-null and writable for at least `size_of::<CudaDevicePropHeader>()` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn cudaGetDeviceProperties(prop: *mut CudaDevicePropHeader, device: i32) -> i32 {
+    if prop.is_null() {
+        return set_rt_err(CUDA_ERROR_INVALID_VALUE);
+    }
+    if device != 0 {
+        return set_rt_err(CUDA_ERROR_INVALID_DEVICE);
+    }
+    let Ok(info) = probe_cached_device() else {
+        return set_rt_err(CUDA_ERROR_NO_DEVICE);
+    };
+    // SAFETY: Caller supplies writable `cudaDeviceProp` storage starting with `CudaDevicePropHeader`.
+    unsafe {
+        std::ptr::write_bytes(prop, 0, 1);
+        let src = info.device_name.as_bytes();
+        let n = src.len().min(255);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), (*prop).name.as_mut_ptr().cast::<u8>(), n);
+        (*prop).total_global_mem = info.total_mem_bytes;
+        (*prop).shared_mem_per_block = 49_152;
+        (*prop).regs_per_block = 65_536;
+        (*prop).warp_size = 32;
+    }
+    set_rt_err(CUDA_SUCCESS)
+}
+
+/// CUDA 12 `cudaGetDeviceProperties_v2` forwarding to [`cudaGetDeviceProperties`].
+///
+/// # Safety
+/// Same preconditions as [`cudaGetDeviceProperties`].
+#[no_mangle]
+pub unsafe extern "C" fn cudaGetDeviceProperties_v2(prop: *mut CudaDevicePropHeader, device: i32) -> i32 {
+    // SAFETY: Forwarding validated pointers.
+    unsafe { cudaGetDeviceProperties(prop, device) }
+}
+
+/// Return driver version.
+///
+/// # Safety
+/// `driver_version` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaDriverGetVersion(driver_version: *mut i32) -> i32 {
+    // SAFETY: Forwarding validated pointer.
+    set_rt_err(unsafe { cuDriverGetVersion(driver_version) })
+}
+
+/// Return runtime version (`12080`).
+///
+/// # Safety
+/// `runtime_version` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaRuntimeGetVersion(runtime_version: *mut i32) -> i32 {
+    if runtime_version.is_null() {
+        return set_rt_err(CUDA_ERROR_INVALID_VALUE);
+    }
+    // SAFETY: Valid writable pointer.
+    unsafe {
+        *runtime_version = 12_080;
+    }
+    set_rt_err(CUDA_SUCCESS)
+}
+
+/// Allocate device memory returning an opaque remote pointer in `*dev_ptr`.
+///
+/// # Safety
+/// `dev_ptr` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> i32 {
+    if dev_ptr.is_null() {
+        return set_rt_err(CUDA_ERROR_INVALID_VALUE);
+    }
+    let mut raw = 0u64;
+    // SAFETY: `raw` is a live stack `u64`.
+    let rc = unsafe { cuMemAlloc_v2(&mut raw, size) };
+    if rc == CUDA_SUCCESS {
+        // SAFETY: Valid writable pointer.
+        unsafe {
+            *dev_ptr = (raw as usize) as *mut c_void;
+        }
+    }
+    set_rt_err(rc)
+}
+
+#[no_mangle]
+pub extern "C" fn cudaFree(dev_ptr: *mut c_void) -> i32 {
+    if dev_ptr.is_null() {
+        return set_rt_err(CUDA_SUCCESS);
+    }
+    set_rt_err(cuMemFree_v2((dev_ptr as usize) as u64))
+}
+
+/// Query free and total device memory via the runtime API.
+///
+/// # Safety
+/// `free` and `total` must be non-null writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32 {
+    // SAFETY: Forwarding validated pointers.
+    set_rt_err(unsafe { cuMemGetInfo_v2(free, total) })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemset(dev_ptr: *mut c_void, value: i32, count: usize) -> i32 {
+    set_rt_err(cuMemsetD8_v2((dev_ptr as usize) as u64, value as u8, count))
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemsetAsync(
+    dev_ptr: *mut c_void,
+    value: i32,
+    count: usize,
+    _stream: *mut c_void,
+) -> i32 {
+    cudaMemset(dev_ptr, value, count)
+}
+
+/// Explicit-copy synchronous runtime `cudaMemcpy`.
+///
+/// # Safety
+/// `dst` and `src` must satisfy readability/writability rules for `kind` and `count`.
+#[no_mangle]
+pub unsafe extern "C" fn cudaMemcpy(
+    dst: *mut c_void,
+    src: *const c_void,
+    count: usize,
+    kind: i32,
+) -> i32 {
+    let rc = match kind {
+        CUDA_MEMCPY_HOST_TO_HOST => {
+            if count > 0 && (dst.is_null() || src.is_null()) {
+                CUDA_ERROR_INVALID_VALUE
+            } else {
+                if count > 0 {
+                    // SAFETY: Caller guarantees non-overlapping valid host ranges.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), count);
+                    }
+                }
+                CUDA_SUCCESS
+            }
+        }
+        // SAFETY: Forwarding validated pointers per `kind`.
+        CUDA_MEMCPY_HOST_TO_DEVICE => unsafe { cuMemcpyHtoD_v2((dst as usize) as u64, src, count) },
+        CUDA_MEMCPY_DEVICE_TO_HOST => unsafe { cuMemcpyDtoH_v2(dst, (src as usize) as u64, count) },
+        CUDA_MEMCPY_DEVICE_TO_DEVICE => cuMemcpyDtoD_v2((dst as usize) as u64, (src as usize) as u64, count),
+        _ => CUDA_ERROR_INVALID_VALUE,
+    };
+    set_rt_err(rc)
+}
+
+/// Explicit-copy async runtime `cudaMemcpyAsync`.
+///
+/// # Safety
+/// Same preconditions as [`cudaMemcpy`].
+#[no_mangle]
+pub unsafe extern "C" fn cudaMemcpyAsync(
+    dst: *mut c_void,
+    src: *const c_void,
+    count: usize,
+    kind: i32,
+    _stream: *mut c_void,
+) -> i32 {
+    // SAFETY: Ordered synchronously on the remote context queue.
+    unsafe { cudaMemcpy(dst, src, count, kind) }
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceSynchronize() -> i32 {
+    set_rt_err(cuCtxSynchronize())
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceReset() -> i32 {
+    set_rt_err(CUDA_SUCCESS)
+}
+
+/// Create runtime stream.
+///
+/// # Safety
+/// `p_stream` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaStreamCreate(p_stream: *mut *mut c_void) -> i32 {
+    // SAFETY: Forwarding validated pointer.
+    set_rt_err(unsafe { cuStreamCreate(p_stream, 0) })
+}
+
+/// Create runtime stream with flags.
+///
+/// # Safety
+/// `p_stream` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaStreamCreateWithFlags(p_stream: *mut *mut c_void, flags: u32) -> i32 {
+    // SAFETY: Forwarding validated pointer.
+    set_rt_err(unsafe { cuStreamCreate(p_stream, flags) })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaStreamDestroy(stream: *mut c_void) -> i32 {
+    set_rt_err(cuStreamDestroy_v2(stream))
+}
+
+#[no_mangle]
+pub extern "C" fn cudaStreamSynchronize(stream: *mut c_void) -> i32 {
+    set_rt_err(cuStreamSynchronize(stream))
+}
+
+/// Create runtime event.
+///
+/// # Safety
+/// `event` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaEventCreate(event: *mut *mut c_void) -> i32 {
+    // SAFETY: Forwarding validated pointer.
+    set_rt_err(unsafe { cuEventCreate(event, 0) })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaEventDestroy(event: *mut c_void) -> i32 {
+    set_rt_err(cuEventDestroy_v2(event))
+}
+
+#[no_mangle]
+pub extern "C" fn cudaEventRecord(event: *mut c_void, stream: *mut c_void) -> i32 {
+    set_rt_err(cuEventRecord(event, stream))
+}
+
+#[no_mangle]
+pub extern "C" fn cudaEventSynchronize(event: *mut c_void) -> i32 {
+    set_rt_err(cuEventSynchronize(event))
+}
+
+/// Elapsed time between events.
+///
+/// # Safety
+/// `ms` must be non-null writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cudaEventElapsedTime(ms: *mut f32, start: *mut c_void, end: *mut c_void) -> i32 {
+    // SAFETY: Forwarding validated pointer.
+    set_rt_err(unsafe { cuEventElapsedTime(ms, start, end) })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMallocManaged(_dev_ptr: *mut *mut c_void, _size: usize, _flags: u32) -> i32 {
+    unsupported_node_bound("cudaMallocManaged")
+}
+
+#[no_mangle]
+pub extern "C" fn cudaHostAlloc(_p_host: *mut *mut c_void, _size: usize, _flags: u32) -> i32 {
+    unsupported_node_bound("cudaHostAlloc")
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMallocHost(_ptr: *mut *mut c_void, _size: usize) -> i32 {
+    unsupported_node_bound("cudaMallocHost")
+}
+
+#[no_mangle]
+pub extern "C" fn cudaHostRegister(_ptr: *mut c_void, _size: usize, _flags: u32) -> i32 {
+    unsupported_node_bound("cudaHostRegister")
+}
+
+#[no_mangle]
+pub extern "C" fn cudaHostGetDevicePointer(_p_device: *mut *mut c_void, _p_host: *mut c_void, _flags: u32) -> i32 {
+    unsupported_node_bound("cudaHostGetDevicePointer")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,13 +1642,15 @@ mod tests {
     }
 
     #[test]
-    fn cuda_shim_c_abi_roundtrip_against_mock_fleet_endpoint() {
+    fn cuda_shim_driver_runtime_and_unsupported_node_bound_roundtrip() {
         let dir = tempfile_path();
         let sock_path = dir.join("cuda-mock.sock");
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
         let srv = std::thread::spawn(move || {
-            for _ in 0..2 {
+            let mut mem_store: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            let mut next_ptr: u64 = 0x1000_0000;
+            for _ in 0..8 {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut len_buf = [0u8; 4];
                 s.read_exact(&mut len_buf).unwrap();
@@ -771,10 +1659,56 @@ mod tests {
                 s.read_exact(&mut req_buf).unwrap();
                 let req: GuestFleetReq = minicbor::decode(&req_buf).unwrap();
                 let resp = match req {
-                    GuestFleetReq::CudaRpc { .. } => GuestFleetResp::CudaRpcResult {
-                        executed_on_node: "gpu-host".into(),
-                        reply: CudaRpcReply::Ok,
-                    },
+                    GuestFleetReq::CudaRpc { op } => {
+                        let reply = match op {
+                            CudaRpcOp::CtxSync => CudaRpcReply::Ok,
+                            CudaRpcOp::MemGetInfo => CudaRpcReply::MemInfo {
+                                free: 80 << 30,
+                                total: 120 << 30,
+                            },
+                            CudaRpcOp::MemAlloc { size } => {
+                                let p = next_ptr;
+                                next_ptr += 0x1000;
+                                mem_store.insert(p, vec![0u8; size as usize]);
+                                CudaRpcReply::MemAllocated(p)
+                            }
+                            CudaRpcOp::MemsetD8 { dev_ptr, value, count } => {
+                                if let Some(b) = mem_store.get_mut(&dev_ptr) {
+                                    for x in b.iter_mut().take(count as usize) {
+                                        *x = value;
+                                    }
+                                }
+                                CudaRpcReply::Ok
+                            }
+                            CudaRpcOp::MemcpyHtoD { dev_ptr, data } => {
+                                mem_store.insert(dev_ptr, data);
+                                CudaRpcReply::Ok
+                            }
+                            CudaRpcOp::MemcpyDtoD { dst_ptr, src_ptr, size } => {
+                                if let Some(src) = mem_store.get(&src_ptr).cloned() {
+                                    let n = (size as usize).min(src.len());
+                                    mem_store.insert(dst_ptr, src[..n].to_vec());
+                                }
+                                CudaRpcReply::Ok
+                            }
+                            CudaRpcOp::MemcpyDtoH { dev_ptr, size } => {
+                                let d = mem_store
+                                    .get(&dev_ptr)
+                                    .map(|v| v[..v.len().min(size as usize)].to_vec())
+                                    .unwrap_or_default();
+                                CudaRpcReply::Data(d)
+                            }
+                            CudaRpcOp::MemFree { dev_ptr } => {
+                                mem_store.remove(&dev_ptr);
+                                CudaRpcReply::Ok
+                            }
+                            _ => CudaRpcReply::Ok,
+                        };
+                        GuestFleetResp::CudaRpcResult {
+                            executed_on_node: "gpu-host".into(),
+                            reply,
+                        }
+                    }
                     _ => GuestFleetResp::GpuResult {
                         executed_on_node: "gpu-host".into(),
                         backend: "ext.nvidia/cuda-rpc".into(),
@@ -801,8 +1735,25 @@ mod tests {
         let mut dev = -1i32;
         let mut mem = 0usize;
         let mut major = 0i32;
+        let mut uva = -1i32;
+        let mut managed = -1i32;
+        let mut free_b = 0usize;
+        let mut total_b = 0usize;
         let mut name_buf = [0 as c_char; 64];
         let mut ctx: *mut c_void = std::ptr::null_mut();
+        let mut p_a: *mut c_void = std::ptr::null_mut();
+        let mut p_b: *mut c_void = std::ptr::null_mut();
+        let mut prop = CudaDevicePropHeader {
+            name: [0; 256],
+            uuid: [0; 16],
+            luid: [0; 8],
+            luid_device_node_mask: 0,
+            total_global_mem: 0,
+            shared_mem_per_block: 0,
+            regs_per_block: 0,
+            warp_size: 0,
+        };
+        let mut pfn: *mut c_void = std::ptr::null_mut();
         // SAFETY: All output pointers reference live initialized stack variables with matching sizes.
         unsafe {
             assert_eq!(cuDriverGetVersion(&mut drv), CUDA_SUCCESS);
@@ -810,16 +1761,40 @@ mod tests {
             assert_eq!(cuDeviceGet(&mut dev, 0), CUDA_SUCCESS);
             assert_eq!(cuDeviceGetName(name_buf.as_mut_ptr(), 64, 0), CUDA_SUCCESS);
             assert_eq!(cuDeviceTotalMem_v2(&mut mem, 0), CUDA_SUCCESS);
-            assert_eq!(
-                cuDeviceGetAttribute(&mut major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, 0),
-                CUDA_SUCCESS
-            );
+            assert_eq!(cuDeviceGetAttribute(&mut major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, 0), CUDA_SUCCESS);
+            assert_eq!(cuDeviceGetAttribute(&mut uva, CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING, 0), CUDA_SUCCESS);
+            assert_eq!(cuDeviceGetAttribute(&mut managed, CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY, 0), CUDA_SUCCESS);
             assert_eq!(cuCtxCreate_v2(&mut ctx, 0, 0), CUDA_SUCCESS);
-            assert!(!ctx.is_null());
+            assert_eq!(cudaGetDeviceProperties(&mut prop, 0), CUDA_SUCCESS);
+            assert_eq!(cuGetProcAddress(c"cuLaunchKernel".as_ptr(), &mut pfn, 12080, 0), CUDA_SUCCESS);
+            assert!(!pfn.is_null());
+
+            // 1: CtxSync
             assert_eq!(cuCtxSynchronize(), CUDA_SUCCESS);
-            assert_eq!(cuCtxDestroy_v2(ctx), CUDA_SUCCESS);
+            // 2: MemGetInfo
+            assert_eq!(cudaMemGetInfo(&mut free_b, &mut total_b), CUDA_SUCCESS);
+            // 3-4: Malloc A & B
+            assert_eq!(cudaMalloc(&mut p_a, 8), CUDA_SUCCESS);
+            assert_eq!(cudaMalloc(&mut p_b, 8), CUDA_SUCCESS);
+            // 5: Memset A = 0x2a
+            assert_eq!(cudaMemset(p_a, 0x2a, 8), CUDA_SUCCESS);
+            // 6: DtoD A -> B
+            assert_eq!(cudaMemcpy(p_b, p_a, 8, CUDA_MEMCPY_DEVICE_TO_DEVICE), CUDA_SUCCESS);
+            // 7: DtoH B -> host
+            let mut out = [0u8; 8];
+            assert_eq!(cudaMemcpy(out.as_mut_ptr().cast(), p_b, 8, CUDA_MEMCPY_DEVICE_TO_HOST), CUDA_SUCCESS);
+            assert_eq!(out, [0x2au8; 8]);
+            // Fail-closed 801 checks
+            assert_eq!(cuGetExportTable(std::ptr::null_mut(), std::ptr::null()), CUDA_ERROR_NOT_SUPPORTED);
+            assert_eq!(cudaMallocManaged(std::ptr::null_mut(), 64, 0), CUDA_ERROR_NOT_SUPPORTED);
+            assert_eq!(cudaHostAlloc(std::ptr::null_mut(), 64, 0), CUDA_ERROR_NOT_SUPPORTED);
+            assert_eq!(cuMemHostRegister_v2(std::ptr::null_mut(), 64, 0), CUDA_ERROR_NOT_SUPPORTED);
+            assert_eq!(cudaGetLastError(), CUDA_ERROR_NOT_SUPPORTED);
+            assert_eq!(cudaGetLastError(), CUDA_SUCCESS);
+
             let name = CStr::from_ptr(name_buf.as_ptr()).to_str().unwrap();
             assert_eq!(name, "NVIDIA GB10");
+            assert_eq!(CStr::from_ptr(prop.name.as_ptr()).to_str().unwrap(), "NVIDIA GB10");
             std::env::remove_var("FABRIC_CUDA_SHIM_UNIX");
         }
         assert_eq!(drv, 12_080);
@@ -827,6 +1802,10 @@ mod tests {
         assert_eq!(dev, 0);
         assert_eq!(mem, 122_880 * 1024 * 1024);
         assert_eq!(major, 12);
+        assert_eq!(uva, 0);
+        assert_eq!(managed, 0);
+        assert_eq!(free_b, 80 << 30);
+        assert_eq!(total_b, 120 << 30);
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

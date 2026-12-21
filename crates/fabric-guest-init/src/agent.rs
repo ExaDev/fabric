@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN,
-    ShellFrame,
+    RawBuffer, ShellFrame,
 };
 
 pub const DEFAULT_GUEST_PATH: &str =
@@ -265,6 +265,45 @@ pub fn run_pty_exec_helper(args: &[String]) -> i32 {
 
 #[cfg(not(unix))]
 pub fn run_pty_exec_helper(_args: &[String]) -> i32 {
+    127
+}
+
+/// Multi-call child helper: enters an isolated per-exec mount namespace (`CLONE_NEWNS` +
+/// optional `overlayfs`/`pivot_root`), sets `FABRIC_REMEXEC_DEPTH=1`, chdirs into `<cwd>`, and
+/// execs `<prog> [args...]`.
+#[cfg(unix)]
+pub fn run_ns_exec_helper(args: &[String]) -> i32 {
+    use std::os::unix::process::CommandExt;
+
+    if args.len() < 3 {
+        eprintln!("__ns-exec: expected <rootfs_epoch> <cwd> <prog> [args...]");
+        return 127;
+    }
+    let rootfs_epoch = args[0].parse::<u64>().unwrap_or(0);
+    let cwd = &args[1];
+    let prog = &args[2];
+    let prog_args = &args[3..];
+
+    #[cfg(target_os = "linux")]
+    if let Err(e) = fabric_linux_ffi::ns_exec::enter_isolated_exec_ns(rootfs_epoch) {
+        eprintln!("__ns-exec isolation warning: {e}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = rootfs_epoch;
+
+    if Path::new(cwd).is_dir() {
+        let _ = std::env::set_current_dir(cwd);
+    }
+    let err = Command::new(prog)
+        .args(prog_args)
+        .env("FABRIC_REMEXEC_DEPTH", "1")
+        .exec();
+    eprintln!("__ns-exec exec {prog}: {err}");
+    127
+}
+
+#[cfg(not(unix))]
+pub fn run_ns_exec_helper(_args: &[String]) -> i32 {
     127
 }
 
@@ -703,6 +742,27 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             let resp = execute_oneshot(&argv, cwd.as_deref(), &env, stdin, workspace_mounted);
             write_frame(&mut stream, &resp)?;
         }
+        GuestAgentReq::ExecIsolated {
+            argv,
+            cwd,
+            env,
+            stdin,
+            rootfs_epoch,
+        } => {
+            let eff_cwd = cwd
+                .as_deref()
+                .unwrap_or_else(|| default_cwd(workspace_mounted))
+                .to_string();
+            let mut wrapped = vec![
+                "/run/fabric/stub-exec".to_string(),
+                "__ns-exec".to_string(),
+                rootfs_epoch.to_string(),
+                eff_cwd.clone(),
+            ];
+            wrapped.extend(argv);
+            let resp = execute_oneshot(&wrapped, Some(&eff_cwd), &env, stdin, workspace_mounted);
+            write_frame(&mut stream, &resp)?;
+        }
         GuestAgentReq::ShellStart {
             argv,
             cwd,
@@ -895,6 +955,7 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 sun_path: sun_path.clone(),
             }
         }
+        "gpu-devices" => GuestFleetReq::FleetStatus,
         "metal-compute" => {
             let mut msl_source = String::from(
                 "#include <metal_stdlib>\n\
@@ -910,11 +971,39 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
             let mut fn_name = "vec_add".to_string();
             let mut input_a = vec![1.5f32, 2.25, 3.0, 4.75];
             let mut input_b = vec![10.0f32, 20.0, 30.0, 40.0];
+            let mut target_peer: Option<String> = None;
+            let mut multi_inputs: Vec<RawBuffer> = Vec::new();
+            let mut multi_out_lens: Vec<u32> = Vec::new();
+            let mut grid_dim: Option<[u32; 3]> = None;
+            let mut tg_dim: Option<[u32; 3]> = None;
+            let parse_dims = |s: &str| -> [u32; 3] {
+                let mut d = [1u32; 3];
+                for (i, part) in s.split(',').take(3).enumerate() {
+                    if let Ok(v) = part.trim().parse::<u32>() {
+                        d[i] = v.max(1);
+                    }
+                }
+                d
+            };
             let mut j = 0;
             while j < tail.len() {
                 match tail[j].as_str() {
+                    "--peer" if j + 1 < tail.len() => {
+                        target_peer = Some(tail[j + 1].clone());
+                        j += 2;
+                    }
                     "--msl" if j + 1 < tail.len() => {
                         msl_source = tail[j + 1].clone();
+                        j += 2;
+                    }
+                    "--msl-file" if j + 1 < tail.len() => {
+                        match std::fs::read_to_string(&tail[j + 1]) {
+                            Ok(s) => msl_source = s,
+                            Err(e) => {
+                                eprintln!("fabric-ctl metal-compute: read {}: {e}", tail[j + 1]);
+                                return 2;
+                            }
+                        }
                         j += 2;
                     }
                     "--fn" if j + 1 < tail.len() => {
@@ -935,20 +1024,76 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                             .collect();
                         j += 2;
                     }
+                    "--in-f32" if j + 1 < tail.len() => {
+                        let bytes: Vec<u8> = tail[j + 1]
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<f32>().ok())
+                            .flat_map(f32::to_le_bytes)
+                            .collect();
+                        multi_inputs.push(RawBuffer { data: bytes });
+                        j += 2;
+                    }
+                    "--out-f32" if j + 1 < tail.len() => {
+                        let cnt = tail[j + 1].trim().parse::<u32>().unwrap_or(0);
+                        if cnt == 0 {
+                            eprintln!("fabric-ctl metal-compute: --out-f32 must be > 0");
+                            return 2;
+                        }
+                        multi_out_lens.push(cnt.saturating_mul(4));
+                        j += 2;
+                    }
+                    "--grid" if j + 1 < tail.len() => {
+                        grid_dim = Some(parse_dims(&tail[j + 1]));
+                        j += 2;
+                    }
+                    "--tg" if j + 1 < tail.len() => {
+                        tg_dim = Some(parse_dims(&tail[j + 1]));
+                        j += 2;
+                    }
                     _ => {
                         j += 1;
                     }
                 }
             }
-            if input_a.is_empty() || input_a.len() != input_b.len() {
-                eprintln!("fabric-ctl metal-compute: --a and --b must be non-empty and equal length");
-                return 2;
-            }
-            GuestFleetReq::MetalCompute {
-                msl_source,
-                fn_name,
-                input_a_bits: input_a.into_iter().map(f32::to_bits).collect(),
-                input_b_bits: input_b.into_iter().map(f32::to_bits).collect(),
+            if !multi_inputs.is_empty() || !multi_out_lens.is_empty() || target_peer.is_some() {
+                if multi_inputs.is_empty() {
+                    multi_inputs.push(RawBuffer {
+                        data: input_a.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    });
+                    multi_inputs.push(RawBuffer {
+                        data: input_b.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    });
+                }
+                if multi_out_lens.is_empty() {
+                    multi_out_lens.push((input_a.len().max(1) as u32).saturating_mul(4));
+                }
+                let default_grid = [
+                    (multi_out_lens[0] / 4).max(1),
+                    1,
+                    1,
+                ];
+                let g = grid_dim.unwrap_or(default_grid);
+                let tg = tg_dim.unwrap_or([g[0].clamp(1, 64), g[1].clamp(1, 16), g[2].clamp(1, 4)]);
+                GuestFleetReq::MetalComputeMulti {
+                    peer: target_peer,
+                    msl_source,
+                    fn_name,
+                    input_buffers: multi_inputs,
+                    output_buffer_lens: multi_out_lens,
+                    grid_dim: g,
+                    threadgroup_dim: tg,
+                }
+            } else {
+                if input_a.is_empty() || input_a.len() != input_b.len() {
+                    eprintln!("fabric-ctl metal-compute: --a and --b must be non-empty and equal length");
+                    return 2;
+                }
+                GuestFleetReq::MetalCompute {
+                    msl_source,
+                    fn_name,
+                    input_a_bits: input_a.into_iter().map(f32::to_bits).collect(),
+                    input_b_bits: input_b.into_iter().map(f32::to_bits).collect(),
+                }
             }
         }
         other => {
@@ -1042,6 +1187,28 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 .map(|b| format!("{}", f32::from_bits(b)))
                 .collect();
             println!("node={executed_on_node} device={device_name} out={}", vals.join(","));
+            0
+        }
+        Ok(GuestFleetResp::MetalComputeMultiResult {
+            executed_on_node,
+            device_name,
+            outputs,
+        }) => {
+            let parts: Vec<String> = outputs
+                .into_iter()
+                .enumerate()
+                .map(|(i, buf)| {
+                    let vals: Vec<String> = buf
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| format!("{}", f32::from_le_bytes(c)))
+                        .collect();
+                    format!("out{i}={}", vals.join(","))
+                })
+                .collect();
+            println!("node={executed_on_node} device={device_name} {}", parts.join(" "));
             0
         }
         Ok(GuestFleetResp::Error { message }) => {

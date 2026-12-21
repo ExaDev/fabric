@@ -6,6 +6,18 @@ pub const REMOTE_SWAP_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const REMOTE_SWAP_CHUNK_BYTES: usize = 64 * 1024;
 pub const SWAP_STATUS_PATH: &str = "/run/fabric/swap-status.json";
 
+/// Parse optional `fabric.swap_mb=<N>` kernel cmdline token (clamped to `[512, 32768]` MiB).
+pub fn parse_cmdline_swap_bytes(cmdline: &str) -> u64 {
+    for tok in cmdline.split_whitespace() {
+        if let Some(val) = tok.strip_prefix("fabric.swap_mb=") {
+            if let Ok(mb) = val.parse::<u64>() {
+                return mb.clamp(512, 32_768).saturating_mul(1024 * 1024);
+            }
+        }
+    }
+    REMOTE_SWAP_SIZE_BYTES
+}
+
 /// Split an arbitrary `[offset, offset + len)` byte range into aligned `chunk_size` slices.
 pub fn split_swap_range(offset: u64, len: usize, chunk_size: usize) -> Vec<(u64, usize, usize)> {
     let cs = chunk_size.max(4096) as u64;
@@ -202,9 +214,12 @@ mod linux_swap {
                 write_status(false, 0, "nbd device missing");
                 return;
             }
+            let swap_size_bytes = fs::read_to_string("/proc/cmdline")
+                .map(|s| parse_cmdline_swap_bytes(&s))
+                .unwrap_or(REMOTE_SWAP_SIZE_BYTES);
             if let Err(e) = attach_nbd_device(
                 REMOTE_SWAP_DEVICE,
-                REMOTE_SWAP_SIZE_BYTES,
+                swap_size_bytes,
                 NBD_BLOCK_SIZE,
                 VsockSwapBackend::new(),
             ) {
@@ -212,7 +227,7 @@ mod linux_swap {
                 return;
             }
             // Write Linux swap v1 header directly in pure Rust (works with or without mkswap).
-            let hdr = build_swap_v1_header(REMOTE_SWAP_SIZE_BYTES, 4096);
+            let hdr = build_swap_v1_header(swap_size_bytes, 4096);
             match OpenOptions::new().write(true).open(REMOTE_SWAP_DEVICE) {
                 Ok(mut dev) => {
                     if let Err(e) = dev
@@ -237,13 +252,13 @@ mod linux_swap {
                     .or_else(|_| Command::new("/bin/busybox").args(["swapon", REMOTE_SWAP_DEVICE]).status())
                     .is_ok_and(|st| st.success());
             if swapon_ok {
-                write_status(true, REMOTE_SWAP_SIZE_BYTES, "remote-nbd-swap-active");
+                write_status(true, swap_size_bytes, "remote-nbd-swap-active");
                 println!(
-                    "FABRIC_SEAM_SWAP_READY device={REMOTE_SWAP_DEVICE} size_bytes={REMOTE_SWAP_SIZE_BYTES}"
+                    "FABRIC_SEAM_SWAP_READY device={REMOTE_SWAP_DEVICE} size_bytes={swap_size_bytes}"
                 );
                 let _ = io::stdout().flush();
             } else {
-                write_status(false, REMOTE_SWAP_SIZE_BYTES, "swapon failed");
+                write_status(false, swap_size_bytes, "swapon failed");
             }
         });
     }
@@ -263,5 +278,8 @@ mod tests {
     fn split_swap_range_chunks_cleanly() {
         let parts = split_swap_range(4096, 100_000, 65_536);
         assert_eq!(parts, vec![(4096, 0, 61_440), (65_536, 61_440, 38_560)]);
+        assert_eq!(parse_cmdline_swap_bytes("quiet fabric.swap_mb=16384"), 16_384 * 1024 * 1024);
+        assert_eq!(parse_cmdline_swap_bytes("quiet fabric.swap_mb=64"), 512 * 1024 * 1024);
+        assert_eq!(parse_cmdline_swap_bytes("quiet"), REMOTE_SWAP_SIZE_BYTES);
     }
 }
