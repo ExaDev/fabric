@@ -138,9 +138,20 @@ fn execute_oneshot(
             message: "empty argv".into(),
         };
     };
-    let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .env_clear()
+    let use_devtrap = Path::new(crate::devtrap::DEVTRAP_SOCK_PATH).exists()
+        && Path::new(crate::seams::FABRIC_STUB_EXEC_PATH).is_file()
+        && prog != crate::seams::FABRIC_STUB_EXEC_PATH
+        && !prog.ends_with("/stub-exec");
+    let mut cmd = if use_devtrap {
+        let mut c = Command::new(crate::seams::FABRIC_STUB_EXEC_PATH);
+        c.arg("__devtrap-exec").arg(prog).args(args);
+        c
+    } else {
+        let mut c = Command::new(prog);
+        c.args(args);
+        c
+    };
+    cmd.env_clear()
         .env("PATH", DEFAULT_GUEST_PATH)
         .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
         .env("HOME", "/root")
@@ -884,6 +895,62 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 sun_path: sun_path.clone(),
             }
         }
+        "metal-compute" => {
+            let mut msl_source = String::from(
+                "#include <metal_stdlib>\n\
+                 using namespace metal;\n\
+                 kernel void vec_add(\n\
+                     device const float* a [[buffer(0)]],\n\
+                     device const float* b [[buffer(1)]],\n\
+                     device float* out [[buffer(2)]],\n\
+                     uint gid [[thread_position_in_grid]]) {\n\
+                     out[gid] = a[gid] + b[gid];\n\
+                 }\n",
+            );
+            let mut fn_name = "vec_add".to_string();
+            let mut input_a = vec![1.5f32, 2.25, 3.0, 4.75];
+            let mut input_b = vec![10.0f32, 20.0, 30.0, 40.0];
+            let mut j = 0;
+            while j < tail.len() {
+                match tail[j].as_str() {
+                    "--msl" if j + 1 < tail.len() => {
+                        msl_source = tail[j + 1].clone();
+                        j += 2;
+                    }
+                    "--fn" if j + 1 < tail.len() => {
+                        fn_name = tail[j + 1].clone();
+                        j += 2;
+                    }
+                    "--a" if j + 1 < tail.len() => {
+                        input_a = tail[j + 1]
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<f32>().ok())
+                            .collect();
+                        j += 2;
+                    }
+                    "--b" if j + 1 < tail.len() => {
+                        input_b = tail[j + 1]
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<f32>().ok())
+                            .collect();
+                        j += 2;
+                    }
+                    _ => {
+                        j += 1;
+                    }
+                }
+            }
+            if input_a.is_empty() || input_a.len() != input_b.len() {
+                eprintln!("fabric-ctl metal-compute: --a and --b must be non-empty and equal length");
+                return 2;
+            }
+            GuestFleetReq::MetalCompute {
+                msl_source,
+                fn_name,
+                input_a_bits: input_a.into_iter().map(f32::to_bits).collect(),
+                input_b_bits: input_b.into_iter().map(f32::to_bits).collect(),
+            }
+        }
         other => {
             eprintln!("fabric-offload: unknown subcommand '{other}'");
             return 2;
@@ -956,6 +1023,25 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
         }
         Ok(GuestFleetResp::UdpReply(bytes)) => {
             let _ = io::stdout().write_all(&bytes);
+            0
+        }
+        Ok(GuestFleetResp::CudaRpcResult {
+            executed_on_node,
+            reply,
+        }) => {
+            println!("node={executed_on_node} reply={reply:?}");
+            0
+        }
+        Ok(GuestFleetResp::MetalComputeResult {
+            executed_on_node,
+            device_name,
+            output_bits,
+        }) => {
+            let vals: Vec<String> = output_bits
+                .into_iter()
+                .map(|b| format!("{}", f32::from_bits(b)))
+                .collect();
+            println!("node={executed_on_node} device={device_name} out={}", vals.join(","));
             0
         }
         Ok(GuestFleetResp::Error { message }) => {

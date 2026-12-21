@@ -33,6 +33,7 @@ zeroize.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+fabric-linux-ffi = { path = "../fabric-linux-ffi" }
 socket2 = "0.6"
 
 [[bin]]

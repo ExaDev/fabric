@@ -678,6 +678,10 @@ pub(crate) enum PeerFrameOp {
     UdpExchangeRemote = 39,
     #[n(40)]
     UnixConnectRemote = 40,
+    #[n(41)]
+    GpuCudaRpc = 41,
+    #[n(42)]
+    GpuMetalCompute = 42,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -1130,6 +1134,7 @@ pub struct FabricDaemon {
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_extents: Arc<AsyncMutex<BTreeMap<u64, Vec<u8>>>>,
+    pub(crate) dirty_swap_extents: Arc<AsyncMutex<std::collections::BTreeSet<u64>>>,
     pub(crate) warm_pool_size: usize,
     pub(crate) warm_slots: Arc<AsyncMutex<Vec<String>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
@@ -1243,6 +1248,7 @@ impl FabricDaemon {
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_extents: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            dirty_swap_extents: Arc::new(AsyncMutex::new(std::collections::BTreeSet::new())),
             warm_pool_size,
             warm_slots: Arc::new(AsyncMutex::new(Vec::new())),
             ssh_proxy,
@@ -1388,6 +1394,18 @@ impl FabricDaemon {
                     () = warm_daemon.shutdown_notify.notified() => break,
                     () = tokio::time::sleep(Duration::from_secs(10)) => {
                         warm_daemon.maintain_warm_pool_once().await;
+                    }
+                }
+            }
+        });
+
+        let swap_daemon = daemon.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = swap_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {
+                        swap_daemon.flush_dirty_swap_extents_once().await;
                     }
                 }
             }
@@ -2320,6 +2338,8 @@ impl FabricDaemon {
                 {
                     res
                 } else if let Some(res) = self.handle_m17_peer_op(other, &env.payload).await {
+                    res
+                } else if let Some(res) = self.handle_m18_peer_op(other, &env.payload).await {
                     res
                 } else {
                     Err(FabricError::Unsupported(format!(
@@ -5716,6 +5736,9 @@ impl FabricDaemon {
             | GuestFleetReq::FleetUdpExchange { .. }
             | GuestFleetReq::FleetUnixConnect { .. }) => {
                 let _ = self.handle_m17_guest_req(other, &mut stream).await?;
+            }
+            other @ (GuestFleetReq::CudaRpc { .. } | GuestFleetReq::MetalCompute { .. }) => {
+                let _ = self.handle_m18_guest_req(other, &mut stream).await?;
             }
         }
         Ok(())

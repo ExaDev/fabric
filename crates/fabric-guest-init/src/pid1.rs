@@ -631,6 +631,7 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
             crate::remexec_ctl::spawn_remexec_listener();
             crate::swap::spawn_remote_nbd_swap();
             crate::seams::spawn_loopback_mesh_thread();
+            crate::devtrap::spawn_devtrap_supervisor();
             crate::seams::spawn_gpu_sysfs_discovery();
         }
     }

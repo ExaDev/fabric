@@ -3,6 +3,7 @@
 //! protocol, non-CVM vs. CVM snapshot quiesce/restore state machines, and clone rotation.
 
 pub mod agent;
+pub mod devtrap;
 pub mod ebpf;
 pub mod pid1;
 pub mod remexec_ctl;

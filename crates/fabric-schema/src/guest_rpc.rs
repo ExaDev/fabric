@@ -137,6 +137,101 @@ pub struct GuestLoopbackRoute {
     pub vm_id_hex: String,
 }
 
+/// Typed CUDA kernel launch parameter transmitted to a remote GPU host (`cuLaunchKernel`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum CudaKernelArg {
+    #[n(0)]
+    DevicePtr(#[n(0)] u64),
+    #[n(1)]
+    U32(#[n(0)] u32),
+    #[n(2)]
+    U64(#[n(0)] u64),
+    #[n(3)]
+    F32Bits(#[n(0)] u32),
+}
+
+/// CUDA Driver API RPC operation forwarded from guest `libcuda.so.1` shim to a GPU host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum CudaRpcOp {
+    #[n(0)]
+    CtxCreate,
+    #[n(1)]
+    CtxDestroy,
+    #[n(2)]
+    CtxSync,
+    #[n(3)]
+    MemAlloc {
+        #[n(0)]
+        size: u64,
+    },
+    #[n(4)]
+    MemFree {
+        #[n(0)]
+        dev_ptr: u64,
+    },
+    #[n(5)]
+    MemcpyHtoD {
+        #[n(0)]
+        dev_ptr: u64,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    #[n(6)]
+    MemcpyDtoH {
+        #[n(0)]
+        dev_ptr: u64,
+        #[n(1)]
+        size: u64,
+    },
+    #[n(7)]
+    ModuleLoadData {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        ptx: Vec<u8>,
+    },
+    #[n(8)]
+    ModuleUnload {
+        #[n(0)]
+        module_id: u64,
+    },
+    #[n(9)]
+    ModuleGetFunction {
+        #[n(0)]
+        module_id: u64,
+        #[n(1)]
+        name: String,
+    },
+    #[n(10)]
+    LaunchKernel {
+        #[n(0)]
+        func_id: u64,
+        #[n(1)]
+        grid_dim: [u32; 3],
+        #[n(2)]
+        block_dim: [u32; 3],
+        #[n(3)]
+        shared_mem_bytes: u32,
+        #[n(4)]
+        args: Vec<CudaKernelArg>,
+    },
+}
+
+/// CUDA Driver API RPC reply returned from the executing GPU host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum CudaRpcReply {
+    #[n(0)]
+    CtxCreated,
+    #[n(1)]
+    Ok,
+    #[n(2)]
+    MemAllocated(#[n(0)] u64),
+    #[n(3)]
+    Data(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    #[n(4)]
+    Handle(#[n(0)] u64),
+    #[n(5)]
+    CudaErr(#[n(0)] i32),
+}
+
 /// Request sent from inside a guest VM (`fabric-offload` / in-RAM seams) to host `fabricd` port `5001`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub enum GuestFleetReq {
@@ -255,6 +350,22 @@ pub enum GuestFleetReq {
         #[n(2)]
         sun_path: String,
     },
+    #[n(14)]
+    CudaRpc {
+        #[n(0)]
+        op: CudaRpcOp,
+    },
+    #[n(15)]
+    MetalCompute {
+        #[n(0)]
+        msl_source: String,
+        #[n(1)]
+        fn_name: String,
+        #[n(2)]
+        input_a_bits: Vec<u32>,
+        #[n(3)]
+        input_b_bits: Vec<u32>,
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
@@ -311,6 +422,22 @@ pub enum GuestFleetResp {
     SwapAck,
     #[n(10)]
     UdpReply(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    #[n(11)]
+    CudaRpcResult {
+        #[n(0)]
+        executed_on_node: String,
+        #[n(1)]
+        reply: CudaRpcReply,
+    },
+    #[n(12)]
+    MetalComputeResult {
+        #[n(0)]
+        executed_on_node: String,
+        #[n(1)]
+        device_name: String,
+        #[n(2)]
+        output_bits: Vec<u32>,
+    },
 }
 
 /// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).

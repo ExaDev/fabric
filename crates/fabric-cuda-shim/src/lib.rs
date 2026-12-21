@@ -4,11 +4,15 @@
 //! Uses `unsafe` strictly inside `extern "C"` ABI pointer-dereference boundaries; all RPC
 //! framing, parsing, and caching are safe Rust.
 
-use std::ffi::{c_char, c_void};
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_char, c_void};
 use std::io::{self, Read, Write};
 use std::sync::{Mutex, OnceLock};
 
-use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN};
+use fabric_schema::guest_rpc::{
+    CudaKernelArg, CudaRpcOp, CudaRpcReply, GuestFleetReq, GuestFleetResp,
+    MAX_GUEST_RPC_FRAME_LEN,
+};
 #[cfg(target_os = "linux")]
 use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
 
@@ -17,6 +21,114 @@ const CUDA_ERROR_INVALID_VALUE: i32 = 1;
 const CUDA_ERROR_NOT_INITIALIZED: i32 = 3;
 const CUDA_ERROR_NO_DEVICE: i32 = 100;
 const CUDA_ERROR_INVALID_DEVICE: i32 = 101;
+const CUDA_ERROR_INVALID_HANDLE: i32 = 400;
+const CUDA_ERROR_UNKNOWN: i32 = 999;
+
+/// Parsed parameter ABI kind from PTX `.entry` declarations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtxParamKind {
+    U64,
+    U32,
+    F32,
+}
+
+#[derive(Default)]
+struct ShimHandleTable {
+    modules: BTreeMap<u64, BTreeMap<String, Vec<PtxParamKind>>>,
+    funcs: BTreeMap<u64, Vec<PtxParamKind>>,
+}
+
+static HANDLE_TABLE: OnceLock<Mutex<ShimHandleTable>> = OnceLock::new();
+
+fn handle_table() -> &'static Mutex<ShimHandleTable> {
+    HANDLE_TABLE.get_or_init(|| Mutex::new(ShimHandleTable::default()))
+}
+
+/// Parse PTX `.entry <name>(.param .<type> ...)` signatures into argument ABI kinds.
+pub fn parse_ptx_kernel_param_kinds(ptx: &str) -> BTreeMap<String, Vec<PtxParamKind>> {
+    let mut out = BTreeMap::new();
+    let bytes = ptx.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = ptx[pos..].find(".entry") {
+        let start = pos + rel + ".entry".len();
+        let rest = &ptx[start..];
+        let name_start = rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len());
+        let name_rest = &rest[name_start..];
+        let name_end = name_rest
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(name_rest.len());
+        let name = name_rest[..name_end].trim();
+        let after_name = &name_rest[name_end..];
+        let Some(open_idx) = after_name.find('(') else {
+            pos = start.min(bytes.len());
+            continue;
+        };
+        let params_rest = &after_name[open_idx + 1..];
+        let Some(close_idx) = params_rest.find(')') else {
+            pos = start.min(bytes.len());
+            continue;
+        };
+        let mut kinds = Vec::new();
+        for seg in params_rest[..close_idx].split(',') {
+            let toks: Vec<&str> = seg.split_whitespace().collect();
+            if toks.is_empty() {
+                continue;
+            }
+            let kind = if toks.iter().any(|t| matches!(*t, ".f32")) {
+                PtxParamKind::F32
+            } else if toks.iter().any(|t| matches!(*t, ".u32" | ".s32" | ".b32")) {
+                PtxParamKind::U32
+            } else {
+                PtxParamKind::U64
+            };
+            kinds.push(kind);
+        }
+        if !name.is_empty() {
+            out.insert(name.to_string(), kinds);
+        }
+        pos = (start + name_start + name_end + open_idx + 1 + close_idx + 1).min(bytes.len());
+    }
+    out
+}
+
+fn send_fleet_req(req: &GuestFleetReq) -> Result<GuestFleetResp, String> {
+    if let Ok(path) = std::env::var("FABRIC_CUDA_SHIM_UNIX") {
+        #[cfg(unix)]
+        {
+            let mut s = std::os::unix::net::UnixStream::connect(&path)
+                .map_err(|e| format!("connect {path}: {e}"))?;
+            write_frame(&mut s, req).map_err(|e| e.to_string())?;
+            return read_frame(&mut s).map_err(|e| e.to_string());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Err("unix transport unsupported".into());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut s = vsock::VsockStream::connect_with_cid_port(
+            vsock::VMADDR_CID_HOST,
+            HOST_FLEET_VSOCK_PORT,
+        )
+        .map_err(|e| format!("vsock connect: {e}"))?;
+        write_frame(&mut s, req).map_err(|e| e.to_string())?;
+        read_frame(&mut s).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("AF_VSOCK requires Linux guest (set FABRIC_CUDA_SHIM_UNIX for tests)".into())
+    }
+}
+
+fn send_cuda_rpc(op: CudaRpcOp) -> Result<CudaRpcReply, i32> {
+    match send_fleet_req(&GuestFleetReq::CudaRpc { op }) {
+        Ok(GuestFleetResp::CudaRpcResult { reply, .. }) => Ok(reply),
+        Ok(GuestFleetResp::Error { .. }) => Err(CUDA_ERROR_UNKNOWN),
+        _ => Err(CUDA_ERROR_NO_DEVICE),
+    }
+}
 
 const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 1;
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
@@ -81,35 +193,7 @@ fn query_fleet_gpu() -> Result<CudaShimDevice, String> {
         backend: Some("cuda".to_string()),
         op: "probe".to_string(),
     };
-    let resp = if let Ok(path) = std::env::var("FABRIC_CUDA_SHIM_UNIX") {
-        #[cfg(unix)]
-        {
-            let mut s = std::os::unix::net::UnixStream::connect(&path)
-                .map_err(|e| format!("connect {path}: {e}"))?;
-            write_frame(&mut s, &req).map_err(|e| e.to_string())?;
-            read_frame(&mut s).map_err(|e| e.to_string())?
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            return Err("unix transport unsupported".into());
-        }
-    } else {
-        #[cfg(target_os = "linux")]
-        {
-            let mut s = vsock::VsockStream::connect_with_cid_port(
-                vsock::VMADDR_CID_HOST,
-                HOST_FLEET_VSOCK_PORT,
-            )
-            .map_err(|e| format!("vsock connect: {e}"))?;
-            write_frame(&mut s, &req).map_err(|e| e.to_string())?;
-            read_frame(&mut s).map_err(|e| e.to_string())?
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            return Err("AF_VSOCK requires Linux guest (set FABRIC_CUDA_SHIM_UNIX for tests)".into());
-        }
-    };
+    let resp = send_fleet_req(&req)?;
 
     match resp {
         GuestFleetResp::GpuResult {
@@ -348,18 +432,328 @@ pub extern "C" fn cuCtxDestroy_v2(_ctx: *mut c_void) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn cuCtxSynchronize() -> i32 {
-    if probe_cached_device().is_ok() {
-        CUDA_SUCCESS
+    if probe_cached_device().is_err() {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    match send_cuda_rpc(CudaRpcOp::CtxSync) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_SUCCESS,
+        Err(code) => code,
+    }
+}
+
+/// Allocate `bytesize` bytes of device memory on the remote CUDA GPU.
+///
+/// # Safety
+/// `dptr` must be null or a valid writable pointer to a `u64` device pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cuMemAlloc_v2(dptr: *mut u64, bytesize: usize) -> i32 {
+    if dptr.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    match send_cuda_rpc(CudaRpcOp::MemAlloc {
+        size: bytesize as u64,
+    }) {
+        Ok(CudaRpcReply::MemAllocated(ptr)) => {
+            // SAFETY: Caller passed a non-null writable `*mut u64`.
+            unsafe {
+                *dptr = ptr;
+            }
+            CUDA_SUCCESS
+        }
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemFree_v2(dptr: u64) -> i32 {
+    match send_cuda_rpc(CudaRpcOp::MemFree { dev_ptr: dptr }) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+/// Copy `byte_count` bytes from host buffer `src_host` to remote device pointer `dst_device`.
+///
+/// # Safety
+/// When `byte_count > 0`, `src_host` must point to `byte_count` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn cuMemcpyHtoD_v2(
+    dst_device: u64,
+    src_host: *const c_void,
+    byte_count: usize,
+) -> i32 {
+    if byte_count > 0 && src_host.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Caller guarantees `src_host` holds `byte_count` readable bytes.
+    let data = if byte_count == 0 {
+        Vec::new()
     } else {
-        CUDA_ERROR_NOT_INITIALIZED
+        unsafe { std::slice::from_raw_parts(src_host.cast::<u8>(), byte_count).to_vec() }
+    };
+    match send_cuda_rpc(CudaRpcOp::MemcpyHtoD {
+        dev_ptr: dst_device,
+        data,
+    }) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+/// Copy `byte_count` bytes from remote device pointer `src_device` into host buffer `dst_host`.
+///
+/// # Safety
+/// When `byte_count > 0`, `dst_host` must point to `byte_count` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn cuMemcpyDtoH_v2(
+    dst_host: *mut c_void,
+    src_device: u64,
+    byte_count: usize,
+) -> i32 {
+    if byte_count > 0 && dst_host.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    match send_cuda_rpc(CudaRpcOp::MemcpyDtoH {
+        dev_ptr: src_device,
+        size: byte_count as u64,
+    }) {
+        Ok(CudaRpcReply::Data(data)) => {
+            if byte_count > 0 {
+                let copy_len = data.len().min(byte_count);
+                // SAFETY: Caller guarantees `dst_host` has `byte_count` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), dst_host.cast::<u8>(), copy_len);
+                }
+            }
+            CUDA_SUCCESS
+        }
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+/// Load a NUL-terminated PTX module onto the remote CUDA GPU.
+///
+/// # Safety
+/// `module` must be writable and `image` must point to a NUL-terminated PTX C string.
+#[no_mangle]
+pub unsafe extern "C" fn cuModuleLoadData(module: *mut *mut c_void, image: *const c_void) -> i32 {
+    if module.is_null() || image.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Caller supplies a NUL-terminated PTX buffer per CUDA Driver API contract.
+    let cstr = unsafe { CStr::from_ptr(image.cast::<c_char>()) };
+    let ptx_text = cstr.to_string_lossy().into_owned();
+    let parsed = parse_ptx_kernel_param_kinds(&ptx_text);
+    let mut ptx = cstr.to_bytes().to_vec();
+    ptx.push(0);
+    match send_cuda_rpc(CudaRpcOp::ModuleLoadData { ptx }) {
+        Ok(CudaRpcReply::Handle(module_id)) => {
+            if let Ok(mut g) = handle_table().lock() {
+                g.modules.insert(module_id, parsed);
+            }
+            // SAFETY: Caller passed a non-null writable `*mut *mut c_void`.
+            unsafe {
+                *module = (module_id as usize) as *mut c_void;
+            }
+            CUDA_SUCCESS
+        }
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+/// Extended PTX module load delegating to [`cuModuleLoadData`].
+///
+/// # Safety
+/// Same safety preconditions as [`cuModuleLoadData`].
+#[no_mangle]
+pub unsafe extern "C" fn cuModuleLoadDataEx(
+    module: *mut *mut c_void,
+    image: *const c_void,
+    _num_options: u32,
+    _options: *mut i32,
+    _option_values: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: Forwarding unchanged validated pointers to `cuModuleLoadData`.
+    unsafe { cuModuleLoadData(module, image) }
+}
+
+#[no_mangle]
+pub extern "C" fn cuModuleUnload(module: *mut c_void) -> i32 {
+    let module_id = (module as usize) as u64;
+    if module_id == 0 {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    if let Ok(mut g) = handle_table().lock() {
+        g.modules.remove(&module_id);
+    }
+    match send_cuda_rpc(CudaRpcOp::ModuleUnload { module_id }) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+/// Resolve a kernel function handle from a loaded remote CUDA module.
+///
+/// # Safety
+/// `hfunc` must be writable and `name` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn cuModuleGetFunction(
+    hfunc: *mut *mut c_void,
+    hmod: *mut c_void,
+    name: *const c_char,
+) -> i32 {
+    if hfunc.is_null() || hmod.is_null() || name.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let module_id = (hmod as usize) as u64;
+    // SAFETY: Caller passed a NUL-terminated kernel symbol name.
+    let fn_name = match unsafe { CStr::from_ptr(name) }.to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return CUDA_ERROR_INVALID_VALUE,
+    };
+    match send_cuda_rpc(CudaRpcOp::ModuleGetFunction {
+        module_id,
+        name: fn_name.clone(),
+    }) {
+        Ok(CudaRpcReply::Handle(func_id)) => {
+            if let Ok(mut g) = handle_table().lock() {
+                let kinds = g
+                    .modules
+                    .get(&module_id)
+                    .and_then(|m| m.get(&fn_name))
+                    .cloned()
+                    .unwrap_or_default();
+                g.funcs.insert(func_id, kinds);
+            }
+            // SAFETY: Caller passed a non-null writable `*mut *mut c_void`.
+            unsafe {
+                *hfunc = (func_id as usize) as *mut c_void;
+            }
+            CUDA_SUCCESS
+        }
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
+    }
+}
+
+/// Launch a kernel on the remote CUDA GPU using recorded PTX parameter ABI kinds.
+///
+/// # Safety
+/// `kernel_params` must be null or point to one valid argument pointer per declared kernel param.
+#[no_mangle]
+pub unsafe extern "C" fn cuLaunchKernel(
+    f: *mut c_void,
+    grid_dim_x: u32,
+    grid_dim_y: u32,
+    grid_dim_z: u32,
+    block_dim_x: u32,
+    block_dim_y: u32,
+    block_dim_z: u32,
+    shared_mem_bytes: u32,
+    _h_stream: *mut c_void,
+    kernel_params: *mut *mut c_void,
+    _extra: *mut *mut c_void,
+) -> i32 {
+    let func_id = (f as usize) as u64;
+    if func_id == 0 {
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    let param_kinds = handle_table()
+        .lock()
+        .ok()
+        .and_then(|g| g.funcs.get(&func_id).cloned())
+        .unwrap_or_default();
+    if !param_kinds.is_empty() && kernel_params.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut args = Vec::with_capacity(param_kinds.len());
+    for (idx, kind) in param_kinds.iter().enumerate() {
+        // SAFETY: Caller guarantees `kernel_params[idx]` points to storage matching the PTX param.
+        let arg_ptr = unsafe { *kernel_params.add(idx) };
+        if arg_ptr.is_null() {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        let arg = match kind {
+            PtxParamKind::U64 => {
+                // SAFETY: Valid readable 8-byte parameter value.
+                let v = unsafe { std::ptr::read_unaligned(arg_ptr.cast::<u64>()) };
+                CudaKernelArg::DevicePtr(v)
+            }
+            PtxParamKind::U32 => {
+                // SAFETY: Valid readable 4-byte parameter value.
+                let v = unsafe { std::ptr::read_unaligned(arg_ptr.cast::<u32>()) };
+                CudaKernelArg::U32(v)
+            }
+            PtxParamKind::F32 => {
+                // SAFETY: Valid readable 4-byte float parameter value.
+                let v = unsafe { std::ptr::read_unaligned(arg_ptr.cast::<u32>()) };
+                CudaKernelArg::F32Bits(v)
+            }
+        };
+        args.push(arg);
+    }
+    match send_cuda_rpc(CudaRpcOp::LaunchKernel {
+        func_id,
+        grid_dim: [grid_dim_x, grid_dim_y, grid_dim_z],
+        block_dim: [block_dim_x, block_dim_y, block_dim_z],
+        shared_mem_bytes,
+        args,
+    }) {
+        Ok(CudaRpcReply::Ok) => CUDA_SUCCESS,
+        Ok(CudaRpcReply::CudaErr(code)) => code,
+        Ok(_) => CUDA_ERROR_UNKNOWN,
+        Err(code) => code,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::CStr;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn ptx_parser_extracts_entry_param_kinds() {
+        let ptx = r#"
+.version 7.8
+.target sm_80
+.visible .entry vec_add(
+    .param .u64 a,
+    .param .u64 b,
+    .param .u64 out,
+    .param .u32 n,
+    .param .f32 scale
+)
+{
+    ret;
+}
+"#;
+        let parsed = parse_ptx_kernel_param_kinds(ptx);
+        assert_eq!(
+            parsed.get("vec_add"),
+            Some(&vec![
+                PtxParamKind::U64,
+                PtxParamKind::U64,
+                PtxParamKind::U64,
+                PtxParamKind::U32,
+                PtxParamKind::F32,
+            ])
+        );
+    }
 
     #[test]
     fn cuda_shim_c_abi_roundtrip_against_mock_fleet_endpoint() {
@@ -368,24 +762,32 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
         let srv = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut len_buf = [0u8; 4];
-            s.read_exact(&mut len_buf).unwrap();
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut req_buf = vec![0u8; len];
-            s.read_exact(&mut req_buf).unwrap();
-            let _req: GuestFleetReq = minicbor::decode(&req_buf).unwrap();
-            let resp = GuestFleetResp::GpuResult {
-                executed_on_node: "gpu-host".into(),
-                backend: "ext.nvidia/cuda-rpc".into(),
-                device_name: "NVIDIA GB10".into(),
-                payload: "driver=580.95,cuda_version=12080,mem_mib=122880".into(),
-            };
-            let enc = minicbor::to_vec(&resp).unwrap();
-            let l = (enc.len() as u32).to_be_bytes();
-            s.write_all(&l).unwrap();
-            s.write_all(&enc).unwrap();
-            s.flush().unwrap();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut len_buf = [0u8; 4];
+                s.read_exact(&mut len_buf).unwrap();
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req_buf = vec![0u8; len];
+                s.read_exact(&mut req_buf).unwrap();
+                let req: GuestFleetReq = minicbor::decode(&req_buf).unwrap();
+                let resp = match req {
+                    GuestFleetReq::CudaRpc { .. } => GuestFleetResp::CudaRpcResult {
+                        executed_on_node: "gpu-host".into(),
+                        reply: CudaRpcReply::Ok,
+                    },
+                    _ => GuestFleetResp::GpuResult {
+                        executed_on_node: "gpu-host".into(),
+                        backend: "ext.nvidia/cuda-rpc".into(),
+                        device_name: "NVIDIA GB10".into(),
+                        payload: "driver=580.95,cuda_version=12080,mem_mib=122880".into(),
+                    },
+                };
+                let enc = minicbor::to_vec(&resp).unwrap();
+                let l = (enc.len() as u32).to_be_bytes();
+                s.write_all(&l).unwrap();
+                s.write_all(&enc).unwrap();
+                s.flush().unwrap();
+            }
         });
 
         reset_cache();

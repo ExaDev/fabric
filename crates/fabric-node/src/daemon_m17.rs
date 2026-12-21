@@ -64,6 +64,10 @@ pub(crate) struct PipeStageResp {
     pub stderr: Vec<u8>,
 }
 
+fn store_len_hint(within: usize, take: usize) -> bool {
+    within == 0 && take == SWAP_EXTENT_BYTES as usize
+}
+
 /// Deterministic ring selection for a 64 KiB swap extent across cluster peers.
 pub fn select_swap_extent_owner(extent_idx: u64, ring: &[HostId]) -> Option<HostId> {
     if ring.is_empty() {
@@ -261,7 +265,10 @@ impl FabricDaemon {
     }
 
     pub(crate) async fn swap_write_range(&self, offset: u64, data: &[u8]) -> FabricResult<()> {
-        let (ring, peers) = self.swap_ring_peers().await;
+        let (ring, _peers) = self.swap_ring_peers().await;
+        let has_remote_peers = ring.len() > 1;
+        let mut store = self.swap_extents.lock().await;
+        let mut dirty_batch = Vec::new();
         let mut cur = offset;
         let mut pos = 0usize;
         while pos < data.len() {
@@ -269,22 +276,91 @@ impl FabricDaemon {
             let within = (cur % SWAP_EXTENT_BYTES) as usize;
             let take = (SWAP_EXTENT_BYTES as usize - within).min(data.len() - pos);
             let owner = select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
-
-            let mut existing = if within == 0 && take == SWAP_EXTENT_BYTES as usize {
-                vec![0u8; SWAP_EXTENT_BYTES as usize]
-            } else {
-                self.swap_get_extent(owner, &peers, ext_idx).await?
-            };
-            if existing.len() < within + take {
-                existing.resize(within + take, 0);
+            let entry = store.entry(ext_idx).or_insert_with(|| {
+                if store_len_hint(within, take) {
+                    vec![0u8; within + take]
+                } else {
+                    vec![0u8; SWAP_EXTENT_BYTES as usize]
+                }
+            });
+            if entry.len() < within + take {
+                entry.resize(within + take, 0);
             }
-            existing[within..within + take].copy_from_slice(&data[pos..pos + take]);
-            self.swap_put_extent(owner, &peers, ext_idx, existing).await?;
-
+            entry[within..within + take].copy_from_slice(&data[pos..pos + take]);
+            if has_remote_peers && owner != self.identity.host_id {
+                dirty_batch.push(ext_idx);
+            }
             cur = cur.saturating_add(take as u64);
             pos += take;
         }
+        drop(store);
+        if !dirty_batch.is_empty() {
+            let mut dirty = self.dirty_swap_extents.lock().await;
+            dirty.extend(dirty_batch);
+        }
         Ok(())
+    }
+
+    /// Flush coalesced dirty 64 KiB swap extents asynchronously to their ring owner peers.
+    pub(crate) async fn flush_dirty_swap_extents_once(&self) {
+        const MAX_FLUSH_BATCH: usize = 64;
+        const EVICT_HIGH_WATER: usize = MAX_SWAP_EXTENTS_PER_NODE / 2;
+
+        let batch: Vec<u64> = {
+            let mut dirty = self.dirty_swap_extents.lock().await;
+            if dirty.is_empty() {
+                return;
+            }
+            let take_ids: Vec<u64> = dirty.iter().copied().take(MAX_FLUSH_BATCH).collect();
+            for id in &take_ids {
+                dirty.remove(id);
+            }
+            take_ids
+        };
+
+        let (ring, peers) = self.swap_ring_peers().await;
+        if peers.is_empty() {
+            return;
+        }
+        let mut replicated = 0usize;
+        let mut requeue = Vec::new();
+        for ext_idx in batch {
+            let owner = select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
+            if owner == self.identity.host_id {
+                continue;
+            }
+            let Some(data) = self.swap_extents.lock().await.get(&ext_idx).cloned() else {
+                continue;
+            };
+            let Some(peer) = peers.iter().find(|p| p.meta.host_id == owner) else {
+                continue;
+            };
+            let Ok(enc) = minicbor::to_vec(&SwapPutReq { extent_idx: ext_idx, data }) else {
+                continue;
+            };
+            match self
+                .call_peer_entry(peer, PeerFrameOp::SwapPutExtent, enc)
+                .await
+            {
+                Ok(_) => {
+                    replicated = replicated.saturating_add(1);
+                    let mut store = self.swap_extents.lock().await;
+                    if store.len() > EVICT_HIGH_WATER {
+                        store.remove(&ext_idx);
+                    }
+                }
+                Err(_) => {
+                    requeue.push(ext_idx);
+                }
+            }
+        }
+        if !requeue.is_empty() {
+            let mut dirty = self.dirty_swap_extents.lock().await;
+            dirty.extend(requeue);
+        }
+        if replicated >= 16 {
+            eprintln!("fabricd: replicated {replicated} swap extent(s) to peer RAM");
+        }
     }
 
     pub(crate) async fn swap_read_range(&self, offset: u64, len: usize) -> FabricResult<Vec<u8>> {
@@ -296,8 +372,19 @@ impl FabricDaemon {
             let ext_idx = cur / SWAP_EXTENT_BYTES;
             let within = (cur % SWAP_EXTENT_BYTES) as usize;
             let take = (SWAP_EXTENT_BYTES as usize - within).min(len - pos);
-            let owner = select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
-            let existing = self.swap_get_extent(owner, &peers, ext_idx).await?;
+            let local_hit = self.swap_extents.lock().await.get(&ext_idx).cloned();
+            let existing = match local_hit {
+                Some(v) => v,
+                None => {
+                    let owner =
+                        select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
+                    if owner == self.identity.host_id {
+                        Vec::new()
+                    } else {
+                        self.swap_get_extent(owner, &peers, ext_idx).await?
+                    }
+                }
+            };
             if within < existing.len() {
                 let avail = (existing.len() - within).min(take);
                 out[pos..pos + avail].copy_from_slice(&existing[within..within + avail]);
@@ -312,21 +399,36 @@ impl FabricDaemon {
         let (ring, peers) = self.swap_ring_peers().await;
         let start_ext = offset / SWAP_EXTENT_BYTES;
         let end_ext = offset.saturating_add(len.saturating_sub(1)) / SWAP_EXTENT_BYTES;
-        for ext_idx in start_ext..=end_ext {
-            let owner = select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
-            if owner == self.identity.host_id {
-                self.swap_extents.lock().await.remove(&ext_idx);
-            } else if let Some(peer) = peers.iter().find(|p| p.meta.host_id == owner) {
-                if let Ok(enc) = minicbor::to_vec(ext_idx) {
-                    let _ = self
-                        .call_peer_entry(peer, PeerFrameOp::SwapDiscardExtent, enc)
-                        .await;
+        let mut remote_discards = Vec::new();
+        {
+            let mut store = self.swap_extents.lock().await;
+            let mut dirty = self.dirty_swap_extents.lock().await;
+            for ext_idx in start_ext..=end_ext {
+                store.remove(&ext_idx);
+                dirty.remove(&ext_idx);
+                let owner =
+                    select_swap_extent_owner(ext_idx, &ring).unwrap_or(self.identity.host_id);
+                if owner != self.identity.host_id {
+                    if let Some(peer) = peers.iter().find(|p| p.meta.host_id == owner) {
+                        remote_discards.push((peer.clone(), ext_idx));
+                    }
                 }
             }
+        }
+        for (peer, ext_idx) in remote_discards {
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                if let Ok(enc) = minicbor::to_vec(ext_idx) {
+                    let _ = daemon
+                        .call_peer_entry(&peer, PeerFrameOp::SwapDiscardExtent, enc)
+                        .await;
+                }
+            });
         }
         Ok(())
     }
 
+    #[allow(dead_code)]
     async fn swap_put_extent(
         &self,
         owner: HostId,
