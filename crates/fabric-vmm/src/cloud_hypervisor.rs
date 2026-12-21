@@ -447,7 +447,13 @@ impl CloudHypervisorDriver {
                 let disks: Vec<Value> = spec
                     .disks
                     .iter()
-                    .map(|(p, ro)| json!({ "path": p.display().to_string(), "readonly": ro }))
+                    .map(|(p, ro)| {
+                        json!({
+                            "path": p.display().to_string(),
+                            "readonly": ro,
+                            "image_type": "Raw",
+                        })
+                    })
                     .collect();
                 obj.insert("disks".into(), Value::Array(disks));
             }
