@@ -2258,7 +2258,10 @@ impl FabricDaemon {
                 Ok((PeerFrameOp::WorkspaceHydrateRemote, bytes))
             }
             other => {
-                if let Some(res) = self.handle_m16_peer_op(other, &env.payload).await {
+                if let Some(res) = self
+                    .handle_m16_peer_op(env.sender_host_id, other, &env.payload)
+                    .await
+                {
                     res
                 } else {
                     Err(FabricError::Unsupported(format!(

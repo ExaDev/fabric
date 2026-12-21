@@ -199,6 +199,7 @@ fn scan_local_ipv4_ifaces() -> Vec<(String, Ipv4Addr)> {
 struct PathHealth {
     rtt_us: Option<u64>,
     cooldown_until_ms: u64,
+    fail_count: u32,
 }
 
 /// Multi-path peer selector ranking `direct-thunderbolt` -> `direct-lan` -> `wan` with
@@ -209,8 +210,6 @@ pub struct MultipathRouter {
     vips: BTreeMap<String, VipMovedRecord>,
 }
 
-const FAIL_COOLDOWN_MS: u64 = 15_000;
-
 impl MultipathRouter {
     /// Record a successful RPC round-trip latency against `addr`.
     pub fn record_success(&mut self, addr: &str, rtt_us: u64) {
@@ -219,42 +218,55 @@ impl MultipathRouter {
             PathHealth {
                 rtt_us: Some(rtt_us),
                 cooldown_until_ms: 0,
+                fail_count: 0,
             },
         );
     }
 
-    /// Put a failing underlay address into brief cooldown so callers immediately pick the next tier.
+    /// Put a failing underlay address into exponential cooldown (`60s` -> `120s` -> `240s`).
     pub fn record_failure(&mut self, addr: &str) {
         let now_ms = BootTime::now().as_millis();
         let entry = self.health.entry(addr.to_string()).or_insert(PathHealth {
             rtt_us: None,
             cooldown_until_ms: 0,
+            fail_count: 0,
         });
-        entry.cooldown_until_ms = now_ms.saturating_add(FAIL_COOLDOWN_MS);
+        entry.fail_count = entry.fail_count.saturating_add(1);
+        let cooldown_ms = (60_000u64 << entry.fail_count.saturating_sub(1).min(2)).min(300_000);
+        entry.cooldown_until_ms = now_ms.saturating_add(cooldown_ms);
     }
 
-    /// Rank candidate underlay endpoints for one peer (healthy preferred, then tier, then RTT).
+    /// Rank candidate underlay endpoints for one peer (healthy proven preferred, then tier, then RTT).
     pub fn rank_candidates(&self, underlays: &[UnderlayAddr], fallback: &str) -> Vec<(UnderlayTier, String)> {
         let now_ms = BootTime::now().as_millis();
-        let mut cands: Vec<(bool, UnderlayTier, u64, String)> = Vec::new();
+        let mut cands: Vec<(bool, bool, UnderlayTier, u64, String)> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
 
         for u in underlays {
             if !u.addr.is_empty() && seen.insert(u.addr.clone()) {
                 let h = self.health.get(&u.addr);
                 let cooled = h.is_some_and(|st| st.cooldown_until_ms > now_ms);
+                let failed_unproven =
+                    h.is_some_and(|st| st.fail_count > 0 && st.rtt_us.is_none());
                 let rtt = h.and_then(|st| st.rtt_us).unwrap_or(u64::MAX / 2);
-                cands.push((cooled, u.tier, rtt, u.addr.clone()));
+                cands.push((cooled, failed_unproven, u.tier, rtt, u.addr.clone()));
             }
         }
         if !fallback.is_empty() && seen.insert(fallback.to_string()) {
             let h = self.health.get(fallback);
             let cooled = h.is_some_and(|st| st.cooldown_until_ms > now_ms);
+            let failed_unproven = h.is_some_and(|st| st.fail_count > 0 && st.rtt_us.is_none());
             let rtt = h.and_then(|st| st.rtt_us).unwrap_or(u64::MAX / 2);
-            cands.push((cooled, UnderlayTier::Wan, rtt, fallback.to_string()));
+            cands.push((
+                cooled,
+                failed_unproven,
+                UnderlayTier::Wan,
+                rtt,
+                fallback.to_string(),
+            ));
         }
-        cands.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
-        cands.into_iter().map(|(_, t, _, a)| (t, a)).collect()
+        cands.sort_by(|a, b| (a.0, a.1, a.2, a.3, &a.4).cmp(&(b.0, b.1, b.2, b.3, &b.4)));
+        cands.into_iter().map(|(_, _, t, _, a)| (t, a)).collect()
     }
 
     /// Return best observed `(tier, rtt_us, addr)` for diagnostics.

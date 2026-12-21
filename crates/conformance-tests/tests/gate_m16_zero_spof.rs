@@ -136,6 +136,10 @@ fn gate_m16_multipath_vip_proxy_and_failover_invariants() {
     assert_eq!(ranked[0].0, UnderlayTier::DirectThunderbolt);
     mp.record_failure("10.77.1.2:19471");
     assert_eq!(mp.rank_candidates(&underlays, "100.80.1.2:19471")[0].0, UnderlayTier::DirectLan);
+    mp.record_success("10.0.1.5:19471", 2_000);
+    mp.record_failure("10.77.1.2:19471");
+    assert_eq!(mp.rank_candidates(&underlays, "100.80.1.2:19471")[0].0, UnderlayTier::DirectLan);
+    assert_eq!(mp.rank_candidates(&underlays, "100.80.1.2:19471")[2].0, UnderlayTier::DirectThunderbolt);
 
     let (vip, nat46) = derive_vm_vip(FabricId([0xfa, 0xb0, 1, 2, 3]), "default");
     assert!(mp.apply_vip_moved(VipMovedRecord {

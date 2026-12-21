@@ -195,6 +195,7 @@ impl FabricDaemon {
     /// Handle M16 CAS-batch, durable disk shard/root, and cluster-lease peer frames.
     pub(crate) async fn handle_m16_peer_op(
         &self,
+        sender_host_id: HostId,
         op: PeerFrameOp,
         payload: &[u8],
     ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
@@ -300,7 +301,9 @@ impl FabricDaemon {
                         minicbor::decode(payload).map_err(|e| {
                             FabricError::InvalidState(format!("decode ClusterLeaseSync: {e}"))
                         })?;
-                    let reply = self.merge_cluster_lease_sync(incoming).await;
+                    let reply = self
+                        .merge_cluster_lease_sync(sender_host_id, incoming)
+                        .await;
                     let out = minicbor::to_vec(&reply).map_err(|e| {
                         FabricError::InvalidState(format!("encode ClusterLeaseSync reply: {e}"))
                     })?;
@@ -501,15 +504,19 @@ impl FabricDaemon {
         fs::create_dir_all(&disks_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir disks: {e}")))?;
         let dst_path = disks_dir.join(format!("{vm_name}.ext4"));
-        if let Ok(Some(local_m)) = self.disk_store.get_root(vm_name) {
-            if (local_m.epoch, local_m.fencing_token) == (manifest.epoch, manifest.fencing_token)
-                && dst_path.is_file()
-                && dst_path
-                    .metadata()
-                    .is_ok_and(|md| md.len() == manifest.disk_size)
-            {
-                return Ok(0);
-            }
+        let applied_path = disks_dir.join(format!("{vm_name}.applied"));
+        let target_hex = crate::daemon::hex_encode(&manifest.digest()?.0);
+        if fs::read_to_string(&applied_path)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some(target_hex.as_str())
+            && dst_path.is_file()
+            && dst_path
+                .metadata()
+                .is_ok_and(|md| md.len() == manifest.disk_size)
+        {
+            return Ok(0);
         }
         // Seed new failover target from identical local base rootfs image when present.
         if !dst_path.is_file() {
@@ -622,12 +629,14 @@ impl FabricDaemon {
             repaired = repaired.saturating_add(1);
         }
         let _ = file.sync_all();
+        let _ = fs::write(&applied_path, format!("{target_hex}\n"));
         let _ = self.disk_store.commit_root(&manifest);
         Ok(repaired)
     }
 
     pub(crate) async fn merge_cluster_lease_sync(
         &self,
+        sender_host_id: HostId,
         incoming: ClusterLeaseSyncPayload,
     ) -> ClusterLeaseSyncPayload {
         let now_ms = BootTime::now().as_millis();
@@ -649,7 +658,8 @@ impl FabricDaemon {
                         let existing_key = (existing.epoch, existing.fencing_token);
                         if incoming_key > existing_key
                             || (incoming_key == existing_key
-                                && cand.owner_host_id == existing.owner_host_id)
+                                && cand.owner_host_id == existing.owner_host_id
+                                && sender_host_id == cand.owner_host_id)
                         {
                             leases.insert(cand.vm_name.clone(), (cand, now_ms));
                         }
@@ -821,7 +831,9 @@ impl FabricDaemon {
                     peer.meta.arch.clone(),
                 ));
                 if let Ok(reply) = minicbor::decode::<ClusterLeaseSyncPayload>(&resp.payload) {
-                    let _ = self.merge_cluster_lease_sync(reply).await;
+                    let _ = self
+                        .merge_cluster_lease_sync(peer.meta.host_id, reply)
+                        .await;
                 }
             }
         }
@@ -1251,10 +1263,10 @@ impl FabricDaemon {
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<PeerFrameEnvelope> {
-        let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
             .await
             .map_err(|_| {
-                FabricError::Transport(format!("connect peer {addr}: timed out after 5s"))
+                FabricError::Transport(format!("connect peer {addr}: timed out after 1500ms"))
             })?
             .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
         let _ = stream.set_nodelay(true);
@@ -1334,5 +1346,84 @@ async fn bridge_unix_and_target(a: UnixStream, b: TcpStreamOrUnix) {
             let _ = aw.shutdown().await;
             let _ = t1.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::DaemonConfig;
+    use crate::failover::DEFAULT_VM_LEASE_TTL_MS;
+
+    #[tokio::test]
+    async fn third_party_gossip_does_not_refresh_owner_last_seen_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FabricDaemon::start(DaemonConfig {
+            state_dir: dir.path().to_path_buf(),
+            node_name: "observer".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: dir.path().join("obs.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        let owner = HostId([1; 32]);
+        let third_party = HostId([9; 32]);
+        let lease = ClusterVmLease {
+            vm_name: "default".into(),
+            wg_vip: "fd00::1".into(),
+            owner_host_id: owner,
+            owner_node: "owner-node".into(),
+            owner_arch: "aarch64".into(),
+            epoch: 2,
+            fencing_token: 5,
+            lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
+            standby_shadow_node: Some("observer".into()),
+            latest_disk_root: None,
+            workspace_id: None,
+            persistent: true,
+            unmodified: false,
+            enable_gpu: false,
+            vcpus: 2,
+            memory_bytes: 1_073_741_824,
+            active_vm_id_hex: None,
+            workspace_manifest_cbor: Vec::new(),
+        };
+        let payload = ClusterLeaseSyncPayload {
+            leases: vec![lease.clone()],
+            vips: Vec::new(),
+        };
+        let _ = daemon.merge_cluster_lease_sync(owner, payload.clone()).await;
+        let ts_initial = daemon
+            .cluster_leases
+            .lock()
+            .await
+            .get("default")
+            .unwrap()
+            .1;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = daemon
+            .merge_cluster_lease_sync(third_party, payload.clone())
+            .await;
+        let ts_after_third = daemon
+            .cluster_leases
+            .lock()
+            .await
+            .get("default")
+            .unwrap()
+            .1;
+        assert_eq!(ts_after_third, ts_initial);
+
+        let _ = daemon.merge_cluster_lease_sync(owner, payload).await;
+        let ts_after_owner = daemon
+            .cluster_leases
+            .lock()
+            .await
+            .get("default")
+            .unwrap()
+            .1;
+        assert!(ts_after_owner > ts_initial);
+        daemon.shutdown();
     }
 }
