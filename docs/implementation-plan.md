@@ -2,14 +2,14 @@
 
 > **Architecture Baseline:** [architecture.md](./architecture.md) (baseline sha256: `19acd157ba799c72dc401e0c489c2031d441a856064d1800cbd09a4f6e0f3e9a`)
 
-**Table of Contents:** [1. Engineering Strategy & Prerequisites](#1-engineering-strategy-platform-prerequisites--non-phased-build-model) · [2. Repository Topology & Parallel Build DAG](#2-ecosystem-repository-topology--dependency-ordered-parallel-build-dag) · [3. Track 0: Frozen Contracts & Wire Specs](#3-track-0--frozen-contracts-compiled-schema--wire-specifications) · [4. Parallel Workstreams (W1–W9)](#4-parallel-implementation-workstreams-w1w9) · [5. Integration Gates & Chaos Verification](#5-integration-bring-up-gates-i1i6-quantitative-benchmarks--chaos-verification-matrix) · [6. High-Risk Engineering Spikes](#6-high-risk-engineering-spikes--mitigation-plan) · [7. Delivery Status (M0–M6) & Live Fleet Bring-Up (M7–M13)](#7-delivery-status-m0m6-verified--live-fleet-bring-up-roadmap-m7m13-linux--macos)
+**Table of Contents:** [1. Engineering Strategy & Prerequisites](#1-engineering-strategy-platform-prerequisites--non-phased-build-model) · [2. Repository Topology & Parallel Build DAG](#2-ecosystem-repository-topology--dependency-ordered-parallel-build-dag) · [3. Track 0: Frozen Contracts & Wire Specs](#3-track-0--frozen-contracts-compiled-schema--wire-specifications) · [4. Parallel Workstreams (W1–W9)](#4-parallel-implementation-workstreams-w1w9) · [5. Integration Gates & Chaos Verification](#5-integration-bring-up-gates-i1i6-quantitative-benchmarks--chaos-verification-matrix) · [6. High-Risk Engineering Spikes](#6-high-risk-engineering-spikes--mitigation-plan) · [7. Delivery Status (M0–M6), M7–M13 Blueprint, & M14–M21](#7-delivery-status-m0m6-verified--live-fleet-bring-up-roadmap-m7m13-linux--macos)
 
 ---
 
 ## 1. Engineering Strategy, Platform Prerequisites, & Non-Phased Build Model
 
 ### Non-Phased Dependency-Ordered Parallel Build DAG
-This plan rejects staged feature deferral: every subsystem builds directly against 100% of the converged Fabric specification from Day 0 through a **Dependency-Ordered Parallel Build DAG** ([Section 2 diagram](#2-ecosystem-repository-topology--dependency-ordered-parallel-build-dag)):
+This plan rejects staged feature deferral within the core `M0–M13` build DAG: every core subsystem builds directly against 100% of the converged Fabric specification from Day 0 through a **Dependency-Ordered Parallel Build DAG** (post-bring-up increments `M14–M18` [closed in Section 7.5] and `M19–M21` execute as sequenced follow-on milestones) ([Section 2 diagram](#2-ecosystem-repository-topology--dependency-ordered-parallel-build-dag)):
 
 - **Track 0 (Contract Freeze):** Freeze the single-source pure-Rust schema (`fabric-schema`), pure-Rust `wire-mesh-kernel` binary frames (`0x01`–`0x0B`), integer-keyed `COSE_Sign1`/`COSE_Sign` envelopes, uniform lease records, **`CasLeaseStore`**, **`StatePresenter`**, **`ExecutionRuntime`**, and **`17` cross-repository Rust traits (`fabric-traits`)** (enforcing zero `fabric-oci`, `VmmDriver`, or closed runtime enums in Tier A while publishing the `5` standalone repos + core traits as SemVer public Rust crates) backed by **`conformance-tests`**.
 - **Parallel Workstreams (`W1–W9`):** Once Track 0 freezes interfaces, all 9 repositories compile concurrently against shared `conformance-tests` and simulated transport/storage/VMM mocks, preserving strictly `4` structural invariants and `2` active loops (`Loop 1` scrub/GC/compaction/PoS; `Loop 2` voter replacement & offline `t_recovery > n_offline / 2` recovery).
@@ -37,7 +37,7 @@ This plan rejects staged feature deferral: every subsystem builds directly again
 flowchart TD
     subgraph Track0["Track 0: Contract Freeze & Parallel Risk Spikes (Day 0)"]
         T0["Track 0: fabric-schema, wire-mesh-kernel Binary/COSE, & 17 Traits (fabric-traits + conformance-tests)"]
-        SP["Risk Spikes S1-S11: IO_URING/FUSE_INTERRUPT, bprm/BINFMT_MISC, Split DAX, CVM/Clock, underlay_ula WG/ip6tnl, SK_STORAGE/Sentinel, HRW, StackRelease, devlease, Bindings, macOS Dataplane"]
+        SP["Risk Spikes S1-S14: IO_URING/FUSE_INTERRUPT, bprm/BINFMT_MISC, Split DAX, CVM/Clock, underlay_ula WG/ip6tnl, SK_STORAGE/Sentinel, HRW, StackRelease, devlease, Bindings, macOS Dataplane, S12 Rootfs-Matched Peer VMs, S13 Live/Shadow, S14 core.vmm"]
     end
 
     subgraph Repos["Parallel Workstreams W1-W5: Upstream, Standalone, & Node-Bridge Crates"]
@@ -72,6 +72,11 @@ flowchart TD
         M8M9["M8 (B2) & M9 (B3): Real KVM/VZ/HVF VMs + Live L3 WG/utun & Proxy"]
         M10M11["M10 (B4) & M11 (B5): FUSE/FSKit, Untether/Tether, Live OCI/docker.sock, & K8s"]
         M12M13["M12 (B6) & M13 (B7): Live eBPF/bprm, CUDA+Metal/MLX, HW TEEs, Notarized Pkg, & 18-Scenario Sign-Off"]
+    end
+
+    subgraph FollowOn["Post-Bring-Up Follow-On Milestones (Section 7.5)"]
+        M14M18["M14-M18 (Closed on main 69e98d1): Zero-SPOF, SwapStream, eBPF, CUDA/Metal"]
+        M19M21["M19-M21: Transparency, core.kvm Live/Shadow, & Unified core.vmm"]
     end
 
     T0 --> W1
@@ -129,6 +134,8 @@ flowchart TD
     S11M7 --> M8M9
     M8M9 --> M10M11
     M10M11 --> M12M13
+    M12M13 --> M14M18
+    M14M18 --> M19M21
 ```
 
 ### 9-Repository Ownership & Crate Matrix
@@ -285,7 +292,7 @@ Track 0 locks every cross-repository interface before parallel implementation be
 
 ## 5. Integration Bring-Up Gates (I1–I6), Quantitative Benchmarks, & Chaos Verification Matrix
 
-Unlike sequential or partial-feature delivery, **Integration Gates `I1–I6`** are purely bottom-up continuous verification checkpoints along the Build DAG proving end-to-end compliance with the full specification.
+Within the core `M0–M13` build DAG, **Integration Gates `I1–I6`** are purely bottom-up continuous verification checkpoints proving end-to-end compliance with the full specification (while Section 7.5 sequences post-bring-up follow-on increments `M14–M21`).
 
 ### Integration Bring-Up Gates (`I1–I6`)
 
@@ -359,6 +366,9 @@ Execute these fourteen short, isolated kernel, hypervisor, and hardware prototyp
 ## 7. Delivery Status (`M0`–`M6` Verified) & Live Fleet Bring-Up Roadmap (`M7`–`M13`, Linux + macOS)
 
 ### 7.1 Completed Core Verification Baseline (`M0`–`M6`) & Honest Readiness Audit
+
+> [!NOTE]
+> Sections 7.1–7.4 preserve the historical `M0–M6` (`ae0222a`) verification record and original `M7–M13` bring-up blueprint (tracking `ExaDev/fabric#1`). They are superseded on `main` `69e98d1` by live-verified `M14–M18` and the follow-on `M19–M21` roadmap in [Section 7.5](#75-verified-zero-spof--zero-siloing-baseline-m14m18--staged-unified-vmm--live-mobility-roadmap-m19m21).
 
 All pure-Rust architecture contracts, `17` frozen `fabric-traits`, `10` core technical spikes (`S1–S10`), all `6` integration gates (`I1–I6`), and all `17` core Chaos Verification Matrix scenarios (`Seams 1–16` + SLA suite; `Seam 17` adds mixed macOS/Linux live-hardware parity in `M13 (B7)`) have passed workspace CI and unit/integration suites across all `9` repositories (**with clean git working trees**):
 
@@ -538,6 +548,6 @@ flowchart TD
 | **`M21-3`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 + macOS ARM64` | Host-level remote RAM paging (`userfaultfd` on KVM / `hv_vm_protect` on HVF) supporting Level 0 black-box unmodified guests without a guest agent | `M21-1`, `M21-2` | `M21-6` |
 | **`M21-4`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 <-> macOS ARM64` | Live cross-OS (`macOS ARM64 <-> Linux ARM64`) pre-copy RAM migration across unified `core.vmm` `kvm` + `hvf` backends preserving live processes and SSH (Level 2 and Level 0 black-box guests) | `M21-2`, `M20-1` | `M21-5`, `M21-6` |
 | **`M21-5`** | **`M21`** | `ExaDev/fabric` | `Linux ARM64 <-> macOS ARM64` | Live cross-OS 1-to-1 Active/Shadow continuous micro-checkpointing and zero-reboot crash failover across macOS and Linux ARM64 hosts | `M21-4`, `M20-3` | `M21-6` |
-| **`M21-6`** | **`M21`** | `ExaDev/fabric` | `Linux + macOS` | **Gate `M21`:** End-to-end live multi-node verification (`M19`–`M21` incl. cross-OS Level 0 & Level 2 live mobility and shadow survival), automated zero-fleet-mention privacy audit, & Epic closeout | `M19-4`, `M20-4`, `M21-3`, `M21-4`, `M21-5` | `Epic` *(Close)* |
+| **`M21-6`** | **`M21`** | `ExaDev/fabric` | `Linux + macOS` | **Gate `M21`:** End-to-end live multi-node verification (`M19`–`M21` incl. cross-OS Level 0 & Level 2 live mobility and shadow survival), automated zero-fleet-mention privacy audit, & Epic closeout | `M19-4`, `M20-4`, `M21-3`, `M21-4`, `M21-5` | `M19–M21 Epic` *(Close)* |
 
 
