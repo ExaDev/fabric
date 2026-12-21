@@ -1,0 +1,200 @@
+#![forbid(unsafe_code)]
+//! Shared Tier A `minicbor` wire protocol for interactive guest `AF_VSOCK` RPCs:
+//! - Host -> Guest (`GUEST_AGENT_VSOCK_PORT = 5000`): `Ping`, `Exec`, `ShellStart`, `TcpDial`, `Shutdown`.
+//! - Guest -> Host (`HOST_FLEET_VSOCK_PORT = 5001`): `FleetStatus`, `FleetExec`, `FleetTcpConnect`,
+//!   `WorkspaceSync`, `GpuDispatch` (used by `fabric-offload` inside the guest).
+
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+
+/// Virtio-vsock port where the persistent `fabric-guest-init` agent listens inside each microVM.
+pub const GUEST_AGENT_VSOCK_PORT: u32 = 5000;
+
+/// Virtio-vsock port where host `fabricd` listens for guest-initiated fleet offload RPCs.
+pub const HOST_FLEET_VSOCK_PORT: u32 = 5001;
+
+/// Request sent from host `fabricd` to the guest `AF_VSOCK` agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum GuestAgentReq {
+    #[n(0)]
+    Ping,
+    #[n(1)]
+    Exec {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        cwd: Option<String>,
+        #[n(2)]
+        env: Vec<(String, String)>,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+    },
+    #[n(2)]
+    ShellStart {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        cwd: Option<String>,
+    },
+    #[n(3)]
+    TcpDial {
+        #[n(0)]
+        addr: String,
+    },
+    #[n(4)]
+    Shutdown,
+}
+
+/// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum GuestAgentResp {
+    #[n(0)]
+    Pong {
+        #[n(0)]
+        pid: u32,
+        #[n(1)]
+        os: String,
+        #[n(2)]
+        arch: String,
+        #[n(3)]
+        kernel: String,
+        #[n(4)]
+        workspace_mounted: bool,
+    },
+    #[n(1)]
+    ExecResult {
+        #[n(0)]
+        exit_code: i32,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        stdout: Vec<u8>,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        stderr: Vec<u8>,
+    },
+    #[n(2)]
+    StreamReady,
+    #[n(3)]
+    Ack,
+    #[n(4)]
+    Error {
+        #[n(0)]
+        message: String,
+    },
+}
+
+/// Bidirectional framed stream messages exchanged after `ShellStart` -> `StreamReady`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum ShellFrame {
+    #[n(0)]
+    Stdin(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    #[n(1)]
+    Stdout(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    #[n(2)]
+    Stderr(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    #[n(3)]
+    Eof,
+    #[n(4)]
+    Exit(#[n(0)] i32),
+}
+
+/// Compact cluster peer descriptor returned to guests querying `FleetStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestPeerSummary {
+    #[n(0)]
+    pub node_name: String,
+    #[n(1)]
+    pub os: String,
+    #[n(2)]
+    pub arch: String,
+    #[n(3)]
+    pub listen_addr: String,
+    #[n(4)]
+    pub gpus: Vec<String>,
+}
+
+/// Request sent from inside a guest VM (`fabric-offload`) to host `fabricd` port `5001`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum GuestFleetReq {
+    #[n(0)]
+    FleetStatus,
+    #[n(1)]
+    FleetExec {
+        #[n(0)]
+        peer: Option<String>,
+        #[n(1)]
+        arch: Option<String>,
+        #[n(2)]
+        argv: Vec<String>,
+        #[n(3)]
+        sync_workspace: bool,
+    },
+    #[n(2)]
+    FleetTcpConnect {
+        #[n(0)]
+        peer: String,
+        #[n(1)]
+        vm_id: Option<String>,
+        #[n(2)]
+        addr: String,
+    },
+    #[n(3)]
+    WorkspaceSync {
+        #[n(0)]
+        target_peer: Option<String>,
+    },
+    #[n(4)]
+    GpuDispatch {
+        #[n(0)]
+        peer: Option<String>,
+        #[n(1)]
+        backend: Option<String>,
+        #[n(2)]
+        op: String,
+    },
+}
+
+/// Response sent from host `fabricd` port `5001` back to guest `fabric-offload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum GuestFleetResp {
+    #[n(0)]
+    Peers(#[n(0)] Vec<GuestPeerSummary>),
+    #[n(1)]
+    ExecResult {
+        #[n(0)]
+        executed_on_node: String,
+        #[n(1)]
+        exit_code: i32,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        stdout: Vec<u8>,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        stderr: Vec<u8>,
+    },
+    #[n(2)]
+    StreamReady,
+    #[n(3)]
+    WorkspaceSynced {
+        #[n(0)]
+        files_synced: u64,
+        #[n(1)]
+        root_digest_hex: String,
+    },
+    #[n(4)]
+    GpuResult {
+        #[n(0)]
+        executed_on_node: String,
+        #[n(1)]
+        backend: String,
+        #[n(2)]
+        device_name: String,
+        #[n(3)]
+        payload: String,
+    },
+    #[n(5)]
+    Error {
+        #[n(0)]
+        message: String,
+    },
+}
+
+/// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).
+pub const MAX_GUEST_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;

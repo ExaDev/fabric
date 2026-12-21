@@ -1,0 +1,646 @@
+//! Persistent `AF_VSOCK` guest control/exec/shell/TCP-dial agent and multi-call
+//! `fabric-offload` guest CLI client.
+
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use fabric_schema::guest_rpc::{
+    GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN,
+    ShellFrame,
+};
+
+pub const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Bidirectional byte stream that can be split via OS handle duplication for concurrent I/O.
+pub trait DuplexStream: Read + Write + Send + 'static {
+    fn try_clone_stream(&self) -> io::Result<Self>
+    where
+        Self: Sized;
+
+    fn shutdown_write(&self) {}
+}
+
+#[cfg(unix)]
+impl DuplexStream for std::os::unix::net::UnixStream {
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl DuplexStream for TcpStream {
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DuplexStream for vsock::VsockStream {
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// Write a length-prefixed `minicbor` frame to `writer`.
+pub fn write_frame<W: Write, T: minicbor::Encode<()>>(writer: &mut W, msg: &T) -> io::Result<()> {
+    let encoded = minicbor::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("cbor encode: {e}")))?;
+    if encoded.len() > MAX_GUEST_RPC_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame too large: {}", encoded.len()),
+        ));
+    }
+    let len = u32::try_from(encoded.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
+    writer.write_all(&len.to_be_bytes())?;
+    writer.write_all(&encoded)?;
+    writer.flush()
+}
+
+/// Read a length-prefixed `minicbor` frame from `reader`.
+pub fn read_frame<R: Read, T: for<'b> minicbor::Decode<'b, ()>>(reader: &mut R) -> io::Result<T> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_GUEST_RPC_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid guest RPC frame len: {len}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    minicbor::decode(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("cbor decode: {e}")))
+}
+
+fn default_cwd(workspace_mounted: bool) -> &'static str {
+    if workspace_mounted && Path::new("/workspace").is_dir() {
+        "/workspace"
+    } else {
+        "/"
+    }
+}
+
+fn exit_code_of(status: io::Result<ExitStatus>) -> i32 {
+    match status {
+        Ok(st) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                st.code()
+                    .or_else(|| st.signal().map(|s| 128 + s))
+                    .unwrap_or(1)
+            }
+            #[cfg(not(unix))]
+            {
+                st.code().unwrap_or(1)
+            }
+        }
+        Err(_) => 127,
+    }
+}
+
+fn execute_oneshot(
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    stdin_bytes: Vec<u8>,
+    workspace_mounted: bool,
+) -> GuestAgentResp {
+    let Some((prog, args)) = argv.split_first() else {
+        return GuestAgentResp::Error {
+            message: "empty argv".into(),
+        };
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", DEFAULT_GUEST_PATH)
+        .env("HOME", "/root")
+        .env("TERM", "xterm-256color")
+        .current_dir(cwd.unwrap_or_else(|| default_cwd(workspace_mounted)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return GuestAgentResp::ExecResult {
+                exit_code: 127,
+                stdout: Vec::new(),
+                stderr: format!("exec {prog}: {e}\n").into_bytes(),
+            };
+        }
+    };
+
+    let stdin_writer = child.stdin.take().map(|mut s| {
+        std::thread::spawn(move || {
+            if !stdin_bytes.is_empty() {
+                let _ = s.write_all(&stdin_bytes);
+            }
+            let _ = s.flush();
+        })
+    });
+    let stdout_reader = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            out
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let _ = s.read_to_end(&mut err);
+            err
+        })
+    });
+
+    if let Some(t) = stdin_writer {
+        let _ = t.join();
+    }
+    let exit_code = exit_code_of(child.wait());
+    let stdout = stdout_reader
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+
+    GuestAgentResp::ExecResult {
+        exit_code,
+        stdout,
+        stderr,
+    }
+}
+
+fn serve_shell_session<S: DuplexStream>(
+    stream: S,
+    argv: &[String],
+    cwd: Option<&str>,
+    workspace_mounted: bool,
+) -> io::Result<()> {
+    let mut reader = stream.try_clone_stream()?;
+    let writer = Arc::new(Mutex::new(stream));
+
+    let fallback_argv = vec!["/bin/sh".to_string()];
+    let chosen = if argv.is_empty() {
+        fallback_argv.as_slice()
+    } else {
+        argv
+    };
+    let (prog, args) = chosen
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
+
+    let mut child = match Command::new(prog)
+        .args(args)
+        .env_clear()
+        .env("PATH", DEFAULT_GUEST_PATH)
+        .env("HOME", "/root")
+        .env("TERM", "xterm-256color")
+        .current_dir(cwd.unwrap_or_else(|| default_cwd(workspace_mounted)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_frame(
+                    &mut *w,
+                    &GuestAgentResp::Error {
+                        message: format!("spawn shell {prog}: {e}"),
+                    },
+                );
+            }
+            return Ok(());
+        }
+    };
+
+    if let Ok(mut w) = writer.lock() {
+        write_frame(&mut *w, &GuestAgentResp::StreamReady)?;
+    }
+
+    let child_stdin = child.stdin.take();
+    let stdin_thread = std::thread::spawn(move || {
+        let mut stdin_opt = child_stdin;
+        loop {
+            match read_frame::<_, ShellFrame>(&mut reader) {
+                Ok(ShellFrame::Stdin(data)) => {
+                    if let Some(ref mut sin) = stdin_opt {
+                        if sin.write_all(&data).is_err() || sin.flush().is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(ShellFrame::Eof) => {
+                    drop(stdin_opt.take());
+                    break;
+                }
+                Ok(ShellFrame::Exit(_)) | Ok(ShellFrame::Stdout(_)) | Ok(ShellFrame::Stderr(_)) => {
+                    break;
+                }
+                Err(_) => {
+                    drop(stdin_opt.take());
+                    break;
+                }
+            }
+        }
+    });
+
+    let out_w = Arc::clone(&writer);
+    let stdout_thread = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut w) = out_w.lock() {
+                            if write_frame(&mut *w, &ShellFrame::Stdout(buf[..n].to_vec()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let err_w = Arc::clone(&writer);
+    let stderr_thread = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut w) = err_w.lock() {
+                            if write_frame(&mut *w, &ShellFrame::Stderr(buf[..n].to_vec()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let code = exit_code_of(child.wait());
+    if let Some(t) = stdout_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = stderr_thread {
+        let _ = t.join();
+    }
+    if let Ok(mut w) = writer.lock() {
+        let _ = write_frame(&mut *w, &ShellFrame::Exit(code));
+        w.shutdown_write();
+    }
+    drop(stdin_thread);
+    Ok(())
+}
+
+fn serve_tcp_dial<S: DuplexStream>(mut stream: S, addr: &str) -> io::Result<()> {
+    let mut tcp = match TcpStream::connect(addr) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = write_frame(
+                &mut stream,
+                &GuestAgentResp::Error {
+                    message: format!("connect {addr}: {e}"),
+                },
+            );
+            return Ok(());
+        }
+    };
+    write_frame(&mut stream, &GuestAgentResp::StreamReady)?;
+
+    let mut tcp_r = tcp.try_clone()?;
+    let mut vsock_w = stream.try_clone_stream()?;
+    let t1 = std::thread::spawn(move || {
+        let _ = io::copy(&mut tcp_r, &mut vsock_w);
+        vsock_w.shutdown_write();
+    });
+    let _ = io::copy(&mut stream, &mut tcp);
+    let _ = tcp.shutdown(std::net::Shutdown::Write);
+    let _ = t1.join();
+    Ok(())
+}
+
+/// Serve a single host-initiated `GuestAgentReq` connection over `stream`.
+pub fn serve_guest_agent_stream<S: DuplexStream>(
+    mut stream: S,
+    workspace_mounted: bool,
+    kernel: &str,
+    shutdown_tx: Option<Sender<()>>,
+) -> io::Result<()> {
+    let req: GuestAgentReq = read_frame(&mut stream)?;
+    match req {
+        GuestAgentReq::Ping => {
+            write_frame(
+                &mut stream,
+                &GuestAgentResp::Pong {
+                    pid: std::process::id(),
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                    kernel: kernel.to_string(),
+                    workspace_mounted,
+                },
+            )?;
+        }
+        GuestAgentReq::Exec {
+            argv,
+            cwd,
+            env,
+            stdin,
+        } => {
+            let resp = execute_oneshot(&argv, cwd.as_deref(), &env, stdin, workspace_mounted);
+            write_frame(&mut stream, &resp)?;
+        }
+        GuestAgentReq::ShellStart { argv, cwd } => {
+            serve_shell_session(stream, &argv, cwd.as_deref(), workspace_mounted)?;
+        }
+        GuestAgentReq::TcpDial { addr } => {
+            serve_tcp_dial(stream, &addr)?;
+        }
+        GuestAgentReq::Shutdown => {
+            let _ = write_frame(&mut stream, &GuestAgentResp::Ack);
+            let _ = stream.flush();
+            if let Some(tx) = shutdown_tx {
+                let _ = tx.send(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run the guest-side `fabric-offload` CLI (multi-call entry from `fabric-guest-init`).
+pub fn run_offload_cli(args: &[String]) -> i32 {
+    let mut unix_sock: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--unix" && i + 1 < args.len() {
+            unix_sock = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let Some((sub, tail)) = rest.split_first() else {
+        eprintln!("usage: fabric-offload [--unix PATH] <status|exec|sync|gpu|dial> ...");
+        return 2;
+    };
+
+    let req = match sub.as_str() {
+        "status" => GuestFleetReq::FleetStatus,
+        "exec" => {
+            let mut peer = None;
+            let mut arch = None;
+            let mut sync_workspace = false;
+            let mut argv = Vec::new();
+            let mut j = 0;
+            while j < tail.len() {
+                match tail[j].as_str() {
+                    "--peer" if j + 1 < tail.len() => {
+                        peer = Some(tail[j + 1].clone());
+                        j += 2;
+                    }
+                    "--arch" if j + 1 < tail.len() => {
+                        arch = Some(tail[j + 1].clone());
+                        j += 2;
+                    }
+                    "--sync" => {
+                        sync_workspace = true;
+                        j += 1;
+                    }
+                    "--" => {
+                        argv.extend(tail[j + 1..].iter().cloned());
+                        break;
+                    }
+                    other => {
+                        argv.push(other.to_string());
+                        j += 1;
+                    }
+                }
+            }
+            if argv.is_empty() {
+                eprintln!("fabric-offload exec: command required");
+                return 2;
+            }
+            GuestFleetReq::FleetExec {
+                peer,
+                arch,
+                argv,
+                sync_workspace,
+            }
+        }
+        "sync" => GuestFleetReq::WorkspaceSync {
+            target_peer: tail.first().cloned(),
+        },
+        "gpu" => {
+            let mut peer = None;
+            let mut backend = None;
+            let mut op = "probe".to_string();
+            let mut j = 0;
+            while j < tail.len() {
+                match tail[j].as_str() {
+                    "--peer" if j + 1 < tail.len() => {
+                        peer = Some(tail[j + 1].clone());
+                        j += 2;
+                    }
+                    "--backend" if j + 1 < tail.len() => {
+                        backend = Some(tail[j + 1].clone());
+                        j += 2;
+                    }
+                    other => {
+                        op = other.to_string();
+                        j += 1;
+                    }
+                }
+            }
+            GuestFleetReq::GpuDispatch { peer, backend, op }
+        }
+        "dial" => {
+            let Some((peer, rest_dial)) = tail.split_first() else {
+                eprintln!("usage: fabric-offload dial <peer> <host:port> [--vm <vm_id>]");
+                return 2;
+            };
+            let Some((addr, opt)) = rest_dial.split_first() else {
+                eprintln!("usage: fabric-offload dial <peer> <host:port> [--vm <vm_id>]");
+                return 2;
+            };
+            let vm_id = if opt.first().map(String::as_str) == Some("--vm") {
+                opt.get(1).cloned()
+            } else {
+                None
+            };
+            GuestFleetReq::FleetTcpConnect {
+                peer: peer.clone(),
+                vm_id,
+                addr: addr.clone(),
+            }
+        }
+        other => {
+            eprintln!("fabric-offload: unknown subcommand '{other}'");
+            return 2;
+        }
+    };
+
+    let res = if let Some(path) = unix_sock {
+        send_fleet_unix(&path, &req)
+    } else {
+        send_fleet_vsock(&req)
+    };
+    match res {
+        Ok(GuestFleetResp::Peers(peers)) => {
+            for p in peers {
+                println!(
+                    "{}\t{}/{}\t{}\tgpus={}",
+                    p.node_name,
+                    p.os,
+                    p.arch,
+                    p.listen_addr,
+                    p.gpus.join(",")
+                );
+            }
+            0
+        }
+        Ok(GuestFleetResp::ExecResult {
+            executed_on_node,
+            exit_code,
+            stdout,
+            stderr,
+        }) => {
+            eprintln!("[fabric-offload: executed on {executed_on_node}]");
+            let _ = io::stdout().write_all(&stdout);
+            let _ = io::stderr().write_all(&stderr);
+            exit_code
+        }
+        Ok(GuestFleetResp::WorkspaceSynced {
+            files_synced,
+            root_digest_hex,
+        }) => {
+            println!("synced {files_synced} file(s), root={root_digest_hex}");
+            0
+        }
+        Ok(GuestFleetResp::GpuResult {
+            executed_on_node,
+            backend,
+            device_name,
+            payload,
+        }) => {
+            println!("node={executed_on_node} backend={backend} device={device_name} payload={payload}");
+            0
+        }
+        Ok(GuestFleetResp::StreamReady) => {
+            println!("stream ready");
+            0
+        }
+        Ok(GuestFleetResp::Error { message }) => {
+            eprintln!("fabric-offload error: {message}");
+            1
+        }
+        Err(e) => {
+            eprintln!("fabric-offload transport error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_fleet_unix(path: &str, req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
+    let mut s = std::os::unix::net::UnixStream::connect(path)?;
+    write_frame(&mut s, req)?;
+    if matches!(req, GuestFleetReq::FleetTcpConnect { .. }) {
+        let resp: GuestFleetResp = read_frame(&mut s)?;
+        if matches!(resp, GuestFleetResp::StreamReady) {
+            bridge_stdio_stream(s)?;
+            return Ok(GuestFleetResp::StreamReady);
+        }
+        return Ok(resp);
+    }
+    read_frame(&mut s)
+}
+
+#[cfg(not(unix))]
+fn send_fleet_unix(_path: &str, _req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "unix sockets unavailable",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn send_fleet_vsock(req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
+    use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
+    let mut s = vsock::VsockStream::connect_with_cid_port(
+        vsock::VMADDR_CID_HOST,
+        HOST_FLEET_VSOCK_PORT,
+    )?;
+    write_frame(&mut s, req)?;
+    if matches!(req, GuestFleetReq::FleetTcpConnect { .. }) {
+        let resp: GuestFleetResp = read_frame(&mut s)?;
+        if matches!(resp, GuestFleetResp::StreamReady) {
+            bridge_stdio_stream(s)?;
+            return Ok(GuestFleetResp::StreamReady);
+        }
+        return Ok(resp);
+    }
+    read_frame(&mut s)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_fleet_vsock(_req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AF_VSOCK host proxy requires Linux guest (use --unix for tests)",
+    ))
+}
+
+fn bridge_stdio_stream<S: DuplexStream>(mut stream: S) -> io::Result<()> {
+    let mut w = stream.try_clone_stream()?;
+    let t = std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let _ = io::copy(&mut stdin, &mut w);
+        w.shutdown_write();
+    });
+    let mut stdout = io::stdout().lock();
+    let _ = io::copy(&mut stream, &mut stdout);
+    let _ = stdout.flush();
+    drop(t);
+    Ok(())
+}

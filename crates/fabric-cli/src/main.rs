@@ -10,7 +10,12 @@ use fabric_control::zero_trust::ShredCoordinator;
 use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
 use fabric_ledger::{FabricLedger, LedgerPolicy};
 use fabric_macos_ffi::probe_macos_dataplane;
-use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
+use fabric_node::bundle::build_guest_initrd_cpio;
+use fabric_node::daemon::{
+    DaemonControlReq, DaemonControlResp, open_daemon_vm_shell, read_cbor_frame,
+    send_daemon_request, write_cbor_frame,
+};
+use fabric_schema::guest_rpc::ShellFrame;
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::session_attach::SessionAttachController;
@@ -227,6 +232,44 @@ enum VmSubCmd {
         memory_bytes: u64,
         #[arg(long)]
         runtime: Option<String>,
+        /// Boot as a persistent interactive microVM with AF_VSOCK agent and shared /workspace.
+        #[arg(long)]
+        interactive: bool,
+        /// Host workspace directory mounted at /workspace inside an interactive guest.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Attach Rosetta 2 Linux directory share on macOS Apple Silicon hosts.
+        #[arg(long)]
+        rosetta: bool,
+    },
+    /// Execute a command inside a running interactive microVM over AF_VSOCK.
+    Exec {
+        vm_id: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Open an interactive shell session inside a running microVM over AF_VSOCK.
+    Shell {
+        vm_id: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Ping the AF_VSOCK guest agent inside a running interactive microVM.
+    Ping { vm_id: String },
+    /// Build a bootable pure-Rust cpio newc initramfs bundle for interactive guests.
+    BuildBundle {
+        #[arg(long)]
+        init_bin: PathBuf,
+        #[arg(long)]
+        busybox: PathBuf,
+        #[arg(long)]
+        modules_dir: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// List active microVMs managed by fabricd.
     List,
@@ -781,20 +824,56 @@ async fn dispatch_daemon_or_probe(
                 vcpus,
                 memory_bytes,
                 runtime,
+                interactive,
+                workspace,
+                rosetta,
             } => {
-                let resp = send_daemon_request(
-                    socket_path,
-                    &DaemonControlReq::VmBoot {
-                        kernel_path: kernel,
-                        initrd_path: initrd,
+                let home_share = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|h| h.join(".local/share/fabric"));
+                let eff_kernel = if interactive && kernel == "sandbox" {
+                    home_share
+                        .as_ref()
+                        .map(|d| d.join("vmlinuz"))
+                        .filter(|p| p.is_file())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(kernel)
+                } else {
+                    kernel
+                };
+                let eff_initrd = if interactive && initrd.is_none() {
+                    home_share
+                        .as_ref()
+                        .map(|d| d.join("initrd.cpio"))
+                        .filter(|p| p.is_file())
+                        .map(|p| p.display().to_string())
+                } else {
+                    initrd
+                };
+                let req = if interactive {
+                    DaemonControlReq::VmBootInteractive {
+                        kernel_path: eff_kernel,
+                        initrd_path: eff_initrd,
                         cmdline,
                         vcpus,
                         memory_bytes,
                         runtime_id: runtime,
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                        workspace_dir: workspace.map(|p| p.display().to_string()),
+                        enable_rosetta: rosetta,
+                    }
+                } else {
+                    DaemonControlReq::VmBoot {
+                        kernel_path: eff_kernel,
+                        initrd_path: eff_initrd,
+                        cmdline,
+                        vcpus,
+                        memory_bytes,
+                        runtime_id: runtime,
+                    }
+                };
+                let resp = send_daemon_request(socket_path, &req)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 match resp {
                     DaemonControlResp::VmInfo(info) => {
                         if json {
@@ -809,6 +888,180 @@ async fn dispatch_daemon_or_probe(
                     DaemonControlResp::Error { message } => Err(message),
                     other => Err(format!("unexpected vm boot response: {other:?}")),
                 }
+            }
+            VmSubCmd::Ping { vm_id } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmPing { vm_id_hex: vm_id },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmPong {
+                        vm_id_hex,
+                        kernel,
+                        arch,
+                        workspace_mounted,
+                    } => {
+                        if json {
+                            Ok(serde_json::json!({
+                                "vm_id_hex": vm_id_hex,
+                                "kernel": kernel,
+                                "arch": arch,
+                                "workspace_mounted": workspace_mounted,
+                            })
+                            .to_string())
+                        } else {
+                            Ok(format!(
+                                "pong id={vm_id_hex} arch={arch} kernel={kernel} workspace_mounted={workspace_mounted}"
+                            ))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm ping response: {other:?}")),
+                }
+            }
+            VmSubCmd::Exec {
+                vm_id,
+                cwd,
+                command,
+            } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmExec {
+                        vm_id_hex: vm_id,
+                        argv: command,
+                        cwd,
+                        env: Vec::new(),
+                        stdin: Vec::new(),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::GuestExec {
+                        exit_code,
+                        stdout,
+                        stderr,
+                    } => {
+                        use std::io::Write;
+                        if json {
+                            let out = serde_json::json!({
+                                "exit_code": exit_code,
+                                "stdout": String::from_utf8_lossy(&stdout),
+                                "stderr": String::from_utf8_lossy(&stderr),
+                            })
+                            .to_string();
+                            if exit_code != 0 {
+                                return Err(out);
+                            }
+                            Ok(out)
+                        } else {
+                            let _ = std::io::stdout().write_all(&stdout);
+                            let _ = std::io::stderr().write_all(&stderr);
+                            let _ = std::io::stdout().flush();
+                            let _ = std::io::stderr().flush();
+                            if exit_code != 0 {
+                                return Err(format!("guest command exited with code {exit_code}"));
+                            }
+                            Ok(String::new())
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm exec response: {other:?}")),
+                }
+            }
+            VmSubCmd::Shell {
+                vm_id,
+                cwd,
+                command,
+            } => {
+                #[cfg(unix)]
+                {
+                    let stream = open_daemon_vm_shell(socket_path, &vm_id, command, cwd)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let (mut reader, mut writer) = stream.into_split();
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<ShellFrame>(32);
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut stdin = std::io::stdin().lock();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match stdin.read(&mut buf) {
+                                Ok(0) => {
+                                    let _ = tx.blocking_send(ShellFrame::Eof);
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if tx.blocking_send(ShellFrame::Stdin(buf[..n].to_vec())).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = tx.blocking_send(ShellFrame::Eof);
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    let write_task = tokio::spawn(async move {
+                        while let Some(frame) = rx.recv().await {
+                            if write_cbor_frame(&mut writer, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let mut exit_code = 0i32;
+                    loop {
+                        match read_cbor_frame::<_, ShellFrame>(&mut reader).await {
+                            Ok(ShellFrame::Stdout(data)) => {
+                                use std::io::Write;
+                                let _ = std::io::stdout().write_all(&data);
+                                let _ = std::io::stdout().flush();
+                            }
+                            Ok(ShellFrame::Stderr(data)) => {
+                                use std::io::Write;
+                                let _ = std::io::stderr().write_all(&data);
+                                let _ = std::io::stderr().flush();
+                            }
+                            Ok(ShellFrame::Exit(code)) => {
+                                exit_code = code;
+                                break;
+                            }
+                            Ok(ShellFrame::Eof) | Ok(ShellFrame::Stdin(_)) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    write_task.abort();
+                    if exit_code != 0 {
+                        return Err(format!("guest shell exited with code {exit_code}"));
+                    }
+                    Ok(String::new())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (vm_id, cwd, command);
+                    Err("vm shell requires Unix sockets".into())
+                }
+            }
+            VmSubCmd::BuildBundle {
+                init_bin,
+                busybox,
+                modules_dir,
+                out,
+            } => {
+                let bytes = build_guest_initrd_cpio(&init_bin, &busybox, modules_dir.as_deref())
+                    .map_err(|e| e.to_string())?;
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                    }
+                }
+                fs::write(&out, &bytes)
+                    .map_err(|e| format!("write {}: {e}", out.display()))?;
+                Ok(format!("built initrd {} ({} bytes)", out.display(), bytes.len()))
             }
             VmSubCmd::List => {
                 let resp = send_daemon_request(socket_path, &DaemonControlReq::VmList)

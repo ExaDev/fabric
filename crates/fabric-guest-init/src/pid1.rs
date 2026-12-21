@@ -21,6 +21,10 @@ pub struct KernelCmdlineFlags {
     pub pressure_socket: PathBuf,
     /// `fabric.run=<path>`: JSON `GuestRunSpec` to execute to completion, then power off.
     pub run_spec: Option<PathBuf>,
+    /// `fabric.mode=daemon` or `--vsock-agent`: run persistent `AF_VSOCK` guest control agent.
+    pub daemon_mode: bool,
+    /// `fabric.workspace_tag=<tag>`: virtio-fs mount tag for `/workspace`.
+    pub workspace_tag: String,
 }
 
 impl Default for KernelCmdlineFlags {
@@ -30,6 +34,8 @@ impl Default for KernelCmdlineFlags {
             selftest_poweroff: false,
             pressure_socket: PathBuf::from(PRESSURE_SOCKET_PATH),
             run_spec: None,
+            daemon_mode: false,
+            workspace_tag: "workspace".to_string(),
         }
     }
 }
@@ -42,6 +48,12 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
             out.cvm = true;
         } else if tok == "fabric.selftest=poweroff" {
             out.selftest_poweroff = true;
+        } else if tok == "fabric.mode=daemon" {
+            out.daemon_mode = true;
+        } else if let Some(tag) = tok.strip_prefix("fabric.workspace_tag=") {
+            if !tag.is_empty() {
+                out.workspace_tag = tag.to_string();
+            }
         } else if let Some(path) = tok.strip_prefix("fabric.run=") {
             if !path.is_empty() {
                 out.run_spec = Some(PathBuf::from(path));
@@ -57,6 +69,8 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
             out.cvm = true;
         } else if a == "--poweroff-after-ready" {
             out.selftest_poweroff = true;
+        } else if a == "--vsock-agent" {
+            out.daemon_mode = true;
         }
     }
     out
@@ -273,6 +287,55 @@ pub fn run_guest_command(spec_path: &Path) -> i32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn load_guest_modules_and_mount_workspace(workspace_tag: &str) -> bool {
+    use rustix::mount::{MountFlags, mount};
+
+    let modules = [
+        "vsock.ko",
+        "vmw_vsock_virtio_transport_common.ko",
+        "vmw_vsock_virtio_transport.ko",
+        "virtiofs.ko",
+    ];
+    for name in modules {
+        let p = Path::new("/lib/modules").join(name);
+        if p.is_file() {
+            let _ = std::process::Command::new("/bin/busybox")
+                .args(["insmod", &p.display().to_string()])
+                .status();
+        }
+    }
+    // Load any extra dependency modules placed in /lib/modules/extra/.
+    if let Ok(entries) = fs::read_dir("/lib/modules/extra") {
+        let mut extras: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ko"))
+            .collect();
+        extras.sort();
+        for p in extras {
+            let _ = std::process::Command::new("/bin/busybox")
+                .args(["insmod", &p.display().to_string()])
+                .status();
+        }
+    }
+
+    let _ = fs::create_dir_all("/workspace");
+    mount(
+        workspace_tag,
+        "/workspace",
+        "virtiofs",
+        MountFlags::empty(),
+        None,
+    )
+    .is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn load_guest_modules_and_mount_workspace(_workspace_tag: &str) -> bool {
+    false
+}
+
 /// Run the guest init lifecycle: early mounts when PID 1, `pressure.sock` listener, readiness banner.
 pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     let pid = std::process::id();
@@ -287,6 +350,12 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     let flags = parse_guest_flags(&cmdline, args);
     let policy = DaemonProtectionPolicy::default();
     apply_oom_protection(&policy);
+
+    let workspace_mounted = if flags.daemon_mode && (is_pid1 || force_pid1) {
+        load_guest_modules_and_mount_workspace(&flags.workspace_tag)
+    } else {
+        false
+    };
 
     #[cfg(unix)]
     let listener = bind_pressure_listener(&flags.pressure_socket).ok();
@@ -308,6 +377,22 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(50));
         poweroff_if_pid1(is_pid1);
         return Ok(());
+    }
+
+    if flags.daemon_mode {
+        #[cfg(unix)]
+        if let Some(pressure_listener) = listener {
+            std::thread::spawn(move || {
+                for conn in pressure_listener.incoming() {
+                    if let Ok(stream) = conn {
+                        let _ = handle_pressure_stream(stream);
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+        return run_vsock_daemon_loop(is_pid1, workspace_mounted, &kernel);
     }
 
     if flags.selftest_poweroff {
@@ -333,6 +418,80 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_vsock_daemon_loop(is_pid1: bool, workspace_mounted: bool, kernel: &str) -> io::Result<()> {
+    use fabric_schema::guest_rpc::GUEST_AGENT_VSOCK_PORT;
+
+    let mut bound = None;
+    let mut last_err = None;
+    for _ in 0..40 {
+        match vsock::VsockListener::bind_with_cid_port(
+            vsock::VMADDR_CID_ANY,
+            GUEST_AGENT_VSOCK_PORT,
+        ) {
+            Ok(l) => {
+                bound = Some(l);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let Some(listener) = bound else {
+        return Err(last_err.unwrap_or_else(|| {
+            io::Error::other("failed to bind AF_VSOCK listener")
+        }));
+    };
+
+    println!(
+        "FABRIC_GUEST_AGENT_READY pid={} vsock_port={GUEST_AGENT_VSOCK_PORT} workspace_mounted={workspace_mounted}",
+        std::process::id()
+    );
+    let _ = io::stdout().flush();
+
+    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+    let _ = listener.set_nonblocking(true);
+    loop {
+        if shutdown_rx.try_recv().is_ok() {
+            rustix::fs::sync();
+            std::thread::sleep(Duration::from_millis(50));
+            poweroff_if_pid1(is_pid1);
+            return Ok(());
+        }
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
+                let tx = shutdown_tx.clone();
+                let k = kernel.to_string();
+                std::thread::spawn(move || {
+                    let _ = crate::agent::serve_guest_agent_stream(
+                        stream,
+                        workspace_mounted,
+                        &k,
+                        Some(tx),
+                    );
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_vsock_daemon_loop(_is_pid1: bool, _workspace_mounted: bool, _kernel: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AF_VSOCK guest daemon requires Linux",
+    ))
 }
 
 #[cfg(test)]

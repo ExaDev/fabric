@@ -2,6 +2,7 @@
 //! Guest PID 1 protection, Tier 2 `/run/fabric/pressure.sock` framed `minicbor`
 //! protocol, non-CVM vs. CVM snapshot quiesce/restore state machines, and clone rotation.
 
+pub mod agent;
 pub mod pid1;
 
 use fabric_schema::clock::BootTime;

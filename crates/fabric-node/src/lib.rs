@@ -4,6 +4,7 @@
 //! - [`NodeBoundController`] implementing [`NodeBoundHandler`]
 //! - [`RoamingSessionManager`] (`fabric untether` / `fabric tether` + `@offline` reconciliation)
 
+pub mod bundle;
 pub mod daemon;
 pub mod hw_identity;
 pub mod macos_pkg;

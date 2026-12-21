@@ -315,6 +315,7 @@ struct LiveChSlot {
     cow_root: Option<Digest32>,
     display_socket: Option<String>,
     child: Option<Child>,
+    helper_children: Vec<Child>,
 }
 
 impl std::fmt::Debug for LiveChSlot {
@@ -511,6 +512,94 @@ impl CloudHypervisorDriver {
         Ok(ChApiClient::new(&s.api_socket))
     }
 
+    pub async fn vsock_socket_path(&self, vm_id: [u8; 16]) -> FabricResult<PathBuf> {
+        let slots = self.slots.lock().await;
+        let s = slots
+            .get(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        Ok(s.vsock_socket.clone())
+    }
+
+    pub async fn slot_dir(&self, vm_id: [u8; 16]) -> FabricResult<PathBuf> {
+        let slots = self.slots.lock().await;
+        let s = slots
+            .get(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        Ok(s.slot_dir.clone())
+    }
+
+    /// Locate `virtiofsd` on the host if installed.
+    pub fn find_virtiofsd() -> Option<PathBuf> {
+        for candidate in [
+            "/usr/libexec/virtiofsd",
+            "/usr/lib/qemu/virtiofsd",
+            "/usr/bin/virtiofsd",
+            "/usr/local/bin/virtiofsd",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        std::process::Command::new("virtiofsd")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            .then(|| PathBuf::from("virtiofsd"))
+    }
+
+    /// Spawn a `virtiofsd` sidecar for `tag` serving `shared_dir`, tracked in the VM slot.
+    pub async fn spawn_virtiofsd(
+        &self,
+        vm_id: [u8; 16],
+        tag: &str,
+        shared_dir: &Path,
+    ) -> FabricResult<PathBuf> {
+        let bin = Self::find_virtiofsd()
+            .ok_or_else(|| FabricError::Unsupported("virtiofsd not found on host".into()))?;
+        fs::create_dir_all(shared_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir shared_dir: {e}")))?;
+        let slot_dir = self.slot_dir(vm_id).await?;
+        let sock_path = slot_dir.join(format!("virtiofs-{tag}.sock"));
+        let _ = fs::remove_file(&sock_path);
+        let log_path = slot_dir.join(format!("virtiofs-{tag}.log"));
+        let log_file = fs::File::create(&log_path)
+            .map_err(|e| FabricError::Transport(format!("create virtiofs log: {e}")))?;
+        let mut child = Command::new(&bin)
+            .arg("--socket-path")
+            .arg(&sock_path)
+            .arg("--shared-dir")
+            .arg(shared_dir)
+            .arg("--sandbox")
+            .arg("none")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file))
+            .spawn()
+            .map_err(|e| FabricError::Transport(format!("spawn virtiofsd: {e}")))?;
+
+        if let Err(e) = wait_for_unix_socket_exists(&sock_path, Duration::from_secs(3)).await {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let msg = fs::read_to_string(&log_path).unwrap_or_default();
+            return Err(FabricError::Transport(format!(
+                "{e}; virtiofsd.log={}",
+                msg.trim()
+            )));
+        }
+
+        let mut slots = self.slots.lock().await;
+        if let Some(s) = slots.get_mut(&vm_id) {
+            s.helper_children.push(child);
+        } else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(FabricError::NotFound("vm_id removed while spawning virtiofsd".into()));
+        }
+        Ok(sock_path)
+    }
+
     pub async fn read_serial_log(&self, vm_id: [u8; 16]) -> FabricResult<String> {
         let path = {
             let slots = self.slots.lock().await;
@@ -633,6 +722,20 @@ async fn wait_for_unix_socket(path: &Path, timeout: Duration) -> FabricResult<()
     )))
 }
 
+async fn wait_for_unix_socket_exists(path: &Path, timeout: Duration) -> FabricResult<()> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    Err(FabricError::Transport(format!(
+        "timed out waiting for socket {}",
+        path.display()
+    )))
+}
+
 #[async_trait]
 impl VmmDriver for CloudHypervisorDriver {
     async fn claim_warm_vm(&self, vcpus: u32, mem_bytes: u64) -> FabricResult<[u8; 16]> {
@@ -659,6 +762,7 @@ impl VmmDriver for CloudHypervisorDriver {
             cow_root: None,
             display_socket: None,
             child: None,
+            helper_children: Vec::new(),
         };
         self.slots.lock().await.insert(vm_id, slot);
         Ok(vm_id)
@@ -821,6 +925,10 @@ impl VmmDriver for CloudHypervisorDriver {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
+        }
+        for mut helper in slot.helper_children {
+            let _ = helper.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), helper.wait()).await;
         }
         let _ = fs::remove_file(&slot.api_socket);
         let _ = fs::remove_file(&slot.vsock_socket);

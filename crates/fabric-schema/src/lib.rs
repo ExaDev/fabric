@@ -7,6 +7,7 @@ extern crate self as fabric_schema;
 
 pub mod clock;
 pub mod cose;
+pub mod guest_rpc;
 pub mod identity;
 pub mod lease;
 pub mod otel;

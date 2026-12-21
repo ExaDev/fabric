@@ -33,6 +33,9 @@ use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use fabric_adopt::FabricAdoptBridge;
 use fabric_schema::cose::CoseSign1Envelope;
+use fabric_schema::guest_rpc::{
+    GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, HOST_FLEET_VSOCK_PORT,
+};
 use fabric_schema::identity::FabricId;
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
 use fabric_traits::kvm_internal::VmmDriver;
@@ -245,6 +248,56 @@ pub enum DaemonControlReq {
         #[n(1)]
         timeout_ms: u64,
     },
+    /// Boot a persistent interactive microVM with `AF_VSOCK` guest agent and shared `/workspace`.
+    #[n(17)]
+    VmBootInteractive {
+        #[n(0)]
+        kernel_path: String,
+        #[n(1)]
+        initrd_path: Option<String>,
+        #[n(2)]
+        cmdline: String,
+        #[n(3)]
+        vcpus: u32,
+        #[n(4)]
+        memory_bytes: u64,
+        #[n(5)]
+        runtime_id: Option<String>,
+        #[n(6)]
+        workspace_dir: Option<String>,
+        #[n(7)]
+        enable_rosetta: bool,
+    },
+    /// Execute a command inside an interactive microVM over `AF_VSOCK`.
+    #[n(18)]
+    VmExec {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        argv: Vec<String>,
+        #[n(2)]
+        cwd: Option<String>,
+        #[n(3)]
+        env: Vec<(String, String)>,
+        #[cbor(n(4), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+    },
+    /// Upgrade control socket to a bidirectional `ShellFrame` stream against the guest `AF_VSOCK`.
+    #[n(19)]
+    VmShell {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        argv: Vec<String>,
+        #[n(2)]
+        cwd: Option<String>,
+    },
+    /// Ping the guest `AF_VSOCK` agent inside a running interactive microVM.
+    #[n(20)]
+    VmPing {
+        #[n(0)]
+        vm_id_hex: String,
+    },
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -355,6 +408,28 @@ pub enum DaemonControlResp {
         #[n(1)]
         serial: String,
     },
+    #[n(17)]
+    VmPong {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        kernel: String,
+        #[n(2)]
+        arch: String,
+        #[n(3)]
+        workspace_mounted: bool,
+    },
+    #[n(18)]
+    GuestExec {
+        #[n(0)]
+        exit_code: i32,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        stdout: Vec<u8>,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        stderr: Vec<u8>,
+    },
+    #[n(19)]
+    StreamReady,
 }
 
 #[repr(u8)]
@@ -548,8 +623,16 @@ struct TrackedDaemonVm {
     vm_id: [u8; 16],
     info: DaemonVmInfo,
     live_ch: bool,
-    /// Present for a live `core.vz` guest; carries the outcome once the guest has powered off.
+    /// Present for a live `core.vz` batch guest; carries the outcome once the guest powers off.
     vz_outcome: Option<tokio::sync::watch::Receiver<Option<VzOutcome>>>,
+    /// Present for a live interactive `core.vz` guest on macOS.
+    live_vz: Option<Arc<fabric_macos_ffi::vz_driver::LiveVzVmHandle>>,
+    /// Host `AF_UNIX` vsock proxy socket speaking Cloud Hypervisor `CONNECT <port>\n` handshake.
+    vsock_socket: Option<PathBuf>,
+    /// Shared host workspace directory mounted at `/workspace` inside the guest.
+    #[allow(dead_code)]
+    workspace_dir: Option<PathBuf>,
+    interactive: bool,
 }
 
 /// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
@@ -1120,6 +1203,17 @@ impl FabricDaemon {
                 }
             };
             let shutdown_after = matches!(req, DaemonControlReq::Shutdown);
+            if let DaemonControlReq::VmShell {
+                vm_id_hex,
+                argv,
+                cwd,
+            } = req
+            {
+                let _ = self
+                    .serve_vm_shell_upgrade(stream, &vm_id_hex, argv, cwd)
+                    .await;
+                return Ok(());
+            }
             let resp = self.handle_control_req(req).await;
             let bytes = minicbor::to_vec(&resp)
                 .map_err(|e| FabricError::InvalidState(format!("encode control resp: {e}")))?;
@@ -1231,6 +1325,63 @@ impl FabricDaemon {
                 Err(e) => DaemonControlResp::Error {
                     message: e.to_string(),
                 },
+            },
+            DaemonControlReq::VmBootInteractive {
+                kernel_path,
+                initrd_path,
+                cmdline,
+                vcpus,
+                memory_bytes,
+                runtime_id,
+                workspace_dir,
+                enable_rosetta,
+            } => match self
+                .vm_boot_interactive(
+                    kernel_path,
+                    initrd_path,
+                    cmdline,
+                    vcpus,
+                    memory_bytes,
+                    runtime_id,
+                    workspace_dir,
+                    enable_rosetta,
+                )
+                .await
+            {
+                Ok(info) => DaemonControlResp::VmInfo(info),
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::VmPing { vm_id_hex } => match self.vm_ping(&vm_id_hex).await {
+                Ok((kernel, arch, workspace_mounted)) => DaemonControlResp::VmPong {
+                    vm_id_hex,
+                    kernel,
+                    arch,
+                    workspace_mounted,
+                },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::VmExec {
+                vm_id_hex,
+                argv,
+                cwd,
+                env,
+                stdin,
+            } => match self.vm_exec(&vm_id_hex, argv, cwd, env, stdin).await {
+                Ok((exit_code, stdout, stderr)) => DaemonControlResp::GuestExec {
+                    exit_code,
+                    stdout,
+                    stderr,
+                },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::VmShell { .. } => DaemonControlResp::Error {
+                message: "VmShell must be handled as a streaming upgrade".into(),
             },
             DaemonControlReq::RoamingUntether {
                 session_id,
@@ -1381,6 +1532,10 @@ impl FabricDaemon {
                 info: info.clone(),
                 live_ch,
                 vz_outcome,
+                live_vz: None,
+                vsock_socket: None,
+                workspace_dir: None,
+                interactive: false,
             },
         );
         Ok(info)
@@ -1493,6 +1648,439 @@ impl FabricDaemon {
         Ok(digest)
     }
 
+    #[cfg(unix)]
+    async fn vsock_connect_stream(
+        vsock_sock: &Path,
+        port: u32,
+    ) -> FabricResult<UnixStream> {
+        let mut stream = UnixStream::connect(vsock_sock).await.map_err(|e| {
+            FabricError::Transport(format!("connect vsock proxy {}: {e}", vsock_sock.display()))
+        })?;
+        let req = format!("CONNECT {port}\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| FabricError::Transport(format!("write vsock CONNECT: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| FabricError::Transport(format!("flush vsock CONNECT: {e}")))?;
+
+        let mut line = Vec::with_capacity(32);
+        let mut byte = [0u8; 1];
+        loop {
+            stream
+                .read_exact(&mut byte)
+                .await
+                .map_err(|e| FabricError::Transport(format!("read vsock handshake: {e}")))?;
+            if byte[0] == b'\n' {
+                break;
+            }
+            if line.len() > 256 {
+                return Err(FabricError::Transport("vsock handshake line too long".into()));
+            }
+            line.push(byte[0]);
+        }
+        let reply = String::from_utf8_lossy(&line);
+        if !reply.starts_with("OK") {
+            return Err(FabricError::Transport(format!(
+                "vsock CONNECT {port} rejected: {reply}"
+            )));
+        }
+        Ok(stream)
+    }
+
+    #[cfg(unix)]
+    async fn send_guest_agent_rpc(
+        &self,
+        vm_id_hex: &str,
+        req: &GuestAgentReq,
+    ) -> FabricResult<GuestAgentResp> {
+        let sock = self
+            .vms
+            .lock()
+            .await
+            .get(vm_id_hex)
+            .and_then(|v| v.vsock_socket.clone())
+            .ok_or_else(|| {
+                FabricError::Unsupported(format!(
+                    "vm {vm_id_hex} has no interactive AF_VSOCK agent socket"
+                ))
+            })?;
+        let mut stream = Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await?;
+        let encoded = minicbor::to_vec(req)
+            .map_err(|e| FabricError::InvalidState(format!("encode guest rpc: {e}")))?;
+        write_framed_bytes(&mut stream, &encoded).await?;
+        let raw = read_framed_bytes(&mut stream).await?;
+        minicbor::decode(&raw)
+            .map_err(|e| FabricError::InvalidState(format!("decode guest rpc resp: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn vm_boot_interactive(
+        &self,
+        kernel_path: String,
+        initrd_path: Option<String>,
+        cmdline: String,
+        vcpus: u32,
+        memory_bytes: u64,
+        runtime_id: Option<String>,
+        workspace_dir: Option<String>,
+        enable_rosetta: bool,
+    ) -> FabricResult<DaemonVmInfo> {
+        let rt = runtime_id.unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                RuntimeId::CORE_VZ.to_string()
+            } else {
+                RuntimeId::CORE_KVM.to_string()
+            }
+        });
+        let kpath = PathBuf::from(&kernel_path);
+        if !kpath.is_file() {
+            return Err(FabricError::NotFound(format!(
+                "missing kernel file: {}",
+                kpath.display()
+            )));
+        }
+
+        let mut full_cmdline = cmdline;
+        if !full_cmdline.contains("console=") {
+            let console = if cfg!(target_os = "macos") {
+                "console=hvc0"
+            } else if cfg!(target_arch = "aarch64") {
+                "console=ttyAMA0"
+            } else {
+                "console=ttyS0"
+            };
+            full_cmdline = format!("{full_cmdline} {console}").trim().to_string();
+        }
+        if !full_cmdline.contains("fabric.mode=") {
+            full_cmdline.push_str(" fabric.mode=daemon");
+        }
+        if !full_cmdline.contains("fabric.workspace_tag=") {
+            full_cmdline.push_str(" fabric.workspace_tag=workspace");
+        }
+
+        let eff_vcpus = vcpus.max(1);
+        let eff_mem = memory_bytes.max(128 * 1024 * 1024);
+
+        let (vm_id, vm_id_hex, live_ch, live_vz, vsock_sock, ws_dir, state) =
+            if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
+                let id = self
+                    .sandbox_driver
+                    .claim_warm_vm(eff_vcpus, eff_mem)
+                    .await?;
+                let id_hex = hex_encode(&id);
+                let ws_dir = workspace_dir.map(PathBuf::from).unwrap_or_else(|| {
+                    self.config.state_dir.join("workspaces").join(&id_hex)
+                });
+                fs::create_dir_all(&ws_dir).map_err(|e| {
+                    FabricError::Transport(format!("mkdir workspace {}: {e}", ws_dir.display()))
+                })?;
+                let short_id = &id_hex[..id_hex.len().min(16)];
+                let sock_dir = self.config.state_dir.join("vz");
+                fs::create_dir_all(&sock_dir).map_err(|e| {
+                    FabricError::Transport(format!("mkdir vz slot {}: {e}", sock_dir.display()))
+                })?;
+                let candidate = sock_dir.join(format!("{short_id}.sock"));
+                let vsock_path = if candidate.as_os_str().len() <= 90 {
+                    candidate
+                } else {
+                    PathBuf::from(format!("/tmp/fbv-{short_id}.sock"))
+                };
+                let vz_cfg = fabric_macos_ffi::vz_driver::VzVmConfig {
+                    kernel_path: kpath,
+                    initrd_path: initrd_path.map(PathBuf::from),
+                    cmdline: full_cmdline,
+                    vcpus: eff_vcpus,
+                    memory_bytes: eff_mem,
+                    virtiofs_shares: vec![("workspace".to_string(), ws_dir.clone(), false)],
+                    disk_images: Vec::new(),
+                    enable_rosetta,
+                    enable_vsock: true,
+                    enable_nested_virt: false,
+                    timeout_secs: 86_400,
+                };
+                let vsock_clone = vsock_path.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    fabric_macos_ffi::vz_driver::AppleVirtualizationDriver::start_live_vm(
+                        &vz_cfg,
+                        &vsock_clone,
+                        &[HOST_FLEET_VSOCK_PORT],
+                    )
+                })
+                .await
+                .map_err(|e| FabricError::Transport(format!("join vz start: {e}")))?
+                .map_err(FabricError::Transport)?;
+                (
+                    id,
+                    id_hex,
+                    false,
+                    Some(Arc::new(handle)),
+                    vsock_path,
+                    ws_dir,
+                    "Running (VZ-Interactive)".to_string(),
+                )
+            } else if rt == RuntimeId::CORE_KVM
+                && self.ch_driver.is_binary_available()
+                && Path::new("/dev/kvm").exists()
+            {
+                let id = self.ch_driver.claim_warm_vm(eff_vcpus, eff_mem).await?;
+                let id_hex = hex_encode(&id);
+                let ws_dir = workspace_dir.map(PathBuf::from).unwrap_or_else(|| {
+                    self.config.state_dir.join("workspaces").join(&id_hex)
+                });
+                fs::create_dir_all(&ws_dir).map_err(|e| {
+                    FabricError::Transport(format!("mkdir workspace {}: {e}", ws_dir.display()))
+                })?;
+                let mut virtiofs_sockets = Vec::new();
+                if CloudHypervisorDriver::find_virtiofsd().is_some() {
+                    let fs_sock = self
+                        .ch_driver
+                        .spawn_virtiofsd(id, "workspace", &ws_dir)
+                        .await?;
+                    virtiofs_sockets.push(("workspace".to_string(), fs_sock));
+                }
+                let spec = LiveKvmVmSpec {
+                    kernel_path: kpath,
+                    initrd_path: initrd_path.map(PathBuf::from),
+                    cmdline: full_cmdline,
+                    vcpus: eff_vcpus,
+                    memory_bytes: eff_mem,
+                    seccomp: true,
+                    enable_vsock: true,
+                    disks: Vec::new(),
+                    pmem_files: Vec::new(),
+                    virtiofs_sockets,
+                };
+                self.ch_driver.boot_live_vm(id, &spec).await?;
+                let vsock_path = self.ch_driver.vsock_socket_path(id).await?;
+                (
+                    id,
+                    id_hex,
+                    true,
+                    None,
+                    vsock_path,
+                    ws_dir,
+                    "Running (KVM-Interactive)".to_string(),
+                )
+            } else {
+                return Err(FabricError::Unsupported(format!(
+                    "interactive microVM runtime '{rt}' unavailable on {}/{}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )));
+            };
+
+        let info = DaemonVmInfo {
+            vm_id_hex: vm_id_hex.clone(),
+            runtime_id: rt,
+            state,
+            vcpus: eff_vcpus,
+            memory_bytes: eff_mem,
+            started_at_boot_ms: BootTime::now().as_millis(),
+            last_snapshot_root: None,
+        };
+        self.vms.lock().await.insert(
+            vm_id_hex.clone(),
+            TrackedDaemonVm {
+                vm_id,
+                info: info.clone(),
+                live_ch,
+                vz_outcome: None,
+                live_vz,
+                vsock_socket: Some(vsock_sock),
+                workspace_dir: Some(ws_dir),
+                interactive: true,
+            },
+        );
+
+        // Wait up to 25s for the guest AF_VSOCK agent to answer Ping.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let mut last_err = String::new();
+        while tokio::time::Instant::now() < deadline {
+            match self.vm_ping(&vm_id_hex).await {
+                Ok(_) => return Ok(info),
+                Err(e) => {
+                    last_err = e.to_string();
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
+
+        let serial_tail = if live_ch {
+            self.ch_driver
+                .read_serial_log(vm_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            self.vms
+                .lock()
+                .await
+                .get(&vm_id_hex)
+                .and_then(|v| v.live_vz.as_ref().map(|h| h.serial_output()))
+                .unwrap_or_default()
+        };
+        let _ = self.vm_stop(&vm_id_hex).await;
+        let tail: String = serial_tail
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        Err(FabricError::Transport(format!(
+            "timed out waiting for guest AF_VSOCK agent on {vm_id_hex}: {last_err}; serial_tail={tail}"
+        )))
+    }
+
+    async fn vm_ping(&self, vm_id_hex: &str) -> FabricResult<(String, String, bool)> {
+        #[cfg(unix)]
+        {
+            match self
+                .send_guest_agent_rpc(vm_id_hex, &GuestAgentReq::Ping)
+                .await?
+            {
+                GuestAgentResp::Pong {
+                    kernel,
+                    arch,
+                    workspace_mounted,
+                    ..
+                } => Ok((kernel, arch, workspace_mounted)),
+                GuestAgentResp::Error { message } => Err(FabricError::Transport(message)),
+                other => Err(FabricError::Transport(format!(
+                    "unexpected guest ping resp: {other:?}"
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = vm_id_hex;
+            Err(FabricError::Unsupported("vsock ping requires Unix".into()))
+        }
+    }
+
+    async fn vm_exec(
+        &self,
+        vm_id_hex: &str,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        stdin: Vec<u8>,
+    ) -> FabricResult<(i32, Vec<u8>, Vec<u8>)> {
+        #[cfg(unix)]
+        {
+            match self
+                .send_guest_agent_rpc(
+                    vm_id_hex,
+                    &GuestAgentReq::Exec {
+                        argv,
+                        cwd,
+                        env,
+                        stdin,
+                    },
+                )
+                .await?
+            {
+                GuestAgentResp::ExecResult {
+                    exit_code,
+                    stdout,
+                    stderr,
+                } => Ok((exit_code, stdout, stderr)),
+                GuestAgentResp::Error { message } => Err(FabricError::Transport(message)),
+                other => Err(FabricError::Transport(format!(
+                    "unexpected guest exec resp: {other:?}"
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (vm_id_hex, argv, cwd, env, stdin);
+            Err(FabricError::Unsupported("vsock exec requires Unix".into()))
+        }
+    }
+
+    #[cfg(unix)]
+    async fn serve_vm_shell_upgrade(
+        &self,
+        mut client: UnixStream,
+        vm_id_hex: &str,
+        argv: Vec<String>,
+        cwd: Option<String>,
+    ) -> FabricResult<()> {
+        let sock = match self
+            .vms
+            .lock()
+            .await
+            .get(vm_id_hex)
+            .and_then(|v| v.vsock_socket.clone())
+        {
+            Some(s) => s,
+            None => {
+                let err = DaemonControlResp::Error {
+                    message: format!("vm {vm_id_hex} has no interactive AF_VSOCK agent socket"),
+                };
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut client, &b).await;
+                }
+                return Ok(());
+            }
+        };
+        let mut guest = match Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await {
+            Ok(g) => g,
+            Err(e) => {
+                let err = DaemonControlResp::Error {
+                    message: e.to_string(),
+                };
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut client, &b).await;
+                }
+                return Ok(());
+            }
+        };
+        let req_bytes = minicbor::to_vec(&GuestAgentReq::ShellStart { argv, cwd })
+            .map_err(|e| FabricError::InvalidState(format!("encode ShellStart: {e}")))?;
+        write_framed_bytes(&mut guest, &req_bytes).await?;
+        let resp_raw = read_framed_bytes(&mut guest).await?;
+        let resp: GuestAgentResp = minicbor::decode(&resp_raw)
+            .map_err(|e| FabricError::InvalidState(format!("decode ShellStart resp: {e}")))?;
+        match resp {
+            GuestAgentResp::StreamReady => {
+                let ready = minicbor::to_vec(&DaemonControlResp::StreamReady)
+                    .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
+                write_framed_bytes(&mut client, &ready).await?;
+            }
+            GuestAgentResp::Error { message } => {
+                let err = DaemonControlResp::Error { message };
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut client, &b).await;
+                }
+                return Ok(());
+            }
+            other => {
+                let err = DaemonControlResp::Error {
+                    message: format!("unexpected ShellStart resp: {other:?}"),
+                };
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut client, &b).await;
+                }
+                return Ok(());
+            }
+        }
+
+        let (mut cli_r, mut cli_w) = client.into_split();
+        let (mut gst_r, mut gst_w) = guest.into_split();
+        let t1 = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut cli_r, &mut gst_w).await;
+            let _ = gst_w.shutdown().await;
+        });
+        let _ = tokio::io::copy(&mut gst_r, &mut cli_w).await;
+        let _ = cli_w.shutdown().await;
+        let _ = t1.await;
+        Ok(())
+    }
+
     async fn vm_stop(&self, vm_id_hex: &str) -> FabricResult<()> {
         let vm = self
             .vms
@@ -1500,7 +2088,31 @@ impl FabricDaemon {
             .await
             .remove(vm_id_hex)
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
-        if vm.live_ch {
+        #[cfg(unix)]
+        if vm.interactive {
+            if let Some(ref sock) = vm.vsock_socket {
+                if let Ok(Ok(mut s)) = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT),
+                )
+                .await
+                {
+                    if let Ok(b) = minicbor::to_vec(&GuestAgentReq::Shutdown) {
+                        let _ = write_framed_bytes(&mut s, &b).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            read_framed_bytes(&mut s),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        if let Some(vz) = vm.live_vz {
+            let _ = tokio::task::spawn_blocking(move || vz.stop()).await;
+            let _ = self.sandbox_driver.quiesce(vm.vm_id).await;
+            Ok(())
+        } else if vm.live_ch {
             self.ch_driver.quiesce(vm.vm_id).await
         } else {
             self.sandbox_driver.quiesce(vm.vm_id).await
@@ -1712,6 +2324,56 @@ impl FabricDaemon {
             .adopt_path(host_path, AdoptionPosture::ReconcileEager)
             .await
     }
+}
+
+/// Open a streaming bidirectional `ShellFrame` socket for an interactive VM shell session.
+#[cfg(unix)]
+pub async fn open_daemon_vm_shell(
+    socket_path: &Path,
+    vm_id_hex: &str,
+    argv: Vec<String>,
+    cwd: Option<String>,
+) -> FabricResult<UnixStream> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| FabricError::Transport(format!("connect {}: {e}", socket_path.display())))?;
+    let req = DaemonControlReq::VmShell {
+        vm_id_hex: vm_id_hex.to_string(),
+        argv,
+        cwd,
+    };
+    let bytes = minicbor::to_vec(&req)
+        .map_err(|e| FabricError::InvalidState(format!("encode VmShell req: {e}")))?;
+    write_framed_bytes(&mut stream, &bytes).await?;
+    let resp_raw = read_framed_bytes(&mut stream).await?;
+    let resp: DaemonControlResp = minicbor::decode(&resp_raw)
+        .map_err(|e| FabricError::InvalidState(format!("decode VmShell resp: {e}")))?;
+    match resp {
+        DaemonControlResp::StreamReady => Ok(stream),
+        DaemonControlResp::Error { message } => Err(FabricError::Transport(message)),
+        other => Err(FabricError::Transport(format!(
+            "unexpected VmShell response: {other:?}"
+        ))),
+    }
+}
+
+/// Write a single length-prefixed `minicbor` frame to an async writer.
+pub async fn write_cbor_frame<W: AsyncWriteExt + Unpin, T: minicbor::Encode<()>>(
+    writer: &mut W,
+    msg: &T,
+) -> FabricResult<()> {
+    let bytes = minicbor::to_vec(msg)
+        .map_err(|e| FabricError::InvalidState(format!("encode cbor frame: {e}")))?;
+    write_framed_bytes(writer, &bytes).await
+}
+
+/// Read a single length-prefixed `minicbor` frame from an async reader.
+pub async fn read_cbor_frame<R: AsyncReadExt + Unpin, T: for<'b> minicbor::Decode<'b, ()>>(
+    reader: &mut R,
+) -> FabricResult<T> {
+    let bytes = read_framed_bytes(reader).await?;
+    minicbor::decode(&bytes)
+        .map_err(|e| FabricError::InvalidState(format!("decode cbor frame: {e}")))
 }
 
 /// Send a single `DaemonControlReq` over the local `fabricd.sock` Unix domain socket.
