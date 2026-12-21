@@ -175,6 +175,9 @@ pub fn probe_host_runtimes() -> Vec<String> {
 
 pub fn probe_host_gpus() -> Vec<String> {
     if cfg!(target_os = "macos") {
+        if let Some(m) = devlease::probe_metal_device() {
+            return vec![format!("{} (Metal)", m.name)];
+        }
         let brand = std::process::Command::new("sysctl")
             .args(["-n", "machdep.cpu.brand_string"])
             .output()
@@ -186,25 +189,34 @@ pub fn probe_host_gpus() -> Vec<String> {
             Some(b) => vec![format!("{b} (Metal)")],
             None => vec!["Apple Metal".to_string()],
         }
-    } else if Path::new("/dev/nvidia0").exists() {
-        let names = std::process::Command::new("nvidia-smi")
-            .args(["--query-gpu=name", "--format=csv,noheader"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if names.is_empty() {
-            vec!["NVIDIA GPU".to_string()]
+    } else if cfg!(target_os = "linux") {
+        let inv = devlease::scan_linux_host_devices().unwrap_or_default();
+        let has_nvidia = !inv.nvidia_nodes.is_empty()
+            || inv.accelerators().iter().any(|d| d.is_nvidia());
+        if has_nvidia {
+            let names = std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=name", "--format=csv,noheader"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if names.is_empty() {
+                vec!["NVIDIA GPU".to_string()]
+            } else {
+                names
+            }
+        } else if inv.accelerators().iter().any(|d| d.is_amd()) {
+            vec!["AMD ROCm GPU".to_string()]
         } else {
-            names
+            Vec::new()
         }
     } else {
         Vec::new()

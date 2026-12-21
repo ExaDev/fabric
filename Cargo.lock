@@ -575,6 +575,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "clap",
+ "devlease",
  "ed25519-dalek",
  "fabric-adopt",
  "fabric-checkpoint",

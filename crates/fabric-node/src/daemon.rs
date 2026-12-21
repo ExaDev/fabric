@@ -41,7 +41,8 @@ use fabric_sched::{
 };
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::guest_rpc::{
-    GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, HOST_FLEET_VSOCK_PORT,
+    GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp,
+    GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
 };
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
@@ -542,6 +543,52 @@ enum PeerFrameOp {
     WorkspaceHydrateRemote = 16,
     #[n(17)]
     PeerList = 17,
+    #[n(18)]
+    PeerTcpTunnel = 18,
+    #[n(19)]
+    WorkspaceSyncPush = 19,
+    #[n(20)]
+    GpuDispatchRemote = 20,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct PeerTcpTunnelReq {
+    #[n(0)]
+    vm_id: Option<String>,
+    #[n(1)]
+    addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct WorkspaceSyncPushReq {
+    #[n(0)]
+    workspace_id: Option<String>,
+    #[n(1)]
+    manifest: WorkspaceBundleManifest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct GpuDispatchReq {
+    #[n(0)]
+    backend: Option<String>,
+    #[n(1)]
+    op: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct GpuDispatchResp {
+    #[n(0)]
+    executed_on_node: String,
+    #[n(1)]
+    backend: String,
+    #[n(2)]
+    device_name: String,
+    #[n(3)]
+    payload: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -635,6 +682,8 @@ struct ExecRunPayload {
     command: Vec<String>,
     #[n(2)]
     timeout_secs: u64,
+    #[n(3)]
+    workspace_manifest: Option<WorkspaceBundleManifest>,
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -789,6 +838,10 @@ struct TrackedDaemonVm {
     live_vz: Option<Arc<fabric_macos_ffi::vz_driver::LiveVzVmHandle>>,
     /// Host `AF_UNIX` vsock proxy socket speaking Cloud Hypervisor `CONNECT <port>\n` handshake.
     vsock_socket: Option<PathBuf>,
+    /// Host `AF_UNIX` listener socket (`{vsock_socket}_5001`) serving guest-to-host fleet RPCs.
+    fleet_socket: Option<PathBuf>,
+    /// Shutdown signal stopping the per-VM `HOST_FLEET_VSOCK_PORT` accept task.
+    fleet_shutdown: Option<Arc<Notify>>,
     /// Shared host workspace directory mounted at `/workspace` inside the guest.
     workspace_dir: Option<PathBuf>,
     interactive: bool,
@@ -929,15 +982,24 @@ impl FabricDaemon {
         }
 
         for peer_addr in &config.bootstrap_peers {
-            daemon.join_peer(peer_addr).await?;
+            if let Err(e) = daemon.join_peer(peer_addr).await {
+                eprintln!("fabricd: initial join to {peer_addr} deferred: {e}");
+            }
         }
 
         let gossip_daemon = daemon.clone();
         tokio::spawn(async move {
+            let mut first = true;
             loop {
+                let wait = if first {
+                    first = false;
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(5)
+                };
                 tokio::select! {
                     () = gossip_daemon.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    () = tokio::time::sleep(wait) => {
                         gossip_daemon.reconcile_peers_once().await;
                     }
                 }
@@ -1224,19 +1286,52 @@ impl FabricDaemon {
         &self,
         command: &[String],
         timeout_secs: u64,
+        workspace_manifest: Option<&WorkspaceBundleManifest>,
     ) -> FabricResult<RemoteExecOutcome> {
         if command.is_empty() {
             return Err(FabricError::InvalidState(
                 "remote exec command must not be empty".into(),
             ));
         }
-        let work_dir = self.config.state_dir.join("exec-work");
-        fs::create_dir_all(&work_dir)
+        let work_root = self.config.state_dir.join("exec-work");
+        fs::create_dir_all(&work_root)
             .map_err(|e| FabricError::Transport(format!("create exec-work: {e}")))?;
 
+        let temp_run_dir = if let Some(manifest) = workspace_manifest {
+            let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+            let run_dir = work_root.join(format!("ws-{seq}"));
+            let _ = fs::remove_dir_all(&run_dir);
+            fs::create_dir_all(&run_dir)
+                .map_err(|e| FabricError::Transport(format!("create exec workspace: {e}")))?;
+            for entry in &manifest.files {
+                let safe_rel = validate_safe_rel_path(&entry.rel_path)?;
+                let target = run_dir.join(safe_rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        FabricError::Transport(format!("mkdir exec parent: {e}"))
+                    })?;
+                }
+                let data = self.cas_get(entry.digest).await?;
+                fs::write(&target, &data).map_err(|e| {
+                    FabricError::Transport(format!("write {}: {e}", target.display()))
+                })?;
+                #[cfg(unix)]
+                {
+                    let _ = fs::set_permissions(
+                        &target,
+                        std::fs::Permissions::from_mode(entry.mode & 0o777),
+                    );
+                }
+            }
+            Some(run_dir)
+        } else {
+            None
+        };
+
+        let work_dir = temp_run_dir.as_deref().unwrap_or(&work_root);
         let mut cmd = tokio::process::Command::new(&command[0]);
         cmd.args(&command[1..]);
-        cmd.current_dir(&work_dir);
+        cmd.current_dir(work_dir);
         cmd.env_clear();
         cmd.env(
             "PATH",
@@ -1247,8 +1342,11 @@ impl FabricDaemon {
         cmd.env("TMPDIR", std::env::temp_dir());
 
         let dur = Duration::from_secs(timeout_secs.clamp(1, 300));
-        let output = tokio::time::timeout(dur, cmd.output())
-            .await
+        let res = tokio::time::timeout(dur, cmd.output()).await;
+        if let Some(ref run_dir) = temp_run_dir {
+            let _ = fs::remove_dir_all(run_dir);
+        }
+        let output = res
             .map_err(|_| FabricError::Transport("sandboxed remote exec timed out".into()))?
             .map_err(|e| FabricError::Transport(format!("spawn '{}': {e}", command[0])))?;
 
@@ -1261,26 +1359,40 @@ impl FabricDaemon {
         })
     }
 
-    /// Execute a command locally or forward over authenticated TCP RPC to a target peer.
-    pub async fn exec_remote(
+    /// Execute a command locally or on a target peer with an optional synced workspace manifest.
+    pub async fn exec_remote_with_workspace(
         &self,
         target_peer: Option<String>,
         command: Vec<String>,
         timeout_secs: u64,
+        workspace_manifest: Option<WorkspaceBundleManifest>,
     ) -> FabricResult<RemoteExecOutcome> {
         let local_hex = hex_encode(&self.identity.host_id.0);
         match target_peer {
-            None => self.run_local_sandboxed_exec(&command, timeout_secs).await,
+            None => {
+                self.run_local_sandboxed_exec(
+                    &command,
+                    timeout_secs,
+                    workspace_manifest.as_ref(),
+                )
+                .await
+            }
             Some(ref target)
                 if target == &self.identity.node_name || local_hex.starts_with(target) =>
             {
-                self.run_local_sandboxed_exec(&command, timeout_secs).await
+                self.run_local_sandboxed_exec(
+                    &command,
+                    timeout_secs,
+                    workspace_manifest.as_ref(),
+                )
+                .await
             }
             Some(target) => {
                 let peer = self.resolve_target_peer(&target).await?;
                 let payload = minicbor::to_vec(ExecRunPayload {
                     command,
                     timeout_secs,
+                    workspace_manifest,
                 })
                 .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
                 let resp = self
@@ -1290,6 +1402,17 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("decode ExecResult: {e}")))
             }
         }
+    }
+
+    /// Execute a command locally or forward over authenticated TCP RPC to a target peer.
+    pub async fn exec_remote(
+        &self,
+        target_peer: Option<String>,
+        command: Vec<String>,
+        timeout_secs: u64,
+    ) -> FabricResult<RemoteExecOutcome> {
+        self.exec_remote_with_workspace(target_peer, command, timeout_secs, None)
+            .await
     }
 
     async fn call_peer_addr(
@@ -1344,6 +1467,10 @@ impl FabricDaemon {
             let req_id = env.request_id;
             if env.op == PeerFrameOp::VmShellRemote {
                 let _ = self.serve_remote_vm_shell_upgrade(stream, env).await;
+                return Ok(());
+            }
+            if env.op == PeerFrameOp::PeerTcpTunnel {
+                let _ = self.serve_remote_tcp_tunnel_upgrade(stream, env).await;
                 return Ok(());
             }
             let resp_env = match self.handle_peer_envelope(env).await {
@@ -1403,11 +1530,57 @@ impl FabricDaemon {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode ExecRun: {e}")))?;
                 let outcome = self
-                    .run_local_sandboxed_exec(&req.command, req.timeout_secs)
+                    .run_local_sandboxed_exec(
+                        &req.command,
+                        req.timeout_secs,
+                        req.workspace_manifest.as_ref(),
+                    )
                     .await?;
                 let bytes = minicbor::to_vec(&outcome)
                     .map_err(|e| FabricError::InvalidState(format!("encode ExecResult: {e}")))?;
                 Ok((PeerFrameOp::ExecResult, bytes))
+            }
+            PeerFrameOp::WorkspaceSyncPush => {
+                let req: WorkspaceSyncPushReq = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode WorkspaceSyncPush: {e}"))
+                })?;
+                let targets: Vec<String> = self
+                    .vms
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, v)| {
+                        v.workspace_dir.is_some()
+                            && (req.workspace_id.is_none()
+                                || v.info.workspace_id == req.workspace_id)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let mut total = 0u64;
+                for vid in targets {
+                    let count = self.hydrate_local_workspace(&vid, &req.manifest).await?;
+                    total = total.saturating_add(u64::from(count));
+                }
+                let bytes = minicbor::to_vec(total)
+                    .map_err(|e| FabricError::InvalidState(format!("encode sync count: {e}")))?;
+                Ok((PeerFrameOp::WorkspaceSyncPush, bytes))
+            }
+            PeerFrameOp::GpuDispatchRemote => {
+                let req: GpuDispatchReq = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode GpuDispatchRemote: {e}"))
+                })?;
+                let (backend, device_name, payload) = self
+                    .execute_local_gpu_dispatch(req.backend.as_deref(), &req.op)
+                    .await?;
+                let resp = GpuDispatchResp {
+                    executed_on_node: self.identity.node_name.clone(),
+                    backend,
+                    device_name,
+                    payload,
+                };
+                let bytes = minicbor::to_vec(&resp)
+                    .map_err(|e| FabricError::InvalidState(format!("encode GpuDispatchResp: {e}")))?;
+                Ok((PeerFrameOp::GpuDispatchRemote, bytes))
             }
             PeerFrameOp::PeerList => {
                 let mut list: Vec<PeerMeta> = self
@@ -1908,6 +2081,8 @@ impl FabricDaemon {
                 vz_outcome,
                 live_vz: None,
                 vsock_socket: None,
+                fleet_socket: None,
+                fleet_shutdown: None,
                 workspace_dir: None,
                 interactive: false,
             },
@@ -2139,7 +2314,7 @@ impl FabricDaemon {
         let eff_vcpus = vcpus.max(1);
         let eff_mem = memory_bytes.max(128 * 1024 * 1024);
 
-        let (vm_id, vm_id_hex, live_ch, live_vz, vsock_sock, ws_dir, state) =
+        let (vm_id, vm_id_hex, live_ch, live_vz, vsock_sock, fleet_sock, fleet_listener, ws_dir, state) =
             if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
                 let id = self
                     .sandbox_driver
@@ -2163,6 +2338,14 @@ impl FabricDaemon {
                 } else {
                     PathBuf::from(format!("/tmp/fbv-{short_id}.sock"))
                 };
+                #[cfg(unix)]
+                let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_path) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = self.sandbox_driver.quiesce(id).await;
+                        return Err(e);
+                    }
+                };
                 let vz_cfg = fabric_macos_ffi::vz_driver::VzVmConfig {
                     kernel_path: kpath,
                     initrd_path: initrd_path.map(PathBuf::from),
@@ -2185,14 +2368,24 @@ impl FabricDaemon {
                     )
                 })
                 .await
-                .map_err(|e| FabricError::Transport(format!("join vz start: {e}")))?
-                .map_err(FabricError::Transport)?;
+                .map_err(|e| FabricError::Transport(format!("join vz start: {e}")))?;
+                let handle = match handle {
+                    Ok(h) => h,
+                    Err(e) => {
+                        #[cfg(unix)]
+                        let _ = fs::remove_file(&fleet_path);
+                        let _ = self.sandbox_driver.quiesce(id).await;
+                        return Err(FabricError::Transport(e));
+                    }
+                };
                 (
                     id,
                     id_hex,
                     false,
                     Some(Arc::new(handle)),
                     vsock_path,
+                    Some(fleet_path),
+                    Some(fleet_listener),
                     ws_dir,
                     "Running (VZ-Interactive)".to_string(),
                 )
@@ -2216,6 +2409,15 @@ impl FabricDaemon {
                         .await?;
                     virtiofs_sockets.push(("workspace".to_string(), fs_sock));
                 }
+                let vsock_pre = self.ch_driver.vsock_socket_path(id).await?;
+                #[cfg(unix)]
+                let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_pre) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = self.ch_driver.quiesce(id).await;
+                        return Err(e);
+                    }
+                };
                 let spec = LiveKvmVmSpec {
                     kernel_path: kpath,
                     initrd_path: initrd_path.map(PathBuf::from),
@@ -2228,7 +2430,12 @@ impl FabricDaemon {
                     pmem_files: Vec::new(),
                     virtiofs_sockets,
                 };
-                self.ch_driver.boot_live_vm(id, &spec).await?;
+                if let Err(e) = self.ch_driver.boot_live_vm(id, &spec).await {
+                    #[cfg(unix)]
+                    let _ = fs::remove_file(&fleet_path);
+                    let _ = self.ch_driver.quiesce(id).await;
+                    return Err(e);
+                }
                 let vsock_path = self.ch_driver.vsock_socket_path(id).await?;
                 (
                     id,
@@ -2236,6 +2443,8 @@ impl FabricDaemon {
                     true,
                     None,
                     vsock_path,
+                    Some(fleet_path),
+                    Some(fleet_listener),
                     ws_dir,
                     "Running (KVM-Interactive)".to_string(),
                 )
@@ -2247,6 +2456,7 @@ impl FabricDaemon {
                 )));
             };
 
+        let fleet_shutdown = Arc::new(Notify::new());
         let info = DaemonVmInfo {
             vm_id_hex: vm_id_hex.clone(),
             runtime_id: rt,
@@ -2267,10 +2477,16 @@ impl FabricDaemon {
                 vz_outcome: None,
                 live_vz,
                 vsock_socket: Some(vsock_sock),
+                fleet_socket: fleet_sock,
+                fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
                 workspace_dir: Some(ws_dir),
                 interactive: true,
             },
         );
+        #[cfg(unix)]
+        if let Some(listener) = fleet_listener {
+            self.spawn_guest_fleet_proxy(vm_id_hex.clone(), listener, fleet_shutdown);
+        }
 
         // Wait up to 25s for the guest AF_VSOCK agent to answer Ping.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
@@ -2863,6 +3079,881 @@ impl FabricDaemon {
         })
     }
 
+    /// Execute a live `devlease`-backed GPU/accelerator probe or claim locally.
+    pub async fn execute_local_gpu_dispatch(
+        &self,
+        backend: Option<&str>,
+        op: &str,
+    ) -> FabricResult<(String, String, String)> {
+        let req_backend = backend.map(|s| s.to_ascii_lowercase());
+        #[cfg(target_os = "macos")]
+        {
+            use fabric_schema::runtime::{
+                ArtifactRoot, LivenessAndIdleSource, MediaType, StatePresenterKind,
+            };
+            use fabric_traits::{ExecutionRuntime, RuntimeClaimSpec};
+
+            if matches!(
+                req_backend.as_deref(),
+                Some("cuda" | "nvidia" | "rocm" | "amd")
+            ) {
+                return Err(FabricError::Unsupported(format!(
+                    "backend {:?} unavailable on macOS host {}",
+                    backend, self.identity.node_name
+                )));
+            }
+            let metal = devlease::probe_metal_device().ok_or_else(|| {
+                FabricError::NotFound(format!(
+                    "no Metal GPU detected on {}",
+                    self.identity.node_name
+                ))
+            })?;
+            let preempt = devlease::probe_apple_owner_preempt();
+            let gate = Arc::new(devlease::ApplePreemptGate::default());
+            let runtime = devlease::AppleAcceleratorRuntime::new(
+                devlease::AppleBackendKind::MetalObjc2,
+                self.identity.host_id,
+                Some(metal.clone()),
+                gate,
+                4,
+            )?;
+            if op == "gated-claim" {
+                let _ = runtime.apply_preempt_snapshot(&preempt)?;
+            }
+            let mut session_id = [0u8; 16];
+            session_id[..8].copy_from_slice(&BootTime::now().as_millis().to_le_bytes());
+            let rt_id = RuntimeId::new(devlease::APPLE_METAL_RUNTIME_ID)?;
+            let claim = RuntimeClaimSpec {
+                session_id,
+                entity_id: EntityId(self.identity.host_id.0),
+                runtime_id: rt_id,
+                artifact_root: ArtifactRoot {
+                    root_hash: [0u8; 32],
+                    media_type: MediaType(
+                        devlease::AppleBackendKind::MetalObjc2
+                            .media_type_str()
+                            .to_string(),
+                    ),
+                    size_bytes: 0,
+                    manifest_cbor: vec![0xa0],
+                    boot_payload: None,
+                    extra: BTreeMap::new(),
+                },
+                presenter_kind: StatePresenterKind::CasDirect,
+                liveness_source: LivenessAndIdleSource::RuntimeReported,
+                attestation_profile: AttestationProfile::SignedWorkerQuote,
+                vcpus: 1,
+                memory_bytes: 128 << 20,
+                extra: BTreeMap::new(),
+            };
+            let handle = runtime.claim(claim).await?;
+            let ckpt = runtime.checkpoint(&handle).await?;
+            runtime.quiesce(&handle).await?;
+            let max_mib = metal.recommended_max_working_set_bytes / (1024 * 1024);
+            let payload = format!(
+                "registry_id=0x{:x},unified_memory={},max_working_set_mib={},thermal={:?},on_battery={},owner_hid_active={},ckpt={}",
+                metal.registry_id,
+                metal.unified_memory,
+                max_mib,
+                preempt.thermal_state,
+                preempt.on_battery,
+                preempt.owner_hid_active,
+                &hex_encode(&ckpt.cas_root.0)[..16],
+            );
+            Ok((
+                devlease::APPLE_METAL_RUNTIME_ID.to_string(),
+                metal.name,
+                payload,
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if matches!(
+                req_backend.as_deref(),
+                Some("metal" | "apple" | "mlx" | "ane")
+            ) {
+                return Err(FabricError::Unsupported(format!(
+                    "backend {:?} unavailable on Linux host {}",
+                    backend, self.identity.node_name
+                )));
+            }
+            let _ = op;
+            let inv = devlease::scan_linux_host_devices()?;
+            let nv_pci = inv.accelerators().into_iter().find(|d| d.is_nvidia()).cloned();
+            let amd_pci = inv.accelerators().into_iter().find(|d| d.is_amd()).cloned();
+            let want_rocm = matches!(req_backend.as_deref(), Some("rocm" | "amd"));
+            let want_cuda = matches!(req_backend.as_deref(), Some("cuda" | "nvidia"));
+
+            if !want_rocm && (!inv.nvidia_nodes.is_empty() || nv_pci.is_some()) {
+                let smi_out = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::process::Command::new("nvidia-smi")
+                        .args([
+                            "--query-gpu=name,driver_version,memory.total,temperature.gpu,utilization.gpu",
+                            "--format=csv,noheader",
+                        ])
+                        .output(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+                let first_line = smi_out.lines().next().unwrap_or("");
+                let parts: Vec<&str> = first_line.split(',').map(str::trim).collect();
+                let gpu_name = parts
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .unwrap_or("NVIDIA GPU")
+                    .to_string();
+                let driver_ver = parts
+                    .get(1)
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .unwrap_or("unknown");
+                let temp_c = parts
+                    .get(3)
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .unwrap_or("N/A");
+                let util = parts
+                    .get(4)
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .unwrap_or("N/A");
+                let pci_info = nv_pci.unwrap_or(devlease::PciDeviceInfo {
+                    bdf: "0000:00:00.0".into(),
+                    vendor_id: "0x10de".into(),
+                    device_id: "0x0000".into(),
+                    class_code: "0x030200".into(),
+                    driver: Some("nvidia".into()),
+                    iommu_group: None,
+                    sys_path: "/dev/nvidia0".into(),
+                });
+                let desc = devlease::build_cuda_descriptor(
+                    "gpu/cuda-0",
+                    &pci_info,
+                    0,
+                    Some(driver_ver.to_string()),
+                    inv.nvidia_nodes.clone(),
+                )?;
+                let mut seccomp = devlease::SeccompIoctlPolicy::default();
+                seccomp.deny_pointer_ioctl(0xC020_4620);
+                let seccomp_fail_closed = matches!(
+                    seccomp.evaluate_ioctl("gpu/cuda-0", 0xC020_4620),
+                    devlease::IoctlAction::FailClosedNodeBound { .. }
+                );
+                let payload = format!(
+                    "driver={driver_ver},nvidia_nodes={},temp_c={temp_c},util={util},pointer_ioctl_fallback_vfio={},seccomp_fail_closed={seccomp_fail_closed}",
+                    inv.nvidia_nodes.join("+"),
+                    desc.pointer_ioctl_fallback_vfio,
+                );
+                Ok(("ext.nvidia/cuda-rpc".to_string(), gpu_name, payload))
+            } else if !want_cuda {
+                if let Some(pci) = amd_pci {
+                    let desc = devlease::build_rocm_descriptor(
+                        "gpu/rocm-0",
+                        &pci,
+                        0,
+                        None,
+                        inv.dri_render_nodes.clone(),
+                    )?;
+                    let payload = format!(
+                        "bdf={},render_nodes={},pointer_ioctl_fallback_vfio={}",
+                        pci.bdf,
+                        inv.dri_render_nodes.join("+"),
+                        desc.pointer_ioctl_fallback_vfio
+                    );
+                    Ok((
+                        "ext.amd/rocm-rpc".to_string(),
+                        format!("AMD ROCm ({})", pci.device_id),
+                        payload,
+                    ))
+                } else {
+                    Err(FabricError::NotFound(format!(
+                        "no supported GPU accelerator on {}",
+                        self.identity.node_name
+                    )))
+                }
+            } else {
+                Err(FabricError::NotFound(format!(
+                    "no supported GPU accelerator on {}",
+                    self.identity.node_name
+                )))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (req_backend, op);
+            Err(FabricError::Unsupported(
+                "GPU dispatch requires macOS or Linux".into(),
+            ))
+        }
+    }
+
+    #[cfg(unix)]
+    fn bind_guest_fleet_listener(vsock_sock: &Path) -> FabricResult<(PathBuf, UnixListener)> {
+        let fleet_path = PathBuf::from(format!("{}_{HOST_FLEET_VSOCK_PORT}", vsock_sock.display()));
+        if fleet_path.exists() {
+            let _ = fs::remove_file(&fleet_path);
+        }
+        let listener = UnixListener::bind(&fleet_path).map_err(|e| {
+            FabricError::Transport(format!("bind guest fleet sock {}: {e}", fleet_path.display()))
+        })?;
+        fs::set_permissions(&fleet_path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            FabricError::Transport(format!(
+                "chmod guest fleet sock {}: {e}",
+                fleet_path.display()
+            ))
+        })?;
+        Ok((fleet_path, listener))
+    }
+
+    #[cfg(unix)]
+    fn spawn_guest_fleet_proxy(
+        &self,
+        vm_id_hex: String,
+        listener: UnixListener,
+        shutdown: Arc<Notify>,
+    ) {
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.notified() => break,
+                    () = daemon.shutdown_notify.notified() => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break; };
+                        let d = daemon.clone();
+                        let vid = vm_id_hex.clone();
+                        tokio::spawn(async move {
+                            let _ = d.serve_guest_fleet_unix_stream(Some(&vid), stream).await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    /// Serve one guest-initiated `GuestFleetReq` connection from `HOST_FLEET_VSOCK_PORT`.
+    #[cfg(unix)]
+    pub async fn serve_guest_fleet_unix_stream(
+        &self,
+        vm_id_hex: Option<&str>,
+        mut stream: UnixStream,
+    ) -> FabricResult<()> {
+        let raw = read_framed_bytes(&mut stream).await?;
+        let req: GuestFleetReq = match minicbor::decode(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = GuestFleetResp::Error {
+                    message: format!("decode GuestFleetReq: {e}"),
+                };
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+                return Ok(());
+            }
+        };
+
+        let send_resp = |resp: GuestFleetResp| minicbor::to_vec(&resp);
+        match req {
+            GuestFleetReq::FleetStatus => {
+                let mut summaries = Vec::new();
+                let local = self.local_meta();
+                summaries.push(GuestPeerSummary {
+                    node_name: local.node_name,
+                    os: local.os,
+                    arch: local.arch,
+                    listen_addr: local.listen_addr,
+                    gpus: local.gpus.unwrap_or_default(),
+                });
+                for p in self.peers.lock().await.values() {
+                    summaries.push(GuestPeerSummary {
+                        node_name: p.meta.node_name.clone(),
+                        os: p.meta.os.clone(),
+                        arch: p.meta.arch.clone(),
+                        listen_addr: p.meta.listen_addr.clone(),
+                        gpus: p.meta.gpus.clone().unwrap_or_default(),
+                    });
+                }
+                if let Ok(b) = send_resp(GuestFleetResp::Peers(summaries)) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetExec {
+                peer,
+                arch,
+                argv,
+                sync_workspace,
+            } => {
+                let target_res: FabricResult<Option<String>> = if let Some(p) = peer {
+                    Ok(Some(p))
+                } else if let Some(a) = arch {
+                    let peers: Vec<PeerEntry> =
+                        self.peers.lock().await.values().cloned().collect();
+                    let found = peers
+                        .iter()
+                        .find(|p| p.meta.arch == a && p.meta.os == "linux")
+                        .or_else(|| peers.iter().find(|p| p.meta.arch == a));
+                    if let Some(p) = found {
+                        Ok(Some(p.meta.node_name.clone()))
+                    } else if std::env::consts::ARCH == a {
+                        Ok(None)
+                    } else {
+                        Err(FabricError::NotFound(format!(
+                            "no fleet peer found for arch '{a}'"
+                        )))
+                    }
+                } else {
+                    let first = self
+                        .peers
+                        .lock()
+                        .await
+                        .values()
+                        .next()
+                        .map(|p| p.meta.node_name.clone());
+                    Ok(first)
+                };
+                let resp = match target_res {
+                    Ok(target) => {
+                        let manifest = if sync_workspace {
+                            if let Some(vid) = vm_id_hex {
+                                match self.pack_local_workspace(vid).await {
+                                    Ok(m) => Some(m),
+                                    Err(e) => {
+                                        if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                            message: e.to_string(),
+                                        }) {
+                                            let _ = write_framed_bytes(&mut stream, &b).await;
+                                        }
+                                        return Ok(());
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        match self
+                            .exec_remote_with_workspace(target, argv, 60, manifest)
+                            .await
+                        {
+                            Ok(outcome) => GuestFleetResp::ExecResult {
+                                executed_on_node: outcome.executed_on_node,
+                                exit_code: outcome.exit_code,
+                                stdout: outcome.stdout,
+                                stderr: outcome.stderr,
+                            },
+                            Err(e) => GuestFleetResp::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::WorkspaceSync { target_peer } => {
+                let Some(vid) = vm_id_hex else {
+                    if let Ok(b) = send_resp(GuestFleetResp::Error {
+                        message: "workspace sync requires a source VM id".into(),
+                    }) {
+                        let _ = write_framed_bytes(&mut stream, &b).await;
+                    }
+                    return Ok(());
+                };
+                let manifest = match self.pack_local_workspace(vid).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if let Ok(b) = send_resp(GuestFleetResp::Error {
+                            message: e.to_string(),
+                        }) {
+                            let _ = write_framed_bytes(&mut stream, &b).await;
+                        }
+                        return Ok(());
+                    }
+                };
+                let root_hex = hex_encode(&manifest.root_digest.0);
+                let local_name = self.identity.node_name.clone();
+                let local_hex = hex_encode(&self.identity.host_id.0);
+                let target_is_local = target_peer.as_deref().is_none_or(|t| {
+                    t == local_name || local_hex.starts_with(t) || t == "local" || t == "self"
+                });
+                let mut total_synced = 0u64;
+                if target_is_local {
+                    let siblings: Vec<String> = self
+                        .vms
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|(id, v)| {
+                            id.as_str() != vid
+                                && v.workspace_dir.is_some()
+                                && (manifest.workspace_id.is_none()
+                                    || v.info.workspace_id == manifest.workspace_id)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for sib in siblings {
+                        if let Ok(n) = self.hydrate_local_workspace(&sib, &manifest).await {
+                            total_synced = total_synced.saturating_add(u64::from(n));
+                        }
+                    }
+                }
+                let push_targets: Vec<PeerEntry> = match target_peer.as_deref() {
+                    Some(t) if t == local_name || local_hex.starts_with(t) || t == "local" || t == "self" => {
+                        Vec::new()
+                    }
+                    Some(t) => match self.resolve_target_peer(t).await {
+                        Ok(p) => vec![p],
+                        Err(e) => {
+                            if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                message: e.to_string(),
+                            }) {
+                                let _ = write_framed_bytes(&mut stream, &b).await;
+                            }
+                            return Ok(());
+                        }
+                    },
+                    None => self.peers.lock().await.values().cloned().collect(),
+                };
+                let push_req = WorkspaceSyncPushReq {
+                    workspace_id: manifest.workspace_id.clone(),
+                    manifest,
+                };
+                let payload = match minicbor::to_vec(&push_req) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Ok(b) = send_resp(GuestFleetResp::Error {
+                            message: format!("encode WorkspaceSyncPush: {e}"),
+                        }) {
+                            let _ = write_framed_bytes(&mut stream, &b).await;
+                        }
+                        return Ok(());
+                    }
+                };
+                for peer in push_targets {
+                    match self
+                        .call_peer_addr(
+                            &peer.connect_addr,
+                            PeerFrameOp::WorkspaceSyncPush,
+                            payload.clone(),
+                        )
+                        .await
+                    {
+                        Ok(reply) => {
+                            if let Ok(n) = minicbor::decode::<u64>(&reply.payload) {
+                                total_synced = total_synced.saturating_add(n);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                message: format!(
+                                    "workspace sync to {} failed: {e}",
+                                    peer.meta.node_name
+                                ),
+                            }) {
+                                let _ = write_framed_bytes(&mut stream, &b).await;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                if let Ok(b) = send_resp(GuestFleetResp::WorkspaceSynced {
+                    files_synced: total_synced,
+                    root_digest_hex: root_hex,
+                }) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::GpuDispatch { peer, backend, op } => {
+                let local_meta = self.local_meta();
+                let local_hex = hex_encode(&local_meta.host_id.0);
+                let target_peer_opt: FabricResult<Option<PeerEntry>> = if let Some(ref p) = peer {
+                    if p == &local_meta.node_name || local_hex.starts_with(p) || p == "local" || p == "self" {
+                        Ok(None)
+                    } else {
+                        self.resolve_target_peer(p).await.map(Some)
+                    }
+                } else {
+                    let want_rt = match backend.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                        Some("cuda" | "nvidia") => Some("ext.nvidia/cuda-rpc"),
+                        Some("metal" | "apple" | "mlx" | "ane") => Some("ext.apple/metal-objc2"),
+                        Some("rocm" | "amd") => Some("ext.amd/rocm-rpc"),
+                        _ => None,
+                    };
+                    let local_matches = match want_rt {
+                        Some(rt) => local_meta
+                            .runtimes
+                            .as_ref()
+                            .is_some_and(|rts| rts.iter().any(|r| r == rt)),
+                        None => local_meta.gpus.as_ref().is_some_and(|g| !g.is_empty()),
+                    };
+                    if local_matches {
+                        Ok(None)
+                    } else {
+                        let peers: Vec<PeerEntry> =
+                            self.peers.lock().await.values().cloned().collect();
+                        let found = peers.into_iter().find(|entry| match want_rt {
+                            Some(rt) => entry
+                                .meta
+                                .runtimes
+                                .as_ref()
+                                .is_some_and(|rts| rts.iter().any(|r| r == rt)),
+                            None => entry.meta.gpus.as_ref().is_some_and(|g| !g.is_empty()),
+                        });
+                        match found {
+                            Some(p) => Ok(Some(p)),
+                            None => Err(FabricError::NotFound(format!(
+                                "no fleet node exposes GPU backend {:?}",
+                                backend
+                            ))),
+                        }
+                    }
+                };
+                let resp = match target_peer_opt {
+                    Ok(None) => match self
+                        .execute_local_gpu_dispatch(backend.as_deref(), &op)
+                        .await
+                    {
+                        Ok((b_id, device_name, payload)) => GuestFleetResp::GpuResult {
+                            executed_on_node: local_meta.node_name,
+                            backend: b_id,
+                            device_name,
+                            payload,
+                        },
+                        Err(e) => GuestFleetResp::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Ok(Some(target)) => {
+                        let payload = minicbor::to_vec(&GpuDispatchReq { backend, op }).unwrap_or_default();
+                        match self
+                            .call_peer_addr(
+                                &target.connect_addr,
+                                PeerFrameOp::GpuDispatchRemote,
+                                payload,
+                            )
+                            .await
+                        {
+                            Ok(reply) => match minicbor::decode::<GpuDispatchResp>(&reply.payload) {
+                                Ok(r) => GuestFleetResp::GpuResult {
+                                    executed_on_node: r.executed_on_node,
+                                    backend: r.backend,
+                                    device_name: r.device_name,
+                                    payload: r.payload,
+                                },
+                                Err(e) => GuestFleetResp::Error {
+                                    message: format!("decode GpuDispatchResp: {e}"),
+                                },
+                            },
+                            Err(e) => GuestFleetResp::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetTcpConnect { peer, vm_id, addr } => {
+                let local_name = self.identity.node_name.clone();
+                let local_hex = hex_encode(&self.identity.host_id.0);
+                let is_local =
+                    peer == local_name || local_hex.starts_with(&peer) || peer == "local" || peer == "self";
+                if is_local {
+                    if let Some(vid) = vm_id {
+                        let sock = self
+                            .vms
+                            .lock()
+                            .await
+                            .get(&vid)
+                            .and_then(|v| v.vsock_socket.clone());
+                        let Some(sock) = sock else {
+                            if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                message: format!("vm {vid} has no interactive AF_VSOCK socket"),
+                            }) {
+                                let _ = write_framed_bytes(&mut stream, &b).await;
+                            }
+                            return Ok(());
+                        };
+                        let mut guest = match Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await {
+                            Ok(g) => g,
+                            Err(e) => {
+                                if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                    message: e.to_string(),
+                                }) {
+                                    let _ = write_framed_bytes(&mut stream, &b).await;
+                                }
+                                return Ok(());
+                            }
+                        };
+                        let dial_bytes = minicbor::to_vec(&GuestAgentReq::TcpDial { addr })
+                            .map_err(|e| FabricError::InvalidState(format!("encode TcpDial: {e}")))?;
+                        write_framed_bytes(&mut guest, &dial_bytes).await?;
+                        let resp_raw = read_framed_bytes(&mut guest).await?;
+                        let resp: GuestAgentResp = minicbor::decode(&resp_raw)
+                            .map_err(|e| FabricError::InvalidState(format!("decode TcpDial resp: {e}")))?;
+                        if !matches!(resp, GuestAgentResp::StreamReady) {
+                            if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                message: format!("guest TcpDial rejected: {resp:?}"),
+                            }) {
+                                let _ = write_framed_bytes(&mut stream, &b).await;
+                            }
+                            return Ok(());
+                        }
+                        if let Ok(b) = send_resp(GuestFleetResp::StreamReady) {
+                            write_framed_bytes(&mut stream, &b).await?;
+                        }
+                        let (mut sr, mut sw) = stream.into_split();
+                        let (mut gr, mut gw) = guest.into_split();
+                        let t1 = tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut sr, &mut gw).await;
+                            let _ = gw.shutdown().await;
+                        });
+                        let _ = tokio::io::copy(&mut gr, &mut sw).await;
+                        let _ = sw.shutdown().await;
+                        let _ = t1.await;
+                    } else {
+                        let target = match TcpStream::connect(&addr).await {
+                            Ok(t) => t,
+                            Err(e) => {
+                                if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                    message: format!("connect {addr}: {e}"),
+                                }) {
+                                    let _ = write_framed_bytes(&mut stream, &b).await;
+                                }
+                                return Ok(());
+                            }
+                        };
+                        let _ = target.set_nodelay(true);
+                        if let Ok(b) = send_resp(GuestFleetResp::StreamReady) {
+                            write_framed_bytes(&mut stream, &b).await?;
+                        }
+                        let (mut sr, mut sw) = stream.into_split();
+                        let (mut tr, mut tw) = target.into_split();
+                        let t1 = tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut sr, &mut tw).await;
+                            let _ = tw.shutdown().await;
+                        });
+                        let _ = tokio::io::copy(&mut tr, &mut sw).await;
+                        let _ = sw.shutdown().await;
+                        let _ = t1.await;
+                    }
+                } else {
+                    let target_peer = match self.resolve_target_peer(&peer).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                message: e.to_string(),
+                            }) {
+                                let _ = write_framed_bytes(&mut stream, &b).await;
+                            }
+                            return Ok(());
+                        }
+                    };
+                    let mut peer_tcp = match TcpStream::connect(&target_peer.connect_addr).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                message: format!("connect peer {}: {e}", target_peer.connect_addr),
+                            }) {
+                                let _ = write_framed_bytes(&mut stream, &b).await;
+                            }
+                            return Ok(());
+                        }
+                    };
+                    let _ = peer_tcp.set_nodelay(true);
+                    let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                    let payload = minicbor::to_vec(&PeerTcpTunnelReq { vm_id, addr })
+                        .map_err(|e| FabricError::InvalidState(format!("encode PeerTcpTunnel: {e}")))?;
+                    let env = sign_peer_frame(&self.identity, req_id, PeerFrameOp::PeerTcpTunnel, payload);
+                    let raw_env = minicbor::to_vec(&env)
+                        .map_err(|e| FabricError::InvalidState(format!("encode peer env: {e}")))?;
+                    write_framed_bytes(&mut peer_tcp, &raw_env).await?;
+                    let reply_raw = read_framed_bytes(&mut peer_tcp).await?;
+                    let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
+                        .map_err(|e| FabricError::InvalidState(format!("decode tunnel ack: {e}")))?;
+                    if let Err(e) = verify_peer_frame(&reply) {
+                        if let Ok(b) = send_resp(GuestFleetResp::Error {
+                            message: e.to_string(),
+                        }) {
+                            let _ = write_framed_bytes(&mut stream, &b).await;
+                        }
+                        return Ok(());
+                    }
+                    if reply.op != PeerFrameOp::Ack {
+                        if let Ok(b) = send_resp(GuestFleetResp::Error {
+                            message: String::from_utf8_lossy(&reply.payload).into_owned(),
+                        }) {
+                            let _ = write_framed_bytes(&mut stream, &b).await;
+                        }
+                        return Ok(());
+                    }
+                    if let Ok(b) = send_resp(GuestFleetResp::StreamReady) {
+                        write_framed_bytes(&mut stream, &b).await?;
+                    }
+                    let (mut sr, mut sw) = stream.into_split();
+                    let (mut pr, mut pw) = peer_tcp.into_split();
+                    let t1 = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut sr, &mut pw).await;
+                        let _ = pw.shutdown().await;
+                    });
+                    let _ = tokio::io::copy(&mut pr, &mut sw).await;
+                    let _ = sw.shutdown().await;
+                    let _ = t1.await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn serve_remote_tcp_tunnel_upgrade(
+        &self,
+        mut peer_stream: TcpStream,
+        env: PeerFrameEnvelope,
+    ) -> FabricResult<()> {
+        if let Err(e) = verify_peer_frame(&env) {
+            let err = sign_peer_frame(
+                &self.identity,
+                env.request_id,
+                PeerFrameOp::Error,
+                e.to_string().into_bytes(),
+            );
+            if let Ok(b) = minicbor::to_vec(&err) {
+                let _ = write_framed_bytes(&mut peer_stream, &b).await;
+            }
+            return Ok(());
+        }
+        let req: PeerTcpTunnelReq = match minicbor::decode(&env.payload) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = sign_peer_frame(
+                    &self.identity,
+                    env.request_id,
+                    PeerFrameOp::Error,
+                    format!("decode PeerTcpTunnel: {e}").into_bytes(),
+                );
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                }
+                return Ok(());
+            }
+        };
+        if let Some(vid) = req.vm_id {
+            let sock = self
+                .vms
+                .lock()
+                .await
+                .get(&vid)
+                .and_then(|v| v.vsock_socket.clone());
+            let Some(sock) = sock else {
+                let err = sign_peer_frame(
+                    &self.identity,
+                    env.request_id,
+                    PeerFrameOp::Error,
+                    format!("vm {vid} has no interactive AF_VSOCK socket").into_bytes(),
+                );
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                }
+                return Ok(());
+            };
+            let mut guest = match Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await {
+                Ok(g) => g,
+                Err(e) => {
+                    let err = sign_peer_frame(
+                        &self.identity,
+                        env.request_id,
+                        PeerFrameOp::Error,
+                        e.to_string().into_bytes(),
+                    );
+                    if let Ok(b) = minicbor::to_vec(&err) {
+                        let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                    }
+                    return Ok(());
+                }
+            };
+            let dial_bytes = minicbor::to_vec(&GuestAgentReq::TcpDial { addr: req.addr })
+                .map_err(|e| FabricError::InvalidState(format!("encode TcpDial: {e}")))?;
+            write_framed_bytes(&mut guest, &dial_bytes).await?;
+            let resp_raw = read_framed_bytes(&mut guest).await?;
+            let resp: GuestAgentResp = minicbor::decode(&resp_raw)
+                .map_err(|e| FabricError::InvalidState(format!("decode TcpDial resp: {e}")))?;
+            if !matches!(resp, GuestAgentResp::StreamReady) {
+                let err = sign_peer_frame(
+                    &self.identity,
+                    env.request_id,
+                    PeerFrameOp::Error,
+                    format!("unexpected guest TcpDial resp: {resp:?}").into_bytes(),
+                );
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                }
+                return Ok(());
+            }
+            let ack = sign_peer_frame(&self.identity, env.request_id, PeerFrameOp::Ack, Vec::new());
+            let ack_bytes = minicbor::to_vec(&ack)
+                .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
+            write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
+
+            let (mut pr, mut pw) = peer_stream.into_split();
+            let (mut gr, mut gw) = guest.into_split();
+            let t1 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut pr, &mut gw).await;
+                let _ = gw.shutdown().await;
+            });
+            let _ = tokio::io::copy(&mut gr, &mut pw).await;
+            let _ = pw.shutdown().await;
+            let _ = t1.await;
+        } else {
+            let target = match TcpStream::connect(&req.addr).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let err = sign_peer_frame(
+                        &self.identity,
+                        env.request_id,
+                        PeerFrameOp::Error,
+                        format!("connect {}: {e}", req.addr).into_bytes(),
+                    );
+                    if let Ok(b) = minicbor::to_vec(&err) {
+                        let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                    }
+                    return Ok(());
+                }
+            };
+            let _ = target.set_nodelay(true);
+            let ack = sign_peer_frame(&self.identity, env.request_id, PeerFrameOp::Ack, Vec::new());
+            let ack_bytes = minicbor::to_vec(&ack)
+                .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
+            write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
+
+            let (mut pr, mut pw) = peer_stream.into_split();
+            let (mut tr, mut tw) = target.into_split();
+            let t1 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut pr, &mut tw).await;
+                let _ = tw.shutdown().await;
+            });
+            let _ = tokio::io::copy(&mut tr, &mut pw).await;
+            let _ = pw.shutdown().await;
+            let _ = t1.await;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     async fn serve_remote_vm_shell_upgrade(
         &self,
@@ -3145,6 +4236,12 @@ impl FabricDaemon {
             .await
             .remove(vm_id_hex)
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        if let Some(notify) = vm.fleet_shutdown {
+            notify.notify_waiters();
+        }
+        if let Some(ref fsock) = vm.fleet_socket {
+            let _ = fs::remove_file(fsock);
+        }
         #[cfg(unix)]
         if vm.interactive {
             if let Some(ref sock) = vm.vsock_socket {

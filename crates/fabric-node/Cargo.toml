@@ -17,6 +17,7 @@ fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
 fabric-sched = { path = "../fabric-sched" }
 fabric-vmm = { path = "../fabric-vmm" }
+devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }
 async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true

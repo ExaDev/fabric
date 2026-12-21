@@ -566,10 +566,7 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
             println!("node={executed_on_node} backend={backend} device={device_name} payload={payload}");
             0
         }
-        Ok(GuestFleetResp::StreamReady) => {
-            println!("stream ready");
-            0
-        }
+        Ok(GuestFleetResp::StreamReady) => 0,
         Ok(GuestFleetResp::Error { message }) => {
             eprintln!("fabric-offload error: {message}");
             1

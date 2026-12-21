@@ -750,10 +750,17 @@ impl VmmDriver for CloudHypervisorDriver {
         fs::create_dir_all(&slot_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir ch slot: {e}")))?;
 
+        let vsock_candidate = slot_dir.join("vmm.vsock");
+        let vsock_socket = if vsock_candidate.as_os_str().len() > 95 {
+            PathBuf::from(format!("/tmp/fbch-{}.sock", &crate::hex(&vm_id)[..16]))
+        } else {
+            vsock_candidate
+        };
+
         let slot = LiveChSlot {
             api_socket: slot_dir.join("ch-api.sock"),
             serial_log: slot_dir.join("serial.log"),
-            vsock_socket: slot_dir.join("vmm.vsock"),
+            vsock_socket,
             slot_dir,
             vcpus: vcpus.max(1),
             mem_bytes: mem_bytes.max(64 * 1024 * 1024),
@@ -932,6 +939,7 @@ impl VmmDriver for CloudHypervisorDriver {
         }
         let _ = fs::remove_file(&slot.api_socket);
         let _ = fs::remove_file(&slot.vsock_socket);
+        let _ = fs::remove_file(PathBuf::from(format!("{}_5001", slot.vsock_socket.display())));
         Ok(())
     }
 }
