@@ -327,7 +327,7 @@ impl FabricDaemon {
             )));
         }
         let disk_path_clone = disk_path.clone();
-        let (disk_size, hashes) = tokio::task::spawn_blocking(move || hash_file_blocks(&disk_path_clone))
+        let (disk_size, mut hashes) = tokio::task::spawn_blocking(move || hash_file_blocks(&disk_path_clone))
             .await
             .map_err(|e| FabricError::Transport(format!("join disk hash: {e}")))??;
 
@@ -381,7 +381,6 @@ impl FabricDaemon {
         let mut blocks_synced = 0u64;
 
         for idx in dirty_indices {
-            let digest = hashes[idx];
             let offset = (idx as u64) * (DURABLE_BLOCK_SIZE as u64);
             let p_clone = disk_path.clone();
             let block = tokio::task::spawn_blocking(move || -> FabricResult<Vec<u8>> {
@@ -398,6 +397,8 @@ impl FabricDaemon {
             })
             .await
             .map_err(|e| FabricError::Transport(format!("join read block: {e}")))??;
+            let digest = Digest32(*blake3::hash(&block).as_bytes());
+            hashes[idx] = digest;
             if is_all_zero_block(&block) {
                 continue;
             }
