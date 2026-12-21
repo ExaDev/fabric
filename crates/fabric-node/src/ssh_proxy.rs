@@ -26,6 +26,14 @@ pub struct VmTcpProxyReq {
     pub port: u16,
     #[n(2)]
     pub stream_id: [u8; 16],
+    #[n(3)]
+    pub resume_key: Option<Vec<u8>>,
+    #[n(4)]
+    pub resume: Option<bool>,
+    #[n(5)]
+    pub ack_seq: Option<u64>,
+    #[n(6)]
+    pub resume_mac: Option<Vec<u8>>,
 }
 
 /// Format a 6-byte MAC address as lowercase colon-separated hex (`02:fa:b0:xx:yy:zz`).

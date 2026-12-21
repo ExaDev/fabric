@@ -305,6 +305,26 @@ enum VmSubCmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Enable opt-in non-CVM `ha_mode = shadow_live` 1-to-1 Active/Shadow replication.
+    ShadowEnable {
+        vm_id: String,
+        #[arg(long)]
+        shadow: String,
+        #[arg(long, default_value_t = 150)]
+        epoch_ms: u64,
+        #[arg(long)]
+        writable_layer2: bool,
+        #[arg(long)]
+        bmc_fence: bool,
+    },
+    /// Query `shadow_live` session status.
+    ShadowStatus {
+        vm_id: Option<String>,
+    },
+    /// Promote a staged shadow VM live.
+    ShadowPromote {
+        vm_id: String,
+    },
     /// Bridge stdin/stdout over Layer 6 fabric-proxy to a VM TCP port (OpenSSH ProxyCommand).
     ProxyStdio {
         #[arg(default_value = "default")]
@@ -1273,6 +1293,102 @@ async fn dispatch_daemon_or_probe(
                     other => Err(format!("unexpected vm sizing response: {other:?}")),
                 }
             }
+            VmSubCmd::ShadowEnable {
+                vm_id,
+                shadow,
+                epoch_ms,
+                writable_layer2,
+                bmc_fence,
+            } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmShadowEnable {
+                        vm_name: vm_id,
+                        shadow_peer: shadow,
+                        epoch_ms,
+                        writable_layer2,
+                        bmc_pdu_fence: bmc_fence,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmShadowStatus(list) => {
+                        if json {
+                            Ok(serde_json::to_string(&list).map_err(|e| e.to_string())?)
+                        } else {
+                            let lines: Vec<String> = list
+                                .iter()
+                                .map(|s| {
+                                    format!(
+                                        "shadow {} role={} ha_mode={:?} peer={} epoch={} rtt_us={} witness_ok={} promoted={} rto_ms={:?}",
+                                        s.vm_name, s.role, s.ha_mode, s.shadow_peer, s.committed_epoch, s.rtt_us, s.witness_quorum_ok, s.promoted, s.rto_ms
+                                    )
+                                })
+                                .collect();
+                            Ok(lines.join("\n"))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm shadow-enable response: {other:?}")),
+                }
+            }
+            VmSubCmd::ShadowStatus { vm_id } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmShadowStatus { vm_name: vm_id },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmShadowStatus(list) => {
+                        if json {
+                            Ok(serde_json::to_string(&list).map_err(|e| e.to_string())?)
+                        } else {
+                            let lines: Vec<String> = list
+                                .iter()
+                                .map(|s| {
+                                    format!(
+                                        "shadow {} role={} ha_mode={:?} peer={} epoch={} rtt_us={} witness_ok={} storage_domains={} promoted={} rto_ms={:?} degraded={:?}",
+                                        s.vm_name, s.role, s.ha_mode, s.shadow_peer, s.committed_epoch, s.rtt_us, s.witness_quorum_ok, s.lan_storage_domains, s.promoted, s.rto_ms, s.degraded_reason
+                                    )
+                                })
+                                .collect();
+                            Ok(lines.join("\n"))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm shadow-status response: {other:?}")),
+                }
+            }
+            VmSubCmd::ShadowPromote { vm_id } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmShadowPromote { vm_name: vm_id },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmShadowStatus(list) => {
+                        if json {
+                            Ok(serde_json::to_string(&list).map_err(|e| e.to_string())?)
+                        } else {
+                            let lines: Vec<String> = list
+                                .iter()
+                                .map(|s| {
+                                    format!(
+                                        "shadow promoted {} role={} epoch={} rto_ms={:?}",
+                                        s.vm_name, s.role, s.committed_epoch, s.rto_ms
+                                    )
+                                })
+                                .collect();
+                            Ok(lines.join("\n"))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm shadow-promote response: {other:?}")),
+                }
+            }
             VmSubCmd::ProxyStdio { vm_id, port } => {
                 #[cfg(unix)]
                 {
@@ -1332,6 +1448,11 @@ async fn dispatch_daemon_or_probe(
                         target_node,
                         workspace_root_hex,
                         files_migrated,
+                        live_precopy,
+                        precopy_rounds,
+                        dirty_pages_transferred,
+                        pause_ms,
+                        restore_ms,
                     } => {
                         if json {
                             Ok(serde_json::json!({
@@ -1341,11 +1462,21 @@ async fn dispatch_daemon_or_probe(
                                 "target_node": target_node,
                                 "workspace_root_hex": workspace_root_hex,
                                 "files_migrated": files_migrated,
+                                "live_precopy": live_precopy,
+                                "precopy_rounds": precopy_rounds,
+                                "dirty_pages_transferred": dirty_pages_transferred,
+                                "pause_ms": pause_ms,
+                                "restore_ms": restore_ms,
                             })
                             .to_string())
                         } else {
                             Ok(format!(
-                                "vm migrated {old_vm_id_hex} ({source_node}) -> {new_vm_id_hex} ({target_node}) files={files_migrated} root={workspace_root_hex}"
+                                "vm migrated {old_vm_id_hex} ({source_node}) -> {new_vm_id_hex} ({target_node}) live={} rounds={:?} dirty_pages={:?} pause_ms={:?} restore_ms={:?} files={files_migrated} root={workspace_root_hex}",
+                                live_precopy.unwrap_or(false),
+                                precopy_rounds,
+                                dirty_pages_transferred,
+                                pause_ms,
+                                restore_ms,
                             ))
                         }
                     }

@@ -133,12 +133,16 @@ impl ChApiClient {
     }
 
     pub async fn vm_restore(&self, src_dir: &Path) -> FabricResult<()> {
+        self.vm_restore_with_resume(src_dir, true).await
+    }
+
+    pub async fn vm_restore_with_resume(&self, src_dir: &Path, resume: bool) -> FabricResult<()> {
         let url = format!("file://{}", src_dir.display());
         let _ = self
             .request(
                 "PUT",
                 "/api/v1/vm.restore",
-                Some(&json!({ "source_url": url })),
+                Some(&json!({ "source_url": url, "resume": resume })),
             )
             .await?;
         Ok(())
@@ -725,6 +729,193 @@ impl CloudHypervisorDriver {
                 Ok(false)
             }
         }
+    }
+
+    /// Return the OS PID of the running `cloud-hypervisor` child process for `vm_id`, if any.
+    pub async fn child_pid(&self, vm_id: [u8; 16]) -> FabricResult<Option<u32>> {
+        let slots = self.slots.lock().await;
+        let s = slots
+            .get(&vm_id)
+            .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+        Ok(s.child.as_ref().and_then(Child::id))
+    }
+
+    /// Locate the guest RAM `memfd:ch_ram` path under `/proc/{pid}/fd` on Linux.
+    pub fn find_guest_ram_memfd(pid: u32) -> FabricResult<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+            let entries = fs::read_dir(&fd_dir).map_err(|e| {
+                FabricError::Transport(format!("read {}: {e}", fd_dir.display()))
+            })?;
+            for entry in entries.flatten() {
+                if let Ok(target) = fs::read_link(entry.path()) {
+                    if target.to_string_lossy().contains("memfd:ch_ram") {
+                        return Ok(entry.path());
+                    }
+                }
+            }
+            Err(FabricError::NotFound(format!(
+                "no memfd:ch_ram found under {}",
+                fd_dir.display()
+            )))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            Err(FabricError::Unsupported(
+                "memfd:ch_ram scanning is Linux-only".into(),
+            ))
+        }
+    }
+
+    /// Pause the live VM, write a Cloud Hypervisor snapshot into `snap_dir`, and optionally resume.
+    pub async fn pause_and_snapshot(
+        &self,
+        vm_id: [u8; 16],
+        snap_dir: &Path,
+        resume_after: bool,
+    ) -> FabricResult<()> {
+        let client = self.api_client(vm_id).await?;
+        if snap_dir.exists() {
+            let _ = fs::remove_dir_all(snap_dir);
+        }
+        fs::create_dir_all(snap_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir snap_dir: {e}")))?;
+        client.vm_pause().await?;
+        let snap_res = client.vm_snapshot(snap_dir).await;
+        if resume_after {
+            let _ = client.vm_resume().await;
+        }
+        snap_res
+    }
+
+    /// Pre-spawn an idle `cloud-hypervisor --api-socket` waiting for fast `vm.restore`.
+    pub async fn spawn_waiting_ch(&self, vm_id: [u8; 16], seccomp: bool) -> FabricResult<ChApiClient> {
+        let (slot_dir, api_sock, vsock_sock) = {
+            let slots = self.slots.lock().await;
+            let s = slots
+                .get(&vm_id)
+                .ok_or_else(|| FabricError::NotFound("vm_id not claimed".into()))?;
+            if s.child.is_some() {
+                return Ok(ChApiClient::new(&s.api_socket));
+            }
+            (s.slot_dir.clone(), s.api_socket.clone(), s.vsock_socket.clone())
+        };
+        let _ = fs::remove_file(&api_sock);
+        let _ = fs::remove_file(&vsock_sock);
+        let stderr_path = slot_dir.join("vmm.stderr.log");
+        let stderr_log = fs::File::create(&stderr_path)
+            .map_err(|e| FabricError::Transport(format!("create vmm.stderr.log: {e}")))?;
+        let mut child = Command::new(&self.binary_path)
+            .arg("--api-socket")
+            .arg(&api_sock)
+            .arg("--seccomp")
+            .arg(if seccomp { "true" } else { "false" })
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log))
+            .spawn()
+            .map_err(|e| FabricError::Transport(format!("spawn waiting cloud-hypervisor: {e}")))?;
+        if let Err(e) = wait_for_unix_socket(&api_sock, Duration::from_secs(5)).await {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(FabricError::Transport(format!(
+                "{e}; vmm.stderr={}",
+                stderr_msg.trim()
+            )));
+        }
+        let mut slots = self.slots.lock().await;
+        if let Some(s) = slots.get_mut(&vm_id) {
+            s.child = Some(child);
+        }
+        Ok(ChApiClient::new(&api_sock))
+    }
+
+    /// Rewrite snapshot `config.json` paths to destination slot paths and invoke `vm.restore`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_from_snapshot(
+        &self,
+        vm_id: [u8; 16],
+        snap_dir: &Path,
+        vsock_sock: &Path,
+        serial_log: &Path,
+        disk_paths: &[PathBuf],
+        virtiofs_socks: &[PathBuf],
+        net_taps: &[(String, String)],
+        resume: bool,
+    ) -> FabricResult<ChApiClient> {
+        let cfg_path = snap_dir.join("config.json");
+        let raw_cfg = fs::read_to_string(&cfg_path)
+            .map_err(|e| FabricError::Transport(format!("read {}: {e}", cfg_path.display())))?;
+        let mut cfg: Value = serde_json::from_str(&raw_cfg)
+            .map_err(|e| FabricError::InvalidState(format!("parse snapshot config.json: {e}")))?;
+
+        if let Some(vsock) = cfg.get_mut("vsock").and_then(Value::as_object_mut) {
+            vsock.insert("socket".into(), json!(vsock_sock.display().to_string()));
+        }
+        if let Some(serial) = cfg.get_mut("serial").and_then(Value::as_object_mut) {
+            serial.insert("file".into(), json!(serial_log.display().to_string()));
+        }
+        if let Some(disks) = cfg.get_mut("disks").and_then(Value::as_array_mut) {
+            for (i, disk) in disks.iter_mut().enumerate() {
+                if let (Some(obj), Some(p)) = (disk.as_object_mut(), disk_paths.get(i)) {
+                    obj.insert("path".into(), json!(p.display().to_string()));
+                }
+            }
+        }
+        if let Some(fs_arr) = cfg.get_mut("fs").and_then(Value::as_array_mut) {
+            for (i, fs_dev) in fs_arr.iter_mut().enumerate() {
+                if let (Some(obj), Some(sock)) = (fs_dev.as_object_mut(), virtiofs_socks.get(i)) {
+                    obj.insert("socket".into(), json!(sock.display().to_string()));
+                }
+            }
+        }
+        if let Some(nets) = cfg.get_mut("net").and_then(Value::as_array_mut) {
+            for (i, net_dev) in nets.iter_mut().enumerate() {
+                if let (Some(obj), Some((tap_name, _))) = (net_dev.as_object_mut(), net_taps.get(i))
+                {
+                    obj.insert("tap".into(), json!(tap_name));
+                }
+            }
+        }
+        let rewritten = serde_json::to_string(&cfg)
+            .map_err(|e| FabricError::InvalidState(format!("encode snapshot config.json: {e}")))?;
+        fs::write(&cfg_path, rewritten)
+            .map_err(|e| FabricError::Transport(format!("write {}: {e}", cfg_path.display())))?;
+
+        let new_vcpus = cfg
+            .get("cpus")
+            .and_then(|c| c.get("boot_vcpus"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
+        let new_mem = cfg
+            .get("memory")
+            .and_then(|m| m.get("size"))
+            .and_then(Value::as_u64);
+
+        let _ = fs::remove_file(vsock_sock);
+        let client = self.spawn_waiting_ch(vm_id, false).await?;
+        if let Err(e) = client.vm_restore_with_resume(snap_dir, resume).await {
+            let slot_dir = self.slot_dir(vm_id).await.ok();
+            let err_txt = slot_dir
+                .and_then(|d| fs::read_to_string(d.join("vmm.stderr.log")).ok())
+                .unwrap_or_default();
+            return Err(FabricError::Transport(format!(
+                "{e}; vmm.stderr={}",
+                err_txt.trim()
+            )));
+        }
+        let mut slots = self.slots.lock().await;
+        if let Some(s) = slots.get_mut(&vm_id) {
+            if let Some(v) = new_vcpus {
+                s.vcpus = v.max(1);
+            }
+            if let Some(m) = new_mem {
+                s.mem_bytes = m;
+            }
+        }
+        Ok(client)
     }
 
     /// Snapshot live VM via `vm.snapshot` and chunk resulting snapshot artifacts into 4 KB BLAKE3 CAS.

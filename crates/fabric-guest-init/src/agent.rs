@@ -1,16 +1,17 @@
 //! Persistent `AF_VSOCK` guest control/exec/shell/TCP-dial agent and multi-call
 //! `fabric-offload` guest CLI client.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN,
-    RawBuffer, ShellFrame,
+    RawBuffer, ShellFrame, StreamRelayFrame, compute_stream_resume_mac,
 };
 
 pub const DEFAULT_GUEST_PATH: &str =
@@ -66,7 +67,7 @@ impl DuplexStream for vsock::VsockStream {
 }
 
 /// Write a length-prefixed `minicbor` frame to `writer`.
-pub fn write_frame<W: Write, T: minicbor::Encode<()>>(writer: &mut W, msg: &T) -> io::Result<()> {
+pub fn write_frame<W: Write + ?Sized, T: minicbor::Encode<()>>(writer: &mut W, msg: &T) -> io::Result<()> {
     let encoded = minicbor::to_vec(msg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("cbor encode: {e}")))?;
     if encoded.len() > MAX_GUEST_RPC_FRAME_LEN {
@@ -685,6 +686,295 @@ fn serve_shell_session<S: DuplexStream>(
     Ok(())
 }
 
+const RESUMABLE_TX_BUF_MAX_BYTES: usize = 512 * 1024;
+
+struct ResumableStreamInner {
+    resume_key: [u8; 32],
+    tx_buf: VecDeque<(u64, Vec<u8>)>,
+    tx_buf_bytes: usize,
+    tx_next_seq: u64,
+    rx_highest_seq: u64,
+    active_gen: u64,
+    active_tx: Option<Box<dyn Write + Send>>,
+    closed: bool,
+}
+
+struct ResumableGuestStream {
+    stream_id: [u8; 16],
+    tcp: TcpStream,
+    inner: Mutex<ResumableStreamInner>,
+}
+
+fn resumable_streams() -> &'static Mutex<BTreeMap<[u8; 16], Arc<ResumableGuestStream>>> {
+    static MAP: OnceLock<Mutex<BTreeMap<[u8; 16], Arc<ResumableGuestStream>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn remove_resumable_stream(stream_id: &[u8; 16]) {
+    if let Ok(mut map) = resumable_streams().lock() {
+        map.remove(stream_id);
+    }
+}
+
+fn run_resumable_tcp_reader(entry: Arc<ResumableGuestStream>) {
+    let mut tcp_r = match entry.tcp.try_clone() {
+        Ok(s) => s,
+        Err(_) => {
+            remove_resumable_stream(&entry.stream_id);
+            return;
+        }
+    };
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match tcp_r.read(&mut buf) {
+            Ok(0) | Err(_) => {
+                if let Ok(mut g) = entry.inner.lock() {
+                    g.closed = true;
+                    if let Some(mut tx) = g.active_tx.take() {
+                        let _ = write_frame(&mut *tx, &StreamRelayFrame::Fin);
+                        let _ = tx.flush();
+                    }
+                }
+                remove_resumable_stream(&entry.stream_id);
+                return;
+            }
+            Ok(n) => {
+                let chunk = buf[..n].to_vec();
+                let mut g = match entry.inner.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if g.closed {
+                    return;
+                }
+                let seq = g.tx_next_seq;
+                g.tx_next_seq = g.tx_next_seq.saturating_add(1);
+                g.tx_buf_bytes = g.tx_buf_bytes.saturating_add(chunk.len());
+                g.tx_buf.push_back((seq, chunk.clone()));
+                while g.tx_buf_bytes > RESUMABLE_TX_BUF_MAX_BYTES {
+                    if let Some((_, dropped)) = g.tx_buf.pop_front() {
+                        g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
+                    } else {
+                        break;
+                    }
+                }
+                let ack_seq = g.rx_highest_seq;
+                if let Some(ref mut tx) = g.active_tx {
+                    let frame = StreamRelayFrame::Data {
+                        seq,
+                        ack_seq,
+                        payload: chunk,
+                    };
+                    if write_frame(&mut **tx, &frame).and_then(|()| tx.flush()).is_err() {
+                        // Detach dropped host vsock without closing guest TCP; chunk stays in tx_buf.
+                        g.active_tx = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn serve_tcp_dial_resumable<S: DuplexStream>(
+    mut stream: S,
+    addr: &str,
+    stream_id: [u8; 16],
+    resume_key: [u8; 32],
+    resume: bool,
+    ack_seq: u64,
+    resume_mac: [u8; 32],
+) -> io::Result<()> {
+    let (entry, my_gen) = if resume {
+        let existing = resumable_streams()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&stream_id).cloned());
+        let Some(entry) = existing else {
+            let _ = write_frame(
+                &mut stream,
+                &GuestAgentResp::Error {
+                    message: "unknown resumable stream_id".into(),
+                },
+            );
+            return Ok(());
+        };
+        let my_gen = {
+            let mut g = entry
+                .inner
+                .lock()
+                .map_err(|_| io::Error::other("resumable stream lock poisoned"))?;
+            let expected = compute_stream_resume_mac(&g.resume_key, &stream_id, ack_seq);
+            if expected != resume_mac {
+                drop(g);
+                let _ = write_frame(
+                    &mut stream,
+                    &GuestAgentResp::Error {
+                        message: "invalid STREAM_RESUME MAC".into(),
+                    },
+                );
+                return Ok(());
+            }
+            while let Some((seq, _)) = g.tx_buf.front() {
+                if *seq <= ack_seq {
+                    if let Some((_, dropped)) = g.tx_buf.pop_front() {
+                        g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
+                    }
+                } else {
+                    break;
+                }
+            }
+            g.active_gen = g.active_gen.saturating_add(1);
+            g.active_tx = None;
+            g.active_gen
+        };
+        let mut tx_writer: Box<dyn Write + Send> = Box::new(stream.try_clone_stream()?);
+        write_frame(&mut stream, &GuestAgentResp::StreamReady)?;
+        let _ = stream.flush();
+        if let Ok(mut g) = entry.inner.lock() {
+            if g.active_gen == my_gen {
+                let rx_ack = g.rx_highest_seq;
+                let mut ok = true;
+                for (seq, payload) in &g.tx_buf {
+                    let frame = StreamRelayFrame::Data {
+                        seq: *seq,
+                        ack_seq: rx_ack,
+                        payload: payload.clone(),
+                    };
+                    if write_frame(&mut *tx_writer, &frame).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && tx_writer.flush().is_ok() {
+                    g.active_tx = Some(tx_writer);
+                }
+            }
+        }
+        (entry, my_gen)
+    } else {
+        let tcp = match TcpStream::connect(addr) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &GuestAgentResp::Error {
+                        message: format!("connect {addr}: {e}"),
+                    },
+                );
+                return Ok(());
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let tx_writer: Box<dyn Write + Send> = Box::new(stream.try_clone_stream()?);
+        let entry = Arc::new(ResumableGuestStream {
+            stream_id,
+            tcp,
+            inner: Mutex::new(ResumableStreamInner {
+                resume_key,
+                tx_buf: VecDeque::new(),
+                tx_buf_bytes: 0,
+                tx_next_seq: 1,
+                rx_highest_seq: 0,
+                active_gen: 1,
+                active_tx: Some(tx_writer),
+                closed: false,
+            }),
+        });
+        if let Ok(mut map) = resumable_streams().lock() {
+            map.insert(stream_id, entry.clone());
+        }
+        write_frame(&mut stream, &GuestAgentResp::StreamReady)?;
+        let _ = stream.flush();
+        let reader_entry = entry.clone();
+        std::thread::spawn(move || run_resumable_tcp_reader(reader_entry));
+        (entry, 1)
+    };
+
+    let mut tcp_w = entry.tcp.try_clone()?;
+    loop {
+        let frame: StreamRelayFrame = match read_frame(&mut stream) {
+            Ok(f) => f,
+            Err(_) => {
+                // Host vsock dropped (e.g. migration/failover). Detach ONLY if still active gen;
+                // never close guest TCP so STREAM_RESUME can reattach seamlessly.
+                if let Ok(mut g) = entry.inner.lock() {
+                    if g.active_gen == my_gen {
+                        g.active_tx = None;
+                    }
+                }
+                return Ok(());
+            }
+        };
+        match frame {
+            StreamRelayFrame::Data {
+                seq,
+                ack_seq: host_ack,
+                payload,
+            } => {
+                let write_it = if let Ok(mut g) = entry.inner.lock() {
+                    while let Some((s, _)) = g.tx_buf.front() {
+                        if *s <= host_ack {
+                            if let Some((_, dropped)) = g.tx_buf.pop_front() {
+                                g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if seq > g.rx_highest_seq {
+                        g.rx_highest_seq = seq;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if write_it && tcp_w.write_all(&payload).and_then(|()| tcp_w.flush()).is_err() {
+                    if let Ok(mut g) = entry.inner.lock() {
+                        g.closed = true;
+                    }
+                    remove_resumable_stream(&stream_id);
+                    return Ok(());
+                }
+                if let Ok(mut g) = entry.inner.lock() {
+                    if g.active_gen == my_gen {
+                        let rx_ack = g.rx_highest_seq;
+                        if let Some(ref mut tx) = g.active_tx {
+                            let _ = write_frame(&mut **tx, &StreamRelayFrame::Ack { ack_seq: rx_ack })
+                                .and_then(|()| tx.flush());
+                        }
+                    }
+                }
+            }
+            StreamRelayFrame::Ack { ack_seq: host_ack } => {
+                if let Ok(mut g) = entry.inner.lock() {
+                    while let Some((s, _)) = g.tx_buf.front() {
+                        if *s <= host_ack {
+                            if let Some((_, dropped)) = g.tx_buf.pop_front() {
+                                g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            StreamRelayFrame::Fin => {
+                if let Ok(mut g) = entry.inner.lock() {
+                    g.closed = true;
+                    if g.active_gen == my_gen {
+                        g.active_tx = None;
+                    }
+                }
+                let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+                remove_resumable_stream(&stream_id);
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn serve_tcp_dial<S: DuplexStream>(mut stream: S, addr: &str) -> io::Result<()> {
     let mut tcp = match TcpStream::connect(addr) {
         Ok(t) => t,
@@ -782,6 +1072,31 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
         }
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;
+        }
+        GuestAgentReq::TcpDialResumable {
+            addr,
+            stream_id,
+            resume_key,
+            resume,
+            ack_seq,
+            resume_mac,
+        } => {
+            serve_tcp_dial_resumable(
+                stream,
+                &addr,
+                stream_id,
+                resume_key,
+                resume,
+                ack_seq,
+                resume_mac,
+            )?;
+        }
+        GuestAgentReq::FsQuiesce => {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = Command::new("/bin/sync").status();
+            }
+            write_frame(&mut stream, &GuestAgentResp::Ack)?;
         }
         GuestAgentReq::Shutdown => {
             let _ = write_frame(&mut stream, &GuestAgentResp::Ack);

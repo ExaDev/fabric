@@ -13,8 +13,8 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{FabricId, HostId, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
-    ArtifactRoot, AttestationProfile, LivenessAndIdleSource, MediaType, RuntimeCapabilities,
-    RuntimeId, StatePresenterKind,
+    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
+    MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
 };
 use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
@@ -54,7 +54,9 @@ impl CoreVzRuntime {
             attestation_profile: AttestationProfile::SignedArtifactOnly,
             max_concurrent_claims: 32,
             extra: BTreeMap::new(),
-        };
+        }
+        .with_mobility_modes(&[MobilityMode::ColdCheckpoint])
+        .with_checkpoint_abi(CheckpointAbi::OpaqueCasDag);
         Self {
             host_id,
             fabric_id,
@@ -174,7 +176,9 @@ impl CoreHvfRuntime {
             attestation_profile: AttestationProfile::SignedArtifactOnly,
             max_concurrent_claims: 64,
             extra: BTreeMap::new(),
-        };
+        }
+        .with_mobility_modes(&[MobilityMode::ColdCheckpoint])
+        .with_checkpoint_abi(CheckpointAbi::OpaqueCasDag);
         Self {
             host_id,
             fabric_id,

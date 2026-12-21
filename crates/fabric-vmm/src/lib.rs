@@ -14,8 +14,8 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{HostId, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
-    ArtifactRoot, AttestationProfile, LivenessAndIdleSource, MediaType, RuntimeCapabilities,
-    RuntimeId, StatePresenterKind,
+    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
+    MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
 };
 use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{
@@ -451,7 +451,13 @@ impl<D: VmmDriver> CoreKvmRuntime<D> {
             attestation_profile: AttestationProfile::SignedArtifactOnly,
             max_concurrent_claims: 128,
             extra: BTreeMap::new(),
-        };
+        }
+        .with_mobility_modes(&[
+            MobilityMode::ColdCheckpoint,
+            MobilityMode::LivePreCopy,
+            MobilityMode::ShadowLiveRemus,
+        ])
+        .with_checkpoint_abi(CheckpointAbi::KvmDirtyRam);
         Self {
             driver,
             host_id,

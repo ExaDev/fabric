@@ -426,6 +426,32 @@ pub enum DaemonControlReq {
         #[n(1)]
         apply: bool,
     },
+    /// Enable opt-in non-CVM `ha_mode = shadow_live` 1-to-1 Active/Shadow replication (`M20-2`).
+    #[n(26)]
+    VmShadowEnable {
+        #[n(0)]
+        vm_name: String,
+        #[n(1)]
+        shadow_peer: String,
+        #[n(2)]
+        epoch_ms: u64,
+        #[n(3)]
+        writable_layer2: bool,
+        #[n(4)]
+        bmc_pdu_fence: bool,
+    },
+    /// Query `shadow_live` session status (`M20-2`/`M20-3`).
+    #[n(27)]
+    VmShadowStatus {
+        #[n(0)]
+        vm_name: Option<String>,
+    },
+    /// Promote a staged shadow VM live (`M20-3`).
+    #[n(28)]
+    VmShadowPromote {
+        #[n(0)]
+        vm_name: String,
+    },
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -594,6 +620,16 @@ pub enum DaemonControlResp {
         workspace_root_hex: String,
         #[n(5)]
         files_migrated: u32,
+        #[n(6)]
+        live_precopy: Option<bool>,
+        #[n(7)]
+        precopy_rounds: Option<u32>,
+        #[n(8)]
+        dirty_pages_transferred: Option<u64>,
+        #[n(9)]
+        pause_ms: Option<u64>,
+        #[n(10)]
+        restore_ms: Option<u64>,
     },
     #[n(21)]
     VmDiskSynced {
@@ -608,6 +644,8 @@ pub enum DaemonControlResp {
     },
     #[n(22)]
     VmSizing(#[n(0)] crate::sizing::ComputedVmSizing),
+    #[n(23)]
+    VmShadowStatus(#[n(0)] Vec<crate::shadow_live::ShadowLiveStatus>),
 }
 
 #[repr(u8)]
@@ -700,6 +738,18 @@ pub(crate) enum PeerFrameOp {
     GpuMetalCompute = 42,
     #[n(43)]
     GpuMetalComputeMulti = 43,
+    #[n(44)]
+    LiveMigBegin = 44,
+    #[n(45)]
+    LiveMigRamPages = 45,
+    #[n(46)]
+    LiveMigCutover = 46,
+    #[n(47)]
+    ShadowEpochPush = 47,
+    #[n(48)]
+    ShadowPromote = 48,
+    #[n(49)]
+    WitnessLeaseVote = 49,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -1094,10 +1144,10 @@ pub struct PeerEntry {
 type VzOutcome = Result<String, String>;
 
 #[derive(Debug, Clone)]
-struct RemoteVmRoute {
-    owner_node: String,
-    connect_addr: String,
-    info: DaemonVmInfo,
+pub(crate) struct RemoteVmRoute {
+    pub(crate) owner_node: String,
+    pub(crate) connect_addr: String,
+    pub(crate) info: DaemonVmInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1127,26 +1177,26 @@ enum VmLocation {
 pub(crate) struct TrackedDaemonVm {
     pub(crate) vm_id: [u8; 16],
     pub(crate) info: DaemonVmInfo,
-    live_ch: bool,
+    pub(crate) live_ch: bool,
     /// Present for a live `core.vz` batch guest; carries the outcome once the guest powers off.
-    vz_outcome: Option<tokio::sync::watch::Receiver<Option<VzOutcome>>>,
+    pub(crate) vz_outcome: Option<tokio::sync::watch::Receiver<Option<VzOutcome>>>,
     /// Present for a live interactive `core.vz` guest on macOS.
-    live_vz: Option<Arc<fabric_macos_ffi::vz_driver::LiveVzVmHandle>>,
+    pub(crate) live_vz: Option<Arc<fabric_macos_ffi::vz_driver::LiveVzVmHandle>>,
     /// Host `AF_UNIX` vsock proxy socket speaking Cloud Hypervisor `CONNECT <port>\n` handshake.
     pub(crate) vsock_socket: Option<PathBuf>,
     /// Host `AF_UNIX` listener socket (`{vsock_socket}_5001`) serving guest-to-host fleet RPCs.
-    fleet_socket: Option<PathBuf>,
+    pub(crate) fleet_socket: Option<PathBuf>,
     /// Shutdown signal stopping the per-VM `HOST_FLEET_VSOCK_PORT` accept task.
-    fleet_shutdown: Option<Arc<Notify>>,
+    pub(crate) fleet_shutdown: Option<Arc<Notify>>,
     /// Shared host workspace directory mounted at `/workspace` inside the guest.
-    workspace_dir: Option<PathBuf>,
+    pub(crate) workspace_dir: Option<PathBuf>,
     /// Temporary cloned ext4 rootfs image removed on stop (never set for persistent disks).
-    ephemeral_rootfs: Option<PathBuf>,
-    interactive: bool,
+    pub(crate) ephemeral_rootfs: Option<PathBuf>,
+    pub(crate) interactive: bool,
     /// Last CAS manifest root digest pushed/hydrated for loop-free automatic `/workspace` sync.
-    last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
+    pub(crate) last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
     /// Last local directory content hash observed by the continuous `/workspace` watcher.
-    last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
+    pub(crate) last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
 }
 
 type RootfsSyncSig = (u64, Option<std::time::SystemTime>, Digest32, u64);
@@ -1174,11 +1224,14 @@ pub struct FabricDaemon {
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
     local_underlays: Vec<UnderlayAddr>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
-    remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
+    pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
-    ch_driver: Arc<CloudHypervisorDriver>,
+    pub(crate) ch_driver: Arc<CloudHypervisorDriver>,
     sandbox_driver: Arc<LocalSandboxVmmDriver>,
     pub(crate) vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
+    pub(crate) live_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::LiveMigStaging>>>,
+    pub(crate) shadow_sessions: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::ShadowSessionState>>>,
+    pub(crate) witness_leases: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::WitnessLeaseRecord>>>,
     roaming: Arc<RoamingSessionManager>,
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
@@ -1296,6 +1349,9 @@ impl FabricDaemon {
             ch_driver,
             sandbox_driver,
             vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            live_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            shadow_sessions: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            witness_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             roaming,
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
@@ -2379,6 +2435,11 @@ impl FabricDaemon {
                     res
                 } else if let Some(res) = self.handle_m18_peer_op(other, &env.payload).await {
                     res
+                } else if let Some(res) = self
+                    .handle_m20_peer_op(env.sender_host_id, other, &env.payload)
+                    .await
+                {
+                    res
                 } else {
                     Err(FabricError::Unsupported(format!(
                         "unsupported inbound peer frame op {other:?}"
@@ -2651,6 +2712,33 @@ impl FabricDaemon {
             DaemonControlReq::VmSizing { vm_name, apply } => {
                 match self.vm_sizing_compute_and_apply(&vm_name, apply).await {
                     Ok(s) => DaemonControlResp::VmSizing(s),
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonControlReq::VmShadowEnable {
+                vm_name,
+                shadow_peer,
+                epoch_ms,
+                writable_layer2,
+                bmc_pdu_fence,
+            } => match self
+                .vm_shadow_enable(&vm_name, &shadow_peer, epoch_ms, writable_layer2, bmc_pdu_fence)
+                .await
+            {
+                Ok(s) => DaemonControlResp::VmShadowStatus(vec![s]),
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::VmShadowStatus { vm_name } => {
+                let list = self.vm_shadow_status(vm_name.as_deref()).await;
+                DaemonControlResp::VmShadowStatus(list)
+            }
+            DaemonControlReq::VmShadowPromote { vm_name } => {
+                match self.promote_shadow_vm_live(&vm_name, None).await {
+                    Ok(s) => DaemonControlResp::VmShadowStatus(vec![s]),
                     Err(e) => DaemonControlResp::Error {
                         message: e.to_string(),
                     },
@@ -4214,7 +4302,7 @@ impl FabricDaemon {
         Ok(written)
     }
 
-    fn spawn_workspace_auto_sync_watcher(
+    pub(crate) fn spawn_workspace_auto_sync_watcher(
         &self,
         vm_id_hex: String,
         ws_dir: PathBuf,
@@ -4724,6 +4812,26 @@ impl FabricDaemon {
             )));
         }
 
+        // Prefer live pre-copy RAM migration on same-arch Linux `core.kvm` pairs (`M20-1`).
+        if let (VmLocation::Local(ref local_id), Some(ref peer)) = (&src_loc, &dst_peer) {
+            let src_is_live_ch = self
+                .vms
+                .lock()
+                .await
+                .get(local_id)
+                .is_some_and(|v| v.live_ch);
+            let dst_has_kvm = peer.meta.os == "linux"
+                && peer.meta.arch == std::env::consts::ARCH
+                && peer
+                    .meta
+                    .runtimes
+                    .as_deref()
+                    .is_some_and(|rts| rts.iter().any(|r| r == "core.kvm"));
+            if src_is_live_ch && dst_has_kvm {
+                return self.vm_migrate_live_kvm(local_id, peer).await;
+            }
+        }
+
         // 1. Pack source workspace into CAS.
         let manifest = match &src_loc {
             VmLocation::Local(_) => self.pack_local_workspace(&src_vm_id_hex).await?,
@@ -4855,6 +4963,11 @@ impl FabricDaemon {
             target_node: dst_node,
             workspace_root_hex: hex_encode(&manifest.root_digest.0),
             files_migrated,
+            live_precopy: Some(false),
+            precopy_rounds: None,
+            dirty_pages_transferred: None,
+            pause_ms: None,
+            restore_ms: None,
         })
     }
 
@@ -5078,7 +5191,7 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
-    fn bind_guest_fleet_listener(vsock_sock: &Path) -> FabricResult<(PathBuf, UnixListener)> {
+    pub(crate) fn bind_guest_fleet_listener(vsock_sock: &Path) -> FabricResult<(PathBuf, UnixListener)> {
         let fleet_path = PathBuf::from(format!("{}_{HOST_FLEET_VSOCK_PORT}", vsock_sock.display()));
         if fleet_path.exists() {
             let _ = fs::remove_file(&fleet_path);
@@ -5096,7 +5209,7 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
-    fn spawn_guest_fleet_proxy(
+    pub(crate) fn spawn_guest_fleet_proxy(
         &self,
         vm_id_hex: String,
         listener: UnixListener,

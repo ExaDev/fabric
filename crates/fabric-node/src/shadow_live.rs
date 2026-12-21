@@ -1,0 +1,352 @@
+//! Opt-in non-CVM `ha_mode = shadow_live` 1-to-1 Active/Shadow Remus-style safety policy,
+//! host-side epoch output buffer, dirty-rate divergence detector, and status reporting (`M20-2`/`M20-3`).
+
+use std::collections::VecDeque;
+
+use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::HaMode;
+use fabric_traits::{FabricError, FabricResult};
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+
+use crate::multipath::UnderlayTier;
+
+/// Strict admission threshold for direct-link 1-to-1 `shadow_live` replication (`< 2 ms`).
+pub const MAX_SHADOW_RTT_US: u64 = 2_000;
+
+/// Maximum lease timeout for witness-fenced `shadow_live` failover (`< 1 s`).
+pub const MAX_SHADOW_LEASE_MS: u64 = 900;
+
+/// Default micro-checkpoint epoch interval for `cloud-hypervisor` host wrapper (`150 ms`).
+pub const DEFAULT_SHADOW_EPOCH_MS: u64 = 150;
+
+/// Input parameters evaluated before enabling `ha_mode = shadow_live`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowLivePolicy {
+    pub confidential: bool,
+    pub underlay_tier: UnderlayTier,
+    pub rtt_us: u64,
+    pub bmc_pdu_fence: bool,
+    pub lan_witness_domains: u32,
+    pub max_witness_rtt_us: u64,
+    pub t_max_shadow_ms: u64,
+    pub lan_storage_domains: u32,
+    pub writable_layer2: bool,
+}
+
+/// Admission decision enforcing all `shadow_live` split-brain and durability invariants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowLiveAdmission {
+    pub admitted: bool,
+    pub effective_ha_mode: HaMode,
+    pub local_exdev_scratch_disabled: bool,
+    pub reason: String,
+}
+
+/// Evaluate whether `ha_mode = shadow_live` is safe for the target pair and cluster topology.
+///
+/// Rules enforced unconditionally:
+/// - Confidential VMs (`confidential == true`) are excluded (fall back to `DefaultNonLockstep`).
+/// - Link RTT must be strictly `< 2 ms` over a direct underlay (`DirectThunderbolt` or `DirectLan`).
+/// - Fencing requires either `bmc_pdu_fence == true` OR (`lan_witness_domains >= 3`,
+///   `max_witness_rtt_us < 2 ms`, and `t_max_shadow_ms < 1 s`).
+/// - Writable Layer 2 storage without BMC/PDU requires `>= 3` `< 2 ms` LAN storage domains
+///   pinning the 3-node HRW sub-quorum (`2+1` is permitted for stateless/read-only Layer 2 only).
+/// - When admitted, local `-EXDEV` scratch is disabled so every write traverses epoch-mirrored state.
+pub fn evaluate_shadow_live_admission(policy: &ShadowLivePolicy) -> ShadowLiveAdmission {
+    let reject = |reason: &str| ShadowLiveAdmission {
+        admitted: false,
+        effective_ha_mode: HaMode::DefaultNonLockstep,
+        local_exdev_scratch_disabled: false,
+        reason: reason.to_string(),
+    };
+
+    if policy.confidential {
+        return reject("confidential VMs are excluded from shadow_live; falling back to T_max");
+    }
+    if !matches!(
+        policy.underlay_tier,
+        UnderlayTier::DirectThunderbolt | UnderlayTier::DirectLan
+    ) {
+        return reject("shadow_live requires a direct LAN or Thunderbolt underlay; falling back to T_max");
+    }
+    if policy.rtt_us >= MAX_SHADOW_RTT_US {
+        return reject("shadow_live requires RTT < 2 ms direct link; falling back to T_max");
+    }
+    if !policy.bmc_pdu_fence {
+        if policy.lan_witness_domains < 3 {
+            return reject(
+                "2-node-only topology lacks >= 3 LAN witness domains or BMC/PDU fence; falling back to T_max",
+            );
+        }
+        if policy.max_witness_rtt_us >= MAX_SHADOW_RTT_US {
+            return reject(
+                "WAN witness (RTT >= 2 ms) cannot fence shadow_live; falling back to T_max",
+            );
+        }
+        if policy.t_max_shadow_ms == 0 || policy.t_max_shadow_ms >= 1_000 {
+            return reject(
+                "shadow_live requires T_max_shadow strictly < 1000 ms; falling back to T_max",
+            );
+        }
+        if policy.writable_layer2 && policy.lan_storage_domains < 3 {
+            return reject(
+                "writable Layer 2 under shadow_live requires >= 3 < 2 ms LAN storage domains (2+1 is read-only/stateless only); falling back to T_max",
+            );
+        }
+    }
+
+    ShadowLiveAdmission {
+        admitted: true,
+        effective_ha_mode: HaMode::ShadowLive,
+        local_exdev_scratch_disabled: true,
+        reason: "admitted".to_string(),
+    }
+}
+
+/// Outbound side-effect held in the host-side Remus epoch buffer until shadow ACKs `epoch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferedIntent {
+    OutboundPacket(Vec<u8>),
+    CasPutRoot(Digest32),
+    SwapStreamExtent { extent_idx: u64, digest: Digest32 },
+}
+
+/// Recommended flow-control response after measuring dirty-page transfer rate vs link bandwidth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DivergenceAction {
+    Healthy,
+    StunVcpusBriefly,
+    DegradePendingWitness,
+}
+
+/// Host-side Remus epoch buffer withholding externally visible outputs until shadow ACK `epoch_k`.
+#[derive(Debug, Default)]
+pub struct ShadowEpochBuffer {
+    pub committed_epoch: u64,
+    pending: VecDeque<(u64, BufferedIntent)>,
+    pub dirty_rate_bps: u64,
+    consecutive_diverged: u32,
+    pub degradation_pending: bool,
+}
+
+impl ShadowEpochBuffer {
+    pub fn new(initial_epoch: u64) -> Self {
+        Self {
+            committed_epoch: initial_epoch,
+            pending: VecDeque::new(),
+            dirty_rate_bps: 0,
+            consecutive_diverged: 0,
+            degradation_pending: false,
+        }
+    }
+
+    /// Buffer an outbound packet, `CasLeaseStore` `PUT_ROOT`, or `SwapStream` extent for `epoch`.
+    pub fn push(&mut self, epoch: u64, intent: BufferedIntent) {
+        self.pending.push_back((epoch, intent));
+    }
+
+    pub fn buffered_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Commit shadow ACK for `epoch_k`, releasing strictly entries with `epoch <= epoch_k`.
+    pub fn commit_epoch_ack(&mut self, epoch_k: u64) -> Vec<BufferedIntent> {
+        if epoch_k > self.committed_epoch {
+            self.committed_epoch = epoch_k;
+        }
+        let mut released = Vec::new();
+        while let Some((ep, _)) = self.pending.front() {
+            if *ep <= epoch_k {
+                if let Some((_, item)) = self.pending.pop_front() {
+                    released.push(item);
+                }
+            } else {
+                break;
+            }
+        }
+        released
+    }
+
+    /// Update EWMA dirty rate and flag sustained `dirty_rate > link_bw` divergence.
+    pub fn record_epoch_transfer(
+        &mut self,
+        dirty_bytes: u64,
+        elapsed_ms: u64,
+        link_bw_bps: u64,
+    ) -> DivergenceAction {
+        let secs_ms = elapsed_ms.max(1);
+        let sample_bps = dirty_bytes.saturating_mul(8_000) / secs_ms;
+        self.dirty_rate_bps = if self.dirty_rate_bps == 0 {
+            sample_bps
+        } else {
+            (self.dirty_rate_bps.saturating_mul(3).saturating_add(sample_bps)) / 4
+        };
+        if link_bw_bps > 0 && self.dirty_rate_bps > link_bw_bps {
+            self.consecutive_diverged = self.consecutive_diverged.saturating_add(1);
+            if self.consecutive_diverged >= 3 {
+                self.degradation_pending = true;
+                DivergenceAction::DegradePendingWitness
+            } else {
+                DivergenceAction::StunVcpusBriefly
+            }
+        } else {
+            self.consecutive_diverged = 0;
+            self.degradation_pending = false;
+            DivergenceAction::Healthy
+        }
+    }
+
+    /// Refuse unilateral degradation: stepping down to `DefaultNonLockstep` requires witness ACK
+    /// or confirmed BMC/PDU kill. Outbound buffer remains HELD when refused.
+    pub fn try_degrade_to_default(
+        &mut self,
+        witness_ack: bool,
+        bmc_pdu_killed: bool,
+    ) -> FabricResult<()> {
+        if !witness_ack && !bmc_pdu_killed {
+            return Err(FabricError::Denied(
+                "refusing unilateral shadow_live degradation without witness ACK or BMC/PDU kill"
+                    .into(),
+            ));
+        }
+        self.degradation_pending = false;
+        Ok(())
+    }
+}
+
+/// Wire status snapshot returned by `fabric vm shadow-status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct ShadowLiveStatus {
+    #[n(0)]
+    pub vm_name: String,
+    #[n(1)]
+    pub ha_mode: HaMode,
+    #[n(2)]
+    pub role: String,
+    #[n(3)]
+    pub shadow_peer: String,
+    #[n(4)]
+    pub committed_epoch: u64,
+    #[n(5)]
+    pub last_ack_boot_ms: u64,
+    #[n(6)]
+    pub rtt_us: u64,
+    #[n(7)]
+    pub t_max_shadow_ms: u64,
+    #[n(8)]
+    pub witness_quorum_ok: bool,
+    #[n(9)]
+    pub lan_storage_domains: u32,
+    #[n(10)]
+    pub local_exdev_scratch_disabled: bool,
+    #[n(11)]
+    pub buffered_outbound_count: u64,
+    #[n(12)]
+    pub dirty_rate_bps: u64,
+    #[n(13)]
+    pub degraded_reason: Option<String>,
+    #[n(14)]
+    pub promoted: bool,
+    #[n(15)]
+    pub rto_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_lan_policy() -> ShadowLivePolicy {
+        ShadowLivePolicy {
+            confidential: false,
+            underlay_tier: UnderlayTier::DirectLan,
+            rtt_us: 400,
+            bmc_pdu_fence: false,
+            lan_witness_domains: 3,
+            max_witness_rtt_us: 600,
+            t_max_shadow_ms: 600,
+            lan_storage_domains: 3,
+            writable_layer2: true,
+        }
+    }
+
+    #[test]
+    fn admission_enforces_all_shadow_live_safety_invariants() {
+        let ok = evaluate_shadow_live_admission(&valid_lan_policy());
+        assert!(ok.admitted);
+        assert_eq!(ok.effective_ha_mode, HaMode::ShadowLive);
+        assert!(ok.local_exdev_scratch_disabled);
+
+        let mut cvm = valid_lan_policy();
+        cvm.confidential = true;
+        assert!(!evaluate_shadow_live_admission(&cvm).admitted);
+
+        let mut high_rtt = valid_lan_policy();
+        high_rtt.rtt_us = 2_000;
+        assert!(!evaluate_shadow_live_admission(&high_rtt).admitted);
+
+        let mut wan = valid_lan_policy();
+        wan.underlay_tier = UnderlayTier::Wan;
+        assert!(!evaluate_shadow_live_admission(&wan).admitted);
+
+        let mut two_plus_one_rw = valid_lan_policy();
+        two_plus_one_rw.lan_storage_domains = 2;
+        two_plus_one_rw.writable_layer2 = true;
+        assert!(!evaluate_shadow_live_admission(&two_plus_one_rw).admitted);
+
+        let mut two_plus_one_ro = two_plus_one_rw;
+        two_plus_one_ro.writable_layer2 = false;
+        assert!(evaluate_shadow_live_admission(&two_plus_one_ro).admitted);
+
+        let mut two_node = valid_lan_policy();
+        two_node.lan_witness_domains = 2;
+        assert!(!evaluate_shadow_live_admission(&two_node).admitted);
+
+        let mut wan_witness = valid_lan_policy();
+        wan_witness.max_witness_rtt_us = 5_000;
+        assert!(!evaluate_shadow_live_admission(&wan_witness).admitted);
+
+        let mut bmc = valid_lan_policy();
+        bmc.lan_witness_domains = 2;
+        bmc.lan_storage_domains = 2;
+        bmc.bmc_pdu_fence = true;
+        assert!(evaluate_shadow_live_admission(&bmc).admitted);
+    }
+
+    #[test]
+    fn epoch_buffer_holds_until_ack_and_blocks_unilateral_degradation() {
+        let mut buf = ShadowEpochBuffer::new(1);
+        buf.push(2, BufferedIntent::OutboundPacket(vec![1, 2, 3]));
+        buf.push(2, BufferedIntent::CasPutRoot(Digest32([7; 32])));
+        buf.push(
+            3,
+            BufferedIntent::SwapStreamExtent {
+                extent_idx: 4,
+                digest: Digest32([9; 32]),
+            },
+        );
+        assert_eq!(buf.buffered_count(), 3);
+        assert!(buf.commit_epoch_ack(1).is_empty());
+        let rel = buf.commit_epoch_ack(2);
+        assert_eq!(rel.len(), 2);
+        assert_eq!(buf.committed_epoch, 2);
+        assert_eq!(buf.buffered_count(), 1);
+
+        assert_eq!(
+            buf.record_epoch_transfer(10_000_000, 10, 100_000_000),
+            DivergenceAction::StunVcpusBriefly
+        );
+        assert_eq!(
+            buf.record_epoch_transfer(10_000_000, 10, 100_000_000),
+            DivergenceAction::StunVcpusBriefly
+        );
+        assert_eq!(
+            buf.record_epoch_transfer(10_000_000, 10, 100_000_000),
+            DivergenceAction::DegradePendingWitness
+        );
+        assert!(buf.try_degrade_to_default(false, false).is_err());
+        assert_eq!(buf.buffered_count(), 1);
+        assert!(buf.try_degrade_to_default(true, false).is_ok());
+    }
+}

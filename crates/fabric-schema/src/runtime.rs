@@ -159,6 +159,45 @@ pub struct ArtifactRoot {
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 
+/// Supported VM mobility / failover modes advertised via `RuntimeCapabilities::extra`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum MobilityMode {
+    #[n(0)]
+    ColdCheckpoint,
+    #[n(1)]
+    LivePreCopy,
+    #[n(2)]
+    ShadowLiveRemus,
+}
+
+/// Wire ABI for live memory/device checkpoint streams advertised via `RuntimeCapabilities::extra`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum CheckpointAbi {
+    #[n(0)]
+    None,
+    #[n(1)]
+    OpaqueCasDag,
+    #[n(2)]
+    KvmDirtyRam,
+    #[n(3)]
+    UnifiedArm64Vmm,
+}
+
+/// High-availability replication mode for a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum HaMode {
+    #[n(0)]
+    DefaultNonLockstep,
+    #[n(1)]
+    ShadowLive,
+}
+
+pub const MOBILITY_MODES_EXTRA_KEY: &str = "mobility_modes";
+pub const CHECKPOINT_ABI_EXTRA_KEY: &str = "checkpoint_abi";
+
 /// Capabilities reported by any `ExecutionRuntime` (`core.kvm` or `ext.<org>/*` plugin).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -177,4 +216,38 @@ pub struct RuntimeCapabilities {
     pub max_concurrent_claims: u32,
     #[n(7)]
     pub extra: BTreeMap<String, Vec<u8>>,
+}
+
+impl RuntimeCapabilities {
+    /// Attach backward-compatible `mobility_modes` metadata inside `extra`.
+    pub fn with_mobility_modes(mut self, modes: &[MobilityMode]) -> Self {
+        if let Ok(encoded) = minicbor::to_vec(modes) {
+            self.extra.insert(MOBILITY_MODES_EXTRA_KEY.to_string(), encoded);
+        }
+        self
+    }
+
+    /// Decode `mobility_modes` metadata from `extra`, defaulting to `[ColdCheckpoint]` if absent.
+    pub fn mobility_modes(&self) -> Vec<MobilityMode> {
+        self.extra
+            .get(MOBILITY_MODES_EXTRA_KEY)
+            .and_then(|raw| minicbor::decode::<Vec<MobilityMode>>(raw).ok())
+            .unwrap_or_else(|| vec![MobilityMode::ColdCheckpoint])
+    }
+
+    /// Attach backward-compatible `checkpoint_abi` metadata inside `extra`.
+    pub fn with_checkpoint_abi(mut self, abi: CheckpointAbi) -> Self {
+        if let Ok(encoded) = minicbor::to_vec(abi) {
+            self.extra.insert(CHECKPOINT_ABI_EXTRA_KEY.to_string(), encoded);
+        }
+        self
+    }
+
+    /// Decode `checkpoint_abi` metadata from `extra`, defaulting to `CheckpointAbi::None` if absent.
+    pub fn checkpoint_abi(&self) -> CheckpointAbi {
+        self.extra
+            .get(CHECKPOINT_ABI_EXTRA_KEY)
+            .and_then(|raw| minicbor::decode::<CheckpointAbi>(raw).ok())
+            .unwrap_or(CheckpointAbi::None)
+    }
 }

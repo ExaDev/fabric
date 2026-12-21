@@ -1079,7 +1079,13 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let target = match self.open_local_vm_tcp(&req.vm_name_or_id, req.port).await {
+        let target = if req.resume_key.is_some() {
+            self.open_local_vm_tcp_resumable(&req.vm_name_or_id, req.port, &req)
+                .await
+        } else {
+            self.open_local_vm_tcp(&req.vm_name_or_id, req.port).await
+        };
+        let target = match target {
             Ok(t) => t,
             Err(e) => {
                 let err = sign_peer_frame(
@@ -1113,27 +1119,16 @@ impl FabricDaemon {
         let h = blake3::hash(format!("{vm_name_or_id}:{port}:{}", self.req_seq.fetch_add(1, Ordering::Relaxed)).as_bytes());
         sid.copy_from_slice(&h.as_bytes()[..16]);
 
-        match self.open_proxy_backend_with_retry(vm_name_or_id, port, sid).await {
-            Ok(target) => {
-                let ok_b = minicbor::to_vec(&crate::daemon::DaemonControlResp::StreamReady)
-                    .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
-                write_framed_bytes(&mut cli, &ok_b).await?;
-                bridge_unix_and_target(cli, target).await;
-                Ok(())
-            }
-            Err(e) => {
-                let err_b = minicbor::to_vec(&crate::daemon::DaemonControlResp::Error {
-                    message: e.to_string(),
-                })
-                .map_err(|err| FabricError::InvalidState(format!("encode Error: {err}")))?;
-                write_framed_bytes(&mut cli, &err_b).await?;
-                Ok(())
-            }
-        }
+        let ok_b = minicbor::to_vec(&crate::daemon::DaemonControlResp::StreamReady)
+            .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
+        write_framed_bytes(&mut cli, &ok_b).await?;
+        self.bridge_resumable_client(cli, vm_name_or_id, port, sid)
+            .await;
+        Ok(())
     }
 
     #[cfg(unix)]
-    async fn open_proxy_backend_with_retry(
+    pub(crate) async fn open_proxy_backend_with_retry(
         &self,
         vm_name_or_id: &str,
         port: u16,
@@ -1167,6 +1162,10 @@ impl FabricDaemon {
                 vm_name_or_id: vm_name_or_id.to_string(),
                 port,
                 stream_id,
+                resume_key: None,
+                resume: None,
+                ack_seq: None,
+                resume_mac: None,
             };
             let req_bytes = minicbor::to_vec(&req)
                 .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
@@ -1246,9 +1245,7 @@ impl FabricDaemon {
                             let seq = d.req_seq.fetch_add(1, Ordering::Relaxed);
                             let h = blake3::hash(format!("ssh:{vm}:{seq}").as_bytes());
                             sid.copy_from_slice(&h.as_bytes()[..16]);
-                            if let Ok(target) = d.open_proxy_backend_with_retry(&vm, 22, sid).await {
-                                bridge_tcp_and_target(client, target).await;
-                            }
+                            d.bridge_resumable_client(client, &vm, 22, sid).await;
                         });
                     }
                 }
@@ -1291,40 +1288,13 @@ impl FabricDaemon {
 }
 
 #[cfg(unix)]
-enum TcpStreamOrUnix {
+pub(crate) enum TcpStreamOrUnix {
     Tcp(TcpStream),
     Unix(UnixStream),
 }
 
 #[cfg(unix)]
-async fn bridge_tcp_and_target(a: TcpStream, b: TcpStreamOrUnix) {
-    let (mut ar, mut aw) = a.into_split();
-    match b {
-        TcpStreamOrUnix::Tcp(tb) => {
-            let (mut br, mut bw) = tb.into_split();
-            let t1 = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut ar, &mut bw).await;
-                let _ = bw.shutdown().await;
-            });
-            let _ = tokio::io::copy(&mut br, &mut aw).await;
-            let _ = aw.shutdown().await;
-            let _ = t1.await;
-        }
-        TcpStreamOrUnix::Unix(ub) => {
-            let (mut br, mut bw) = ub.into_split();
-            let t1 = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut ar, &mut bw).await;
-                let _ = bw.shutdown().await;
-            });
-            let _ = tokio::io::copy(&mut br, &mut aw).await;
-            let _ = aw.shutdown().await;
-            let _ = t1.await;
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn bridge_unix_and_target(a: UnixStream, b: TcpStreamOrUnix) {
+pub(crate) async fn bridge_tcp_and_target(a: TcpStream, b: TcpStreamOrUnix) {
     let (mut ar, mut aw) = a.into_split();
     match b {
         TcpStreamOrUnix::Tcp(tb) => {

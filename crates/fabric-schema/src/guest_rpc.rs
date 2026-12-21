@@ -62,6 +62,23 @@ pub enum GuestAgentReq {
         #[n(4)]
         rootfs_epoch: u64,
     },
+    #[n(6)]
+    TcpDialResumable {
+        #[n(0)]
+        addr: String,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        stream_id: [u8; 16],
+        #[cbor(n(2), with = "minicbor::bytes")]
+        resume_key: [u8; 32],
+        #[n(3)]
+        resume: bool,
+        #[n(4)]
+        ack_seq: u64,
+        #[cbor(n(5), with = "minicbor::bytes")]
+        resume_mac: [u8; 32],
+    },
+    #[n(7)]
+    FsQuiesce,
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.
@@ -527,3 +544,38 @@ pub enum GuestFleetResp {
 
 /// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).
 pub const MAX_GUEST_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Framed bidirectional stream relay record used by `GuestAgentReq::TcpDialResumable` and the
+/// Layer 6 SSH proxy so open TCP/SSH sessions survive planned migration and crash failover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum StreamRelayFrame {
+    #[n(0)]
+    Data {
+        #[n(0)]
+        seq: u64,
+        #[n(1)]
+        ack_seq: u64,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        payload: Vec<u8>,
+    },
+    #[n(1)]
+    Ack {
+        #[n(0)]
+        ack_seq: u64,
+    },
+    #[n(2)]
+    Fin,
+}
+
+/// Deterministic keyed BLAKE3 MAC matching `SessionProxyController::compute_resume_mac`.
+pub fn compute_stream_resume_mac(
+    session_key: &[u8; 32],
+    stream_id: &[u8; 16],
+    ack_seq: u64,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(session_key);
+    h.update(b"fabric/proxy_stream_resume/v1");
+    h.update(stream_id);
+    h.update(&ack_seq.to_le_bytes());
+    *h.finalize().as_bytes()
+}
