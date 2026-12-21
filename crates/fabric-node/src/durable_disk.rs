@@ -4,6 +4,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
@@ -422,7 +425,10 @@ impl DurableDiskStore {
 }
 
 fn write_atomic(target: &Path, data: &[u8]) -> FabricResult<()> {
-    let tmp = target.with_extension("tmp");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = target.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     {
         let mut f = OpenOptions::new()
             .create(true)
@@ -430,13 +436,22 @@ fn write_atomic(target: &Path, data: &[u8]) -> FabricResult<()> {
             .truncate(true)
             .open(&tmp)
             .map_err(|e| FabricError::Transport(format!("open {}: {e}", tmp.display())))?;
-        f.write_all(data)
-            .map_err(|e| FabricError::Transport(format!("write {}: {e}", tmp.display())))?;
-        f.sync_all()
-            .map_err(|e| FabricError::Transport(format!("sync {}: {e}", tmp.display())))?;
+        if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(FabricError::Transport(format!(
+                "write/sync {}: {e}",
+                tmp.display()
+            )));
+        }
     }
-    fs::rename(&tmp, target)
-        .map_err(|e| FabricError::Transport(format!("rename {}: {e}", target.display())))
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(FabricError::Transport(format!(
+            "rename {}: {e}",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

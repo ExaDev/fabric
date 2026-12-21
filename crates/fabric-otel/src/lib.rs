@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Structured 4-signal telemetry envelope stored inside circular ring buffers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
@@ -189,7 +192,10 @@ impl OtelRingStore {
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> FabricResult<()> {
-    let tmp = target.with_extension("tmp");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = target.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     {
         let mut f = OpenOptions::new()
             .create(true)
@@ -197,12 +203,15 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> FabricResult<()> {
             .write(true)
             .open(&tmp)
             .map_err(|e| FabricError::Transport(format!("open otel tmp: {e}")))?;
-        f.write_all(bytes)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| FabricError::Transport(format!("sync otel tmp: {e}")))?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(FabricError::Transport(format!("sync otel tmp: {e}")));
+        }
     }
-    fs::rename(&tmp, target)
-        .map_err(|e| FabricError::Transport(format!("rename otel ring: {e}")))?;
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(FabricError::Transport(format!("rename otel ring: {e}")));
+    }
     Ok(())
 }
 

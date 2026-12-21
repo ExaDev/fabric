@@ -17,7 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const CAS_CHUNK_BYTES: usize = 4096;
 
@@ -139,27 +142,22 @@ impl LocalCasStore {
     }
 
     pub async fn bump_fsync_epoch(&self) -> FabricResult<u64> {
-        let (next, bytes) = {
-            let mut guard = self.state.lock().await;
-            guard.latest_fsync_epoch = guard.latest_fsync_epoch.saturating_add(1);
-            let next = guard.latest_fsync_epoch;
-            let bytes = minicbor::to_vec(&*guard)
-                .map_err(|e| FabricError::Transport(format!("encode wal: {e}")))?;
-            (next, bytes)
-        };
+        let mut guard = self.state.lock().await;
+        guard.latest_fsync_epoch = guard.latest_fsync_epoch.saturating_add(1);
+        let next = guard.latest_fsync_epoch;
+        let bytes = minicbor::to_vec(&*guard)
+            .map_err(|e| FabricError::Transport(format!("encode wal: {e}")))?;
         write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &bytes)?;
         Ok(next)
     }
 
     fn flush_wal_blocking(&self) -> FabricResult<()> {
-        let bytes = {
-            let guard = self
-                .state
-                .try_lock()
-                .map_err(|_| FabricError::Transport("cas wal locked".into()))?;
-            minicbor::to_vec(&*guard)
-                .map_err(|e| FabricError::Transport(format!("encode wal: {e}")))?
-        };
+        let guard = self
+            .state
+            .try_lock()
+            .map_err(|_| FabricError::Transport("cas wal locked".into()))?;
+        let bytes = minicbor::to_vec(&*guard)
+            .map_err(|e| FabricError::Transport(format!("encode wal: {e}")))?;
         write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &bytes)
     }
 
@@ -444,13 +442,13 @@ impl CasLeaseStore for LocalCasStore {
             }
         }
         let new_cas_root = self.store_extent_vol(&vol)?;
-        let wal_bytes = {
-            let mut guard = self.state.lock().await;
-            guard.latest_extent_root = new_cas_root;
-            guard.latest_fsync_epoch = guard.latest_fsync_epoch.saturating_add(1);
-            minicbor::to_vec(&*guard).map_err(|e| FabricError::Transport(e.to_string()))?
-        };
+        let mut guard = self.state.lock().await;
+        guard.latest_extent_root = new_cas_root;
+        guard.latest_fsync_epoch = guard.latest_fsync_epoch.saturating_add(1);
+        let wal_bytes = minicbor::to_vec(&*guard)
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
         write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &wal_bytes)?;
+        drop(guard);
 
         Ok(ExtentCommitResult {
             applied_fence: next_fence,
@@ -460,19 +458,18 @@ impl CasLeaseStore for LocalCasStore {
     }
 
     async fn advance_fence(&self, lease_id: [u8; 16], next: FencingToken) -> FabricResult<FencingToken> {
-        let wal_bytes = {
-            let mut guard = self.state.lock().await;
-            if let Some(&prev) = guard.fences.get(&lease_id) {
-                if next <= prev {
-                    return Err(FabricError::StaleFence {
-                        have: prev,
-                        incoming: next,
-                    });
-                }
+        let mut guard = self.state.lock().await;
+        if let Some(&prev) = guard.fences.get(&lease_id) {
+            if next <= prev {
+                return Err(FabricError::StaleFence {
+                    have: prev,
+                    incoming: next,
+                });
             }
-            guard.fences.insert(lease_id, next);
-            minicbor::to_vec(&*guard).map_err(|e| FabricError::Transport(e.to_string()))?
-        };
+        }
+        guard.fences.insert(lease_id, next);
+        let wal_bytes = minicbor::to_vec(&*guard)
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
         write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &wal_bytes)?;
         Ok(next)
     }
@@ -494,11 +491,10 @@ impl CasLeaseStore for LocalCasStore {
 
     async fn pin_cas_pack(&self, root: &ArtifactRoot, ttl_ms: u64) -> FabricResult<Digest32> {
         let deadline = BootTime::now().checked_add_ms(ttl_ms)?;
-        let wal_bytes = {
-            let mut guard = self.state.lock().await;
-            guard.pinned.insert(root.root_hash, deadline);
-            minicbor::to_vec(&*guard).map_err(|e| FabricError::Transport(e.to_string()))?
-        };
+        let mut guard = self.state.lock().await;
+        guard.pinned.insert(root.root_hash, deadline);
+        let wal_bytes = minicbor::to_vec(&*guard)
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
         write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &wal_bytes)?;
         Ok(Digest32(root.root_hash))
     }
@@ -795,7 +791,10 @@ fn sync_file_durable(file: &std::fs::File) -> std::io::Result<()> {
 }
 
 fn write_atomic_sync(target: &Path, bytes: &[u8]) -> FabricResult<()> {
-    let tmp = target.with_extension("tmp");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = target.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     {
         let mut f = OpenOptions::new()
             .create(true)
@@ -803,12 +802,21 @@ fn write_atomic_sync(target: &Path, bytes: &[u8]) -> FabricResult<()> {
             .write(true)
             .open(&tmp)
             .map_err(|e| FabricError::Transport(format!("open tmp {}: {e}", tmp.display())))?;
-        f.write_all(bytes)
-            .and_then(|()| sync_file_durable(&f))
-            .map_err(|e| FabricError::Transport(format!("sync tmp {}: {e}", tmp.display())))?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| sync_file_durable(&f)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(FabricError::Transport(format!(
+                "sync tmp {}: {e}",
+                tmp.display()
+            )));
+        }
     }
-    fs::rename(&tmp, target)
-        .map_err(|e| FabricError::Transport(format!("rename {}: {e}", target.display())))?;
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(FabricError::Transport(format!(
+            "rename {}: {e}",
+            target.display()
+        )));
+    }
     #[cfg(unix)]
     if let Some(parent) = target.parent() {
         if let Ok(dir) = std::fs::File::open(parent) {
