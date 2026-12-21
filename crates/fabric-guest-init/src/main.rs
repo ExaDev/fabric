@@ -6,11 +6,23 @@ use std::process::ExitCode;
 use fabric_guest_init::DaemonProtectionPolicy;
 use fabric_guest_init::agent::{run_offload_cli, run_pty_exec_helper};
 use fabric_guest_init::pid1::run_guest_init;
+use fabric_guest_init::seams::{handle_udhcpc_event, run_nvidia_smi, run_stub_exec};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("__pty-exec") {
         let code = run_pty_exec_helper(&args[2..]);
+        return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+    }
+    if args.get(1).map(String::as_str) == Some("__stub-exec") {
+        let code = run_stub_exec(&args[2..]);
+        return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+    }
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("deconfig" | "bound" | "renew" | "nak")
+    ) {
+        let code = handle_udhcpc_event(&args[1]);
         return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
     }
     if let Some(arg0) = args.first() {
@@ -20,6 +32,14 @@ fn main() -> ExitCode {
             .unwrap_or("");
         if base == "fabric-offload" || base == "fabric-ctl" {
             let code = run_offload_cli(&args[1..]);
+            return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+        }
+        if base == "stub-exec" {
+            let code = run_stub_exec(&args[1..]);
+            return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+        }
+        if base == "nvidia-smi" {
+            let code = run_nvidia_smi(&args[1..]);
             return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
         }
     }

@@ -10,7 +10,7 @@ use fabric_control::zero_trust::ShredCoordinator;
 use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
 use fabric_ledger::{FabricLedger, LedgerPolicy};
 use fabric_macos_ffi::probe_macos_dataplane;
-use fabric_node::bundle::build_guest_initrd_cpio;
+use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{
     DaemonControlReq, DaemonControlResp, open_daemon_vm_shell, read_cbor_frame,
     send_daemon_request, write_cbor_frame,
@@ -262,6 +262,18 @@ enum VmSubCmd {
         /// Persist rootfs disk and auto-reconcile VM across fabricd restarts.
         #[arg(long)]
         persistent: bool,
+        /// Boot an unmodified stock guest (no initrd injection, no daemon cmdline flags).
+        #[arg(long)]
+        unmodified: bool,
+        /// Attach a paravirtualized virtio-gpu display device when supported by the host runtime.
+        #[arg(long)]
+        virtio_gpu: bool,
+    },
+    /// Wait for a VM to exit and print its serial console output.
+    Wait {
+        vm_id: String,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
     },
     /// Migrate an interactive microVM and its /workspace to another fleet peer.
     Migrate {
@@ -313,6 +325,9 @@ enum VmSubCmd {
         busybox: PathBuf,
         #[arg(long)]
         modules_dir: Option<PathBuf>,
+        /// Optional pure-Rust libcuda.so.1 shim embedded at lib/fabric/libcuda.so.1.
+        #[arg(long)]
+        cuda_shim: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -1043,6 +1058,8 @@ async fn dispatch_daemon_or_probe(
                 name,
                 rootfs,
                 persistent,
+                unmodified,
+                virtio_gpu,
             } => {
                 let use_fleet = interactive
                     || peer.is_some()
@@ -1051,7 +1068,9 @@ async fn dispatch_daemon_or_probe(
                     || workspace_id.is_some()
                     || name.is_some()
                     || rootfs.is_some()
-                    || persistent;
+                    || persistent
+                    || unmodified
+                    || virtio_gpu;
                 let req = if use_fleet {
                     DaemonControlReq::VmBootFleet {
                         target_peer: peer,
@@ -1068,6 +1087,8 @@ async fn dispatch_daemon_or_probe(
                         vm_name: name,
                         rootfs_image: rootfs,
                         persistent: Some(persistent),
+                        unmodified: Some(unmodified),
+                        enable_gpu: Some(virtio_gpu),
                     }
                 } else {
                     DaemonControlReq::VmBoot {
@@ -1246,14 +1267,50 @@ async fn dispatch_daemon_or_probe(
                 no_tty,
                 command,
             } => run_interactive_vm_shell(socket_path, &vm, command, cwd, true, no_tty).await,
+            VmSubCmd::Wait { vm_id, timeout_ms } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmWait {
+                        vm_id_hex: vm_id,
+                        timeout_ms,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmOutput { exited, serial } => {
+                        if json {
+                            Ok(serde_json::json!({
+                                "exited": exited,
+                                "serial": serial,
+                            })
+                            .to_string())
+                        } else {
+                            Ok(format!("exited={exited}\n{serial}"))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm wait response: {other:?}")),
+                }
+            }
             VmSubCmd::BuildBundle {
                 init_bin,
                 busybox,
                 modules_dir,
+                cuda_shim,
                 out,
             } => {
-                let bytes = build_guest_initrd_cpio(&init_bin, &busybox, modules_dir.as_deref())
-                    .map_err(|e| e.to_string())?;
+                let extras: Vec<(&str, &Path, u32)> = cuda_shim
+                    .as_deref()
+                    .map(|p| vec![("lib/fabric/libcuda.so.1", p, 0o755)])
+                    .unwrap_or_default();
+                let bytes = build_guest_initrd_cpio_with_extras(
+                    &init_bin,
+                    &busybox,
+                    modules_dir.as_deref(),
+                    &extras,
+                )
+                .map_err(|e| e.to_string())?;
                 if let Some(parent) = out.parent() {
                     if !parent.as_os_str().is_empty() {
                         fs::create_dir_all(parent)

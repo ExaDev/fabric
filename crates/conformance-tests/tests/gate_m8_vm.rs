@@ -36,6 +36,7 @@ async fn gate_m8_contract_initramfs_vmm_macos_runtimes_and_daemon_vm_rpc() {
         disks: Vec::new(),
         pmem_files: Vec::new(),
         virtiofs_sockets: Vec::new(),
+        net_taps: Vec::new(),
     };
     let q_args = qemu.build_args(&spec);
     assert!(q_args.iter().any(|a| a.contains("accel=kvm")));
@@ -169,6 +170,7 @@ async fn gate_m8_live_kvm_linux() {
                 disks: Vec::new(),
                 pmem_files: Vec::new(),
                 virtiofs_sockets: Vec::new(),
+                net_taps: Vec::new(),
             },
         )
         .await
@@ -239,6 +241,8 @@ async fn gate_m8_live_macos_vz_and_hvf() {
                 enable_vsock: true,
                 enable_nested_virt: true,
                 timeout_secs: 45,
+                enable_net: false,
+                enable_gpu: false,
             },
             None,
         )

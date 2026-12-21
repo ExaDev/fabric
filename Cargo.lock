@@ -277,6 +277,7 @@ dependencies = [
  "fabric-adopt",
  "fabric-checkpoint",
  "fabric-control",
+ "fabric-cuda-shim",
  "fabric-guest-init",
  "fabric-ledger",
  "fabric-macos-ffi",
@@ -525,6 +526,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-cuda-shim"
+version = "0.1.0"
+dependencies = [
+ "fabric-schema",
+ "minicbor",
+ "vsock",
+]
+
+[[package]]
 name = "fabric-guest-init"
 version = "0.1.0"
 dependencies = [
@@ -589,6 +599,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "zeroize",

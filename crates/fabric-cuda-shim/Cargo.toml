@@ -1,0 +1,24 @@
+[package]
+name = "fabric-cuda-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated pure-Rust libcuda.so.1 CUDA Driver API RPC shim over AF_VSOCK port 5001"
+
+[lib]
+name = "fabric_cuda_shim"
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+minicbor.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vsock = "0.5"

@@ -16,6 +16,7 @@ const STANDARD_BUSYBOX_APPLETS: &[&str] = &[
     "id", "head", "tail", "sed", "awk", "find", "insmod", "lsmod", "dmesg", "printf", "test",
     "true", "false", "kill", "which", "dirname", "basename", "readlink", "stat", "df", "du",
     "hostname", "whoami", "cut", "sort", "uniq", "tr", "tee", "xargs", "date", "seq", "expr",
+    "ifconfig", "route", "ip", "udhcpc", "nslookup", "wget", "mountpoint",
 ];
 
 struct CpioBuilder {
@@ -79,6 +80,17 @@ pub fn build_guest_initrd_cpio(
     busybox_bin: &Path,
     modules_dir: Option<&Path>,
 ) -> FabricResult<Vec<u8>> {
+    build_guest_initrd_cpio_with_extras(init_bin, busybox_bin, modules_dir, &[])
+}
+
+/// Build a bootable `cpio newc` initramfs archive including optional extra files (for example
+/// `("lib/fabric/libcuda.so.1", &shim_path, 0o755)`).
+pub fn build_guest_initrd_cpio_with_extras(
+    init_bin: &Path,
+    busybox_bin: &Path,
+    modules_dir: Option<&Path>,
+    extra_files: &[(&str, &Path, u32)],
+) -> FabricResult<Vec<u8>> {
     let init_bytes = fs::read(init_bin)
         .map_err(|e| FabricError::Transport(format!("read init {}: {e}", init_bin.display())))?;
     let busybox_bytes = fs::read(busybox_bin).map_err(|e| {
@@ -98,11 +110,14 @@ pub fn build_guest_initrd_cpio(
         "dev/pts",
         "run",
         "run/fabric",
+        "run/fabric/bin",
+        "run/fabric/lib",
         "tmp",
         "etc",
         "root",
         "workspace",
         "lib",
+        "lib/fabric",
         "lib/modules",
     ] {
         cpio.add_dir(d, if d == "tmp" { 0o1777 } else { 0o0755 });
@@ -111,6 +126,8 @@ pub fn build_guest_initrd_cpio(
     cpio.add_file("init", 0o0755, &init_bytes);
     cpio.add_symlink("usr/bin/fabric-offload", "/init");
     cpio.add_symlink("usr/bin/fabric-ctl", "/init");
+    cpio.add_symlink("usr/bin/stub-exec", "/init");
+    cpio.add_symlink("usr/bin/nvidia-smi", "/init");
     cpio.add_file("bin/busybox", 0o0755, &busybox_bytes);
     for applet in STANDARD_BUSYBOX_APPLETS {
         cpio.add_symlink(&format!("bin/{applet}"), "/bin/busybox");
@@ -141,6 +158,13 @@ pub fn build_guest_initrd_cpio(
                 }
             }
         }
+    }
+
+    for &(dest, src, mode) in extra_files {
+        let bytes = fs::read(src).map_err(|e| {
+            FabricError::Transport(format!("read extra file {}: {e}", src.display()))
+        })?;
+        cpio.add_file(dest, mode, &bytes);
     }
 
     Ok(cpio.finish())

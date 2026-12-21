@@ -42,7 +42,7 @@ use fabric_sched::{
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::guest_rpc::{
     GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp,
-    GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
+    GuestLoopbackRoute, GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
 };
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
@@ -295,6 +295,10 @@ pub enum DaemonControlReq {
         rootfs_image: Option<String>,
         #[n(10)]
         persistent: Option<bool>,
+        #[n(11)]
+        unmodified: Option<bool>,
+        #[n(12)]
+        enable_gpu: Option<bool>,
     },
     /// Execute a command inside an interactive microVM over `AF_VSOCK`.
     #[n(18)]
@@ -363,6 +367,10 @@ pub enum DaemonControlReq {
         rootfs_image: Option<String>,
         #[n(13)]
         persistent: Option<bool>,
+        #[n(14)]
+        unmodified: Option<bool>,
+        #[n(15)]
+        enable_gpu: Option<bool>,
     },
     /// Migrate a running interactive VM's `/workspace` and session to another fleet peer.
     #[n(22)]
@@ -402,6 +410,10 @@ pub struct DaemonVmInfo {
     pub rootfs_image: Option<String>,
     #[n(12)]
     pub persistent: Option<bool>,
+    #[n(13)]
+    pub unmodified: Option<bool>,
+    #[n(14)]
+    pub enable_gpu: Option<bool>,
 }
 
 /// Responses from `fabricd.sock` control socket.
@@ -575,6 +587,117 @@ enum PeerFrameOp {
     WorkspaceSyncPush = 19,
     #[n(20)]
     GpuDispatchRemote = 20,
+    #[n(21)]
+    LoopbackRouteSync = 21,
+    #[n(22)]
+    ExecBinaryRemote = 22,
+    #[n(23)]
+    RootfsBlockHashes = 23,
+    #[n(24)]
+    RootfsWriteBlocks = 24,
+    #[n(25)]
+    RootfsReadBlocks = 25,
+}
+
+pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct LoopbackRouteSyncPayload {
+    #[n(0)]
+    owner_node: String,
+    #[n(1)]
+    vm_id_hex: String,
+    #[n(2)]
+    ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct ExecBinaryPayload {
+    #[cbor(n(0), with = "minicbor::bytes")]
+    binary_bytes: Vec<u8>,
+    #[n(1)]
+    argv: Vec<String>,
+    #[n(2)]
+    env: Vec<(String, String)>,
+    #[n(3)]
+    cwd: Option<String>,
+    #[cbor(n(4), with = "minicbor::bytes")]
+    stdin: Vec<u8>,
+    #[n(5)]
+    workspace_manifest: Option<WorkspaceBundleManifest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct ExecBinaryOutcome {
+    #[n(0)]
+    executed_on_node: String,
+    #[n(1)]
+    exit_code: i32,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    stdout: Vec<u8>,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    stderr: Vec<u8>,
+    #[n(4)]
+    updated_workspace: Option<WorkspaceBundleManifest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RootfsHashesReq {
+    #[n(0)]
+    vm_name: String,
+    #[n(1)]
+    init_if_missing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RootfsHashesResp {
+    #[n(0)]
+    total_size: u64,
+    #[n(1)]
+    block_hashes: Vec<Digest32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RootfsBlockChunk {
+    #[n(0)]
+    index: u64,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RootfsWriteBlocksReq {
+    #[n(0)]
+    vm_name: String,
+    #[n(1)]
+    total_size: u64,
+    #[n(2)]
+    blocks: Vec<RootfsBlockChunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RootfsReadBlocksReq {
+    #[n(0)]
+    vm_name: String,
+    #[n(1)]
+    indices: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RootfsReadBlocksResp {
+    #[n(0)]
+    total_size: u64,
+    #[n(1)]
+    blocks: Vec<RootfsBlockChunk>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -644,6 +767,10 @@ struct RemoteVmBootReq {
     rootfs_image: Option<String>,
     #[n(11)]
     persistent: Option<bool>,
+    #[n(12)]
+    unmodified: Option<bool>,
+    #[n(13)]
+    enable_gpu: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -872,6 +999,10 @@ struct PersistentVmRecord {
     workspace_dir: Option<String>,
     workspace_id: Option<String>,
     enable_rosetta: bool,
+    #[serde(default)]
+    unmodified: bool,
+    #[serde(default)]
+    enable_gpu: bool,
 }
 
 enum VmLocation {
@@ -899,6 +1030,10 @@ struct TrackedDaemonVm {
     /// Temporary cloned ext4 rootfs image removed on stop (never set for persistent disks).
     ephemeral_rootfs: Option<PathBuf>,
     interactive: bool,
+    /// Last CAS manifest root digest pushed/hydrated for loop-free automatic `/workspace` sync.
+    last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
+    /// Last local directory content hash observed by the continuous `/workspace` watcher.
+    last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
 }
 
 /// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
@@ -911,6 +1046,7 @@ pub struct FabricDaemon {
     cas: Arc<LocalCasStore>,
     peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
+    loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
     ch_driver: Arc<CloudHypervisorDriver>,
     sandbox_driver: Arc<LocalSandboxVmmDriver>,
     vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
@@ -998,6 +1134,7 @@ impl FabricDaemon {
             cas,
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ch_driver,
             sandbox_driver,
             vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -1072,6 +1209,43 @@ impl FabricDaemon {
             }
         });
 
+        // Best-effort embedded DNS (10.200.0.1:53 on Linux bridge + 0.0.0.0:19453 fallback) and
+        // bridge-scoped DHCPv4 server (Linux only, MAC prefix 02:fa:b0:*).
+        let dns_daemon = daemon.clone();
+        let dns_shutdown = Arc::clone(&daemon.shutdown_notify);
+        tokio::spawn(async move {
+            let bridge = std::env::var("FABRIC_NET_BRIDGE")
+                .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
+            if cfg!(target_os = "linux") {
+                let d_br = dns_daemon.clone();
+                let s_br = Arc::clone(&dns_shutdown);
+                let br_addr: SocketAddr = "10.200.0.1:53".parse().expect("valid bridge dns addr");
+                if let Err(e) = crate::net::spawn_fabric_dns_server(br_addr, s_br, move |name| {
+                    let d = d_br.clone();
+                    async move { d.resolve_fabric_dns(&name).await }
+                })
+                .await
+                {
+                    eprintln!("fabricd: bridge DNS 10.200.0.1:53 skipped: {e}");
+                }
+                if let Err(e) =
+                    crate::net::spawn_bridge_dhcp_server(&bridge, Arc::clone(&dns_shutdown)).await
+                {
+                    eprintln!("fabricd: bridge DHCP on {bridge} skipped: {e}");
+                }
+            }
+            let alt_addr: SocketAddr = std::env::var("FABRIC_DNS_LISTEN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| "0.0.0.0:19453".parse().expect("valid alt dns addr"));
+            let d_alt = dns_daemon;
+            let _ = crate::net::spawn_fabric_dns_server(alt_addr, dns_shutdown, move |name| {
+                let d = d_alt.clone();
+                async move { d.resolve_fabric_dns(&name).await }
+            })
+            .await;
+        });
+
         let reconcile_daemon = daemon.clone();
         tokio::spawn(async move {
             let records = reconcile_daemon.load_persistent_vm_records();
@@ -1094,6 +1268,8 @@ impl FabricDaemon {
                         Some(rec.vm_name.clone()),
                         rec.rootfs_image,
                         true,
+                        rec.unmodified,
+                        rec.enable_gpu,
                     )
                     .await
                 {
@@ -1109,6 +1285,50 @@ impl FabricDaemon {
     }
 
     /// Re-join missing bootstrap peers and discover transitive peers via `PeerFrameOp::PeerList`.
+    /// Resolve `<node>.fabric.internal` against live local & peer daemon metadata.
+    pub async fn resolve_fabric_dns(&self, name: &str) -> Vec<[u8; 4]> {
+        let Some(label) = crate::net::extract_fabric_node_label(name) else {
+            return Vec::new();
+        };
+        let target_listen = {
+            let local = self.local_meta();
+            if local.node_name.eq_ignore_ascii_case(label) {
+                Some(local.listen_addr)
+            } else {
+                self.peers
+                    .lock()
+                    .await
+                    .values()
+                    .find(|p| p.meta.node_name.eq_ignore_ascii_case(label))
+                    .map(|p| p.meta.listen_addr.clone())
+            }
+        };
+        let Some(addr_str) = target_listen else {
+            return Vec::new();
+        };
+        let host = addr_str
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(addr_str.as_str())
+            .trim_matches(['[', ']']);
+        if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+            return vec![v4.octets()];
+        }
+        let Ok(resolved) = tokio::net::lookup_host((host, 0)).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for sa in resolved {
+            if let std::net::IpAddr::V4(v4) = sa.ip() {
+                let oct = v4.octets();
+                if !out.contains(&oct) {
+                    out.push(oct);
+                }
+            }
+        }
+        out
+    }
+
     pub async fn reconcile_peers_once(&self) {
         let local_ip_is_loopback = self.listen_addr.ip().is_loopback();
         let known_addrs: Vec<String> = self
@@ -1706,9 +1926,60 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode PeerList: {e}")))?;
                 Ok((PeerFrameOp::PeerList, bytes))
             }
+            PeerFrameOp::LoopbackRouteSync => {
+                let req: LoopbackRouteSyncPayload = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode LoopbackRouteSync: {e}"))
+                })?;
+                self.apply_loopback_route_update(&req.owner_node, &req.vm_id_hex, &req.ports)
+                    .await;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::ExecBinaryRemote => {
+                let req: ExecBinaryPayload = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode ExecBinaryRemote: {e}"))
+                })?;
+                let outcome = self.run_local_exec_binary(&req).await?;
+                let bytes = minicbor::to_vec(&outcome).map_err(|e| {
+                    FabricError::InvalidState(format!("encode ExecBinaryOutcome: {e}"))
+                })?;
+                Ok((PeerFrameOp::ExecBinaryRemote, bytes))
+            }
+            PeerFrameOp::RootfsBlockHashes => {
+                let req: RootfsHashesReq = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode RootfsBlockHashes: {e}"))
+                })?;
+                let (total_size, block_hashes) = self
+                    .local_rootfs_block_hashes(&req.vm_name, req.init_if_missing)
+                    .await?;
+                let bytes = minicbor::to_vec(RootfsHashesResp {
+                    total_size,
+                    block_hashes,
+                })
+                .map_err(|e| FabricError::InvalidState(format!("encode RootfsHashesResp: {e}")))?;
+                Ok((PeerFrameOp::RootfsBlockHashes, bytes))
+            }
+            PeerFrameOp::RootfsWriteBlocks => {
+                let req: RootfsWriteBlocksReq = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode RootfsWriteBlocks: {e}"))
+                })?;
+                self.local_rootfs_write_blocks(&req.vm_name, req.total_size, &req.blocks)?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::RootfsReadBlocks => {
+                let req: RootfsReadBlocksReq = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode RootfsReadBlocks: {e}"))
+                })?;
+                let (total_size, blocks) = self.local_rootfs_read_blocks(&req.vm_name, &req.indices)?;
+                let bytes = minicbor::to_vec(RootfsReadBlocksResp { total_size, blocks })
+                    .map_err(|e| {
+                        FabricError::InvalidState(format!("encode RootfsReadBlocksResp: {e}"))
+                    })?;
+                Ok((PeerFrameOp::RootfsReadBlocks, bytes))
+            }
             PeerFrameOp::VmBootRemote => {
                 let req: RemoteVmBootReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmBootRemote: {e}")))?;
+                let unmodified = req.unmodified.unwrap_or(false);
                 let kernel = req
                     .kernel_path
                     .or_else(|| self.host_caps.default_kernel.clone())
@@ -1718,9 +1989,12 @@ impl FabricDaemon {
                             self.identity.node_name
                         ))
                     })?;
-                let initrd = req
-                    .initrd_path
-                    .or_else(|| self.host_caps.default_initrd.clone());
+                let initrd = if unmodified {
+                    None
+                } else {
+                    req.initrd_path
+                        .or_else(|| self.host_caps.default_initrd.clone())
+                };
                 let info = self
                     .vm_boot_interactive(
                         kernel,
@@ -1735,6 +2009,8 @@ impl FabricDaemon {
                         req.vm_name,
                         req.rootfs_image,
                         req.persistent.unwrap_or(false),
+                        unmodified,
+                        req.enable_gpu.unwrap_or(false),
                     )
                     .await?;
                 let bytes = minicbor::to_vec(&info)
@@ -1957,6 +2233,8 @@ impl FabricDaemon {
                 vm_name,
                 rootfs_image,
                 persistent,
+                unmodified,
+                enable_gpu,
             } => match self
                 .vm_boot_interactive(
                     kernel_path,
@@ -1971,6 +2249,8 @@ impl FabricDaemon {
                     vm_name,
                     rootfs_image,
                     persistent.unwrap_or(false),
+                    unmodified.unwrap_or(false),
+                    enable_gpu.unwrap_or(false),
                 )
                 .await
             {
@@ -1994,6 +2274,8 @@ impl FabricDaemon {
                 vm_name,
                 rootfs_image,
                 persistent,
+                unmodified,
+                enable_gpu,
             } => match self
                 .vm_boot_fleet(
                     target_peer,
@@ -2010,6 +2292,8 @@ impl FabricDaemon {
                     vm_name,
                     rootfs_image,
                     persistent.unwrap_or(false),
+                    unmodified.unwrap_or(false),
+                    enable_gpu.unwrap_or(false),
                 )
                 .await
             {
@@ -2178,6 +2462,7 @@ impl FabricDaemon {
                 disks: Vec::new(),
                 pmem_files: Vec::new(),
                 virtiofs_sockets: Vec::new(),
+                net_taps: Vec::new(),
             };
             self.ch_driver.boot_live_vm(id, &spec).await?;
             (id, true, "Running (KVM)".to_string())
@@ -2203,6 +2488,8 @@ impl FabricDaemon {
             vm_name: None,
             rootfs_image: None,
             persistent: Some(false),
+            unmodified: Some(false),
+            enable_gpu: Some(false),
         };
         self.vms.lock().await.insert(
             vm_id_hex,
@@ -2218,6 +2505,8 @@ impl FabricDaemon {
                 workspace_dir: None,
                 ephemeral_rootfs: None,
                 interactive: false,
+                last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
+                last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
             },
         );
         Ok(info)
@@ -2247,6 +2536,8 @@ impl FabricDaemon {
             enable_vsock: true,
             enable_nested_virt: false,
             timeout_secs: LIVE_VZ_TIMEOUT_SECS,
+            enable_net: true,
+            enable_gpu: false,
         };
         tokio::task::spawn_blocking(move || {
             let outcome = AppleVirtualizationDriver::boot_and_collect_serial(&cfg, None)
@@ -2269,18 +2560,31 @@ impl FabricDaemon {
 
     /// Wait for a live guest to power off (bounded by `timeout_ms`) and return its serial output.
     async fn vm_wait(&self, vm_id_hex: &str, timeout_ms: u64) -> FabricResult<(bool, String)> {
-        let (vm_id, live_ch, vz_outcome) = {
+        let (vm_id, live_ch, vz_outcome, live_vz) = {
             let vms = self.vms.lock().await;
-            let vm = vms
-                .get(vm_id_hex)
-                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
-            (vm.vm_id, vm.live_ch, vm.vz_outcome.clone())
+            let resolved = if vms.contains_key(vm_id_hex) {
+                vm_id_hex.to_string()
+            } else {
+                vms.iter()
+                    .find(|(_, v)| v.info.vm_name.as_deref() == Some(vm_id_hex))
+                    .map(|(k, _)| k.clone())
+                    .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?
+            };
+            let vm = &vms[&resolved];
+            (vm.vm_id, vm.live_ch, vm.vz_outcome.clone(), vm.live_vz.clone())
         };
         let timeout = Duration::from_millis(timeout_ms);
         if live_ch {
             let exited = self.ch_driver.wait_exit(vm_id, timeout).await?;
             let serial = self.ch_driver.read_serial_log(vm_id).await?;
             return Ok((exited, serial));
+        }
+        if let Some(handle) = live_vz {
+            let deadline = tokio::time::Instant::now() + timeout;
+            while handle.is_running() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return Ok((!handle.is_running(), handle.serial_output()));
         }
         let Some(mut rx) = vz_outcome else {
             return Err(FabricError::Unsupported(format!(
@@ -2554,6 +2858,8 @@ impl FabricDaemon {
         vm_name: Option<String>,
         rootfs_image: Option<String>,
         persistent: bool,
+        unmodified: bool,
+        enable_gpu: bool,
     ) -> FabricResult<DaemonVmInfo> {
         if let Some(ref name) = vm_name {
             Self::validate_safe_vm_name(name)?;
@@ -2598,12 +2904,19 @@ impl FabricDaemon {
             };
             full_cmdline = format!("{full_cmdline} {console}").trim().to_string();
         }
-        if !full_cmdline.contains("fabric.mode=") {
-            full_cmdline.push_str(" fabric.mode=daemon");
+        if !unmodified {
+            if !full_cmdline.contains("fabric.mode=") {
+                full_cmdline.push_str(" fabric.mode=daemon");
+            }
+            if !full_cmdline.contains("fabric.workspace_tag=") {
+                full_cmdline.push_str(" fabric.workspace_tag=workspace");
+            }
         }
-        if !full_cmdline.contains("fabric.workspace_tag=") {
-            full_cmdline.push_str(" fabric.workspace_tag=workspace");
-        }
+        let eff_initrd = if unmodified {
+            None
+        } else {
+            initrd_path.clone()
+        };
 
         let eff_vcpus = vcpus.max(1);
         let requested_rootfs_hint = rootfs_image.is_some() && rootfs_image.as_deref() != Some("none");
@@ -2657,8 +2970,14 @@ impl FabricDaemon {
                     return Err(e);
                 }
             };
-            if attached_disk.is_some() && !full_cmdline.contains("fabric.rootfs=") {
-                full_cmdline.push_str(" fabric.rootfs=/dev/vda");
+            if attached_disk.is_some() {
+                if unmodified {
+                    if !full_cmdline.contains("root=") {
+                        full_cmdline.push_str(" root=/dev/vda rw");
+                    }
+                } else if !full_cmdline.contains("fabric.rootfs=") {
+                    full_cmdline.push_str(" fabric.rootfs=/dev/vda");
+                }
             }
             let ws_dir = persistent_ws_dir
                 .clone()
@@ -2679,14 +2998,18 @@ impl FabricDaemon {
                 PathBuf::from(format!("/tmp/fbv-{short_id}.sock"))
             };
             #[cfg(unix)]
-            let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_path) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    if let Some(ref p) = eph_disk {
-                        let _ = fs::remove_file(p);
+            let (fleet_path, fleet_listener) = if unmodified {
+                (None, None)
+            } else {
+                match Self::bind_guest_fleet_listener(&vsock_path) {
+                    Ok((fp, fl)) => (Some(fp), Some(fl)),
+                    Err(e) => {
+                        if let Some(ref p) = eph_disk {
+                            let _ = fs::remove_file(p);
+                        }
+                        let _ = self.sandbox_driver.quiesce(id).await;
+                        return Err(e);
                     }
-                    let _ = self.sandbox_driver.quiesce(id).await;
-                    return Err(e);
                 }
             };
             let disk_images = attached_disk
@@ -2695,23 +3018,30 @@ impl FabricDaemon {
                 .collect();
             let vz_cfg = fabric_macos_ffi::vz_driver::VzVmConfig {
                 kernel_path: kpath,
-                initrd_path: initrd_path.clone().map(PathBuf::from),
+                initrd_path: eff_initrd.clone().map(PathBuf::from),
                 cmdline: full_cmdline,
                 vcpus: eff_vcpus,
                 memory_bytes: eff_mem,
                 virtiofs_shares: vec![("workspace".to_string(), ws_dir.clone(), false)],
                 disk_images,
                 enable_rosetta,
-                enable_vsock: true,
+                enable_vsock: !unmodified,
                 enable_nested_virt: false,
                 timeout_secs: 86_400,
+                enable_net: true,
+                enable_gpu,
             };
             let vsock_clone = vsock_path.clone();
+            let g2h_ports: Vec<u32> = if unmodified {
+                Vec::new()
+            } else {
+                vec![HOST_FLEET_VSOCK_PORT]
+            };
             let handle = tokio::task::spawn_blocking(move || {
                 fabric_macos_ffi::vz_driver::AppleVirtualizationDriver::start_live_vm(
                     &vz_cfg,
                     &vsock_clone,
-                    &[HOST_FLEET_VSOCK_PORT],
+                    &g2h_ports,
                 )
             })
             .await
@@ -2720,7 +3050,9 @@ impl FabricDaemon {
                 Ok(h) => h,
                 Err(e) => {
                     #[cfg(unix)]
-                    let _ = fs::remove_file(&fleet_path);
+                    if let Some(ref fp) = fleet_path {
+                        let _ = fs::remove_file(fp);
+                    }
                     if let Some(ref p) = eph_disk {
                         let _ = fs::remove_file(p);
                     }
@@ -2728,18 +3060,23 @@ impl FabricDaemon {
                     return Err(FabricError::Transport(e));
                 }
             };
+            let st_label = if unmodified {
+                "Running (VZ-Unmodified)".to_string()
+            } else {
+                "Running (VZ-Interactive)".to_string()
+            };
             (
                 id,
                 id_hex,
                 false,
                 Some(Arc::new(handle)),
-                vsock_path,
-                Some(fleet_path),
-                Some(fleet_listener),
+                (!unmodified).then_some(vsock_path),
+                fleet_path,
+                fleet_listener,
                 ws_dir,
                 attached_disk,
                 eph_disk,
-                "Running (VZ-Interactive)".to_string(),
+                st_label,
             )
         } else if rt == RuntimeId::CORE_KVM
             && self.ch_driver.is_binary_available()
@@ -2759,8 +3096,14 @@ impl FabricDaemon {
                     return Err(e);
                 }
             };
-            if attached_disk.is_some() && !full_cmdline.contains("fabric.rootfs=") {
-                full_cmdline.push_str(" fabric.rootfs=/dev/vda");
+            if attached_disk.is_some() {
+                if unmodified {
+                    if !full_cmdline.contains("root=") {
+                        full_cmdline.push_str(" root=/dev/vda rw");
+                    }
+                } else if !full_cmdline.contains("fabric.rootfs=") {
+                    full_cmdline.push_str(" fabric.rootfs=/dev/vda");
+                }
             }
             let ws_dir = persistent_ws_dir
                 .clone()
@@ -2777,16 +3120,30 @@ impl FabricDaemon {
                     .await?;
                 virtiofs_sockets.push(("workspace".to_string(), fs_sock));
             }
+            let bridge = std::env::var("FABRIC_NET_BRIDGE")
+                .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
+            let net_taps = match self.ch_driver.attach_bridge_tap(id, &bridge).await {
+                Ok(Some(pair)) => vec![pair],
+                Ok(None) => Vec::new(),
+                Err(e) => {
+                    eprintln!("fabricd: bridge tap skipped on {bridge}: {e}");
+                    Vec::new()
+                }
+            };
             let vsock_pre = self.ch_driver.vsock_socket_path(id).await?;
             #[cfg(unix)]
-            let (fleet_path, fleet_listener) = match Self::bind_guest_fleet_listener(&vsock_pre) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    if let Some(ref p) = eph_disk {
-                        let _ = fs::remove_file(p);
+            let (fleet_path, fleet_listener) = if unmodified {
+                (None, None)
+            } else {
+                match Self::bind_guest_fleet_listener(&vsock_pre) {
+                    Ok((fp, fl)) => (Some(fp), Some(fl)),
+                    Err(e) => {
+                        if let Some(ref p) = eph_disk {
+                            let _ = fs::remove_file(p);
+                        }
+                        let _ = self.ch_driver.quiesce(id).await;
+                        return Err(e);
                     }
-                    let _ = self.ch_driver.quiesce(id).await;
-                    return Err(e);
                 }
             };
             let disks = attached_disk
@@ -2795,19 +3152,22 @@ impl FabricDaemon {
                 .collect();
             let spec = LiveKvmVmSpec {
                 kernel_path: kpath,
-                initrd_path: initrd_path.clone().map(PathBuf::from),
+                initrd_path: eff_initrd.clone().map(PathBuf::from),
                 cmdline: full_cmdline,
                 vcpus: eff_vcpus,
                 memory_bytes: eff_mem,
                 seccomp: true,
-                enable_vsock: true,
+                enable_vsock: !unmodified,
                 disks,
                 pmem_files: Vec::new(),
                 virtiofs_sockets,
+                net_taps,
             };
             if let Err(e) = self.ch_driver.boot_live_vm(id, &spec).await {
                 #[cfg(unix)]
-                let _ = fs::remove_file(&fleet_path);
+                if let Some(ref fp) = fleet_path {
+                    let _ = fs::remove_file(fp);
+                }
                 if let Some(ref p) = eph_disk {
                     let _ = fs::remove_file(p);
                 }
@@ -2815,18 +3175,23 @@ impl FabricDaemon {
                 return Err(e);
             }
             let vsock_path = self.ch_driver.vsock_socket_path(id).await?;
+            let st_label = if unmodified {
+                "Running (KVM-Unmodified)".to_string()
+            } else {
+                "Running (KVM-Interactive)".to_string()
+            };
             (
                 id,
                 id_hex,
                 true,
                 None,
-                vsock_path,
-                Some(fleet_path),
-                Some(fleet_listener),
+                (!unmodified).then_some(vsock_path),
+                fleet_path,
+                fleet_listener,
                 ws_dir,
                 attached_disk,
                 eph_disk,
-                "Running (KVM-Interactive)".to_string(),
+                st_label,
             )
         } else {
             return Err(FabricError::Unsupported(format!(
@@ -2837,6 +3202,10 @@ impl FabricDaemon {
         };
 
         let fleet_shutdown = Arc::new(Notify::new());
+        let last_synced_ws_root = Arc::new(AsyncMutex::new(None));
+        let last_local_ws_hash = Arc::new(AsyncMutex::new(
+            compute_local_ws_hash(&ws_dir).ok(),
+        ));
         let info = DaemonVmInfo {
             vm_id_hex: vm_id_hex.clone(),
             runtime_id: rt,
@@ -2850,6 +3219,8 @@ impl FabricDaemon {
             vm_name: vm_name.clone(),
             rootfs_image: attached_rootfs.as_ref().map(|p| p.display().to_string()),
             persistent: Some(persistent),
+            unmodified: Some(unmodified),
+            enable_gpu: Some(enable_gpu),
         };
         self.vms.lock().await.insert(
             vm_id_hex.clone(),
@@ -2859,17 +3230,50 @@ impl FabricDaemon {
                 live_ch,
                 vz_outcome: None,
                 live_vz,
-                vsock_socket: Some(vsock_sock),
+                vsock_socket: vsock_sock,
                 fleet_socket: fleet_sock,
                 fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
                 workspace_dir: Some(ws_dir.clone()),
                 ephemeral_rootfs,
-                interactive: true,
+                interactive: !unmodified,
+                last_synced_ws_root: Arc::clone(&last_synced_ws_root),
+                last_local_ws_hash: Arc::clone(&last_local_ws_hash),
             },
         );
         #[cfg(unix)]
         if let Some(listener) = fleet_listener {
-            self.spawn_guest_fleet_proxy(vm_id_hex.clone(), listener, fleet_shutdown);
+            self.spawn_guest_fleet_proxy(vm_id_hex.clone(), listener, Arc::clone(&fleet_shutdown));
+        }
+        if let Some(ref ws_id) = workspace_id {
+            self.spawn_workspace_auto_sync_watcher(
+                vm_id_hex.clone(),
+                ws_dir.clone(),
+                ws_id.clone(),
+                last_synced_ws_root,
+                last_local_ws_hash,
+                Arc::clone(&fleet_shutdown),
+            );
+        }
+
+        if unmodified {
+            if persistent {
+                let rec = PersistentVmRecord {
+                    vm_name: vm_name.clone().unwrap_or_else(|| vm_id_hex.clone()),
+                    kernel_path,
+                    initrd_path: None,
+                    rootfs_image,
+                    cmdline: orig_cmdline,
+                    vcpus: eff_vcpus,
+                    memory_bytes: eff_mem,
+                    workspace_dir: Some(ws_dir.display().to_string()),
+                    workspace_id,
+                    enable_rosetta,
+                    unmodified: true,
+                    enable_gpu,
+                };
+                let _ = self.upsert_persistent_vm_record(rec);
+            }
+            return Ok(info);
         }
 
         // Wait up to 40s for the guest AF_VSOCK agent (plus optional ext4 rootfs mount) to answer Ping.
@@ -2890,6 +3294,8 @@ impl FabricDaemon {
                             workspace_dir: Some(ws_dir.display().to_string()),
                             workspace_id,
                             enable_rosetta,
+                            unmodified: false,
+                            enable_gpu,
                         };
                         let _ = self.upsert_persistent_vm_record(rec);
                     }
@@ -3067,6 +3473,8 @@ impl FabricDaemon {
         vm_name: Option<String>,
         rootfs_image: Option<String>,
         persistent: bool,
+        unmodified: bool,
+        enable_gpu: bool,
     ) -> FabricResult<DaemonVmInfo> {
         let target = self
             .select_placement_peer(
@@ -3087,7 +3495,11 @@ impl FabricDaemon {
                             self.identity.node_name
                         ))
                     })?;
-                let ipath = initrd_path.or_else(|| self.host_caps.default_initrd.clone());
+                let ipath = if unmodified {
+                    None
+                } else {
+                    initrd_path.or_else(|| self.host_caps.default_initrd.clone())
+                };
                 self.vm_boot_interactive(
                     kpath,
                     ipath,
@@ -3101,13 +3513,15 @@ impl FabricDaemon {
                     vm_name,
                     rootfs_image,
                     persistent,
+                    unmodified,
+                    enable_gpu,
                 )
                 .await
             }
             Some(peer) => {
                 let req = RemoteVmBootReq {
                     kernel_path,
-                    initrd_path,
+                    initrd_path: if unmodified { None } else { initrd_path },
                     cmdline,
                     vcpus,
                     memory_bytes,
@@ -3118,6 +3532,8 @@ impl FabricDaemon {
                     vm_name,
                     rootfs_image,
                     persistent: Some(persistent),
+                    unmodified: Some(unmodified),
+                    enable_gpu: Some(enable_gpu),
                 };
                 let payload = minicbor::to_vec(&req)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmBootRemote: {e}")))?;
@@ -3361,19 +3777,29 @@ impl FabricDaemon {
         })
     }
 
-    /// Hydrate a `WorkspaceBundleManifest` into a local VM's `/workspace` directory via CAS.
+    /// Hydrate a `WorkspaceBundleManifest` into a local VM's `/workspace` directory via CAS
+    /// with loop-free digest guards (skips identical on-disk files).
     pub async fn hydrate_local_workspace(
         &self,
         vm_id_hex: &str,
         manifest: &WorkspaceBundleManifest,
     ) -> FabricResult<u32> {
-        let ws_dir = self
-            .vms
-            .lock()
-            .await
-            .get(vm_id_hex)
-            .and_then(|v| v.workspace_dir.clone())
-            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} workspace missing")))?;
+        let (ws_dir, last_synced, last_local) = {
+            let vms = self.vms.lock().await;
+            let vm = vms
+                .get(vm_id_hex)
+                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} missing")))?;
+            (
+                vm.workspace_dir.clone().ok_or_else(|| {
+                    FabricError::NotFound(format!("vm {vm_id_hex} workspace missing"))
+                })?,
+                Arc::clone(&vm.last_synced_ws_root),
+                Arc::clone(&vm.last_local_ws_hash),
+            )
+        };
+        if *last_synced.lock().await == Some(manifest.root_digest) {
+            return Ok(0);
+        }
         fs::create_dir_all(&ws_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir workspace: {e}")))?;
         let mut written = 0u32;
@@ -3385,8 +3811,15 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::Transport(format!("mkdir parent: {e}")))?;
             }
             let data = self.cas_get(entry.digest).await?;
-            fs::write(&target, &data)
-                .map_err(|e| FabricError::Transport(format!("write {}: {e}", target.display())))?;
+            let unchanged = fs::read(&target)
+                .ok()
+                .is_some_and(|existing| existing == data);
+            if !unchanged {
+                fs::write(&target, &data).map_err(|e| {
+                    FabricError::Transport(format!("write {}: {e}", target.display()))
+                })?;
+                written = written.saturating_add(1);
+            }
             #[cfg(unix)]
             {
                 let _ = fs::set_permissions(
@@ -3394,9 +3827,467 @@ impl FabricDaemon {
                     std::fs::Permissions::from_mode(entry.mode & 0o777),
                 );
             }
-            written = written.saturating_add(1);
+        }
+        *last_synced.lock().await = Some(manifest.root_digest);
+        if let Ok(local_h) = compute_local_ws_hash(&ws_dir) {
+            *last_local.lock().await = Some(local_h);
         }
         Ok(written)
+    }
+
+    fn spawn_workspace_auto_sync_watcher(
+        &self,
+        vm_id_hex: String,
+        ws_dir: PathBuf,
+        ws_id: String,
+        last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
+        last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
+        shutdown: Arc<Notify>,
+    ) {
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.notified() => break,
+                    () = daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_millis(400)) => {
+                        let Ok(curr_hash) = compute_local_ws_hash(&ws_dir) else {
+                            continue;
+                        };
+                        let changed = {
+                            let mut guard = last_local_ws_hash.lock().await;
+                            if *guard == Some(curr_hash) {
+                                false
+                            } else {
+                                *guard = Some(curr_hash);
+                                true
+                            }
+                        };
+                        if !changed {
+                            continue;
+                        }
+                        let Ok(manifest) = daemon.pack_local_workspace(&vm_id_hex).await else {
+                            continue;
+                        };
+                        *last_synced_ws_root.lock().await = Some(manifest.root_digest);
+                        let siblings: Vec<String> = daemon
+                            .vms
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(id, v)| {
+                                id.as_str() != vm_id_hex
+                                    && v.workspace_dir.is_some()
+                                    && v.info.workspace_id.as_deref() == Some(ws_id.as_str())
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for sib in siblings {
+                            let _ = daemon.hydrate_local_workspace(&sib, &manifest).await;
+                        }
+                        let push_req = WorkspaceSyncPushReq {
+                            workspace_id: Some(ws_id.clone()),
+                            manifest,
+                        };
+                        if let Ok(payload) = minicbor::to_vec(&push_req) {
+                            let peers: Vec<PeerEntry> =
+                                daemon.peers.lock().await.values().cloned().collect();
+                            for peer in peers {
+                                let _ = daemon
+                                    .call_peer_addr(
+                                        &peer.connect_addr,
+                                        PeerFrameOp::WorkspaceSyncPush,
+                                        payload.clone(),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn apply_loopback_route_update(
+        &self,
+        owner_node: &str,
+        vm_id_hex: &str,
+        ports: &[u16],
+    ) {
+        let mut routes = self.loopback_routes.lock().await;
+        routes.retain(|p, r| {
+            if r.owner_node == owner_node && r.vm_id_hex == vm_id_hex {
+                ports.contains(p)
+            } else {
+                true
+            }
+        });
+        for &port in ports {
+            if port == 0 || port == 53 {
+                continue;
+            }
+            routes.entry(port).or_insert_with(|| GuestLoopbackRoute {
+                port,
+                owner_node: owner_node.to_string(),
+                vm_id_hex: vm_id_hex.to_string(),
+            });
+        }
+    }
+
+    async fn broadcast_loopback_routes(&self, vm_id_hex: &str, ports: &[u16]) {
+        let req = LoopbackRouteSyncPayload {
+            owner_node: self.identity.node_name.clone(),
+            vm_id_hex: vm_id_hex.to_string(),
+            ports: ports.to_vec(),
+        };
+        let Ok(payload) = minicbor::to_vec(&req) else {
+            return;
+        };
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        for peer in peers {
+            let _ = self
+                .call_peer_addr(
+                    &peer.connect_addr,
+                    PeerFrameOp::LoopbackRouteSync,
+                    payload.clone(),
+                )
+                .await;
+        }
+    }
+
+    async fn run_local_exec_binary(&self, req: &ExecBinaryPayload) -> FabricResult<ExecBinaryOutcome> {
+        let work_root = self.config.state_dir.join("exec-work");
+        fs::create_dir_all(&work_root)
+            .map_err(|e| FabricError::Transport(format!("create exec-work: {e}")))?;
+        let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let run_dir = work_root.join(format!("binfmt-{seq}"));
+        let _ = fs::remove_dir_all(&run_dir);
+        fs::create_dir_all(&run_dir)
+            .map_err(|e| FabricError::Transport(format!("create binfmt workdir: {e}")))?;
+
+        let mut orig_hashes: BTreeMap<String, (u32, [u8; 32])> = BTreeMap::new();
+        if let Some(ref manifest) = req.workspace_manifest {
+            for entry in &manifest.files {
+                let safe_rel = validate_safe_rel_path(&entry.rel_path)?;
+                let target = run_dir.join(safe_rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| FabricError::Transport(format!("mkdir parent: {e}")))?;
+                }
+                let data = self.cas_get(entry.digest).await?;
+                orig_hashes.insert(
+                    entry.rel_path.clone(),
+                    (entry.mode & 0o777, *blake3::hash(&data).as_bytes()),
+                );
+                fs::write(&target, &data).map_err(|e| {
+                    FabricError::Transport(format!("write {}: {e}", target.display()))
+                })?;
+                #[cfg(unix)]
+                {
+                    let _ = fs::set_permissions(
+                        &target,
+                        std::fs::Permissions::from_mode(entry.mode & 0o777),
+                    );
+                }
+            }
+        }
+
+        let bin_path = run_dir.join(".fabric-binfmt-exec");
+        fs::write(&bin_path, &req.binary_bytes)
+            .map_err(|e| FabricError::Transport(format!("write binfmt binary: {e}")))?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let eff_cwd = if let Some(ref c) = req.cwd {
+            if let Some(sub) = c.strip_prefix("/workspace/") {
+                if validate_safe_rel_path(sub).is_ok() && run_dir.join(sub).is_dir() {
+                    run_dir.join(sub)
+                } else {
+                    run_dir.clone()
+                }
+            } else {
+                run_dir.clone()
+            }
+        } else {
+            run_dir.clone()
+        };
+
+        let mut cmd = tokio::process::Command::new(&bin_path);
+        if req.argv.len() > 1 {
+            cmd.args(&req.argv[1..]);
+        }
+        cmd.current_dir(&eff_cwd)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+            )
+            .env("HOME", &self.config.state_dir)
+            .env("TMPDIR", std::env::temp_dir())
+            .env("FABRIC_REMEXEC_DEPTH", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (k, v) in &req.env {
+            if !matches!(k.as_str(), "PATH" | "HOME" | "TMPDIR" | "LD_LIBRARY_PATH" | "LD_PRELOAD") {
+                cmd.env(k, v);
+            }
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                return Err(FabricError::Transport(format!("spawn foreign binary: {e}")));
+            }
+        };
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            let input = req.stdin.clone();
+            tokio::spawn(async move {
+                if !input.is_empty() {
+                    let _ = stdin_pipe.write_all(&input).await;
+                }
+                let _ = stdin_pipe.shutdown().await;
+            });
+        }
+        let out_res = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
+        let _ = fs::remove_file(&bin_path);
+
+        let updated_workspace = if let Ok(raw_files) = collect_workspace_files(&run_dir) {
+            let mut changed = false;
+            for (rel, mode, data) in &raw_files {
+                let h = *blake3::hash(data).as_bytes();
+                if orig_hashes.get(rel).copied() != Some((*mode & 0o777, h)) {
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                let mut entries = Vec::with_capacity(raw_files.len());
+                for (rel_path, mode, data) in raw_files {
+                    if let Ok((dig, _, _)) = self.cas_put(&data).await {
+                        entries.push(WorkspaceFileEntry {
+                            rel_path,
+                            mode,
+                            digest: dig,
+                            size_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),
+                        });
+                    }
+                }
+                let root_digest = compute_workspace_root_digest(&entries);
+                Some(WorkspaceBundleManifest {
+                    workspace_id: req
+                        .workspace_manifest
+                        .as_ref()
+                        .and_then(|m| m.workspace_id.clone()),
+                    root_digest,
+                    files: entries,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = fs::remove_dir_all(&run_dir);
+        let output = out_res
+            .map_err(|_| FabricError::Transport("foreign binary execution timed out".into()))?
+            .map_err(|e| FabricError::Transport(format!("wait foreign binary: {e}")))?;
+        Ok(ExecBinaryOutcome {
+            executed_on_node: self.identity.node_name.clone(),
+            exit_code: output.status.code().unwrap_or(1),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            updated_workspace,
+        })
+    }
+
+    fn resolve_local_disk_path(
+        &self,
+        vm_name: &str,
+        init_if_missing: bool,
+    ) -> FabricResult<PathBuf> {
+        Self::validate_safe_vm_name(vm_name)?;
+        let disks_dir = self.config.state_dir.join("disks");
+        let dst = disks_dir.join(format!("{vm_name}.ext4"));
+        if dst.is_file() {
+            return Ok(dst);
+        }
+        if !init_if_missing {
+            return Err(FabricError::NotFound(format!(
+                "missing persistent disk for vm '{vm_name}' at {}",
+                dst.display()
+            )));
+        }
+        fs::create_dir_all(&disks_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir disks: {e}")))?;
+        if let Some(ref src) = self.host_caps.default_rootfs {
+            if Path::new(src).is_file() {
+                let tmp = disks_dir.join(format!("{vm_name}.ext4.tmp"));
+                fs::copy(src, &tmp).map_err(|e| {
+                    FabricError::Transport(format!("seed rootfs {src} -> {}: {e}", tmp.display()))
+                })?;
+                fs::rename(&tmp, &dst)
+                    .map_err(|e| FabricError::Transport(format!("rename {}: {e}", dst.display())))?;
+                return Ok(dst);
+            }
+        }
+        fs::File::create(&dst)
+            .map_err(|e| FabricError::Transport(format!("create {}: {e}", dst.display())))?;
+        Ok(dst)
+    }
+
+    async fn local_rootfs_block_hashes(
+        &self,
+        vm_name: &str,
+        init_if_missing: bool,
+    ) -> FabricResult<(u64, Vec<Digest32>)> {
+        let path = self.resolve_local_disk_path(vm_name, init_if_missing)?;
+        tokio::task::spawn_blocking(move || compute_file_block_hashes(&path))
+            .await
+            .map_err(|e| FabricError::Transport(format!("join block hash task: {e}")))?
+    }
+
+    fn local_rootfs_write_blocks(
+        &self,
+        vm_name: &str,
+        total_size: u64,
+        blocks: &[RootfsBlockChunk],
+    ) -> FabricResult<()> {
+        let path = self.resolve_local_disk_path(vm_name, true)?;
+        let pairs: Vec<(u64, &[u8])> = blocks.iter().map(|b| (b.index, b.data.as_slice())).collect();
+        apply_block_deltas(&path, total_size, &pairs)
+    }
+
+    fn local_rootfs_read_blocks(
+        &self,
+        vm_name: &str,
+        indices: &[u64],
+    ) -> FabricResult<(u64, Vec<RootfsBlockChunk>)> {
+        let path = self.resolve_local_disk_path(vm_name, false)?;
+        let (total, raw) = read_file_blocks(&path, indices)?;
+        let blocks = raw
+            .into_iter()
+            .map(|(index, data)| RootfsBlockChunk { index, data })
+            .collect();
+        Ok((total, blocks))
+    }
+
+    async fn sync_persistent_rootfs_delta(
+        &self,
+        vm_name: &str,
+        src_peer: Option<&PeerEntry>,
+        dst_peer: Option<&PeerEntry>,
+    ) -> FabricResult<u64> {
+        let (src_size, src_hashes) = match src_peer {
+            None => self.local_rootfs_block_hashes(vm_name, false).await?,
+            Some(p) => {
+                let payload = minicbor::to_vec(RootfsHashesReq {
+                    vm_name: vm_name.to_string(),
+                    init_if_missing: false,
+                })
+                .map_err(|e| FabricError::InvalidState(format!("encode RootfsHashesReq: {e}")))?;
+                let resp = self
+                    .call_peer_addr(&p.connect_addr, PeerFrameOp::RootfsBlockHashes, payload)
+                    .await?;
+                let parsed: RootfsHashesResp = minicbor::decode(&resp.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode RootfsHashesResp: {e}"))
+                })?;
+                (parsed.total_size, parsed.block_hashes)
+            }
+        };
+        let (dst_size, dst_hashes) = match dst_peer {
+            None => self.local_rootfs_block_hashes(vm_name, true).await?,
+            Some(p) => {
+                let payload = minicbor::to_vec(RootfsHashesReq {
+                    vm_name: vm_name.to_string(),
+                    init_if_missing: true,
+                })
+                .map_err(|e| FabricError::InvalidState(format!("encode RootfsHashesReq: {e}")))?;
+                let resp = self
+                    .call_peer_addr(&p.connect_addr, PeerFrameOp::RootfsBlockHashes, payload)
+                    .await?;
+                let parsed: RootfsHashesResp = minicbor::decode(&resp.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode RootfsHashesResp: {e}"))
+                })?;
+                (parsed.total_size, parsed.block_hashes)
+            }
+        };
+
+        let mut dirty = Vec::new();
+        for (idx, sh) in src_hashes.iter().enumerate() {
+            if dst_hashes.get(idx) != Some(sh) || dst_size != src_size && idx + 1 == src_hashes.len()
+            {
+                dirty.push(idx as u64);
+            }
+        }
+        let dirty_count = dirty.len() as u64;
+        if dirty.is_empty() && dst_size == src_size {
+            return Ok(0);
+        }
+
+        if dirty.is_empty() {
+            match dst_peer {
+                None => self.local_rootfs_write_blocks(vm_name, src_size, &[])?,
+                Some(p) => {
+                    let payload = minicbor::to_vec(RootfsWriteBlocksReq {
+                        vm_name: vm_name.to_string(),
+                        total_size: src_size,
+                        blocks: Vec::new(),
+                    })
+                    .map_err(|e| {
+                        FabricError::InvalidState(format!("encode RootfsWriteBlocksReq: {e}"))
+                    })?;
+                    let _ = self
+                        .call_peer_addr(&p.connect_addr, PeerFrameOp::RootfsWriteBlocks, payload)
+                        .await?;
+                }
+            }
+            return Ok(0);
+        }
+
+        for batch in dirty.chunks(4) {
+            let chunks = match src_peer {
+                None => self.local_rootfs_read_blocks(vm_name, batch)?.1,
+                Some(p) => {
+                    let payload = minicbor::to_vec(RootfsReadBlocksReq {
+                        vm_name: vm_name.to_string(),
+                        indices: batch.to_vec(),
+                    })
+                    .map_err(|e| {
+                        FabricError::InvalidState(format!("encode RootfsReadBlocksReq: {e}"))
+                    })?;
+                    let resp = self
+                        .call_peer_addr(&p.connect_addr, PeerFrameOp::RootfsReadBlocks, payload)
+                        .await?;
+                    let parsed: RootfsReadBlocksResp =
+                        minicbor::decode(&resp.payload).map_err(|e| {
+                            FabricError::InvalidState(format!("decode RootfsReadBlocksResp: {e}"))
+                        })?;
+                    parsed.blocks
+                }
+            };
+            match dst_peer {
+                None => self.local_rootfs_write_blocks(vm_name, src_size, &chunks)?,
+                Some(p) => {
+                    let payload = minicbor::to_vec(RootfsWriteBlocksReq {
+                        vm_name: vm_name.to_string(),
+                        total_size: src_size,
+                        blocks: chunks,
+                    })
+                    .map_err(|e| {
+                        FabricError::InvalidState(format!("encode RootfsWriteBlocksReq: {e}"))
+                    })?;
+                    let _ = self
+                        .call_peer_addr(&p.connect_addr, PeerFrameOp::RootfsWriteBlocks, payload)
+                        .await?;
+                }
+            }
+        }
+        Ok(dirty_count)
     }
 
     async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
@@ -3466,8 +4357,51 @@ impl FabricDaemon {
             }
         }
 
-        // 3. Boot new interactive VM on destination (preserving name, persistent disk policy, and workspace_id).
+        // 3. If persistent same-arch rootfs exists, stop source cleanly and delta-sync disk blocks.
         let dst_persistent = src_info.persistent.unwrap_or(false);
+        let dst_unmodified = src_info.unmodified.unwrap_or(false);
+        let dst_enable_gpu = src_info.enable_gpu.unwrap_or(false);
+        let src_peer_entry = if src_node == local_name {
+            None
+        } else {
+            self.resolve_target_peer(&src_node).await.ok()
+        };
+        let src_arch = src_peer_entry
+            .as_ref()
+            .map(|p| p.meta.arch.clone())
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+        let dst_arch = dst_peer
+            .as_ref()
+            .map(|p| p.meta.arch.clone())
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+        let mut source_stopped_early = false;
+        if dst_persistent && src_info.rootfs_image.is_some() && src_arch == dst_arch {
+            if let Some(ref vm_name) = src_info.vm_name {
+                let _ = self.vm_stop_by_location(&src_loc, &src_vm_id_hex).await;
+                source_stopped_early = true;
+                match self
+                    .sync_persistent_rootfs_delta(
+                        vm_name,
+                        src_peer_entry.as_ref(),
+                        dst_peer.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(blocks) => {
+                        eprintln!(
+                            "fabricd: synced {blocks} dirty 1 MiB rootfs block(s) for '{vm_name}' ({src_node} -> {dst_node})"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "fabricd: rootfs delta sync warning for '{vm_name}': {e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Boot new interactive VM on destination (preserving name, persistent disk policy, and workspace_id).
         let dst_rootfs = if dst_persistent || src_info.rootfs_image.is_some() {
             Some("auto".to_string())
         } else {
@@ -3489,10 +4423,12 @@ impl FabricDaemon {
                 src_info.vm_name.clone(),
                 dst_rootfs,
                 dst_persistent,
+                dst_unmodified,
+                dst_enable_gpu,
             )
             .await?;
 
-        // 4. Hydrate workspace into new VM.
+        // 5. Hydrate workspace into new VM.
         let files_migrated = match &dst_peer {
             None => self.hydrate_local_workspace(&new_info.vm_id_hex, &manifest).await?,
             Some(peer) => {
@@ -3511,8 +4447,10 @@ impl FabricDaemon {
             }
         };
 
-        // 5. Stop exact old VM on source host.
-        let _ = self.vm_stop_by_location(&src_loc, &src_vm_id_hex).await;
+        // 6. Stop exact old VM on source host if not already stopped for block-delta copy.
+        if !source_stopped_early {
+            let _ = self.vm_stop_by_location(&src_loc, &src_vm_id_hex).await;
+        }
 
         Ok(DaemonControlResp::VmMigrated {
             old_vm_id_hex: src_vm_id_hex,
@@ -3658,6 +4596,11 @@ impl FabricDaemon {
                     .filter(|s| !s.is_empty())
                     .copied()
                     .unwrap_or("unknown");
+                let mem_mib = parts
+                    .get(2)
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_else(|| self.host_caps.mem_total_bytes / (1024 * 1024));
                 let temp_c = parts
                     .get(3)
                     .filter(|s| !s.is_empty())
@@ -3691,7 +4634,7 @@ impl FabricDaemon {
                     devlease::IoctlAction::FailClosedNodeBound { .. }
                 );
                 let payload = format!(
-                    "driver={driver_ver},nvidia_nodes={},temp_c={temp_c},util={util},pointer_ioctl_fallback_vfio={},seccomp_fail_closed={seccomp_fail_closed}",
+                    "driver={driver_ver},cuda_version=12080,mem_mib={mem_mib},nvidia_nodes={},temp_c={temp_c},util={util},pointer_ioctl_fallback_vfio={},seccomp_fail_closed={seccomp_fail_closed}",
                     inv.nvidia_nodes.join("+"),
                     desc.pointer_ioctl_fallback_vfio,
                 );
@@ -4103,6 +5046,162 @@ impl FabricDaemon {
                             Err(e) => GuestFleetResp::Error {
                                 message: e.to_string(),
                             },
+                        }
+                    }
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::DnsResolve { name } => {
+                let ips = self.resolve_fabric_dns(&name).await;
+                if let Ok(b) = send_resp(GuestFleetResp::DnsResolved { ips }) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::LoopbackSync { local_ports } => {
+                let caller_vm = vm_id_hex.unwrap_or("unknown");
+                let local_name = self.identity.node_name.clone();
+                let changed = {
+                    let mut routes = self.loopback_routes.lock().await;
+                    let before: Vec<u16> = routes
+                        .iter()
+                        .filter(|(_, r)| r.owner_node == local_name && r.vm_id_hex == caller_vm)
+                        .map(|(&p, _)| p)
+                        .collect();
+                    routes.retain(|p, r| {
+                        if r.owner_node == local_name && r.vm_id_hex == caller_vm {
+                            local_ports.contains(p)
+                        } else {
+                            true
+                        }
+                    });
+                    for &port in &local_ports {
+                        if port == 0 || port == 53 {
+                            continue;
+                        }
+                        routes.entry(port).or_insert_with(|| GuestLoopbackRoute {
+                            port,
+                            owner_node: local_name.clone(),
+                            vm_id_hex: caller_vm.to_string(),
+                        });
+                    }
+                    let after: Vec<u16> = routes
+                        .iter()
+                        .filter(|(_, r)| r.owner_node == local_name && r.vm_id_hex == caller_vm)
+                        .map(|(&p, _)| p)
+                        .collect();
+                    before != after
+                };
+                if changed {
+                    let owned_ports: Vec<u16> = self
+                        .loopback_routes
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|(_, r)| r.owner_node == local_name && r.vm_id_hex == caller_vm)
+                        .map(|(&p, _)| p)
+                        .collect();
+                    self.broadcast_loopback_routes(caller_vm, &owned_ports)
+                        .await;
+                }
+                let remote_routes: Vec<GuestLoopbackRoute> = self
+                    .loopback_routes
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|r| !(r.owner_node == local_name && r.vm_id_hex == caller_vm))
+                    .cloned()
+                    .collect();
+                if let Ok(b) = send_resp(GuestFleetResp::LoopbackRoutes(remote_routes)) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetExecBinary {
+                target_arch,
+                binary_bytes,
+                argv,
+                env,
+                cwd,
+                stdin,
+                sync_workspace,
+            } => {
+                let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+                let target_peer = peers
+                    .iter()
+                    .find(|p| p.meta.os == "linux" && p.meta.arch == target_arch)
+                    .or_else(|| peers.iter().find(|p| p.meta.arch == target_arch))
+                    .cloned();
+                let use_local = target_peer.is_none()
+                    && std::env::consts::OS == "linux"
+                    && std::env::consts::ARCH == target_arch;
+                if target_peer.is_none() && !use_local {
+                    if let Ok(b) = send_resp(GuestFleetResp::Error {
+                        message: format!("no fleet peer found for arch '{target_arch}'"),
+                    }) {
+                        let _ = write_framed_bytes(&mut stream, &b).await;
+                    }
+                    return Ok(());
+                }
+                let ws_manifest = if sync_workspace {
+                    if let Some(vid) = vm_id_hex {
+                        self.pack_local_workspace(vid).await.ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let req_payload = ExecBinaryPayload {
+                    binary_bytes,
+                    argv,
+                    env,
+                    cwd,
+                    stdin,
+                    workspace_manifest: ws_manifest,
+                };
+                let outcome_res = if let Some(peer) = target_peer {
+                    match minicbor::to_vec(&req_payload) {
+                        Ok(bytes) => {
+                            match self
+                                .call_peer_addr(
+                                    &peer.connect_addr,
+                                    PeerFrameOp::ExecBinaryRemote,
+                                    bytes,
+                                )
+                                .await
+                            {
+                                Ok(reply) => minicbor::decode::<ExecBinaryOutcome>(&reply.payload)
+                                    .map_err(|e| {
+                                        FabricError::InvalidState(format!(
+                                            "decode ExecBinaryOutcome: {e}"
+                                        ))
+                                    }),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(FabricError::InvalidState(format!(
+                            "encode ExecBinaryPayload: {e}"
+                        ))),
+                    }
+                } else {
+                    self.run_local_exec_binary(&req_payload).await
+                };
+                let resp = match outcome_res {
+                    Ok(out) => {
+                        if sync_workspace {
+                            if let (Some(vid), Some(updated)) = (vm_id_hex, out.updated_workspace) {
+                                let _ = self.hydrate_local_workspace(vid, &updated).await;
+                            }
+                        }
+                        GuestFleetResp::ExecResult {
+                            executed_on_node: out.executed_on_node,
+                            exit_code: out.exit_code,
+                            stdout: out.stdout,
+                            stderr: out.stderr,
                         }
                     }
                     Err(e) => GuestFleetResp::Error {
@@ -4788,6 +5887,17 @@ impl FabricDaemon {
             let key = vm.info.vm_name.as_deref().unwrap_or(vm_id_hex);
             self.remove_persistent_vm_record(key);
         }
+        {
+            let local_name = self.identity.node_name.clone();
+            let mut routes = self.loopback_routes.lock().await;
+            let before = routes.len();
+            routes.retain(|_, r| !(r.owner_node == local_name && r.vm_id_hex == vm_id_hex));
+            let dropped = routes.len() != before;
+            drop(routes);
+            if dropped {
+                self.broadcast_loopback_routes(vm_id_hex, &[]).await;
+            }
+        }
         if let Some(notify) = vm.fleet_shutdown {
             notify.notify_waiters();
         }
@@ -5047,6 +6157,111 @@ impl FabricDaemon {
     }
 }
 
+/// Compute a fast deterministic BLAKE3 hash over all regular files in a workspace directory.
+pub fn compute_local_ws_hash(ws_dir: &Path) -> FabricResult<Digest32> {
+    let files = collect_workspace_files(ws_dir)?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"fabric/local-ws-hash/v1");
+    for (rel, mode, data) in files {
+        h.update(&(rel.len() as u64).to_le_bytes());
+        h.update(rel.as_bytes());
+        h.update(&mode.to_le_bytes());
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(blake3::hash(&data).as_bytes());
+    }
+    Ok(Digest32(*h.finalize().as_bytes()))
+}
+
+/// Compute 1 MiB BLAKE3 block hashes for a persistent ext4 rootfs image.
+pub fn compute_file_block_hashes(path: &Path) -> FabricResult<(u64, Vec<Digest32>)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)
+        .map_err(|e| FabricError::Transport(format!("open {}: {e}", path.display())))?;
+    let total_size = f
+        .metadata()
+        .map_err(|e| FabricError::Transport(format!("stat {}: {e}", path.display())))?
+        .len();
+    let mut hashes = Vec::new();
+    let mut buf = vec![0u8; ROOTFS_BLOCK_SIZE];
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = f
+                .read(&mut buf[filled..])
+                .map_err(|e| FabricError::Transport(format!("read {}: {e}", path.display())))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        hashes.push(Digest32(*blake3::hash(&buf[..filled]).as_bytes()));
+        if filled < buf.len() {
+            break;
+        }
+    }
+    Ok((total_size, hashes))
+}
+
+/// Indexed 1 MiB file blocks returned by [`read_file_blocks`] alongside the total image length.
+pub type ReadBlocksResult = (u64, Vec<(u64, Vec<u8>)>);
+
+/// Read specific 1 MiB blocks from a persistent ext4 rootfs image.
+pub fn read_file_blocks(path: &Path, indices: &[u64]) -> FabricResult<ReadBlocksResult> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path)
+        .map_err(|e| FabricError::Transport(format!("open {}: {e}", path.display())))?;
+    let total_size = f
+        .metadata()
+        .map_err(|e| FabricError::Transport(format!("stat {}: {e}", path.display())))?
+        .len();
+    let mut out = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        let offset = idx.saturating_mul(ROOTFS_BLOCK_SIZE as u64);
+        if offset >= total_size {
+            continue;
+        }
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| FabricError::Transport(format!("seek {}: {e}", path.display())))?;
+        let to_read = (total_size - offset).min(ROOTFS_BLOCK_SIZE as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        f.read_exact(&mut buf)
+            .map_err(|e| FabricError::Transport(format!("read block {idx}: {e}")))?;
+        out.push((idx, buf));
+    }
+    Ok((total_size, out))
+}
+
+/// Apply 1 MiB dirty block deltas to a persistent ext4 rootfs image and truncate/extend to `total_size`.
+pub fn apply_block_deltas(
+    path: &Path,
+    total_size: u64,
+    blocks: &[(u64, &[u8])],
+) -> FabricResult<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| FabricError::Transport(format!("open write {}: {e}", path.display())))?;
+    for &(idx, data) in blocks {
+        let offset = idx.saturating_mul(ROOTFS_BLOCK_SIZE as u64);
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| FabricError::Transport(format!("seek {}: {e}", path.display())))?;
+        f.write_all(data)
+            .map_err(|e| FabricError::Transport(format!("write block {idx}: {e}")))?;
+    }
+    f.set_len(total_size)
+        .map_err(|e| FabricError::Transport(format!("set_len {}: {e}", path.display())))?;
+    f.sync_all()
+        .map_err(|e| FabricError::Transport(format!("sync {}: {e}", path.display())))?;
+    Ok(())
+}
+
 /// Open a streaming bidirectional `ShellFrame` socket for an interactive VM shell session.
 #[cfg(unix)]
 pub async fn open_daemon_vm_shell(
@@ -5232,6 +6447,8 @@ mod tests {
             workspace_dir: Some("/tmp/ws".into()),
             workspace_id: Some("fleet-default".into()),
             enable_rosetta: false,
+            unmodified: false,
+            enable_gpu: false,
         };
         daemon_a.upsert_persistent_vm_record(rec.clone()).unwrap();
         assert_eq!(daemon_a.load_persistent_vm_records(), vec![rec]);
@@ -5264,6 +6481,8 @@ mod tests {
                     vm_name: Some("default".into()),
                     rootfs_image: Some("/tmp/default.ext4".into()),
                     persistent: Some(true),
+                    unmodified: Some(false),
+                    enable_gpu: Some(false),
                 },
                 live_ch: false,
                 vz_outcome: None,
@@ -5274,6 +6493,8 @@ mod tests {
                 workspace_dir: None,
                 ephemeral_rootfs: None,
                 interactive: false,
+                last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
+                last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
             },
         );
         match daemon_b.resolve_vm_owner("default").await.unwrap() {
@@ -5289,6 +6510,112 @@ mod tests {
             VmLocation::Remote(_) => panic!("expected local resolution on node-a"),
         }
 
+        daemon_a.shutdown();
+        daemon_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn auto_workspace_watcher_replicates_without_manual_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let daemon_a = FabricDaemon::start(DaemonConfig {
+            state_dir: tmp.path().join("na"),
+            node_name: "auto-a".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: tmp.path().join("na.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let daemon_b = FabricDaemon::start(DaemonConfig {
+            state_dir: tmp.path().join("nb"),
+            node_name: "auto-b".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: tmp.path().join("nb.sock"),
+            bootstrap_peers: vec![daemon_a.listen_addr().to_string()],
+        })
+        .await
+        .unwrap();
+        daemon_a.reconcile_peers_once().await;
+
+        let make_tracked = |id_byte: u8, owner: &str, ws: PathBuf| {
+            let id = [id_byte; 16];
+            let id_hex = hex_encode(&id);
+            let last_synced = Arc::new(AsyncMutex::new(None));
+            let last_local = Arc::new(AsyncMutex::new(compute_local_ws_hash(&ws).ok()));
+            let shutdown = Arc::new(Notify::new());
+            (
+                id_hex.clone(),
+                TrackedDaemonVm {
+                    vm_id: id,
+                    info: DaemonVmInfo {
+                        vm_id_hex: id_hex,
+                        runtime_id: RuntimeId::CORE_KVM.into(),
+                        state: "Running".into(),
+                        vcpus: 1,
+                        memory_bytes: 256 << 20,
+                        started_at_boot_ms: 1,
+                        last_snapshot_root: None,
+                        owner_node: Some(owner.into()),
+                        workspace_id: Some("shared-ws".into()),
+                        vm_name: None,
+                        rootfs_image: None,
+                        persistent: Some(false),
+                        unmodified: Some(false),
+                        enable_gpu: Some(false),
+                    },
+                    live_ch: false,
+                    vz_outcome: None,
+                    live_vz: None,
+                    vsock_socket: None,
+                    fleet_socket: None,
+                    fleet_shutdown: Some(Arc::clone(&shutdown)),
+                    workspace_dir: Some(ws),
+                    ephemeral_rootfs: None,
+                    interactive: false,
+                    last_synced_ws_root: last_synced,
+                    last_local_ws_hash: last_local,
+                },
+                shutdown,
+            )
+        };
+
+        let (id_a, vm_a, shut_a) = make_tracked(0x11, "auto-a", ws_a.clone());
+        let (id_b, vm_b, shut_b) = make_tracked(0x22, "auto-b", ws_b.clone());
+        let ls_a = Arc::clone(&vm_a.last_synced_ws_root);
+        let ll_a = Arc::clone(&vm_a.last_local_ws_hash);
+        daemon_a.vms.lock().await.insert(id_a.clone(), vm_a);
+        daemon_b.vms.lock().await.insert(id_b, vm_b);
+
+        daemon_a.spawn_workspace_auto_sync_watcher(
+            id_a,
+            ws_a.clone(),
+            "shared-ws".into(),
+            ls_a,
+            ll_a,
+            Arc::clone(&shut_a),
+        );
+
+        fs::write(ws_a.join("live-auto.txt"), b"zero-cli-replication").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut arrived = false;
+        while tokio::time::Instant::now() < deadline {
+            if fs::read_to_string(ws_b.join("live-auto.txt")).ok().as_deref()
+                == Some("zero-cli-replication")
+            {
+                arrived = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(arrived, "expected automatic replication to ws_b within 4s");
+
+        shut_a.notify_waiters();
+        shut_b.notify_waiters();
         daemon_a.shutdown();
         daemon_b.shutdown();
     }

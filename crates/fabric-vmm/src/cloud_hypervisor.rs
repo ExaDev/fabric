@@ -278,6 +278,8 @@ pub struct LiveKvmVmSpec {
     pub disks: Vec<(PathBuf, bool)>,
     pub pmem_files: Vec<PathBuf>,
     pub virtiofs_sockets: Vec<(String, PathBuf)>,
+    #[serde(default)]
+    pub net_taps: Vec<(String, String)>,
 }
 
 /// Snapshot manifest capturing 4 KB BLAKE3 CAS chunk digests over Cloud Hypervisor state files.
@@ -316,6 +318,8 @@ struct LiveChSlot {
     display_socket: Option<String>,
     child: Option<Child>,
     helper_children: Vec<Child>,
+    #[cfg(target_os = "linux")]
+    tap_names: Vec<String>,
 }
 
 impl std::fmt::Debug for LiveChSlot {
@@ -480,6 +484,14 @@ impl CloudHypervisorDriver {
                     .collect();
                 obj.insert("fs".into(), Value::Array(fs_list));
             }
+            if !spec.net_taps.is_empty() {
+                let nets: Vec<Value> = spec
+                    .net_taps
+                    .iter()
+                    .map(|(tap, mac)| json!({ "tap": tap, "mac": mac }))
+                    .collect();
+                obj.insert("net".into(), Value::Array(nets));
+            }
         }
 
         if let Err(e) = async {
@@ -604,6 +616,79 @@ impl CloudHypervisorDriver {
             return Err(FabricError::NotFound("vm_id removed while spawning virtiofsd".into()));
         }
         Ok(sock_path)
+    }
+
+    /// Create and attach a persistent-bridge TAP interface for `vm_id` if `bridge_name` exists.
+    pub async fn attach_bridge_tap(
+        &self,
+        vm_id: [u8; 16],
+        bridge_name: &str,
+    ) -> FabricResult<Option<(String, String)>> {
+        #[cfg(target_os = "linux")]
+        {
+            if !Path::new("/sys/class/net").join(bridge_name).exists() {
+                return Ok(None);
+            }
+            let digest = blake3::hash(&vm_id);
+            let db = digest.as_bytes();
+            let tap = format!("fbtap{}", crate::hex(&db[0..3]));
+            let mac = format!("02:fa:b0:{:02x}:{:02x}:{:02x}", db[3], db[4], db[5]);
+
+            let add_out = Command::new("ip")
+                .args(["tuntap", "add", "dev", &tap, "mode", "tap"])
+                .output()
+                .await
+                .map_err(|e| FabricError::Transport(format!("spawn ip tuntap add {tap}: {e}")))?;
+            if !add_out.status.success() {
+                let stderr = String::from_utf8_lossy(&add_out.stderr);
+                if !stderr.contains("File exists") && !stderr.contains("Device or resource busy") {
+                    return Err(FabricError::Transport(format!(
+                        "ip tuntap add {tap} failed: {}",
+                        stderr.trim()
+                    )));
+                }
+            }
+            let master_out = Command::new("ip")
+                .args(["link", "set", &tap, "master", bridge_name])
+                .output()
+                .await
+                .map_err(|e| FabricError::Transport(format!("spawn ip link master {tap}: {e}")))?;
+            if !master_out.status.success() {
+                let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
+                return Err(FabricError::Transport(format!(
+                    "ip link set {tap} master {bridge_name} failed: {}",
+                    String::from_utf8_lossy(&master_out.stderr).trim()
+                )));
+            }
+            let up_out = Command::new("ip")
+                .args(["link", "set", &tap, "up"])
+                .output()
+                .await
+                .map_err(|e| FabricError::Transport(format!("spawn ip link up {tap}: {e}")))?;
+            if !up_out.status.success() {
+                let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
+                return Err(FabricError::Transport(format!(
+                    "ip link set {tap} up failed: {}",
+                    String::from_utf8_lossy(&up_out.stderr).trim()
+                )));
+            }
+
+            let mut slots = self.slots.lock().await;
+            if let Some(s) = slots.get_mut(&vm_id) {
+                s.tap_names.push(tap.clone());
+                Ok(Some((tap, mac)))
+            } else {
+                let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
+                Err(FabricError::NotFound(
+                    "vm_id removed while attaching bridge TAP".into(),
+                ))
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (vm_id, bridge_name);
+            Ok(None)
+        }
     }
 
     pub async fn read_serial_log(&self, vm_id: [u8; 16]) -> FabricResult<String> {
@@ -776,6 +861,8 @@ impl VmmDriver for CloudHypervisorDriver {
             display_socket: None,
             child: None,
             helper_children: Vec::new(),
+            #[cfg(target_os = "linux")]
+            tap_names: Vec::new(),
         };
         self.slots.lock().await.insert(vm_id, slot);
         Ok(vm_id)
@@ -942,6 +1029,10 @@ impl VmmDriver for CloudHypervisorDriver {
         for mut helper in slot.helper_children {
             let _ = helper.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), helper.wait()).await;
+        }
+        #[cfg(target_os = "linux")]
+        for tap in slot.tap_names {
+            let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
         }
         let _ = fs::remove_file(&slot.api_socket);
         let _ = fs::remove_file(&slot.vsock_socket);

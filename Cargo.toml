@@ -17,6 +17,7 @@ members = [
     "crates/fabric-node",
     "crates/fabric-cli",
     "crates/fabric-macos-ffi",
+    "crates/fabric-cuda-shim",
     "crates/conformance-tests",
     "crates/xtask",
 ]

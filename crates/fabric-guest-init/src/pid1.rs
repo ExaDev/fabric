@@ -303,6 +303,7 @@ fn load_guest_modules_and_mount_workspace(workspace_tag: &str) -> bool {
         "vmw_vsock_virtio_transport_common.ko",
         "vmw_vsock_virtio_transport.ko",
         "virtiofs.ko",
+        "binfmt_misc.ko",
     ];
     for name in modules {
         let p = Path::new("/lib/modules").join(name);
@@ -346,7 +347,6 @@ fn load_guest_modules_and_mount_workspace(_workspace_tag: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result<()> {
     use rustix::mount::{MountFlags, mount, mount_bind};
-    use std::os::unix::fs::PermissionsExt;
 
     let dev_path = Path::new(dev);
     for _ in 0..60 {
@@ -417,20 +417,11 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
             .map_err(|e| io::Error::other(format!("bind /workspace: {e}")))?;
     }
 
-    // Keep /usr/local/bin/fabric-offload (and __pty-exec helper) synchronized with initrd /init.
-    let init_path = Path::new("/init");
-    if init_path.is_file() {
-        let dst_tmp = Path::new("/sysroot/usr/local/bin/fabric-offload.new");
-        let dst = Path::new("/sysroot/usr/local/bin/fabric-offload");
-        if fs::copy(init_path, dst_tmp).is_ok() {
-            let _ = fs::set_permissions(dst_tmp, fs::Permissions::from_mode(0o755));
-            let _ = fs::rename(dst_tmp, dst);
-        }
-    }
-
-    let hosts_path = Path::new("/sysroot/etc/hosts");
-    if !hosts_path.exists() {
-        let _ = fs::write(hosts_path, "127.0.0.1 localhost fabric-vm\n");
+    // Bind-mount in-RAM resolv.conf over /sysroot/etc/resolv.conf without touching the ext4 disk.
+    let ram_resolv = Path::new(crate::seams::FABRIC_RESOLV_CONF_PATH);
+    let target_resolv = Path::new("/sysroot/etc/resolv.conf");
+    if ram_resolv.is_file() && target_resolv.exists() {
+        let _ = mount_bind(ram_resolv, target_resolv);
     }
 
     rustix::process::chroot("/sysroot").map_err(|e| io::Error::other(format!("chroot: {e}")))?;
@@ -449,6 +440,60 @@ fn switch_to_persistent_rootfs(dev: &str, _workspace_mounted: bool) -> io::Resul
     ))
 }
 
+#[cfg(target_os = "linux")]
+fn stage_in_ram_fabric_seams() {
+    use rustix::mount::{MountFlags, mount};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = fs::create_dir_all("/sys/fs/cgroup");
+    let _ = mount("cgroup2", "/sys/fs/cgroup", "cgroup2", MountFlags::empty(), None);
+
+    let _ = fs::create_dir_all(crate::seams::FABRIC_BIN_DIR);
+    let _ = fs::create_dir_all(crate::seams::FABRIC_LIB_DIR);
+    let _ = fs::create_dir_all(crate::seams::FABRIC_GPU_SYSFS_DIR);
+
+    let init_path = Path::new("/init");
+    let stub_path = Path::new(crate::seams::FABRIC_STUB_EXEC_PATH);
+    if init_path.is_file() && fs::copy(init_path, stub_path).is_ok() {
+        let _ = fs::set_permissions(stub_path, fs::Permissions::from_mode(0o755));
+    }
+    for tool in ["fabric-offload", "fabric-ctl", "nvidia-smi", "stub-exec"] {
+        let link_path = Path::new(crate::seams::FABRIC_BIN_DIR).join(tool);
+        let _ = fs::remove_file(&link_path);
+        let _ = std::os::unix::fs::symlink(stub_path, &link_path);
+    }
+
+    let shim_src = Path::new("/lib/fabric/libcuda.so.1");
+    let shim_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("libcuda.so.1");
+    if shim_src.is_file() && fs::copy(shim_src, &shim_dst).is_ok() {
+        let _ = fs::set_permissions(&shim_dst, fs::Permissions::from_mode(0o755));
+    }
+
+    let _ = fs::write(
+        crate::seams::FABRIC_RESOLV_CONF_PATH,
+        "nameserver 127.0.0.53\noptions edns0\n",
+    );
+    let _ = fs::create_dir_all("/etc");
+    let _ = fs::write("/etc/resolv.conf", "nameserver 127.0.0.53\noptions edns0\n");
+}
+
+#[cfg(target_os = "linux")]
+fn configure_guest_virtio_net() {
+    let _ = std::process::Command::new("/bin/busybox")
+        .args(["ifconfig", "lo", "127.0.0.1", "netmask", "255.0.0.0", "up"])
+        .status();
+    if Path::new("/sys/class/net/eth0").exists() {
+        let _ = std::process::Command::new("/bin/busybox")
+            .args(["ifconfig", "eth0", "up"])
+            .status();
+        let _ = std::process::Command::new("/bin/busybox")
+            .args([
+                "udhcpc", "-f", "-q", "-n", "-t", "6", "-T", "1", "-i", "eth0", "-s", "/init",
+            ])
+            .status();
+    }
+}
+
 /// Run the guest init lifecycle: early mounts when PID 1, `pressure.sock` listener, readiness banner.
 pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     let pid = std::process::id();
@@ -465,7 +510,13 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     apply_oom_protection(&policy);
 
     let workspace_mounted = if flags.daemon_mode && (is_pid1 || force_pid1) {
-        load_guest_modules_and_mount_workspace(&flags.workspace_tag)
+        let ws = load_guest_modules_and_mount_workspace(&flags.workspace_tag);
+        #[cfg(target_os = "linux")]
+        {
+            stage_in_ram_fabric_seams();
+            configure_guest_virtio_net();
+        }
+        ws
     } else {
         false
     };
@@ -473,6 +524,13 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     if flags.daemon_mode && (is_pid1 || force_pid1) {
         if let Some(ref dev) = flags.rootfs_dev {
             switch_to_persistent_rootfs(dev, workspace_mounted)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::seams::register_foreign_binfmt_misc();
+            crate::seams::spawn_guest_dns_proxy();
+            crate::seams::spawn_loopback_mesh_thread();
+            crate::seams::spawn_gpu_sysfs_discovery();
         }
     }
 

@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod pid1;
+pub mod seams;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FabricId, derive_entity_id, derive_wg_vip};

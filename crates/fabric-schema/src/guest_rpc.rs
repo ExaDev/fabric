@@ -125,7 +125,19 @@ pub struct GuestPeerSummary {
     pub gpus: Vec<String>,
 }
 
-/// Request sent from inside a guest VM (`fabric-offload`) to host `fabricd` port `5001`.
+/// Transparent loopback listener advertised across cluster peers (`sockbridge`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestLoopbackRoute {
+    #[n(0)]
+    pub port: u16,
+    #[n(1)]
+    pub owner_node: String,
+    #[n(2)]
+    pub vm_id_hex: String,
+}
+
+/// Request sent from inside a guest VM (`fabric-offload` / in-RAM seams) to host `fabricd` port `5001`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub enum GuestFleetReq {
     #[n(0)]
@@ -164,9 +176,36 @@ pub enum GuestFleetReq {
         #[n(2)]
         op: String,
     },
+    #[n(5)]
+    DnsResolve {
+        #[n(0)]
+        name: String,
+    },
+    #[n(6)]
+    LoopbackSync {
+        #[n(0)]
+        local_ports: Vec<u16>,
+    },
+    #[n(7)]
+    FleetExecBinary {
+        #[n(0)]
+        target_arch: String,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        binary_bytes: Vec<u8>,
+        #[n(2)]
+        argv: Vec<String>,
+        #[n(3)]
+        env: Vec<(String, String)>,
+        #[n(4)]
+        cwd: Option<String>,
+        #[cbor(n(5), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+        #[n(6)]
+        sync_workspace: bool,
+    },
 }
 
-/// Response sent from host `fabricd` port `5001` back to guest `fabric-offload`.
+/// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub enum GuestFleetResp {
     #[n(0)]
@@ -207,6 +246,13 @@ pub enum GuestFleetResp {
         #[n(0)]
         message: String,
     },
+    #[n(6)]
+    DnsResolved {
+        #[n(0)]
+        ips: Vec<[u8; 4]>,
+    },
+    #[n(7)]
+    LoopbackRoutes(#[n(0)] Vec<GuestLoopbackRoute>),
 }
 
 /// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).

@@ -8,6 +8,7 @@ pub mod bundle;
 pub mod daemon;
 pub mod hw_identity;
 pub mod macos_pkg;
+pub mod net;
 pub mod packaging;
 pub mod plugin_supervisor;
 pub mod roaming;

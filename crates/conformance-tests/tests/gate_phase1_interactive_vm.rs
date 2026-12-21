@@ -253,6 +253,8 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             vm_name: None,
             rootfs_image: None,
             persistent: Some(false),
+            unmodified: Some(false),
+            enable_gpu: Some(false),
         },
     )
     .await

@@ -277,6 +277,8 @@ async fn gate_phase3_live_guest_offload_e2e() {
             vm_name: None,
             rootfs_image: None,
             persistent: Some(false),
+            unmodified: Some(false),
+            enable_gpu: Some(false),
         },
     )
     .await

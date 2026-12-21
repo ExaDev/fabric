@@ -13,7 +13,9 @@ use fabric_schema::guest_rpc::{
     ShellFrame,
 };
 
-pub const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const DEFAULT_GUEST_PATH: &str =
+    "/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const DEFAULT_GUEST_LD_LIBRARY_PATH: &str = "/run/fabric/lib";
 
 /// Bidirectional byte stream that can be split via OS handle duplication for concurrent I/O.
 pub trait DuplexStream: Read + Write + Send + 'static {
@@ -133,6 +135,7 @@ fn execute_oneshot(
     cmd.args(args)
         .env_clear()
         .env("PATH", DEFAULT_GUEST_PATH)
+        .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
         .env("HOME", "/root")
         .env("TERM", "xterm-256color")
         .current_dir(cwd.unwrap_or_else(|| default_cwd(workspace_mounted)))
@@ -256,7 +259,7 @@ fn pty_helper_binary() -> std::path::PathBuf {
             return std::path::PathBuf::from(p);
         }
     }
-    for cand in ["/usr/local/bin/fabric-offload", "/init"] {
+    for cand in ["/run/fabric/stub-exec", "/usr/local/bin/fabric-offload", "/init"] {
         let p = Path::new(cand);
         if p.is_file() {
             return p.to_path_buf();
@@ -353,6 +356,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
         .args(args)
         .env_clear()
         .env("PATH", DEFAULT_GUEST_PATH)
+        .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
         .env("HOME", "/root")
         .env("USER", "root")
         .env("SHELL", prog)
@@ -490,6 +494,7 @@ fn serve_shell_session<S: DuplexStream>(
         .args(args)
         .env_clear()
         .env("PATH", DEFAULT_GUEST_PATH)
+        .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
         .env("HOME", "/root")
         .env("TERM", "xterm-256color")
         .current_dir(cwd.unwrap_or_else(|| default_cwd(workspace_mounted)))
@@ -854,6 +859,18 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
             0
         }
         Ok(GuestFleetResp::StreamReady) => 0,
+        Ok(GuestFleetResp::DnsResolved { ips }) => {
+            for ip in ips {
+                println!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+            }
+            0
+        }
+        Ok(GuestFleetResp::LoopbackRoutes(routes)) => {
+            for r in routes {
+                println!("{}\t{}\t{}", r.port, r.owner_node, r.vm_id_hex);
+            }
+            0
+        }
         Ok(GuestFleetResp::Error { message }) => {
             eprintln!("fabric-offload error: {message}");
             1

@@ -19,6 +19,10 @@ pub struct VzVmConfig {
     pub enable_vsock: bool,
     pub enable_nested_virt: bool,
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub enable_net: bool,
+    #[serde(default)]
+    pub enable_gpu: bool,
 }
 
 /// Structured live execution report produced by `AppleVirtualizationDriver`.
@@ -229,14 +233,16 @@ fn boot_macos_vz(
         VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration,
         VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
         VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration,
-        VZLinuxBootLoader, VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare,
-        VZPlatformConfiguration, VZSerialPortAttachment, VZSerialPortConfiguration,
-        VZSharedDirectory, VZSingleDirectoryShare, VZSocketDeviceConfiguration,
-        VZStorageDeviceAttachment, VZStorageDeviceConfiguration,
+        VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
+        VZLinuxRosettaDirectoryShare, VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment,
+        VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortAttachment,
+        VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
+        VZSocketDeviceConfiguration, VZStorageDeviceAttachment, VZStorageDeviceConfiguration,
         VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
         VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
-        VZVirtioSocketDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
-        VZVirtualMachineState,
+        VZVirtioGraphicsDeviceConfiguration, VZVirtioGraphicsScanoutConfiguration,
+        VZVirtioNetworkDeviceConfiguration, VZVirtioSocketDeviceConfiguration, VZVirtualMachine,
+        VZVirtualMachineConfiguration, VZVirtualMachineState,
     };
 
     if !self_is_supported_check() {
@@ -349,6 +355,34 @@ fn boot_macos_vz(
                         Retained::into_super(vsock);
                     let vsock_arr = NSArray::from_retained_slice(&[vsock_super]);
                     vm_cfg.setSocketDevices(&vsock_arr);
+                }
+
+                if cfg.enable_net {
+                    let net_dev = VZVirtioNetworkDeviceConfiguration::new();
+                    let nat_attach = VZNATNetworkDeviceAttachment::new();
+                    let attach_super: Retained<VZNetworkDeviceAttachment> =
+                        Retained::into_super(nat_attach);
+                    net_dev.setAttachment(Some(&attach_super));
+                    let net_super: Retained<VZNetworkDeviceConfiguration> =
+                        Retained::into_super(net_dev);
+                    let net_arr = NSArray::from_retained_slice(&[net_super]);
+                    vm_cfg.setNetworkDevices(&net_arr);
+                }
+
+                if cfg.enable_gpu {
+                    let gfx_dev = VZVirtioGraphicsDeviceConfiguration::new();
+                    let scanout = VZVirtioGraphicsScanoutConfiguration::
+                        initWithWidthInPixels_heightInPixels(
+                            VZVirtioGraphicsScanoutConfiguration::alloc(),
+                            1280,
+                            720,
+                        );
+                    let scanout_arr = NSArray::from_retained_slice(&[scanout]);
+                    gfx_dev.setScanouts(&scanout_arr);
+                    let gfx_super: Retained<VZGraphicsDeviceConfiguration> =
+                        Retained::into_super(gfx_dev);
+                    let gfx_arr = NSArray::from_retained_slice(&[gfx_super]);
+                    vm_cfg.setGraphicsDevices(&gfx_arr);
                 }
 
                 let mut dir_devs: Vec<Retained<VZDirectorySharingDeviceConfiguration>> = Vec::new();
@@ -624,13 +658,15 @@ fn start_live_macos_vz(
         VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration,
         VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
         VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration,
-        VZLinuxBootLoader, VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare,
-        VZPlatformConfiguration, VZSerialPortAttachment, VZSerialPortConfiguration,
-        VZSharedDirectory, VZSingleDirectoryShare, VZSocketDeviceConfiguration,
-        VZStorageDeviceAttachment, VZStorageDeviceConfiguration,
+        VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
+        VZLinuxRosettaDirectoryShare, VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment,
+        VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortAttachment,
+        VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
+        VZSocketDeviceConfiguration, VZStorageDeviceAttachment, VZStorageDeviceConfiguration,
         VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
         VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
-        VZVirtioSocketConnection, VZVirtioSocketDevice,
+        VZVirtioGraphicsDeviceConfiguration, VZVirtioGraphicsScanoutConfiguration,
+        VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
         VZVirtioSocketDeviceConfiguration, VZVirtioSocketListener,
         VZVirtioSocketListenerDelegate, VZVirtualMachine, VZVirtualMachineConfiguration,
         VZVirtualMachineState,
@@ -789,11 +825,41 @@ fn start_live_macos_vz(
                 let entropy_arr = NSArray::from_retained_slice(&[entropy_super]);
                 vm_cfg.setEntropyDevices(&entropy_arr);
 
-                let vsock_cfg = VZVirtioSocketDeviceConfiguration::new();
-                let vsock_super: Retained<VZSocketDeviceConfiguration> =
-                    Retained::into_super(vsock_cfg);
-                let vsock_arr = NSArray::from_retained_slice(&[vsock_super]);
-                vm_cfg.setSocketDevices(&vsock_arr);
+                if cfg_owned.enable_vsock {
+                    let vsock_cfg = VZVirtioSocketDeviceConfiguration::new();
+                    let vsock_super: Retained<VZSocketDeviceConfiguration> =
+                        Retained::into_super(vsock_cfg);
+                    let vsock_arr = NSArray::from_retained_slice(&[vsock_super]);
+                    vm_cfg.setSocketDevices(&vsock_arr);
+                }
+
+                if cfg_owned.enable_net {
+                    let net_dev = VZVirtioNetworkDeviceConfiguration::new();
+                    let nat_attach = VZNATNetworkDeviceAttachment::new();
+                    let attach_super: Retained<VZNetworkDeviceAttachment> =
+                        Retained::into_super(nat_attach);
+                    net_dev.setAttachment(Some(&attach_super));
+                    let net_super: Retained<VZNetworkDeviceConfiguration> =
+                        Retained::into_super(net_dev);
+                    let net_arr = NSArray::from_retained_slice(&[net_super]);
+                    vm_cfg.setNetworkDevices(&net_arr);
+                }
+
+                if cfg_owned.enable_gpu {
+                    let gfx_dev = VZVirtioGraphicsDeviceConfiguration::new();
+                    let scanout = VZVirtioGraphicsScanoutConfiguration::
+                        initWithWidthInPixels_heightInPixels(
+                            VZVirtioGraphicsScanoutConfiguration::alloc(),
+                            1280,
+                            720,
+                        );
+                    let scanout_arr = NSArray::from_retained_slice(&[scanout]);
+                    gfx_dev.setScanouts(&scanout_arr);
+                    let gfx_super: Retained<VZGraphicsDeviceConfiguration> =
+                        Retained::into_super(gfx_dev);
+                    let gfx_arr = NSArray::from_retained_slice(&[gfx_super]);
+                    vm_cfg.setGraphicsDevices(&gfx_arr);
+                }
 
                 let mut dir_devs: Vec<Retained<VZDirectorySharingDeviceConfiguration>> = Vec::new();
                 for (tag, host_dir, read_only) in &cfg_owned.virtiofs_shares {
@@ -881,47 +947,52 @@ fn start_live_macos_vz(
                     vm_start.0.startWithCompletionHandler(blk);
                 })?;
 
-                // Retrieve VZVirtioSocketDevice on the VM queue.
-                let vm_dev = Arc::clone(&vm);
-                let (dev_tx, dev_rx) = mpsc::sync_channel::<Option<SendSyncSocketDevice>>(1);
-                queue.exec_sync(|| {
-                    let arr = vm_dev.0.socketDevices();
-                    let found = arr.firstObject().and_then(|d| {
-                        Retained::downcast::<VZVirtioSocketDevice>(d).ok()
-                    });
-                    let _ = dev_tx.send(found.map(SendSyncSocketDevice));
-                });
-                let sock_dev = Arc::new(
-                    dev_rx
-                        .recv()
-                        .ok()
-                        .flatten()
-                        .ok_or_else(|| "VZVirtioSocketDevice missing after VM start".to_string())?,
-                );
-
-                // Register guest->host port listeners on VZVirtioSocketDevice.
                 let mut retained_listeners: Vec<(
                     Retained<VZVirtioSocketListener>,
                     Retained<FabricVzVsockListenerDelegate>,
                 )> = Vec::new();
-                for &port in &g2h_ports {
-                    let target_unix =
-                        PathBuf::from(format!("{}_{}", vsock_sock_owned.display(), port));
-                    let delegate_alloc = FabricVzVsockListenerDelegate::alloc()
-                        .set_ivars(ListenerIvars { target_unix });
-                    let delegate: Retained<FabricVzVsockListenerDelegate> =
-                        msg_send![super(delegate_alloc), init];
-                    let listener = VZVirtioSocketListener::new();
-                    let proto = ProtocolObject::from_ref(&*delegate);
-                    listener.setDelegate(Some(proto));
-                    let dev_reg = Arc::clone(&sock_dev);
-                    let listener_ptr = Retained::as_ptr(&listener) as usize;
+                let sock_dev: Option<Arc<SendSyncSocketDevice>> = if cfg_owned.enable_vsock {
+                    // Retrieve VZVirtioSocketDevice on the VM queue.
+                    let vm_dev = Arc::clone(&vm);
+                    let (dev_tx, dev_rx) = mpsc::sync_channel::<Option<SendSyncSocketDevice>>(1);
                     queue.exec_sync(|| {
-                        let lref = &*(listener_ptr as *const VZVirtioSocketListener);
-                        dev_reg.0.setSocketListener_forPort(lref, port);
+                        let arr = vm_dev.0.socketDevices();
+                        let found = arr.firstObject().and_then(|d| {
+                            Retained::downcast::<VZVirtioSocketDevice>(d).ok()
+                        });
+                        let _ = dev_tx.send(found.map(SendSyncSocketDevice));
                     });
-                    retained_listeners.push((listener, delegate));
-                }
+                    let dev = Arc::new(
+                        dev_rx
+                            .recv()
+                            .ok()
+                            .flatten()
+                            .ok_or_else(|| "VZVirtioSocketDevice missing after VM start".to_string())?,
+                    );
+
+                    // Register guest->host port listeners on VZVirtioSocketDevice.
+                    for &port in &g2h_ports {
+                        let target_unix =
+                            PathBuf::from(format!("{}_{}", vsock_sock_owned.display(), port));
+                        let delegate_alloc = FabricVzVsockListenerDelegate::alloc()
+                            .set_ivars(ListenerIvars { target_unix });
+                        let delegate: Retained<FabricVzVsockListenerDelegate> =
+                            msg_send![super(delegate_alloc), init];
+                        let listener = VZVirtioSocketListener::new();
+                        let proto = ProtocolObject::from_ref(&*delegate);
+                        listener.setDelegate(Some(proto));
+                        let dev_reg = Arc::clone(&dev);
+                        let listener_ptr = Retained::as_ptr(&listener) as usize;
+                        queue.exec_sync(|| {
+                            let lref = &*(listener_ptr as *const VZVirtioSocketListener);
+                            dev_reg.0.setSocketListener_forPort(lref, port);
+                        });
+                        retained_listeners.push((listener, delegate));
+                    }
+                    Some(dev)
+                } else {
+                    None
+                };
 
                 running_thr.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(()));
@@ -931,89 +1002,94 @@ fn start_live_macos_vz(
                     if stop_rx.try_recv().is_ok() {
                         break;
                     }
-                    match host_listener.accept() {
-                        Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let dev_conn = Arc::clone(&sock_dev);
-                            let q_conn = queue.clone();
-                            std::thread::spawn(move || {
-                                let mut reader = BufReader::new(match stream.try_clone() {
-                                    Ok(s) => s,
-                                    Err(_) => return,
-                                });
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).is_err() {
-                                    return;
-                                }
-                                let Some(port_str) = line.trim().strip_prefix("CONNECT ") else {
-                                    return;
-                                };
-                                let Ok(port) = port_str.trim().parse::<u32>() else {
-                                    return;
-                                };
-                                let (c_tx, c_rx) =
-                                    mpsc::sync_channel::<Result<SendSyncSocketConn, String>>(1);
-                                q_conn.exec_async(move || {
-                                    let blk = block2::RcBlock::new(
-                                        move |conn: *mut VZVirtioSocketConnection,
-                                              err: *mut objc2_foundation::NSError| {
-                                            if !err.is_null() {
-                                                let _ = c_tx.send(Err(nserror_string(&*err)));
-                                            } else if let Some(ret) = Retained::retain(conn) {
-                                                let _ = c_tx.send(Ok(SendSyncSocketConn(ret)));
-                                            } else {
-                                                let _ = c_tx.send(Err("null vsock conn".into()));
+                    if let Some(ref sock_dev_ref) = sock_dev {
+                        match host_listener.accept() {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                let dev_conn = Arc::clone(sock_dev_ref);
+                                let q_conn = queue.clone();
+                                std::thread::spawn(move || {
+                                    let mut reader = BufReader::new(match stream.try_clone() {
+                                        Ok(s) => s,
+                                        Err(_) => return,
+                                    });
+                                    let mut line = String::new();
+                                    if reader.read_line(&mut line).is_err() {
+                                        return;
+                                    }
+                                    let Some(port_str) = line.trim().strip_prefix("CONNECT ") else {
+                                        return;
+                                    };
+                                    let Ok(port) = port_str.trim().parse::<u32>() else {
+                                        return;
+                                    };
+                                    let (c_tx, c_rx) =
+                                        mpsc::sync_channel::<Result<SendSyncSocketConn, String>>(1);
+                                    q_conn.exec_async(move || {
+                                        let blk = block2::RcBlock::new(
+                                            move |conn: *mut VZVirtioSocketConnection,
+                                                  err: *mut objc2_foundation::NSError| {
+                                                if !err.is_null() {
+                                                    let _ = c_tx.send(Err(nserror_string(&*err)));
+                                                } else if let Some(ret) = Retained::retain(conn) {
+                                                    let _ = c_tx.send(Ok(SendSyncSocketConn(ret)));
+                                                } else {
+                                                    let _ = c_tx.send(Err("null vsock conn".into()));
+                                                }
+                                            },
+                                        );
+                                        dev_conn.0.connectToPort_completionHandler(port, &blk);
+                                    });
+                                    let mut client = stream;
+                                    match c_rx.recv_timeout(Duration::from_secs(5)) {
+                                        Ok(Ok(vz_conn)) => {
+                                            if client.write_all(b"OK 0\n").is_err()
+                                                || client.flush().is_err()
+                                            {
+                                                return;
                                             }
-                                        },
-                                    );
-                                    dev_conn.0.connectToPort_completionHandler(port, &blk);
-                                });
-                                let mut client = stream;
-                                match c_rx.recv_timeout(Duration::from_secs(5)) {
-                                    Ok(Ok(vz_conn)) => {
-                                        if client.write_all(b"OK 0\n").is_err()
-                                            || client.flush().is_err()
-                                        {
-                                            return;
+                                            bridge_vz_conn_to_unix(vz_conn, client);
                                         }
-                                        bridge_vz_conn_to_unix(vz_conn, client);
+                                        Ok(Err(e)) => {
+                                            let _ = client.write_all(format!("ERR {e}\n").as_bytes());
+                                        }
+                                        Err(_) => {
+                                            let _ = client.write_all(b"ERR timeout\n");
+                                        }
                                     }
-                                    Ok(Err(e)) => {
-                                        let _ = client.write_all(format!("ERR {e}\n").as_bytes());
-                                    }
-                                    Err(_) => {
-                                        let _ = client.write_all(b"ERR timeout\n");
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            let vm_poll = Arc::clone(&vm);
-                            let (st_tx, st_rx) = mpsc::sync_channel::<isize>(1);
-                            queue.exec_sync(|| {
-                                let _ = st_tx.send(vm_poll.0.state().0);
-                            });
-                            if let Ok(st) = st_rx.recv() {
-                                if st == VZVirtualMachineState::Stopped.0
-                                    || st == VZVirtualMachineState::Error.0
-                                {
-                                    break;
-                                }
+                                });
+                                continue;
                             }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(20));
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => {
+                                std::thread::sleep(Duration::from_millis(20));
+                                continue;
+                            }
                         }
                     }
+                    let vm_poll = Arc::clone(&vm);
+                    let (st_tx, st_rx) = mpsc::sync_channel::<isize>(1);
+                    queue.exec_sync(|| {
+                        let _ = st_tx.send(vm_poll.0.state().0);
+                    });
+                    if let Ok(st) = st_rx.recv() {
+                        if st == VZVirtualMachineState::Stopped.0
+                            || st == VZVirtualMachineState::Error.0
+                        {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
 
                 running_thr.store(false, Ordering::Release);
-                for &port in &g2h_ports {
-                    let dev_rm = Arc::clone(&sock_dev);
-                    queue.exec_sync(|| {
-                        dev_rm.0.removeSocketListenerForPort(port);
-                    });
+                if let Some(ref sock_dev_ref) = sock_dev {
+                    for &port in &g2h_ports {
+                        let dev_rm = Arc::clone(sock_dev_ref);
+                        queue.exec_sync(|| {
+                            dev_rm.0.removeSocketListenerForPort(port);
+                        });
+                    }
                 }
                 let vm_stop = Arc::clone(&vm);
                 let _ = run_vz_completion(&queue, move |blk| {

@@ -31,6 +31,9 @@ zeroize.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = "0.6"
+
 [[bin]]
 name = "fabricd"
 path = "src/bin/fabricd.rs"
