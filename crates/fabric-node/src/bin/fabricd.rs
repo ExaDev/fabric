@@ -24,6 +24,10 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:9471")]
     listen: SocketAddr,
 
+    /// Optional public host:port address advertised in PeerHello/PeerList (e.g. tailnet DNS).
+    #[arg(long)]
+    advertise: Option<String>,
+
     /// Control Unix domain socket path (default: <state-dir>/fabricd.sock).
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -80,7 +84,7 @@ async fn main() -> ExitCode {
         bootstrap_peers: args.peers,
     };
 
-    let daemon = match FabricDaemon::start(cfg).await {
+    let daemon = match FabricDaemon::start_with_advertise(cfg, args.advertise).await {
         Ok(d) => d,
         Err(e) => {
             eprintln!("fabricd startup failed: {e}");

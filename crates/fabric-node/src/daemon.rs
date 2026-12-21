@@ -864,6 +864,7 @@ pub struct FabricDaemon {
     adopt: Arc<FabricAdoptBridge>,
     req_seq: Arc<AtomicU64>,
     listen_addr: SocketAddr,
+    advertise_addr: String,
     shutdown_notify: Arc<Notify>,
 }
 
@@ -881,6 +882,14 @@ impl std::fmt::Debug for FabricDaemon {
 impl FabricDaemon {
     /// Start `FabricDaemon`, bind TCP + Unix sockets, join bootstrap peers, and spawn accept loops.
     pub async fn start(config: DaemonConfig) -> FabricResult<Self> {
+        Self::start_with_advertise(config, std::env::var("FABRIC_ADVERTISE_ADDR").ok()).await
+    }
+
+    /// Start `FabricDaemon` advertising an explicit public `host:port` peer address in `PeerHello`/`PeerList`.
+    pub async fn start_with_advertise(
+        config: DaemonConfig,
+        advertise_addr: Option<String>,
+    ) -> FabricResult<Self> {
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
@@ -942,6 +951,9 @@ impl FabricDaemon {
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
             listen_addr: bound_addr,
+            advertise_addr: advertise_addr
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| bound_addr.to_string()),
             shutdown_notify: Arc::new(Notify::new()),
         };
 
@@ -1039,14 +1051,22 @@ impl FabricDaemon {
                 if candidate.host_id == self.identity.host_id {
                     continue;
                 }
-                let Ok(parsed) = candidate.listen_addr.parse::<SocketAddr>() else {
-                    continue;
-                };
-                if parsed.ip().is_unspecified()
-                    || (!local_ip_is_loopback && parsed.ip().is_loopback())
-                    || parsed == self.listen_addr
+                if candidate.listen_addr.is_empty()
+                    || !candidate.listen_addr.contains(':')
+                    || candidate.listen_addr == self.advertise_addr
+                    || candidate.listen_addr == self.listen_addr.to_string()
+                    || candidate.listen_addr.starts_with("0.0.0.0:")
+                    || candidate.listen_addr.starts_with("[::]:")
                 {
                     continue;
+                }
+                if let Ok(parsed) = candidate.listen_addr.parse::<SocketAddr>() {
+                    if parsed.ip().is_unspecified()
+                        || (!local_ip_is_loopback && parsed.ip().is_loopback())
+                        || parsed == self.listen_addr
+                    {
+                        continue;
+                    }
                 }
                 let already = self.peers.lock().await.contains_key(&candidate.host_id);
                 if !already {
@@ -1076,7 +1096,7 @@ impl FabricDaemon {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             clock_source: ClockSourceKind::host_default(),
-            listen_addr: self.listen_addr.to_string(),
+            listen_addr: self.advertise_addr.clone(),
             runtimes: Some(self.host_caps.runtimes.clone()),
             gpus: Some(self.host_caps.gpus.clone()),
             default_kernel: self.host_caps.default_kernel.clone(),
@@ -1121,7 +1141,7 @@ impl FabricDaemon {
             fsync_epoch: self.cas.latest_fsync_epoch().await,
             hardware_backend: self.identity.backend,
             hardware_backed: self.identity.hardware_backed,
-            listen_addr: self.listen_addr.to_string(),
+            listen_addr: self.advertise_addr.clone(),
             socket_path: self.config.socket_path.display().to_string(),
             peers,
         }
@@ -1421,8 +1441,11 @@ impl FabricDaemon {
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<PeerFrameEnvelope> {
-        let mut stream = TcpStream::connect(addr)
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
             .await
+            .map_err(|_| {
+                FabricError::Transport(format!("connect peer {addr}: timed out after 5s"))
+            })?
             .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
         let _ = stream.set_nodelay(true);
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
@@ -3727,11 +3750,24 @@ impl FabricDaemon {
                         let _ = sw.shutdown().await;
                         let _ = t1.await;
                     } else {
-                        let target = match TcpStream::connect(&addr).await {
-                            Ok(t) => t,
-                            Err(e) => {
+                        let target = match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            TcpStream::connect(&addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(t)) => t,
+                            Ok(Err(e)) => {
                                 if let Ok(b) = send_resp(GuestFleetResp::Error {
                                     message: format!("connect {addr}: {e}"),
+                                }) {
+                                    let _ = write_framed_bytes(&mut stream, &b).await;
+                                }
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                    message: format!("connect {addr}: timed out after 5s"),
                                 }) {
                                     let _ = write_framed_bytes(&mut stream, &b).await;
                                 }
@@ -3764,11 +3800,27 @@ impl FabricDaemon {
                             return Ok(());
                         }
                     };
-                    let mut peer_tcp = match TcpStream::connect(&target_peer.connect_addr).await {
-                        Ok(t) => t,
-                        Err(e) => {
+                    let mut peer_tcp = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        TcpStream::connect(&target_peer.connect_addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => {
                             if let Ok(b) = send_resp(GuestFleetResp::Error {
                                 message: format!("connect peer {}: {e}", target_peer.connect_addr),
+                            }) {
+                                let _ = write_framed_bytes(&mut stream, &b).await;
+                            }
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            if let Ok(b) = send_resp(GuestFleetResp::Error {
+                                message: format!(
+                                    "connect peer {}: timed out after 5s",
+                                    target_peer.connect_addr
+                                ),
                             }) {
                                 let _ = write_framed_bytes(&mut stream, &b).await;
                             }
@@ -3920,14 +3972,31 @@ impl FabricDaemon {
             let _ = pw.shutdown().await;
             let _ = t1.await;
         } else {
-            let target = match TcpStream::connect(&req.addr).await {
-                Ok(t) => t,
-                Err(e) => {
+            let target = match tokio::time::timeout(
+                Duration::from_secs(5),
+                TcpStream::connect(&req.addr),
+            )
+            .await
+            {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => {
                     let err = sign_peer_frame(
                         &self.identity,
                         env.request_id,
                         PeerFrameOp::Error,
                         format!("connect {}: {e}", req.addr).into_bytes(),
+                    );
+                    if let Ok(b) = minicbor::to_vec(&err) {
+                        let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    let err = sign_peer_frame(
+                        &self.identity,
+                        env.request_id,
+                        PeerFrameOp::Error,
+                        format!("connect {}: timed out after 5s", req.addr).into_bytes(),
                     );
                     if let Ok(b) = minicbor::to_vec(&err) {
                         let _ = write_framed_bytes(&mut peer_stream, &b).await;
@@ -4082,11 +4151,28 @@ impl FabricDaemon {
             }
         };
         if let VmLocation::Remote(route) = loc {
-            let mut peer_tcp = match TcpStream::connect(&route.connect_addr).await {
-                Ok(s) => s,
-                Err(e) => {
+            let mut peer_tcp = match tokio::time::timeout(
+                Duration::from_secs(5),
+                TcpStream::connect(&route.connect_addr),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     let err = DaemonControlResp::Error {
                         message: format!("connect peer {}: {e}", route.connect_addr),
+                    };
+                    if let Ok(b) = minicbor::to_vec(&err) {
+                        let _ = write_framed_bytes(&mut client, &b).await;
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    let err = DaemonControlResp::Error {
+                        message: format!(
+                            "connect peer {}: timed out after 5s",
+                            route.connect_addr
+                        ),
                     };
                     if let Ok(b) = minicbor::to_vec(&err) {
                         let _ = write_framed_bytes(&mut client, &b).await;
