@@ -2911,6 +2911,11 @@ impl FabricDaemon {
             if !full_cmdline.contains("fabric.workspace_tag=") {
                 full_cmdline.push_str(" fabric.workspace_tag=workspace");
             }
+            if !full_cmdline.contains("fabric.epoch=") {
+                if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                    full_cmdline.push_str(&format!(" fabric.epoch={}", dur.as_secs()));
+                }
+            }
         }
         let eff_initrd = if unmodified {
             None

@@ -21,7 +21,7 @@ thiserror.workspace = true
 rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "fs", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty", "termios", "stdio", "net"] }
+rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty", "termios", "stdio", "net", "time"] }
 vsock = "0.5"
 
 [dev-dependencies]

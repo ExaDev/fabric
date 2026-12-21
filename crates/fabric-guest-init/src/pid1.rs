@@ -27,6 +27,8 @@ pub struct KernelCmdlineFlags {
     pub workspace_tag: String,
     /// `fabric.rootfs=<dev>`: persistent ext4 block device (e.g. `/dev/vda`) to pivot/chroot into.
     pub rootfs_dev: Option<String>,
+    /// `fabric.epoch=<unix_secs>`: host UTC epoch seconds to initialize guest `CLOCK_REALTIME`.
+    pub epoch_secs: Option<u64>,
 }
 
 impl Default for KernelCmdlineFlags {
@@ -39,6 +41,7 @@ impl Default for KernelCmdlineFlags {
             daemon_mode: false,
             workspace_tag: "workspace".to_string(),
             rootfs_dev: None,
+            epoch_secs: None,
         }
     }
 }
@@ -60,6 +63,10 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
         } else if let Some(dev) = tok.strip_prefix("fabric.rootfs=") {
             if !dev.is_empty() {
                 out.rootfs_dev = Some(dev.to_string());
+            }
+        } else if let Some(ep) = tok.strip_prefix("fabric.epoch=") {
+            if let Ok(secs) = ep.parse::<u64>() {
+                out.epoch_secs = Some(secs);
             }
         } else if let Some(path) = tok.strip_prefix("fabric.run=") {
             if !path.is_empty() {
@@ -506,6 +513,16 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
 
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let flags = parse_guest_flags(&cmdline, args);
+    #[cfg(target_os = "linux")]
+    if is_pid1 {
+        if let Some(secs) = flags.epoch_secs {
+            let ts = rustix::time::Timespec {
+                tv_sec: i64::try_from(secs).unwrap_or(i64::MAX),
+                tv_nsec: 0,
+            };
+            let _ = rustix::time::clock_settime(rustix::time::ClockId::Realtime, ts);
+        }
+    }
     let policy = DaemonProtectionPolicy::default();
     apply_oom_protection(&policy);
 
