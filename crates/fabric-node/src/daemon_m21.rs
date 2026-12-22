@@ -1003,19 +1003,8 @@ impl FabricDaemon {
         };
         st.cancelled.store(true, Ordering::SeqCst);
         st.stop_notify.notify_waiters();
-        // Wait for any in-flight SnapshotDelta RPC on api.sock to exit before returning.
-        let _drain = st.epoch_in_flight.lock().await;
-        drop(_drain);
-        let api_sock = {
-            let guard = self.vms.lock().await;
-            guard
-                .values()
-                .find(|v| v.info.vm_name.as_deref() == Some(vm_name) || v.info.vm_id_hex == vm_name)
-                .and_then(|v| v.live_core_vmm_sock.clone())
-        };
-        if let Some(sock) = api_sock {
-            let _ = call_worker(&sock, &CoreVmmWorkerReq::SetShadowLiveActive { active: false });
-        }
+        // Immediately notify shadow peer and all witnesses in parallel before draining
+        // epoch_in_flight, so shadow_watcher never sees >350ms silence during an active snapshot.
         let req = WitnessVoteReq::RequestDegrade {
             vm_name: vm_name.to_string(),
             owner_host_id: self.identity.host_id,
@@ -1028,15 +1017,36 @@ impl FabricDaemon {
                     targets.push(w.clone());
                 }
             }
+            let mut handles = Vec::with_capacity(targets.len());
             for peer_name in targets {
-                if let Ok(peer) = self.resolve_target_peer(&peer_name).await {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        self.call_peer_entry(&peer, PeerFrameOp::WitnessLeaseVote, enc.clone()),
-                    )
-                    .await;
-                }
+                let d = self.clone();
+                let enc_c = enc.clone();
+                handles.push(tokio::spawn(async move {
+                    if let Ok(peer) = d.resolve_target_peer(&peer_name).await {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            d.call_peer_entry(&peer, PeerFrameOp::WitnessLeaseVote, enc_c),
+                        )
+                        .await;
+                    }
+                }));
             }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+        // Wait for any in-flight SnapshotDelta RPC on api.sock to exit before returning.
+        let _drain = st.epoch_in_flight.lock().await;
+        drop(_drain);
+        let api_sock = {
+            let guard = self.vms.lock().await;
+            guard
+                .values()
+                .find(|v| v.info.vm_name.as_deref() == Some(vm_name) || v.info.vm_id_hex == vm_name)
+                .and_then(|v| v.live_core_vmm_sock.clone())
+        };
+        if let Some(sock) = api_sock {
+            let _ = call_worker(&sock, &CoreVmmWorkerReq::SetShadowLiveActive { active: false });
         }
         if let Some(v) = self
             .vms
