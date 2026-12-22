@@ -129,11 +129,18 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p fabric-cli -p fabric-node -p fabric-vmm -p fabric-cuda-shim -p fabric-remexec-preload --target "$TARGET"
           CC_${{ matrix.musl_env }}=musl-gcc CARGO_TARGET_${{ matrix.musl_env_upper }}_LINKER=musl-gcc \
+            CARGO_TARGET_${{ matrix.musl_env_upper }}_RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" \
             cargo build --release --locked -p fabric-guest-init --target "${{ matrix.musl_target }}"
           guest="target/${{ matrix.musl_target }}/release/fabric-guest-init"
-          ldd_out="$(ldd "$guest" 2>&1 || true)"
-          echo "$ldd_out"
-          echo "$ldd_out" | grep -qE "statically linked|not a dynamic" || { echo "fabric-guest-init is not statically linked"; exit 1; }
+          file_out="$(file "$guest")"
+          echo "$file_out"
+          echo "$file_out" | grep -q "statically linked" || { echo "fabric-guest-init is not statically linked"; exit 1; }
+          if readelf -l "$guest" | grep -q INTERP; then
+            echo "fabric-guest-init must not have a PT_INTERP header"
+            readelf -l "$guest" | grep -A1 INTERP
+            exit 1
+          fi
+          "$guest" --version
       - name: Build Windows binary
         if: matrix.kind == 'windows'
         shell: bash
@@ -489,7 +496,10 @@ jobs:
                 expect "./$b" --version
               done
               out="$(ldd ./fabric-guest-init 2>&1 || true)"; echo "$out"
-              echo "$out" | grep -qE "statically linked|not a dynamic" ;;
+              echo "$out" | grep -qE "statically linked|not a dynamic"
+              file_out="$(file ./fabric-guest-init)"; echo "$file_out"
+              echo "$file_out" | grep -q "statically linked"
+              ! readelf -l ./fabric-guest-init | grep -q INTERP ;;
             linux-deb)
               curl -fsSLO "$base/fabric_${VERSION}_amd64.deb"
               sudo apt-get install -y "./fabric_${VERSION}_amd64.deb"
