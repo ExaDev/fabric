@@ -716,9 +716,10 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
     }
     #[cfg(target_os = "macos")]
     {
-        let metal = devlease::probe_metal_device().expect("Apple Silicon Metal GPU");
+        let metal = devlease::probe_metal_device().expect("macOS Metal GPU");
         let preempt = devlease::probe_apple_owner_preempt();
         assert!(preempt.is_macos);
+        #[cfg(target_arch = "aarch64")]
         assert!(metal.unified_memory);
         println!("LIVE M12 MACOS DEVLEASE: metal={metal:?} preempt={preempt:?}");
     }
