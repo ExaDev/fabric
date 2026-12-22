@@ -115,7 +115,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked -p xtask -- release-set-version "$VERSION"
-          cargo update --workspace --offline
+          cargo update --workspace
       - name: Install musl toolchain
         if: matrix.kind == 'linux'
         run: |
@@ -262,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked -p xtask -- release-set-version "$VERSION"
-          cargo update --workspace --offline
+          cargo update --workspace
       - name: Combine universal binaries, ad-hoc sign with entitlements, and build installers
         if: needs.plan.outputs.released == 'true'
         run: |
@@ -394,7 +394,7 @@ jobs:
           cargo run --locked -p xtask -- release-verify-notes "$RUNNER_TEMP/notes.md" "$VERSION" "$DIST"
 
           cargo run --locked -p xtask -- release-set-version "$VERSION"
-          cargo update --workspace --offline
+          cargo update --workspace
           cargo run --locked -p xtask -- release-render-manifests "$VERSION" "$DIST"
           cargo run --locked -p xtask -- check-pure-rust
 
