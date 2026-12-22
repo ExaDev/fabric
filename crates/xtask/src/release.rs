@@ -315,8 +315,9 @@ mkdir -p \"$dir\" \"$tmp/extract\"\n\
 tar -xzf \"$tmp/$archive\" -C \"$tmp/extract\"\n\
 for bin in fabric fabricd fabric-vmm-worker; do\n\
   if [ -f \"$tmp/extract/$bin\" ]; then\n\
-    cp -p \"$tmp/extract/$bin\" \"$dir/$bin\"\n\
-    chmod 755 \"$dir/$bin\"\n\
+    cp -p \"$tmp/extract/$bin\" \"$dir/$bin.new\"\n\
+    chmod 755 \"$dir/$bin.new\"\n\
+    mv -f \"$dir/$bin.new\" \"$dir/$bin\"\n\
     if [ \"$os\" = \"Darwin\" ]; then\n\
       xattr -d com.apple.quarantine \"$dir/$bin\" 2>/dev/null || true\n\
       codesign --verify \"$dir/$bin\"\n\

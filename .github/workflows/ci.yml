@@ -238,7 +238,10 @@ jobs:
           Copy-Item $exe (Join-Path $dist "fabric-$env:VERSION-windows-${{ matrix.arch }}.exe") -Force
 
           cargo run --locked -p xtask -- release-emit-assets $meta --version $env:VERSION
-          dotnet tool install --global wix --version $env:WIX_VERSION
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version $env:WIX_VERSION
+          }
           wix build -arch ${{ matrix.wix_arch }} -d Version=$env:VERSION -d Binary="$exe" `
             -o (Join-Path $dist "$stem.msi") (Join-Path $meta "fabric.wxs")
           Remove-Item (Join-Path $dist "*.wixpdb") -ErrorAction SilentlyContinue
@@ -476,7 +479,7 @@ jobs:
             macos-homebrew)
               brew tap ExaDev/fabric "https://github.com/${{ github.repository }}"
               brew trust ExaDev/fabric || true
-              brew install ExaDev/fabric/fabric
+              brew install --formula ExaDev/fabric/fabric
               prefix="$(brew --prefix)"
               check_macos_bin "$prefix/bin/fabric" 0
               check_macos_bin "$prefix/bin/fabricd" 1
@@ -527,7 +530,7 @@ jobs:
               fi
               brew tap ExaDev/fabric "https://github.com/${{ github.repository }}"
               brew trust ExaDev/fabric || true
-              brew install ExaDev/fabric/fabric
+              brew install --formula ExaDev/fabric/fabric
               expect fabric --version
               expect fabricd --version
               expect fabric-vmm-worker --version ;;

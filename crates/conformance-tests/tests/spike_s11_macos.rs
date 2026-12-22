@@ -18,7 +18,18 @@ fn spike_s11_native_macos_host_dataplane_probe() {
         assert!(report.is_macos);
         assert_eq!(report.clock_source, ClockSourceKind::DarwinContinuousTime);
         assert_eq!(report.host_page_size, 16_384);
-        assert!(report.vz_supported, "VZVirtualMachine::isSupported() must be true on Apple Silicon host");
+        let in_vm = std::process::Command::new("sysctl")
+            .args(["-n", "kern.hv_vmm_present"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|s| s.trim() == "1");
+        if !in_vm {
+            assert!(
+                report.vz_supported,
+                "VZVirtualMachine::isSupported() must be true on bare-metal Apple Silicon host"
+            );
+        }
         assert!(report.fskit_present, "FSKit.framework expected on macOS >= 15.4");
         assert!(report.file_provider_present);
         assert!(report.security_framework_present);
