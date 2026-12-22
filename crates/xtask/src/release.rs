@@ -260,325 +260,333 @@ pub fn cmd_release_plan(root: &Path, commits_out: Option<&Path>) -> Result<(), S
 
 pub fn render_install_sh() -> String {
     format!(
-        "#!/bin/sh\n\
-# Install Fabric from the latest GitHub release (Linux and macOS):\n\
-#   curl -fsSL https://github.com/{REPO}/releases/latest/download/install.sh | sh\n\
-# FABRIC_VERSION=v0.1.0 picks a release; FABRIC_INSTALL_DIR sets the bin destination (default ~/.local/bin).\n\
-set -eu\n\
-\n\
-repo={REPO}\n\
-dir=${{FABRIC_INSTALL_DIR:-$HOME/.local/bin}}\n\
-lib_dir=${{FABRIC_LIB_DIR:-$HOME/.local/lib/fabric}}\n\
-\n\
-os=$(uname -s)\n\
-arch=$(uname -m)\n\
-case \"$os-$arch\" in\n\
-  Linux-x86_64) target=x86_64-unknown-linux-gnu ;;\n\
-  Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;\n\
-  Darwin-x86_64 | Darwin-arm64) target=macos-universal ;;\n\
-  *) echo \"fabric: no release for $os $arch\" >&2; exit 1 ;;\n\
-esac\n\
-\n\
-if [ -n \"${{FABRIC_VERSION:-}}\" ]; then\n\
-  tag=$FABRIC_VERSION\n\
-else\n\
-  latest_url=$(curl -fsSL -o /dev/null -w '%{{url_effective}}' \"https://github.com/$repo/releases/latest\")\n\
-  tag=${{latest_url%%\\?*}}\n\
-  tag=${{tag%/}}\n\
-  tag=${{tag##*/}}\n\
-  if [ -z \"$tag\" ] || [ \"$tag\" = \"latest\" ] || [ \"$tag\" = \"releases\" ]; then\n\
-    echo \"fabric: could not resolve latest release tag from $latest_url\" >&2\n\
-    exit 1\n\
-  fi\n\
-fi\n\
-ver=${{tag#v}}\n\
-base=\"https://github.com/$repo/releases/download/$tag\"\n\
-archive=\"fabric-$ver-$target.tar.gz\"\n\
-\n\
-tmp=$(mktemp -d)\n\
-trap 'rm -rf \"$tmp\"' EXIT\n\
-curl -fsSL \"$base/$archive\" -o \"$tmp/$archive\"\n\
-curl -fsSL \"$base/$archive.sha256\" -o \"$tmp/$archive.sha256\"\n\
-\n\
-expected=$(cut -d' ' -f1 \"$tmp/$archive.sha256\")\n\
-if command -v sha256sum >/dev/null 2>&1; then\n\
-  actual=$(sha256sum \"$tmp/$archive\" | cut -d' ' -f1)\n\
-else\n\
-  actual=$(shasum -a 256 \"$tmp/$archive\" | cut -d' ' -f1)\n\
-fi\n\
-if [ \"$expected\" != \"$actual\" ]; then\n\
-  echo \"fabric: checksum mismatch for $archive\" >&2\n\
-  exit 1\n\
-fi\n\
-\n\
-mkdir -p \"$dir\" \"$tmp/extract\"\n\
-tar -xzf \"$tmp/$archive\" -C \"$tmp/extract\"\n\
-for bin in fabric fabricd fabric-vmm-worker; do\n\
-  if [ -f \"$tmp/extract/$bin\" ]; then\n\
-    cp -p \"$tmp/extract/$bin\" \"$dir/$bin.new\"\n\
-    chmod 755 \"$dir/$bin.new\"\n\
-    mv -f \"$dir/$bin.new\" \"$dir/$bin\"\n\
-    if [ \"$os\" = \"Darwin\" ]; then\n\
-      xattr -d com.apple.quarantine \"$dir/$bin\" 2>/dev/null || true\n\
-      codesign --verify \"$dir/$bin\"\n\
-    fi\n\
-  fi\n\
-done\n\
-if [ \"$os\" = \"Linux\" ]; then\n\
-  for helper in fabric-guest-init libfabric_cuda_shim.so libfabric_remexec_preload.so; do\n\
-    if [ -f \"$tmp/extract/$helper\" ]; then\n\
-      mkdir -p \"$lib_dir\"\n\
-      cp -p \"$tmp/extract/$helper\" \"$lib_dir/$helper\"\n\
-      case \"$helper\" in\n\
-        *.so) chmod 644 \"$lib_dir/$helper\" ;;\n\
-        *) chmod 755 \"$lib_dir/$helper\" ;;\n\
-      esac\n\
-    fi\n\
-  done\n\
-fi\n\
-echo \"fabric installed to $dir\"\n\
-case \":$PATH:\" in *\":$dir:\"*) ;; *) echo \"add $dir to PATH to run it\" ;; esac\n"
+        r#"#!/bin/sh
+# Install Fabric from the latest GitHub release (Linux and macOS):
+#   curl -fsSL https://github.com/{REPO}/releases/latest/download/install.sh | sh
+# FABRIC_VERSION=v0.1.0 picks a release; FABRIC_INSTALL_DIR sets the bin destination (default ~/.local/bin).
+set -eu
+
+repo={REPO}
+dir=${{FABRIC_INSTALL_DIR:-$HOME/.local/bin}}
+lib_dir=${{FABRIC_LIB_DIR:-$HOME/.local/lib/fabric}}
+
+os=$(uname -s)
+arch=$(uname -m)
+case "$os-$arch" in
+  Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+  Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
+  Darwin-x86_64 | Darwin-arm64) target=macos-universal ;;
+  *) echo "fabric: no release for $os $arch" >&2; exit 1 ;;
+esac
+
+if [ -n "${{FABRIC_VERSION:-}}" ]; then
+  tag=$FABRIC_VERSION
+else
+  latest_url=$(curl -fsSL -o /dev/null -w '%{{url_effective}}' "https://github.com/$repo/releases/latest")
+  tag=${{latest_url%%\?*}}
+  tag=${{tag%/}}
+  tag=${{tag##*/}}
+  if [ -z "$tag" ] || [ "$tag" = "latest" ] || [ "$tag" = "releases" ]; then
+    echo "fabric: could not resolve latest release tag from $latest_url" >&2
+    exit 1
+  fi
+fi
+ver=${{tag#v}}
+base="https://github.com/$repo/releases/download/$tag"
+archive="fabric-$ver-$target.tar.gz"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL "$base/$archive" -o "$tmp/$archive"
+curl -fsSL "$base/$archive.sha256" -o "$tmp/$archive.sha256"
+
+expected=$(cut -d' ' -f1 "$tmp/$archive.sha256")
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum "$tmp/$archive" | cut -d' ' -f1)
+else
+  actual=$(shasum -a 256 "$tmp/$archive" | cut -d' ' -f1)
+fi
+if [ "$expected" != "$actual" ]; then
+  echo "fabric: checksum mismatch for $archive" >&2
+  exit 1
+fi
+
+mkdir -p "$dir" "$tmp/extract"
+tar -xzf "$tmp/$archive" -C "$tmp/extract"
+for bin in fabric fabricd fabric-vmm-worker; do
+  if [ -f "$tmp/extract/$bin" ]; then
+    cp -p "$tmp/extract/$bin" "$dir/$bin.new"
+    chmod 755 "$dir/$bin.new"
+    mv -f "$dir/$bin.new" "$dir/$bin"
+    if [ "$os" = "Darwin" ]; then
+      xattr -d com.apple.quarantine "$dir/$bin" 2>/dev/null || true
+      codesign --verify "$dir/$bin"
+    fi
+  fi
+done
+if [ "$os" = "Linux" ]; then
+  for helper in fabric-guest-init libfabric_cuda_shim.so libfabric_remexec_preload.so; do
+    if [ -f "$tmp/extract/$helper" ]; then
+      mkdir -p "$lib_dir"
+      cp -p "$tmp/extract/$helper" "$lib_dir/$helper"
+      case "$helper" in
+        *.so) chmod 644 "$lib_dir/$helper" ;;
+        *) chmod 755 "$lib_dir/$helper" ;;
+      esac
+    fi
+  done
+fi
+echo "fabric installed to $dir"
+case ":$PATH:" in *":$dir:"*) ;; *) echo "add $dir to PATH to run it" ;; esac
+"#
     )
 }
 
 pub fn render_install_ps1() -> String {
     format!(
-        "# Install Fabric from the latest GitHub release (Windows):\n\
-#   irm https://github.com/{REPO}/releases/latest/download/install.ps1 | iex\n\
-# $env:FABRIC_VERSION = \"v0.1.0\" picks a release; $env:FABRIC_INSTALL_DIR sets the destination.\n\
-$ErrorActionPreference = \"Stop\"\n\
-$repo = \"{REPO}\"\n\
-$dir = if ($env:FABRIC_INSTALL_DIR) {{ $env:FABRIC_INSTALL_DIR }} else {{ Join-Path $env:LOCALAPPDATA \"fabric\\bin\" }}\n\
-\n\
-$target = $null\n\
-try {{\n\
-  $arch = (Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture\n\
-  $target = switch ($arch) {{\n\
-    9  {{ \"x86_64-pc-windows-msvc\" }}\n\
-    12 {{ \"aarch64-pc-windows-msvc\" }}\n\
-    default {{ $null }}\n\
-  }}\n\
-}} catch {{\n\
-  $target = $null\n\
-}}\n\
-if (-not $target) {{\n\
-  $proc = $env:PROCESSOR_ARCHITECTURE\n\
-  $target = switch ($proc) {{\n\
-    \"AMD64\" {{ \"x86_64-pc-windows-msvc\" }}\n\
-    \"ARM64\" {{ \"aarch64-pc-windows-msvc\" }}\n\
-    default {{ throw \"fabric: no release for processor architecture $proc\" }}\n\
-  }}\n\
-}}\n\
-\n\
-if ($env:FABRIC_VERSION) {{\n\
-  $tag = $env:FABRIC_VERSION\n\
-}} else {{\n\
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12\n\
-  $req = [System.Net.HttpWebRequest]::Create(\"https://github.com/$repo/releases/latest\")\n\
-  $req.Method = \"HEAD\"\n\
-  $req.AllowAutoRedirect = $true\n\
-  $req.UserAgent = \"fabric-installer\"\n\
-  $resp = $req.GetResponse()\n\
-  try {{\n\
-    $tag = ($resp.ResponseUri.AbsolutePath.TrimEnd('/') -split '/')[-1]\n\
-  }} finally {{\n\
-    $resp.Close()\n\
-  }}\n\
-  if (-not $tag -or $tag -eq \"latest\" -or $tag -eq \"releases\") {{\n\
-    throw \"fabric: could not resolve latest release tag\"\n\
-  }}\n\
-}}\n\
-$ver = $tag -replace '^v', ''\n\
-$base = \"https://github.com/$repo/releases/download/$tag\"\n\
-$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid())\n\
-New-Item -ItemType Directory -Path $tmp | Out-Null\n\
-try {{\n\
-  $stem = \"fabric-$ver-$target\"\n\
-  $archive = \"$stem.zip\"\n\
-  Invoke-WebRequest \"$base/$archive\" -OutFile (Join-Path $tmp $archive)\n\
-  Invoke-WebRequest \"$base/$archive.sha256\" -OutFile (Join-Path $tmp \"$archive.sha256\")\n\
-  $expected = ((Get-Content (Join-Path $tmp \"$archive.sha256\")) -split \" \")[0].ToUpperInvariant()\n\
-  $actual = (Get-FileHash (Join-Path $tmp $archive) -Algorithm SHA256).Hash.ToUpperInvariant()\n\
-  if ($expected -ne $actual) {{ throw \"fabric: checksum mismatch for $archive\" }}\n\
-  Expand-Archive (Join-Path $tmp $archive) -DestinationPath $tmp\n\
-  New-Item -ItemType Directory -Force -Path $dir | Out-Null\n\
-  Copy-Item (Join-Path $tmp \"$stem\\fabric.exe\") (Join-Path $dir \"fabric.exe\") -Force\n\
-  Write-Host \"fabric installed to $dir\"\n\
-  if (($env:PATH -split \";\") -notcontains $dir) {{ Write-Host \"add $dir to PATH to run it\" }}\n\
-}} finally {{\n\
-  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue\n\
-}}\n"
+        r#"# Install Fabric from the latest GitHub release (Windows):
+#   irm https://github.com/{REPO}/releases/latest/download/install.ps1 | iex
+# $env:FABRIC_VERSION = "v0.1.0" picks a release; $env:FABRIC_INSTALL_DIR sets the destination.
+$ErrorActionPreference = "Stop"
+$repo = "{REPO}"
+$dir = if ($env:FABRIC_INSTALL_DIR) {{ $env:FABRIC_INSTALL_DIR }} else {{ Join-Path $env:LOCALAPPDATA "fabric\bin" }}
+
+$target = $null
+try {{
+  $arch = (Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture
+  $target = switch ($arch) {{
+    9  {{ "x86_64-pc-windows-msvc" }}
+    12 {{ "aarch64-pc-windows-msvc" }}
+    default {{ $null }}
+  }}
+}} catch {{
+  $target = $null
+}}
+if (-not $target) {{
+  $proc = $env:PROCESSOR_ARCHITECTURE
+  $target = switch ($proc) {{
+    "AMD64" {{ "x86_64-pc-windows-msvc" }}
+    "ARM64" {{ "aarch64-pc-windows-msvc" }}
+    default {{ throw "fabric: no release for processor architecture $proc" }}
+  }}
+}}
+
+if ($env:FABRIC_VERSION) {{
+  $tag = $env:FABRIC_VERSION
+}} else {{
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $req = [System.Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
+  $req.Method = "HEAD"
+  $req.AllowAutoRedirect = $true
+  $req.UserAgent = "fabric-installer"
+  $resp = $req.GetResponse()
+  try {{
+    $tag = ($resp.ResponseUri.AbsolutePath.TrimEnd('/') -split '/')[-1]
+  }} finally {{
+    $resp.Close()
+  }}
+  if (-not $tag -or $tag -eq "latest" -or $tag -eq "releases") {{
+    throw "fabric: could not resolve latest release tag"
+  }}
+}}
+$ver = $tag -replace '^v', ''
+$base = "https://github.com/$repo/releases/download/$tag"
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid())
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {{
+  $stem = "fabric-$ver-$target"
+  $archive = "$stem.zip"
+  Invoke-WebRequest "$base/$archive" -OutFile (Join-Path $tmp $archive)
+  Invoke-WebRequest "$base/$archive.sha256" -OutFile (Join-Path $tmp "$archive.sha256")
+  $expected = ((Get-Content (Join-Path $tmp "$archive.sha256")) -split " ")[0].ToUpperInvariant()
+  $actual = (Get-FileHash (Join-Path $tmp $archive) -Algorithm SHA256).Hash.ToUpperInvariant()
+  if ($expected -ne $actual) {{ throw "fabric: checksum mismatch for $archive" }}
+  Expand-Archive (Join-Path $tmp $archive) -DestinationPath $tmp
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Copy-Item (Join-Path $tmp "$stem\fabric.exe") (Join-Path $dir "fabric.exe") -Force
+  Write-Host "fabric installed to $dir"
+  if (($env:PATH -split ";") -notcontains $dir) {{ Write-Host "add $dir to PATH to run it" }}
+}} finally {{
+  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}}
+"#
     )
 }
 
 pub fn render_vz_entitlements_plist() -> &'static str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-<plist version=\"1.0\">\n\
-<dict>\n\
-  <key>com.apple.security.virtualization</key>\n\
-  <true/>\n\
-  <key>com.apple.security.hypervisor</key>\n\
-  <true/>\n\
-  <key>com.apple.security.network.client</key>\n\
-  <true/>\n\
-  <key>com.apple.security.network.server</key>\n\
-  <true/>\n\
-</dict>\n\
-</plist>\n"
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.virtualization</key>
+  <true/>
+  <key>com.apple.security.hypervisor</key>
+  <true/>
+  <key>com.apple.security.network.client</key>
+  <true/>
+  <key>com.apple.security.network.server</key>
+  <true/>
+</dict>
+</plist>
+"#
 }
 
 pub fn render_launchd_plist() -> &'static str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-<plist version=\"1.0\">\n\
-<dict>\n\
-  <key>Label</key>\n\
-  <string>dev.exadev.fabricd</string>\n\
-  <key>AssociatedBundleIdentifiers</key>\n\
-  <array>\n\
-    <string>dev.exadev.fabric</string>\n\
-  </array>\n\
-  <key>ProcessType</key>\n\
-  <string>Adaptive</string>\n\
-  <key>EnvironmentVariables</key>\n\
-  <dict>\n\
-    <key>FABRIC_DOCKER_SOCK</key>\n\
-    <string>~/.fabric/docker.sock</string>\n\
-  </dict>\n\
-  <key>ProgramArguments</key>\n\
-  <array>\n\
-    <string>/usr/local/bin/fabricd</string>\n\
-    <string>--state-dir</string>\n\
-    <string>/var/lib/fabric</string>\n\
-    <string>--listen</string>\n\
-    <string>127.0.0.1:9471</string>\n\
-    <string>--socket</string>\n\
-    <string>/var/run/fabricd.sock</string>\n\
-  </array>\n\
-  <key>RunAtLoad</key>\n\
-  <true/>\n\
-  <key>KeepAlive</key>\n\
-  <true/>\n\
-  <key>StandardOutPath</key>\n\
-  <string>/var/lib/fabric/fabricd.stdout.log</string>\n\
-  <key>StandardErrorPath</key>\n\
-  <string>/var/lib/fabric/fabricd.stderr.log</string>\n\
-</dict>\n\
-</plist>\n"
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.exadev.fabricd</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>dev.exadev.fabric</string>
+  </array>
+  <key>ProcessType</key>
+  <string>Adaptive</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FABRIC_DOCKER_SOCK</key>
+    <string>~/.fabric/docker.sock</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/fabricd</string>
+    <string>--state-dir</string>
+    <string>/var/lib/fabric</string>
+    <string>--listen</string>
+    <string>127.0.0.1:9471</string>
+    <string>--socket</string>
+    <string>/var/run/fabricd.sock</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/lib/fabric/fabricd.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/lib/fabric/fabricd.stderr.log</string>
+</dict>
+</plist>
+"#
 }
 
 pub fn render_distribution_xml(version: &str) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<installer-gui-script minSpecVersion=\"2\">\n\
-  <title>Fabric</title>\n\
-  <pkg-ref id=\"dev.exadev.fabric\" version=\"{version}\" onConclusion=\"none\">fabric-component-{version}.pkg</pkg-ref>\n\
-  <choices-outline>\n\
-    <line choice=\"default\">\n\
-      <line choice=\"dev.exadev.fabric\"/>\n\
-    </line>\n\
-  </choices-outline>\n\
-  <choice id=\"default\"/>\n\
-  <choice id=\"dev.exadev.fabric\" visible=\"false\">\n\
-    <pkg-ref id=\"dev.exadev.fabric\"/>\n\
-  </choice>\n\
-</installer-gui-script>\n"
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Fabric</title>
+  <pkg-ref id="dev.exadev.fabric" version="{version}" onConclusion="none">fabric-component-{version}.pkg</pkg-ref>
+  <choices-outline>
+    <line choice="default">
+      <line choice="dev.exadev.fabric"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="dev.exadev.fabric" visible="false">
+    <pkg-ref id="dev.exadev.fabric"/>
+  </choice>
+</installer-gui-script>
+"#
     )
 }
 
 pub fn render_systemd_service() -> &'static str {
-    "[Unit]\n\
-Description=Fabric Decentralized Execution Daemon\n\
-After=network-online.target\n\
-Wants=network-online.target\n\
-\n\
-[Service]\n\
-Type=simple\n\
-ExecStart=/usr/bin/fabricd --state-dir /var/lib/fabric --listen 127.0.0.1:9471 --socket /run/fabric/fabricd.sock\n\
-Restart=on-failure\n\
-RestartSec=2s\n\
-NoNewPrivileges=yes\n\
-PrivateTmp=yes\n\
-ProtectSystem=strict\n\
-ReadWritePaths=/var/lib/fabric\n\
-RuntimeDirectory=fabric\n\
-\n\
-[Install]\n\
-WantedBy=multi-user.target\n"
+    r#"[Unit]
+Description=Fabric Decentralized Execution Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/fabricd --state-dir /var/lib/fabric --listen 127.0.0.1:9471 --socket /run/fabric/fabricd.sock
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fabric
+RuntimeDirectory=fabric
+
+[Install]
+WantedBy=multi-user.target
+"#
 }
 
 pub fn render_nfpm_yaml(version: &str, nfpm_arch: &str, stage_dir: &str) -> String {
     format!(
-        "name: fabric\n\
-arch: {nfpm_arch}\n\
-platform: linux\n\
-version: {version}\n\
-section: utils\n\
-maintainer: ExaDev <ops@exadev.io>\n\
-description: Decentralized three-tier execution fabric for heterogeneous microVM clusters.\n\
-homepage: https://github.com/{REPO}\n\
-license: Apache-2.0\n\
-contents:\n\
-  - src: {stage_dir}/fabric\n\
-    dst: /usr/bin/fabric\n\
-    file_info:\n\
-      mode: 0755\n\
-  - src: {stage_dir}/fabricd\n\
-    dst: /usr/bin/fabricd\n\
-    file_info:\n\
-      mode: 0755\n\
-  - src: {stage_dir}/fabric-vmm-worker\n\
-    dst: /usr/bin/fabric-vmm-worker\n\
-    file_info:\n\
-      mode: 0755\n\
-  - src: {stage_dir}/fabric-guest-init\n\
-    dst: /usr/lib/fabric/fabric-guest-init\n\
-    file_info:\n\
-      mode: 0755\n\
-  - src: {stage_dir}/libfabric_cuda_shim.so\n\
-    dst: /usr/lib/fabric/libfabric_cuda_shim.so\n\
-    file_info:\n\
-      mode: 0644\n\
-  - src: {stage_dir}/libfabric_remexec_preload.so\n\
-    dst: /usr/lib/fabric/libfabric_remexec_preload.so\n\
-    file_info:\n\
-      mode: 0644\n\
-  - src: {stage_dir}/fabricd.service\n\
-    dst: /usr/lib/systemd/system/fabricd.service\n\
-    file_info:\n\
-      mode: 0644\n\
-  - src: {stage_dir}/LICENSE\n\
-    dst: /usr/share/doc/fabric/LICENSE\n\
-    file_info:\n\
-      mode: 0644\n"
+        r#"name: fabric
+arch: {nfpm_arch}
+platform: linux
+version: {version}
+section: utils
+maintainer: ExaDev <ops@exadev.io>
+description: Decentralized three-tier execution fabric for heterogeneous microVM clusters.
+homepage: https://github.com/{REPO}
+license: Apache-2.0
+contents:
+  - src: {stage_dir}/fabric
+    dst: /usr/bin/fabric
+    file_info:
+      mode: 0755
+  - src: {stage_dir}/fabricd
+    dst: /usr/bin/fabricd
+    file_info:
+      mode: 0755
+  - src: {stage_dir}/fabric-vmm-worker
+    dst: /usr/bin/fabric-vmm-worker
+    file_info:
+      mode: 0755
+  - src: {stage_dir}/fabric-guest-init
+    dst: /usr/lib/fabric/fabric-guest-init
+    file_info:
+      mode: 0755
+  - src: {stage_dir}/libfabric_cuda_shim.so
+    dst: /usr/lib/fabric/libfabric_cuda_shim.so
+    file_info:
+      mode: 0644
+  - src: {stage_dir}/libfabric_remexec_preload.so
+    dst: /usr/lib/fabric/libfabric_remexec_preload.so
+    file_info:
+      mode: 0644
+  - src: {stage_dir}/fabricd.service
+    dst: /usr/lib/systemd/system/fabricd.service
+    file_info:
+      mode: 0644
+  - src: {stage_dir}/LICENSE
+    dst: /usr/share/doc/fabric/LICENSE
+    file_info:
+      mode: 0644
+"#
     )
 }
 
 pub fn render_wix_wxs() -> &'static str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<Wix xmlns=\"http://wixtoolset.org/schemas/v4/wxs\">\n\
-  <Package Name=\"fabric\" Manufacturer=\"ExaDev\" Version=\"$(Version)\"\n\
-           UpgradeCode=\"d6a8146e-2f4b-4b23-9e42-1a43f91b7c50\" Scope=\"perMachine\">\n\
-    <MajorUpgrade DowngradeErrorMessage=\"A newer version of fabric is already installed.\" />\n\
-    <MediaTemplate EmbedCab=\"yes\" />\n\
-    <StandardDirectory Id=\"ProgramFiles64Folder\">\n\
-      <Directory Id=\"INSTALLFOLDER\" Name=\"fabric\">\n\
-        <Component Id=\"FabricExe\" Guid=\"*\">\n\
-          <File Id=\"fabric.exe\" Source=\"$(Binary)\" KeyPath=\"yes\" />\n\
-        </Component>\n\
-        <Component Id=\"FabricPath\" Guid=\"a7c32981-61b4-40f8-9c12-4c9e0b531f27\">\n\
-          <Environment Id=\"FabricPathEnv\" Name=\"PATH\" Value=\"[INSTALLFOLDER]\" Part=\"last\" Action=\"set\" System=\"yes\" />\n\
-          <CreateFolder />\n\
-        </Component>\n\
-      </Directory>\n\
-    </StandardDirectory>\n\
-    <Feature Id=\"Main\" Title=\"fabric\" Level=\"1\">\n\
-      <ComponentRef Id=\"FabricExe\" />\n\
-      <ComponentRef Id=\"FabricPath\" />\n\
-    </Feature>\n\
-  </Package>\n\
-</Wix>\n"
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="fabric" Manufacturer="ExaDev" Version="$(Version)"
+           UpgradeCode="d6a8146e-2f4b-4b23-9e42-1a43f91b7c50" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of fabric is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="fabric">
+        <Component Id="FabricExe" Guid="*">
+          <File Id="fabric.exe" Source="$(Binary)" KeyPath="yes" />
+        </Component>
+        <Component Id="FabricPath" Guid="a7c32981-61b4-40f8-9c12-4c9e0b531f27">
+          <Environment Id="FabricPathEnv" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" />
+          <CreateFolder />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="fabric" Level="1">
+      <ComponentRef Id="FabricExe" />
+      <ComponentRef Id="FabricPath" />
+    </Feature>
+  </Package>
+</Wix>
+"#
 }
 
 pub fn cmd_emit_assets(
@@ -925,41 +933,42 @@ pub fn render_homebrew_formula(version: &str, sums: &BTreeMap<String, String>) -
             .ok_or_else(|| format!("SHA256SUMS missing entry for '{k}'"))
     };
     Ok(format!(
-        "class Fabric < Formula\n\
-  desc \"Decentralized three-tier execution fabric for heterogeneous microVM clusters\"\n\
-  homepage \"https://github.com/{REPO}\"\n\
-  version \"{version}\"\n\
-  license \"Apache-2.0\"\n\
-\n\
-  on_macos do\n\
-    url \"{}\"\n\
-    sha256 \"{}\"\n\
-  end\n\
-\n\
-  on_linux do\n\
-    on_intel do\n\
-      url \"{}\"\n\
-      sha256 \"{}\"\n\
-    end\n\
-    on_arm do\n\
-      url \"{}\"\n\
-      sha256 \"{}\"\n\
-    end\n\
-  end\n\
-\n\
-  def install\n\
-    bin.install \"fabric\"\n\
-    bin.install \"fabricd\" if File.exist?(\"fabricd\")\n\
-    bin.install \"fabric-vmm-worker\" if File.exist?(\"fabric-vmm-worker\")\n\
-    (lib/\"fabric\").install \"fabric-guest-init\" if File.exist?(\"fabric-guest-init\")\n\
-    (lib/\"fabric\").install \"libfabric_cuda_shim.so\" if File.exist?(\"libfabric_cuda_shim.so\")\n\
-    (lib/\"fabric\").install \"libfabric_remexec_preload.so\" if File.exist?(\"libfabric_remexec_preload.so\")\n\
-  end\n\
-\n\
-  test do\n\
-    assert_match version.to_s, shell_output(\"#{{bin}}/fabric --version\")\n\
-  end\n\
-end\n",
+        r##"class Fabric < Formula
+  desc "Decentralized three-tier execution fabric for heterogeneous microVM clusters"
+  homepage "https://github.com/{REPO}"
+  version "{version}"
+  license "Apache-2.0"
+
+  on_macos do
+    url "{}"
+    sha256 "{}"
+  end
+
+  on_linux do
+    on_intel do
+      url "{}"
+      sha256 "{}"
+    end
+    on_arm do
+      url "{}"
+      sha256 "{}"
+    end
+  end
+
+  def install
+    bin.install "fabric"
+    bin.install "fabricd" if File.exist?("fabricd")
+    bin.install "fabric-vmm-worker" if File.exist?("fabric-vmm-worker")
+    (lib/"fabric").install "fabric-guest-init" if File.exist?("fabric-guest-init")
+    (lib/"fabric").install "libfabric_cuda_shim.so" if File.exist?("libfabric_cuda_shim.so")
+    (lib/"fabric").install "libfabric_remexec_preload.so" if File.exist?("libfabric_remexec_preload.so")
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{{bin}}/fabric --version")
+  end
+end
+"##,
         download_url(version, &mac),
         get(&mac)?,
         download_url(version, &lin_x64),
@@ -975,29 +984,30 @@ pub fn render_homebrew_cask(version: &str, sums: &BTreeMap<String, String>) -> R
         .get(&mac)
         .ok_or_else(|| format!("SHA256SUMS missing entry for '{mac}'"))?;
     Ok(format!(
-        "# Rendered by `xtask release-render-manifests` from SHA256SUMS. Do not edit by hand.\n\
-cask \"fabric\" do\n\
-  version \"{version}\"\n\
-  sha256 \"{sha}\"\n\
-\n\
-  url \"https://github.com/{REPO}/releases/download/v#{{version}}/fabric-#{{version}}-macos-universal.tar.gz\"\n\
-  name \"Fabric\"\n\
-  desc \"Decentralized three-tier execution fabric for heterogeneous microVM clusters\"\n\
-  homepage \"https://github.com/{REPO}\"\n\
-\n\
-  binary \"fabric\"\n\
-  binary \"fabricd\"\n\
-  binary \"fabric-vmm-worker\"\n\
-\n\
-  # Ad-hoc signed (not notarized): clear download quarantine while keeping entitlements intact.\n\
-  postflight do\n\
-    %w[fabric fabricd fabric-vmm-worker].each do |bin_name|\n\
-      system_command \"/usr/bin/xattr\",\n\
-                     args: [\"-dr\", \"com.apple.quarantine\", \"#{{staged_path}}/#{{bin_name}}\"],\n\
-                     must_succeed: false\n\
-    end\n\
-  end\n\
-end\n"
+        r##"# Rendered by `xtask release-render-manifests` from SHA256SUMS. Do not edit by hand.
+cask "fabric" do
+  version "{version}"
+  sha256 "{sha}"
+
+  url "https://github.com/{REPO}/releases/download/v#{{version}}/fabric-#{{version}}-macos-universal.tar.gz"
+  name "Fabric"
+  desc "Decentralized three-tier execution fabric for heterogeneous microVM clusters"
+  homepage "https://github.com/{REPO}"
+
+  binary "fabric"
+  binary "fabricd"
+  binary "fabric-vmm-worker"
+
+  # Ad-hoc signed (not notarized): clear download quarantine while keeping entitlements intact.
+  postflight do
+    %w[fabric fabricd fabric-vmm-worker].each do |bin_name|
+      system_command "/usr/bin/xattr",
+                     args: ["-dr", "com.apple.quarantine", "#{{staged_path}}/#{{bin_name}}"],
+                     must_succeed: false
+    end
+  end
+end
+"##
     ))
 }
 
@@ -1224,6 +1234,11 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "install.sh failed sh -n syntax check");
         }
+        let nfpm_raw = fs::read_to_string(dir.join("nfpm.yaml")).unwrap();
+        assert!(
+            nfpm_raw.contains("\n  - src: /tmp/stage/fabric\n    dst: /usr/bin/fabric\n    file_info:\n      mode: 0755\n"),
+            "nfpm.yaml lost YAML indentation:\n{nfpm_raw}"
+        );
         let d = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let sums = parse_sha256sums(&format!(
             "{d}  fabric-0.1.0-macos-universal.tar.gz\n\
@@ -1233,8 +1248,10 @@ mod tests {
 {d}  fabric-0.1.0-aarch64-pc-windows-msvc.zip\n"
         ));
         let formula = render_homebrew_formula("0.1.0", &sums).unwrap();
+        assert!(formula.contains("\n  on_macos do\n"));
         assert!(formula.contains("macos-universal.tar.gz"));
         let cask = render_homebrew_cask("0.1.0", &sums).unwrap();
+        assert!(cask.contains("\n  binary \"fabric\"\n"));
         assert!(cask.contains("com.apple.quarantine"));
         let scoop_raw = render_scoop_manifest("0.1.0", &sums).unwrap();
         let scoop: serde_json::Value = serde_json::from_str(&scoop_raw).unwrap();
