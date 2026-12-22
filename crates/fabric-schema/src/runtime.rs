@@ -16,13 +16,16 @@ use std::collections::BTreeMap;
 pub struct RuntimeId(#[n(0)] String);
 
 impl RuntimeId {
+    /// Unified pure-Rust ARM64 `rust-vmm` (`kvm` + `hvf`) microVM runtime identifier.
+    pub const CORE_VMM: &'static str = "core.vmm";
+
     /// Core KVM microVM runtime identifier.
     pub const CORE_KVM: &'static str = "core.kvm";
 
     /// macOS `Virtualization.framework` microVM runtime identifier.
     pub const CORE_VZ: &'static str = "core.vz";
 
-    /// macOS `Hypervisor.framework` Level 0 runtime identifier.
+    /// Legacy macOS `Hypervisor.framework` Level 0 runtime identifier (superseded by `core.vmm`).
     pub const CORE_HVF: &'static str = "core.hvf";
 
     /// Validate and construct an open runtime identifier (`core.*` or `ext.<org>/<name>`).

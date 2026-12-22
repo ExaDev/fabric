@@ -1,0 +1,123 @@
+//! Framed `minicbor` `AF_UNIX` protocol for the isolated per-VM `fabric-vmm-worker` process.
+
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+
+use fabric_schema::arm64_state::{CoreVmmHostProfile, CoreVmmSnapshot};
+
+/// Boot specification for one unified `core.vmm` ARM64 microVM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct CoreVmmBootSpec {
+    #[n(0)]
+    pub kernel_path: String,
+    #[n(1)]
+    pub initrd_path: Option<String>,
+    #[n(2)]
+    pub cmdline: String,
+    #[n(3)]
+    pub vcpus: u32,
+    #[n(4)]
+    pub memory_bytes: u64,
+    #[n(5)]
+    pub disk_path: Option<String>,
+    #[n(6)]
+    pub disk_readonly: bool,
+    #[n(7)]
+    pub workspace_dir: Option<String>,
+    #[n(8)]
+    pub vsock_socket: Option<String>,
+    #[n(9)]
+    pub net_socket: Option<String>,
+    #[n(10)]
+    pub serial_log: Option<String>,
+    #[n(11)]
+    pub guest_cid: u64,
+    /// When false, boots a Level 0 black-box guest (no injected guest agent / vsock required).
+    #[n(12)]
+    pub enable_vsock: bool,
+    /// Use canonical `24 MHz` `arm,armv7-timer-mem` MMIO timer for cross-OS Linux migration.
+    #[n(13)]
+    pub use_mmio_timer_24mhz: bool,
+}
+
+/// Control request sent over `AF_UNIX` to `fabric-vmm-worker`.
+#[derive(Debug, Clone, Encode, Decode)]
+pub enum CoreVmmWorkerReq {
+    #[n(0)]
+    Ping,
+    #[n(1)]
+    HostProfile,
+    #[n(2)]
+    Boot {
+        #[n(0)]
+        spec: CoreVmmBootSpec,
+    },
+    #[n(3)]
+    Pause,
+    #[n(4)]
+    Resume,
+    #[n(5)]
+    EnableDirtyLog,
+    #[n(6)]
+    TakeDirtyRamPages,
+    #[n(7)]
+    Snapshot {
+        #[n(0)]
+        out_dir: String,
+    },
+    #[n(8)]
+    Restore {
+        #[n(0)]
+        snap_dir: String,
+        #[n(1)]
+        spec: CoreVmmBootSpec,
+        #[n(2)]
+        resume: bool,
+    },
+    #[n(9)]
+    TestLevel0Paging {
+        #[n(0)]
+        offset_bytes: u64,
+    },
+    #[n(10)]
+    SetShadowLiveActive {
+        #[n(0)]
+        active: bool,
+    },
+    #[n(11)]
+    Shutdown,
+}
+
+/// Control response returned by `fabric-vmm-worker`.
+#[derive(Debug, Clone, Encode, Decode)]
+pub enum CoreVmmWorkerResp {
+    #[n(0)]
+    Ack,
+    #[n(1)]
+    HostProfile(#[n(0)] CoreVmmHostProfile),
+    #[n(2)]
+    DirtyPages(#[n(0)] Vec<u64>),
+    #[n(3)]
+    SnapshotDone {
+        #[n(0)]
+        state_bytes: u64,
+        #[n(1)]
+        ram_bytes: u64,
+        #[n(2)]
+        snapshot: Box<CoreVmmSnapshot>,
+    },
+    #[n(4)]
+    PagingReport {
+        #[n(0)]
+        evicted: u64,
+        #[n(1)]
+        fault_ins: u64,
+        #[n(2)]
+        roundtrip_ok: bool,
+        #[n(3)]
+        detail: String,
+    },
+    #[n(5)]
+    Error(#[n(0)] String),
+}

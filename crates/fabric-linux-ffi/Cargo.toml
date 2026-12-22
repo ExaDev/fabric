@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Isolated Tier B pure-Rust Linux kernel FFI helpers (NBD ioctls, seccomp_unotify, dynamic libcuda.so.1 loader)"
+description = "Isolated Tier B pure-Rust Linux kernel FFI helpers (NBD ioctls, seccomp_unotify, dynamic libcuda.so.1 loader, KVM ARM64 VMM, userfaultfd)"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -12,5 +12,11 @@ unsafe_op_in_unsafe_fn = "deny"
 [lints.clippy]
 dbg_macro = "deny"
 
+[dependencies]
+fabric-schema = { path = "../fabric-schema" }
+blake3.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+kvm-ioctls = "0.25"
+kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }

@@ -5,6 +5,7 @@
 
 extern crate self as fabric_schema;
 
+pub mod arm64_state;
 pub mod clock;
 pub mod cose;
 pub mod guest_rpc;

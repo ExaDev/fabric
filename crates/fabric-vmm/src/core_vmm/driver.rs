@@ -1,0 +1,235 @@
+//! Tier B `core.vmm` `ExecutionRuntime` and `fabric-vmm-worker` process manager.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::Ipv6Addr;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::{FabricId, HostId, derive_wg_vip};
+use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::{
+    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
+    MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
+};
+use fabric_traits::{
+    CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
+};
+use tokio::sync::Mutex;
+
+use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
+
+pub const CORE_VMM_RUNTIME_ID: &str = RuntimeId::CORE_VMM;
+
+/// Send one framed `minicbor` request to a running `fabric-vmm-worker` Unix socket.
+pub fn call_worker(sock: &Path, req: &CoreVmmWorkerReq) -> FabricResult<CoreVmmWorkerResp> {
+    let mut s = UnixStream::connect(sock)
+        .map_err(|e| FabricError::Transport(format!("connect worker {}: {e}", sock.display())))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+    let payload = minicbor::to_vec(req)
+        .map_err(|e| FabricError::InvalidState(format!("encode worker req: {e}")))?;
+    s.write_all(&(payload.len() as u32).to_le_bytes())
+        .and_then(|()| s.write_all(&payload))
+        .and_then(|()| s.flush())
+        .map_err(|e| FabricError::Transport(format!("write worker req: {e}")))?;
+    let mut len_b = [0u8; 4];
+    s.read_exact(&mut len_b)
+        .map_err(|e| FabricError::Transport(format!("read worker len: {e}")))?;
+    let len = u32::from_le_bytes(len_b) as usize;
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return Err(FabricError::InvalidState(format!("bad worker resp len {len}")));
+    }
+    let mut buf = vec![0u8; len];
+    s.read_exact(&mut buf)
+        .map_err(|e| FabricError::Transport(format!("read worker body: {e}")))?;
+    minicbor::decode(&buf)
+        .map_err(|e| FabricError::InvalidState(format!("decode worker resp: {e}")))
+}
+
+/// Process manager spawning one unprivileged `fabric-vmm-worker` per VM (`M21-1`).
+pub struct CoreVmmDriver {
+    worker_bin: PathBuf,
+    children: Mutex<BTreeMap<String, (Child, PathBuf)>>,
+}
+
+impl CoreVmmDriver {
+    pub fn new(worker_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            worker_bin: worker_bin.into(),
+            children: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub async fn spawn_worker(&self, vm_id: &str, api_socket: &Path) -> FabricResult<()> {
+        let _ = std::fs::remove_file(api_socket);
+        let child = Command::new(&self.worker_bin)
+            .arg("--api-socket")
+            .arg(api_socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| {
+                FabricError::Transport(format!("spawn {}: {e}", self.worker_bin.display()))
+            })?;
+        for _ in 0..100 {
+            if api_socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !api_socket.exists() {
+            return Err(FabricError::Transport(format!(
+                "worker socket {} never appeared",
+                api_socket.display()
+            )));
+        }
+        self.children
+            .lock()
+            .await
+            .insert(vm_id.to_string(), (child, api_socket.to_path_buf()));
+        Ok(())
+    }
+
+    pub async fn boot(
+        &self,
+        vm_id: &str,
+        api_socket: &Path,
+        spec: CoreVmmBootSpec,
+    ) -> FabricResult<()> {
+        self.spawn_worker(vm_id, api_socket).await?;
+        match call_worker(api_socket, &CoreVmmWorkerReq::Boot { spec })? {
+            CoreVmmWorkerResp::Ack => Ok(()),
+            CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
+            other => Err(FabricError::InvalidState(format!("unexpected resp: {other:?}"))),
+        }
+    }
+
+    pub async fn stop(&self, vm_id: &str) -> FabricResult<()> {
+        if let Some((mut child, sock)) = self.children.lock().await.remove(vm_id) {
+            let _ = call_worker(&sock, &CoreVmmWorkerReq::Shutdown);
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&sock);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VmmSlotState {
+    vcpus: u32,
+    memory_bytes: u64,
+    artifact_root: ArtifactRoot,
+}
+
+/// Tier B `core.vmm` `ExecutionRuntime` advertising unified cross-OS ARM64 live mobility.
+#[derive(Debug)]
+pub struct CoreVmmRuntime {
+    host_id: HostId,
+    fabric_id: FabricId,
+    caps: RuntimeCapabilities,
+    sessions: Mutex<BTreeMap<[u8; 16], VmmSlotState>>,
+}
+
+impl CoreVmmRuntime {
+    pub fn new(host_id: HostId, fabric_id: FabricId) -> Self {
+        let caps = RuntimeCapabilities {
+            runtime_id: RuntimeId::new(CORE_VMM_RUNTIME_ID).expect("valid core.vmm"),
+            supported_media_types: vec![
+                MediaType(MediaType::RAW_CAS_DIR.into()),
+                MediaType(MediaType::OCI_IMAGE_MANIFEST.into()),
+                MediaType(MediaType::UNIKRAFT_KERNEL_ELF.into()),
+            ],
+            state_presenters: vec![StatePresenterKind::VmAttach, StatePresenterKind::CasDirect],
+            liveness_and_idle_source: LivenessAndIdleSource::HostFlowAndProxy,
+            attestation_profile: AttestationProfile::SignedArtifactOnly,
+            max_concurrent_claims: 64,
+            extra: BTreeMap::new(),
+        }
+        .with_mobility_modes(&[
+            MobilityMode::ColdCheckpoint,
+            MobilityMode::LivePreCopy,
+            MobilityMode::ShadowLiveRemus,
+        ])
+        .with_checkpoint_abi(CheckpointAbi::UnifiedArm64Vmm);
+        Self {
+            host_id,
+            fabric_id,
+            caps,
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ExecutionRuntime for CoreVmmRuntime {
+    fn capabilities(&self) -> &RuntimeCapabilities {
+        &self.caps
+    }
+
+    async fn claim(&self, spec: RuntimeClaimSpec) -> FabricResult<RuntimeHandle> {
+        if spec.runtime_id.as_str() != CORE_VMM_RUNTIME_ID {
+            return Err(FabricError::Unsupported(format!(
+                "CoreVmmRuntime handles {CORE_VMM_RUNTIME_ID}, not {}",
+                spec.runtime_id.as_str()
+            )));
+        }
+        let wg_vip: Ipv6Addr = derive_wg_vip(self.fabric_id, &spec.entity_id);
+        self.sessions.lock().await.insert(
+            spec.session_id,
+            VmmSlotState {
+                vcpus: spec.vcpus.max(1),
+                memory_bytes: spec.memory_bytes.max(64 * 1024 * 1024),
+                artifact_root: spec.artifact_root,
+            },
+        );
+        Ok(RuntimeHandle {
+            session_id: spec.session_id,
+            runtime_id: spec.runtime_id,
+            host_id: self.host_id,
+            wg_vip,
+        })
+    }
+
+    async fn resize(&self, handle: &RuntimeHandle, vcpus: u32, memory_bytes: u64) -> FabricResult<()> {
+        let mut sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get_mut(&handle.session_id)
+            .ok_or_else(|| FabricError::NotFound("core.vmm session not claimed".into()))?;
+        slot.vcpus = vcpus.max(1);
+        slot.memory_bytes = memory_bytes.max(64 * 1024 * 1024);
+        Ok(())
+    }
+
+    async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
+        let sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get(&handle.session_id)
+            .ok_or_else(|| FabricError::NotFound("core.vmm session not claimed".into()))?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/core.vmm/ckpt");
+        h.update(&handle.session_id);
+        h.update(&slot.artifact_root.root_hash);
+        h.update(&slot.vcpus.to_le_bytes());
+        h.update(&slot.memory_bytes.to_le_bytes());
+        Ok(CheckpointHandle {
+            checkpoint_id: handle.session_id,
+            cas_root: Digest32(*h.finalize().as_bytes()),
+            taken_at_boot: BootTime::now(),
+        })
+    }
+
+    async fn quiesce(&self, handle: &RuntimeHandle) -> FabricResult<()> {
+        self.sessions
+            .lock()
+            .await
+            .remove(&handle.session_id)
+            .ok_or_else(|| FabricError::NotFound("core.vmm session not claimed".into()))?;
+        Ok(())
+    }
+}

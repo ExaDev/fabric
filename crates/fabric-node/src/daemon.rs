@@ -3804,8 +3804,21 @@ impl FabricDaemon {
             }
         }
         if supported_runtimes.is_empty() {
-            if let Ok(id) = RuntimeId::new("core.vm") {
-                supported_runtimes.push(id);
+            let defaults: &[&str] = if meta.os == "macos" {
+                if meta.arch == "aarch64" {
+                    &["core.vmm", "core.vz"]
+                } else {
+                    &["core.vz"]
+                }
+            } else if meta.arch == "aarch64" {
+                &["core.vmm", "core.kvm"]
+            } else {
+                &["core.kvm"]
+            };
+            for r in defaults {
+                if let Ok(id) = RuntimeId::new(*r) {
+                    supported_runtimes.push(id);
+                }
             }
         }
         let cores = u64::from(meta.cpu_cores.unwrap_or(2).max(1));
@@ -3865,7 +3878,7 @@ impl FabricDaemon {
         let runtime_candidates: Vec<&str> = if required_gpu {
             vec!["ext.nvidia/cuda-rpc", "ext.apple/metal-objc2"]
         } else {
-            vec!["core.vm"]
+            vec!["core.vmm", "core.kvm", "core.vz"]
         };
 
         let mut last_err = None;

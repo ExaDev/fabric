@@ -1,0 +1,261 @@
+//! Unit tests for `core.vmm` FDT, feature masking, cross-OS gates, GICv3 snapshots, and RAM paging.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use fabric_schema::arm64_state::{
+    Arm64CacheGeometry, Arm64FeatureBaseline, CORE_VMM_RAM_BASE_GPA, CORE_VMM_SNAPSHOT_MAGIC,
+    CoreVmmHostProfile, CoreVmmSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
+    validate_core_vmm_migration_pair,
+};
+use fabric_schema::identity::{FabricId, HostId, derive_entity_id};
+use fabric_schema::runtime::{
+    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
+    MobilityMode, RuntimeId, StatePresenterKind,
+};
+use fabric_traits::{ExecutionRuntime, RuntimeClaimSpec};
+
+use crate::core_vmm::devices::GicSpiShadow;
+use crate::core_vmm::driver::CoreVmmRuntime;
+use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
+use crate::core_vmm::memory::{CoreVmmMemory, InMemoryRamPager};
+
+#[test]
+fn fdt_emits_24mhz_mmio_timer_or_armv8_timer() {
+    let fdt_mmio = build_arm64_fdt(&Arm64FdtSpec {
+        vcpus: 2,
+        memory_bytes: 512 * 1024 * 1024,
+        cmdline: "console=ttyAMA0".into(),
+        initrd_range: Some((0x4800_0000, 0x4860_0000)),
+        virtio_mmio_slots: 5,
+        use_mmio_timer_24mhz: true,
+    })
+    .unwrap();
+    let s = String::from_utf8_lossy(&fdt_mmio);
+    assert!(s.contains("arm,armv7-timer-mem"));
+    assert!(s.contains("arm,armv8-timer"));
+    assert!(s.contains("clocksource=arch_mmio_counter"));
+    assert!(s.contains("arm,gic-v3"));
+    assert!(s.contains("arm,pl011"));
+    assert!(s.contains("arm,pl031"));
+    assert!(s.contains("microsoft,vmgenid"));
+    assert!(s.contains("virtio,mmio"));
+    assert!(s.contains("arm64.nopauth"));
+    assert!(s.contains("arm64.nobti"));
+    assert!(s.contains("arm64.nomte"));
+
+    let fdt_arch = build_arm64_fdt(&Arm64FdtSpec {
+        vcpus: 1,
+        memory_bytes: 256 * 1024 * 1024,
+        cmdline: String::new(),
+        initrd_range: None,
+        virtio_mmio_slots: 2,
+        use_mmio_timer_24mhz: false,
+    })
+    .unwrap();
+    let s2 = String::from_utf8_lossy(&fdt_arch);
+    assert!(s2.contains("arm,armv8-timer"));
+    assert!(!s2.contains("arm,armv7-timer-mem"));
+}
+
+#[test]
+fn arm64_feature_baseline_and_cross_os_gates() {
+    let raw = Arm64FeatureBaseline {
+        id_aa64pfr0_el1: 0x1101_0010_2111_1111, // SVE nibble = 1
+        id_aa64pfr1_el1: 0x0000_0000_0100_0121, // BTI/SSBS/MTE/SME
+        id_aa64isar0_el1: 0x1221_1111_1021_2120,
+        id_aa64isar1_el1: 0x1111_1111_0021_1002,
+        id_aa64mmfr0_el1: 0x1000_0f10_0002,
+        id_aa64mmfr1_el1: 0x1121_2000,
+        id_aa64mmfr2_el1: 0x1001_0011_0000_1011,
+        id_aa64dfr0_el1: 0x1030_50f9,
+    };
+    let san = Arm64FeatureBaseline::sanitize_host(raw);
+    assert_eq!((san.id_aa64pfr0_el1 >> 32) & 0xf, 0); // SVE cleared
+    assert_eq!(san.id_aa64pfr1_el1, 0); // BTI/SSBS/MTE/SME cleared
+    assert_eq!((san.id_aa64isar1_el1 >> 4) & 0xff, 0); // PAC cleared
+    assert_eq!((san.id_aa64isar1_el1 >> 24) & 0xff, 0); // GPA/GPI cleared
+    assert_eq!((san.id_aa64dfr0_el1 >> 4) & 0xff, 0); // Trace/PMU cleared
+
+    // Apple Silicon reports GIC [27:24] = 0 in ID_AA64PFR0_EL1 even though HVF enables GICv3.
+    let mut mac_raw = raw;
+    mac_raw.id_aa64pfr0_el1 = 0x1101_0000_1011_0011; // GIC = 0
+    let mac_san = Arm64FeatureBaseline::sanitize_host(mac_raw);
+    assert_eq!((mac_san.id_aa64pfr0_el1 >> 24) & 0xf, 1);
+
+    // Inverted TGran64 nibble (0xf = unsupported) must remain 0xf across intersect().
+    let a = Arm64FeatureBaseline {
+        id_aa64mmfr0_el1: 0x1000_0f10_0002,
+        ..mac_san
+    };
+    let b = Arm64FeatureBaseline {
+        id_aa64mmfr0_el1: 0x2100_0222_0010_1122,
+        ..san
+    };
+    let inter = Arm64FeatureBaseline::intersect(a, b);
+    assert_eq!((inter.id_aa64mmfr0_el1 >> 24) & 0xf, 0xf);
+    assert_eq!((inter.id_aa64pfr0_el1 >> 24) & 0xf, 1);
+
+    let geom = Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4);
+    assert_eq!(geom.icache_line_bytes, 64);
+    assert_eq!(geom.dcache_line_bytes, 64);
+    assert_eq!(geom.dczva_block_bytes, 64);
+    assert!(!geom.dczva_prohibited);
+
+    let mac = CoreVmmHostProfile {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        host_page_size: 16_384,
+        ipa_granule_bytes: 4096,
+        cntfrq_hz: 24_000_000,
+        cache_geometry: geom.clone(),
+        host_dax_enabled: false,
+        supported: true,
+        id_aa64: san,
+    };
+    let mut lin = mac.clone();
+    lin.os = "linux".into();
+    lin.host_page_size = 4096;
+    lin.cntfrq_hz = 1_000_000_000;
+
+    // Cross-OS Linux guest passes with DAX off.
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, false).is_ok());
+    // Non-Linux Level 0 guest rejects mismatched CNTFRQ_EL0.
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, true).is_err());
+    // Cross-page-size with DAX enabled fails closed.
+    let mut lin_dax = lin.clone();
+    lin_dax.host_dax_enabled = true;
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, false).is_err());
+    // 64 KiB Linux host fails closed.
+    let mut lin_64k = lin.clone();
+    lin_64k.host_page_size = 65_536;
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, false).is_err());
+    // Cache geometry mismatch fails closed.
+    let mut lin_diff_cache = lin;
+    lin_diff_cache.cache_geometry.dcache_line_bytes = 128;
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_diff_cache, false).is_err());
+}
+
+#[test]
+fn memory_pin_shadow_live_exclusion_and_remote_paging() {
+    let mem = CoreVmmMemory::new_mock(64 * 1024);
+    let pager = InMemoryRamPager::default();
+    let gpa = CORE_VMM_RAM_BASE_GPA + 8192;
+    let payload = [0x5au8; 4096];
+    mem.write_guest(gpa, &payload).unwrap();
+
+    // Eviction denied when DMA-pinned.
+    let guard = mem.pin_range(gpa, 128).unwrap();
+    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    drop(guard);
+
+    // Eviction denied when shadow_live is active.
+    mem.set_shadow_live_active(true);
+    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    mem.set_shadow_live_active(false);
+
+    // Eviction denied on non-wired / WAN links.
+    mem.set_wired_link_ok(false);
+    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    mem.set_wired_link_ok(true);
+
+    // Evict -> zeroed in mock backing -> fault-in restores exact bytes.
+    mem.evict_4kb_page(gpa, &pager).unwrap();
+    assert!(mem.is_page_evicted(gpa));
+    let mut zero_check = [0u8; 4096];
+    mem.read_guest(gpa, &mut zero_check).unwrap();
+    assert!(zero_check.iter().all(|&b| b == 0));
+
+    assert_eq!(mem.prefault_all_evicted(&pager).unwrap(), 1);
+    assert!(!mem.is_page_evicted(gpa));
+    let mut restored = [0u8; 4096];
+    mem.read_guest(gpa, &mut restored).unwrap();
+    assert_eq!(restored, payload);
+    assert_eq!(mem.evicted_count(), 1);
+    assert_eq!(mem.fault_in_count(), 1);
+}
+
+#[test]
+fn gic_spi_shadow_and_snapshot_cbor_roundtrip() {
+    let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
+    spi.set_spi_level(1, true);
+    spi.set_spi_level(4, true);
+    let levels = spi.snapshot();
+    assert_eq!(levels[0], (1 << 1) | (1 << 4));
+
+    let gic = GicV3Snapshot {
+        gicd_ctlr: 0x53,
+        spi_line_levels: levels,
+        ..Default::default()
+    };
+    let snap = CoreVmmSnapshot {
+        magic: CORE_VMM_SNAPSHOT_MAGIC.to_vec(),
+        version: 1,
+        vcpus_count: 2,
+        memory_bytes: 512 * 1024 * 1024,
+        ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
+        source_profile: CoreVmmHostProfile {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            host_page_size: 16_384,
+            ipa_granule_bytes: 4096,
+            cntfrq_hz: 24_000_000,
+            cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4),
+            host_dax_enabled: false,
+            supported: true,
+            id_aa64: Arm64FeatureBaseline::default(),
+        },
+        effective_baseline: Arm64FeatureBaseline::default(),
+        vcpus: Vec::new(),
+        gic,
+        devices: MotherboardDeviceSnapshot::default(),
+        level0_unmodified: false,
+        fdt_bytes: vec![0xd0, 0x0d, 0xfe, 0xed],
+        fdt_gpa: CORE_VMM_RAM_BASE_GPA + 0x0800_0000,
+    };
+    let enc = minicbor::to_vec(&snap).unwrap();
+    let dec: CoreVmmSnapshot = minicbor::decode(&enc).unwrap();
+    assert_eq!(dec, snap);
+}
+
+#[tokio::test]
+async fn core_vmm_runtime_advertises_unified_arm64_mobility() {
+    let rt = CoreVmmRuntime::new(HostId([1; 32]), FabricId([1, 2, 3, 4, 5]));
+    let caps = rt.capabilities();
+    assert_eq!(caps.runtime_id.as_str(), RuntimeId::CORE_VMM);
+    assert_eq!(caps.checkpoint_abi(), CheckpointAbi::UnifiedArm64Vmm);
+    assert_eq!(
+        caps.mobility_modes(),
+        vec![
+            MobilityMode::ColdCheckpoint,
+            MobilityMode::LivePreCopy,
+            MobilityMode::ShadowLiveRemus,
+        ]
+    );
+    let ent = derive_entity_id(b"pk", b"vmm1").unwrap();
+    let h = rt
+        .claim(RuntimeClaimSpec {
+            session_id: [0x33; 16],
+            entity_id: ent,
+            runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).unwrap(),
+            artifact_root: ArtifactRoot {
+                root_hash: [0x44; 32],
+                media_type: MediaType(MediaType::RAW_CAS_DIR.into()),
+                size_bytes: 1024,
+                manifest_cbor: vec![0xa0],
+                boot_payload: None,
+                extra: BTreeMap::new(),
+            },
+            presenter_kind: StatePresenterKind::VmAttach,
+            liveness_source: LivenessAndIdleSource::HostFlowAndProxy,
+            attestation_profile: AttestationProfile::SignedArtifactOnly,
+            vcpus: 2,
+            memory_bytes: 256 * 1024 * 1024,
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let ck = rt.checkpoint(&h).await.unwrap();
+    assert_ne!(ck.cas_root.0, [0; 32]);
+    rt.quiesce(&h).await.unwrap();
+}

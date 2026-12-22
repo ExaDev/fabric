@@ -161,13 +161,34 @@ pub fn compute_workspace_root_digest(files: &[WorkspaceFileEntry]) -> Digest32 {
 
 pub fn probe_host_runtimes() -> Vec<String> {
     if cfg!(target_os = "macos") {
-        vec![
-            "core.vm".to_string(),
-            "core.vz".to_string(),
-            "ext.apple/metal-objc2".to_string(),
-        ]
+        let mut rts = Vec::new();
+        if cfg!(target_arch = "aarch64") {
+            let major = std::process::Command::new("sw_vers")
+                .args(["-productVersion"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .split('.')
+                        .next()
+                        .and_then(|m| m.parse::<u32>().ok())
+                })
+                .unwrap_or(0);
+            if major >= 15 {
+                rts.push("core.vmm".to_string());
+            }
+        }
+        rts.push("core.vz".to_string());
+        rts.push("ext.apple/metal-objc2".to_string());
+        rts
     } else {
-        let mut rts = vec!["core.vm".to_string(), "core.kvm".to_string()];
+        let mut rts = Vec::new();
+        if cfg!(target_arch = "aarch64") && Path::new("/dev/kvm").exists() {
+            rts.push("core.vmm".to_string());
+        }
+        rts.push("core.kvm".to_string());
         if Path::new("/dev/nvidia0").exists() {
             rts.push("ext.nvidia/cuda-rpc".to_string());
         }

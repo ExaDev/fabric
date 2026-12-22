@@ -1,0 +1,1130 @@
+//! Full pure-Rust Apple Silicon `Hypervisor.framework` backend for `core.vmm`
+//! (`macOS >= 15.0` for `hv_gic_*`, optional `HV_IPA_GRANULE_4KB` on `macOS >= 26.0`,
+//! `16 KiB` XNU reclaim gating, dirty-page tracking, and full vCPU/GICv3 save/restore).
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use fabric_schema::arm64_state::{
+    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
+    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, GicV3IccSnapshot, GicV3RedistSnapshot,
+    GicV3Snapshot,
+};
+use fabric_schema::arm64_state::CoreVmmHostProfile;
+
+/// Decoded exit reason from one `hv_vcpu_run()` call on macOS ARM64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HvfVcpuExitEvent {
+    MmioRead {
+        ipa: u64,
+        len: usize,
+        srt: u32,
+        sse: bool,
+    },
+    MmioWrite {
+        ipa: u64,
+        len: usize,
+        srt: u32,
+        val: u64,
+    },
+    DirtyWriteFault {
+        ipa: u64,
+    },
+    RemotePageFault {
+        ipa: u64,
+    },
+    Hvc {
+        imm: u16,
+    },
+    Wfi,
+    SysRegTrap {
+        is_write: bool,
+        rt: u32,
+    },
+    VTimerActivated,
+    Canceled,
+    Unknown(u32),
+}
+
+/// Probe `Hypervisor.framework` host profile (`CTR_EL0`, `DCZID_EL0`, `CNTFRQ_EL0`, `ID_AA64*`).
+pub fn probe_hvf_host_profile() -> Result<CoreVmmHostProfile, String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        darwin::probe_hvf_host_profile_inner()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        Err("Hypervisor.framework requires macOS aarch64".to_string())
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod darwin {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::Mutex;
+
+    const HV_SUCCESS: i32 = 0;
+    const HV_MEMORY_READ: u64 = 1 << 0;
+    const HV_MEMORY_WRITE: u64 = 1 << 1;
+    const HV_MEMORY_EXEC: u64 = 1 << 2;
+    const HV_MEMORY_RWX: u64 = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+
+    const HV_EXIT_REASON_CANCELED: u32 = 0;
+    const HV_EXIT_REASON_EXCEPTION: u32 = 1;
+    const HV_EXIT_REASON_VTIMER_ACTIVATED: u32 = 2;
+
+    const HV_IPA_GRANULE_4KB: u32 = 0;
+
+    // hv_feature_reg_t values (hv_vcpu_config.h)
+    const HV_FEATURE_REG_ID_AA64DFR0_EL1: u32 = 0;
+    const HV_FEATURE_REG_ID_AA64ISAR0_EL1: u32 = 2;
+    const HV_FEATURE_REG_ID_AA64ISAR1_EL1: u32 = 3;
+    const HV_FEATURE_REG_ID_AA64MMFR0_EL1: u32 = 4;
+    const HV_FEATURE_REG_ID_AA64MMFR1_EL1: u32 = 5;
+    const HV_FEATURE_REG_ID_AA64MMFR2_EL1: u32 = 6;
+    const HV_FEATURE_REG_ID_AA64PFR0_EL1: u32 = 7;
+    const HV_FEATURE_REG_ID_AA64PFR1_EL1: u32 = 8;
+    const HV_FEATURE_REG_CTR_EL0: u32 = 9;
+    const HV_FEATURE_REG_DCZID_EL0: u32 = 11;
+
+    // hv_reg_t values (hv_vcpu_types.h)
+    const HV_REG_PC: u32 = 31;
+    const HV_REG_FPCR: u32 = 32;
+    const HV_REG_FPSR: u32 = 33;
+    const HV_REG_CPSR: u32 = 34;
+
+    // hv_sys_reg_t values (hv_vcpu_types.h)
+    const HV_SYS_REG_MDSCR_EL1: u32 = 0x8012;
+    const HV_SYS_REG_MIDR_EL1: u32 = 0xc000;
+    const HV_SYS_REG_MPIDR_EL1: u32 = 0xc005;
+    const HV_SYS_REG_ID_AA64PFR0_EL1: u32 = 0xc020;
+    const HV_SYS_REG_ID_AA64PFR1_EL1: u32 = 0xc021;
+    const HV_SYS_REG_ID_AA64DFR0_EL1: u32 = 0xc028;
+    const HV_SYS_REG_ID_AA64ISAR0_EL1: u32 = 0xc030;
+    const HV_SYS_REG_ID_AA64ISAR1_EL1: u32 = 0xc031;
+    const HV_SYS_REG_ID_AA64MMFR0_EL1: u32 = 0xc038;
+    const HV_SYS_REG_ID_AA64MMFR1_EL1: u32 = 0xc039;
+    const HV_SYS_REG_ID_AA64MMFR2_EL1: u32 = 0xc03a;
+    const HV_SYS_REG_SCTLR_EL1: u32 = 0xc080;
+    const HV_SYS_REG_ACTLR_EL1: u32 = 0xc081;
+    const HV_SYS_REG_CPACR_EL1: u32 = 0xc082;
+    const HV_SYS_REG_TTBR0_EL1: u32 = 0xc100;
+    const HV_SYS_REG_TTBR1_EL1: u32 = 0xc101;
+    const HV_SYS_REG_TCR_EL1: u32 = 0xc102;
+    const HV_SYS_REG_SPSR_EL1: u32 = 0xc200;
+    const HV_SYS_REG_ELR_EL1: u32 = 0xc201;
+    const HV_SYS_REG_SP_EL0: u32 = 0xc208;
+    const HV_SYS_REG_AFSR0_EL1: u32 = 0xc288;
+    const HV_SYS_REG_AFSR1_EL1: u32 = 0xc289;
+    const HV_SYS_REG_ESR_EL1: u32 = 0xc290;
+    const HV_SYS_REG_FAR_EL1: u32 = 0xc300;
+    const HV_SYS_REG_PAR_EL1: u32 = 0xc3a0;
+    const HV_SYS_REG_MAIR_EL1: u32 = 0xc510;
+    const HV_SYS_REG_AMAIR_EL1: u32 = 0xc518;
+    const HV_SYS_REG_VBAR_EL1: u32 = 0xc600;
+    const HV_SYS_REG_CONTEXTIDR_EL1: u32 = 0xc681;
+    const HV_SYS_REG_TPIDR_EL1: u32 = 0xc684;
+    const HV_SYS_REG_CNTKCTL_EL1: u32 = 0xc708;
+    const HV_SYS_REG_CSSELR_EL1: u32 = 0xd000;
+    const HV_SYS_REG_TPIDR_EL0: u32 = 0xde82;
+    const HV_SYS_REG_TPIDRRO_EL0: u32 = 0xde83;
+    const HV_SYS_REG_CNTV_CTL_EL0: u32 = 0xdf19;
+    const HV_SYS_REG_CNTV_CVAL_EL0: u32 = 0xdf1a;
+    const HV_SYS_REG_SP_EL1: u32 = 0xe208;
+
+    // hv_gic register offsets (hv_gic_types.h)
+    const GICD_CTLR: u32 = 0x0000;
+    const GICD_IGROUPR1: u32 = 0x0084;
+    const GICD_ISENABLER1: u32 = 0x0104;
+    const GICD_ISPENDR1: u32 = 0x0204;
+    const GICD_ISACTIVER1: u32 = 0x0304;
+    const GICD_IPRIORITYR8: u32 = 0x0420;
+    const GICD_ICFGR2: u32 = 0x0c08;
+    const GICD_IROUTER32: u32 = 0x6100;
+
+    const GICR_IGROUPR0: u32 = 0x10080;
+    const GICR_ISENABLER0: u32 = 0x10100;
+    const GICR_ISPENDR0: u32 = 0x10200;
+    const GICR_ISACTIVER0: u32 = 0x10300;
+    const GICR_IPRIORITYR0: u32 = 0x10400;
+    const GICR_ICFGR0: u32 = 0x10c00;
+    const GICR_ICFGR1: u32 = 0x10c04;
+
+    const ICC_PMR_EL1: u32 = 0xc230;
+    const ICC_BPR0_EL1: u32 = 0xc643;
+    const ICC_AP0R0_EL1: u32 = 0xc644;
+    const ICC_AP1R0_EL1: u32 = 0xc648;
+    const ICC_BPR1_EL1: u32 = 0xc663;
+    const ICC_CTLR_EL1: u32 = 0xc664;
+    const ICC_SRE_EL1: u32 = 0xc665;
+    const ICC_IGRPEN0_EL1: u32 = 0xc666;
+    const ICC_IGRPEN1_EL1: u32 = 0xc667;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct HvVcpuExitException {
+        syndrome: u64,
+        virtual_address: u64,
+        physical_address: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct HvVcpuExit {
+        reason: u32,
+        exception: HvVcpuExitException,
+    }
+
+    #[link(name = "Hypervisor", kind = "framework")]
+    unsafe extern "C" {
+        fn hv_vm_config_create() -> *mut c_void;
+        fn hv_vm_create(config: *mut c_void) -> i32;
+        fn hv_vm_destroy() -> i32;
+        fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> i32;
+        fn hv_vm_unmap(ipa: u64, size: usize) -> i32;
+        fn hv_vm_protect(ipa: u64, size: usize, flags: u64) -> i32;
+
+        fn hv_vcpu_config_create() -> *mut c_void;
+        fn hv_vcpu_config_get_feature_reg(cfg: *mut c_void, reg: u32, value: *mut u64) -> i32;
+        fn hv_vcpu_create(vcpu: *mut u64, exit: *mut *mut HvVcpuExit, config: *mut c_void) -> i32;
+        fn hv_vcpu_destroy(vcpu: u64) -> i32;
+        fn hv_vcpu_run(vcpu: u64) -> i32;
+        fn hv_vcpus_exit(vcpus: *mut u64, vcpu_count: u32) -> i32;
+        fn hv_vcpu_get_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
+        fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
+        fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut u8) -> i32;
+        fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
+        fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u32, value: u64) -> i32;
+        fn hv_vcpu_set_vtimer_mask(vcpu: u64, masked: bool) -> i32;
+
+        fn hv_gic_config_create() -> *mut c_void;
+        fn hv_gic_config_set_distributor_base(cfg: *mut c_void, base: u64) -> i32;
+        fn hv_gic_config_set_redistributor_base(cfg: *mut c_void, base: u64) -> i32;
+        fn hv_gic_create(cfg: *mut c_void) -> i32;
+        fn hv_gic_set_spi(intid: u32, level: bool) -> i32;
+        fn hv_gic_get_distributor_reg(reg: u32, value: *mut u64) -> i32;
+        fn hv_gic_set_distributor_reg(reg: u32, value: u64) -> i32;
+        fn hv_gic_get_redistributor_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
+        fn hv_gic_set_redistributor_reg(vcpu: u64, reg: u32, value: u64) -> i32;
+        fn hv_gic_get_icc_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
+        fn hv_gic_set_icc_reg(vcpu: u64, reg: u32, value: u64) -> i32;
+    }
+
+    unsafe extern "C" {
+        fn os_release(obj: *mut c_void);
+    }
+
+    fn call_hv_vcpu_set_simd_fp_reg(vcpu: u64, reg: u32, val: &[u8; 16]) -> i32 {
+        static FN_ADDR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let addr = *FN_ADDR.get_or_init(|| {
+            let sym = c"hv_vcpu_set_simd_fp_reg";
+            // SAFETY: Resolves the system Hypervisor.framework symbol once via dlsym.
+            unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr()) as usize }
+        });
+        if addr == 0 {
+            return -1;
+        }
+        let rc: u64;
+        // SAFETY: Apple's `hv_vcpu_set_simd_fp_reg(hv_vcpu_t, hv_simd_fp_reg_t, hv_simd_fp_uchar16_t)`
+        // expects `vcpu` in `x0`, `reg` in `w1`, and the 16-byte ext_vector value in `q0`/`v0`,
+        // returning `hv_return_t` in `w0`. Using inline asm avoids unstable `simd_ffi` while
+        // preserving exact AAPCS64 vector register passing.
+        unsafe {
+            std::arch::asm!(
+                "ldr q0, [{ptr}]",
+                "blr {fn_ptr}",
+                ptr = in(reg) val.as_ptr(),
+                fn_ptr = in(reg) addr,
+                inout("x0") vcpu => rc,
+                in("w1") reg,
+                clobber_abi("C"),
+            );
+        }
+        rc as i32
+    }
+
+    type SetIpaGranuleFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+
+    fn try_set_4kb_ipa_granule(cfg: *mut c_void) -> u64 {
+        let sym = c"hv_vm_config_set_ipa_granule";
+        // SAFETY: Looks up an optional macOS >= 26.0 Hypervisor symbol via dlsym.
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr()) };
+        if p.is_null() {
+            return 16_384;
+        }
+        // SAFETY: Matches Apple's `hv_return_t hv_vm_config_set_ipa_granule(hv_vm_config_t, hv_ipa_granule_t)`.
+        let f: SetIpaGranuleFn = unsafe { std::mem::transmute(p) };
+        let rc = unsafe { f(cfg, HV_IPA_GRANULE_4KB) };
+        if rc == HV_SUCCESS { 4_096 } else { 16_384 }
+    }
+
+    fn check_hv(op: &str, rc: i32) -> Result<(), String> {
+        if rc == HV_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("{op} failed: hv_return_t=0x{rc:08x}"))
+        }
+    }
+
+    fn read_cntfrq_hz() -> u64 {
+        let mut freq: u64;
+        // SAFETY: CNTFRQ_EL0 is an unprivileged read-only architected timer frequency sysreg.
+        unsafe {
+            std::arch::asm!("mrs {0}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+        }
+        freq
+    }
+
+    pub fn probe_hvf_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
+        // SAFETY: Queries immutable Hypervisor.framework feature registers without creating a VM.
+        unsafe {
+            let vcfg = hv_vcpu_config_create();
+            if vcfg.is_null() {
+                return Err("hv_vcpu_config_create returned null".into());
+            }
+            let get = |reg: u32| -> u64 {
+                let mut v = 0u64;
+                let _ = hv_vcpu_config_get_feature_reg(vcfg, reg, &mut v);
+                v
+            };
+            let ctr = get(HV_FEATURE_REG_CTR_EL0);
+            let dczid = get(HV_FEATURE_REG_DCZID_EL0);
+            let raw = Arm64FeatureBaseline {
+                id_aa64pfr0_el1: get(HV_FEATURE_REG_ID_AA64PFR0_EL1),
+                id_aa64pfr1_el1: get(HV_FEATURE_REG_ID_AA64PFR1_EL1),
+                id_aa64isar0_el1: get(HV_FEATURE_REG_ID_AA64ISAR0_EL1),
+                id_aa64isar1_el1: get(HV_FEATURE_REG_ID_AA64ISAR1_EL1),
+                id_aa64mmfr0_el1: get(HV_FEATURE_REG_ID_AA64MMFR0_EL1),
+                id_aa64mmfr1_el1: get(HV_FEATURE_REG_ID_AA64MMFR1_EL1),
+                id_aa64mmfr2_el1: get(HV_FEATURE_REG_ID_AA64MMFR2_EL1),
+                id_aa64dfr0_el1: get(HV_FEATURE_REG_ID_AA64DFR0_EL1),
+            };
+            os_release(vcfg);
+
+            let sym = c"hv_vm_config_set_ipa_granule";
+            let has_4k = !libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr()).is_null();
+            let gic_sym = c"hv_gic_create";
+            let has_gic = !libc::dlsym(libc::RTLD_DEFAULT, gic_sym.as_ptr()).is_null();
+
+            Ok(CoreVmmHostProfile {
+                os: "macos".to_string(),
+                arch: "aarch64".to_string(),
+                host_page_size: 16_384,
+                ipa_granule_bytes: if has_4k { 4_096 } else { 16_384 },
+                cntfrq_hz: read_cntfrq_hz(),
+                cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(ctr, dczid),
+                host_dax_enabled: false,
+                supported: has_gic,
+                id_aa64: Arm64FeatureBaseline::sanitize_host(raw),
+            })
+        }
+    }
+
+    struct RamMeta {
+        dirty_logging: bool,
+        subpage_prot: Vec<u8>,
+        host_16k_mapped: Vec<bool>,
+        dirty_4k_bitmap: Vec<bool>,
+    }
+
+    /// Process-scoped Apple Silicon `Hypervisor.framework` ARM64 VM + GICv3 backend.
+    pub struct HvfArm64Vm {
+        ram_ptr: *mut u8,
+        ram_len: usize,
+        ram_base_gpa: u64,
+        ipa_granule_bytes: u64,
+        meta: Mutex<RamMeta>,
+    }
+
+    // SAFETY: `ram_ptr` owns an anonymous `mmap` region valid until `Drop`; Hypervisor APIs
+    // synchronize stage-2 mappings internally and `meta` guards all per-page tracking state.
+    unsafe impl Send for HvfArm64Vm {}
+    unsafe impl Sync for HvfArm64Vm {}
+
+    impl HvfArm64Vm {
+        /// Create an HVF VM with canonical guest RAM at `CORE_VMM_RAM_BASE_GPA` and GICv3.
+        pub fn create(memory_bytes: u64) -> Result<Self, String> {
+            let aligned_len = ((memory_bytes.max(64 * 1024 * 1024) as usize) + (2 * 1024 * 1024 - 1))
+                & !(2 * 1024 * 1024 - 1);
+            // SAFETY: Allocates anonymous read-write page-aligned memory and initializes HVF VM + GICv3.
+            unsafe {
+                let ptr = libc::mmap(
+                    ptr::null_mut(),
+                    aligned_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                if ptr == libc::MAP_FAILED {
+                    return Err(format!("mmap guest RAM ({aligned_len}) failed"));
+                }
+                let cfg = hv_vm_config_create();
+                if cfg.is_null() {
+                    libc::munmap(ptr, aligned_len);
+                    return Err("hv_vm_config_create returned null".into());
+                }
+                let ipa_granule = try_set_4kb_ipa_granule(cfg);
+                let cr = hv_vm_create(cfg);
+                os_release(cfg);
+                if cr != HV_SUCCESS {
+                    libc::munmap(ptr, aligned_len);
+                    return Err(format!("hv_vm_create failed: 0x{cr:08x}"));
+                }
+                if let Err(e) = check_hv(
+                    "hv_vm_map(ram)",
+                    hv_vm_map(ptr, CORE_VMM_RAM_BASE_GPA, aligned_len, HV_MEMORY_RWX),
+                ) {
+                    let _ = hv_vm_destroy();
+                    libc::munmap(ptr, aligned_len);
+                    return Err(e);
+                }
+                let gcfg = hv_gic_config_create();
+                if gcfg.is_null() {
+                    let _ = hv_vm_unmap(CORE_VMM_RAM_BASE_GPA, aligned_len);
+                    let _ = hv_vm_destroy();
+                    libc::munmap(ptr, aligned_len);
+                    return Err("hv_gic_config_create returned null".into());
+                }
+                let _ = hv_gic_config_set_distributor_base(gcfg, CORE_VMM_GICD_BASE);
+                let _ = hv_gic_config_set_redistributor_base(gcfg, CORE_VMM_GICR_BASE);
+                let gr = hv_gic_create(gcfg);
+                os_release(gcfg);
+                if gr != HV_SUCCESS {
+                    let _ = hv_vm_unmap(CORE_VMM_RAM_BASE_GPA, aligned_len);
+                    let _ = hv_vm_destroy();
+                    libc::munmap(ptr, aligned_len);
+                    return Err(format!("hv_gic_create failed: 0x{gr:08x}"));
+                }
+                let n4k = aligned_len / 4096;
+                let n16k = aligned_len / 16_384;
+                Ok(Self {
+                    ram_ptr: ptr.cast::<u8>(),
+                    ram_len: aligned_len,
+                    ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
+                    ipa_granule_bytes: ipa_granule,
+                    meta: Mutex::new(RamMeta {
+                        dirty_logging: false,
+                        subpage_prot: vec![HV_MEMORY_RWX as u8; n4k],
+                        host_16k_mapped: vec![true; n16k],
+                        dirty_4k_bitmap: vec![false; n4k],
+                    }),
+                })
+            }
+        }
+
+        pub fn ram_base_gpa(&self) -> u64 {
+            self.ram_base_gpa
+        }
+
+        pub fn ram_len(&self) -> usize {
+            self.ram_len
+        }
+
+        pub fn ipa_granule_bytes(&self) -> u64 {
+            self.ipa_granule_bytes
+        }
+
+        pub fn raw_ram_ptr(&self) -> *mut u8 {
+            self.ram_ptr
+        }
+
+        fn gpa_to_off(&self, gpa: u64, len: usize) -> Result<usize, String> {
+            let off = gpa
+                .checked_sub(self.ram_base_gpa)
+                .ok_or_else(|| format!("GPA 0x{gpa:x} below RAM base"))?;
+            let off = usize::try_from(off).map_err(|_| "GPA overflow".to_string())?;
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| "GPA len overflow".to_string())?;
+            if end > self.ram_len {
+                return Err(format!("GPA 0x{gpa:x}+{len} beyond RAM len {}", self.ram_len));
+            }
+            Ok(off)
+        }
+
+        pub fn read_guest(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
+            let off = self.gpa_to_off(gpa, out.len())?;
+            // SAFETY: Bounds checked against `[ram_ptr, ram_ptr + ram_len)`.
+            unsafe {
+                ptr::copy_nonoverlapping(self.ram_ptr.add(off), out.as_mut_ptr(), out.len());
+            }
+            Ok(())
+        }
+
+        pub fn write_guest(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+            let off = self.gpa_to_off(gpa, data.len())?;
+            // SAFETY: Bounds checked against `[ram_ptr, ram_ptr + ram_len)`.
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), self.ram_ptr.add(off), data.len());
+            }
+            if let Ok(mut meta) = self.meta.lock() {
+                if meta.dirty_logging {
+                    let p0 = off / 4096;
+                    let p1 = (off + data.len().saturating_sub(1)) / 4096;
+                    for idx in p0..=p1.min(meta.dirty_4k_bitmap.len().saturating_sub(1)) {
+                        meta.dirty_4k_bitmap[idx] = true;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub fn is_subpage_evicted(&self, ipa: u64) -> bool {
+            let Some(off) = ipa.checked_sub(self.ram_base_gpa) else {
+                return false;
+            };
+            let idx = (off as usize) / 4096;
+            self.meta
+                .lock()
+                .ok()
+                .and_then(|m| m.subpage_prot.get(idx).copied())
+                .is_some_and(|p| p == 0)
+        }
+
+        pub fn is_dirty_logging(&self) -> bool {
+            self.meta.lock().map(|m| m.dirty_logging).unwrap_or(false)
+        }
+
+        pub fn enable_dirty_log(&self) -> Result<(), String> {
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            meta.dirty_logging = true;
+            meta.dirty_4k_bitmap.fill(false);
+            let step = self.ipa_granule_bytes as usize;
+            let mut off = 0usize;
+            while off < self.ram_len {
+                let any_evicted = (off / 4096..((off + step) / 4096))
+                    .any(|i| meta.subpage_prot[i] == 0);
+                if !any_evicted {
+                    // SAFETY: Aligned to `ipa_granule_bytes` within mapped guest RAM.
+                    let rc = unsafe {
+                        hv_vm_protect(
+                            self.ram_base_gpa + off as u64,
+                            step,
+                            HV_MEMORY_READ | HV_MEMORY_EXEC,
+                        )
+                    };
+                    if rc == HV_SUCCESS {
+                        for i in off / 4096..((off + step) / 4096) {
+                            meta.subpage_prot[i] = (HV_MEMORY_READ | HV_MEMORY_EXEC) as u8;
+                        }
+                    }
+                }
+                off += step;
+            }
+            Ok(())
+        }
+
+        pub fn disable_dirty_log(&self) -> Result<(), String> {
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            meta.dirty_logging = false;
+            let step = self.ipa_granule_bytes as usize;
+            let mut off = 0usize;
+            while off < self.ram_len {
+                let any_evicted = (off / 4096..((off + step) / 4096))
+                    .any(|i| meta.subpage_prot[i] == 0);
+                if !any_evicted {
+                    // SAFETY: Aligned to `ipa_granule_bytes` within mapped guest RAM.
+                    let rc = unsafe {
+                        hv_vm_protect(self.ram_base_gpa + off as u64, step, HV_MEMORY_RWX)
+                    };
+                    if rc == HV_SUCCESS {
+                        for i in off / 4096..((off + step) / 4096) {
+                            meta.subpage_prot[i] = HV_MEMORY_RWX as u8;
+                        }
+                    }
+                }
+                off += step;
+            }
+            Ok(())
+        }
+
+        pub fn mark_dirty_and_unprotect(&self, ipa: u64) -> Result<(), String> {
+            let off = self.gpa_to_off(ipa & !0xfff, 4096)?;
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            let step = self.ipa_granule_bytes as usize;
+            let aligned_off = (off / step) * step;
+            // SAFETY: Unprotects the enclosing IPA granule to RWX after recording dirty 4K pages.
+            check_hv(
+                "hv_vm_protect(rw)",
+                unsafe {
+                    hv_vm_protect(self.ram_base_gpa + aligned_off as u64, step, HV_MEMORY_RWX)
+                },
+            )?;
+            for i in (aligned_off / 4096)..((aligned_off + step) / 4096) {
+                meta.subpage_prot[i] = HV_MEMORY_RWX as u8;
+                meta.dirty_4k_bitmap[i] = true;
+            }
+            Ok(())
+        }
+
+        pub fn take_dirty_4kb_pages(&self) -> Result<Vec<u64>, String> {
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            let mut out = Vec::new();
+            let step = self.ipa_granule_bytes as usize;
+            for (idx, dirty) in meta.dirty_4k_bitmap.iter_mut().enumerate() {
+                if *dirty {
+                    *dirty = false;
+                    let gpa = self.ram_base_gpa + (idx as u64) * 4096;
+                    out.push(gpa);
+                }
+            }
+            if meta.dirty_logging {
+                for gpa in &out {
+                    let off = (gpa - self.ram_base_gpa) as usize;
+                    let aligned_off = (off / step) * step;
+                    // SAFETY: Re-arms write protection for next dirty round on aligned granule.
+                    let _ = unsafe {
+                        hv_vm_protect(
+                            self.ram_base_gpa + aligned_off as u64,
+                            step,
+                            HV_MEMORY_READ | HV_MEMORY_EXEC,
+                        )
+                    };
+                }
+            }
+            Ok(out)
+        }
+
+        /// Evict one `4 KiB` sub-page; reclaims enclosing `16 KiB` XNU host page ONLY when all
+        /// four `4 KiB` sub-pages have been cleared (`hv_vm_protect(..., 0)` + `hv_vm_unmap`).
+        pub fn evict_4kb_subpage(&self, gpa: u64) -> Result<bool, String> {
+            let sub_gpa = gpa & !0xfff;
+            let off = self.gpa_to_off(sub_gpa, 4096)?;
+            let sub_idx = off / 4096;
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            if self.ipa_granule_bytes == 4096 {
+                check_hv(
+                    "hv_vm_protect(0)",
+                    // SAFETY: Valid 4 KiB-aligned guest IPA when HV_IPA_GRANULE_4KB is active.
+                    unsafe { hv_vm_protect(sub_gpa, 4096, 0) },
+                )?;
+            }
+            meta.subpage_prot[sub_idx] = 0;
+
+            let host_idx = off / 16_384;
+            let base_sub = host_idx * 4;
+            let all_cleared = (base_sub..base_sub + 4).all(|i| meta.subpage_prot[i] == 0);
+            if all_cleared && meta.host_16k_mapped[host_idx] {
+                let host_gpa = self.ram_base_gpa + (host_idx as u64) * 16_384;
+                let host_ptr = unsafe { self.ram_ptr.add(host_idx * 16_384) };
+                // SAFETY: All four 4 KiB sub-pages are cleared; safe to unmap & mark reusable.
+                check_hv(
+                    "hv_vm_unmap(16k)",
+                    unsafe { hv_vm_unmap(host_gpa, 16_384) },
+                )?;
+                let _ = unsafe { libc::madvise(host_ptr.cast(), 16_384, libc::MADV_FREE_REUSABLE) };
+                meta.host_16k_mapped[host_idx] = false;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        /// Fault in a previously evicted `4 KiB` sub-page, remapping its enclosing `16 KiB` host
+        /// page (`MADV_FREE_REUSE` + `hv_vm_map`) while preserving sibling protections.
+        pub fn fault_in_4kb_subpage(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+            if data.len() != 4096 {
+                return Err("fault_in_4kb_subpage expects 4096 bytes".into());
+            }
+            let sub_gpa = gpa & !0xfff;
+            let off = self.gpa_to_off(sub_gpa, 4096)?;
+            let sub_idx = off / 4096;
+            let host_idx = off / 16_384;
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            if !meta.host_16k_mapped[host_idx] {
+                let host_off = host_idx * 16_384;
+                let host_gpa = self.ram_base_gpa + host_off as u64;
+                let host_ptr = unsafe { self.ram_ptr.add(host_off) };
+                let _ = unsafe { libc::madvise(host_ptr.cast(), 16_384, libc::MADV_FREE_REUSE) };
+                let init_prot = if self.ipa_granule_bytes == 4096 {
+                    0
+                } else {
+                    HV_MEMORY_RWX
+                };
+                // SAFETY: Re-maps valid 16 KiB-aligned anonymous mmap page back into guest IPA space.
+                check_hv(
+                    "hv_vm_map(16k-reuse)",
+                    unsafe { hv_vm_map(host_ptr.cast(), host_gpa, 16_384, init_prot) },
+                )?;
+                meta.host_16k_mapped[host_idx] = true;
+            }
+            // SAFETY: Bounds checked above.
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), self.ram_ptr.add(off), 4096);
+            }
+            meta.subpage_prot[sub_idx] = HV_MEMORY_RWX as u8;
+            if self.ipa_granule_bytes == 4096 {
+                check_hv(
+                    "hv_vm_protect(4k-rwx)",
+                    unsafe { hv_vm_protect(sub_gpa, 4096, HV_MEMORY_RWX) },
+                )?;
+            }
+            Ok(())
+        }
+
+        pub fn set_spi(&self, intid: u32, level: bool) -> Result<(), String> {
+            // SAFETY: Thread-safe Hypervisor.framework SPI assertion call for INTID >= 32.
+            check_hv("hv_gic_set_spi", unsafe { hv_gic_set_spi(intid, level) })
+        }
+
+        pub fn save_gic_dist(&self) -> Result<GicV3Snapshot, String> {
+            let get_d = |reg: u32| -> Result<u64, String> {
+                let mut v = 0u64;
+                check_hv("hv_gic_get_distributor_reg", unsafe {
+                    hv_gic_get_distributor_reg(reg, &mut v)
+                })?;
+                Ok(v)
+            };
+            let ctlr = get_d(GICD_CTLR)? as u32;
+            let mut igroupr = Vec::with_capacity(4);
+            let mut isenabler = Vec::with_capacity(4);
+            let mut ispendr = Vec::with_capacity(4);
+            let mut isactiver = Vec::with_capacity(4);
+            for i in 0..4u32 {
+                igroupr.push(get_d(GICD_IGROUPR1 + i * 4)? as u32);
+                isenabler.push(get_d(GICD_ISENABLER1 + i * 4)? as u32);
+                ispendr.push(get_d(GICD_ISPENDR1 + i * 4)? as u32);
+                isactiver.push(get_d(GICD_ISACTIVER1 + i * 4)? as u32);
+            }
+            let mut ipriorityr = Vec::with_capacity(32);
+            for i in 0..32u32 {
+                ipriorityr.push(get_d(GICD_IPRIORITYR8 + i * 4)? as u32);
+            }
+            let mut icfgr = Vec::with_capacity(8);
+            for i in 0..8u32 {
+                icfgr.push(get_d(GICD_ICFGR2 + i * 4)? as u32);
+            }
+            let mut irouter = Vec::with_capacity(128);
+            for i in 0..128u32 {
+                irouter.push(get_d(GICD_IROUTER32 + i * 8)?);
+            }
+            Ok(GicV3Snapshot {
+                gicd_ctlr: ctlr,
+                gicd_igroupr: igroupr,
+                gicd_isenabler: isenabler,
+                gicd_ispendr: ispendr,
+                gicd_isactiver: isactiver,
+                gicd_ipriorityr: ipriorityr,
+                gicd_icfgr: icfgr,
+                gicd_irouter: irouter,
+                spi_line_levels: vec![0; 4],
+                redistributors: Vec::new(),
+                icc: Vec::new(),
+            })
+        }
+
+        pub fn restore_gic_dist(&self, snap: &GicV3Snapshot) -> Result<(), String> {
+            let set_d = |name: &str, reg: u32, v: u64| {
+                if let Err(e) = check_hv(name, unsafe { hv_gic_set_distributor_reg(reg, v) }) {
+                    eprintln!("core.vmm hvf restore_gic_dist({name}, 0x{reg:x}): {e}");
+                }
+            };
+            for (i, &w) in snap.gicd_igroupr.iter().take(4).enumerate() {
+                set_d("GICD_IGROUPR", GICD_IGROUPR1 + (i as u32) * 4, u64::from(w));
+            }
+            for (i, &w) in snap.gicd_ipriorityr.iter().take(32).enumerate() {
+                set_d("GICD_IPRIORITYR", GICD_IPRIORITYR8 + (i as u32) * 4, u64::from(w));
+            }
+            for (i, &w) in snap.gicd_icfgr.iter().take(8).enumerate() {
+                set_d("GICD_ICFGR", GICD_ICFGR2 + (i as u32) * 4, u64::from(w));
+            }
+            for (i, &w) in snap.gicd_irouter.iter().take(128).enumerate() {
+                set_d("GICD_IROUTER", GICD_IROUTER32 + (i as u32) * 8, w);
+            }
+            for (i, &w) in snap.gicd_isenabler.iter().take(4).enumerate() {
+                set_d("GICD_ISENABLER", GICD_ISENABLER1 + (i as u32) * 4, u64::from(w));
+            }
+            for (i, &w) in snap.gicd_isactiver.iter().take(4).enumerate() {
+                set_d("GICD_ISACTIVER", GICD_ISACTIVER1 + (i as u32) * 4, u64::from(w));
+            }
+            for (i, &w) in snap.gicd_ispendr.iter().take(4).enumerate() {
+                set_d("GICD_ISPENDR", GICD_ISPENDR1 + (i as u32) * 4, u64::from(w));
+            }
+            // Ensure EnableGrp1 (bit 0) | EnableGrp1A (bit 1) | ARE_NS (bit 4) stay enabled on HVF.
+            set_d("GICD_CTLR", GICD_CTLR, u64::from(snap.gicd_ctlr | 0x13));
+            for (wi, &word) in snap.spi_line_levels.iter().take(4).enumerate() {
+                for bit in 0..32u32 {
+                    if (word >> bit) & 1 != 0 {
+                        let _ = self.set_spi(32 + (wi as u32) * 32 + bit, true);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub fn exit_vcpus(&self, vcpu_handles: &[u64]) -> Result<(), String> {
+            if vcpu_handles.is_empty() {
+                return Ok(());
+            }
+            let mut copy = vcpu_handles.to_vec();
+            check_hv("hv_vcpus_exit", unsafe {
+                hv_vcpus_exit(copy.as_mut_ptr(), copy.len() as u32)
+            })
+        }
+    }
+
+    impl Drop for HvfArm64Vm {
+        fn drop(&mut self) {
+            // SAFETY: Unmaps and releases the owned guest RAM region and destroys the HVF VM.
+            unsafe {
+                let _ = hv_vm_unmap(self.ram_base_gpa, self.ram_len);
+                let _ = hv_vm_destroy();
+                let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
+            }
+        }
+    }
+
+    /// One HVF vCPU handle bound to the calling OS thread.
+    pub struct HvfArm64Vcpu {
+        vcpu: u64,
+        exit_ptr: *mut HvVcpuExit,
+        vcpu_index: u32,
+    }
+
+    impl HvfArm64Vcpu {
+        pub fn create(vcpu_index: u32, baseline: Option<&Arm64FeatureBaseline>) -> Result<Self, String> {
+            let mut vcpu = 0u64;
+            let mut exit_ptr: *mut HvVcpuExit = ptr::null_mut();
+            // SAFETY: Creates one vCPU on the current thread inside the process-wide HVF VM.
+            check_hv("hv_vcpu_create", unsafe {
+                hv_vcpu_create(&mut vcpu, &mut exit_ptr, ptr::null_mut())
+            })?;
+            let me = Self {
+                vcpu,
+                exit_ptr,
+                vcpu_index,
+            };
+            // Always set MPIDR_EL1 Aff0 = vcpu_index cleanly.
+            let _ = me.set_sys_reg(HV_SYS_REG_MPIDR_EL1, 0x8000_0000 | u64::from(vcpu_index));
+            if let Some(b) = baseline {
+                let _ = me.apply_feature_baseline(b);
+            }
+            Ok(me)
+        }
+
+        pub fn raw_handle(&self) -> u64 {
+            self.vcpu
+        }
+
+        pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64PFR0_EL1, b.id_aa64pfr0_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
+            Ok(())
+        }
+
+        pub fn get_reg(&self, reg: u32) -> Result<u64, String> {
+            let mut val = 0u64;
+            check_hv("hv_vcpu_get_reg", unsafe {
+                hv_vcpu_get_reg(self.vcpu, reg, &mut val)
+            })?;
+            Ok(val)
+        }
+
+        pub fn set_reg(&self, reg: u32, val: u64) -> Result<(), String> {
+            if reg == 31 {
+                return self.set_pc(val);
+            }
+            check_hv("hv_vcpu_set_reg", unsafe {
+                hv_vcpu_set_reg(self.vcpu, reg, val)
+            })
+        }
+
+        pub fn get_pc(&self) -> Result<u64, String> {
+            self.get_reg(HV_REG_PC)
+        }
+
+        pub fn set_pc(&self, pc: u64) -> Result<(), String> {
+            check_hv("hv_vcpu_set_reg(PC)", unsafe {
+                hv_vcpu_set_reg(self.vcpu, HV_REG_PC, pc)
+            })
+        }
+
+        pub fn set_cpsr(&self, cpsr: u64) -> Result<(), String> {
+            check_hv("hv_vcpu_set_reg(CPSR)", unsafe {
+                hv_vcpu_set_reg(self.vcpu, HV_REG_CPSR, cpsr)
+            })
+        }
+
+        pub fn get_sys_reg(&self, reg: u32) -> Result<u64, String> {
+            let mut val = 0u64;
+            check_hv("hv_vcpu_get_sys_reg", unsafe {
+                hv_vcpu_get_sys_reg(self.vcpu, reg, &mut val)
+            })?;
+            Ok(val)
+        }
+
+        pub fn set_sys_reg(&self, reg: u32, val: u64) -> Result<(), String> {
+            check_hv("hv_vcpu_set_sys_reg", unsafe {
+                hv_vcpu_set_sys_reg(self.vcpu, reg, val)
+            })
+        }
+
+        pub fn advance_pc_4(&self) -> Result<(), String> {
+            let pc = self.get_pc()?;
+            self.set_pc(pc.wrapping_add(4))
+        }
+
+        pub fn run_once(&self, vm: &HvfArm64Vm) -> Result<HvfVcpuExitEvent, String> {
+            check_hv("hv_vcpu_run", unsafe { hv_vcpu_run(self.vcpu) })?;
+            // SAFETY: `exit_ptr` is owned by this vCPU and valid until `hv_vcpu_destroy`.
+            let exit = unsafe { *self.exit_ptr };
+            match exit.reason {
+                HV_EXIT_REASON_CANCELED => Ok(HvfVcpuExitEvent::Canceled),
+                HV_EXIT_REASON_VTIMER_ACTIVATED => {
+                    let _ = unsafe { hv_vcpu_set_vtimer_mask(self.vcpu, false) };
+                    Ok(HvfVcpuExitEvent::VTimerActivated)
+                }
+                HV_EXIT_REASON_EXCEPTION => {
+                    let esr = exit.exception.syndrome;
+                    let ec = (esr >> 26) & 0x3f;
+                    let ipa = exit.exception.physical_address;
+                    match ec {
+                        0x24 => {
+                            if vm.is_subpage_evicted(ipa) {
+                                return Ok(HvfVcpuExitEvent::RemotePageFault { ipa });
+                            }
+                            let is_ram = ipa >= vm.ram_base_gpa()
+                                && ipa < vm.ram_base_gpa() + (vm.ram_len() as u64);
+                            let wnr = (esr >> 6) & 1 != 0;
+                            if is_ram && wnr && vm.is_dirty_logging() {
+                                return Ok(HvfVcpuExitEvent::DirtyWriteFault { ipa });
+                            }
+                            let sas = (esr >> 22) & 3;
+                            let len = 1usize << sas;
+                            let sse = (esr >> 21) & 1 != 0;
+                            let srt = ((esr >> 16) & 0x1f) as u32;
+                            if wnr {
+                                let val = if srt == 31 { 0 } else { self.get_reg(srt)? };
+                                Ok(HvfVcpuExitEvent::MmioWrite { ipa, len, srt, val })
+                            } else {
+                                Ok(HvfVcpuExitEvent::MmioRead { ipa, len, srt, sse })
+                            }
+                        }
+                        0x16 => Ok(HvfVcpuExitEvent::Hvc {
+                            imm: (esr & 0xffff) as u16,
+                        }),
+                        0x01 => Ok(HvfVcpuExitEvent::Wfi),
+                        0x18 => {
+                            let is_write = (esr & 1) == 0;
+                            let rt = ((esr >> 5) & 0x1f) as u32;
+                            Ok(HvfVcpuExitEvent::SysRegTrap { is_write, rt })
+                        }
+                        _ => Err(format!(
+                            "unexpected HVF exception EC=0x{ec:02x} ESR=0x{esr:016x} IPA=0x{ipa:x} PC=0x{:x}",
+                            self.get_pc().unwrap_or(0)
+                        )),
+                    }
+                }
+                other => Ok(HvfVcpuExitEvent::Unknown(other)),
+            }
+        }
+
+        pub fn save_state(&self, powered_on: bool) -> Result<Arm64VcpuState, String> {
+            let mut x = Vec::with_capacity(31);
+            for i in 0..31u32 {
+                x.push(self.get_reg(i)?);
+            }
+            let mut v_regs = Vec::with_capacity(512);
+            for i in 0..32u32 {
+                let mut q = [0u8; 16];
+                check_hv("hv_vcpu_get_simd_fp_reg", unsafe {
+                    hv_vcpu_get_simd_fp_reg(self.vcpu, i, q.as_mut_ptr())
+                })?;
+                v_regs.extend_from_slice(&q);
+            }
+            Ok(Arm64VcpuState {
+                vcpu_index: self.vcpu_index,
+                powered_on,
+                x,
+                sp_el0: self.get_sys_reg(HV_SYS_REG_SP_EL0)?,
+                sp_el1: self.get_sys_reg(HV_SYS_REG_SP_EL1)?,
+                pc: self.get_pc()?,
+                pstate: self.get_reg(HV_REG_CPSR)?,
+                elr_el1: self.get_sys_reg(HV_SYS_REG_ELR_EL1)?,
+                spsr_el1: self.get_sys_reg(HV_SYS_REG_SPSR_EL1)?,
+                v_regs,
+                fpcr: self.get_reg(HV_REG_FPCR)?,
+                fpsr: self.get_reg(HV_REG_FPSR)?,
+                sctlr_el1: self.get_sys_reg(HV_SYS_REG_SCTLR_EL1)?,
+                actlr_el1: self.get_sys_reg(HV_SYS_REG_ACTLR_EL1).unwrap_or(0),
+                cpacr_el1: self.get_sys_reg(HV_SYS_REG_CPACR_EL1)?,
+                ttbr0_el1: self.get_sys_reg(HV_SYS_REG_TTBR0_EL1)?,
+                ttbr1_el1: self.get_sys_reg(HV_SYS_REG_TTBR1_EL1)?,
+                tcr_el1: self.get_sys_reg(HV_SYS_REG_TCR_EL1)?,
+                esr_el1: self.get_sys_reg(HV_SYS_REG_ESR_EL1)?,
+                far_el1: self.get_sys_reg(HV_SYS_REG_FAR_EL1)?,
+                par_el1: self.get_sys_reg(HV_SYS_REG_PAR_EL1)?,
+                mair_el1: self.get_sys_reg(HV_SYS_REG_MAIR_EL1)?,
+                amair_el1: self.get_sys_reg(HV_SYS_REG_AMAIR_EL1)?,
+                vbar_el1: self.get_sys_reg(HV_SYS_REG_VBAR_EL1)?,
+                contextidr_el1: self.get_sys_reg(HV_SYS_REG_CONTEXTIDR_EL1)?,
+                tpidr_el0: self.get_sys_reg(HV_SYS_REG_TPIDR_EL0)?,
+                tpidrro_el0: self.get_sys_reg(HV_SYS_REG_TPIDRRO_EL0)?,
+                tpidr_el1: self.get_sys_reg(HV_SYS_REG_TPIDR_EL1)?,
+                cntkctl_el1: self.get_sys_reg(HV_SYS_REG_CNTKCTL_EL1)?,
+                csselr_el1: self.get_sys_reg(HV_SYS_REG_CSSELR_EL1)?,
+                mdscr_el1: self.get_sys_reg(HV_SYS_REG_MDSCR_EL1)?,
+                afsr0_el1: self.get_sys_reg(HV_SYS_REG_AFSR0_EL1)?,
+                afsr1_el1: self.get_sys_reg(HV_SYS_REG_AFSR1_EL1)?,
+                mpidr_el1: self.get_sys_reg(HV_SYS_REG_MPIDR_EL1)?,
+                midr_el1: self.get_sys_reg(HV_SYS_REG_MIDR_EL1)?,
+                cntv_ctl_el0: self.get_sys_reg(HV_SYS_REG_CNTV_CTL_EL0)?,
+                cntv_cval_el0: self.get_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0)?,
+            })
+        }
+
+        pub fn restore_state(&self, st: &Arm64VcpuState) -> Result<(), String> {
+            for (i, &val) in st.x.iter().take(31).enumerate() {
+                self.set_reg(i as u32, val)?;
+            }
+            for i in 0..32usize {
+                if (i + 1) * 16 <= st.v_regs.len() {
+                    let mut q = [0u8; 16];
+                    q.copy_from_slice(&st.v_regs[i * 16..(i + 1) * 16]);
+                    check_hv(
+                        "hv_vcpu_set_simd_fp_reg",
+                        call_hv_vcpu_set_simd_fp_reg(self.vcpu, i as u32, &q),
+                    )?;
+                }
+            }
+            self.set_pc(st.pc)?;
+            self.set_cpsr(st.pstate)?;
+            let _ = unsafe { hv_vcpu_set_reg(self.vcpu, HV_REG_FPCR, st.fpcr) };
+            let _ = unsafe { hv_vcpu_set_reg(self.vcpu, HV_REG_FPSR, st.fpsr) };
+            self.set_sys_reg(HV_SYS_REG_SP_EL0, st.sp_el0)?;
+            self.set_sys_reg(HV_SYS_REG_SP_EL1, st.sp_el1)?;
+            self.set_sys_reg(HV_SYS_REG_ELR_EL1, st.elr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_SPSR_EL1, st.spsr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_SCTLR_EL1, st.sctlr_el1)?;
+            let _ = self.set_sys_reg(HV_SYS_REG_ACTLR_EL1, st.actlr_el1);
+            self.set_sys_reg(HV_SYS_REG_CPACR_EL1, st.cpacr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_TTBR0_EL1, st.ttbr0_el1)?;
+            self.set_sys_reg(HV_SYS_REG_TTBR1_EL1, st.ttbr1_el1)?;
+            self.set_sys_reg(HV_SYS_REG_TCR_EL1, st.tcr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_ESR_EL1, st.esr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_FAR_EL1, st.far_el1)?;
+            self.set_sys_reg(HV_SYS_REG_PAR_EL1, st.par_el1)?;
+            self.set_sys_reg(HV_SYS_REG_MAIR_EL1, st.mair_el1)?;
+            self.set_sys_reg(HV_SYS_REG_AMAIR_EL1, st.amair_el1)?;
+            self.set_sys_reg(HV_SYS_REG_VBAR_EL1, st.vbar_el1)?;
+            self.set_sys_reg(HV_SYS_REG_CONTEXTIDR_EL1, st.contextidr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_TPIDR_EL0, st.tpidr_el0)?;
+            self.set_sys_reg(HV_SYS_REG_TPIDRRO_EL0, st.tpidrro_el0)?;
+            self.set_sys_reg(HV_SYS_REG_TPIDR_EL1, st.tpidr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_CNTKCTL_EL1, st.cntkctl_el1)?;
+            self.set_sys_reg(HV_SYS_REG_CSSELR_EL1, st.csselr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_MDSCR_EL1, st.mdscr_el1)?;
+            self.set_sys_reg(HV_SYS_REG_AFSR0_EL1, st.afsr0_el1)?;
+            self.set_sys_reg(HV_SYS_REG_AFSR1_EL1, st.afsr1_el1)?;
+            let _ = self.set_sys_reg(HV_SYS_REG_MPIDR_EL1, st.mpidr_el1);
+            let _ = self.set_sys_reg(HV_SYS_REG_MIDR_EL1, st.midr_el1);
+            let cval = if (st.cntv_ctl_el0 & 1) != 0 {
+                0u64
+            } else {
+                st.cntv_cval_el0
+            };
+            let _ = self.set_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0, cval);
+            let _ = self.set_sys_reg(HV_SYS_REG_CNTV_CTL_EL0, st.cntv_ctl_el0);
+            // Unmask vtimer delivery immediately after restoring cross-OS timer state.
+            let _ = unsafe { hv_vcpu_set_vtimer_mask(self.vcpu, false) };
+            Ok(())
+        }
+
+        pub fn save_gic_local(&self) -> Result<(GicV3RedistSnapshot, GicV3IccSnapshot), String> {
+            let get_r = |reg: u32| -> Result<u64, String> {
+                let mut v = 0u64;
+                check_hv("hv_gic_get_redistributor_reg", unsafe {
+                    hv_gic_get_redistributor_reg(self.vcpu, reg, &mut v)
+                })?;
+                Ok(v)
+            };
+            let mut ipriorityr = Vec::with_capacity(8);
+            for i in 0..8u32 {
+                ipriorityr.push(get_r(GICR_IPRIORITYR0 + i * 4)? as u32);
+            }
+            let redist = GicV3RedistSnapshot {
+                vcpu_index: self.vcpu_index,
+                ctlr: 0,
+                waker: 0,
+                igroupr0: get_r(GICR_IGROUPR0)? as u32,
+                isenabler0: get_r(GICR_ISENABLER0)? as u32,
+                ispendr0: get_r(GICR_ISPENDR0)? as u32,
+                isactiver0: get_r(GICR_ISACTIVER0)? as u32,
+                ipriorityr,
+                icfgr0: get_r(GICR_ICFGR0)? as u32,
+                icfgr1: get_r(GICR_ICFGR1)? as u32,
+            };
+            let get_i = |reg: u32| -> u64 {
+                let mut v = 0u64;
+                let _ = unsafe { hv_gic_get_icc_reg(self.vcpu, reg, &mut v) };
+                v
+            };
+            let icc = GicV3IccSnapshot {
+                vcpu_index: self.vcpu_index,
+                pmr_el1: get_i(ICC_PMR_EL1),
+                bpr0_el1: get_i(ICC_BPR0_EL1),
+                bpr1_el1: get_i(ICC_BPR1_EL1),
+                ap0r0_el1: get_i(ICC_AP0R0_EL1),
+                ap1r0_el1: get_i(ICC_AP1R0_EL1),
+                ctlr_el1: get_i(ICC_CTLR_EL1),
+                sre_el1: get_i(ICC_SRE_EL1),
+                igrpen0_el1: get_i(ICC_IGRPEN0_EL1),
+                igrpen1_el1: get_i(ICC_IGRPEN1_EL1),
+            };
+            Ok((redist, icc))
+        }
+
+        pub fn restore_gic_local(
+            &self,
+            redist: &GicV3RedistSnapshot,
+            icc: &GicV3IccSnapshot,
+        ) -> Result<(), String> {
+            let set_r = |reg: u32, val: u64| {
+                let _ = unsafe { hv_gic_set_redistributor_reg(self.vcpu, reg, val) };
+            };
+            set_r(GICR_IGROUPR0, u64::from(redist.igroupr0));
+            for (i, &w) in redist.ipriorityr.iter().take(8).enumerate() {
+                set_r(GICR_IPRIORITYR0 + (i as u32) * 4, u64::from(w));
+            }
+            // Note: HVF treats GICR_ICFGR0 as read-only for SGIs (KVM exports 0xaaaaaaaa),
+            // so ignore individual write rejections rather than skipping ISENABLER0 / ICC_*.
+            set_r(GICR_ICFGR0, u64::from(redist.icfgr0));
+            set_r(GICR_ICFGR1, u64::from(redist.icfgr1));
+            set_r(GICR_ISENABLER0, u64::from(redist.isenabler0));
+            set_r(GICR_ISACTIVER0, u64::from(redist.isactiver0));
+            set_r(GICR_ISPENDR0, u64::from(redist.ispendr0));
+
+            let set_i = |reg: u32, val: u64| {
+                let _ = unsafe { hv_gic_set_icc_reg(self.vcpu, reg, val) };
+            };
+            set_i(ICC_SRE_EL1, icc.sre_el1 | 1);
+            set_i(ICC_PMR_EL1, icc.pmr_el1);
+            set_i(ICC_BPR0_EL1, icc.bpr0_el1);
+            set_i(ICC_BPR1_EL1, icc.bpr1_el1);
+            set_i(ICC_AP0R0_EL1, icc.ap0r0_el1);
+            set_i(ICC_AP1R0_EL1, icc.ap1r0_el1);
+            set_i(ICC_CTLR_EL1, icc.ctlr_el1);
+            set_i(ICC_IGRPEN0_EL1, icc.igrpen0_el1);
+            set_i(ICC_IGRPEN1_EL1, icc.igrpen1_el1);
+            Ok(())
+        }
+    }
+
+    impl Drop for HvfArm64Vcpu {
+        fn drop(&mut self) {
+            // SAFETY: Destroys vCPU owned by this struct on its creating thread.
+            unsafe {
+                let _ = hv_vcpu_destroy(self.vcpu);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use darwin::{HvfArm64Vcpu, HvfArm64Vm};

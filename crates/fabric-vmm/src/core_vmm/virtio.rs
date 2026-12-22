@@ -1,0 +1,1594 @@
+//! Pure-Rust VirtIO MMIO v2 transport and devices (`virtio-blk`, `virtio-vsock`,
+//! `virtio-net`, `virtio-rng`, `virtio-fs`) backed by `CoreVmmMemory::pin_range` DMA guards.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use fabric_schema::arm64_state::{
+    CORE_VMM_VIRTIO_SPI_BASE, VirtioMmioDeviceSnapshot, VirtioQueueSnapshot,
+};
+
+use crate::core_vmm::devices::GicSpiShadow;
+use crate::core_vmm::memory::CoreVmmMemory;
+
+const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
+const VIRTIO_MMIO_VERSION: u32 = 2;
+const VIRTIO_MMIO_VENDOR: u32 = 0x554d_4551;
+const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+const VIRTQ_DESC_F_NEXT: u16 = 1;
+const VIRTQ_DESC_F_WRITE: u16 = 2;
+const QUEUE_MAX_SIZE: u32 = 256;
+
+#[derive(Debug, Clone, Default)]
+pub struct VirtQueue {
+    pub size: u32,
+    pub ready: bool,
+    pub desc_table: u64,
+    pub avail_ring: u64,
+    pub used_ring: u64,
+    pub next_avail: u16,
+    pub next_used: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct DescBuf {
+    pub addr: u64,
+    pub len: u32,
+    pub is_write: bool,
+}
+
+impl VirtQueue {
+    pub fn pop_chain(&mut self, mem: &CoreVmmMemory) -> Option<(u16, Vec<DescBuf>)> {
+        if !self.ready || self.size == 0 {
+            return None;
+        }
+        let avail_idx = mem.read_u16(self.avail_ring + 2).ok()?;
+        if avail_idx == self.next_avail {
+            return None;
+        }
+        let ring_idx = (self.next_avail as u32) % self.size;
+        let head = mem
+            .read_u16(self.avail_ring + 4 + (ring_idx as u64) * 2)
+            .ok()?;
+        self.next_avail = self.next_avail.wrapping_add(1);
+
+        let mut chain = Vec::new();
+        let mut cur = head;
+        for _ in 0..self.size.min(64) {
+            let base = self.desc_table + (cur as u64) * 16;
+            let addr = mem.read_u64(base).ok()?;
+            let len = mem.read_u32(base + 8).ok()?;
+            let flags = mem.read_u16(base + 12).ok()?;
+            let next = mem.read_u16(base + 14).ok()?;
+            chain.push(DescBuf {
+                addr,
+                len,
+                is_write: (flags & VIRTQ_DESC_F_WRITE) != 0,
+            });
+            if (flags & VIRTQ_DESC_F_NEXT) == 0 {
+                break;
+            }
+            cur = next;
+        }
+        Some((head, chain))
+    }
+
+    pub fn push_used(&mut self, mem: &CoreVmmMemory, head: u16, written: u32) -> bool {
+        if !self.ready || self.size == 0 {
+            return false;
+        }
+        let ring_idx = (self.next_used as u32) % self.size;
+        let elem_addr = self.used_ring + 4 + (ring_idx as u64) * 8;
+        if mem.write_u32(elem_addr, u32::from(head)).is_err()
+            || mem.write_u32(elem_addr + 4, written).is_err()
+        {
+            return false;
+        }
+        self.next_used = self.next_used.wrapping_add(1);
+        mem.write_u16(self.used_ring + 2, self.next_used).is_ok()
+    }
+
+    pub fn snapshot(&self) -> VirtioQueueSnapshot {
+        VirtioQueueSnapshot {
+            size: self.size,
+            ready: self.ready,
+            desc_table: self.desc_table,
+            avail_ring: self.avail_ring,
+            used_ring: self.used_ring,
+            next_avail: self.next_avail,
+            next_used: self.next_used,
+        }
+    }
+
+    pub fn restore(&mut self, s: &VirtioQueueSnapshot) {
+        self.size = s.size;
+        self.ready = s.ready;
+        self.desc_table = s.desc_table;
+        self.avail_ring = s.avail_ring;
+        self.used_ring = s.used_ring;
+        self.next_avail = s.next_avail;
+        self.next_used = s.next_used;
+    }
+}
+
+fn read_chain_readable(mem: &CoreVmmMemory, chain: &[DescBuf]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for d in chain.iter().filter(|d| !d.is_write) {
+        if d.len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u8; d.len as usize];
+        mem.read_guest(d.addr, &mut buf)?;
+        out.extend_from_slice(&buf);
+    }
+    Ok(out)
+}
+
+fn write_chain_writable(mem: &CoreVmmMemory, chain: &[DescBuf], data: &[u8]) -> Result<u32, String> {
+    let mut off = 0usize;
+    for d in chain.iter().filter(|d| d.is_write) {
+        if off >= data.len() {
+            break;
+        }
+        let n = (d.len as usize).min(data.len() - off);
+        if n > 0 {
+            mem.write_guest(d.addr, &data[off..off + n])?;
+            off += n;
+        }
+    }
+    Ok(off as u32)
+}
+
+/// Backend device logic attached to a VirtIO MMIO v2 slot.
+pub trait VirtioDeviceBackend: Send + Sync {
+    fn device_id(&self) -> u32;
+    fn device_features(&self) -> u64;
+    fn queue_count(&self) -> usize;
+    fn read_config(&self, off: u64, out: &mut [u8]);
+    fn write_config(&mut self, _off: u64, _data: &[u8]) {}
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool;
+    fn poll_async(&mut self, _queues: &mut [VirtQueue], _mem: &CoreVmmMemory) -> bool {
+        false
+    }
+}
+
+/// VirtIO MMIO v2 transport wrapping one device backend.
+pub struct VirtioMmioSlot {
+    pub slot_index: u32,
+    pub device_features_sel: u32,
+    pub driver_features: u64,
+    pub driver_features_sel: u32,
+    pub queue_sel: u32,
+    pub interrupt_status: u32,
+    pub status: u32,
+    pub config_generation: u32,
+    pub queues: Vec<VirtQueue>,
+    pub backend: Box<dyn VirtioDeviceBackend>,
+    spi: Arc<GicSpiShadow>,
+}
+
+impl VirtioMmioSlot {
+    pub fn new(
+        slot_index: u32,
+        backend: Box<dyn VirtioDeviceBackend>,
+        spi: Arc<GicSpiShadow>,
+    ) -> Self {
+        let qcount = backend.queue_count();
+        Self {
+            slot_index,
+            device_features_sel: 0,
+            driver_features: 0,
+            driver_features_sel: 0,
+            queue_sel: 0,
+            interrupt_status: 0,
+            status: 0,
+            config_generation: 0,
+            queues: vec![VirtQueue::default(); qcount],
+            backend,
+            spi,
+        }
+    }
+
+    fn raise_irq(&mut self) {
+        self.interrupt_status |= 1;
+        self.spi
+            .set_spi_level(CORE_VMM_VIRTIO_SPI_BASE + self.slot_index, true);
+    }
+
+    pub fn read(&self, off: u64, out: &mut [u8]) {
+        if off >= 0x100 {
+            self.backend.read_config(off - 0x100, out);
+            return;
+        }
+        let val = match off {
+            0x000 => VIRTIO_MMIO_MAGIC,
+            0x004 => VIRTIO_MMIO_VERSION,
+            0x008 => self.backend.device_id(),
+            0x00c => VIRTIO_MMIO_VENDOR,
+            0x010 => {
+                let f = self.backend.device_features() | VIRTIO_F_VERSION_1;
+                if self.device_features_sel == 0 {
+                    f as u32
+                } else if self.device_features_sel == 1 {
+                    (f >> 32) as u32
+                } else {
+                    0
+                }
+            }
+            0x034 => {
+                if (self.queue_sel as usize) < self.queues.len() {
+                    QUEUE_MAX_SIZE
+                } else {
+                    0
+                }
+            }
+            0x044 => self
+                .queues
+                .get(self.queue_sel as usize)
+                .map_or(0, |q| u32::from(q.ready)),
+            0x060 => self.interrupt_status,
+            0x070 => self.status,
+            0x0b0 | 0x0b4 | 0x0b8 | 0x0bc => u32::MAX,
+            0x0fc => self.config_generation,
+            _ => 0,
+        };
+        let bytes = val.to_le_bytes();
+        let n = out.len().min(4);
+        out[..n].copy_from_slice(&bytes[..n]);
+    }
+
+    pub fn write(&mut self, off: u64, data: &[u8], mem: &CoreVmmMemory) {
+        if off >= 0x100 {
+            self.backend.write_config(off - 0x100, data);
+            return;
+        }
+        let mut b = [0u8; 4];
+        let n = data.len().min(4);
+        b[..n].copy_from_slice(&data[..n]);
+        let val = u32::from_le_bytes(b);
+        match off {
+            0x014 => self.device_features_sel = val,
+            0x020 => {
+                if self.driver_features_sel == 0 {
+                    self.driver_features =
+                        (self.driver_features & 0xffff_ffff_0000_0000) | u64::from(val);
+                } else if self.driver_features_sel == 1 {
+                    self.driver_features =
+                        (self.driver_features & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                }
+            }
+            0x024 => self.driver_features_sel = val,
+            0x030 => self.queue_sel = val,
+            0x038 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.size = val.min(QUEUE_MAX_SIZE);
+                }
+            }
+            0x044 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.ready = val != 0;
+                }
+            }
+            0x050 => {
+                let qi = val as usize;
+                if self.backend.handle_queue_notify(qi, &mut self.queues, mem) {
+                    self.raise_irq();
+                }
+            }
+            0x064 => {
+                self.interrupt_status &= !val;
+                self.spi.set_spi_level(
+                    CORE_VMM_VIRTIO_SPI_BASE + self.slot_index,
+                    self.interrupt_status != 0,
+                );
+            }
+            0x070 => {
+                if val == 0 {
+                    self.status = 0;
+                    self.interrupt_status = 0;
+                    self.spi
+                        .set_spi_level(CORE_VMM_VIRTIO_SPI_BASE + self.slot_index, false);
+                    for q in &mut self.queues {
+                        *q = VirtQueue::default();
+                    }
+                } else {
+                    self.status = val;
+                }
+            }
+            0x080 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.desc_table = (q.desc_table & 0xffff_ffff_0000_0000) | u64::from(val);
+                }
+            }
+            0x084 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.desc_table = (q.desc_table & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                }
+            }
+            0x090 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.avail_ring = (q.avail_ring & 0xffff_ffff_0000_0000) | u64::from(val);
+                }
+            }
+            0x094 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.avail_ring = (q.avail_ring & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                }
+            }
+            0x0a0 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.used_ring = (q.used_ring & 0xffff_ffff_0000_0000) | u64::from(val);
+                }
+            }
+            0x0a4 => {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                    q.used_ring = (q.used_ring & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn poll_async(&mut self, mem: &CoreVmmMemory) {
+        if self.backend.poll_async(&mut self.queues, mem) {
+            self.raise_irq();
+        }
+    }
+
+    pub fn snapshot(&self) -> VirtioMmioDeviceSnapshot {
+        VirtioMmioDeviceSnapshot {
+            slot_index: self.slot_index,
+            device_id: self.backend.device_id(),
+            device_features_sel: self.device_features_sel,
+            driver_features: self.driver_features,
+            driver_features_sel: self.driver_features_sel,
+            queue_sel: self.queue_sel,
+            interrupt_status: self.interrupt_status,
+            status: self.status,
+            config_generation: self.config_generation,
+            queues: self.queues.iter().map(VirtQueue::snapshot).collect(),
+        }
+    }
+
+    pub fn restore(&mut self, s: &VirtioMmioDeviceSnapshot) {
+        self.device_features_sel = s.device_features_sel;
+        self.driver_features = s.driver_features;
+        self.driver_features_sel = s.driver_features_sel;
+        self.queue_sel = s.queue_sel;
+        self.interrupt_status = s.interrupt_status;
+        self.status = s.status;
+        self.config_generation = s.config_generation;
+        for (i, qs) in s.queues.iter().enumerate() {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.restore(qs);
+            }
+        }
+        self.spi.set_spi_level(
+            CORE_VMM_VIRTIO_SPI_BASE + self.slot_index,
+            self.interrupt_status != 0,
+        );
+    }
+}
+
+// ============================================================================
+// virtio-blk (`device_id = 2`)
+// ============================================================================
+
+pub struct VirtioBlkDevice {
+    file: File,
+    capacity_sectors: u64,
+    readonly: bool,
+    dirty_1mb: Arc<Mutex<BTreeSet<u64>>>,
+}
+
+impl VirtioBlkDevice {
+    pub fn open(path: &Path, readonly: bool) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(!readonly)
+            .open(path)
+            .map_err(|e| format!("open virtio-blk {}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("stat virtio-blk: {e}"))?
+            .len();
+        Ok(Self {
+            file,
+            capacity_sectors: len / 512,
+            readonly,
+            dirty_1mb: Arc::new(Mutex::new(BTreeSet::new())),
+        })
+    }
+
+    pub fn take_dirty_1mb_blocks(&self) -> Vec<u64> {
+        self.dirty_1mb
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s).into_iter().collect())
+            .unwrap_or_default()
+    }
+}
+
+impl VirtioDeviceBackend for VirtioBlkDevice {
+    fn device_id(&self) -> u32 {
+        2
+    }
+
+    fn device_features(&self) -> u64 {
+        let mut f = 1u64 << 9; // VIRTIO_BLK_F_FLUSH
+        if self.readonly {
+            f |= 1u64 << 5; // VIRTIO_BLK_F_RO
+        }
+        f
+    }
+
+    fn queue_count(&self) -> usize {
+        1
+    }
+
+    fn read_config(&self, off: u64, out: &mut [u8]) {
+        let cfg = self.capacity_sectors.to_le_bytes();
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
+        }
+    }
+
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool {
+        if queue_idx != 0 {
+            return false;
+        }
+        let q = &mut queues[0];
+        let mut used_any = false;
+        while let Some((head, chain)) = q.pop_chain(mem) {
+            if chain.is_empty() {
+                q.push_used(mem, head, 0);
+                used_any = true;
+                continue;
+            }
+            let status_desc = chain.last().cloned();
+            let mut hdr = [0u8; 16];
+            let mut status: u8 = 0; // VIRTIO_BLK_S_OK
+            let mut total_written = 0u32;
+
+            if chain[0].len >= 16 && mem.read_guest(chain[0].addr, &mut hdr).is_ok() {
+                let req_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let sector = u64::from_le_bytes([
+                    hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+                ]);
+                let byte_off = sector.saturating_mul(512);
+                let data_descs = &chain[1..chain.len().saturating_sub(1)];
+                match req_type {
+                    0 => {
+                        // VIRTIO_BLK_T_IN
+                        if self.file.seek(SeekFrom::Start(byte_off)).is_err() {
+                            status = 1;
+                        } else {
+                            for d in data_descs {
+                                let mut buf = vec![0u8; d.len as usize];
+                                if self.file.read_exact(&mut buf).is_err()
+                                    || mem.write_guest(d.addr, &buf).is_err()
+                                {
+                                    status = 1;
+                                    break;
+                                }
+                                total_written = total_written.saturating_add(d.len);
+                            }
+                        }
+                    }
+                    1 => {
+                        // VIRTIO_BLK_T_OUT
+                        if self.readonly || self.file.seek(SeekFrom::Start(byte_off)).is_err() {
+                            status = 1;
+                        } else {
+                            let mut cur = byte_off;
+                            for d in data_descs {
+                                let mut buf = vec![0u8; d.len as usize];
+                                if mem.read_guest(d.addr, &mut buf).is_err()
+                                    || self.file.write_all(&buf).is_err()
+                                {
+                                    status = 1;
+                                    break;
+                                }
+                                if let Ok(mut ds) = self.dirty_1mb.lock() {
+                                    let b0 = cur / (1024 * 1024);
+                                    let b1 = (cur + u64::from(d.len).saturating_sub(1)) / (1024 * 1024);
+                                    for b in b0..=b1 {
+                                        ds.insert(b);
+                                    }
+                                }
+                                cur = cur.saturating_add(u64::from(d.len));
+                            }
+                        }
+                    }
+                    4 => {
+                        // VIRTIO_BLK_T_FLUSH
+                        if self.file.sync_data().is_err() {
+                            status = 1;
+                        }
+                    }
+                    8 => {
+                        // VIRTIO_BLK_T_GET_ID
+                        let id = b"fabric-core-vmm-blk\0";
+                        let _ = write_chain_writable(mem, data_descs, id);
+                        total_written = total_written.saturating_add(id.len() as u32);
+                    }
+                    _ => status = 2, // UNSUPP
+                }
+            } else {
+                status = 1;
+            }
+            if let Some(sd) = status_desc {
+                let _ = mem.write_guest(sd.addr, &[status]);
+                total_written = total_written.saturating_add(1);
+            }
+            q.push_used(mem, head, total_written);
+            used_any = true;
+        }
+        used_any
+    }
+}
+
+// ============================================================================
+// virtio-rng (`device_id = 4`)
+// ============================================================================
+
+pub struct VirtioRngDevice {
+    urandom: Option<File>,
+}
+
+impl Default for VirtioRngDevice {
+    fn default() -> Self {
+        Self {
+            urandom: File::open("/dev/urandom").ok(),
+        }
+    }
+}
+
+impl VirtioDeviceBackend for VirtioRngDevice {
+    fn device_id(&self) -> u32 {
+        4
+    }
+
+    fn device_features(&self) -> u64 {
+        0
+    }
+
+    fn queue_count(&self) -> usize {
+        1
+    }
+
+    fn read_config(&self, _off: u64, out: &mut [u8]) {
+        out.fill(0);
+    }
+
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool {
+        if queue_idx != 0 {
+            return false;
+        }
+        let q = &mut queues[0];
+        let mut used = false;
+        while let Some((head, chain)) = q.pop_chain(mem) {
+            let mut written = 0u32;
+            for d in chain.iter().filter(|d| d.is_write) {
+                let mut buf = vec![0u8; d.len as usize];
+                if let Some(ref mut f) = self.urandom {
+                    let _ = f.read_exact(&mut buf);
+                }
+                if mem.write_guest(d.addr, &buf).is_ok() {
+                    written = written.saturating_add(d.len);
+                }
+            }
+            q.push_used(mem, head, written);
+            used = true;
+        }
+        used
+    }
+}
+
+// ============================================================================
+// virtio-net (`device_id = 1`, bridged via optional Unix stream socket)
+// ============================================================================
+
+pub struct VirtioNetDevice {
+    mac: [u8; 6],
+    sock: Option<UnixStream>,
+    rx_queue: VecDeque<Vec<u8>>,
+    rx_rem: Vec<u8>,
+}
+
+impl VirtioNetDevice {
+    pub fn new(mac: [u8; 6], net_sock_path: Option<&Path>) -> Self {
+        let sock = net_sock_path
+            .and_then(|p| UnixStream::connect(p).ok())
+            .inspect(|s| {
+                let _ = s.set_nonblocking(true);
+            });
+        Self {
+            mac,
+            sock,
+            rx_queue: VecDeque::new(),
+            rx_rem: Vec::new(),
+        }
+    }
+
+    fn drain_host_rx(&mut self) {
+        let Some(ref mut s) = self.sock else { return };
+        let mut tmp = [0u8; 4096];
+        loop {
+            match s.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => self.rx_rem.extend_from_slice(&tmp[..n]),
+            }
+        }
+        while self.rx_rem.len() >= 4 {
+            let len = u32::from_le_bytes([
+                self.rx_rem[0],
+                self.rx_rem[1],
+                self.rx_rem[2],
+                self.rx_rem[3],
+            ]) as usize;
+            if len == 0 || len > 65536 {
+                self.rx_rem.clear();
+                break;
+            }
+            if self.rx_rem.len() < 4 + len {
+                break;
+            }
+            let frame: Vec<u8> = self.rx_rem.drain(..4 + len).skip(4).collect();
+            self.rx_queue.push_back(frame);
+        }
+    }
+}
+
+impl VirtioDeviceBackend for VirtioNetDevice {
+    fn device_id(&self) -> u32 {
+        1
+    }
+
+    fn device_features(&self) -> u64 {
+        (1u64 << 5) | (1u64 << 16) // VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS
+    }
+
+    fn queue_count(&self) -> usize {
+        2
+    }
+
+    fn read_config(&self, off: u64, out: &mut [u8]) {
+        let mut cfg = [0u8; 8];
+        cfg[..6].copy_from_slice(&self.mac);
+        cfg[6] = 1; // VIRTIO_NET_S_LINK_UP
+        cfg[7] = 0;
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
+        }
+    }
+
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool {
+        if queue_idx == 1 {
+            // TX
+            let q = &mut queues[1];
+            let mut used = false;
+            while let Some((head, chain)) = q.pop_chain(mem) {
+                if let Ok(raw) = read_chain_readable(mem, &chain) {
+                    if raw.len() > 12 {
+                        let eth = &raw[12..];
+                        if let Some(ref mut s) = self.sock {
+                            let len_b = (eth.len() as u32).to_le_bytes();
+                            let _ = s.write_all(&len_b).and_then(|()| s.write_all(eth));
+                        }
+                    }
+                }
+                q.push_used(mem, head, 0);
+                used = true;
+            }
+            return used;
+        }
+        self.poll_async(queues, mem)
+    }
+
+    fn poll_async(&mut self, queues: &mut [VirtQueue], mem: &CoreVmmMemory) -> bool {
+        self.drain_host_rx();
+        if self.rx_queue.is_empty() || queues.is_empty() {
+            return false;
+        }
+        let q = &mut queues[0];
+        let mut used = false;
+        while let Some(frame) = self.rx_queue.front() {
+            let Some((head, chain)) = q.pop_chain(mem) else {
+                break;
+            };
+            let mut pkt = vec![0u8; 12 + frame.len()];
+            pkt[12..].copy_from_slice(frame);
+            let _ = self.rx_queue.pop_front();
+            let written = write_chain_writable(mem, &chain, &pkt).unwrap_or(0);
+            q.push_used(mem, head, written);
+            used = true;
+        }
+        used
+    }
+}
+
+// ============================================================================
+// virtio-vsock (`device_id = 19`, full host<->guest `vsock.sock` CONNECT bridge)
+// ============================================================================
+
+const VSOCK_TYPE_STREAM: u16 = 1;
+const VSOCK_OP_REQUEST: u16 = 1;
+const VSOCK_OP_RESPONSE: u16 = 2;
+const VSOCK_OP_RST: u16 = 3;
+const VSOCK_OP_SHUTDOWN: u16 = 4;
+const VSOCK_OP_RW: u16 = 5;
+const VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
+const VSOCK_BUF_ALLOC: u32 = 256 * 1024;
+
+#[derive(Debug, Clone)]
+struct VsockPacket {
+    src_cid: u64,
+    dst_cid: u64,
+    src_port: u32,
+    dst_port: u32,
+    op: u16,
+    flags: u32,
+    buf_alloc: u32,
+    fwd_cnt: u32,
+    payload: Vec<u8>,
+}
+
+impl VsockPacket {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(44 + self.payload.len());
+        out.extend_from_slice(&self.src_cid.to_le_bytes());
+        out.extend_from_slice(&self.dst_cid.to_le_bytes());
+        out.extend_from_slice(&self.src_port.to_le_bytes());
+        out.extend_from_slice(&self.dst_port.to_le_bytes());
+        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&VSOCK_TYPE_STREAM.to_le_bytes());
+        out.extend_from_slice(&self.op.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.buf_alloc.to_le_bytes());
+        out.extend_from_slice(&self.fwd_cnt.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 44 {
+            return None;
+        }
+        let payload_len = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]) as usize;
+        if raw.len() < 44 + payload_len {
+            return None;
+        }
+        Some(Self {
+            src_cid: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            dst_cid: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            src_port: u32::from_le_bytes(raw[16..20].try_into().ok()?),
+            dst_port: u32::from_le_bytes(raw[20..24].try_into().ok()?),
+            op: u16::from_le_bytes([raw[30], raw[31]]),
+            flags: u32::from_le_bytes(raw[32..36].try_into().ok()?),
+            buf_alloc: u32::from_le_bytes(raw[36..40].try_into().ok()?),
+            fwd_cnt: u32::from_le_bytes(raw[40..44].try_into().ok()?),
+            payload: raw[44..44 + payload_len].to_vec(),
+        })
+    }
+}
+
+struct VsockConn {
+    stream: UnixStream,
+    guest_port: u32,
+    host_port: u32,
+    connected: bool,
+    fwd_cnt: u32,
+    handshake_buf: Vec<u8>,
+    ready: bool,
+}
+
+pub struct VirtioVsockDevice {
+    guest_cid: u64,
+    listener: Option<UnixListener>,
+    base_sock_path: Option<PathBuf>,
+    next_host_port: u32,
+    conns: BTreeMap<(u32, u32), VsockConn>,
+    rx_queue: VecDeque<VsockPacket>,
+}
+
+impl VirtioVsockDevice {
+    pub fn new(guest_cid: u64, vsock_sock_path: Option<&Path>) -> Self {
+        let listener = vsock_sock_path.and_then(|p| {
+            let _ = fs::remove_file(p);
+            let l = UnixListener::bind(p).ok()?;
+            let _ = l.set_nonblocking(true);
+            Some(l)
+        });
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        Self {
+            guest_cid,
+            listener,
+            base_sock_path: vsock_sock_path.map(Path::to_path_buf),
+            next_host_port: 20_000 + (seed % 30_000),
+            conns: BTreeMap::new(),
+            rx_queue: VecDeque::new(),
+        }
+    }
+
+    fn poll_host_sockets(&mut self) {
+        if let Some(ref listener) = self.listener {
+            while let Ok((s, _)) = listener.accept() {
+                let _ = s.set_nonblocking(true);
+                let hp = self.next_host_port;
+                self.next_host_port = if self.next_host_port >= 60_000 {
+                    20_000
+                } else {
+                    self.next_host_port + 1
+                };
+                self.conns.insert(
+                    (hp, 0),
+                    VsockConn {
+                        stream: s,
+                        guest_port: 0,
+                        host_port: hp,
+                        connected: false,
+                        fwd_cnt: 0,
+                        handshake_buf: Vec::new(),
+                        ready: false,
+                    },
+                );
+            }
+        }
+
+        let keys: Vec<(u32, u32)> = self.conns.keys().copied().collect();
+        let mut to_remove = Vec::new();
+        let mut to_rekey = Vec::new();
+        let mut pending_rx = Vec::new();
+
+        for key in keys {
+            let Some(conn) = self.conns.get_mut(&key) else {
+                continue;
+            };
+            if !conn.ready {
+                let mut tmp = [0u8; 128];
+                match conn.stream.read(&mut tmp) {
+                    Ok(0) => {
+                        to_remove.push(key);
+                        continue;
+                    }
+                    Ok(n) => conn.handshake_buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => {
+                        to_remove.push(key);
+                        continue;
+                    }
+                }
+                if let Some(nl) = conn.handshake_buf.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&conn.handshake_buf[..nl]).trim().to_string();
+                    let leftover: Vec<u8> = conn.handshake_buf.drain(..=nl).collect();
+                    let _ = leftover;
+                    if let Some(pstr) = line.strip_prefix("CONNECT ") {
+                        if let Ok(gp) = pstr.trim().parse::<u32>() {
+                            conn.guest_port = gp;
+                            conn.ready = true;
+                            to_rekey.push((key, (conn.host_port, gp)));
+                            pending_rx.push(VsockPacket {
+                                src_cid: 2,
+                                dst_cid: self.guest_cid,
+                                src_port: conn.host_port,
+                                dst_port: gp,
+                                op: VSOCK_OP_REQUEST,
+                                flags: 0,
+                                buf_alloc: VSOCK_BUF_ALLOC,
+                                fwd_cnt: 0,
+                                payload: Vec::new(),
+                            });
+                            continue;
+                        }
+                    }
+                    to_remove.push(key);
+                }
+                continue;
+            }
+            if !conn.connected {
+                continue;
+            }
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match conn.stream.read(&mut buf) {
+                    Ok(0) => {
+                        pending_rx.push(VsockPacket {
+                            src_cid: 2,
+                            dst_cid: self.guest_cid,
+                            src_port: conn.host_port,
+                            dst_port: conn.guest_port,
+                            op: VSOCK_OP_SHUTDOWN,
+                            flags: 3,
+                            buf_alloc: VSOCK_BUF_ALLOC,
+                            fwd_cnt: conn.fwd_cnt,
+                            payload: Vec::new(),
+                        });
+                        to_remove.push(key);
+                        break;
+                    }
+                    Ok(n) => {
+                        pending_rx.push(VsockPacket {
+                            src_cid: 2,
+                            dst_cid: self.guest_cid,
+                            src_port: conn.host_port,
+                            dst_port: conn.guest_port,
+                            op: VSOCK_OP_RW,
+                            flags: 0,
+                            buf_alloc: VSOCK_BUF_ALLOC,
+                            fwd_cnt: conn.fwd_cnt,
+                            payload: buf[..n].to_vec(),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        pending_rx.push(VsockPacket {
+                            src_cid: 2,
+                            dst_cid: self.guest_cid,
+                            src_port: conn.host_port,
+                            dst_port: conn.guest_port,
+                            op: VSOCK_OP_RST,
+                            flags: 0,
+                            buf_alloc: VSOCK_BUF_ALLOC,
+                            fwd_cnt: conn.fwd_cnt,
+                            payload: Vec::new(),
+                        });
+                        to_remove.push(key);
+                        break;
+                    }
+                }
+            }
+        }
+        for (old_k, new_k) in to_rekey {
+            if let Some(c) = self.conns.remove(&old_k) {
+                self.conns.insert(new_k, c);
+            }
+        }
+        for k in to_remove {
+            self.conns.remove(&k);
+        }
+        self.rx_queue.extend(pending_rx);
+    }
+
+    fn handle_tx_packet(&mut self, pkt: VsockPacket) {
+        let key = (pkt.dst_port, pkt.src_port);
+        match pkt.op {
+            VSOCK_OP_REQUEST => {
+                // Guest-initiated connection to host service (<vsock_sock>_<dst_port>).
+                let Some(ref base) = self.base_sock_path else {
+                    return;
+                };
+                let target = PathBuf::from(format!("{}_{}", base.display(), pkt.dst_port));
+                match UnixStream::connect(&target) {
+                    Ok(s) => {
+                        let _ = s.set_nonblocking(true);
+                        self.conns.insert(
+                            key,
+                            VsockConn {
+                                stream: s,
+                                guest_port: pkt.src_port,
+                                host_port: pkt.dst_port,
+                                connected: true,
+                                fwd_cnt: 0,
+                                handshake_buf: Vec::new(),
+                                ready: true,
+                            },
+                        );
+                        self.rx_queue.push_back(VsockPacket {
+                            src_cid: 2,
+                            dst_cid: self.guest_cid,
+                            src_port: pkt.dst_port,
+                            dst_port: pkt.src_port,
+                            op: VSOCK_OP_RESPONSE,
+                            flags: 0,
+                            buf_alloc: VSOCK_BUF_ALLOC,
+                            fwd_cnt: 0,
+                            payload: Vec::new(),
+                        });
+                    }
+                    Err(_) => {
+                        self.rx_queue.push_back(VsockPacket {
+                            src_cid: 2,
+                            dst_cid: self.guest_cid,
+                            src_port: pkt.dst_port,
+                            dst_port: pkt.src_port,
+                            op: VSOCK_OP_RST,
+                            flags: 0,
+                            buf_alloc: 0,
+                            fwd_cnt: 0,
+                            payload: Vec::new(),
+                        });
+                    }
+                }
+            }
+            VSOCK_OP_RESPONSE => {
+                if let Some(conn) = self.conns.get_mut(&key) {
+                    conn.connected = true;
+                    let ack = format!("OK {}\n", conn.host_port);
+                    let _ = conn.stream.write_all(ack.as_bytes());
+                }
+            }
+            VSOCK_OP_RW => {
+                if let Some(conn) = self.conns.get_mut(&key) {
+                    let _ = conn.stream.set_nonblocking(false);
+                    let ok = conn.stream.write_all(&pkt.payload).is_ok();
+                    let _ = conn.stream.set_nonblocking(true);
+                    conn.fwd_cnt = conn.fwd_cnt.wrapping_add(pkt.payload.len() as u32);
+                    if ok {
+                        self.rx_queue.push_back(VsockPacket {
+                            src_cid: 2,
+                            dst_cid: self.guest_cid,
+                            src_port: conn.host_port,
+                            dst_port: conn.guest_port,
+                            op: VSOCK_OP_CREDIT_UPDATE,
+                            flags: 0,
+                            buf_alloc: VSOCK_BUF_ALLOC,
+                            fwd_cnt: conn.fwd_cnt,
+                            payload: Vec::new(),
+                        });
+                    } else {
+                        self.conns.remove(&key);
+                    }
+                }
+            }
+            VSOCK_OP_CREDIT_REQUEST => {
+                if let Some(conn) = self.conns.get(&key) {
+                    self.rx_queue.push_back(VsockPacket {
+                        src_cid: 2,
+                        dst_cid: self.guest_cid,
+                        src_port: conn.host_port,
+                        dst_port: conn.guest_port,
+                        op: VSOCK_OP_CREDIT_UPDATE,
+                        flags: 0,
+                        buf_alloc: VSOCK_BUF_ALLOC,
+                        fwd_cnt: conn.fwd_cnt,
+                        payload: Vec::new(),
+                    });
+                }
+            }
+            VSOCK_OP_RST | VSOCK_OP_SHUTDOWN => {
+                self.conns.remove(&key);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl VirtioDeviceBackend for VirtioVsockDevice {
+    fn device_id(&self) -> u32 {
+        19
+    }
+
+    fn device_features(&self) -> u64 {
+        0
+    }
+
+    fn queue_count(&self) -> usize {
+        3
+    }
+
+    fn read_config(&self, off: u64, out: &mut [u8]) {
+        let cfg = self.guest_cid.to_le_bytes();
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
+        }
+    }
+
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool {
+        if queue_idx == 1 {
+            let q = &mut queues[1];
+            while let Some((head, chain)) = q.pop_chain(mem) {
+                if let Ok(raw) = read_chain_readable(mem, &chain) {
+                    if let Some(pkt) = VsockPacket::decode(&raw) {
+                        self.handle_tx_packet(pkt);
+                    }
+                }
+                q.push_used(mem, head, 0);
+            }
+        }
+        self.poll_async(queues, mem)
+    }
+
+    fn poll_async(&mut self, queues: &mut [VirtQueue], mem: &CoreVmmMemory) -> bool {
+        self.poll_host_sockets();
+        if self.rx_queue.is_empty() || queues.is_empty() {
+            return false;
+        }
+        let q = &mut queues[0];
+        let mut used = false;
+        while let Some(pkt) = self.rx_queue.front() {
+            let Some((head, chain)) = q.pop_chain(mem) else {
+                break;
+            };
+            let bytes = pkt.encode();
+            let _ = self.rx_queue.pop_front();
+            let written = write_chain_writable(mem, &chain, &bytes).unwrap_or(0);
+            q.push_used(mem, head, written);
+            used = true;
+        }
+        used
+    }
+}
+
+// ============================================================================
+// virtio-fs (`device_id = 26`, minimal pure-Rust FUSE 7.31 server over MMIO)
+// ============================================================================
+
+const FUSE_LOOKUP: u32 = 1;
+const FUSE_FORGET: u32 = 2;
+const FUSE_GETATTR: u32 = 3;
+const FUSE_SETATTR: u32 = 4;
+const FUSE_MKDIR: u32 = 9;
+const FUSE_UNLINK: u32 = 10;
+const FUSE_RMDIR: u32 = 11;
+const FUSE_RENAME: u32 = 12;
+const FUSE_OPEN: u32 = 14;
+const FUSE_READ: u32 = 15;
+const FUSE_WRITE: u32 = 16;
+const FUSE_STATFS: u32 = 17;
+const FUSE_RELEASE: u32 = 18;
+const FUSE_FSYNC: u32 = 20;
+const FUSE_FLUSH: u32 = 25;
+const FUSE_INIT: u32 = 26;
+const FUSE_OPENDIR: u32 = 27;
+const FUSE_READDIR: u32 = 28;
+const FUSE_RELEASEDIR: u32 = 29;
+const FUSE_FSYNCDIR: u32 = 30;
+const FUSE_ACCESS: u32 = 34;
+const FUSE_CREATE: u32 = 35;
+
+pub struct VirtioFsDevice {
+    tag: [u8; 36],
+    root: PathBuf,
+    next_ino: u64,
+    next_fh: u64,
+    ino_to_path: BTreeMap<u64, PathBuf>,
+    path_to_ino: BTreeMap<PathBuf, u64>,
+    handles: BTreeMap<u64, File>,
+}
+
+impl VirtioFsDevice {
+    pub fn new(tag_str: &str, root: &Path) -> Self {
+        let mut tag = [0u8; 36];
+        let b = tag_str.as_bytes();
+        let n = b.len().min(36);
+        tag[..n].copy_from_slice(&b[..n]);
+        let _ = fs::create_dir_all(root);
+        let root_buf = root.to_path_buf();
+        let mut ino_to_path = BTreeMap::new();
+        let mut path_to_ino = BTreeMap::new();
+        ino_to_path.insert(1, root_buf.clone());
+        path_to_ino.insert(root_buf.clone(), 1);
+        Self {
+            tag,
+            root: root_buf,
+            next_ino: 2,
+            next_fh: 1,
+            ino_to_path,
+            path_to_ino,
+            handles: BTreeMap::new(),
+        }
+    }
+
+    fn safe_child(&self, parent_ino: u64, name: &str) -> Option<PathBuf> {
+        if name.is_empty() || name.contains('/') || name == ".." || name == "." {
+            return None;
+        }
+        let parent = self.ino_to_path.get(&parent_ino)?;
+        let candidate = parent.join(name);
+        if candidate.starts_with(&self.root) {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    fn register_path(&mut self, p: PathBuf) -> u64 {
+        if let Some(&ino) = self.path_to_ino.get(&p) {
+            return ino;
+        }
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        self.ino_to_path.insert(ino, p.clone());
+        self.path_to_ino.insert(p, ino);
+        ino
+    }
+
+    fn encode_attr(ino: u64, meta: &fs::Metadata) -> [u8; 88] {
+        let mut out = [0u8; 88];
+        out[0..8].copy_from_slice(&ino.to_le_bytes());
+        out[8..16].copy_from_slice(&meta.len().to_le_bytes());
+        out[16..24].copy_from_slice(&meta.blocks().to_le_bytes());
+        out[24..32].copy_from_slice(&(meta.atime() as u64).to_le_bytes());
+        out[32..40].copy_from_slice(&(meta.mtime() as u64).to_le_bytes());
+        out[40..48].copy_from_slice(&(meta.ctime() as u64).to_le_bytes());
+        out[48..52].copy_from_slice(&(meta.atime_nsec() as u32).to_le_bytes());
+        out[52..56].copy_from_slice(&(meta.mtime_nsec() as u32).to_le_bytes());
+        out[56..60].copy_from_slice(&(meta.ctime_nsec() as u32).to_le_bytes());
+        out[60..64].copy_from_slice(&meta.mode().to_le_bytes());
+        out[64..68].copy_from_slice(&(meta.nlink() as u32).to_le_bytes());
+        out[68..72].copy_from_slice(&0u32.to_le_bytes()); // uid=root
+        out[72..76].copy_from_slice(&0u32.to_le_bytes()); // gid=root
+        out[80..84].copy_from_slice(&4096u32.to_le_bytes()); // blksize
+        out
+    }
+
+    fn encode_entry(ino: u64, meta: &fs::Metadata) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(&ino.to_le_bytes()); // nodeid
+        out.extend_from_slice(&1u64.to_le_bytes()); // generation
+        out.extend_from_slice(&1u64.to_le_bytes()); // entry_valid
+        out.extend_from_slice(&1u64.to_le_bytes()); // attr_valid
+        out.extend_from_slice(&0u32.to_le_bytes()); // entry_valid_nsec
+        out.extend_from_slice(&0u32.to_le_bytes()); // attr_valid_nsec
+        out.extend_from_slice(&Self::encode_attr(ino, meta));
+        out
+    }
+
+    fn reply(unique: u64, err: i32, body: &[u8]) -> Vec<u8> {
+        let total = (16 + body.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&err.to_le_bytes());
+        out.extend_from_slice(&unique.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn handle_fuse(&mut self, req: &[u8]) -> Option<Vec<u8>> {
+        if req.len() < 40 {
+            return None;
+        }
+        let opcode = u32::from_le_bytes(req[4..8].try_into().ok()?);
+        let unique = u64::from_le_bytes(req[8..16].try_into().ok()?);
+        let nodeid = u64::from_le_bytes(req[16..24].try_into().ok()?);
+        let payload = &req[40..];
+
+        match opcode {
+            FUSE_FORGET => None,
+            FUSE_INIT => {
+                let mut body = vec![0u8; 64];
+                body[0..4].copy_from_slice(&7u32.to_le_bytes()); // major
+                body[4..8].copy_from_slice(&31u32.to_le_bytes()); // minor
+                body[8..12].copy_from_slice(&(128u32 * 1024).to_le_bytes()); // max_readahead
+                body[28..32].copy_from_slice(&(128u32 * 1024).to_le_bytes()); // max_write
+                Some(Self::reply(unique, 0, &body))
+            }
+            FUSE_LOOKUP => {
+                let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+                let name = String::from_utf8_lossy(&payload[..end]).into_owned();
+                let Some(path) = self.safe_child(nodeid, &name) else {
+                    return Some(Self::reply(unique, -2, &[])); // ENOENT
+                };
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        let ino = self.register_path(path);
+                        Some(Self::reply(unique, 0, &Self::encode_entry(ino, &meta)))
+                    }
+                    Err(_) => Some(Self::reply(unique, -2, &[])),
+                }
+            }
+            FUSE_GETATTR => {
+                let Some(path) = self.ino_to_path.get(&nodeid).cloned() else {
+                    return Some(Self::reply(unique, -2, &[]));
+                };
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        let mut body = Vec::with_capacity(104);
+                        body.extend_from_slice(&1u64.to_le_bytes()); // attr_valid
+                        body.extend_from_slice(&0u32.to_le_bytes());
+                        body.extend_from_slice(&0u32.to_le_bytes());
+                        body.extend_from_slice(&Self::encode_attr(nodeid, &meta));
+                        Some(Self::reply(unique, 0, &body))
+                    }
+                    Err(_) => Some(Self::reply(unique, -2, &[])),
+                }
+            }
+            FUSE_SETATTR => {
+                let Some(path) = self.ino_to_path.get(&nodeid).cloned() else {
+                    return Some(Self::reply(unique, -2, &[]));
+                };
+                if payload.len() >= 24 {
+                    let valid = u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
+                    if (valid & (1 << 3)) != 0 {
+                        // FATTR_SIZE
+                        let sz = u64::from_le_bytes(payload[16..24].try_into().unwrap_or([0; 8]));
+                        if let Ok(f) = OpenOptions::new().write(true).open(&path) {
+                            let _ = f.set_len(sz);
+                        }
+                    }
+                }
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        let mut body = Vec::with_capacity(104);
+                        body.extend_from_slice(&1u64.to_le_bytes());
+                        body.extend_from_slice(&0u32.to_le_bytes());
+                        body.extend_from_slice(&0u32.to_le_bytes());
+                        body.extend_from_slice(&Self::encode_attr(nodeid, &meta));
+                        Some(Self::reply(unique, 0, &body))
+                    }
+                    Err(_) => Some(Self::reply(unique, -2, &[])),
+                }
+            }
+            FUSE_OPEN | FUSE_OPENDIR => {
+                let Some(path) = self.ino_to_path.get(&nodeid).cloned() else {
+                    return Some(Self::reply(unique, -2, &[]));
+                };
+                let fh = self.next_fh;
+                self.next_fh += 1;
+                if opcode == FUSE_OPEN {
+                    let flags = if payload.len() >= 4 {
+                        u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0; 4]))
+                    } else {
+                        0
+                    };
+                    let write = (flags & 3) != 0;
+                    let Ok(f) = OpenOptions::new().read(true).write(write).open(&path) else {
+                        return Some(Self::reply(unique, -13, &[]));
+                    };
+                    self.handles.insert(fh, f);
+                }
+                let mut body = [0u8; 16];
+                body[0..8].copy_from_slice(&fh.to_le_bytes());
+                Some(Self::reply(unique, 0, &body))
+            }
+            FUSE_CREATE => {
+                if payload.len() < 16 {
+                    return Some(Self::reply(unique, -22, &[]));
+                }
+                let name_bytes = &payload[16..];
+                let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+                let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
+                let Some(path) = self.safe_child(nodeid, &name) else {
+                    return Some(Self::reply(unique, -22, &[]));
+                };
+                let Ok(f) = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else {
+                    return Some(Self::reply(unique, -5, &[]));
+                };
+                let Ok(meta) = f.metadata() else {
+                    return Some(Self::reply(unique, -5, &[]));
+                };
+                let ino = self.register_path(path);
+                let fh = self.next_fh;
+                self.next_fh += 1;
+                self.handles.insert(fh, f);
+                let mut body = Self::encode_entry(ino, &meta);
+                body.extend_from_slice(&fh.to_le_bytes());
+                body.extend_from_slice(&0u64.to_le_bytes());
+                Some(Self::reply(unique, 0, &body))
+            }
+            FUSE_READ => {
+                if payload.len() < 20 {
+                    return Some(Self::reply(unique, -22, &[]));
+                }
+                let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
+                let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8]));
+                let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
+                let Some(f) = self.handles.get_mut(&fh) else {
+                    return Some(Self::reply(unique, -9, &[]));
+                };
+                let _ = f.seek(SeekFrom::Start(off));
+                let mut buf = vec![0u8; size.min(128 * 1024)];
+                match f.read(&mut buf) {
+                    Ok(n) => Some(Self::reply(unique, 0, &buf[..n])),
+                    Err(_) => Some(Self::reply(unique, -5, &[])),
+                }
+            }
+            FUSE_WRITE => {
+                if payload.len() < 40 {
+                    return Some(Self::reply(unique, -22, &[]));
+                }
+                let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
+                let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8]));
+                let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
+                let data = &payload[40..payload.len().min(40 + size)];
+                let Some(f) = self.handles.get_mut(&fh) else {
+                    return Some(Self::reply(unique, -9, &[]));
+                };
+                let _ = f.seek(SeekFrom::Start(off));
+                if f.write_all(data).is_err() {
+                    return Some(Self::reply(unique, -5, &[]));
+                }
+                let mut body = [0u8; 8];
+                body[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                Some(Self::reply(unique, 0, &body))
+            }
+            FUSE_READDIR => {
+                if payload.len() < 20 {
+                    return Some(Self::reply(unique, -22, &[]));
+                }
+                let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8])) as usize;
+                let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
+                let Some(dir) = self.ino_to_path.get(&nodeid).cloned() else {
+                    return Some(Self::reply(unique, -2, &[]));
+                };
+                let mut items: Vec<(u64, u32, String)> = vec![(nodeid, 4, ".".into()), (1, 4, "..".into())];
+                if let Ok(rd) = fs::read_dir(&dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        let dtype = ent.file_type().map(|t| if t.is_dir() { 4 } else { 8 }).unwrap_or(8);
+                        let ino = self.register_path(p);
+                        items.push((ino, dtype, name));
+                    }
+                }
+                let mut body = Vec::new();
+                for (idx, (ino, dtype, name)) in items.into_iter().enumerate().skip(off) {
+                    let nb = name.as_bytes();
+                    let rec_len = (24 + nb.len() + 7) & !7;
+                    if body.len() + rec_len > size {
+                        break;
+                    }
+                    let start = body.len();
+                    body.extend_from_slice(&ino.to_le_bytes());
+                    body.extend_from_slice(&((idx + 1) as u64).to_le_bytes());
+                    body.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+                    body.extend_from_slice(&dtype.to_le_bytes());
+                    body.extend_from_slice(nb);
+                    body.resize(start + rec_len, 0);
+                }
+                Some(Self::reply(unique, 0, &body))
+            }
+            FUSE_MKDIR => {
+                if payload.len() < 8 {
+                    return Some(Self::reply(unique, -22, &[]));
+                }
+                let nb = &payload[8..];
+                let end = nb.iter().position(|&b| b == 0).unwrap_or(nb.len());
+                let name = String::from_utf8_lossy(&nb[..end]).into_owned();
+                let Some(path) = self.safe_child(nodeid, &name) else {
+                    return Some(Self::reply(unique, -22, &[]));
+                };
+                if fs::create_dir(&path).is_err() {
+                    return Some(Self::reply(unique, -17, &[]));
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    return Some(Self::reply(unique, -5, &[]));
+                };
+                let ino = self.register_path(path);
+                Some(Self::reply(unique, 0, &Self::encode_entry(ino, &meta)))
+            }
+            FUSE_UNLINK | FUSE_RMDIR => {
+                let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+                let name = String::from_utf8_lossy(&payload[..end]).into_owned();
+                let Some(path) = self.safe_child(nodeid, &name) else {
+                    return Some(Self::reply(unique, -2, &[]));
+                };
+                let res = if opcode == FUSE_RMDIR {
+                    fs::remove_dir(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                match res {
+                    Ok(()) => Some(Self::reply(unique, 0, &[])),
+                    Err(_) => Some(Self::reply(unique, -2, &[])),
+                }
+            }
+            FUSE_RENAME => {
+                if payload.len() < 8 {
+                    return Some(Self::reply(unique, -22, &[]));
+                }
+                let newdir = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
+                let rest = &payload[8..];
+                let Some(z1) = rest.iter().position(|&b| b == 0) else {
+                    return Some(Self::reply(unique, -22, &[]));
+                };
+                let old_name = String::from_utf8_lossy(&rest[..z1]).into_owned();
+                let rest2 = &rest[z1 + 1..];
+                let z2 = rest2.iter().position(|&b| b == 0).unwrap_or(rest2.len());
+                let new_name = String::from_utf8_lossy(&rest2[..z2]).into_owned();
+                let (Some(src), Some(dst)) = (
+                    self.safe_child(nodeid, &old_name),
+                    self.safe_child(newdir, &new_name),
+                ) else {
+                    return Some(Self::reply(unique, -22, &[]));
+                };
+                match fs::rename(&src, &dst) {
+                    Ok(()) => Some(Self::reply(unique, 0, &[])),
+                    Err(_) => Some(Self::reply(unique, -5, &[])),
+                }
+            }
+            FUSE_RELEASE | FUSE_RELEASEDIR => {
+                if payload.len() >= 8 {
+                    let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
+                    self.handles.remove(&fh);
+                }
+                Some(Self::reply(unique, 0, &[]))
+            }
+            FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_FLUSH | FUSE_ACCESS => {
+                Some(Self::reply(unique, 0, &[]))
+            }
+            FUSE_STATFS => {
+                let mut body = [0u8; 80];
+                body[0..8].copy_from_slice(&1_000_000u64.to_le_bytes()); // blocks
+                body[8..16].copy_from_slice(&500_000u64.to_le_bytes()); // bfree
+                body[16..24].copy_from_slice(&500_000u64.to_le_bytes()); // bavail
+                body[40..44].copy_from_slice(&4096u32.to_le_bytes()); // bsize
+                body[44..48].copy_from_slice(&255u32.to_le_bytes()); // namelen
+                body[48..52].copy_from_slice(&4096u32.to_le_bytes()); // frsize
+                Some(Self::reply(unique, 0, &body))
+            }
+            _ => Some(Self::reply(unique, -38, &[])), // ENOSYS
+        }
+    }
+}
+
+impl VirtioDeviceBackend for VirtioFsDevice {
+    fn device_id(&self) -> u32 {
+        26
+    }
+
+    fn device_features(&self) -> u64 {
+        0
+    }
+
+    fn queue_count(&self) -> usize {
+        2
+    }
+
+    fn read_config(&self, off: u64, out: &mut [u8]) {
+        let mut cfg = [0u8; 40];
+        cfg[..36].copy_from_slice(&self.tag);
+        cfg[36..40].copy_from_slice(&1u32.to_le_bytes());
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
+        }
+    }
+
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool {
+        let Some(q) = queues.get_mut(queue_idx) else {
+            return false;
+        };
+        let mut used = false;
+        while let Some((head, chain)) = q.pop_chain(mem) {
+            let written = if let Ok(raw) = read_chain_readable(mem, &chain) {
+                self.handle_fuse(&raw)
+                    .and_then(|resp| write_chain_writable(mem, &chain, &resp).ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            q.push_used(mem, head, written);
+            used = true;
+        }
+        used
+    }
+}

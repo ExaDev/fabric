@@ -1,0 +1,973 @@
+//! Shared pure-Rust ARM64 `core.vmm` execution engine coordinating vCPU threads,
+//! barrier pause/resume, MMIO dispatch, dirty-page tracking, Level 0 paging, and
+//! portable cross-OS snapshot/restore across `hvf` and `kvm` backends.
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use fabric_schema::arm64_state::{
+    Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_PL011_BASE, CORE_VMM_PL031_BASE,
+    CORE_VMM_RAM_BASE_GPA, CORE_VMM_SNAPSHOT_MAGIC, CORE_VMM_TIMER_CTL_BASE,
+    CORE_VMM_TIMER_FRAME_BASE, CORE_VMM_TIMER_FRAME_STRIDE, CORE_VMM_TIMER_MAX_FRAMES,
+    CORE_VMM_VIRTIO_MMIO_BASE, CORE_VMM_VIRTIO_MMIO_SIZE, CORE_VMM_VMGENID_BASE,
+    CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot, GicV3RedistSnapshot,
+    GicV3Snapshot, MotherboardDeviceSnapshot,
+};
+
+use crate::core_vmm::devices::{
+    ArmV7TimerMem, GicSpiShadow, Pl011Uart, Pl031Rtc, VmGenIdDevice,
+};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::core_vmm::devices::{PsciOutcome, handle_psci_or_smccc};
+use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
+use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, InMemoryRamPager, RemoteRamPager};
+use crate::core_vmm::protocol::CoreVmmBootSpec;
+use crate::core_vmm::virtio::{
+    VirtioBlkDevice, VirtioFsDevice, VirtioMmioSlot, VirtioNetDevice, VirtioRngDevice,
+    VirtioVsockDevice,
+};
+
+/// Shared motherboard state locked cleanly per MMIO access.
+struct Motherboard {
+    pl011: Pl011Uart,
+    pl031: Pl031Rtc,
+    vmgenid: VmGenIdDevice,
+    timer_mem: ArmV7TimerMem,
+    virtio: Vec<VirtioMmioSlot>,
+}
+
+impl Motherboard {
+    fn mmio_read(&mut self, ipa: u64, out: &mut [u8]) {
+        if (CORE_VMM_PL011_BASE..CORE_VMM_PL011_BASE + 0x1000).contains(&ipa) {
+            let v = self.pl011.read(ipa - CORE_VMM_PL011_BASE).to_le_bytes();
+            let n = out.len().min(4);
+            out[..n].copy_from_slice(&v[..n]);
+        } else if (CORE_VMM_PL031_BASE..CORE_VMM_PL031_BASE + 0x1000).contains(&ipa) {
+            let v = self.pl031.read(ipa - CORE_VMM_PL031_BASE).to_le_bytes();
+            let n = out.len().min(4);
+            out[..n].copy_from_slice(&v[..n]);
+        } else if (CORE_VMM_VMGENID_BASE..CORE_VMM_VMGENID_BASE + 0x1000).contains(&ipa) {
+            self.vmgenid.read(ipa - CORE_VMM_VMGENID_BASE, out);
+        } else if (CORE_VMM_TIMER_CTL_BASE..CORE_VMM_TIMER_CTL_BASE + 0x1000).contains(&ipa) {
+            let v = self
+                .timer_mem
+                .read_ctl(ipa - CORE_VMM_TIMER_CTL_BASE)
+                .to_le_bytes();
+            let n = out.len().min(4);
+            out[..n].copy_from_slice(&v[..n]);
+        } else if ipa >= CORE_VMM_TIMER_FRAME_BASE
+            && ipa < CORE_VMM_TIMER_FRAME_BASE + (CORE_VMM_TIMER_MAX_FRAMES as u64) * CORE_VMM_TIMER_FRAME_STRIDE
+        {
+            let rel = ipa - CORE_VMM_TIMER_FRAME_BASE;
+            let frame_idx = (rel / CORE_VMM_TIMER_FRAME_STRIDE) as usize;
+            let off = rel % CORE_VMM_TIMER_FRAME_STRIDE;
+            if out.len() == 8 {
+                let v = self.timer_mem.read_frame_u64(frame_idx, off).to_le_bytes();
+                out.copy_from_slice(&v);
+            } else {
+                let v = self.timer_mem.read_frame(frame_idx, off).to_le_bytes();
+                let n = out.len().min(4);
+                out[..n].copy_from_slice(&v[..n]);
+            }
+        } else if ipa >= CORE_VMM_VIRTIO_MMIO_BASE {
+            let rel = ipa - CORE_VMM_VIRTIO_MMIO_BASE;
+            let slot = (rel / CORE_VMM_VIRTIO_MMIO_SIZE) as usize;
+            let off = rel % CORE_VMM_VIRTIO_MMIO_SIZE;
+            if let Some(dev) = self.virtio.get(slot) {
+                dev.read(off, out);
+            } else {
+                out.fill(0);
+            }
+        } else {
+            out.fill(0);
+        }
+    }
+
+    fn mmio_write(&mut self, ipa: u64, data: &[u8], mem: &CoreVmmMemory) {
+        let mut b8 = [0u8; 8];
+        let n = data.len().min(8);
+        b8[..n].copy_from_slice(&data[..n]);
+        let val64 = u64::from_le_bytes(b8);
+        let val32 = val64 as u32;
+
+        if (CORE_VMM_PL011_BASE..CORE_VMM_PL011_BASE + 0x1000).contains(&ipa) {
+            self.pl011.write(ipa - CORE_VMM_PL011_BASE, val32);
+        } else if (CORE_VMM_PL031_BASE..CORE_VMM_PL031_BASE + 0x1000).contains(&ipa) {
+            self.pl031.write(ipa - CORE_VMM_PL031_BASE, val32);
+        } else if (CORE_VMM_TIMER_CTL_BASE..CORE_VMM_TIMER_CTL_BASE + 0x1000).contains(&ipa) {
+            self.timer_mem
+                .write_ctl(ipa - CORE_VMM_TIMER_CTL_BASE, val32);
+        } else if ipa >= CORE_VMM_TIMER_FRAME_BASE
+            && ipa < CORE_VMM_TIMER_FRAME_BASE + (CORE_VMM_TIMER_MAX_FRAMES as u64) * CORE_VMM_TIMER_FRAME_STRIDE
+        {
+            let rel = ipa - CORE_VMM_TIMER_FRAME_BASE;
+            let frame_idx = (rel / CORE_VMM_TIMER_FRAME_STRIDE) as usize;
+            let off = rel % CORE_VMM_TIMER_FRAME_STRIDE;
+            self.timer_mem.write_frame(frame_idx, off, val64, data.len());
+        } else if ipa >= CORE_VMM_VIRTIO_MMIO_BASE {
+            let rel = ipa - CORE_VMM_VIRTIO_MMIO_BASE;
+            let slot = (rel / CORE_VMM_VIRTIO_MMIO_SIZE) as usize;
+            let off = rel % CORE_VMM_VIRTIO_MMIO_SIZE;
+            if let Some(dev) = self.virtio.get_mut(slot) {
+                dev.write(off, data, mem);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> MotherboardDeviceSnapshot {
+        MotherboardDeviceSnapshot {
+            pl011: self.pl011.snapshot(),
+            pl031: self.pl031.snapshot(),
+            vmgenid_uuid: self.vmgenid.snapshot(),
+            timer_mem: self.timer_mem.snapshot(),
+            virtio_mmio: self.virtio.iter().map(VirtioMmioSlot::snapshot).collect(),
+        }
+    }
+
+    fn restore(&mut self, s: &MotherboardDeviceSnapshot) {
+        self.pl011.restore(&s.pl011);
+        self.pl031.restore(&s.pl031);
+        self.vmgenid.restore(&s.vmgenid_uuid);
+        self.timer_mem.restore(&s.timer_mem);
+        for ds in &s.virtio_mmio {
+            if let Some(slot) = self.virtio.get_mut(ds.slot_index as usize) {
+                slot.restore(ds);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PauseState {
+    parked_vcpus: u32,
+    snap_done_count: u32,
+    saved_vcpus: Vec<Option<Arm64VcpuState>>,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    saved_redist: Vec<Option<GicV3RedistSnapshot>>,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    saved_icc: Vec<Option<GicV3IccSnapshot>>,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    pending_cpu_on: Vec<Option<(u64, u64)>>,
+}
+
+struct SharedControl {
+    vcpus_count: u32,
+    stop: AtomicBool,
+    pause: AtomicBool,
+    snap_seq: AtomicU64,
+    pause_lock: Mutex<PauseState>,
+    pause_cv: Condvar,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    hvf_handles: Mutex<Vec<u64>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    kvm_pthreads: Mutex<Vec<u64>>,
+}
+
+impl SharedControl {
+    fn wake_all(&self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if let Ok(handles) = self.hvf_handles.lock() {
+                // Note: waking HVF vCPUs uses `hv_vcpus_exit` on the VM owner.
+                let _ = handles.len();
+            }
+        }
+        self.pause_cv.notify_all();
+    }
+}
+
+/// Live unified pure-Rust ARM64 microVM instance (`core.vmm`).
+pub struct CoreVmmInstance {
+    memory: Arc<CoreVmmMemory>,
+    mb: Arc<Mutex<Motherboard>>,
+    spi: Arc<GicSpiShadow>,
+    ctrl: Arc<SharedControl>,
+    profile: CoreVmmHostProfile,
+    baseline: Arm64FeatureBaseline,
+    fdt_bytes: Vec<u8>,
+    fdt_gpa: u64,
+    level0_unmodified: bool,
+    pager: Arc<dyn RemoteRamPager>,
+    threads: Vec<JoinHandle<()>>,
+    io_thread: Option<JoinHandle<()>>,
+}
+
+fn load_file_into_guest(mem: &CoreVmmMemory, path: &Path, gpa: u64) -> Result<usize, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    mem.write_guest(gpa, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Compute the runtime memory footprint of an ARM64 Linux `Image` (including `.bss`)
+/// from its 64-byte header so `initrd` and `FDT` are never overwritten by early BSS zeroing.
+fn arm64_kernel_runtime_span(path: &Path, file_len: usize) -> u64 {
+    if let Ok(mut f) = fs::File::open(path) {
+        use std::io::Read;
+        let mut hdr = [0u8; 64];
+        if f.read_exact(&mut hdr).is_ok() && &hdr[56..60] == b"ARMd" {
+            let image_size = u64::from_le_bytes(hdr[16..24].try_into().unwrap_or([0; 8]));
+            if image_size >= file_len as u64 {
+                return image_size;
+            }
+        }
+    }
+    file_len as u64
+}
+
+fn build_virtio_devices(
+    spec: &CoreVmmBootSpec,
+    spi: &Arc<GicSpiShadow>,
+) -> Result<Vec<VirtioMmioSlot>, String> {
+    let mut slots = Vec::new();
+    let mut next_slot = 0u32;
+
+    if let Some(ref dp) = spec.disk_path {
+        let blk = VirtioBlkDevice::open(Path::new(dp), spec.disk_readonly)?;
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(blk), Arc::clone(spi)));
+        next_slot += 1;
+    }
+    if spec.enable_vsock {
+        let vsock = VirtioVsockDevice::new(
+            spec.guest_cid.max(3),
+            spec.vsock_socket.as_deref().map(Path::new),
+        );
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(vsock), Arc::clone(spi)));
+        next_slot += 1;
+    }
+    if spec.net_socket.is_some() || !spec.enable_vsock {
+        let mac = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
+        let net = VirtioNetDevice::new(mac, spec.net_socket.as_deref().map(Path::new));
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(net), Arc::clone(spi)));
+        next_slot += 1;
+    }
+    slots.push(VirtioMmioSlot::new(
+        next_slot,
+        Box::new(VirtioRngDevice::default()),
+        Arc::clone(spi),
+    ));
+    next_slot += 1;
+    if let Some(ref ws) = spec.workspace_dir {
+        let fs_dev = VirtioFsDevice::new("workspace", Path::new(ws));
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(fs_dev), Arc::clone(spi)));
+    }
+    Ok(slots)
+}
+
+impl CoreVmmInstance {
+    /// Query the current host's `core.vmm` capability profile.
+    pub fn probe_host_profile() -> Result<CoreVmmHostProfile, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            return fabric_macos_ffi::hvf_vmm::probe_hvf_host_profile();
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            return fabric_linux_ffi::kvm_vmm::probe_kvm_host_profile();
+        }
+        #[allow(unreachable_code)]
+        Err("core.vmm native execution requires macOS or Linux aarch64".to_string())
+    }
+
+    /// Cold-boot a real ARM64 Linux kernel directly on HVF or KVM.
+    pub fn boot(spec: &CoreVmmBootSpec) -> Result<Self, String> {
+        Self::create_inner(spec, None, None, true)
+    }
+
+    /// Restore a portable `CoreVmmSnapshot` + raw guest RAM image on either OS (`macOS ARM64` <-> `Linux ARM64`).
+    pub fn restore(
+        spec: &CoreVmmBootSpec,
+        snap_dir: &Path,
+        resume: bool,
+    ) -> Result<Self, String> {
+        let state_raw = fs::read(snap_dir.join("core-vmm-state.cbor"))
+            .map_err(|e| format!("read core-vmm-state.cbor: {e}"))?;
+        let snap: CoreVmmSnapshot = minicbor::decode(&state_raw)
+            .map_err(|e| format!("decode CoreVmmSnapshot: {e}"))?;
+        if snap.magic != CORE_VMM_SNAPSHOT_MAGIC {
+            return Err("invalid CoreVmmSnapshot magic".into());
+        }
+        let ram_bytes = fs::read(snap_dir.join("memory.raw"))
+            .map_err(|e| format!("read memory.raw: {e}"))?;
+        Self::create_inner(spec, Some((snap, ram_bytes)), None, resume)
+    }
+
+    fn create_inner(
+        spec: &CoreVmmBootSpec,
+        restore: Option<(CoreVmmSnapshot, Vec<u8>)>,
+        pager: Option<Arc<dyn RemoteRamPager>>,
+        start_running: bool,
+    ) -> Result<Self, String> {
+        let profile = Self::probe_host_profile()?;
+        let vcpus_count = restore
+            .as_ref()
+            .map(|(s, _)| s.vcpus_count)
+            .unwrap_or(spec.vcpus)
+            .max(1);
+        let mem_bytes = restore
+            .as_ref()
+            .map(|(s, _)| s.memory_bytes)
+            .unwrap_or(spec.memory_bytes)
+            .max(64 * 1024 * 1024);
+        let aligned_mem = ((mem_bytes as usize) + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+
+        let baseline = match &restore {
+            Some((s, _)) => Arm64FeatureBaseline::intersect(profile.id_aa64, s.effective_baseline),
+            None => profile.id_aa64,
+        };
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (backend_ram, spi_sink): (BackendRam, crate::core_vmm::devices::SpiSink) = {
+            let vm = Arc::new(fabric_macos_ffi::hvf_vmm::HvfArm64Vm::create(aligned_mem as u64)?);
+            let vm_s = Arc::clone(&vm);
+            (
+                BackendRam::Hvf(vm),
+                Arc::new(move |intid, level| vm_s.set_spi(intid, level)),
+            )
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (backend_ram, spi_sink): (BackendRam, crate::core_vmm::devices::SpiSink) = {
+            let vm = Arc::new(fabric_linux_ffi::kvm_vmm::KvmArm64Vm::create(aligned_mem as u64)?);
+            let vm_s = Arc::clone(&vm);
+            (
+                BackendRam::Kvm(vm),
+                Arc::new(move |intid, level| vm_s.set_spi(intid, level)),
+            )
+        };
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "aarch64")
+        )))]
+        {
+            let _ = (spec, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count);
+            return Err("core.vmm requires macOS or Linux aarch64".to_string());
+        }
+
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "aarch64")
+        ))]
+        {
+            let memory = CoreVmmMemory::from_backend(backend_ram, CORE_VMM_RAM_BASE_GPA, aligned_mem);
+            let spi = GicSpiShadow::new(spi_sink);
+            let virtio = build_virtio_devices(spec, &spi)?;
+            let slot_count = virtio.len();
+
+            let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram_raw)) = restore {
+                let copy_len = ram_raw.len().min(aligned_mem);
+                memory.write_guest(CORE_VMM_RAM_BASE_GPA, &ram_raw[..copy_len])?;
+                (snap.fdt_bytes.clone(), snap.fdt_gpa, CORE_VMM_RAM_BASE_GPA + 0x0020_0000)
+            } else {
+                // ARM64 Linux Image loads cleanly at RAM_BASE + 2 MiB (0x4020_0000).
+                let entry_gpa = CORE_VMM_RAM_BASE_GPA + 0x0020_0000;
+                let klen = load_file_into_guest(&memory, Path::new(&spec.kernel_path), entry_gpa)?;
+                let kspan = arm64_kernel_runtime_span(Path::new(&spec.kernel_path), klen);
+                let mut initrd_range = None;
+                let mut next_free = (entry_gpa + kspan + 0x001f_ffff) & !0x001f_ffff;
+                if let Some(ref ip) = spec.initrd_path {
+                    let ilen = load_file_into_guest(&memory, Path::new(ip), next_free)?;
+                    initrd_range = Some((next_free, next_free + ilen as u64));
+                    next_free = (next_free + ilen as u64 + 0x001f_ffff) & !0x001f_ffff;
+                }
+                let fdt_bytes = build_arm64_fdt(&Arm64FdtSpec {
+                    vcpus: vcpus_count,
+                    memory_bytes: aligned_mem as u64,
+                    cmdline: spec.cmdline.clone(),
+                    initrd_range,
+                    virtio_mmio_slots: slot_count,
+                    use_mmio_timer_24mhz: spec.use_mmio_timer_24mhz,
+                })?;
+                let fdt_gpa = next_free;
+                memory.write_guest(fdt_gpa, &fdt_bytes)?;
+                (fdt_bytes, fdt_gpa, entry_gpa)
+            };
+
+            let mut mb_inner = Motherboard {
+                pl011: Pl011Uart::new(spec.serial_log.as_deref().map(Path::new), Arc::clone(&spi)),
+                pl031: Pl031Rtc::new(Arc::clone(&spi)),
+                vmgenid: VmGenIdDevice::new([0x42; 16], Arc::clone(&spi)),
+                timer_mem: ArmV7TimerMem::new(vcpus_count as usize, Arc::clone(&spi)),
+                virtio,
+            };
+            if let Some((ref snap, _)) = restore {
+                mb_inner.restore(&snap.devices);
+                spi.restore(&snap.gic.spi_line_levels);
+            }
+            let mb = Arc::new(Mutex::new(mb_inner));
+
+            let mut init_pause = PauseState {
+                parked_vcpus: 0,
+                snap_done_count: 0,
+                saved_vcpus: vec![None; vcpus_count as usize],
+                saved_redist: vec![None; vcpus_count as usize],
+                saved_icc: vec![None; vcpus_count as usize],
+                pending_cpu_on: vec![None; vcpus_count as usize],
+            };
+            let _ = &mut init_pause;
+
+            let initial_paused = !start_running || restore.is_some();
+            let ctrl = Arc::new(SharedControl {
+                vcpus_count,
+                stop: AtomicBool::new(false),
+                pause: AtomicBool::new(initial_paused),
+                snap_seq: AtomicU64::new(0),
+                pause_lock: Mutex::new(init_pause),
+                pause_cv: Condvar::new(),
+                hvf_handles: Mutex::new(Vec::new()),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                kvm_pthreads: Mutex::new(Vec::new()),
+            });
+
+            let pager_arc: Arc<dyn RemoteRamPager> =
+                pager.unwrap_or_else(|| Arc::new(InMemoryRamPager::default()));
+
+            // Pre-initialize all KVM vCPUs before finalizing GICv3 on Linux ARM64.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let kvm_vcpus: Vec<fabric_linux_ffi::kvm_vmm::KvmArm64Vcpu> = {
+                fabric_linux_ffi::kvm_vmm::install_pause_signal_handler();
+                let BackendRam::Kvm(ref kvm_vm) = *memory.backend() else {
+                    return Err("internal KVM backend mismatch".into());
+                };
+                let mut vs = Vec::with_capacity(vcpus_count as usize);
+                for i in 0..vcpus_count {
+                    vs.push(kvm_vm.create_vcpu(i, Some(&baseline))?);
+                }
+                kvm_vm.finalize_gic()?;
+                if let Some((ref snap, _)) = restore {
+                    kvm_vm.restore_gic_snapshot(&snap.gic)?;
+                }
+                vs
+            };
+
+            let mut threads = Vec::with_capacity(vcpus_count as usize);
+            let ready_count = Arc::new(AtomicU32::new(0));
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            for (idx, mut vcpu) in kvm_vcpus.into_iter().enumerate() {
+                let i = idx as u32;
+                let mem_t = Arc::clone(&memory);
+                let mb_t = Arc::clone(&mb);
+                let ctrl_t = Arc::clone(&ctrl);
+                let ready_t = Arc::clone(&ready_count);
+                let is_restore = restore.is_some();
+                let restore_vcpu = restore.as_ref().and_then(|(s, _)| s.vcpus.get(idx).cloned());
+
+                threads.push(thread::spawn(move || {
+                    if let Some(st) = restore_vcpu {
+                        if let Err(e) = vcpu.restore_state(&st) {
+                            eprintln!("core.vmm kvm vcpu{i} restore_state failed: {e}");
+                            return;
+                        }
+                    } else if i == 0 {
+                        let _ = vcpu.set_boot_regs(kernel_entry_gpa, fdt_gpa);
+                        let _ = vcpu.set_powered_on(true);
+                    } else {
+                        let _ = vcpu.set_powered_on(false);
+                    }
+                    let _ = is_restore;
+                    if let Ok(mut tids) = ctrl_t.kvm_pthreads.lock() {
+                        tids.push(fabric_linux_ffi::kvm_vmm::current_pthread_id());
+                    }
+                    ready_t.fetch_add(1, Ordering::SeqCst);
+                    let mut last_snap = 0u64;
+                    while !ctrl_t.stop.load(Ordering::SeqCst) {
+                        if ctrl_t.pause.load(Ordering::SeqCst) {
+                            let mut g = ctrl_t.pause_lock.lock().unwrap();
+                            g.parked_vcpus += 1;
+                            let cur_seq = ctrl_t.snap_seq.load(Ordering::SeqCst);
+                            if cur_seq > last_snap {
+                                last_snap = cur_seq;
+                                if let Ok(st) = vcpu.save_state() {
+                                    g.saved_vcpus[idx] = Some(st);
+                                }
+                                g.snap_done_count += 1;
+                            }
+                            ctrl_t.pause_cv.notify_all();
+                            while ctrl_t.pause.load(Ordering::SeqCst)
+                                && !ctrl_t.stop.load(Ordering::SeqCst)
+                            {
+                                let next_seq = ctrl_t.snap_seq.load(Ordering::SeqCst);
+                                if next_seq > last_snap {
+                                    last_snap = next_seq;
+                                    if let Ok(st) = vcpu.save_state() {
+                                        g.saved_vcpus[idx] = Some(st);
+                                    }
+                                    g.snap_done_count += 1;
+                                    ctrl_t.pause_cv.notify_all();
+                                }
+                                g = ctrl_t.pause_cv.wait_timeout(g, Duration::from_millis(10)).unwrap().0;
+                            }
+                            g.parked_vcpus = g.parked_vcpus.saturating_sub(1);
+                            continue;
+                        }
+                        if i > 0 && !vcpu.is_powered_on() {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        let res = vcpu.run_once_with_mmio(
+                            |ipa, data| {
+                                if let Ok(mut m) = mb_t.lock() {
+                                    m.mmio_read(ipa, data);
+                                }
+                            },
+                            |ipa, data| {
+                                if let Ok(mut m) = mb_t.lock() {
+                                    m.mmio_write(ipa, data, &mem_t);
+                                }
+                            },
+                        );
+                        match res {
+                            Ok(fabric_linux_ffi::kvm_vmm::KvmVcpuExitEvent::SystemEvent { .. }) => {
+                                ctrl_t.stop.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("core.vmm kvm vcpu{i} exit err: {e}");
+                                ctrl_t.stop.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            for idx in 0..vcpus_count as usize {
+                let i = idx as u32;
+                let mem_t = Arc::clone(&memory);
+                let mb_t = Arc::clone(&mb);
+                let ctrl_t = Arc::clone(&ctrl);
+                let pager_t = Arc::clone(&pager_arc);
+                let ready_t = Arc::clone(&ready_count);
+                let restore_vcpu = restore.as_ref().and_then(|(s, _)| s.vcpus.get(idx).cloned());
+                let restore_rd = restore
+                    .as_ref()
+                    .and_then(|(s, _)| s.gic.redistributors.iter().find(|r| r.vcpu_index == i).cloned());
+                let restore_ic = restore
+                    .as_ref()
+                    .and_then(|(s, _)| s.gic.icc.iter().find(|r| r.vcpu_index == i).cloned());
+                let base_copy = baseline;
+
+                threads.push(thread::spawn(move || {
+                    let BackendRam::Hvf(ref hvf_vm) = *mem_t.backend() else {
+                        return;
+                    };
+                    let vcpu = match fabric_macos_ffi::hvf_vmm::HvfArm64Vcpu::create(i, Some(&base_copy)) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("core.vmm hvf vcpu{i} create failed: {e}");
+                            return;
+                        }
+                    };
+                    if let Ok(mut hs) = ctrl_t.hvf_handles.lock() {
+                        hs.push(vcpu.raw_handle());
+                    }
+                    let mut powered_on = i == 0;
+                    if let Some(st) = restore_vcpu {
+                        powered_on = st.powered_on;
+                        if let Err(e) = vcpu.restore_state(&st) {
+                            eprintln!("core.vmm hvf vcpu{i} restore_state failed: {e}");
+                            return;
+                        }
+                        if let (Some(rd), Some(ic)) = (restore_rd, restore_ic) {
+                            if let Err(e) = vcpu.restore_gic_local(&rd, &ic) {
+                                eprintln!("core.vmm hvf vcpu{i} restore_gic_local failed: {e}");
+                            }
+                        }
+                    } else if i == 0 {
+                        let _ = vcpu.set_reg(0, fdt_gpa);
+                        let _ = vcpu.set_pc(kernel_entry_gpa);
+                        let _ = vcpu.set_cpsr(0x3c5);
+                    }
+                    ready_t.fetch_add(1, Ordering::SeqCst);
+                    let mut last_snap = 0u64;
+                    while !ctrl_t.stop.load(Ordering::SeqCst) {
+                        if ctrl_t.pause.load(Ordering::SeqCst) {
+                            let mut g = ctrl_t.pause_lock.lock().unwrap();
+                            g.parked_vcpus += 1;
+                            let cur_seq = ctrl_t.snap_seq.load(Ordering::SeqCst);
+                            if cur_seq > last_snap {
+                                last_snap = cur_seq;
+                                if let Ok(st) = vcpu.save_state(powered_on) {
+                                    g.saved_vcpus[idx] = Some(st);
+                                }
+                                if let Ok((rd, ic)) = vcpu.save_gic_local() {
+                                    g.saved_redist[idx] = Some(rd);
+                                    g.saved_icc[idx] = Some(ic);
+                                }
+                                g.snap_done_count += 1;
+                            }
+                            ctrl_t.pause_cv.notify_all();
+                            while ctrl_t.pause.load(Ordering::SeqCst)
+                                && !ctrl_t.stop.load(Ordering::SeqCst)
+                            {
+                                let next_seq = ctrl_t.snap_seq.load(Ordering::SeqCst);
+                                if next_seq > last_snap {
+                                    last_snap = next_seq;
+                                    if let Ok(st) = vcpu.save_state(powered_on) {
+                                        g.saved_vcpus[idx] = Some(st);
+                                    }
+                                    if let Ok((rd, ic)) = vcpu.save_gic_local() {
+                                        g.saved_redist[idx] = Some(rd);
+                                        g.saved_icc[idx] = Some(ic);
+                                    }
+                                    g.snap_done_count += 1;
+                                    ctrl_t.pause_cv.notify_all();
+                                }
+                                g = ctrl_t.pause_cv.wait_timeout(g, Duration::from_millis(10)).unwrap().0;
+                            }
+                            g.parked_vcpus = g.parked_vcpus.saturating_sub(1);
+                            continue;
+                        }
+                        if !powered_on {
+                            let wake = {
+                                let mut g = ctrl_t.pause_lock.lock().unwrap();
+                                g.pending_cpu_on[idx].take()
+                            };
+                            if let Some((entry, ctx)) = wake {
+                                powered_on = true;
+                                let _ = vcpu.set_reg(0, ctx);
+                                let _ = vcpu.set_pc(entry);
+                                let _ = vcpu.set_cpsr(0x3c5);
+                            } else {
+                                thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                        }
+                        match vcpu.run_once(hvf_vm) {
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::RemotePageFault { ipa }) => {
+                                let _ = mem_t.fault_in_4kb_page(ipa, pager_t.as_ref());
+                            }
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::DirtyWriteFault { ipa }) => {
+                                let _ = hvf_vm.mark_dirty_and_unprotect(ipa);
+                            }
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::MmioRead { ipa, len, srt, sse }) => {
+                                let mut buf = [0u8; 8];
+                                if let Ok(mut m) = mb_t.lock() {
+                                    m.mmio_read(ipa, &mut buf[..len.min(8)]);
+                                }
+                                if srt != 31 {
+                                    let mut val = u64::from_le_bytes(buf);
+                                    if sse {
+                                        val = match len {
+                                            1 => (val as i8) as i64 as u64,
+                                            2 => (val as i16) as i64 as u64,
+                                            4 => (val as i32) as i64 as u64,
+                                            _ => val,
+                                        };
+                                    }
+                                    let _ = vcpu.set_reg(srt, val);
+                                }
+                                let _ = vcpu.advance_pc_4();
+                            }
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::MmioWrite { ipa, len, val, .. }) => {
+                                let bytes = val.to_le_bytes();
+                                if let Ok(mut m) = mb_t.lock() {
+                                    m.mmio_write(ipa, &bytes[..len.min(8)], &mem_t);
+                                }
+                                let _ = vcpu.advance_pc_4();
+                            }
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::Hvc { .. }) => {
+                                let fid = vcpu.get_reg(0).unwrap_or(0) as u32;
+                                let x1 = vcpu.get_reg(1).unwrap_or(0);
+                                let x2 = vcpu.get_reg(2).unwrap_or(0);
+                                let x3 = vcpu.get_reg(3).unwrap_or(0);
+                                match handle_psci_or_smccc(fid, x1, x2, x3) {
+                                    PsciOutcome::Return(ret) => {
+                                        let _ = vcpu.set_reg(0, ret);
+                                    }
+                                    PsciOutcome::CpuOn { target_mpidr, entry_gpa, context_id } => {
+                                        let ti = (target_mpidr & 0xff) as usize;
+                                        if ti < ctrl_t.vcpus_count as usize && ti != idx {
+                                            if let Ok(mut g) = ctrl_t.pause_lock.lock() {
+                                                g.pending_cpu_on[ti] = Some((entry_gpa, context_id));
+                                            }
+                                            let _ = vcpu.set_reg(0, 0);
+                                        } else {
+                                            let _ = vcpu.set_reg(0, u64::MAX);
+                                        }
+                                    }
+                                    PsciOutcome::CpuOff => {
+                                        powered_on = false;
+                                    }
+                                    PsciOutcome::SystemOff | PsciOutcome::SystemReset => {
+                                        ctrl_t.stop.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::Wfi) => {
+                                let _ = vcpu.advance_pc_4();
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::SysRegTrap { is_write, rt }) => {
+                                if !is_write && rt != 31 {
+                                    let _ = vcpu.set_reg(rt, 0);
+                                }
+                                let _ = vcpu.advance_pc_4();
+                            }
+                            Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::VTimerActivated)
+                            | Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::Canceled)
+                            | Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::Unknown(_)) => {}
+                            Err(e) => {
+                                eprintln!("core.vmm hvf vcpu{i} exit err: {e}");
+                                ctrl_t.stop.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            // Wait for vCPU threads to initialize before returning.
+            for _ in 0..500 {
+                if ready_count.load(Ordering::SeqCst) >= vcpus_count {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            // Restore HVF GICv3 distributor state only after all vCPUs and redistributors exist.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some((ref snap, _)) = restore {
+                if let BackendRam::Hvf(ref hvf_vm) = *memory.backend() {
+                    hvf_vm.restore_gic_dist(&snap.gic)?;
+                }
+            }
+
+            if start_running && restore.is_some() {
+                ctrl.pause.store(false, Ordering::SeqCst);
+                ctrl.wake_all();
+            }
+
+            // Background timer & async virtio poll thread (1 ms cadence).
+            let mb_io = Arc::clone(&mb);
+            let mem_io = Arc::clone(&memory);
+            let ctrl_io = Arc::clone(&ctrl);
+            let io_thread = thread::spawn(move || {
+                while !ctrl_io.stop.load(Ordering::SeqCst) {
+                    if !ctrl_io.pause.load(Ordering::SeqCst) {
+                        if let Ok(mut m) = mb_io.lock() {
+                            m.timer_mem.tick();
+                            for dev in &mut m.virtio {
+                                dev.poll_async(&mem_io);
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+
+            Ok(Self {
+                memory,
+                mb,
+                spi,
+                ctrl,
+                profile,
+                baseline,
+                fdt_bytes,
+                fdt_gpa,
+                level0_unmodified: !spec.enable_vsock,
+                pager: pager_arc,
+                threads,
+                io_thread: Some(io_thread),
+            })
+        }
+    }
+
+    pub fn host_profile(&self) -> &CoreVmmHostProfile {
+        &self.profile
+    }
+
+    fn kick_all_vcpus(&self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let BackendRam::Hvf(ref vm) = *self.memory.backend() {
+            let hs = self
+                .ctrl
+                .hvf_handles
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let _ = vm.exit_vcpus(&hs);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let tids = self
+                .ctrl
+                .kvm_pthreads
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            for tid in tids {
+                fabric_linux_ffi::kvm_vmm::kick_vcpu_pthread(tid);
+            }
+        }
+    }
+
+    pub fn pause(&self) {
+        self.ctrl.pause.store(true, Ordering::SeqCst);
+        self.kick_all_vcpus();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut g = self.ctrl.pause_lock.lock().unwrap();
+        while g.parked_vcpus < self.ctrl.vcpus_count && std::time::Instant::now() < deadline {
+            let (ng, timed_out) = self
+                .ctrl
+                .pause_cv
+                .wait_timeout(g, Duration::from_millis(10))
+                .unwrap();
+            g = ng;
+            if timed_out.timed_out() && g.parked_vcpus < self.ctrl.vcpus_count {
+                drop(g);
+                self.kick_all_vcpus();
+                g = self.ctrl.pause_lock.lock().unwrap();
+            }
+        }
+    }
+
+    pub fn resume(&self) {
+        self.ctrl.pause.store(false, Ordering::SeqCst);
+        self.ctrl.wake_all();
+    }
+
+    pub fn enable_dirty_log(&self) -> Result<(), String> {
+        match self.memory.backend() {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.enable_dirty_log(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.enable_dirty_log(),
+            BackendRam::Mock(_) => Ok(()),
+        }
+    }
+
+    pub fn take_dirty_4kb_pages(&self) -> Result<Vec<u64>, String> {
+        match self.memory.backend() {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.take_dirty_4kb_pages(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.take_dirty_4kb_pages(),
+            BackendRam::Mock(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub fn set_shadow_live_active(&self, active: bool) {
+        self.memory.set_shadow_live_active(active);
+    }
+
+    /// Exercise Level 0 remote RAM eviction + fault-in on an unused tail page cleanly.
+    pub fn test_level0_paging(&self, offset_bytes: u64) -> Result<(u64, u64, bool, String), String> {
+        let gpa = self.memory.ram_base_gpa() + (offset_bytes & !0xfff);
+        let marker = b"FABRIC_L0_PAGE_ROUNDTRIP_OK_2026";
+        let mut orig = vec![0u8; 4096];
+        self.memory.read_guest(gpa, &mut orig)?;
+        let mut patched = orig.clone();
+        patched[..marker.len()].copy_from_slice(marker);
+        self.memory.write_guest(gpa, &patched)?;
+        self.memory.evict_4kb_page(gpa, self.pager.as_ref())?;
+        self.memory.fault_in_4kb_page(gpa, self.pager.as_ref())?;
+        let mut after = vec![0u8; 4096];
+        self.memory.read_guest(gpa, &mut after)?;
+        let ok = &after[..marker.len()] == marker;
+        // Restore original bytes so guest RAM stays pristine.
+        self.memory.write_guest(gpa, &orig)?;
+        let detail = match self.memory.backend() {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => format!("hvf ipa_granule={}", vm.ipa_granule_bytes()),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => format!("kvm uffd_user_mode_only={}", vm.uffd_is_user_mode_only()),
+            BackendRam::Mock(_) => "mock".to_string(),
+        };
+        Ok((self.memory.evicted_count(), self.memory.fault_in_count(), ok, detail))
+    }
+
+    /// Pause, pre-fault evicted remote pages, and write portable `core-vmm-state.cbor` + `memory.raw`.
+    pub fn snapshot_to_dir(&self, out_dir: &Path) -> Result<(u64, u64, CoreVmmSnapshot), String> {
+        fs::create_dir_all(out_dir)
+            .map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+        self.pause();
+        let _ = self.memory.prefault_all_evicted(self.pager.as_ref())?;
+
+        let (vcpus, _redist_opt, _icc_opt) = {
+            let mut g = self.ctrl.pause_lock.lock().unwrap();
+            g.snap_done_count = 0;
+            self.ctrl.snap_seq.fetch_add(1, Ordering::SeqCst);
+            self.ctrl.pause_cv.notify_all();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while g.snap_done_count < self.ctrl.vcpus_count && std::time::Instant::now() < deadline {
+                g = self.ctrl.pause_cv.wait_timeout(g, Duration::from_millis(10)).unwrap().0;
+            }
+            let vs: Vec<Arm64VcpuState> = g.saved_vcpus.iter().filter_map(Clone::clone).collect();
+            let rd: Vec<GicV3RedistSnapshot> = g.saved_redist.iter().filter_map(Clone::clone).collect();
+            let ic: Vec<GicV3IccSnapshot> = g.saved_icc.iter().filter_map(Clone::clone).collect();
+            (vs, rd, ic)
+        };
+
+        let mut gic = match self.memory.backend() {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => {
+                let mut g = vm.save_gic_dist()?;
+                g.redistributors = _redist_opt;
+                g.icc = _icc_opt;
+                g
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.save_gic_snapshot(self.ctrl.vcpus_count)?,
+            BackendRam::Mock(_) => GicV3Snapshot::default(),
+        };
+        gic.spi_line_levels = self.spi.snapshot();
+
+        let devices = self
+            .mb
+            .lock()
+            .map_err(|_| "mb lock".to_string())?
+            .snapshot();
+
+        let snap = CoreVmmSnapshot {
+            magic: CORE_VMM_SNAPSHOT_MAGIC.to_vec(),
+            version: 1,
+            vcpus_count: self.ctrl.vcpus_count,
+            memory_bytes: self.memory.ram_len() as u64,
+            ram_base_gpa: self.memory.ram_base_gpa(),
+            source_profile: self.profile.clone(),
+            effective_baseline: self.baseline,
+            vcpus,
+            gic,
+            devices,
+            level0_unmodified: self.level0_unmodified,
+            fdt_bytes: self.fdt_bytes.clone(),
+            fdt_gpa: self.fdt_gpa,
+        };
+        let state_bytes = minicbor::to_vec(&snap).map_err(|e| format!("encode snapshot: {e}"))?;
+        fs::write(out_dir.join("core-vmm-state.cbor"), &state_bytes)
+            .map_err(|e| format!("write core-vmm-state.cbor: {e}"))?;
+
+        let mut ram_buf = vec![0u8; self.memory.ram_len()];
+        self.memory.read_guest(self.memory.ram_base_gpa(), &mut ram_buf)?;
+        fs::write(out_dir.join("memory.raw"), &ram_buf)
+            .map_err(|e| format!("write memory.raw: {e}"))?;
+
+        Ok((state_bytes.len() as u64, ram_buf.len() as u64, snap))
+    }
+
+    pub fn shutdown(&mut self) {
+        self.ctrl.stop.store(true, Ordering::SeqCst);
+        self.ctrl.pause.store(false, Ordering::SeqCst);
+        self.kick_all_vcpus();
+        self.ctrl.pause_cv.notify_all();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        if let Some(t) = self.io_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for CoreVmmInstance {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

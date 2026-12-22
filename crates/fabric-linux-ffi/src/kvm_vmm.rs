@@ -1,0 +1,930 @@
+//! Pure-Rust Linux ARM64 `/dev/kvm` + GICv3 backend for `core.vmm` (`M21-1`, `M21-2`).
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use fabric_schema::arm64_state::{
+    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
+    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, GicV3IccSnapshot, GicV3RedistSnapshot,
+    GicV3Snapshot,
+};
+use fabric_schema::arm64_state::CoreVmmHostProfile;
+
+/// Decoded exit event from one `KVM_RUN` iteration on Linux ARM64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvmVcpuExitEvent {
+    MmioRead {
+        ipa: u64,
+        len: usize,
+    },
+    MmioWrite {
+        ipa: u64,
+        data: [u8; 8],
+        len: usize,
+    },
+    SystemEvent {
+        kind: u32,
+    },
+    Interrupted,
+    Unknown,
+}
+
+/// Probe Linux ARM64 KVM host profile (`CTR_EL0`, `DCZID_EL0`, `CNTFRQ_EL0`, `ID_AA64*`).
+pub fn probe_kvm_host_profile() -> Result<CoreVmmHostProfile, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        linux_arm64::probe_kvm_host_profile_inner()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        Err("KvmArm64Vm requires Linux aarch64".to_string())
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod linux_arm64 {
+    use super::*;
+    use crate::kvm_uffd::KvmUserfaultfd;
+    use kvm_bindings::{
+        KVM_ARM_VCPU_PSCI_0_2, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
+        KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, KVM_MEM_LOG_DIRTY_PAGES, KVM_MP_STATE_RUNNABLE,
+        KVM_MP_STATE_STOPPED, KVM_REG_ARM_CORE, KVM_REG_ARM64, KVM_REG_ARM64_SYSREG,
+        KVM_REG_ARM64_SYSREG_CRM_MASK, KVM_REG_ARM64_SYSREG_CRM_SHIFT,
+        KVM_REG_ARM64_SYSREG_CRN_MASK, KVM_REG_ARM64_SYSREG_CRN_SHIFT,
+        KVM_REG_ARM64_SYSREG_OP0_MASK, KVM_REG_ARM64_SYSREG_OP0_SHIFT,
+        KVM_REG_ARM64_SYSREG_OP1_MASK, KVM_REG_ARM64_SYSREG_OP1_SHIFT,
+        KVM_REG_ARM64_SYSREG_OP2_MASK, KVM_REG_ARM64_SYSREG_OP2_SHIFT, KVM_REG_SIZE_U64,
+        KVM_REG_SIZE_U128, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
+        kvm_create_device, kvm_device_attr, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_mp_state,
+        kvm_userspace_memory_region, kvm_vcpu_init,
+    };
+    use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
+    use std::ptr;
+    use std::sync::{Mutex, Once};
+
+    const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
+    const KVM_ARM_IRQ_TYPE_SHIFT: u32 = 24;
+
+    const GICD_CTLR: u64 = 0x0000;
+    const GICD_IGROUPR1: u64 = 0x0084;
+    const GICD_ISENABLER1: u64 = 0x0104;
+    const GICD_ISPENDR1: u64 = 0x0204;
+    const GICD_ISACTIVER1: u64 = 0x0304;
+    const GICD_IPRIORITYR8: u64 = 0x0420;
+    const GICD_ICFGR2: u64 = 0x0c08;
+    const GICD_IROUTER32: u64 = 0x6100;
+
+    const GICR_CTLR: u64 = 0x0000;
+    const GICR_WAKER: u64 = 0x0014;
+    const GICR_IGROUPR0: u64 = 0x10080;
+    const GICR_ISENABLER0: u64 = 0x10100;
+    const GICR_ISPENDR0: u64 = 0x10200;
+    const GICR_ISACTIVER0: u64 = 0x10300;
+    const GICR_IPRIORITYR0: u64 = 0x10400;
+    const GICR_ICFGR0: u64 = 0x10c00;
+    const GICR_ICFGR1: u64 = 0x10c04;
+
+    const fn sys_reg_id(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+        KVM_REG_ARM64
+            | KVM_REG_SIZE_U64
+            | (KVM_REG_ARM64_SYSREG as u64)
+            | ((op0 << KVM_REG_ARM64_SYSREG_OP0_SHIFT) & (KVM_REG_ARM64_SYSREG_OP0_MASK as u64))
+            | ((op1 << KVM_REG_ARM64_SYSREG_OP1_SHIFT) & (KVM_REG_ARM64_SYSREG_OP1_MASK as u64))
+            | ((crn << KVM_REG_ARM64_SYSREG_CRN_SHIFT) & (KVM_REG_ARM64_SYSREG_CRN_MASK as u64))
+            | ((crm << KVM_REG_ARM64_SYSREG_CRM_SHIFT) & (KVM_REG_ARM64_SYSREG_CRM_MASK as u64))
+            | ((op2 << KVM_REG_ARM64_SYSREG_OP2_SHIFT) & (KVM_REG_ARM64_SYSREG_OP2_MASK as u64))
+    }
+
+    const fn icc_attr(mpidr_aff0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+        let enc = (3u64 << KVM_REG_ARM64_SYSREG_OP0_SHIFT)
+            | (op1 << KVM_REG_ARM64_SYSREG_OP1_SHIFT)
+            | (crn << KVM_REG_ARM64_SYSREG_CRN_SHIFT)
+            | (crm << KVM_REG_ARM64_SYSREG_CRM_SHIFT)
+            | (op2 << KVM_REG_ARM64_SYSREG_OP2_SHIFT);
+        (mpidr_aff0 << 32) | (enc & 0xffff_ffff)
+    }
+
+    const fn core_reg_id(u64_offset: u64) -> u64 {
+        KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_CORE as u64) | (u64_offset * 2)
+    }
+
+    const CORE_SP_EL1: u64 = core_reg_id(34);
+    const CORE_ELR_EL1: u64 = core_reg_id(35);
+    const CORE_SPSR_EL1: u64 = core_reg_id(36);
+
+    const fn fp_reg_id(v_index: u64) -> u64 {
+        // struct kvm_regs: fp_regs.vregs[0] starts at u32 offset 84 (after user_pt_regs + sp_el1 + elr_el1 + spsr[5]).
+        KVM_REG_ARM64 | KVM_REG_SIZE_U128 | (KVM_REG_ARM_CORE as u64) | (84 + v_index * 4)
+    }
+
+    const FP_FPSR_ID: u64 = KVM_REG_ARM64 | 0x0020_0000_0000_0000 | (KVM_REG_ARM_CORE as u64) | 212;
+    const FP_FPCR_ID: u64 = KVM_REG_ARM64 | 0x0020_0000_0000_0000 | (KVM_REG_ARM_CORE as u64) | 213;
+
+    // Sysreg IDs (ARMv8 architecture encoding)
+    const SR_MIDR_EL1: u64 = sys_reg_id(3, 0, 0, 0, 0);
+    const SR_MPIDR_EL1: u64 = sys_reg_id(3, 0, 0, 0, 5);
+    const SR_ID_AA64PFR0_EL1: u64 = sys_reg_id(3, 0, 0, 4, 0);
+    const SR_ID_AA64PFR1_EL1: u64 = sys_reg_id(3, 0, 0, 4, 1);
+    const SR_ID_AA64DFR0_EL1: u64 = sys_reg_id(3, 0, 0, 5, 0);
+    const SR_ID_AA64ISAR0_EL1: u64 = sys_reg_id(3, 0, 0, 6, 0);
+    const SR_ID_AA64ISAR1_EL1: u64 = sys_reg_id(3, 0, 0, 6, 1);
+    const SR_ID_AA64MMFR0_EL1: u64 = sys_reg_id(3, 0, 0, 7, 0);
+    const SR_ID_AA64MMFR1_EL1: u64 = sys_reg_id(3, 0, 0, 7, 1);
+    const SR_ID_AA64MMFR2_EL1: u64 = sys_reg_id(3, 0, 0, 7, 2);
+    const SR_SCTLR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 0);
+    const SR_ACTLR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 1);
+    const SR_CPACR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 2);
+    const SR_TTBR0_EL1: u64 = sys_reg_id(3, 0, 2, 0, 0);
+    const SR_TTBR1_EL1: u64 = sys_reg_id(3, 0, 2, 0, 1);
+    const SR_TCR_EL1: u64 = sys_reg_id(3, 0, 2, 0, 2);
+    const SR_AFSR0_EL1: u64 = sys_reg_id(3, 0, 5, 1, 0);
+    const SR_AFSR1_EL1: u64 = sys_reg_id(3, 0, 5, 1, 1);
+    const SR_ESR_EL1: u64 = sys_reg_id(3, 0, 5, 2, 0);
+    const SR_FAR_EL1: u64 = sys_reg_id(3, 0, 6, 0, 0);
+    const SR_PAR_EL1: u64 = sys_reg_id(3, 0, 7, 4, 0);
+    const SR_MAIR_EL1: u64 = sys_reg_id(3, 0, 10, 2, 0);
+    const SR_AMAIR_EL1: u64 = sys_reg_id(3, 0, 10, 3, 0);
+    const SR_VBAR_EL1: u64 = sys_reg_id(3, 0, 12, 0, 0);
+    const SR_CONTEXTIDR_EL1: u64 = sys_reg_id(3, 0, 13, 0, 1);
+    const SR_TPIDR_EL1: u64 = sys_reg_id(3, 0, 13, 0, 4);
+    const SR_TPIDR_EL0: u64 = sys_reg_id(3, 3, 13, 0, 2);
+    const SR_TPIDRRO_EL0: u64 = sys_reg_id(3, 3, 13, 0, 3);
+    const SR_CNTKCTL_EL1: u64 = sys_reg_id(3, 0, 14, 1, 0);
+    const SR_CSSELR_EL1: u64 = sys_reg_id(3, 2, 0, 0, 0);
+    const SR_MDSCR_EL1: u64 = sys_reg_id(2, 0, 0, 2, 2);
+    const SR_CNTV_CTL_EL0: u64 = sys_reg_id(3, 3, 14, 3, 1);
+    // Linux KVM UAPI historically swaps KVM_REG_ARM_TIMER_CVAL and KVM_REG_ARM_TIMER_CNT
+    // (see asm/kvm.h); (3, 3, 14, 0, 2) addresses CNTV_CVAL_EL0 while (3, 3, 14, 3, 2) is CNTVCT_EL0.
+    const SR_CNTV_CVAL_EL0: u64 = sys_reg_id(3, 3, 14, 0, 2);
+    const SR_CTR_EL0: u64 = sys_reg_id(3, 3, 0, 0, 1);
+
+    extern "C" fn noop_sigusr1(_: libc::c_int) {}
+
+    pub fn install_pause_signal_handler() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            // SAFETY: Registers an async-signal-safe empty handler for SIGUSR1 without SA_RESTART
+            // so `pthread_kill` reliably interrupts blocking `KVM_RUN` ioctls on pause.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = noop_sigusr1 as *const () as usize;
+                sa.sa_flags = 0;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGUSR1, &sa, ptr::null_mut());
+            }
+        });
+    }
+
+    pub fn current_pthread_id() -> u64 {
+        // SAFETY: `pthread_self()` is always safe and returns the calling thread's opaque ID.
+        unsafe { libc::pthread_self() as u64 }
+    }
+
+    pub fn kick_vcpu_pthread(tid: u64) {
+        // SAFETY: Sends SIGUSR1 (registered with no-op handler without SA_RESTART) to wake a
+        // vCPU thread blocked inside `KVM_RUN`.
+        unsafe {
+            let _ = libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+
+    fn read_cntfrq_and_dczid() -> (u64, u64) {
+        let mut freq: u64;
+        let mut dczid: u64;
+        // SAFETY: Both CNTFRQ_EL0 and DCZID_EL0 are unprivileged read-only ARM64 sysregs.
+        unsafe {
+            std::arch::asm!("mrs {0}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+            std::arch::asm!("mrs {0}, dczid_el0", out(reg) dczid, options(nomem, nostack, preserves_flags));
+        }
+        (freq, dczid)
+    }
+
+    fn get_one_u64(vcpu: &VcpuFd, id: u64) -> Result<u64, String> {
+        let mut buf = [0u8; 8];
+        vcpu.get_one_reg(id, &mut buf)
+            .map_err(|e| format!("KVM_GET_ONE_REG(0x{id:x}): {e}"))?;
+        Ok(u64::from_ne_bytes(buf))
+    }
+
+    fn set_one_u64(vcpu: &VcpuFd, id: u64, val: u64) -> Result<(), String> {
+        vcpu.set_one_reg(id, &val.to_ne_bytes())
+            .map(|_| ())
+            .map_err(|e| format!("KVM_SET_ONE_REG(0x{id:x}): {e}"))
+    }
+
+    pub fn probe_kvm_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
+        let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
+        let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
+        let vm = kvm
+            .create_vm_with_type(ipa_size)
+            .map_err(|e| format!("create probe vm: {e}"))?;
+        let vcpu = vm.create_vcpu(0).map_err(|e| format!("create probe vcpu: {e}"))?;
+        let mut kvi = kvm_vcpu_init::default();
+        vm.get_preferred_target(&mut kvi)
+            .map_err(|e| format!("KVM_ARM_PREFERRED_TARGET: {e}"))?;
+        kvi.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
+        vcpu.vcpu_init(&kvi)
+            .map_err(|e| format!("KVM_ARM_VCPU_INIT: {e}"))?;
+
+        let ctr = get_one_u64(&vcpu, SR_CTR_EL0).unwrap_or(0x8444_c004);
+        let (freq, dczid) = read_cntfrq_and_dczid();
+        let raw = Arm64FeatureBaseline {
+            id_aa64pfr0_el1: get_one_u64(&vcpu, SR_ID_AA64PFR0_EL1).unwrap_or(0),
+            id_aa64pfr1_el1: get_one_u64(&vcpu, SR_ID_AA64PFR1_EL1).unwrap_or(0),
+            id_aa64isar0_el1: get_one_u64(&vcpu, SR_ID_AA64ISAR0_EL1).unwrap_or(0),
+            id_aa64isar1_el1: get_one_u64(&vcpu, SR_ID_AA64ISAR1_EL1).unwrap_or(0),
+            id_aa64mmfr0_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR0_EL1).unwrap_or(0),
+            id_aa64mmfr1_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR1_EL1).unwrap_or(0),
+            id_aa64mmfr2_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR2_EL1).unwrap_or(0),
+            id_aa64dfr0_el1: get_one_u64(&vcpu, SR_ID_AA64DFR0_EL1).unwrap_or(0),
+        };
+        let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        Ok(CoreVmmHostProfile {
+            os: "linux".to_string(),
+            arch: "aarch64".to_string(),
+            host_page_size,
+            ipa_granule_bytes: 4096,
+            cntfrq_hz: freq,
+            cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(ctr, dczid),
+            host_dax_enabled: false,
+            supported: host_page_size <= 16_384,
+            id_aa64: Arm64FeatureBaseline::sanitize_host(raw),
+        })
+    }
+
+    /// Linux ARM64 `/dev/kvm` + VGICv3 + optional `userfaultfd` VM backend.
+    pub struct KvmArm64Vm {
+        _kvm: Kvm,
+        vm: VmFd,
+        gic: DeviceFd,
+        ram_ptr: *mut u8,
+        ram_len: usize,
+        ram_base_gpa: u64,
+        uffd: Mutex<Option<KvmUserfaultfd>>,
+        dirty_logging: Mutex<bool>,
+    }
+
+    // SAFETY: `ram_ptr` owns an anonymous `mmap` region alive until `Drop`; KVM FDs are thread-safe.
+    unsafe impl Send for KvmArm64Vm {}
+    unsafe impl Sync for KvmArm64Vm {}
+
+    impl KvmArm64Vm {
+        pub fn create(memory_bytes: u64) -> Result<Self, String> {
+            install_pause_signal_handler();
+            let aligned_len = ((memory_bytes.max(64 * 1024 * 1024) as usize) + (2 * 1024 * 1024 - 1))
+                & !(2 * 1024 * 1024 - 1);
+            let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
+            let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
+            let vm = kvm
+                .create_vm_with_type(ipa_size)
+                .map_err(|e| format!("KVM_CREATE_VM: {e}"))?;
+
+            // SAFETY: Allocates anonymous read-write page-aligned guest RAM.
+            let ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    aligned_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("mmap guest RAM ({aligned_len}) failed"));
+            }
+
+            let region = kvm_userspace_memory_region {
+                slot: 0,
+                flags: KVM_MEM_LOG_DIRTY_PAGES,
+                guest_phys_addr: CORE_VMM_RAM_BASE_GPA,
+                memory_size: aligned_len as u64,
+                userspace_addr: ptr as u64,
+            };
+            if let Err(e) = unsafe { vm.set_user_memory_region(region) } {
+                unsafe { libc::munmap(ptr, aligned_len) };
+                return Err(format!("KVM_SET_USER_MEMORY_REGION: {e}"));
+            }
+
+            let mut dev = kvm_create_device {
+                type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
+                fd: 0,
+                flags: 0,
+            };
+            let gic = match vm.create_device(&mut dev) {
+                Ok(g) => g,
+                Err(e) => {
+                    unsafe { libc::munmap(ptr, aligned_len) };
+                    return Err(format!("KVM_CREATE_DEVICE(VGIC_V3): {e}"));
+                }
+            };
+
+            let uffd = KvmUserfaultfd::open_and_register(ptr as usize, aligned_len).ok();
+            Ok(Self {
+                _kvm: kvm,
+                vm,
+                gic,
+                ram_ptr: ptr.cast::<u8>(),
+                ram_len: aligned_len,
+                ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
+                uffd: Mutex::new(uffd),
+                dirty_logging: Mutex::new(true),
+            })
+        }
+
+        /// Finalize GICv3 address map and initialize after creating all vCPUs.
+        pub fn finalize_gic(&self) -> Result<(), String> {
+            let dist_addr = CORE_VMM_GICD_BASE;
+            let redist_addr = CORE_VMM_GICR_BASE;
+            self.gic
+                .set_device_attr(&kvm_device_attr {
+                    flags: 0,
+                    group: KVM_DEV_ARM_VGIC_GRP_ADDR,
+                    attr: u64::from(KVM_VGIC_V3_ADDR_TYPE_DIST),
+                    addr: (&dist_addr as *const u64) as u64,
+                })
+                .map_err(|e| format!("VGIC DIST addr: {e}"))?;
+            self.gic
+                .set_device_attr(&kvm_device_attr {
+                    flags: 0,
+                    group: KVM_DEV_ARM_VGIC_GRP_ADDR,
+                    attr: u64::from(KVM_VGIC_V3_ADDR_TYPE_REDIST),
+                    addr: (&redist_addr as *const u64) as u64,
+                })
+                .map_err(|e| format!("VGIC REDIST addr: {e}"))?;
+            self.gic
+                .set_device_attr(&kvm_device_attr {
+                    flags: 0,
+                    group: KVM_DEV_ARM_VGIC_GRP_CTRL,
+                    attr: u64::from(KVM_DEV_ARM_VGIC_CTRL_INIT),
+                    addr: 0,
+                })
+                .map_err(|e| format!("VGIC CTRL_INIT: {e}"))?;
+            Ok(())
+        }
+
+        pub fn create_vcpu(
+            &self,
+            vcpu_index: u32,
+            baseline: Option<&Arm64FeatureBaseline>,
+        ) -> Result<KvmArm64Vcpu, String> {
+            let vcpu = self
+                .vm
+                .create_vcpu(u64::from(vcpu_index))
+                .map_err(|e| format!("KVM_CREATE_VCPU({vcpu_index}): {e}"))?;
+            let mut kvi = kvm_vcpu_init::default();
+            self.vm
+                .get_preferred_target(&mut kvi)
+                .map_err(|e| format!("KVM_ARM_PREFERRED_TARGET: {e}"))?;
+            kvi.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
+            vcpu.vcpu_init(&kvi)
+                .map_err(|e| format!("KVM_ARM_VCPU_INIT({vcpu_index}): {e}"))?;
+            let wrap = KvmArm64Vcpu { vcpu, vcpu_index };
+            if let Some(b) = baseline {
+                let _ = wrap.apply_feature_baseline(b);
+            }
+            Ok(wrap)
+        }
+
+        pub fn ram_base_gpa(&self) -> u64 {
+            self.ram_base_gpa
+        }
+
+        pub fn ram_len(&self) -> usize {
+            self.ram_len
+        }
+
+        pub fn raw_ram_ptr(&self) -> *mut u8 {
+            self.ram_ptr
+        }
+
+        fn gpa_to_off(&self, gpa: u64, len: usize) -> Result<usize, String> {
+            let off = gpa
+                .checked_sub(self.ram_base_gpa)
+                .ok_or_else(|| format!("GPA 0x{gpa:x} below RAM base"))?;
+            let off = usize::try_from(off).map_err(|_| "GPA overflow".to_string())?;
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| "GPA len overflow".to_string())?;
+            if end > self.ram_len {
+                return Err(format!("GPA 0x{gpa:x}+{len} beyond RAM len {}", self.ram_len));
+            }
+            Ok(off)
+        }
+
+        pub fn read_guest(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
+            let off = self.gpa_to_off(gpa, out.len())?;
+            unsafe {
+                ptr::copy_nonoverlapping(self.ram_ptr.add(off), out.as_mut_ptr(), out.len());
+            }
+            Ok(())
+        }
+
+        pub fn write_guest(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+            let off = self.gpa_to_off(gpa, data.len())?;
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), self.ram_ptr.add(off), data.len());
+            }
+            Ok(())
+        }
+
+        pub fn set_spi(&self, intid: u32, level: bool) -> Result<(), String> {
+            let irq = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid;
+            self.vm
+                .set_irq_line(irq, level)
+                .map_err(|e| format!("KVM_IRQ_LINE({intid}, {level}): {e}"))
+        }
+
+        pub fn take_dirty_4kb_pages(&self) -> Result<Vec<u64>, String> {
+            let bitmap = self
+                .vm
+                .get_dirty_log(0, self.ram_len)
+                .map_err(|e| format!("KVM_GET_DIRTY_LOG: {e}"))?;
+            let mut dirty = Vec::new();
+            let total_pages = self.ram_len / 4096;
+            for (wi, &word) in bitmap.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    let page_idx = wi * 64 + tz;
+                    if page_idx < total_pages {
+                        dirty.push(self.ram_base_gpa + (page_idx as u64) * 4096);
+                    }
+                    w &= w - 1;
+                }
+            }
+            Ok(dirty)
+        }
+
+        pub fn enable_dirty_log(&self) -> Result<(), String> {
+            *self.dirty_logging.lock().map_err(|_| "dirty lock".to_string())? = true;
+            let _ = self.take_dirty_4kb_pages();
+            Ok(())
+        }
+
+        pub fn disable_dirty_log(&self) -> Result<(), String> {
+            *self.dirty_logging.lock().map_err(|_| "dirty lock".to_string())? = false;
+            Ok(())
+        }
+
+        pub fn evict_4kb_page(&self, gpa: u64) -> Result<(), String> {
+            let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
+            let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
+            let Some(ref uffd) = *guard else {
+                return Err("userfaultfd unavailable".into());
+            };
+            uffd.evict_4kb_page((self.ram_ptr as usize) + off)
+        }
+
+        pub fn poll_uffd_fault_gpa(&self) -> Result<Option<u64>, String> {
+            let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
+            let Some(ref uffd) = *guard else {
+                return Ok(None);
+            };
+            let Some(haddr) = uffd.poll_missing_fault()? else {
+                return Ok(None);
+            };
+            let off = haddr.saturating_sub(self.ram_ptr as u64);
+            Ok(Some(self.ram_base_gpa + off))
+        }
+
+        pub fn resolve_uffd_page(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+            let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
+            let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
+            let Some(ref uffd) = *guard else {
+                return Err("userfaultfd unavailable".into());
+            };
+            uffd.resolve_4kb_page((self.ram_ptr as usize) + off, data)
+        }
+
+        pub fn uffd_is_user_mode_only(&self) -> bool {
+            self.uffd
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(KvmUserfaultfd::is_user_mode_only))
+                .unwrap_or(false)
+        }
+
+        fn gic_get_u32(&self, group: u32, attr: u64) -> Result<u32, String> {
+            let mut val = 0u32;
+            let mut da = kvm_device_attr {
+                flags: 0,
+                group,
+                attr,
+                addr: (&mut val as *mut u32) as u64,
+            };
+            // SAFETY: `val` is a valid stack `u32` whose address is passed to KVM_GET_DEVICE_ATTR.
+            unsafe {
+                self.gic
+                    .get_device_attr(&mut da)
+                    .map_err(|e| format!("VGIC get_u32(g={group}, a=0x{attr:x}): {e}"))?;
+            }
+            Ok(val)
+        }
+
+        fn gic_set_u32(&self, group: u32, attr: u64, val: u32) -> Result<(), String> {
+            let da = kvm_device_attr {
+                flags: 0,
+                group,
+                attr,
+                addr: (&val as *const u32) as u64,
+            };
+            self.gic
+                .set_device_attr(&da)
+                .map_err(|e| format!("VGIC set_u32(g={group}, a=0x{attr:x}): {e}"))
+        }
+
+        fn gic_get_u64(&self, group: u32, attr: u64) -> Result<u64, String> {
+            let mut val = 0u64;
+            let mut da = kvm_device_attr {
+                flags: 0,
+                group,
+                attr,
+                addr: (&mut val as *mut u64) as u64,
+            };
+            // SAFETY: `val` is a valid stack `u64` whose address is passed to KVM_GET_DEVICE_ATTR.
+            unsafe {
+                self.gic
+                    .get_device_attr(&mut da)
+                    .map_err(|e| format!("VGIC get_u64(g={group}, a=0x{attr:x}): {e}"))?;
+            }
+            Ok(val)
+        }
+
+        fn gic_set_u64(&self, group: u32, attr: u64, val: u64) -> Result<(), String> {
+            let da = kvm_device_attr {
+                flags: 0,
+                group,
+                attr,
+                addr: (&val as *const u64) as u64,
+            };
+            self.gic
+                .set_device_attr(&da)
+                .map_err(|e| format!("VGIC set_u64(g={group}, a=0x{attr:x}): {e}"))
+        }
+
+        pub fn save_gic_snapshot(&self, vcpus_count: u32) -> Result<GicV3Snapshot, String> {
+            let gicd_ctlr = self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR)?;
+            let mut gicd_igroupr = Vec::with_capacity(4);
+            let mut gicd_isenabler = Vec::with_capacity(4);
+            let mut gicd_ispendr = Vec::with_capacity(4);
+            let mut gicd_isactiver = Vec::with_capacity(4);
+            for i in 0..4u64 {
+                gicd_igroupr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IGROUPR1 + i * 4)?);
+                gicd_isenabler.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISENABLER1 + i * 4)?);
+                gicd_ispendr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISPENDR1 + i * 4)?);
+                gicd_isactiver.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISACTIVER1 + i * 4)?);
+            }
+            let mut gicd_ipriorityr = Vec::with_capacity(32);
+            for i in 0..32u64 {
+                gicd_ipriorityr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IPRIORITYR8 + i * 4)?);
+            }
+            let mut gicd_icfgr = Vec::with_capacity(8);
+            for i in 0..8u64 {
+                gicd_icfgr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ICFGR2 + i * 4)?);
+            }
+            let mut gicd_irouter = Vec::with_capacity(128);
+            for i in 0..128u64 {
+                gicd_irouter.push(self.gic_get_u64(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IROUTER32 + i * 8)?);
+            }
+
+            let mut redistributors = Vec::with_capacity(vcpus_count as usize);
+            let mut icc = Vec::with_capacity(vcpus_count as usize);
+            for v in 0..vcpus_count {
+                let mpidr = u64::from(v);
+                let rd = |off: u64| (mpidr << 32) | off;
+                let mut ipriorityr = Vec::with_capacity(8);
+                for i in 0..8u64 {
+                    ipriorityr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IPRIORITYR0 + i * 4))?);
+                }
+                redistributors.push(GicV3RedistSnapshot {
+                    vcpu_index: v,
+                    ctlr: u64::from(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_CTLR)).unwrap_or(0)),
+                    waker: u64::from(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_WAKER)).unwrap_or(0)),
+                    igroupr0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IGROUPR0))?,
+                    isenabler0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISENABLER0))?,
+                    ispendr0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISPENDR0))?,
+                    isactiver0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISACTIVER0))?,
+                    ipriorityr,
+                    icfgr0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR0))?,
+                    icfgr1: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR1))?,
+                });
+                let gi = |op1, crn, crm, op2| {
+                    self.gic_get_u64(KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, icc_attr(mpidr, op1, crn, crm, op2))
+                        .unwrap_or(0)
+                };
+                icc.push(GicV3IccSnapshot {
+                    vcpu_index: v,
+                    pmr_el1: gi(0, 4, 6, 0),
+                    bpr0_el1: gi(0, 12, 8, 3),
+                    ap0r0_el1: gi(0, 12, 8, 4),
+                    ap1r0_el1: gi(0, 12, 9, 0),
+                    bpr1_el1: gi(0, 12, 12, 3),
+                    ctlr_el1: gi(0, 12, 12, 4),
+                    sre_el1: gi(0, 12, 12, 5),
+                    igrpen0_el1: gi(0, 12, 12, 6),
+                    igrpen1_el1: gi(0, 12, 12, 7),
+                });
+            }
+            Ok(GicV3Snapshot {
+                gicd_ctlr,
+                gicd_igroupr,
+                gicd_isenabler,
+                gicd_ispendr,
+                gicd_isactiver,
+                gicd_ipriorityr,
+                gicd_icfgr,
+                gicd_irouter,
+                spi_line_levels: vec![0; 4],
+                redistributors,
+                icc,
+            })
+        }
+
+        pub fn restore_gic_snapshot(&self, snap: &GicV3Snapshot) -> Result<(), String> {
+            for (i, &w) in snap.gicd_igroupr.iter().take(4).enumerate() {
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IGROUPR1 + (i as u64) * 4, w)?;
+            }
+            for (i, &w) in snap.gicd_ipriorityr.iter().take(32).enumerate() {
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IPRIORITYR8 + (i as u64) * 4, w)?;
+            }
+            for (i, &w) in snap.gicd_icfgr.iter().take(8).enumerate() {
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ICFGR2 + (i as u64) * 4, w)?;
+            }
+            for (i, &w) in snap.gicd_irouter.iter().take(128).enumerate() {
+                self.gic_set_u64(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IROUTER32 + (i as u64) * 8, w)?;
+            }
+            for (i, &w) in snap.gicd_isenabler.iter().take(4).enumerate() {
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISENABLER1 + (i as u64) * 4, w)?;
+            }
+            for (i, &w) in snap.gicd_isactiver.iter().take(4).enumerate() {
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISACTIVER1 + (i as u64) * 4, w)?;
+            }
+            for (i, &w) in snap.gicd_ispendr.iter().take(4).enumerate() {
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISPENDR1 + (i as u64) * 4, w)?;
+            }
+            self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR, snap.gicd_ctlr)?;
+
+            for rd_s in &snap.redistributors {
+                let mpidr = u64::from(rd_s.vcpu_index);
+                let rd = |off: u64| (mpidr << 32) | off;
+                // Explicitly clear GICR_WAKER.ProcessorSleep = 0 and restore GICR_CTLR (`M21-1`).
+                let _ = self.gic_set_u32(
+                    KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+                    rd(GICR_WAKER),
+                    (rd_s.waker as u32) & !(1 << 1),
+                );
+                let _ = self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_CTLR), rd_s.ctlr as u32);
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IGROUPR0), rd_s.igroupr0)?;
+                for (i, &w) in rd_s.ipriorityr.iter().take(8).enumerate() {
+                    self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IPRIORITYR0 + (i as u64) * 4), w)?;
+                }
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR0), rd_s.icfgr0)?;
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR1), rd_s.icfgr1)?;
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISENABLER0), rd_s.isenabler0)?;
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISACTIVER0), rd_s.isactiver0)?;
+                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISPENDR0), rd_s.ispendr0)?;
+            }
+            for ic in &snap.icc {
+                let mpidr = u64::from(ic.vcpu_index);
+                let si = |op1, crn, crm, op2, val| {
+                    let _ = self.gic_set_u64(
+                        KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
+                        icc_attr(mpidr, op1, crn, crm, op2),
+                        val,
+                    );
+                };
+                si(0, 12, 12, 5, ic.sre_el1);
+                si(0, 4, 6, 0, ic.pmr_el1);
+                si(0, 12, 8, 3, ic.bpr0_el1);
+                si(0, 12, 12, 3, ic.bpr1_el1);
+                si(0, 12, 8, 4, ic.ap0r0_el1);
+                si(0, 12, 9, 0, ic.ap1r0_el1);
+                si(0, 12, 12, 4, ic.ctlr_el1);
+                si(0, 12, 12, 6, ic.igrpen0_el1);
+                si(0, 12, 12, 7, ic.igrpen1_el1);
+            }
+            for (wi, &word) in snap.spi_line_levels.iter().take(4).enumerate() {
+                for bit in 0..32u32 {
+                    if (word >> bit) & 1 != 0 {
+                        let _ = self.set_spi(32 + (wi as u32) * 32 + bit, true);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for KvmArm64Vm {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
+            }
+        }
+    }
+
+    /// One Linux ARM64 KVM vCPU handle.
+    pub struct KvmArm64Vcpu {
+        vcpu: VcpuFd,
+        vcpu_index: u32,
+    }
+
+    impl KvmArm64Vcpu {
+        pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {
+            let pfr0 = if ((b.id_aa64pfr0_el1 >> 24) & 0xf) == 0 {
+                b.id_aa64pfr0_el1 | (1u64 << 24)
+            } else {
+                b.id_aa64pfr0_el1
+            };
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64PFR0_EL1, pfr0);
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
+            let _ = set_one_u64(&self.vcpu, SR_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
+            Ok(())
+        }
+
+        pub fn set_boot_regs(&self, pc: u64, fdt_gpa: u64) -> Result<(), String> {
+            set_one_u64(&self.vcpu, core_reg_id(0), fdt_gpa)?;
+            set_one_u64(&self.vcpu, core_reg_id(32), pc)?;
+            set_one_u64(&self.vcpu, core_reg_id(33), 0x3c5)?;
+            Ok(())
+        }
+
+        pub fn set_powered_on(&self, on: bool) -> Result<(), String> {
+            self.vcpu
+                .set_mp_state(kvm_mp_state {
+                    mp_state: if on {
+                        KVM_MP_STATE_RUNNABLE
+                    } else {
+                        KVM_MP_STATE_STOPPED
+                    },
+                })
+                .map_err(|e| format!("KVM_SET_MP_STATE: {e}"))
+        }
+
+        pub fn is_powered_on(&self) -> bool {
+            self.vcpu
+                .get_mp_state()
+                .map(|m| m.mp_state == KVM_MP_STATE_RUNNABLE)
+                .unwrap_or(self.vcpu_index == 0)
+        }
+
+        pub fn run_once_with_mmio<R, W>(
+            &mut self,
+            mut on_read: R,
+            mut on_write: W,
+        ) -> Result<KvmVcpuExitEvent, String>
+        where
+            R: FnMut(u64, &mut [u8]),
+            W: FnMut(u64, &[u8]),
+        {
+            match self.vcpu.run() {
+                Ok(VcpuExit::MmioRead(addr, data)) => {
+                    on_read(addr, data);
+                    Ok(KvmVcpuExitEvent::MmioRead {
+                        ipa: addr,
+                        len: data.len(),
+                    })
+                }
+                Ok(VcpuExit::MmioWrite(addr, data)) => {
+                    on_write(addr, data);
+                    let mut buf = [0u8; 8];
+                    let n = data.len().min(8);
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(KvmVcpuExitEvent::MmioWrite {
+                        ipa: addr,
+                        data: buf,
+                        len: n,
+                    })
+                }
+                Ok(VcpuExit::SystemEvent(kind, _)) => Ok(KvmVcpuExitEvent::SystemEvent { kind }),
+                Ok(_) => Ok(KvmVcpuExitEvent::Unknown),
+                Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {
+                    Ok(KvmVcpuExitEvent::Interrupted)
+                }
+                Err(e) => Err(format!("KVM_RUN failed: {e}")),
+            }
+        }
+
+        pub fn save_state(&self) -> Result<Arm64VcpuState, String> {
+            let mut x = Vec::with_capacity(31);
+            for i in 0..31u64 {
+                x.push(get_one_u64(&self.vcpu, core_reg_id(i))?);
+            }
+            let mut v_regs = Vec::with_capacity(512);
+            for i in 0..32u64 {
+                let mut q = [0u8; 16];
+                let _ = self.vcpu.get_one_reg(fp_reg_id(i), &mut q);
+                v_regs.extend_from_slice(&q);
+            }
+            let mut fpsr_b = [0u8; 4];
+            let mut fpcr_b = [0u8; 4];
+            let _ = self.vcpu.get_one_reg(FP_FPSR_ID, &mut fpsr_b);
+            let _ = self.vcpu.get_one_reg(FP_FPCR_ID, &mut fpcr_b);
+            Ok(Arm64VcpuState {
+                vcpu_index: self.vcpu_index,
+                powered_on: self.is_powered_on(),
+                x,
+                sp_el0: get_one_u64(&self.vcpu, core_reg_id(31))?,
+                sp_el1: get_one_u64(&self.vcpu, CORE_SP_EL1)?,
+                pc: get_one_u64(&self.vcpu, core_reg_id(32))?,
+                pstate: get_one_u64(&self.vcpu, core_reg_id(33))?,
+                elr_el1: get_one_u64(&self.vcpu, CORE_ELR_EL1)?,
+                spsr_el1: get_one_u64(&self.vcpu, CORE_SPSR_EL1)?,
+                v_regs,
+                fpcr: u64::from(u32::from_ne_bytes(fpcr_b)),
+                fpsr: u64::from(u32::from_ne_bytes(fpsr_b)),
+                sctlr_el1: get_one_u64(&self.vcpu, SR_SCTLR_EL1)?,
+                actlr_el1: get_one_u64(&self.vcpu, SR_ACTLR_EL1).unwrap_or(0),
+                cpacr_el1: get_one_u64(&self.vcpu, SR_CPACR_EL1)?,
+                ttbr0_el1: get_one_u64(&self.vcpu, SR_TTBR0_EL1)?,
+                ttbr1_el1: get_one_u64(&self.vcpu, SR_TTBR1_EL1)?,
+                tcr_el1: get_one_u64(&self.vcpu, SR_TCR_EL1)?,
+                esr_el1: get_one_u64(&self.vcpu, SR_ESR_EL1)?,
+                far_el1: get_one_u64(&self.vcpu, SR_FAR_EL1)?,
+                par_el1: get_one_u64(&self.vcpu, SR_PAR_EL1)?,
+                mair_el1: get_one_u64(&self.vcpu, SR_MAIR_EL1)?,
+                amair_el1: get_one_u64(&self.vcpu, SR_AMAIR_EL1)?,
+                vbar_el1: get_one_u64(&self.vcpu, SR_VBAR_EL1)?,
+                contextidr_el1: get_one_u64(&self.vcpu, SR_CONTEXTIDR_EL1)?,
+                tpidr_el0: get_one_u64(&self.vcpu, SR_TPIDR_EL0)?,
+                tpidrro_el0: get_one_u64(&self.vcpu, SR_TPIDRRO_EL0)?,
+                tpidr_el1: get_one_u64(&self.vcpu, SR_TPIDR_EL1)?,
+                cntkctl_el1: get_one_u64(&self.vcpu, SR_CNTKCTL_EL1)?,
+                csselr_el1: get_one_u64(&self.vcpu, SR_CSSELR_EL1)?,
+                mdscr_el1: get_one_u64(&self.vcpu, SR_MDSCR_EL1)?,
+                afsr0_el1: get_one_u64(&self.vcpu, SR_AFSR0_EL1)?,
+                afsr1_el1: get_one_u64(&self.vcpu, SR_AFSR1_EL1)?,
+                mpidr_el1: get_one_u64(&self.vcpu, SR_MPIDR_EL1)?,
+                midr_el1: get_one_u64(&self.vcpu, SR_MIDR_EL1)?,
+                cntv_ctl_el0: get_one_u64(&self.vcpu, SR_CNTV_CTL_EL0)?,
+                cntv_cval_el0: get_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0)?,
+            })
+        }
+
+        pub fn restore_state(&self, st: &Arm64VcpuState) -> Result<(), String> {
+            for (i, &val) in st.x.iter().take(31).enumerate() {
+                set_one_u64(&self.vcpu, core_reg_id(i as u64), val)?;
+            }
+            for i in 0..32usize {
+                if (i + 1) * 16 <= st.v_regs.len() {
+                    let _ = self
+                        .vcpu
+                        .set_one_reg(fp_reg_id(i as u64), &st.v_regs[i * 16..(i + 1) * 16]);
+                }
+            }
+            let _ = self
+                .vcpu
+                .set_one_reg(FP_FPCR_ID, &(st.fpcr as u32).to_ne_bytes());
+            let _ = self
+                .vcpu
+                .set_one_reg(FP_FPSR_ID, &(st.fpsr as u32).to_ne_bytes());
+            set_one_u64(&self.vcpu, core_reg_id(31), st.sp_el0)?;
+            set_one_u64(&self.vcpu, core_reg_id(32), st.pc)?;
+            set_one_u64(&self.vcpu, core_reg_id(33), st.pstate)?;
+            set_one_u64(&self.vcpu, CORE_SP_EL1, st.sp_el1)?;
+            set_one_u64(&self.vcpu, CORE_ELR_EL1, st.elr_el1)?;
+            set_one_u64(&self.vcpu, CORE_SPSR_EL1, st.spsr_el1)?;
+            set_one_u64(&self.vcpu, SR_SCTLR_EL1, st.sctlr_el1)?;
+            let _ = set_one_u64(&self.vcpu, SR_ACTLR_EL1, st.actlr_el1);
+            set_one_u64(&self.vcpu, SR_CPACR_EL1, st.cpacr_el1)?;
+            set_one_u64(&self.vcpu, SR_TTBR0_EL1, st.ttbr0_el1)?;
+            set_one_u64(&self.vcpu, SR_TTBR1_EL1, st.ttbr1_el1)?;
+            set_one_u64(&self.vcpu, SR_TCR_EL1, st.tcr_el1)?;
+            set_one_u64(&self.vcpu, SR_ESR_EL1, st.esr_el1)?;
+            set_one_u64(&self.vcpu, SR_FAR_EL1, st.far_el1)?;
+            set_one_u64(&self.vcpu, SR_PAR_EL1, st.par_el1)?;
+            set_one_u64(&self.vcpu, SR_MAIR_EL1, st.mair_el1)?;
+            set_one_u64(&self.vcpu, SR_AMAIR_EL1, st.amair_el1)?;
+            set_one_u64(&self.vcpu, SR_VBAR_EL1, st.vbar_el1)?;
+            set_one_u64(&self.vcpu, SR_CONTEXTIDR_EL1, st.contextidr_el1)?;
+            set_one_u64(&self.vcpu, SR_TPIDR_EL0, st.tpidr_el0)?;
+            set_one_u64(&self.vcpu, SR_TPIDRRO_EL0, st.tpidrro_el0)?;
+            set_one_u64(&self.vcpu, SR_TPIDR_EL1, st.tpidr_el1)?;
+            set_one_u64(&self.vcpu, SR_CNTKCTL_EL1, st.cntkctl_el1)?;
+            set_one_u64(&self.vcpu, SR_CSSELR_EL1, st.csselr_el1)?;
+            set_one_u64(&self.vcpu, SR_MDSCR_EL1, st.mdscr_el1)?;
+            set_one_u64(&self.vcpu, SR_AFSR0_EL1, st.afsr0_el1)?;
+            set_one_u64(&self.vcpu, SR_AFSR1_EL1, st.afsr1_el1)?;
+            let _ = set_one_u64(&self.vcpu, SR_MPIDR_EL1, st.mpidr_el1);
+            let _ = set_one_u64(&self.vcpu, SR_MIDR_EL1, st.midr_el1);
+            let cval = if (st.cntv_ctl_el0 & 1) != 0 {
+                0u64
+            } else {
+                st.cntv_cval_el0
+            };
+            let _ = set_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0, cval);
+            let _ = set_one_u64(&self.vcpu, SR_CNTV_CTL_EL0, st.cntv_ctl_el0);
+            self.set_powered_on(st.powered_on)?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use linux_arm64::{
+    KvmArm64Vcpu, KvmArm64Vm, current_pthread_id, install_pause_signal_handler, kick_vcpu_pthread,
+};

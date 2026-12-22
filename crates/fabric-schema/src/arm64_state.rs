@@ -1,0 +1,561 @@
+//! Portable Tier A ARM64 virtual motherboard state, CPU feature baseline masking,
+//! cache-geometry validation, and cross-OS snapshot wire types (`core.vmm`).
+
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+
+/// Canonical guest RAM physical base address shared across `kvm` and `hvf` backends.
+pub const CORE_VMM_RAM_BASE_GPA: u64 = 0x4000_0000;
+
+/// Canonical GICv3 Distributor physical base address (`64 KiB` frame).
+pub const CORE_VMM_GICD_BASE: u64 = 0x0800_0000;
+
+/// Canonical GICv3 Redistributor base address (`128 KiB` per vCPU).
+pub const CORE_VMM_GICR_BASE: u64 = 0x080A_0000;
+
+/// Canonical PL011 UART MMIO base (SPI 1 -> INTID 33).
+pub const CORE_VMM_PL011_BASE: u64 = 0x0900_0000;
+pub const CORE_VMM_PL011_SPI: u32 = 1;
+
+/// Canonical PL031 RTC MMIO base (SPI 2 -> INTID 34).
+pub const CORE_VMM_PL031_BASE: u64 = 0x0901_0000;
+pub const CORE_VMM_PL031_SPI: u32 = 2;
+
+/// Canonical `microsoft,vmgenid` MMIO base (SPI 3 -> INTID 35, Linux >= 6.10).
+pub const CORE_VMM_VMGENID_BASE: u64 = 0x0902_0000;
+pub const CORE_VMM_VMGENID_SPI: u32 = 3;
+
+/// Canonical `arm,armv7-timer-mem` `CNTCTLBase` and per-frame bases (24 MHz).
+pub const CORE_VMM_TIMER_CTL_BASE: u64 = 0x0903_0000;
+pub const CORE_VMM_TIMER_FRAME_BASE: u64 = 0x0904_0000;
+pub const CORE_VMM_TIMER_FRAME_STRIDE: u64 = 0x0001_0000;
+pub const CORE_VMM_TIMER_MAX_FRAMES: usize = 8;
+pub const CORE_VMM_TIMER_SPI_BASE: u32 = 4;
+pub const CORE_VMM_CANONICAL_TIMER_HZ: u64 = 24_000_000;
+
+/// Canonical VirtIO MMIO v2 slot window (`8` slots of `4 KiB`, SPI `16..23`).
+pub const CORE_VMM_VIRTIO_MMIO_BASE: u64 = 0x0A00_0000;
+pub const CORE_VMM_VIRTIO_MMIO_SIZE: u64 = 0x1000;
+pub const CORE_VMM_VIRTIO_MMIO_SLOTS: usize = 8;
+pub const CORE_VMM_VIRTIO_SPI_BASE: u32 = 16;
+
+/// Canonical snapshot magic & version for `core.vmm` cross-OS wire format.
+pub const CORE_VMM_SNAPSHOT_MAGIC: [u8; 8] = *b"FBRCVMM1";
+
+/// Read-only ARM64 cache geometry decoded from `CTR_EL0` and `DCZID_EL0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct Arm64CacheGeometry {
+    #[n(0)]
+    pub icache_line_bytes: u32,
+    #[n(1)]
+    pub dcache_line_bytes: u32,
+    #[n(2)]
+    pub dczva_block_bytes: u32,
+    #[n(3)]
+    pub dczva_prohibited: bool,
+}
+
+impl Arm64CacheGeometry {
+    /// Decode cache line sizes and `DC ZVA` block geometry from `CTR_EL0` and `DCZID_EL0`.
+    pub const fn from_ctr_and_dczid(ctr_el0: u64, dczid_el0: u64) -> Self {
+        let imin = (ctr_el0 & 0xf) as u32;
+        let dmin = ((ctr_el0 >> 16) & 0xf) as u32;
+        let bs = (dczid_el0 & 0xf) as u32;
+        let dzp = ((dczid_el0 >> 4) & 1) != 0;
+        Self {
+            icache_line_bytes: 4u32 << imin,
+            dcache_line_bytes: 4u32 << dmin,
+            dczva_block_bytes: 4u32 << bs,
+            dczva_prohibited: dzp,
+        }
+    }
+}
+
+/// Host capability profile used to gate cross-OS `core.vmm` ARM64 migration pairs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct CoreVmmHostProfile {
+    #[n(0)]
+    pub os: String,
+    #[n(1)]
+    pub arch: String,
+    #[n(2)]
+    pub host_page_size: u64,
+    #[n(3)]
+    pub ipa_granule_bytes: u64,
+    #[n(4)]
+    pub cntfrq_hz: u64,
+    #[n(5)]
+    pub cache_geometry: Arm64CacheGeometry,
+    #[n(6)]
+    pub host_dax_enabled: bool,
+    #[n(7)]
+    pub supported: bool,
+    #[n(8)]
+    pub id_aa64: Arm64FeatureBaseline,
+}
+
+/// Validate whether `src -> dst` is a sound live/snapshot migration pair under `core.vmm`.
+pub fn validate_core_vmm_migration_pair(
+    src: &CoreVmmHostProfile,
+    dst: &CoreVmmHostProfile,
+    non_linux_level0: bool,
+) -> Result<(), String> {
+    if !src.supported || !dst.supported {
+        return Err(format!(
+            "core.vmm unsupported on pair (src={}, dst={})",
+            src.supported, dst.supported
+        ));
+    }
+    if src.arch != "aarch64" || dst.arch != "aarch64" {
+        return Err(format!(
+            "core.vmm requires aarch64 on both hosts (got src={}, dst={})",
+            src.arch, dst.arch
+        ));
+    }
+    if src.host_page_size > 16_384 || dst.host_page_size > 16_384 {
+        return Err(format!(
+            "core.vmm requires host_page_size <= 16 KiB (got src={}, dst={})",
+            src.host_page_size, dst.host_page_size
+        ));
+    }
+    if src.host_page_size != dst.host_page_size && (src.host_dax_enabled || dst.host_dax_enabled) {
+        return Err(
+            "cross-page-size core.vmm migration requires host DAX off on both hosts".to_string(),
+        );
+    }
+    if src.cache_geometry != dst.cache_geometry {
+        return Err(format!(
+            "ARM64 cache geometry mismatch: src={:?} dst={:?}",
+            src.cache_geometry, dst.cache_geometry
+        ));
+    }
+    if non_linux_level0 && src.cntfrq_hz != dst.cntfrq_hz {
+        return Err(format!(
+            "non-Linux Level 0 guest requires matching CNTFRQ_EL0 (src={} Hz, dst={} Hz)",
+            src.cntfrq_hz, dst.cntfrq_hz
+        ));
+    }
+    Ok(())
+}
+
+/// Common ARMv8.2-A safe feature register baseline masked identically on KVM and HVF.
+///
+/// Clears optional extensions that diverge across Apple Silicon and server ARM64 cores
+/// (SVE, SME, BTI, MTE, SSBS, PAC) using nibble-wise minimum semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct Arm64FeatureBaseline {
+    #[n(0)]
+    pub id_aa64pfr0_el1: u64,
+    #[n(1)]
+    pub id_aa64pfr1_el1: u64,
+    #[n(2)]
+    pub id_aa64isar0_el1: u64,
+    #[n(3)]
+    pub id_aa64isar1_el1: u64,
+    #[n(4)]
+    pub id_aa64mmfr0_el1: u64,
+    #[n(5)]
+    pub id_aa64mmfr1_el1: u64,
+    #[n(6)]
+    pub id_aa64mmfr2_el1: u64,
+    #[n(7)]
+    pub id_aa64dfr0_el1: u64,
+}
+
+impl Arm64FeatureBaseline {
+    /// Mask a raw host register set into a safe portable ARMv8.2-A subset.
+    pub fn sanitize_host(raw: Self) -> Self {
+        // Clear SVE [35:32]; ensure GIC [27:24] >= 1 because macOS HVF reports 0 in hardware
+        // ID_AA64PFR0_EL1 even though `hv_gic_create` provides GICv3 system registers.
+        let mut pfr0 = raw.id_aa64pfr0_el1 & !(0xfu64 << 32);
+        if ((pfr0 >> 24) & 0xf) == 0 {
+            pfr0 |= 1u64 << 24;
+        }
+        Self {
+            id_aa64pfr0_el1: pfr0,
+            // Clear BTI [3:0], SSBS [7:4], MTE [11:8], SME [27:24], and all higher v8.5+ PFR1 fields.
+            id_aa64pfr1_el1: 0,
+            // Clear TS [55:52], FHM [51:48], RNDR [63:60]; keep AES/SHA1/SHA2/CRC32/Atomic/RDM/SHA3/SM3/SM4/DP.
+            id_aa64isar0_el1: raw.id_aa64isar0_el1
+                & !((0xfu64 << 60) | (0xfu64 << 52) | (0xfu64 << 48)),
+            // Clear APA [7:4], API [11:8], GPA [27:24], GPI [31:28], APA3 [15:12] (PAC differences across silicon).
+            id_aa64isar1_el1: raw.id_aa64isar1_el1
+                & !((0xffu64 << 4) | (0xfu64 << 12) | (0xffu64 << 24)),
+            // Keep host PA range & granule flags conservative.
+            id_aa64mmfr0_el1: raw.id_aa64mmfr0_el1,
+            id_aa64mmfr1_el1: raw.id_aa64mmfr1_el1,
+            id_aa64mmfr2_el1: raw.id_aa64mmfr2_el1,
+            // Clear PMUVer [11:8] (avoids host PMU trap mismatches) and TraceVer [7:4].
+            id_aa64dfr0_el1: raw.id_aa64dfr0_el1 & !((0xfu64 << 4) | (0xfu64 << 8)),
+        }
+    }
+
+    /// Compute nibble-wise minimum across two sanitized baselines (for cross-OS pools).
+    pub fn intersect(a: Self, b: Self) -> Self {
+        let mut pfr0 = nibble_min_with_unimp_f(
+            a.id_aa64pfr0_el1,
+            b.id_aa64pfr0_el1,
+            (1 << 4) | (1 << 5), // FP [19:16], AdvSIMD [23:20]: 0xf means unimplemented.
+        );
+        if (((a.id_aa64pfr0_el1 >> 24) & 0xf) >= 1 || ((b.id_aa64pfr0_el1 >> 24) & 0xf) >= 1)
+            && ((pfr0 >> 24) & 0xf) == 0
+        {
+            pfr0 |= 1u64 << 24;
+        }
+        Self {
+            id_aa64pfr0_el1: pfr0,
+            id_aa64pfr1_el1: nibble_min(a.id_aa64pfr1_el1, b.id_aa64pfr1_el1),
+            id_aa64isar0_el1: nibble_min(a.id_aa64isar0_el1, b.id_aa64isar0_el1),
+            id_aa64isar1_el1: nibble_min(a.id_aa64isar1_el1, b.id_aa64isar1_el1),
+            id_aa64mmfr0_el1: nibble_min_with_unimp_f(
+                a.id_aa64mmfr0_el1,
+                b.id_aa64mmfr0_el1,
+                (1 << 6) | (1 << 7), // TGran64 [27:24], TGran4 [31:28]: 0xf means unsupported.
+            ),
+            id_aa64mmfr1_el1: nibble_min(a.id_aa64mmfr1_el1, b.id_aa64mmfr1_el1),
+            id_aa64mmfr2_el1: nibble_min(a.id_aa64mmfr2_el1, b.id_aa64mmfr2_el1),
+            id_aa64dfr0_el1: nibble_min(a.id_aa64dfr0_el1, b.id_aa64dfr0_el1),
+        }
+    }
+}
+
+const fn nibble_min(a: u64, b: u64) -> u64 {
+    nibble_min_with_unimp_f(a, b, 0)
+}
+
+const fn nibble_min_with_unimp_f(a: u64, b: u64, f_means_unimp_mask: u16) -> u64 {
+    let mut out = 0u64;
+    let mut i = 0u32;
+    while i < 16 {
+        let shift = i * 4;
+        let na = (a >> shift) & 0xf;
+        let nb = (b >> shift) & 0xf;
+        let m = if ((f_means_unimp_mask >> i) & 1) != 0 && (na == 0xf || nb == 0xf) {
+            0xf
+        } else if na < nb {
+            na
+        } else {
+            nb
+        };
+        out |= m << shift;
+        i += 1;
+    }
+    out
+}
+
+/// Complete portable ARM64 vCPU architectural state transferred across KVM and HVF.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct Arm64VcpuState {
+    #[n(0)]
+    pub vcpu_index: u32,
+    #[n(1)]
+    pub powered_on: bool,
+    #[n(2)]
+    pub x: Vec<u64>,
+    #[n(3)]
+    pub sp_el0: u64,
+    #[n(4)]
+    pub sp_el1: u64,
+    #[n(5)]
+    pub pc: u64,
+    #[n(6)]
+    pub pstate: u64,
+    #[n(7)]
+    pub elr_el1: u64,
+    #[n(8)]
+    pub spsr_el1: u64,
+    /// 32 NEON/FP 128-bit registers flattened as 512 little-endian bytes.
+    #[cbor(n(9), with = "minicbor::bytes")]
+    pub v_regs: Vec<u8>,
+    #[n(10)]
+    pub fpcr: u64,
+    #[n(11)]
+    pub fpsr: u64,
+    #[n(12)]
+    pub sctlr_el1: u64,
+    #[n(13)]
+    pub actlr_el1: u64,
+    #[n(14)]
+    pub cpacr_el1: u64,
+    #[n(15)]
+    pub ttbr0_el1: u64,
+    #[n(16)]
+    pub ttbr1_el1: u64,
+    #[n(17)]
+    pub tcr_el1: u64,
+    #[n(18)]
+    pub esr_el1: u64,
+    #[n(19)]
+    pub far_el1: u64,
+    #[n(20)]
+    pub par_el1: u64,
+    #[n(21)]
+    pub mair_el1: u64,
+    #[n(22)]
+    pub amair_el1: u64,
+    #[n(23)]
+    pub vbar_el1: u64,
+    #[n(24)]
+    pub contextidr_el1: u64,
+    #[n(25)]
+    pub tpidr_el0: u64,
+    #[n(26)]
+    pub tpidrro_el0: u64,
+    #[n(27)]
+    pub tpidr_el1: u64,
+    #[n(28)]
+    pub cntkctl_el1: u64,
+    #[n(29)]
+    pub csselr_el1: u64,
+    #[n(30)]
+    pub mdscr_el1: u64,
+    #[n(31)]
+    pub afsr0_el1: u64,
+    #[n(32)]
+    pub afsr1_el1: u64,
+    #[n(33)]
+    pub mpidr_el1: u64,
+    #[n(34)]
+    pub midr_el1: u64,
+    #[n(35)]
+    pub cntv_ctl_el0: u64,
+    #[n(36)]
+    pub cntv_cval_el0: u64,
+}
+
+/// Per-vCPU GICv3 Redistributor register snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GicV3RedistSnapshot {
+    #[n(0)]
+    pub vcpu_index: u32,
+    #[n(1)]
+    pub ctlr: u64,
+    #[n(2)]
+    pub waker: u64,
+    #[n(3)]
+    pub igroupr0: u32,
+    #[n(4)]
+    pub isenabler0: u32,
+    #[n(5)]
+    pub ispendr0: u32,
+    #[n(6)]
+    pub isactiver0: u32,
+    #[n(7)]
+    pub ipriorityr: Vec<u32>,
+    #[n(8)]
+    pub icfgr0: u32,
+    #[n(9)]
+    pub icfgr1: u32,
+}
+
+/// Per-vCPU GICv3 ICC system register snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GicV3IccSnapshot {
+    #[n(0)]
+    pub vcpu_index: u32,
+    #[n(1)]
+    pub pmr_el1: u64,
+    #[n(2)]
+    pub bpr0_el1: u64,
+    #[n(3)]
+    pub bpr1_el1: u64,
+    #[n(4)]
+    pub ap0r0_el1: u64,
+    #[n(5)]
+    pub ap1r0_el1: u64,
+    #[n(6)]
+    pub ctlr_el1: u64,
+    #[n(7)]
+    pub sre_el1: u64,
+    #[n(8)]
+    pub igrpen0_el1: u64,
+    #[n(9)]
+    pub igrpen1_el1: u64,
+}
+
+/// Portable GICv3 state including VMM-side SPI line-level shadow bitmap (SPIs 32..159).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GicV3Snapshot {
+    #[n(0)]
+    pub gicd_ctlr: u32,
+    #[n(1)]
+    pub gicd_igroupr: Vec<u32>,
+    #[n(2)]
+    pub gicd_isenabler: Vec<u32>,
+    #[n(3)]
+    pub gicd_ispendr: Vec<u32>,
+    #[n(4)]
+    pub gicd_isactiver: Vec<u32>,
+    #[n(5)]
+    pub gicd_ipriorityr: Vec<u32>,
+    #[n(6)]
+    pub gicd_icfgr: Vec<u32>,
+    #[n(7)]
+    pub gicd_irouter: Vec<u64>,
+    /// VMM-side shadow of asserted SPI line levels (`hv_gic` exposes only `hv_gic_set_spi`).
+    #[n(8)]
+    pub spi_line_levels: Vec<u32>,
+    #[n(9)]
+    pub redistributors: Vec<GicV3RedistSnapshot>,
+    #[n(10)]
+    pub icc: Vec<GicV3IccSnapshot>,
+}
+
+/// VirtIO MMIO v2 split-virtqueue state snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct VirtioQueueSnapshot {
+    #[n(0)]
+    pub size: u32,
+    #[n(1)]
+    pub ready: bool,
+    #[n(2)]
+    pub desc_table: u64,
+    #[n(3)]
+    pub avail_ring: u64,
+    #[n(4)]
+    pub used_ring: u64,
+    #[n(5)]
+    pub next_avail: u16,
+    #[n(6)]
+    pub next_used: u16,
+}
+
+/// VirtIO MMIO v2 device transport + queue state snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct VirtioMmioDeviceSnapshot {
+    #[n(0)]
+    pub slot_index: u32,
+    #[n(1)]
+    pub device_id: u32,
+    #[n(2)]
+    pub device_features_sel: u32,
+    #[n(3)]
+    pub driver_features: u64,
+    #[n(4)]
+    pub driver_features_sel: u32,
+    #[n(5)]
+    pub queue_sel: u32,
+    #[n(6)]
+    pub interrupt_status: u32,
+    #[n(7)]
+    pub status: u32,
+    #[n(8)]
+    pub config_generation: u32,
+    #[n(9)]
+    pub queues: Vec<VirtioQueueSnapshot>,
+}
+
+/// PL011 UART device state snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct Pl011Snapshot {
+    #[n(0)]
+    pub cr: u32,
+    #[n(1)]
+    pub imsc: u32,
+    #[n(2)]
+    pub ris: u32,
+    #[n(3)]
+    pub lcr_h: u32,
+    #[n(4)]
+    pub ibrd: u32,
+    #[n(5)]
+    pub fbrd: u32,
+    #[n(6)]
+    pub ifls: u32,
+    #[cbor(n(7), with = "minicbor::bytes")]
+    pub rx_fifo: Vec<u8>,
+}
+
+/// PL031 RTC device state snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct Pl031Snapshot {
+    #[n(0)]
+    pub mr: u32,
+    #[n(1)]
+    pub lr_offset_secs: i64,
+    #[n(2)]
+    pub imsc: u32,
+    #[n(3)]
+    pub ris: u32,
+}
+
+/// Single `arm,armv7-timer-mem` MMIO timer frame snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct TimerMemFrameSnapshot {
+    #[n(0)]
+    pub cntp_cval: u64,
+    #[n(1)]
+    pub cntp_ctl: u32,
+}
+
+/// Canonical `24 MHz` `arm,armv7-timer-mem` MMIO timer snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct TimerMemSnapshot {
+    #[n(0)]
+    pub freq_hz: u64,
+    #[n(1)]
+    pub counter_value: u64,
+    #[n(2)]
+    pub frames: Vec<TimerMemFrameSnapshot>,
+}
+
+/// Complete virtual motherboard device state bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct MotherboardDeviceSnapshot {
+    #[n(0)]
+    pub pl011: Pl011Snapshot,
+    #[n(1)]
+    pub pl031: Pl031Snapshot,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub vmgenid_uuid: Vec<u8>,
+    #[n(3)]
+    pub timer_mem: TimerMemSnapshot,
+    #[n(4)]
+    pub virtio_mmio: Vec<VirtioMmioDeviceSnapshot>,
+}
+
+/// Full portable cross-OS `core.vmm` ARM64 VM snapshot envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct CoreVmmSnapshot {
+    #[cbor(n(0), with = "minicbor::bytes")]
+    pub magic: Vec<u8>,
+    #[n(1)]
+    pub version: u32,
+    #[n(2)]
+    pub vcpus_count: u32,
+    #[n(3)]
+    pub memory_bytes: u64,
+    #[n(4)]
+    pub ram_base_gpa: u64,
+    #[n(5)]
+    pub source_profile: CoreVmmHostProfile,
+    #[n(6)]
+    pub effective_baseline: Arm64FeatureBaseline,
+    #[n(7)]
+    pub vcpus: Vec<Arm64VcpuState>,
+    #[n(8)]
+    pub gic: GicV3Snapshot,
+    #[n(9)]
+    pub devices: MotherboardDeviceSnapshot,
+    #[n(10)]
+    pub level0_unmodified: bool,
+    #[cbor(n(11), with = "minicbor::bytes")]
+    pub fdt_bytes: Vec<u8>,
+    #[n(12)]
+    pub fdt_gpa: u64,
+}

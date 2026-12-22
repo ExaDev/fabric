@@ -82,6 +82,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLTypes",
 ] }
 rustix = { version = "1", features = ["fs", "pipe"] }
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
