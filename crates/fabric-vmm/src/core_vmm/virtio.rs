@@ -129,6 +129,14 @@ fn read_chain_readable(mem: &CoreVmmMemory, chain: &[DescBuf]) -> Result<Vec<u8>
     Ok(out)
 }
 
+fn chain_writable_len(chain: &[DescBuf]) -> usize {
+    chain
+        .iter()
+        .filter(|d| d.is_write)
+        .map(|d| d.len as usize)
+        .sum()
+}
+
 fn write_chain_writable(mem: &CoreVmmMemory, chain: &[DescBuf], data: &[u8]) -> Result<u32, String> {
     let mut off = 0usize;
     for d in chain.iter().filter(|d| d.is_write) {
@@ -821,6 +829,7 @@ const VSOCK_OP_RW: u16 = 5;
 const VSOCK_OP_CREDIT_UPDATE: u16 = 6;
 const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
 const VSOCK_BUF_ALLOC: u32 = 256 * 1024;
+const VSOCK_MAX_RX_PAYLOAD: usize = 3584; // 44B hdr + 3584B <= 4096B Linux RX buf
 
 #[derive(Debug, Clone)]
 struct VsockPacket {
@@ -880,6 +889,10 @@ struct VsockConn {
     host_port: u32,
     connected: bool,
     fwd_cnt: u32,
+    peer_buf_alloc: u32,
+    peer_fwd_cnt: u32,
+    tx_cnt: u32,
+    credit_req_sent: bool,
     handshake_buf: Vec<u8>,
     ready: bool,
 }
@@ -933,6 +946,10 @@ impl VirtioVsockDevice {
                         host_port: hp,
                         connected: false,
                         fwd_cnt: 0,
+                        peer_buf_alloc: 0,
+                        peer_fwd_cnt: 0,
+                        tx_cnt: 0,
+                        credit_req_sent: false,
                         handshake_buf: Vec::new(),
                         ready: false,
                     },
@@ -993,9 +1010,36 @@ impl VirtioVsockDevice {
             if !conn.connected {
                 continue;
             }
-            let mut buf = [0u8; 16 * 1024];
+            if self.rx_queue.len() + pending_rx.len() >= 128 {
+                continue;
+            }
+            let mut peer_credit = if conn.peer_buf_alloc == 0 {
+                64 * 1024usize
+            } else {
+                conn.peer_buf_alloc as usize
+            }
+            .saturating_sub(conn.tx_cnt.wrapping_sub(conn.peer_fwd_cnt) as usize);
+            if peer_credit == 0 {
+                if !conn.credit_req_sent {
+                    conn.credit_req_sent = true;
+                    pending_rx.push(VsockPacket {
+                        src_cid: 2,
+                        dst_cid: self.guest_cid,
+                        src_port: conn.host_port,
+                        dst_port: conn.guest_port,
+                        op: VSOCK_OP_CREDIT_REQUEST,
+                        flags: 0,
+                        buf_alloc: VSOCK_BUF_ALLOC,
+                        fwd_cnt: conn.fwd_cnt,
+                        payload: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let mut buf = [0u8; VSOCK_MAX_RX_PAYLOAD];
             loop {
-                match conn.stream.read(&mut buf) {
+                let max_read = peer_credit.min(VSOCK_MAX_RX_PAYLOAD);
+                match conn.stream.read(&mut buf[..max_read]) {
                     Ok(0) => {
                         pending_rx.push(VsockPacket {
                             src_cid: 2,
@@ -1012,6 +1056,8 @@ impl VirtioVsockDevice {
                         break;
                     }
                     Ok(n) => {
+                        conn.tx_cnt = conn.tx_cnt.wrapping_add(n as u32);
+                        peer_credit = peer_credit.saturating_sub(n);
                         pending_rx.push(VsockPacket {
                             src_cid: 2,
                             dst_cid: self.guest_cid,
@@ -1023,6 +1069,9 @@ impl VirtioVsockDevice {
                             fwd_cnt: conn.fwd_cnt,
                             payload: buf[..n].to_vec(),
                         });
+                        if peer_credit == 0 || pending_rx.len() >= 64 {
+                            break;
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => {
@@ -1056,6 +1105,13 @@ impl VirtioVsockDevice {
 
     fn handle_tx_packet(&mut self, pkt: VsockPacket) {
         let key = (pkt.dst_port, pkt.src_port);
+        if let Some(conn) = self.conns.get_mut(&key) {
+            if pkt.buf_alloc > 0 {
+                conn.peer_buf_alloc = pkt.buf_alloc;
+            }
+            conn.peer_fwd_cnt = pkt.fwd_cnt;
+            conn.credit_req_sent = false;
+        }
         match pkt.op {
             VSOCK_OP_REQUEST => {
                 // Guest-initiated connection to host service (<vsock_sock>_<dst_port>).
@@ -1074,6 +1130,10 @@ impl VirtioVsockDevice {
                                 host_port: pkt.dst_port,
                                 connected: true,
                                 fwd_cnt: 0,
+                                peer_buf_alloc: pkt.buf_alloc,
+                                peer_fwd_cnt: pkt.fwd_cnt,
+                                tx_cnt: 0,
+                                credit_req_sent: false,
                                 handshake_buf: Vec::new(),
                                 ready: true,
                             },
@@ -1229,12 +1289,35 @@ impl VirtioDeviceBackend for VirtioVsockDevice {
         }
         let q = &mut queues[0];
         let mut used = false;
-        while let Some(pkt) = self.rx_queue.front() {
+        while !self.rx_queue.is_empty() {
             let Some((head, chain)) = q.pop_chain(mem) else {
                 break;
             };
+            let max_payload = chain_writable_len(&chain).saturating_sub(44);
+            let pkt = if max_payload > 0
+                && self
+                    .rx_queue
+                    .front()
+                    .is_some_and(|p| p.op == VSOCK_OP_RW && p.payload.len() > max_payload)
+            {
+                let front = self.rx_queue.front_mut().expect("non-empty rx_queue");
+                let tail = front.payload.split_off(max_payload);
+                let prefix = std::mem::replace(&mut front.payload, tail);
+                VsockPacket {
+                    src_cid: front.src_cid,
+                    dst_cid: front.dst_cid,
+                    src_port: front.src_port,
+                    dst_port: front.dst_port,
+                    op: front.op,
+                    flags: front.flags,
+                    buf_alloc: front.buf_alloc,
+                    fwd_cnt: front.fwd_cnt,
+                    payload: prefix,
+                }
+            } else {
+                self.rx_queue.pop_front().expect("non-empty rx_queue")
+            };
             let bytes = pkt.encode();
-            let _ = self.rx_queue.pop_front();
             let written = write_chain_writable(mem, &chain, &bytes).unwrap_or(0);
             q.push_used(mem, head, written);
             used = true;
@@ -1728,5 +1811,142 @@ impl VirtioDeviceBackend for VirtioFsDevice {
             used = true;
         }
         used
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_rx_ring(mem: &CoreVmmMemory, slot_count: u16, buf_len: u32) -> VirtQueue {
+        let base = mem.ram_base_gpa() + 0x1000;
+        let desc_table = base;
+        let avail_ring = base + 0x1000;
+        let used_ring = base + 0x2000;
+        let bufs_base = base + 0x4000;
+        for i in 0..slot_count {
+            let addr = bufs_base + u64::from(i) * u64::from(buf_len);
+            let d = desc_table + u64::from(i) * 16;
+            mem.write_u64(d, addr).unwrap();
+            mem.write_u32(d + 8, buf_len).unwrap();
+            mem.write_u16(d + 12, VIRTQ_DESC_F_WRITE).unwrap();
+            mem.write_u16(d + 14, 0).unwrap();
+            mem.write_u16(avail_ring + 4 + u64::from(i) * 2, i).unwrap();
+        }
+        mem.write_u16(avail_ring + 2, slot_count).unwrap();
+        VirtQueue {
+            size: u32::from(slot_count),
+            ready: true,
+            desc_table,
+            avail_ring,
+            used_ring,
+            next_avail: 0,
+            next_used: 0,
+        }
+    }
+
+    #[test]
+    fn vsock_poll_async_splits_oversized_rw_without_truncation() {
+        let mem = CoreVmmMemory::new_mock(256 * 1024);
+        let q = setup_rx_ring(&mem, 4, 4096);
+        let mut queues = vec![q];
+        let mut dev = VirtioVsockDevice::new(3, None);
+        let full_payload: Vec<u8> = (0..(10 * 1024)).map(|i| (i % 251) as u8).collect();
+        dev.rx_queue.push_back(VsockPacket {
+            src_cid: 2,
+            dst_cid: 3,
+            src_port: 5001,
+            dst_port: 12345,
+            op: VSOCK_OP_RW,
+            flags: 0,
+            buf_alloc: VSOCK_BUF_ALLOC,
+            fwd_cnt: 0,
+            payload: full_payload.clone(),
+        });
+
+        assert!(dev.poll_async(&mut queues, &mem));
+        assert!(dev.rx_queue.is_empty());
+        assert_eq!(queues[0].next_used, 3);
+
+        let mut reassembled = Vec::new();
+        for i in 0..3u16 {
+            let elem = queues[0].used_ring + 4 + u64::from(i) * 8;
+            let written = mem.read_u32(elem + 4).unwrap() as usize;
+            assert!(written <= 4096);
+            let mut raw = vec![0u8; written];
+            let addr = mem.ram_base_gpa() + 0x5000 + u64::from(i) * 4096;
+            mem.read_guest(addr, &mut raw).unwrap();
+            let hdr_len = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]) as usize;
+            assert_eq!(44 + hdr_len, written);
+            let pkt = VsockPacket::decode(&raw).expect("valid non-truncated vsock packet");
+            assert_eq!(pkt.op, VSOCK_OP_RW);
+            reassembled.extend_from_slice(&pkt.payload);
+        }
+        assert_eq!(reassembled, full_payload);
+    }
+
+    #[test]
+    fn vsock_peer_credit_exhaustion_emits_credit_request_and_update_resumes() {
+        let (host_end, mut peer_end) = UnixStream::pair().unwrap();
+        let _ = host_end.set_nonblocking(true);
+        let mut dev = VirtioVsockDevice::new(3, None);
+        dev.conns.insert(
+            (5001, 42),
+            VsockConn {
+                stream: host_end,
+                guest_port: 42,
+                host_port: 5001,
+                connected: true,
+                fwd_cnt: 0,
+                peer_buf_alloc: 4096,
+                peer_fwd_cnt: 0,
+                tx_cnt: 0,
+                credit_req_sent: false,
+                handshake_buf: Vec::new(),
+                ready: true,
+            },
+        );
+        let data: Vec<u8> = (0..8192).map(|i| (i % 199) as u8).collect();
+        peer_end.write_all(&data).unwrap();
+
+        dev.poll_host_sockets();
+        let first_bytes: usize = dev
+            .rx_queue
+            .iter()
+            .filter(|p| p.op == VSOCK_OP_RW)
+            .map(|p| p.payload.len())
+            .sum();
+        assert_eq!(first_bytes, 4096);
+        assert!(dev.rx_queue.iter().all(|p| 44 + p.payload.len() <= 4096));
+        dev.rx_queue.clear();
+
+        // Exhausted credit emits exactly one VSOCK_OP_CREDIT_REQUEST.
+        dev.poll_host_sockets();
+        assert_eq!(dev.rx_queue.len(), 1);
+        assert_eq!(dev.rx_queue[0].op, VSOCK_OP_CREDIT_REQUEST);
+        dev.rx_queue.clear();
+        dev.poll_host_sockets();
+        assert!(dev.rx_queue.is_empty());
+
+        // Advancing peer_fwd_cnt resumes streaming the remaining 4096 bytes.
+        dev.handle_tx_packet(VsockPacket {
+            src_cid: 3,
+            dst_cid: 2,
+            src_port: 42,
+            dst_port: 5001,
+            op: VSOCK_OP_CREDIT_UPDATE,
+            flags: 0,
+            buf_alloc: 4096,
+            fwd_cnt: 4096,
+            payload: Vec::new(),
+        });
+        dev.poll_host_sockets();
+        let second_bytes: usize = dev
+            .rx_queue
+            .iter()
+            .filter(|p| p.op == VSOCK_OP_RW)
+            .map(|p| p.payload.len())
+            .sum();
+        assert_eq!(second_bytes, 4096);
     }
 }
