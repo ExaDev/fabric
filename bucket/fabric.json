@@ -1,14 +1,14 @@
 {
   "architecture": {
     "64bit": {
-      "extract_dir": "fabric-0.1.0-x86_64-pc-windows-msvc",
-      "hash": "6428a1d64c8f82c1cebf2680e09e96cb64fd32b149e5183e0da5b581f6195972",
-      "url": "https://github.com/ExaDev/fabric/releases/download/v0.1.0/fabric-0.1.0-x86_64-pc-windows-msvc.zip"
+      "extract_dir": "fabric-0.1.1-x86_64-pc-windows-msvc",
+      "hash": "247cd80682944046c019bc4d83c9ce11a8399fba07cf8652190d1d1ad3400c14",
+      "url": "https://github.com/ExaDev/fabric/releases/download/v0.1.1/fabric-0.1.1-x86_64-pc-windows-msvc.zip"
     },
     "arm64": {
-      "extract_dir": "fabric-0.1.0-aarch64-pc-windows-msvc",
-      "hash": "820d2f4f7f57b6b3fbcc24e6e944206c7b075145d74b48cfeac7b0e967bb7388",
-      "url": "https://github.com/ExaDev/fabric/releases/download/v0.1.0/fabric-0.1.0-aarch64-pc-windows-msvc.zip"
+      "extract_dir": "fabric-0.1.1-aarch64-pc-windows-msvc",
+      "hash": "268a14c8ba54becf1cc5e10410c51a52a958331b06327b2b68c5ee180eb345f5",
+      "url": "https://github.com/ExaDev/fabric/releases/download/v0.1.1/fabric-0.1.1-aarch64-pc-windows-msvc.zip"
     }
   },
   "autoupdate": {
@@ -33,5 +33,5 @@
   "description": "Decentralized three-tier execution fabric for heterogeneous microVM clusters",
   "homepage": "https://github.com/ExaDev/fabric",
   "license": "Apache-2.0",
-  "version": "0.1.0"
+  "version": "0.1.1"
 }

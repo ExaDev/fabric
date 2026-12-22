@@ -1,7 +1,7 @@
 # Rendered by `xtask release-render-manifests` from SHA256SUMS. Do not edit by hand.
 cask "fabric" do
-  version "0.1.0"
-  sha256 "0ef0bdfd65e89961db0aaf58c6b7babf6e411d7a86c4639f393d6870b0074802"
+  version "0.1.1"
+  sha256 "f7d2eab047235ead5013c1bf8856ce5bf9bc8654e2ada000bad0cb3f758cf704"
 
   url "https://github.com/ExaDev/fabric/releases/download/v#{version}/fabric-#{version}-macos-universal.tar.gz"
   name "Fabric"

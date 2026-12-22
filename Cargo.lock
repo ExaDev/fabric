@@ -310,7 +310,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "conformance-tests"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-adopt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-checkpoint"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "clap",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-cuda-shim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fabric-schema",
  "minicbor",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-guest-init"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aya",
  "blake3",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-ledger"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-linux-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "fabric-schema",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-macos-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "block2",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-oci"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-otel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "fabric-schema",
@@ -728,14 +728,14 @@ dependencies = [
 
 [[package]]
 name = "fabric-remexec-preload"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "fabric-sched"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "fabric-schema",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-schema"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-schema-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-traits"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "fabric-schema",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-vmm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "cargo_metadata 0.19.2",
