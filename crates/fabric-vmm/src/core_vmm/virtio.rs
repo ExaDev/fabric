@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1551,6 +1551,15 @@ impl VirtioFsDevice {
                             let _ = f.set_len(sz);
                         }
                     }
+                    if (valid & (1 << 0)) != 0 && payload.len() >= 72 {
+                        // FATTR_MODE
+                        let mode =
+                            u32::from_le_bytes(payload[68..72].try_into().unwrap_or([0; 4]));
+                        let _ = fs::set_permissions(
+                            &path,
+                            fs::Permissions::from_mode(mode & 0o7777),
+                        );
+                    }
                 }
                 match fs::symlink_metadata(&path) {
                     Ok(meta) => {
@@ -1590,6 +1599,8 @@ impl VirtioFsDevice {
                 if payload.len() < 16 {
                     return Some(Self::reply(unique, -22, &[]));
                 }
+                let mode = u32::from_le_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
+                let umask = u32::from_le_bytes(payload[12..16].try_into().unwrap_or([0; 4]));
                 let name_bytes = &payload[16..];
                 let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
                 let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
@@ -1599,6 +1610,12 @@ impl VirtioFsDevice {
                 let Ok(f) = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else {
                     return Some(Self::reply(unique, -5, &[]));
                 };
+                if mode != 0 {
+                    let _ = fs::set_permissions(
+                        &path,
+                        fs::Permissions::from_mode((mode & !umask) & 0o7777),
+                    );
+                }
                 let Ok(meta) = f.metadata() else {
                     return Some(Self::reply(unique, -5, &[]));
                 };
@@ -1948,5 +1965,29 @@ mod tests {
             .map(|p| p.payload.len())
             .sum();
         assert_eq!(second_bytes, 4096);
+    }
+
+    #[test]
+    fn virtiofs_setattr_applies_fattr_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bin");
+        fs::write(&file, b"hi").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut fs_dev = VirtioFsDevice::new("workspace", dir.path());
+        let ino = fs_dev.register_path(file.clone());
+        let mut req = vec![0u8; 40 + 88];
+        let req_len = req.len() as u32;
+        req[0..4].copy_from_slice(&req_len.to_le_bytes());
+        req[4..8].copy_from_slice(&FUSE_SETATTR.to_le_bytes());
+        req[8..16].copy_from_slice(&1u64.to_le_bytes());
+        req[16..24].copy_from_slice(&ino.to_le_bytes());
+        req[40..44].copy_from_slice(&1u32.to_le_bytes()); // FATTR_MODE
+        req[40 + 68..40 + 72].copy_from_slice(&0o755u32.to_le_bytes());
+
+        let resp = fs_dev.handle_fuse(&req).expect("setattr reply");
+        assert_eq!(i32::from_le_bytes(resp[4..8].try_into().unwrap()), 0);
+        let actual = fs::symlink_metadata(&file).unwrap().mode() & 0o777;
+        assert_eq!(actual, 0o755);
     }
 }
