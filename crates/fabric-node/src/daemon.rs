@@ -784,6 +784,17 @@ pub(crate) enum PeerFrameOp {
     CoreVmmNetBridge = 54,
     #[n(55)]
     CoreVmmTestPaging = 55,
+    #[n(56)]
+    VmMigrateRemote = 56,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RemoteVmMigrateReq {
+    #[n(0)]
+    vm_id_hex: String,
+    #[n(1)]
+    target_peer: String,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -2492,6 +2503,17 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("decode VmStopRemote: {e}")))?;
                 self.vm_stop_local(&vm_id_hex).await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::VmMigrateRemote => {
+                let req: RemoteVmMigrateReq = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode VmMigrateRemote: {e}")))?;
+                let res = self
+                    .vm_migrate_local_live(&req.vm_id_hex, &req.target_peer)
+                    .await?;
+                let bytes = minicbor::to_vec(&res).map_err(|e| {
+                    FabricError::InvalidState(format!("encode VmMigrateRemote resp: {e}"))
+                })?;
+                Ok((PeerFrameOp::VmMigrateRemote, bytes))
             }
             PeerFrameOp::WorkspacePackRemote => {
                 let vm_id_hex: String = minicbor::decode(&env.payload).map_err(|e| {
@@ -5018,6 +5040,47 @@ impl FabricDaemon {
         Ok(dirty_count)
     }
 
+    async fn vm_migrate_local_live(
+        &self,
+        vm_id_hex: &str,
+        target_peer: &str,
+    ) -> FabricResult<DaemonControlResp> {
+        let local_id = self
+            .resolve_local_vm_id(vm_id_hex)
+            .await
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        let dst_peer = self.resolve_target_peer(target_peer).await?;
+        let (src_is_core_vmm, src_is_live_ch) = self
+            .vms
+            .lock()
+            .await
+            .get(&local_id)
+            .map(|v| (v.live_core_vmm_sock.is_some(), v.live_ch))
+            .unwrap_or((false, false));
+        let dst_has_core_vmm = dst_peer.meta.arch == "aarch64"
+            && dst_peer
+                .meta
+                .runtimes
+                .as_deref()
+                .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"));
+        if src_is_core_vmm && dst_has_core_vmm {
+            return self.vm_migrate_live_core_vmm(&local_id, &dst_peer).await;
+        }
+        let dst_has_kvm = dst_peer.meta.os == "linux"
+            && dst_peer.meta.arch == std::env::consts::ARCH
+            && dst_peer
+                .meta
+                .runtimes
+                .as_deref()
+                .is_some_and(|rts| rts.iter().any(|r| r == "core.kvm"));
+        if src_is_live_ch && dst_has_kvm {
+            return self.vm_migrate_live_kvm(&local_id, &dst_peer).await;
+        }
+        Err(FabricError::Unsupported(
+            "live pre-copy unsupported for this runtime/target pair".into(),
+        ))
+    }
+
     async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
         let src_loc = self.resolve_vm_owner(vm_id_hex).await?;
         let local_name = self.identity.node_name.clone();
@@ -5057,33 +5120,83 @@ impl FabricDaemon {
         }
 
         // Prefer live pre-copy RAM migration on unified ARM64 `core.vmm` pairs (`M21-4`)
-        // or same-arch Linux `core.kvm` pairs (`M20-1`).
+        // or same-arch Linux `core.kvm` pairs (`M20-1`), forwarding to the owning peer
+        // transparently when invoked from another node.
         if let (VmLocation::Local(ref local_id), Some(ref peer)) = (&src_loc, &dst_peer) {
-            let (src_is_core_vmm, src_is_live_ch) = self
-                .vms
-                .lock()
+            match self
+                .vm_migrate_local_live(local_id, &peer.meta.node_name)
                 .await
-                .get(local_id)
-                .map(|v| (v.live_core_vmm_sock.is_some(), v.live_ch))
-                .unwrap_or((false, false));
-            let dst_has_core_vmm = peer.meta.arch == "aarch64"
-                && peer
-                    .meta
-                    .runtimes
-                    .as_deref()
-                    .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"));
-            if src_is_core_vmm && dst_has_core_vmm {
-                return self.vm_migrate_live_core_vmm(local_id, peer).await;
+            {
+                Ok(resp) => return Ok(resp),
+                Err(FabricError::Unsupported(_)) => {}
+                Err(e) => return Err(e),
             }
-            let dst_has_kvm = peer.meta.os == "linux"
-                && peer.meta.arch == std::env::consts::ARCH
-                && peer
-                    .meta
-                    .runtimes
-                    .as_deref()
-                    .is_some_and(|rts| rts.iter().any(|r| r == "core.kvm"));
-            if src_is_live_ch && dst_has_kvm {
-                return self.vm_migrate_live_kvm(local_id, peer).await;
+        } else if let VmLocation::Remote(ref r) = src_loc {
+            if r.info.runtime_id == "core.vmm" || r.info.runtime_id == "core.kvm" {
+                let req = RemoteVmMigrateReq {
+                    vm_id_hex: r.info.vm_id_hex.clone(),
+                    target_peer: dst_node.clone(),
+                };
+                let payload = minicbor::to_vec(&req).map_err(|e| {
+                    FabricError::InvalidState(format!("encode VmMigrateRemote: {e}"))
+                })?;
+                match self
+                    .call_peer_addr(&r.connect_addr, PeerFrameOp::VmMigrateRemote, payload)
+                    .await
+                {
+                    Ok(env) => {
+                        let resp: DaemonControlResp =
+                            minicbor::decode(&env.payload).map_err(|e| {
+                                FabricError::InvalidState(format!(
+                                    "decode VmMigrateRemote resp: {e}"
+                                ))
+                            })?;
+                        if let DaemonControlResp::VmMigrated {
+                            ref new_vm_id_hex, ..
+                        } = resp
+                        {
+                            self.remote_vms.lock().await.remove(&r.info.vm_id_hex);
+                            if let Some(ref dp) = dst_peer {
+                                let mut moved_info = r.info.clone();
+                                moved_info.vm_id_hex = new_vm_id_hex.clone();
+                                moved_info.owner_node = Some(dp.meta.node_name.clone());
+                                let vip_name = moved_info
+                                    .vm_name
+                                    .clone()
+                                    .unwrap_or_else(|| r.info.vm_id_hex.clone());
+                                self.remote_vms.lock().await.insert(
+                                    new_vm_id_hex.clone(),
+                                    RemoteVmRoute {
+                                        owner_node: dp.meta.node_name.clone(),
+                                        connect_addr: dp.connect_addr.clone(),
+                                        info: moved_info,
+                                    },
+                                );
+                                let (vip6, nat46) =
+                                    derive_vm_vip(self.identity.fabric_id, &vip_name);
+                                self.multipath.lock().await.apply_vip_moved(
+                                    crate::multipath::VipMovedRecord {
+                                    vm_name: vip_name,
+                                    wg_vip: vip6.to_string(),
+                                    nat46_v4: nat46.to_string(),
+                                    owner_host_id: dp.meta.host_id,
+                                    owner_node: dp.meta.node_name.clone(),
+                                    epoch: BootTime::now().as_millis(),
+                                });
+                            }
+                        }
+                        return Ok(resp);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        let fallback = msg.contains("unsupported")
+                            || msg.contains("decode")
+                            || msg.contains("unknown");
+                        if !fallback {
+                            return Err(e);
+                        }
+                    }
+                }
             }
         }
 
