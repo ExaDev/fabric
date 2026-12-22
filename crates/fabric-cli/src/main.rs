@@ -586,13 +586,43 @@ fn run_sandbox_cmd(cwd: &Path, cmd: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let spawned = std::thread::Builder::new()
+        .name("fabric-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("error: failed to build tokio runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            rt.block_on(async_main())
+        });
+    match spawned.and_then(|handle| {
+        handle
+            .join()
+            .map_err(|_| std::io::Error::other("fabric main thread panicked"))
+    }) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn async_main() -> ExitCode {
     let cli = Cli::parse();
     let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
     let socket_path = cli.socket.unwrap_or_else(|| state_dir.join("fabricd.sock"));
 
-    match dispatch(&state_dir, &socket_path, cli.cmd, cli.json).await {
+    match Box::pin(dispatch(&state_dir, &socket_path, cli.cmd, cli.json)).await {
         Ok(output) => {
             if !output.is_empty() {
                 println!("{output}");
