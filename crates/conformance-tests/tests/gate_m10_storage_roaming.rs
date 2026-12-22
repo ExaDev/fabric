@@ -3,10 +3,12 @@
 //! and cross-OS untether / tether (`Seam 6`) on disk and over a live `fabricd.sock`.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::net::SocketAddr;
 
 use ed25519_dalek::SigningKey;
 use fabric_adopt::{ADOPTION_GRANT_AAD, AdoptionGrant, FabricAdoptBridge};
+#[cfg(unix)]
 use fabric_node::daemon::{
     DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, send_daemon_request,
 };
@@ -180,6 +182,7 @@ fn gate_m10_seam6_roaming_on_disk_ttl_and_cvm_gate() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn gate_m10_roaming_and_adoption_over_fabricd_socket() {
     let state = tempfile::tempdir().unwrap();

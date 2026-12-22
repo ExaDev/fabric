@@ -7396,6 +7396,7 @@ pub async fn send_daemon_request(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn vm_wait_returns_not_found_and_unsupported_for_warm_slot() {
         let tmp = tempfile::tempdir().unwrap();

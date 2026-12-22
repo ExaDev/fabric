@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 //! Milestone M8 (B2) hardware microVM, Unikraft, Cloud Hypervisor, and macOS VZ/HVF gate.
 

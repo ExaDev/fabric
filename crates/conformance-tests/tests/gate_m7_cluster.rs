@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Gate M7 (B1) multi-daemon cluster test:
 //! - Spawns 3 independent `FabricDaemon` instances over real TCP + `fabricd.sock`
 //! - Joins peers with mutually-authenticated Ed25519 PeerHello exchange

@@ -270,7 +270,13 @@ fn write_guest_ram_sparse(memory: &CoreVmmMemory, out_path: &Path) -> Result<u64
     Ok(ram_len as u64)
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 fn read_ram_sparse_into_guest(
     memory: &CoreVmmMemory,
     ram_path: &Path,

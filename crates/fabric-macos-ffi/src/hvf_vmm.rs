@@ -528,9 +528,7 @@ mod darwin {
                         hv_vm_protect(self.ram_base_gpa + rs as u64, rlen, flags)
                     };
                     if rc == HV_SUCCESS {
-                        for i in rs / 4096..((rs + rlen) / 4096) {
-                            meta.subpage_prot[i] = flags as u8;
-                        }
+                        meta.subpage_prot[rs / 4096..((rs + rlen) / 4096)].fill(flags as u8);
                     } else {
                         eprintln!(
                             "core.vmm hvf hv_vm_protect(0x{:x}, len=0x{rlen:x}, flags=0x{flags:x}) failed: 0x{rc:08x}",
@@ -547,9 +545,7 @@ mod darwin {
                     hv_vm_protect(self.ram_base_gpa + rs as u64, rlen, flags)
                 };
                 if rc == HV_SUCCESS {
-                    for i in rs / 4096..((rs + rlen) / 4096) {
-                        meta.subpage_prot[i] = flags as u8;
-                    }
+                    meta.subpage_prot[rs / 4096..((rs + rlen) / 4096)].fill(flags as u8);
                 } else {
                     eprintln!(
                         "core.vmm hvf hv_vm_protect(0x{:x}, len=0x{rlen:x}, flags=0x{flags:x}) failed: 0x{rc:08x}",
@@ -626,9 +622,8 @@ mod darwin {
                         )
                     };
                     if rc == HV_SUCCESS {
-                        for i in rs / 4096..((rs + rlen) / 4096) {
-                            meta.subpage_prot[i] = (HV_MEMORY_READ | HV_MEMORY_EXEC) as u8;
-                        }
+                        meta.subpage_prot[rs / 4096..((rs + rlen) / 4096)]
+                            .fill((HV_MEMORY_READ | HV_MEMORY_EXEC) as u8);
                     } else {
                         eprintln!(
                             "core.vmm hvf take_dirty rearm hv_vm_protect(0x{:x}, len=0x{rlen:x}) failed: 0x{rc:08x}",
