@@ -90,23 +90,26 @@ pub fn probe_macos_dataplane(scratch_dir: &Path) -> MacOsDataplaneReport {
 
     #[cfg(target_os = "macos")]
     {
-        use objc2_virtualization::{
-            VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare, VZVirtualMachine,
-        };
+        use objc2_virtualization::VZVirtualMachine;
 
         // SAFETY: Objective-C class-level capability query on Virtualization.framework
         // takes no pointers or shared state and returns a boolean support indicator.
         let vz_supported = unsafe { VZVirtualMachine::isSupported() };
 
-        // SAFETY: Objective-C class-level capability query on Virtualization.framework
-        // checks Rosetta translation availability for Linux guests without mutating state.
-        let rosetta_raw = unsafe { VZLinuxRosettaDirectoryShare::availability() };
-        let rosetta_availability = match rosetta_raw {
-            VZLinuxRosettaAvailability::NotSupported => "not-supported".to_string(),
-            VZLinuxRosettaAvailability::NotInstalled => "not-installed".to_string(),
-            VZLinuxRosettaAvailability::Installed => "installed".to_string(),
-            other => format!("unknown({})", other.0),
+        #[cfg(target_arch = "aarch64")]
+        let rosetta_availability = {
+            use objc2_virtualization::{VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare};
+            // SAFETY: Objective-C class-level capability query on Virtualization.framework
+            // checks Rosetta translation availability for Linux guests without mutating state.
+            match unsafe { VZLinuxRosettaDirectoryShare::availability() } {
+                VZLinuxRosettaAvailability::NotSupported => "not-supported".to_string(),
+                VZLinuxRosettaAvailability::NotInstalled => "not-installed".to_string(),
+                VZLinuxRosettaAvailability::Installed => "installed".to_string(),
+                other => format!("unknown({})", other.0),
+            }
         };
+        #[cfg(not(target_arch = "aarch64"))]
+        let rosetta_availability = "not-supported".to_string();
 
         let os_version = run_cmd_trimmed("sw_vers", &["-productVersion"])
             .unwrap_or_else(|| "macos-unknown".to_string());

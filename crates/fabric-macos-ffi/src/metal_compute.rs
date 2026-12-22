@@ -255,6 +255,16 @@ pub fn run_metal_compute_multi(
 mod tests {
     use super::*;
 
+    fn is_vm_without_metal(err: &str) -> bool {
+        err.contains("no Metal device available")
+            && std::process::Command::new("sysctl")
+                .args(["-n", "kern.hv_vmm_present"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .is_some_and(|s| s.trim() == "1")
+    }
+
     #[test]
     fn metal_vector_add_executes_on_apple_gpu() {
         let msl = r#"
@@ -270,7 +280,11 @@ kernel void vec_add(
 "#;
         let a = [1.5f32, 2.25, 3.0, 4.75];
         let b = [10.0f32, 20.0, 30.0, 40.0];
-        let (dev, out) = run_metal_compute_msl(msl, "vec_add", &a, &b).unwrap();
+        let (dev, out) = match run_metal_compute_msl(msl, "vec_add", &a, &b) {
+            Ok(res) => res,
+            Err(err) if is_vm_without_metal(&err) => return,
+            Err(err) => panic!("Metal compute failed: {err}"),
+        };
         assert!(!dev.is_empty());
         assert_eq!(out, vec![11.5, 22.25, 33.0, 44.75]);
     }
@@ -308,9 +322,18 @@ kernel void matmul_2x2(
         };
         let a = to_bytes(&[1.0, 2.0, 3.0, 4.0]);
         let b = to_bytes(&[5.0, 6.0, 7.0, 8.0]);
-        let (dev, outs) =
-            run_metal_compute_multi(msl, "matmul_2x2", &[a, b], &[16, 8], [2, 2, 1], [2, 2, 1])
-                .unwrap();
+        let (dev, outs) = match run_metal_compute_multi(
+            msl,
+            "matmul_2x2",
+            &[a, b],
+            &[16, 8],
+            [2, 2, 1],
+            [2, 2, 1],
+        ) {
+            Ok(res) => res,
+            Err(err) if is_vm_without_metal(&err) => return,
+            Err(err) => panic!("Metal compute failed: {err}"),
+        };
         assert!(!dev.is_empty());
         assert_eq!(from_bytes(&outs[0]), vec![19.0, 22.0, 43.0, 50.0]);
         assert_eq!(from_bytes(&outs[1]), vec![19.0, 50.0]);

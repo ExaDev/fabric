@@ -235,8 +235,8 @@ fn boot_macos_vz(
         VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration,
         VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
         VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration,
-        VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
-        VZLinuxRosettaDirectoryShare, VZMACAddress, VZNATNetworkDeviceAttachment,
+        VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZMACAddress,
+        VZNATNetworkDeviceAttachment,
         VZNetworkDeviceAttachment,
         VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortAttachment,
         VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
@@ -420,24 +420,36 @@ fn boot_macos_vz(
                     dir_devs.push(Retained::into_super(dev));
                 }
 
-                let mut rosetta_attached = false;
-                if cfg.enable_rosetta
-                    && VZLinuxRosettaDirectoryShare::availability()
-                        == VZLinuxRosettaAvailability::Installed
-                {
-                    if let Ok(rosetta) = VZLinuxRosettaDirectoryShare::initWithError(
-                        VZLinuxRosettaDirectoryShare::alloc(),
-                    ) {
-                        let share_super: Retained<VZDirectoryShare> = Retained::into_super(rosetta);
-                        let dev = VZVirtioFileSystemDeviceConfiguration::initWithTag(
-                            VZVirtioFileSystemDeviceConfiguration::alloc(),
-                            &NSString::from_str("rosetta"),
-                        );
-                        dev.setShare(Some(&share_super));
-                        dir_devs.push(Retained::into_super(dev));
-                        rosetta_attached = true;
+                #[cfg(target_arch = "aarch64")]
+                let rosetta_attached = {
+                    use objc2_virtualization::{
+                        VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare,
+                    };
+                    if cfg.enable_rosetta
+                        && VZLinuxRosettaDirectoryShare::availability()
+                            == VZLinuxRosettaAvailability::Installed
+                    {
+                        if let Ok(rosetta) = VZLinuxRosettaDirectoryShare::initWithError(
+                            VZLinuxRosettaDirectoryShare::alloc(),
+                        ) {
+                            let share_super: Retained<VZDirectoryShare> =
+                                Retained::into_super(rosetta);
+                            let dev = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                                VZVirtioFileSystemDeviceConfiguration::alloc(),
+                                &NSString::from_str("rosetta"),
+                            );
+                            dev.setShare(Some(&share_super));
+                            dir_devs.push(Retained::into_super(dev));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
-                }
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let rosetta_attached = false;
                 if !dir_devs.is_empty() {
                     let arr = NSArray::from_retained_slice(&dir_devs);
                     vm_cfg.setDirectorySharingDevices(&arr);
@@ -669,8 +681,8 @@ fn start_live_macos_vz(
         VZBootLoader, VZDirectoryShare, VZDirectorySharingDeviceConfiguration,
         VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
         VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration,
-        VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
-        VZLinuxRosettaDirectoryShare, VZMACAddress, VZNATNetworkDeviceAttachment,
+        VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZMACAddress,
+        VZNATNetworkDeviceAttachment,
         VZNetworkDeviceAttachment,
         VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortAttachment,
         VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
@@ -908,20 +920,27 @@ fn start_live_macos_vz(
                     dev.setShare(Some(&share_super));
                     dir_devs.push(Retained::into_super(dev));
                 }
-                if cfg_owned.enable_rosetta
-                    && VZLinuxRosettaDirectoryShare::availability()
-                        == VZLinuxRosettaAvailability::Installed
+                #[cfg(target_arch = "aarch64")]
                 {
-                    if let Ok(rosetta) = VZLinuxRosettaDirectoryShare::initWithError(
-                        VZLinuxRosettaDirectoryShare::alloc(),
-                    ) {
-                        let share_super: Retained<VZDirectoryShare> = Retained::into_super(rosetta);
-                        let dev = VZVirtioFileSystemDeviceConfiguration::initWithTag(
-                            VZVirtioFileSystemDeviceConfiguration::alloc(),
-                            &NSString::from_str("rosetta"),
-                        );
-                        dev.setShare(Some(&share_super));
-                        dir_devs.push(Retained::into_super(dev));
+                    use objc2_virtualization::{
+                        VZLinuxRosettaAvailability, VZLinuxRosettaDirectoryShare,
+                    };
+                    if cfg_owned.enable_rosetta
+                        && VZLinuxRosettaDirectoryShare::availability()
+                            == VZLinuxRosettaAvailability::Installed
+                    {
+                        if let Ok(rosetta) = VZLinuxRosettaDirectoryShare::initWithError(
+                            VZLinuxRosettaDirectoryShare::alloc(),
+                        ) {
+                            let share_super: Retained<VZDirectoryShare> =
+                                Retained::into_super(rosetta);
+                            let dev = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                                VZVirtioFileSystemDeviceConfiguration::alloc(),
+                                &NSString::from_str("rosetta"),
+                            );
+                            dev.setShare(Some(&share_super));
+                            dir_devs.push(Retained::into_super(dev));
+                        }
                     }
                 }
                 if !dir_devs.is_empty() {
