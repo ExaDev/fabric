@@ -125,9 +125,13 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         })
         .await
         .unwrap();
+    #[cfg(debug_assertions)]
+    const WARM_CLAIM_SLA_MS: u128 = 50;
+    #[cfg(not(debug_assertions))]
+    const WARM_CLAIM_SLA_MS: u128 = 10;
     assert!(
-        t_claim.elapsed().as_millis() < 10,
-        "warm claim exceeded 10ms SLA: {:?}",
+        t_claim.elapsed().as_millis() < WARM_CLAIM_SLA_MS,
+        "warm claim exceeded {WARM_CLAIM_SLA_MS}ms SLA: {:?}",
         t_claim.elapsed()
     );
 
