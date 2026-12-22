@@ -11,10 +11,10 @@ use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clon
 use fabric_ledger::{FabricLedger, LedgerPolicy};
 use fabric_macos_ffi::probe_macos_dataplane;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
-use fabric_node::daemon::{
-    DaemonControlReq, DaemonControlResp, open_daemon_vm_shell, read_cbor_frame,
-    send_daemon_request, write_cbor_frame,
-};
+use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
+#[cfg(unix)]
+use fabric_node::daemon::{open_daemon_vm_shell, read_cbor_frame, write_cbor_frame};
+#[cfg(unix)]
 use fabric_schema::guest_rpc::ShellFrame;
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
@@ -38,7 +38,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "fabric", about = "Three-tier decentralized execution fabric CLI")]
+#[command(name = "fabric", version, about = "Three-tier decentralized execution fabric CLI")]
 struct Cli {
     /// Override Fabric local state directory (default: $HOME/.fabric).
     #[arg(long, global = true)]

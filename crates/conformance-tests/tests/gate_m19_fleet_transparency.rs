@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Gate M19 conformance tests:
 //! - Headroom-aware VM right-sizing bounded across eligible failover peers + macOS `vm_stat`
 //! - `ExecIsolated` / `MetalComputeMulti` / expanded `CudaRpcOp` CBOR roundtrips

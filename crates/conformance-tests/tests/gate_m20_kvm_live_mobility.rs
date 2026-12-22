@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Conformance gate tests for Milestone M20 (`#66`-`#69`):
 //! - Backward-compatible `RuntimeCapabilities` (`mobility_modes`, `checkpoint_abi`)
 //! - `TcpDialResumable` + `StreamRelayFrame` + `compute_stream_resume_mac` disconnect/resume replay

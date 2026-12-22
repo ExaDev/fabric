@@ -5,9 +5,19 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use fabric_schema::arm64_state::{
@@ -24,8 +34,17 @@ use crate::core_vmm::devices::{
 };
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::core_vmm::devices::{PsciOutcome, handle_psci_or_smccc};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
 use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
-use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, InMemoryRamPager, RemoteRamPager};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+use crate::core_vmm::memory::InMemoryRamPager;
+use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 use crate::core_vmm::virtio::{
     VirtioBlkDevice, VirtioFsDevice, VirtioMmioSlot, VirtioNetDevice, VirtioRngDevice,
@@ -41,6 +60,13 @@ struct Motherboard {
     virtio: Vec<VirtioMmioSlot>,
 }
 
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 impl Motherboard {
     fn mmio_read(&mut self, ipa: u64, out: &mut [u8]) {
         if (CORE_VMM_PL011_BASE..CORE_VMM_PL011_BASE + 0x1000).contains(&ipa) {
@@ -197,6 +223,13 @@ pub struct CoreVmmInstance {
     io_thread: Option<JoinHandle<()>>,
 }
 
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 fn load_file_into_guest(mem: &CoreVmmMemory, path: &Path, gpa: u64) -> Result<usize, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     mem.write_guest(gpa, &bytes)?;
@@ -273,6 +306,13 @@ fn read_ram_sparse_into_guest(
 
 /// Compute the runtime memory footprint of an ARM64 Linux `Image` (including `.bss`)
 /// from its 64-byte header so `initrd` and `FDT` are never overwritten by early BSS zeroing.
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 fn arm64_kernel_runtime_span(path: &Path, file_len: usize) -> u64 {
     if let Ok(mut f) = fs::File::open(path) {
         use std::io::Read;
@@ -287,6 +327,13 @@ fn arm64_kernel_runtime_span(path: &Path, file_len: usize) -> u64 {
     file_len as u64
 }
 
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 fn build_virtio_devices(
     spec: &CoreVmmBootSpec,
     spi: &Arc<GicSpiShadow>,
@@ -421,7 +468,7 @@ impl CoreVmmInstance {
         )))]
         {
             let _ = (spec, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count);
-            return Err("core.vmm requires macOS or Linux aarch64".to_string());
+            Err("core.vmm requires macOS or Linux aarch64".to_string())
         }
 
         #[cfg(any(

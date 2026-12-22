@@ -4,6 +4,7 @@
 //! APFS F_FULLFSYNC, and utun / bridge interfaces).
 
 use fabric_macos_ffi::probe_macos_dataplane;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use fabric_schema::clock::ClockSourceKind;
 
 #[test]

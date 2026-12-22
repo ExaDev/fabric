@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Phase 1 gate tests: guest `AF_VSOCK` RPC protocol round-trips, `serve_guest_agent_stream`

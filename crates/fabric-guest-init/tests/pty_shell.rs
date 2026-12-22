@@ -13,10 +13,20 @@ fn guest_agent_pty_session_supports_resize_and_ctrl_c() {
     use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
     use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, ShellFrame};
 
-    std::env::set_var(
-        "FABRIC_PTY_HELPER_BIN",
-        env!("CARGO_BIN_EXE_fabric-guest-init"),
-    );
+    let bin = std::env::var("CARGO_BIN_EXE_fabric-guest-init")
+        .ok()
+        .or_else(|| option_env!("CARGO_BIN_EXE_fabric-guest-init").map(str::to_string))
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .find_map(|d| {
+                    let cand = d.join("fabric-guest-init");
+                    cand.is_file().then(|| cand.to_string_lossy().into_owned())
+                })
+                .expect("locate fabric-guest-init binary")
+        });
+    std::env::set_var("FABRIC_PTY_HELPER_BIN", bin);
 
     let (cli, srv) = UnixStream::pair().unwrap();
     let server = std::thread::spawn(move || serve_guest_agent_stream(srv, false, "7.0-pty", None));

@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -621,26 +623,35 @@ const NET_GW_IP: [u8; 4] = [10, 200, 0, 1];
 
 pub struct VirtioNetDevice {
     mac: [u8; 6],
+    #[cfg(unix)]
     listener: Option<UnixListener>,
+    #[cfg(unix)]
     sock: Option<UnixStream>,
     rx_queue: VecDeque<Vec<u8>>,
+    #[cfg(unix)]
     rx_rem: Vec<u8>,
     nat: crate::core_vmm::net_nat::CoreVmmNatGateway,
 }
 
 impl VirtioNetDevice {
     pub fn new(mac: [u8; 6], net_sock_path: Option<&Path>) -> Self {
+        #[cfg(unix)]
         let listener = net_sock_path.and_then(|p| {
             let _ = fs::remove_file(p);
             let l = UnixListener::bind(p).ok()?;
             let _ = l.set_nonblocking(true);
             Some(l)
         });
+        #[cfg(not(unix))]
+        let _ = net_sock_path;
         Self {
             mac,
+            #[cfg(unix)]
             listener,
+            #[cfg(unix)]
             sock: None,
             rx_queue: VecDeque::new(),
+            #[cfg(unix)]
             rx_rem: Vec::new(),
             nat: crate::core_vmm::net_nat::CoreVmmNatGateway::new(),
         }
@@ -675,51 +686,54 @@ impl VirtioNetDevice {
     }
 
     fn drain_host_rx(&mut self) {
-        if let Some(ref listener) = self.listener {
-            while let Ok((s, _)) = listener.accept() {
-                let _ = s.set_nonblocking(true);
-                self.sock = Some(s);
-                self.rx_rem.clear();
-            }
-        }
-        let mut drop_sock = false;
-        if let Some(ref mut s) = self.sock {
-            let mut tmp = [0u8; 4096];
-            loop {
-                match s.read(&mut tmp) {
-                    Ok(0) => {
-                        drop_sock = true;
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        drop_sock = true;
-                        break;
-                    }
-                    Ok(n) => self.rx_rem.extend_from_slice(&tmp[..n]),
+        #[cfg(unix)]
+        {
+            if let Some(ref listener) = self.listener {
+                while let Ok((s, _)) = listener.accept() {
+                    let _ = s.set_nonblocking(true);
+                    self.sock = Some(s);
+                    self.rx_rem.clear();
                 }
             }
-        }
-        if drop_sock {
-            self.sock = None;
-            self.rx_rem.clear();
-        }
-        while self.rx_rem.len() >= 4 {
-            let len = u32::from_le_bytes([
-                self.rx_rem[0],
-                self.rx_rem[1],
-                self.rx_rem[2],
-                self.rx_rem[3],
-            ]) as usize;
-            if len == 0 || len > 65536 {
+            let mut drop_sock = false;
+            if let Some(ref mut s) = self.sock {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match s.read(&mut tmp) {
+                        Ok(0) => {
+                            drop_sock = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            drop_sock = true;
+                            break;
+                        }
+                        Ok(n) => self.rx_rem.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            }
+            if drop_sock {
+                self.sock = None;
                 self.rx_rem.clear();
-                break;
             }
-            if self.rx_rem.len() < 4 + len {
-                break;
+            while self.rx_rem.len() >= 4 {
+                let len = u32::from_le_bytes([
+                    self.rx_rem[0],
+                    self.rx_rem[1],
+                    self.rx_rem[2],
+                    self.rx_rem[3],
+                ]) as usize;
+                if len == 0 || len > 65536 {
+                    self.rx_rem.clear();
+                    break;
+                }
+                if self.rx_rem.len() < 4 + len {
+                    break;
+                }
+                let frame: Vec<u8> = self.rx_rem.drain(..4 + len).skip(4).collect();
+                self.rx_queue.push_back(frame);
             }
-            let frame: Vec<u8> = self.rx_rem.drain(..4 + len).skip(4).collect();
-            self.rx_queue.push_back(frame);
         }
     }
 }
@@ -765,21 +779,24 @@ impl VirtioDeviceBackend for VirtioNetDevice {
                             self.rx_queue.push_back(arp_reply);
                         }
                         if !self.nat.handle_guest_tx(eth, self.mac, &mut self.rx_queue) {
-                            let mut drop_sock = false;
-                            if let Some(ref mut s) = self.sock {
-                                let len_b = (eth.len() as u32).to_le_bytes();
-                                let mut frame = Vec::with_capacity(4 + eth.len());
-                                frame.extend_from_slice(&len_b);
-                                frame.extend_from_slice(eth);
-                                if let Err(e) = s.write_all(&frame) {
-                                    if e.kind() != std::io::ErrorKind::WouldBlock {
-                                        drop_sock = true;
+                            #[cfg(unix)]
+                            {
+                                let mut drop_sock = false;
+                                if let Some(ref mut s) = self.sock {
+                                    let len_b = (eth.len() as u32).to_le_bytes();
+                                    let mut frame = Vec::with_capacity(4 + eth.len());
+                                    frame.extend_from_slice(&len_b);
+                                    frame.extend_from_slice(eth);
+                                    if let Err(e) = s.write_all(&frame) {
+                                        if e.kind() != std::io::ErrorKind::WouldBlock {
+                                            drop_sock = true;
+                                        }
                                     }
                                 }
-                            }
-                            if drop_sock {
-                                self.sock = None;
-                                self.rx_rem.clear();
+                                if drop_sock {
+                                    self.sock = None;
+                                    self.rx_rem.clear();
+                                }
                             }
                         }
                     }
@@ -821,14 +838,22 @@ impl VirtioDeviceBackend for VirtioNetDevice {
 // ============================================================================
 
 const VSOCK_TYPE_STREAM: u16 = 1;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_OP_REQUEST: u16 = 1;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_OP_RESPONSE: u16 = 2;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_OP_RST: u16 = 3;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_OP_SHUTDOWN: u16 = 4;
 const VSOCK_OP_RW: u16 = 5;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_BUF_ALLOC: u32 = 256 * 1024;
+#[cfg_attr(not(unix), allow(dead_code))]
 const VSOCK_MAX_RX_PAYLOAD: usize = 3584; // 44B hdr + 3584B <= 4096B Linux RX buf
 
 #[derive(Debug, Clone)]
@@ -883,6 +908,7 @@ impl VsockPacket {
     }
 }
 
+#[cfg(unix)]
 struct VsockConn {
     stream: UnixStream,
     guest_port: u32,
@@ -899,35 +925,54 @@ struct VsockConn {
 
 pub struct VirtioVsockDevice {
     guest_cid: u64,
+    #[cfg(unix)]
     listener: Option<UnixListener>,
+    #[cfg(unix)]
     base_sock_path: Option<PathBuf>,
+    #[cfg(unix)]
     next_host_port: u32,
+    #[cfg(unix)]
     conns: BTreeMap<(u32, u32), VsockConn>,
     rx_queue: VecDeque<VsockPacket>,
 }
 
 impl VirtioVsockDevice {
     pub fn new(guest_cid: u64, vsock_sock_path: Option<&Path>) -> Self {
+        #[cfg(unix)]
         let listener = vsock_sock_path.and_then(|p| {
             let _ = fs::remove_file(p);
             let l = UnixListener::bind(p).ok()?;
             let _ = l.set_nonblocking(true);
             Some(l)
         });
+        #[cfg(unix)]
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
+        #[cfg(not(unix))]
+        let _ = vsock_sock_path;
         Self {
             guest_cid,
+            #[cfg(unix)]
             listener,
+            #[cfg(unix)]
             base_sock_path: vsock_sock_path.map(Path::to_path_buf),
+            #[cfg(unix)]
             next_host_port: 20_000 + (seed % 30_000),
+            #[cfg(unix)]
             conns: BTreeMap::new(),
             rx_queue: VecDeque::new(),
         }
     }
 
+    #[cfg(not(unix))]
+    fn poll_host_sockets(&mut self) {}
+
+    #[cfg(not(unix))]
+    fn handle_tx_packet(&mut self, _pkt: VsockPacket) {}
+
+    #[cfg(unix)]
     fn poll_host_sockets(&mut self) {
         if let Some(ref listener) = self.listener {
             while let Ok((s, _)) = listener.accept() {
@@ -1103,6 +1148,7 @@ impl VirtioVsockDevice {
         self.rx_queue.extend(pending_rx);
     }
 
+    #[cfg(unix)]
     fn handle_tx_packet(&mut self, pkt: VsockPacket) {
         let key = (pkt.dst_port, pkt.src_port);
         if let Some(conn) = self.conns.get_mut(&key) {
@@ -1452,15 +1498,24 @@ impl VirtioFsDevice {
         let mut out = [0u8; 88];
         out[0..8].copy_from_slice(&ino.to_le_bytes());
         out[8..16].copy_from_slice(&meta.len().to_le_bytes());
-        out[16..24].copy_from_slice(&meta.blocks().to_le_bytes());
-        out[24..32].copy_from_slice(&(meta.atime() as u64).to_le_bytes());
-        out[32..40].copy_from_slice(&(meta.mtime() as u64).to_le_bytes());
-        out[40..48].copy_from_slice(&(meta.ctime() as u64).to_le_bytes());
-        out[48..52].copy_from_slice(&(meta.atime_nsec() as u32).to_le_bytes());
-        out[52..56].copy_from_slice(&(meta.mtime_nsec() as u32).to_le_bytes());
-        out[56..60].copy_from_slice(&(meta.ctime_nsec() as u32).to_le_bytes());
-        out[60..64].copy_from_slice(&meta.mode().to_le_bytes());
-        out[64..68].copy_from_slice(&(meta.nlink() as u32).to_le_bytes());
+        #[cfg(unix)]
+        {
+            out[16..24].copy_from_slice(&meta.blocks().to_le_bytes());
+            out[24..32].copy_from_slice(&(meta.atime() as u64).to_le_bytes());
+            out[32..40].copy_from_slice(&(meta.mtime() as u64).to_le_bytes());
+            out[40..48].copy_from_slice(&(meta.ctime() as u64).to_le_bytes());
+            out[48..52].copy_from_slice(&(meta.atime_nsec() as u32).to_le_bytes());
+            out[52..56].copy_from_slice(&(meta.mtime_nsec() as u32).to_le_bytes());
+            out[56..60].copy_from_slice(&(meta.ctime_nsec() as u32).to_le_bytes());
+            out[60..64].copy_from_slice(&meta.mode().to_le_bytes());
+            out[64..68].copy_from_slice(&(meta.nlink() as u32).to_le_bytes());
+        }
+        #[cfg(not(unix))]
+        {
+            let mode: u32 = if meta.is_dir() { 0o040755 } else { 0o100644 };
+            out[60..64].copy_from_slice(&mode.to_le_bytes());
+            out[64..68].copy_from_slice(&1u32.to_le_bytes());
+        }
         out[68..72].copy_from_slice(&0u32.to_le_bytes()); // uid=root
         out[72..76].copy_from_slice(&0u32.to_le_bytes()); // gid=root
         out[80..84].copy_from_slice(&4096u32.to_le_bytes()); // blksize
@@ -1551,6 +1606,7 @@ impl VirtioFsDevice {
                             let _ = f.set_len(sz);
                         }
                     }
+                    #[cfg(unix)]
                     if (valid & (1 << 0)) != 0 && payload.len() >= 72 {
                         // FATTR_MODE
                         let mode =
@@ -1610,12 +1666,15 @@ impl VirtioFsDevice {
                 let Ok(f) = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else {
                     return Some(Self::reply(unique, -5, &[]));
                 };
+                #[cfg(unix)]
                 if mode != 0 {
                     let _ = fs::set_permissions(
                         &path,
                         fs::Permissions::from_mode((mode & !umask) & 0o7777),
                     );
                 }
+                #[cfg(not(unix))]
+                let _ = (mode, umask);
                 let Ok(meta) = f.metadata() else {
                     return Some(Self::reply(unique, -5, &[]));
                 };
@@ -1902,6 +1961,7 @@ mod tests {
         assert_eq!(reassembled, full_payload);
     }
 
+    #[cfg(unix)]
     #[test]
     fn vsock_peer_credit_exhaustion_emits_credit_request_and_update_resumes() {
         let (host_end, mut peer_end) = UnixStream::pair().unwrap();
@@ -1967,6 +2027,7 @@ mod tests {
         assert_eq!(second_bytes, 4096);
     }
 
+    #[cfg(unix)]
     #[test]
     fn virtiofs_setattr_applies_fattr_mode() {
         let dir = tempfile::tempdir().unwrap();

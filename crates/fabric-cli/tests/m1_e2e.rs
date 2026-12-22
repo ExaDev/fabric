@@ -1,8 +1,22 @@
 use std::fs;
 use std::process::Command;
 
-fn fabric_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_fabric")
+fn fabric_bin() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_fabric") {
+        return std::path::PathBuf::from(p);
+    }
+    if let Some(p) = option_env!("CARGO_BIN_EXE_fabric") {
+        return std::path::PathBuf::from(p);
+    }
+    let name = if cfg!(windows) { "fabric.exe" } else { "fabric" };
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .find_map(|d| {
+            let cand = d.join(name);
+            cand.is_file().then_some(cand)
+        })
+        .expect("locate fabric binary")
 }
 
 #[test]

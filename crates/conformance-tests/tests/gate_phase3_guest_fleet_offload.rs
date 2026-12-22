@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Phase 3 gate: Host-side `HOST_FLEET_VSOCK_PORT = 5001` guest-to-fleet offload proxy

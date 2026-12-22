@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Phase 2 gate tests:

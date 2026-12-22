@@ -382,49 +382,50 @@ impl FabricDaemon {
             }
         };
         #[cfg(not(unix))]
-        let guest_res: GuestAgentResp = {
-            return self
-                .run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
-                .await;
-        };
+        {
+            self.run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
+                .await
+        }
+        #[cfg(unix)]
+        {
+            let (exit_code, stdout, stderr) = match guest_res {
+                GuestAgentResp::ExecResult {
+                    exit_code,
+                    stdout,
+                    stderr,
+                } => (exit_code, stdout, stderr),
+                GuestAgentResp::Error { message } => {
+                    return Err(FabricError::Transport(format!("warm peer vm exec: {message}")));
+                }
+                other => {
+                    return Err(FabricError::Transport(format!(
+                        "unexpected warm peer vm resp: {other:?}"
+                    )));
+                }
+            };
 
-        let (exit_code, stdout, stderr) = match guest_res {
-            GuestAgentResp::ExecResult {
+            let updated_workspace = if req.workspace_manifest.is_some() {
+                let ws_id = req
+                    .workspace_manifest
+                    .as_ref()
+                    .and_then(|m| m.workspace_id.clone());
+                self.diff_dir_to_manifest(&warm.workspace_dir, ws_id, &orig_hashes)
+                    .await
+            } else {
+                None
+            };
+
+            Ok(RemoteExecOutcome {
                 exit_code,
                 stdout,
                 stderr,
-            } => (exit_code, stdout, stderr),
-            GuestAgentResp::Error { message } => {
-                return Err(FabricError::Transport(format!("warm peer vm exec: {message}")));
-            }
-            other => {
-                return Err(FabricError::Transport(format!(
-                    "unexpected warm peer vm resp: {other:?}"
-                )));
-            }
-        };
-
-        let updated_workspace = if req.workspace_manifest.is_some() {
-            let ws_id = req
-                .workspace_manifest
-                .as_ref()
-                .and_then(|m| m.workspace_id.clone());
-            self.diff_dir_to_manifest(&warm.workspace_dir, ws_id, &orig_hashes)
-                .await
-        } else {
-            None
-        };
-
-        Ok(RemoteExecOutcome {
-            exit_code,
-            stdout,
-            stderr,
-            executed_on_host_id: self.identity.host_id,
-            executed_on_node: self.identity.node_name.clone(),
-            updated_workspace,
-            executed_in_peer_vm: Some(true),
-            rootfs_digest_hex: req.rootfs_digest.map(|d| hex_encode(&d.0)),
-        })
+                executed_on_host_id: self.identity.host_id,
+                executed_on_node: self.identity.node_name.clone(),
+                updated_workspace,
+                executed_in_peer_vm: Some(true),
+                rootfs_digest_hex: req.rootfs_digest.map(|d| hex_encode(&d.0)),
+            })
+        }
     }
 
     /// Execute a foreign-ISA `x86_64` ELF inside a warm Linux KVM microVM when available,

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Milestone M5 Gate `I4` end-to-end verification suite:
 //! - Live `AF_UNIX` out-of-tree plugin server & `RuntimePluginSupervisor` (`ext.acme/pytorch-distributed`)
 //! - `FabricAdoptBridge`: fail-closed opt-in `COSE_Sign1`, `ReadOnlySnapshot` vs `StrictLockstep`,

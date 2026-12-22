@@ -2,13 +2,18 @@
 //! Isolated per-VM `fabric-vmm-worker` process hosting one unified `core.vmm` ARM64 microVM
 //! (`kvm` on Linux ARM64, `Hypervisor.framework` on macOS ARM64).
 
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[cfg(unix)]
 use fabric_vmm::core_vmm::{CoreVmmInstance, CoreVmmWorkerReq, CoreVmmWorkerResp};
 
+#[cfg(unix)]
 fn read_frame(s: &mut UnixStream) -> Option<Vec<u8>> {
     let mut len_b = [0u8; 4];
     s.read_exact(&mut len_b).ok()?;
@@ -21,6 +26,7 @@ fn read_frame(s: &mut UnixStream) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+#[cfg(unix)]
 fn write_frame(s: &mut UnixStream, resp: &CoreVmmWorkerResp) {
     if let Ok(bytes) = minicbor::to_vec(resp) {
         let _ = s.write_all(&(bytes.len() as u32).to_le_bytes());
@@ -29,6 +35,7 @@ fn write_frame(s: &mut UnixStream, resp: &CoreVmmWorkerResp) {
     }
 }
 
+#[cfg(unix)]
 fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (CoreVmmWorkerResp, bool) {
     match req {
         CoreVmmWorkerReq::Ping => (CoreVmmWorkerResp::Ack, false),
@@ -164,45 +171,61 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let mut sock_path: Option<PathBuf> = None;
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--api-socket" && i + 1 < args.len() {
-            sock_path = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-        } else {
-            i += 1;
-        }
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("fabric-vmm-worker {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
     }
-    let Some(sock) = sock_path else {
-        eprintln!("usage: fabric-vmm-worker --api-socket <path>");
-        return ExitCode::from(2);
-    };
-    let _ = std::fs::remove_file(&sock);
-    let listener = match UnixListener::bind(&sock) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("bind {}: {e}", sock.display());
-            return ExitCode::FAILURE;
+    if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
+        println!("usage: fabric-vmm-worker --api-socket <path>");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(unix)]
+    {
+        let mut sock_path: Option<PathBuf> = None;
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--api-socket" && i + 1 < args.len() {
+                sock_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            } else {
+                i += 1;
+            }
         }
-    };
-    let mut inst: Option<CoreVmmInstance> = None;
-    for conn in listener.incoming() {
-        let Ok(mut s) = conn else { continue };
-        let Some(raw) = read_frame(&mut s) else { continue };
-        let req = match minicbor::decode::<CoreVmmWorkerReq>(&raw) {
-            Ok(r) => r,
+        let Some(sock) = sock_path else {
+            eprintln!("usage: fabric-vmm-worker --api-socket <path>");
+            return ExitCode::from(2);
+        };
+        let _ = std::fs::remove_file(&sock);
+        let listener = match UnixListener::bind(&sock) {
+            Ok(l) => l,
             Err(e) => {
-                write_frame(&mut s, &CoreVmmWorkerResp::Error(format!("decode: {e}")));
-                continue;
+                eprintln!("bind {}: {e}", sock.display());
+                return ExitCode::FAILURE;
             }
         };
-        let (resp, stop) = handle_req(&mut inst, req);
-        write_frame(&mut s, &resp);
-        if stop {
-            break;
+        let mut inst: Option<CoreVmmInstance> = None;
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let Some(raw) = read_frame(&mut s) else { continue };
+            let req = match minicbor::decode::<CoreVmmWorkerReq>(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_frame(&mut s, &CoreVmmWorkerResp::Error(format!("decode: {e}")));
+                    continue;
+                }
+            };
+            let (resp, stop) = handle_req(&mut inst, req);
+            write_frame(&mut s, &resp);
+            if stop {
+                break;
+            }
         }
+        let _ = std::fs::remove_file(&sock);
+        ExitCode::SUCCESS
     }
-    let _ = std::fs::remove_file(&sock);
-    ExitCode::SUCCESS
+    #[cfg(not(unix))]
+    {
+        eprintln!("fabric-vmm-worker requires a Unix host (Linux KVM or macOS HVF)");
+        ExitCode::FAILURE
+    }
 }

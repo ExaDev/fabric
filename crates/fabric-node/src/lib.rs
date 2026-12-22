@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(unix), allow(unused_imports, unused_variables, unreachable_code, dead_code))]
 //! Tier B node daemon primitives (`fabric-node`):
 //! - Live `AF_UNIX` `minicbor` plugin supervisor (`/run/fabric/runtimes/*.sock`)
 //! - [`NodeBoundController`] implementing [`NodeBoundHandler`]
@@ -20,6 +21,7 @@ pub mod macos_pkg;
 pub mod multipath;
 pub mod net;
 pub mod packaging;
+#[cfg(unix)]
 pub mod plugin_supervisor;
 pub mod roaming;
 pub mod service_units;

@@ -18,7 +18,6 @@ fabric-macos-ffi = { path = "../fabric-macos-ffi" }
 fabric-proxy = { path = "../fabric-proxy" }
 fabric-sched = { path = "../fabric-sched" }
 fabric-vmm = { path = "../fabric-vmm" }
-devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }
 async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true
@@ -28,6 +27,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "signal"] }
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["fs"] }

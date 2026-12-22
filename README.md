@@ -12,6 +12,41 @@
 
 ---
 
+## Installation
+
+Releases are cut automatically from conventional commits via GitHub Actions and publish universal macOS ad-hoc signed binaries (with `Hypervisor.framework`/`Virtualization.framework` entitlements), Linux `x86_64`/`aarch64` packages and standalone binaries (plus static musl `fabric-guest-init`), and Windows `x86_64`/`aarch64` standalone binaries and MSI installers with `SHA256SUMS`.
+
+### Install scripts (architecture-agnostic)
+
+```sh
+# Linux (x86_64, aarch64) and macOS (universal arm64 + x86_64)
+curl -fsSL https://github.com/ExaDev/fabric/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows (x64, ARM64)
+irm https://github.com/ExaDev/fabric/releases/latest/download/install.ps1 | iex
+```
+
+### Package managers
+
+```sh
+# Homebrew Formula (macOS universal + Linux x86_64/arm64)
+brew tap ExaDev/fabric https://github.com/ExaDev/fabric
+brew install fabric
+
+# Homebrew Cask (macOS universal, clears quarantine on ad-hoc signed binaries)
+brew install --cask ExaDev/fabric/fabric
+
+# Scoop (Windows x64/ARM64)
+scoop bucket add fabric https://github.com/ExaDev/fabric
+scoop install fabric
+```
+
+Standalone binaries, `.pkg`/`.dmg`, `.deb`/`.rpm`, `.msi`, and `SHA256SUMS` are available on the [Releases page](https://github.com/ExaDev/fabric/releases). macOS binaries are ad-hoc signed (not Apple-notarized); if downloaded via a browser, clear quarantine with `xattr -dr com.apple.quarantine <path>`.
+
+---
+
 ## Documentation
 
 - **[Reference Architecture & Novelty Analysis](./docs/architecture.md)** — Three-tier implementation-agnostic reference architecture, quantitative latency/overhead budgets, security/checkpoint/ledger contracts, packaging modes, and prior-art gap analysis (`sha256: 8c8d9fdea00693598b612e5cbf1afee9e7d2434c079be00403d08a0bb71b9c37`).

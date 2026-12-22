@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Gate M12 (B6): Cross-OS `bind`/`-EADDRINUSE` matrix (`sockbridge`), depth-1 `remexec`

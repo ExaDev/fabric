@@ -7,14 +7,14 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
+#[cfg(unix)]
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use fabric_schema::guest_rpc::{
-    CudaKernelArg, CudaRpcOp, CudaRpcReply, GuestFleetReq, GuestFleetResp,
-    MAX_GUEST_RPC_FRAME_LEN,
-};
+#[cfg(unix)]
+use fabric_schema::guest_rpc::MAX_GUEST_RPC_FRAME_LEN;
+use fabric_schema::guest_rpc::{CudaKernelArg, CudaRpcOp, CudaRpcReply, GuestFleetReq, GuestFleetResp};
 #[cfg(target_os = "linux")]
 use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
 
@@ -164,7 +164,7 @@ fn send_fleet_req(req: &GuestFleetReq) -> Result<GuestFleetResp, String> {
         }
         #[cfg(not(unix))]
         {
-            let _ = path;
+            let _ = (path, req);
             return Err("unix transport unsupported".into());
         }
     }
@@ -180,6 +180,7 @@ fn send_fleet_req(req: &GuestFleetReq) -> Result<GuestFleetResp, String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = req;
         Err("AF_VSOCK requires Linux guest (set FABRIC_CUDA_SHIM_UNIX for tests)".into())
     }
 }
@@ -217,6 +218,7 @@ pub fn reset_cache() {
     LAST_RUNTIME_ERROR.store(CUDA_SUCCESS, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 fn write_frame<W: Write>(writer: &mut W, req: &GuestFleetReq) -> io::Result<()> {
     let bytes = minicbor::to_vec(req)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -227,6 +229,7 @@ fn write_frame<W: Write>(writer: &mut W, req: &GuestFleetReq) -> io::Result<()> 
     writer.flush()
 }
 
+#[cfg(unix)]
 fn read_frame<R: Read>(reader: &mut R) -> io::Result<GuestFleetResp> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
@@ -1610,6 +1613,7 @@ pub extern "C" fn cudaHostGetDevicePointer(_p_device: *mut *mut c_void, _p_host:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
 
     #[test]
@@ -1641,6 +1645,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn cuda_shim_driver_runtime_and_unsupported_node_bound_roundtrip() {
         let dir = tempfile_path();
@@ -1810,6 +1815,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     fn tempfile_path() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("fabric-cuda-shim-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);

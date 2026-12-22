@@ -197,7 +197,8 @@ pub fn probe_host_runtimes() -> Vec<String> {
 }
 
 pub fn probe_host_gpus() -> Vec<String> {
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         if let Some(m) = devlease::probe_metal_device() {
             return vec![format!("{} (Metal)", m.name)];
         }
@@ -212,7 +213,9 @@ pub fn probe_host_gpus() -> Vec<String> {
             Some(b) => vec![format!("{b} (Metal)")],
             None => vec!["Apple Metal".to_string()],
         }
-    } else if cfg!(target_os = "linux") {
+    }
+    #[cfg(target_os = "linux")]
+    {
         let inv = devlease::scan_linux_host_devices().unwrap_or_default();
         let has_nvidia = !inv.nvidia_nodes.is_empty()
             || inv.accelerators().iter().any(|d| d.is_nvidia());
@@ -241,7 +244,9 @@ pub fn probe_host_gpus() -> Vec<String> {
         } else {
             Vec::new()
         }
-    } else {
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
         Vec::new()
     }
 }

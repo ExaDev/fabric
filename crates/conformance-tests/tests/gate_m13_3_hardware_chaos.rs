@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Gate M13-3 (`ExaDev/fabric#38`, B7): **Seam 17** (the 18th chaos scenario alongside the

@@ -6,7 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fabric_schema::arm64_state::CORE_VMM_RAM_BASE_GPA;
+#[cfg(unix)]
 use vm_memory::GuestAddress;
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestAddress(pub u64);
+
+#[cfg(not(unix))]
+impl GuestAddress {
+    pub const fn raw_value(self) -> u64 {
+        self.0
+    }
+}
 
 /// Trait backing evicted `4 KiB` guest RAM pages (in-memory for tests or `SwapStream` over `< 2 ms` wired links).
 pub trait RemoteRamPager: Send + Sync {

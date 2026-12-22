@@ -10,7 +10,7 @@ use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_node::service_units::{render_launchd_plist, render_systemd_unit};
 
 #[derive(Parser)]
-#[command(name = "fabricd", about = "Fabric decentralized cluster node daemon")]
+#[command(name = "fabricd", version, about = "Fabric decentralized cluster node daemon")]
 struct Args {
     /// Persistent state directory (default: $HOME/.fabric).
     #[arg(long)]

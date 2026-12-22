@@ -4,6 +4,8 @@
 //! - `check-pure-rust`: rejects any non-Rust source files in git/workspace
 //! - `check-tier-isolation`: verifies acyclic Cargo DAG & Tier A boundary isolation
 
+mod release;
+
 use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
@@ -47,6 +49,45 @@ enum Command {
     CheckPureRust,
     /// Fail if Cargo dependencies cycle or Tier A crates couple to KVM/OCI/FUSE/OTLP-SDK.
     CheckTierIsolation,
+    /// Compute next semantic version from conventional commits since the latest `v*` tag.
+    ReleasePlan {
+        /// Optional path to write parsed commits JSON for `release-render-notes`.
+        #[arg(long)]
+        commits: Option<PathBuf>,
+    },
+    /// Update the workspace version in `Cargo.toml`.
+    ReleaseSetVersion {
+        /// Plain semantic version (`X.Y.Z`).
+        version: String,
+    },
+    /// Emit pure-Rust installer and packaging assets (`install.sh`, `install.ps1`, plists, `nfpm.yaml`, `fabric.wxs`).
+    ReleaseEmitAssets {
+        out_dir: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        nfpm_arch: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+    },
+    /// Render GitHub Release notes with pinned direct asset download links.
+    ReleaseRenderNotes {
+        version: String,
+        commits_json: PathBuf,
+        dist_dir: PathBuf,
+        out_file: PathBuf,
+    },
+    /// Strictly verify rendered release notes cover every asset in `dist_dir` with pinned URLs.
+    ReleaseVerifyNotes {
+        notes_file: PathBuf,
+        version: String,
+        dist_dir: PathBuf,
+    },
+    /// Render `Formula/fabric.rb`, `Casks/fabric.rb`, and `bucket/fabric.json` from `dist_dir/SHA256SUMS`.
+    ReleaseRenderManifests {
+        version: String,
+        dist_dir: PathBuf,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -634,5 +675,72 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::ReleasePlan { commits } => {
+            match release::cmd_release_plan(&root, commits.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("release-plan failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::ReleaseSetVersion { version } => {
+            match release::set_workspace_version(&root.join("Cargo.toml"), &version) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("release-set-version failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::ReleaseEmitAssets {
+            out_dir,
+            version,
+            nfpm_arch,
+            stage,
+        } => match release::cmd_emit_assets(
+            &out_dir,
+            &version,
+            nfpm_arch.as_deref(),
+            stage.as_deref(),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("release-emit-assets failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::ReleaseRenderNotes {
+            version,
+            commits_json,
+            dist_dir,
+            out_file,
+        } => match release::cmd_render_notes(&version, &commits_json, &dist_dir, &out_file) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("release-render-notes failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::ReleaseVerifyNotes {
+            notes_file,
+            version,
+            dist_dir,
+        } => match release::cmd_verify_notes(&notes_file, &version, &dist_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("release-verify-notes FAILED:\n{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::ReleaseRenderManifests { version, dist_dir } => {
+            match release::cmd_render_manifests(&root, &version, &dist_dir) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("release-render-manifests failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

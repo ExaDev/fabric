@@ -2,11 +2,17 @@
 //! Guest PID 1 protection, Tier 2 `/run/fabric/pressure.sock` framed `minicbor`
 //! protocol, non-CVM vs. CVM snapshot quiesce/restore state machines, and clone rotation.
 
+#[cfg(unix)]
 pub mod agent;
+#[cfg(unix)]
 pub mod devtrap;
+#[cfg(unix)]
 pub mod ebpf;
+#[cfg(unix)]
 pub mod pid1;
+#[cfg(unix)]
 pub mod remexec_ctl;
+#[cfg(unix)]
 pub mod seams;
 pub mod swap;
 

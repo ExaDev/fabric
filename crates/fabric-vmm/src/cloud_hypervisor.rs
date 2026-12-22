@@ -19,7 +19,9 @@ use fabric_traits::{FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -43,37 +45,47 @@ impl ChApiClient {
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> FabricResult<(u16, String)> {
-        let mut stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
-            FabricError::Transport(format!("connect CH api socket {}: {e}", self.socket_path.display()))
-        })?;
-        let payload = match body {
-            Some(v) => serde_json::to_string(v)
-                .map_err(|e| FabricError::InvalidState(format!("serialize CH JSON: {e}")))?,
-            None => String::new(),
-        };
-        let req = if payload.is_empty() {
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-        } else {
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            )
-        };
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| FabricError::Transport(format!("write CH request: {e}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| FabricError::Transport(format!("flush CH request: {e}")))?;
+        #[cfg(unix)]
+        {
+            let mut stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
+                FabricError::Transport(format!("connect CH api socket {}: {e}", self.socket_path.display()))
+            })?;
+            let payload = match body {
+                Some(v) => serde_json::to_string(v)
+                    .map_err(|e| FabricError::InvalidState(format!("serialize CH JSON: {e}")))?,
+                None => String::new(),
+            };
+            let req = if payload.is_empty() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            };
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .map_err(|e| FabricError::Transport(format!("write CH request: {e}")))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| FabricError::Transport(format!("flush CH request: {e}")))?;
 
-        let raw = read_http_message(&mut stream).await.map_err(|e| {
-            FabricError::Transport(format!("read CH response ({method} {path}): {e}"))
-        })?;
-        parse_http_response(&raw, method, path)
+            let raw = read_http_message(&mut stream).await.map_err(|e| {
+                FabricError::Transport(format!("read CH response ({method} {path}): {e}"))
+            })?;
+            parse_http_response(&raw, method, path)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (method, path, body);
+            Err(FabricError::Unsupported(
+                "Cloud Hypervisor requires Unix domain sockets".into(),
+            ))
+        }
     }
 
     pub async fn vm_create(&self, config: &Value) -> FabricResult<()> {
@@ -176,6 +188,7 @@ impl ChApiClient {
     }
 }
 
+#[cfg(unix)]
 fn parse_http_response(raw: &[u8], method: &str, path: &str) -> FabricResult<(u16, String)> {
     let text = String::from_utf8_lossy(raw);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
@@ -198,10 +211,12 @@ fn parse_http_response(raw: &[u8], method: &str, path: &str) -> FabricResult<(u1
     Ok((status, body.to_string()))
 }
 
+#[cfg(unix)]
 fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
+#[cfg(unix)]
 fn parse_content_length(head_bytes: &[u8]) -> Option<usize> {
     let head = String::from_utf8_lossy(head_bytes);
     for line in head.lines().skip(1) {
@@ -216,6 +231,7 @@ fn parse_content_length(head_bytes: &[u8]) -> Option<usize> {
     None
 }
 
+#[cfg(unix)]
 async fn read_http_message(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -990,6 +1006,7 @@ pub fn chunk_directory_4kb_cas(dir: &Path) -> FabricResult<CasSnapshotManifest> 
     })
 }
 
+#[cfg(unix)]
 async fn wait_for_unix_socket(path: &Path, timeout: Duration) -> FabricResult<()> {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -1002,6 +1019,13 @@ async fn wait_for_unix_socket(path: &Path, timeout: Duration) -> FabricResult<()
         "timed out waiting for API socket {}",
         path.display()
     )))
+}
+
+#[cfg(not(unix))]
+async fn wait_for_unix_socket(_path: &Path, _timeout: Duration) -> FabricResult<()> {
+    Err(FabricError::Unsupported(
+        "Cloud Hypervisor requires Unix domain sockets".into(),
+    ))
 }
 
 async fn wait_for_unix_socket_exists(path: &Path, timeout: Duration) -> FabricResult<()> {
@@ -1289,7 +1313,7 @@ impl QemuKvmLauncher {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::net::UnixListener;

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 //! Milestone M17 conformance gate:
 //! - Warm peer slots & PSI/headroom collapse + offload peer scoring
