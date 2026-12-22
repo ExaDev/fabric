@@ -41,7 +41,7 @@ async fn gate_m7_three_daemon_cluster_cas_replication_exec_and_restart() {
         node_name: "peer-beta".into(),
         listen_addr: loopback,
         socket_path: sock2.clone(),
-        bootstrap_peers: vec![d1.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
@@ -50,10 +50,19 @@ async fn gate_m7_three_daemon_cluster_cas_replication_exec_and_restart() {
         node_name: "peer-gamma".into(),
         listen_addr: loopback,
         socket_path: sock3.clone(),
-        bootstrap_peers: vec![d1.listen_addr().to_string(), d2.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    d1.enroll_peer(d2.identity().host_id).await.unwrap();
+    d1.enroll_peer(d3.identity().host_id).await.unwrap();
+    d2.enroll_peer(d1.identity().host_id).await.unwrap();
+    d2.enroll_peer(d3.identity().host_id).await.unwrap();
+    d3.enroll_peer(d1.identity().host_id).await.unwrap();
+    d3.enroll_peer(d2.identity().host_id).await.unwrap();
+    d2.join_peer(&d1.listen_addr().to_string()).await.unwrap();
+    d3.join_peer(&d1.listen_addr().to_string()).await.unwrap();
+    d3.join_peer(&d2.listen_addr().to_string()).await.unwrap();
 
     // Ensure full bidirectional join from node 1 over fabricd.sock as well.
     let join2 = send_daemon_request(

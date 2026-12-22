@@ -373,6 +373,14 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
         .expect("start mac-vm-a"),
     );
 
+    linux_srv
+        .enroll_peer(mac_vm.identity().host_id)
+        .await
+        .unwrap();
+    mac_vm
+        .enroll_peer(linux_srv.identity().host_id)
+        .await
+        .unwrap();
     let peer_meta = mac_vm
         .join_peer(&linux_srv.listen_addr().to_string())
         .await

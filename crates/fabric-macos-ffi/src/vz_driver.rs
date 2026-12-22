@@ -738,6 +738,10 @@ fn start_live_macos_vz(
     let _ = std::fs::remove_file(vsock_unix_socket);
     let host_listener = UnixListener::bind(vsock_unix_socket)
         .map_err(|e| format!("bind vsock proxy {}: {e}", vsock_unix_socket.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(vsock_unix_socket, std::fs::Permissions::from_mode(0o600));
+    }
     let _ = host_listener.set_nonblocking(true);
 
     let (read_fd, write_fd) =

@@ -34,7 +34,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use crate::daemon::{
     DaemonControlResp, DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp,
     RemoteVmRoute, TrackedDaemonVm, compute_local_ws_hash, hex_encode, read_framed_bytes,
-    sign_peer_frame, verify_peer_frame, write_framed_bytes,
+    sign_peer_frame, write_framed_bytes,
 };
 use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::failover::ClusterVmLease;
@@ -2547,7 +2547,12 @@ impl FabricDaemon {
                 let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
                     continue;
                 };
-                if verify_peer_frame(&reply).is_ok() && reply.op == PeerFrameOp::Ack {
+                if self
+                    .authorize_peer_reply(&reply, Some(peer.meta.host_id))
+                    .await
+                    .is_ok()
+                    && reply.op == PeerFrameOp::Ack
+                {
                     return Ok(TcpStreamOrUnix::Tcp(s));
                 }
                 if reply.op == PeerFrameOp::Error {

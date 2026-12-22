@@ -286,6 +286,13 @@ impl PluginServer {
         let listener = UnixListener::bind(&path).map_err(|e| {
             FabricError::Transport(format!("bind AF_UNIX '{}': {e}", path.display()))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+                FabricError::Transport(format!("chmod AF_UNIX '{}': {e}", path.display()))
+            })?;
+        }
 
         let accept_task = tokio::spawn(async move {
             while let Ok((mut stream, _addr)) = listener.accept().await {

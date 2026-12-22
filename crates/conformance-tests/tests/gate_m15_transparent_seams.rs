@@ -43,10 +43,16 @@ async fn gate_m15_loopback_route_gossip_and_strict_eaddrinuse() {
         node_name: "node-a".into(),
         listen_addr: loopback,
         socket_path: tmp.path().join("a.sock"),
-        bootstrap_peers: vec![node_b.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    node_b.enroll_peer(node_a.identity().host_id).await.unwrap();
+    node_a.enroll_peer(node_b.identity().host_id).await.unwrap();
+    node_a
+        .join_peer(&node_b.listen_addr().to_string())
+        .await
+        .unwrap();
     node_b.reconcile_peers_once().await;
 
     let fleet_a = tmp.path().join("fleet-a.sock");
@@ -166,10 +172,16 @@ async fn gate_m15_binfmt_elf_match_fleet_exec_binary_and_nvidia_format() {
         node_name: "exec-a".into(),
         listen_addr: loopback,
         socket_path: tmp.path().join("ea.sock"),
-        bootstrap_peers: vec![node_b.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    node_b.enroll_peer(node_a.identity().host_id).await.unwrap();
+    node_a.enroll_peer(node_b.identity().host_id).await.unwrap();
+    node_a
+        .join_peer(&node_b.listen_addr().to_string())
+        .await
+        .unwrap();
 
     let fleet_sock = tmp.path().join("fleet-exec.sock");
     let listener = UnixListener::bind(&fleet_sock).unwrap();

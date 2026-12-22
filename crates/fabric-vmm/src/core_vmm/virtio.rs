@@ -639,6 +639,7 @@ impl VirtioNetDevice {
         let listener = net_sock_path.and_then(|p| {
             let _ = fs::remove_file(p);
             let l = UnixListener::bind(p).ok()?;
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
             let _ = l.set_nonblocking(true);
             Some(l)
         });
@@ -942,6 +943,7 @@ impl VirtioVsockDevice {
         let listener = vsock_sock_path.and_then(|p| {
             let _ = fs::remove_file(p);
             let l = UnixListener::bind(p).ok()?;
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
             let _ = l.set_nonblocking(true);
             Some(l)
         });

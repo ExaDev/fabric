@@ -51,10 +51,16 @@ async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
         node_name: "alpha".into(),
         listen_addr: loopback,
         socket_path: tmp.path().join("alpha.sock"),
-        bootstrap_peers: vec![node_b.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    node_b.enroll_peer(node_a.identity().host_id).await.unwrap();
+    node_a.enroll_peer(node_b.identity().host_id).await.unwrap();
+    node_a
+        .join_peer(&node_b.listen_addr().to_string())
+        .await
+        .unwrap();
 
     let ips = node_a.resolve_fabric_dns("beta.fabric.internal").await;
     assert_eq!(ips, vec![[127, 0, 0, 1]]);

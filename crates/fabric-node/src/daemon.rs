@@ -4,7 +4,7 @@
 //! - Sandboxed `ExecRemote` execution across cluster peers
 //! - Unix domain control socket (`fabricd.sock`, mode `0600`) for `fabric` CLI
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -463,6 +463,21 @@ pub enum DaemonControlReq {
         #[n(1)]
         offset_bytes: u64,
     },
+    /// Enroll a peer host Ed25519 public key (64 hex chars) into `<state_dir>/authorized_peers`.
+    #[n(30)]
+    EnrollPeer {
+        #[n(0)]
+        host_id_hex: String,
+    },
+    /// Revoke an enrolled peer host Ed25519 public key and evict active peer state.
+    #[n(31)]
+    RevokePeer {
+        #[n(0)]
+        host_id_hex: String,
+    },
+    /// List enrolled peer host Ed25519 public keys.
+    #[n(32)]
+    ListEnrolledPeers,
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -668,6 +683,8 @@ pub enum DaemonControlResp {
         #[n(3)]
         detail: String,
     },
+    #[n(25)]
+    EnrolledPeers(#[n(0)] Vec<String>),
 }
 
 #[repr(u8)]
@@ -1069,6 +1086,101 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Parse a 64-character hex Ed25519 host identity key (case-insensitive).
+pub fn parse_host_id_hex(raw: &str) -> FabricResult<HostId> {
+    let s = raw.trim();
+    if s.len() != 64 {
+        return Err(FabricError::InvalidState(format!(
+            "host_id_hex must be 64 hex chars, got {}",
+            s.len()
+        )));
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16).ok_or_else(|| {
+            FabricError::InvalidState(format!("invalid hex char in host_id_hex at index {}", i * 2))
+        })?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16).ok_or_else(|| {
+            FabricError::InvalidState(format!(
+                "invalid hex char in host_id_hex at index {}",
+                i * 2 + 1
+            ))
+        })?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(HostId(out))
+}
+
+/// Load enrolled peer keys from `<state_dir>/authorized_peers`.
+/// Returns an empty set when the file is absent (fail-closed).
+pub fn load_authorized_peers_file(state_dir: &Path) -> FabricResult<BTreeSet<HostId>> {
+    let path = state_dir.join("authorized_peers");
+    if !path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    let contents = fs::read_to_string(&path)
+        .map_err(|e| FabricError::Transport(format!("read authorized_peers: {e}")))?;
+    let mut set = BTreeSet::new();
+    for (idx, line) in contents.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let token = trimmed.split_whitespace().next().unwrap_or("");
+        let hid = parse_host_id_hex(token).map_err(|e| {
+            FabricError::InvalidState(format!("authorized_peers line {}: {e}", idx + 1))
+        })?;
+        set.insert(hid);
+    }
+    Ok(set)
+}
+
+/// Atomically write sorted enrolled peer keys to `<state_dir>/authorized_peers` (`0600` on Unix).
+pub fn write_authorized_peers_file(
+    state_dir: &Path,
+    peers: &BTreeSet<HostId>,
+) -> FabricResult<()> {
+    fs::create_dir_all(state_dir)
+        .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
+    let path = state_dir.join("authorized_peers");
+    let tmp = state_dir.join("authorized_peers.tmp");
+    let mut body = String::new();
+    for hid in peers {
+        body.push_str(&hex_encode(&hid.0));
+        body.push('\n');
+    }
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| FabricError::Transport(format!("create authorized_peers.tmp: {e}")))?;
+        f.write_all(body.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| FabricError::Transport(format!("write authorized_peers.tmp: {e}")))?;
+        #[cfg(unix)]
+        fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| FabricError::Transport(format!("chmod authorized_peers.tmp: {e}")))?;
+    }
+    fs::rename(&tmp, &path)
+        .map_err(|e| FabricError::Transport(format!("rename authorized_peers: {e}")))
+}
+
+fn parse_authorized_peers_env(raw: &str) -> FabricResult<BTreeSet<HostId>> {
+    let mut set = BTreeSet::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        set.insert(parse_host_id_hex(t)?);
+    }
+    Ok(set)
+}
+
 fn peer_frame_signing_digest(
     request_id: u64,
     sender_host_id: &HostId,
@@ -1284,6 +1396,7 @@ pub struct FabricDaemon {
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
     local_underlays: Vec<UnderlayAddr>,
+    pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
@@ -1327,6 +1440,15 @@ impl FabricDaemon {
         config: DaemonConfig,
         advertise_addr: Option<String>,
     ) -> FabricResult<Self> {
+        Self::start_with_advertise_and_peers(config, advertise_addr, Vec::new()).await
+    }
+
+    /// Start `FabricDaemon` with an explicit advertise address and extra enrolled peer keys.
+    pub async fn start_with_advertise_and_peers(
+        config: DaemonConfig,
+        advertise_addr: Option<String>,
+        extra_authorized_peers: Vec<HostId>,
+    ) -> FabricResult<Self> {
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
@@ -1348,6 +1470,11 @@ impl FabricDaemon {
         }
 
         let identity = load_or_create_host_identity(&config.state_dir, &config.node_name)?;
+        let mut authorized_set = load_authorized_peers_file(&config.state_dir)?;
+        if let Ok(raw_env) = std::env::var("FABRIC_AUTHORIZED_PEERS") {
+            authorized_set.extend(parse_authorized_peers_env(&raw_env)?);
+        }
+        authorized_set.extend(extra_authorized_peers);
         let cas = Arc::new(LocalCasStore::open(
             &config.state_dir,
             LeaseTimingPolicy::default(),
@@ -1371,14 +1498,13 @@ impl FabricDaemon {
             }
             let ul = UnixListener::bind(&config.socket_path)
                 .map_err(|e| FabricError::Transport(format!("bind fabricd.sock: {e}")))?;
-            let mut sock_mode = 0o600u32;
+            let sock_mode = 0o600u32;
             if let Some(parent) = config.socket_path.parent() {
                 use std::os::unix::fs::MetadataExt;
                 if let (Ok(pmeta), Ok(smeta)) = (fs::metadata(parent), fs::metadata(&config.socket_path)) {
                     let (puid, pgid) = (pmeta.uid(), pmeta.gid());
                     if puid != smeta.uid() && puid != 0 {
                         let _ = std::os::unix::fs::chown(&config.socket_path, Some(puid), Some(pgid));
-                        sock_mode = 0o660;
                     }
                 }
             }
@@ -1433,6 +1559,7 @@ impl FabricDaemon {
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
             local_underlays,
+            authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -1515,7 +1642,7 @@ impl FabricDaemon {
             }
         });
 
-        // Best-effort embedded DNS (10.200.0.1:53 on Linux bridge + 0.0.0.0:19453 fallback) and
+        // Best-effort embedded DNS (10.200.0.1:53 on Linux bridge + 127.0.0.1:19453 fallback) and
         // bridge-scoped DHCPv4 server (Linux only, MAC prefix 02:fa:b0:*).
         let dns_daemon = daemon.clone();
         let dns_shutdown = Arc::clone(&daemon.shutdown_notify);
@@ -1547,7 +1674,7 @@ impl FabricDaemon {
             let alt_addr: SocketAddr = std::env::var("FABRIC_DNS_LISTEN")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| "0.0.0.0:19453".parse().expect("valid alt dns addr"));
+                .unwrap_or_else(|| "127.0.0.1:19453".parse().expect("valid alt dns addr"));
             let d_alt = dns_daemon;
             let _ = crate::net::spawn_fabric_dns_server(alt_addr, dns_shutdown, move |name| {
                 let d = d_alt.clone();
@@ -1814,7 +1941,7 @@ impl FabricDaemon {
                     }
                 }
                 let already = self.peers.lock().await.contains_key(&candidate.host_id);
-                if !already {
+                if !already && self.is_peer_enrolled(&candidate.host_id).await {
                     let _ = self.join_peer(&candidate.listen_addr).await;
                 }
             }
@@ -1919,6 +2046,93 @@ impl FabricDaemon {
         }
     }
 
+    /// Return true when `host_id` is enrolled and is not this daemon's own key.
+    pub async fn is_peer_enrolled(&self, host_id: &HostId) -> bool {
+        if host_id == &self.identity.host_id {
+            return false;
+        }
+        self.authorized_peers.lock().await.contains(host_id)
+    }
+
+    /// Return all enrolled peer keys sorted deterministically.
+    pub async fn enrolled_peers(&self) -> Vec<HostId> {
+        self.authorized_peers.lock().await.iter().copied().collect()
+    }
+
+    /// Enroll a peer key and persist `<state_dir>/authorized_peers`.
+    pub async fn enroll_peer(&self, host_id: HostId) -> FabricResult<()> {
+        let mut auth = self.authorized_peers.lock().await;
+        auth.insert(host_id);
+        write_authorized_peers_file(&self.config.state_dir, &auth)
+    }
+
+    /// Revoke an enrolled peer key, persist `<state_dir>/authorized_peers`, and evict active state.
+    pub async fn revoke_peer(&self, host_id: HostId) -> FabricResult<()> {
+        let mut auth = self.authorized_peers.lock().await;
+        auth.remove(&host_id);
+        write_authorized_peers_file(&self.config.state_dir, &auth)?;
+        drop(auth);
+        let removed_name = self
+            .peers
+            .lock()
+            .await
+            .remove(&host_id)
+            .map(|p| p.meta.node_name);
+        if let Some(name) = removed_name {
+            self.remote_vms
+                .lock()
+                .await
+                .retain(|_, route| route.owner_node != name);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn authorize_inbound_peer_frame(
+        &self,
+        env: &PeerFrameEnvelope,
+    ) -> FabricResult<()> {
+        verify_peer_frame(env)?;
+        if env.sender_host_id == self.identity.host_id {
+            return Err(FabricError::Denied(
+                "peer frame from local identity refused".into(),
+            ));
+        }
+        if !self.authorized_peers.lock().await.contains(&env.sender_host_id) {
+            return Err(FabricError::Denied(format!(
+                "peer {} is not an enrolled cluster member",
+                hex_encode(&env.sender_host_id.0[..8])
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn authorize_peer_reply(
+        &self,
+        reply: &PeerFrameEnvelope,
+        expected_peer: Option<HostId>,
+    ) -> FabricResult<()> {
+        verify_peer_frame(reply)?;
+        if reply.sender_host_id == self.identity.host_id {
+            return Err(FabricError::Denied(
+                "peer reply from local identity refused".into(),
+            ));
+        }
+        if !self.authorized_peers.lock().await.contains(&reply.sender_host_id) {
+            return Err(FabricError::Denied(format!(
+                "peer reply from unenrolled host {}",
+                hex_encode(&reply.sender_host_id.0[..8])
+            )));
+        }
+        if let Some(exp) = expected_peer {
+            if reply.sender_host_id != exp {
+                return Err(FabricError::Denied(
+                    "peer reply host identity mismatch".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Connect to a remote peer TCP address and complete authenticated `PeerHello` exchange.
     pub async fn join_peer(&self, addr: &str) -> FabricResult<PeerMeta> {
         let hello_bytes = minicbor::to_vec(self.local_meta())
@@ -1930,6 +2144,12 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("decode hello ack: {e}")))?;
         if peer_meta.host_id != resp.sender_host_id || peer_meta.hw_pubkey != resp.sender_pubkey {
             return Err(FabricError::Denied("peer metadata identity mismatch".into()));
+        }
+        if !self.is_peer_enrolled(&peer_meta.host_id).await {
+            return Err(FabricError::Denied(format!(
+                "peer {} is not an enrolled cluster member",
+                hex_encode(&peer_meta.host_id.0[..8])
+            )));
         }
         self.peers.lock().await.insert(
             peer_meta.host_id,
@@ -2229,14 +2449,19 @@ impl FabricDaemon {
         if let Some(peer) = matched {
             return self.call_peer_entry(&peer, op, payload).await;
         }
-        self.call_peer_addr_raw(addr, op, payload).await
+        self.call_peer_addr_raw(addr, op, payload, None).await
     }
 
     async fn serve_peer_stream(&self, mut stream: TcpStream) -> FabricResult<()> {
         loop {
-            let raw = match read_framed_bytes(&mut stream).await {
-                Ok(r) => r,
-                Err(_) => return Ok(()),
+            let raw = match tokio::time::timeout(
+                Duration::from_secs(15),
+                read_framed_bytes(&mut stream),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                _ => return Ok(()),
             };
             let env: PeerFrameEnvelope = match minicbor::decode(&raw) {
                 Ok(e) => e,
@@ -2254,6 +2479,18 @@ impl FabricDaemon {
                 }
             };
             let req_id = env.request_id;
+            if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
+                let err_env = sign_peer_frame(
+                    &self.identity,
+                    req_id,
+                    PeerFrameOp::Error,
+                    e.to_string().into_bytes(),
+                );
+                if let Ok(bytes) = minicbor::to_vec(&err_env) {
+                    let _ = write_framed_bytes(&mut stream, &bytes).await;
+                }
+                return Ok(());
+            }
             #[cfg(unix)]
             {
                 if env.op == PeerFrameOp::VmShellRemote {
@@ -2289,13 +2526,19 @@ impl FabricDaemon {
         &self,
         env: PeerFrameEnvelope,
     ) -> FabricResult<(PeerFrameOp, Vec<u8>)> {
-        verify_peer_frame(&env)?;
+        self.authorize_inbound_peer_frame(&env).await?;
         match env.op {
             PeerFrameOp::PeerHello => {
                 let remote: PeerMeta = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode PeerHello: {e}")))?;
                 if remote.host_id != env.sender_host_id || remote.hw_pubkey != env.sender_pubkey {
                     return Err(FabricError::Denied("PeerHello identity mismatch".into()));
+                }
+                if !self.is_peer_enrolled(&remote.host_id).await {
+                    return Err(FabricError::Denied(format!(
+                        "peer {} is not an enrolled cluster member",
+                        hex_encode(&remote.host_id.0[..8])
+                    )));
                 }
                 let connect_addr = remote.listen_addr.clone();
                 self.peers.lock().await.insert(
@@ -2986,6 +3229,51 @@ impl FabricDaemon {
                     },
                 }
             }
+            DaemonControlReq::EnrollPeer { host_id_hex } => {
+                match parse_host_id_hex(&host_id_hex) {
+                    Ok(hid) => match self.enroll_peer(hid).await {
+                        Ok(()) => DaemonControlResp::EnrolledPeers(
+                            self.enrolled_peers()
+                                .await
+                                .into_iter()
+                                .map(|h| hex_encode(&h.0))
+                                .collect(),
+                        ),
+                        Err(e) => DaemonControlResp::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonControlReq::RevokePeer { host_id_hex } => {
+                match parse_host_id_hex(&host_id_hex) {
+                    Ok(hid) => match self.revoke_peer(hid).await {
+                        Ok(()) => DaemonControlResp::EnrolledPeers(
+                            self.enrolled_peers()
+                                .await
+                                .into_iter()
+                                .map(|h| hex_encode(&h.0))
+                                .collect(),
+                        ),
+                        Err(e) => DaemonControlResp::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonControlReq::ListEnrolledPeers => DaemonControlResp::EnrolledPeers(
+                self.enrolled_peers()
+                    .await
+                    .into_iter()
+                    .map(|h| hex_encode(&h.0))
+                    .collect(),
+            ),
         }
     }
 
@@ -6337,7 +6625,10 @@ impl FabricDaemon {
                     let reply_raw = read_framed_bytes(&mut peer_tcp).await?;
                     let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
                         .map_err(|e| FabricError::InvalidState(format!("decode tunnel ack: {e}")))?;
-                    if let Err(e) = verify_peer_frame(&reply) {
+                    if let Err(e) = self
+                        .authorize_peer_reply(&reply, Some(target_peer.meta.host_id))
+                        .await
+                    {
                         if let Ok(b) = send_resp(GuestFleetResp::Error {
                             message: e.to_string(),
                         }) {
@@ -6391,7 +6682,7 @@ impl FabricDaemon {
         mut peer_stream: TcpStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
-        if let Err(e) = verify_peer_frame(&env) {
+        if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
             let err = sign_peer_frame(
                 &self.identity,
                 env.request_id,
@@ -6542,7 +6833,7 @@ impl FabricDaemon {
         mut peer_stream: TcpStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
-        if let Err(e) = verify_peer_frame(&env) {
+        if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
             let err = sign_peer_frame(
                 &self.identity,
                 env.request_id,
@@ -6719,7 +7010,7 @@ impl FabricDaemon {
                 let reply_raw = read_framed_bytes(&mut peer_tcp).await?;
                 let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
                     .map_err(|e| FabricError::InvalidState(format!("decode shell ack: {e}")))?;
-                if let Err(e) = verify_peer_frame(&reply) {
+                if let Err(e) = self.authorize_peer_reply(&reply, None).await {
                     let err = DaemonControlResp::Error {
                         message: e.to_string(),
                     };
@@ -7478,10 +7769,13 @@ mod tests {
             node_name: "node-b".into(),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             socket_path: tmp.path().join("b.sock"),
-            bootstrap_peers: vec![daemon_a.listen_addr().to_string()],
+            bootstrap_peers: Vec::new(),
         })
         .await
         .unwrap();
+        daemon_a.enroll_peer(daemon_b.identity().host_id).await.unwrap();
+        daemon_b.enroll_peer(daemon_a.identity().host_id).await.unwrap();
+        daemon_b.join_peer(&daemon_a.listen_addr().to_string()).await.unwrap();
 
         // PersistentVmRecord atomic save/load/remove round-trip.
         let rec = PersistentVmRecord {
@@ -7591,10 +7885,13 @@ mod tests {
             node_name: "auto-b".into(),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             socket_path: tmp.path().join("nb.sock"),
-            bootstrap_peers: vec![daemon_a.listen_addr().to_string()],
+            bootstrap_peers: Vec::new(),
         })
         .await
         .unwrap();
+        daemon_a.enroll_peer(daemon_b.identity().host_id).await.unwrap();
+        daemon_b.enroll_peer(daemon_a.identity().host_id).await.unwrap();
+        daemon_b.join_peer(&daemon_a.listen_addr().to_string()).await.unwrap();
         daemon_a.reconcile_peers_once().await;
 
         let make_tracked = |id_byte: u8, owner: &str, ws: PathBuf| {
@@ -7680,5 +7977,348 @@ mod tests {
         shut_b.notify_waiters();
         daemon_a.shutdown();
         daemon_b.shutdown();
+    }
+
+    async fn send_signed_peer_op(
+        addr: SocketAddr,
+        sender: &HostIdentityAnchor,
+        request_id: u64,
+        op: PeerFrameOp,
+        payload: Vec<u8>,
+    ) -> PeerFrameEnvelope {
+        let mut stream = TcpStream::connect(addr).await.expect("connect peer tcp");
+        let env = sign_peer_frame(sender, request_id, op, payload);
+        let raw = minicbor::to_vec(&env).expect("encode envelope");
+        write_framed_bytes(&mut stream, &raw)
+            .await
+            .expect("write envelope");
+        let reply_raw = read_framed_bytes(&mut stream)
+            .await
+            .expect("read reply envelope");
+        minicbor::decode(&reply_raw).expect("decode reply envelope")
+    }
+
+    #[tokio::test]
+    async fn unenrolled_peer_is_refused_for_all_ops_including_hello_and_upgrades() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = FabricDaemon::start(DaemonConfig {
+            state_dir: tmp.path().join("srv"),
+            node_name: "srv".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: tmp.path().join("srv.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let addr = daemon.listen_addr();
+
+        let outsider_dir = tempfile::tempdir().unwrap();
+        let outsider = load_or_create_host_identity(outsider_dir.path(), "outsider").unwrap();
+        let outsider_meta = PeerMeta {
+            node_name: "outsider".into(),
+            host_id: outsider.host_id,
+            hw_pubkey: outsider.hw_pubkey,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            clock_source: ClockSourceKind::host_default(),
+            listen_addr: "127.0.0.1:1".into(),
+            runtimes: None,
+            gpus: None,
+            default_kernel: None,
+            default_initrd: None,
+            cpu_cores: None,
+            mem_total_bytes: None,
+            default_rootfs: None,
+            underlays: None,
+            mem_free_bytes: None,
+            psi_mem_some_avg10_bp: None,
+            psi_cpu_some_avg10_bp: None,
+            warm_slots_ready: None,
+        };
+
+        let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
+            (
+                PeerFrameOp::PeerHello,
+                minicbor::to_vec(&outsider_meta).unwrap(),
+            ),
+            (
+                PeerFrameOp::ExecRun,
+                minicbor::to_vec(ExecRunPayload {
+                    command: vec!["/bin/echo".into(), "refused".into()],
+                    timeout_secs: 5,
+                    workspace_manifest: None,
+                    source_vm_name: None,
+                    rootfs_digest: None,
+                    rootfs_epoch: None,
+                    env: None,
+                    cwd: None,
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::ExecBinaryRemote,
+                minicbor::to_vec(ExecBinaryPayload {
+                    binary_bytes: b"stub".to_vec(),
+                    argv: vec!["stub".into()],
+                    env: Vec::new(),
+                    cwd: None,
+                    stdin: Vec::new(),
+                    workspace_manifest: None,
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::PipeCutThrough,
+                minicbor::to_vec(crate::daemon_m17::PipeStageReq {
+                    argv: vec!["/bin/echo".into(), "refused".into()],
+                    stdin: Vec::new(),
+                    timeout_secs: 5,
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::UdpExchangeRemote,
+                minicbor::to_vec(crate::daemon_m17::UdpExchangeReq {
+                    port: 1,
+                    payload: b"ping".to_vec(),
+                })
+                .unwrap(),
+            ),
+            (PeerFrameOp::PeerList, Vec::new()),
+            (
+                PeerFrameOp::CasPutChunk,
+                minicbor::to_vec(CasPutChunkPayload {
+                    digest: Digest32(*blake3::hash(b"data").as_bytes()),
+                    data: b"data".to_vec(),
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::CasGetChunk,
+                minicbor::to_vec(Digest32([0u8; 32])).unwrap(),
+            ),
+            (PeerFrameOp::VmListRemote, Vec::new()),
+            (
+                PeerFrameOp::PeerTcpTunnel,
+                minicbor::to_vec(PeerTcpTunnelReq {
+                    vm_id: None,
+                    addr: "127.0.0.1:22".into(),
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::VmShellRemote,
+                minicbor::to_vec(RemoteVmShellReq {
+                    vm_id_hex: "missing".into(),
+                    argv: vec!["/bin/sh".into()],
+                    cwd: None,
+                    tty: Some(false),
+                    rows: None,
+                    cols: None,
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::VmTcpProxy,
+                minicbor::to_vec(crate::ssh_proxy::VmTcpProxyReq {
+                    vm_name_or_id: "default".into(),
+                    port: 22,
+                    stream_id: [1u8; 16],
+                    resume_key: None,
+                    resume: None,
+                    ack_seq: None,
+                    resume_mac: None,
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::CoreVmmNetBridge,
+                minicbor::to_vec(crate::daemon_m21::CoreVmmNetBridgeReq {
+                    vm_name_or_id: "default".into(),
+                })
+                .unwrap(),
+            ),
+        ];
+
+        for (idx, (op, payload)) in cases.into_iter().enumerate() {
+            let reply = send_signed_peer_op(addr, &outsider, idx as u64 + 1, op, payload).await;
+            assert_eq!(
+                reply.op,
+                PeerFrameOp::Error,
+                "expected Error for unenrolled {op:?}, got {:?}",
+                reply.op
+            );
+            let msg = String::from_utf8_lossy(&reply.payload);
+            assert!(
+                msg.contains("not an enrolled"),
+                "expected enrollment denial for {op:?}, got: {msg}"
+            );
+        }
+
+        // Self-signed frame claiming the daemon's own identity must also be refused.
+        let self_reply = send_signed_peer_op(
+            addr,
+            daemon.identity(),
+            999,
+            PeerFrameOp::PeerList,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(self_reply.op, PeerFrameOp::Error);
+        assert!(
+            daemon.status().await.peers.is_empty(),
+            "PeerHello must not enrol an unknown peer"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FABRIC_PROBE_ADDR=<host:port> live fabricd target"]
+    async fn probe_unenrolled_peer_refused_live() {
+        let raw_addr = std::env::var("FABRIC_PROBE_ADDR").expect("FABRIC_PROBE_ADDR");
+        let addr: SocketAddr = tokio::net::lookup_host(&raw_addr)
+            .await
+            .expect("resolve FABRIC_PROBE_ADDR")
+            .next()
+            .expect("resolved addr");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = load_or_create_host_identity(tmp.path(), "probe").unwrap();
+        let probe_meta = PeerMeta {
+            node_name: "probe".into(),
+            host_id: probe.host_id,
+            hw_pubkey: probe.hw_pubkey,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            clock_source: ClockSourceKind::host_default(),
+            listen_addr: "127.0.0.1:1".into(),
+            runtimes: None,
+            gpus: None,
+            default_kernel: None,
+            default_initrd: None,
+            cpu_cores: None,
+            mem_total_bytes: None,
+            default_rootfs: None,
+            underlays: None,
+            mem_free_bytes: None,
+            psi_mem_some_avg10_bp: None,
+            psi_cpu_some_avg10_bp: None,
+            warm_slots_ready: None,
+        };
+
+        let ops = vec![
+            (PeerFrameOp::PeerHello, minicbor::to_vec(&probe_meta).unwrap()),
+            (
+                PeerFrameOp::ExecRun,
+                minicbor::to_vec(ExecRunPayload {
+                    command: vec!["/usr/bin/id".into()],
+                    timeout_secs: 5,
+                    workspace_manifest: None,
+                    source_vm_name: None,
+                    rootfs_digest: None,
+                    rootfs_epoch: None,
+                    env: None,
+                    cwd: None,
+                })
+                .unwrap(),
+            ),
+            (PeerFrameOp::PeerList, Vec::new()),
+            (
+                PeerFrameOp::PeerTcpTunnel,
+                minicbor::to_vec(PeerTcpTunnelReq {
+                    vm_id: None,
+                    addr: "127.0.0.1:22".into(),
+                })
+                .unwrap(),
+            ),
+        ];
+        for (idx, (op, payload)) in ops.into_iter().enumerate() {
+            let reply = send_signed_peer_op(addr, &probe, idx as u64 + 1, op, payload).await;
+            let msg = String::from_utf8_lossy(&reply.payload).to_string();
+            assert_eq!(
+                reply.op,
+                PeerFrameOp::Error,
+                "live {raw_addr} accepted unenrolled {op:?}: {msg}"
+            );
+            assert!(
+                msg.contains("not an enrolled"),
+                "live {raw_addr} {op:?} unexpected error: {msg}"
+            );
+        }
+        println!("PROBE_OK addr={raw_addr}");
+    }
+
+    #[tokio::test]
+    async fn enrolled_peer_allowed_revoked_and_persisted_across_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        let a = FabricDaemon::start(DaemonConfig {
+            state_dir: dir_a.clone(),
+            node_name: "alpha".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: dir_a.join("a.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let b = FabricDaemon::start(DaemonConfig {
+            state_dir: dir_b.clone(),
+            node_name: "beta".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: dir_b.join("b.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        assert!(b.join_peer(&a.listen_addr().to_string()).await.is_err());
+        a.enroll_peer(b.identity().host_id).await.unwrap();
+        b.enroll_peer(a.identity().host_id).await.unwrap();
+        b.join_peer(&a.listen_addr().to_string()).await.unwrap();
+        a.join_peer(&b.listen_addr().to_string()).await.unwrap();
+
+        let out = a
+            .exec_remote(
+                Some("beta".into()),
+                vec!["/bin/echo".into(), "ok".into()],
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+
+        // Revocation takes effect immediately on active peer state and incoming frames.
+        a.revoke_peer(b.identity().host_id).await.unwrap();
+        assert!(a.status().await.peers.is_empty());
+        let refused = send_signed_peer_op(
+            a.listen_addr(),
+            b.identity(),
+            77,
+            PeerFrameOp::PeerList,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(refused.op, PeerFrameOp::Error);
+
+        // Enrollment persists across daemon restart.
+        let b_id = b.identity().host_id;
+        let a_id = a.identity().host_id;
+        b.shutdown();
+        let b2 = FabricDaemon::start(DaemonConfig {
+            state_dir: dir_b,
+            node_name: "beta".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: tmp.path().join("b2.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(b2.is_peer_enrolled(&a_id).await);
+        assert_eq!(b2.identity().host_id, b_id);
+
+        a.shutdown();
+        b2.shutdown();
     }
 }

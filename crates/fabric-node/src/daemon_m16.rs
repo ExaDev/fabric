@@ -23,7 +23,7 @@ use tokio::net::UnixStream;
 
 use crate::daemon::{
     FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp, read_framed_bytes,
-    sign_peer_frame, verify_peer_frame, write_framed_bytes,
+    sign_peer_frame, write_framed_bytes,
 };
 use crate::durable_disk::{
     CasChunkEntry, CasGetChunkBatchReq, CasGetChunkBatchResp, CasHasChunksReq, CasHasChunksResp,
@@ -92,7 +92,10 @@ impl FabricDaemon {
         ));
         for (_tier, addr) in candidates {
             let t0 = BootTime::now();
-            match self.call_peer_addr_raw(&addr, op, payload.clone()).await {
+            match self
+                .call_peer_addr_raw(&addr, op, payload.clone(), Some(peer.meta.host_id))
+                .await
+            {
                 Ok(reply) => {
                     let rtt_us = BootTime::now().saturating_sub_ms(t0).saturating_mul(1000);
                     self.multipath.lock().await.record_success(&addr, rtt_us);
@@ -1052,7 +1055,7 @@ impl FabricDaemon {
         mut peer_stream: TcpStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
-        if let Err(e) = verify_peer_frame(&env) {
+        if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
             let err = sign_peer_frame(
                 &self.identity,
                 env.request_id,
@@ -1205,7 +1208,12 @@ impl FabricDaemon {
                     let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
                         continue;
                     };
-                    if verify_peer_frame(&reply).is_ok() && reply.op == PeerFrameOp::Ack {
+                    if self
+                        .authorize_peer_reply(&reply, Some(peer.meta.host_id))
+                        .await
+                        .is_ok()
+                        && reply.op == PeerFrameOp::Ack
+                    {
                         return Ok(TcpStreamOrUnix::Tcp(s));
                     }
                     if reply.op == PeerFrameOp::Error {
@@ -1260,6 +1268,7 @@ impl FabricDaemon {
         addr: &str,
         op: PeerFrameOp,
         payload: Vec<u8>,
+        expected_peer: Option<HostId>,
     ) -> FabricResult<PeerFrameEnvelope> {
         let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
             .await
@@ -1277,7 +1286,7 @@ impl FabricDaemon {
         let reply_raw = read_framed_bytes(&mut stream).await?;
         let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
             .map_err(|e| FabricError::InvalidState(format!("decode peer reply: {e}")))?;
-        verify_peer_frame(&reply)?;
+        self.authorize_peer_reply(&reply, expected_peer).await?;
         if reply.op == PeerFrameOp::Error {
             return Err(FabricError::Denied(
                 String::from_utf8_lossy(&reply.payload).into_owned(),

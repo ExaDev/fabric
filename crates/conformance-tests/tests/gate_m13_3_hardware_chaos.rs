@@ -333,7 +333,7 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
         node_name: "linux-x86_64-node".into(),
         listen_addr: loopback,
         socket_path: dir2.path().join("fabricd.sock"),
-        bootstrap_peers: vec![n1.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
@@ -342,10 +342,19 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
         node_name: "linux-arm64-node".into(),
         listen_addr: loopback,
         socket_path: dir3.path().join("fabricd.sock"),
-        bootstrap_peers: vec![n1.listen_addr().to_string(), n2.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    n1.enroll_peer(n2.identity().host_id).await.unwrap();
+    n1.enroll_peer(n3.identity().host_id).await.unwrap();
+    n2.enroll_peer(n1.identity().host_id).await.unwrap();
+    n2.enroll_peer(n3.identity().host_id).await.unwrap();
+    n3.enroll_peer(n1.identity().host_id).await.unwrap();
+    n3.enroll_peer(n2.identity().host_id).await.unwrap();
+    n2.join_peer(&n1.listen_addr().to_string()).await.unwrap();
+    n3.join_peer(&n1.listen_addr().to_string()).await.unwrap();
+    n3.join_peer(&n2.listen_addr().to_string()).await.unwrap();
     n1.join_peer(&n2.listen_addr().to_string()).await.unwrap();
     n1.join_peer(&n3.listen_addr().to_string()).await.unwrap();
 

@@ -36,6 +36,10 @@ struct Args {
     #[arg(long = "peer")]
     peers: Vec<String>,
 
+    /// Enrolled peer Ed25519 host ID (64 hex chars, repeatable).
+    #[arg(long = "allow-peer")]
+    allow_peers: Vec<String>,
+
     /// Optional local TCP address for Layer 6 SSH proxy (default: 127.0.0.1:2222, "off" to disable).
     #[arg(long, default_value = "127.0.0.1:2222")]
     ssh_proxy_listen: String,
@@ -99,7 +103,18 @@ async fn main() -> ExitCode {
         bootstrap_peers: args.peers,
     };
 
-    let daemon = match FabricDaemon::start_with_advertise(cfg, args.advertise).await {
+    let mut extra_peers = Vec::with_capacity(args.allow_peers.len());
+    for raw in &args.allow_peers {
+        match fabric_node::daemon::parse_host_id_hex(raw) {
+            Ok(hid) => extra_peers.push(hid),
+            Err(e) => {
+                eprintln!("fabricd invalid --allow-peer: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let daemon = match FabricDaemon::start_with_advertise_and_peers(cfg, args.advertise, extra_peers).await {
         Ok(d) => d,
         Err(e) => {
             eprintln!("fabricd startup failed: {e}");

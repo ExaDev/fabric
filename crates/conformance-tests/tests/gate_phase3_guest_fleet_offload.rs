@@ -67,11 +67,17 @@ async fn phase3_guest_fleet_proxy_exec_tcp_tunnel_workspace_sync_and_gpu_dispatc
             node_name: "node-a".into(),
             listen_addr: loopback,
             socket_path: sock_a,
-            bootstrap_peers: vec![node_b.listen_addr().to_string()],
+            bootstrap_peers: Vec::new(),
         })
         .await
         .expect("start node-a"),
     );
+    node_b.enroll_peer(node_a.identity().host_id).await.unwrap();
+    node_a.enroll_peer(node_b.identity().host_id).await.unwrap();
+    node_a
+        .join_peer(&node_b.listen_addr().to_string())
+        .await
+        .expect("node-a join node-b");
 
     let fleet_sock = dir_a.join("fleet.sock");
     let listener = UnixListener::bind(&fleet_sock).expect("bind fleet.sock");
@@ -209,7 +215,17 @@ async fn phase3_guest_fleet_proxy_exec_tcp_tunnel_workspace_sync_and_gpu_dispatc
         }
         GuestFleetResp::Error { message } => {
             #[cfg(target_os = "macos")]
-            panic!("expected live Metal GPU on macOS, got error: {message}");
+            {
+                let in_vm = std::process::Command::new("sysctl")
+                    .args(["-n", "kern.hv_vmm_present"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .is_some_and(|s| s.trim() == "1");
+                if !(in_vm && message.contains("no Metal device available")) {
+                    panic!("expected live Metal GPU on macOS, got error: {message}");
+                }
+            }
             #[cfg(target_os = "linux")]
             assert!(
                 message.contains("no fleet node exposes GPU") || message.contains("no supported GPU"),
@@ -257,10 +273,16 @@ async fn gate_phase3_live_guest_offload_e2e() {
         node_name: "host-a".into(),
         listen_addr: loopback,
         socket_path: sock_a.clone(),
-        bootstrap_peers: vec![peer_b.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .expect("start host-a");
+    peer_b.enroll_peer(host_a.identity().host_id).await.unwrap();
+    host_a.enroll_peer(peer_b.identity().host_id).await.unwrap();
+    host_a
+        .join_peer(&peer_b.listen_addr().to_string())
+        .await
+        .expect("host-a join peer-b");
 
     let (echo_port, echo_task) = spawn_tcp_echo_server().await;
 

@@ -62,10 +62,16 @@ async fn gate_m17_remote_swap_extents_and_pipe_cut_through() {
         node_name: "node-b".into(),
         listen_addr: loopback,
         socket_path: dir_b.path().join("b.sock"),
-        bootstrap_peers: vec![node_a.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    node_a.enroll_peer(node_b.identity().host_id).await.unwrap();
+    node_b.enroll_peer(node_a.identity().host_id).await.unwrap();
+    node_b
+        .join_peer(&node_a.listen_addr().to_string())
+        .await
+        .unwrap();
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     node_a.reconcile_peers_once().await;

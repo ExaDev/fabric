@@ -165,6 +165,12 @@ enum SubCmd {
     DaemonStatus,
     /// Join a remote fabricd peer over TCP via local fabricd.sock.
     Join { addr: String },
+    /// Enroll a peer Ed25519 host key (64 hex chars) into authorized_peers.
+    EnrollPeer { host_id_hex: String },
+    /// Revoke an enrolled peer Ed25519 host key.
+    RevokePeer { host_id_hex: String },
+    /// List enrolled peer Ed25519 host keys.
+    EnrolledPeers,
     /// Store and replicate a file via local fabricd.sock and print its CAS manifest digest.
     CasPut { file: PathBuf },
     /// Retrieve a replicated CAS object from fabricd.sock (or peer fallback) to a file.
@@ -1067,6 +1073,54 @@ async fn dispatch_daemon_or_probe(
                 other => Err(format!("unexpected join response: {other:?}")),
             }
         }
+        SubCmd::EnrollPeer { host_id_hex } => {
+            let resp = send_daemon_request(socket_path, &DaemonControlReq::EnrollPeer { host_id_hex })
+                .await
+                .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::EnrolledPeers(peers) => {
+                    if json {
+                        serde_json::to_string_pretty(&peers).map_err(|e| e.to_string())
+                    } else {
+                        Ok(peers.join("\n"))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected enroll-peer response: {other:?}")),
+            }
+        }
+        SubCmd::RevokePeer { host_id_hex } => {
+            let resp = send_daemon_request(socket_path, &DaemonControlReq::RevokePeer { host_id_hex })
+                .await
+                .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::EnrolledPeers(peers) => {
+                    if json {
+                        serde_json::to_string_pretty(&peers).map_err(|e| e.to_string())
+                    } else {
+                        Ok(peers.join("\n"))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected revoke-peer response: {other:?}")),
+            }
+        }
+        SubCmd::EnrolledPeers => {
+            let resp = send_daemon_request(socket_path, &DaemonControlReq::ListEnrolledPeers)
+                .await
+                .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::EnrolledPeers(peers) => {
+                    if json {
+                        serde_json::to_string_pretty(&peers).map_err(|e| e.to_string())
+                    } else {
+                        Ok(peers.join("\n"))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected enrolled-peers response: {other:?}")),
+            }
+        }
         SubCmd::CasPut { file } => {
             let data = fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
             let resp = send_daemon_request(socket_path, &DaemonControlReq::CasPut { data })
@@ -1830,6 +1884,9 @@ async fn dispatch(
             | SubCmd::Adopt { .. }
             | SubCmd::DaemonStatus
             | SubCmd::Join { .. }
+        | SubCmd::EnrollPeer { .. }
+        | SubCmd::RevokePeer { .. }
+        | SubCmd::EnrolledPeers
             | SubCmd::CasPut { .. }
             | SubCmd::CasGet { .. }
             | SubCmd::RemoteExec { .. }
@@ -2477,6 +2534,9 @@ async fn dispatch(
         | SubCmd::Adopt { .. }
         | SubCmd::DaemonStatus
         | SubCmd::Join { .. }
+        | SubCmd::EnrollPeer { .. }
+        | SubCmd::RevokePeer { .. }
+        | SubCmd::EnrolledPeers
         | SubCmd::CasPut { .. }
         | SubCmd::CasGet { .. }
         | SubCmd::RemoteExec { .. }

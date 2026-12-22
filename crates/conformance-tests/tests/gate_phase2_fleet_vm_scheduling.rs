@@ -41,7 +41,7 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
         node_name: "node-b".into(),
         listen_addr: loopback,
         socket_path: d2.path().join("fabricd.sock"),
-        bootstrap_peers: vec![n1.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
@@ -50,10 +50,18 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
         node_name: "node-c".into(),
         listen_addr: loopback,
         socket_path: d3.path().join("fabricd.sock"),
-        bootstrap_peers: vec![n2.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    n1.enroll_peer(n2.identity().host_id).await.unwrap();
+    n1.enroll_peer(n3.identity().host_id).await.unwrap();
+    n2.enroll_peer(n1.identity().host_id).await.unwrap();
+    n2.enroll_peer(n3.identity().host_id).await.unwrap();
+    n3.enroll_peer(n1.identity().host_id).await.unwrap();
+    n3.enroll_peer(n2.identity().host_id).await.unwrap();
+    n2.join_peer(&n1.listen_addr().to_string()).await.unwrap();
+    n3.join_peer(&n2.listen_addr().to_string()).await.unwrap();
 
     // Transitive discovery: n3 only bootstrapped n2, n2 knows n1 -> n3 discovers n1 via PeerList!
     n2.reconcile_peers_once().await;

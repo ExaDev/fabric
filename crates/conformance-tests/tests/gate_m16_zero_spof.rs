@@ -48,7 +48,7 @@ async fn gate_m16_batched_dedup_cas_and_rs_2_2_disk_recovery() {
         node_name: "node-b".into(),
         listen_addr: loopback,
         socket_path: sock_b,
-        bootstrap_peers: vec![node_a.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
@@ -57,10 +57,24 @@ async fn gate_m16_batched_dedup_cas_and_rs_2_2_disk_recovery() {
         node_name: "node-c".into(),
         listen_addr: loopback,
         socket_path: sock_c,
-        bootstrap_peers: vec![node_a.listen_addr().to_string()],
+        bootstrap_peers: Vec::new(),
     })
     .await
     .unwrap();
+    node_a.enroll_peer(node_b.identity().host_id).await.unwrap();
+    node_a.enroll_peer(node_c.identity().host_id).await.unwrap();
+    node_b.enroll_peer(node_a.identity().host_id).await.unwrap();
+    node_b.enroll_peer(node_c.identity().host_id).await.unwrap();
+    node_c.enroll_peer(node_a.identity().host_id).await.unwrap();
+    node_c.enroll_peer(node_b.identity().host_id).await.unwrap();
+    node_b
+        .join_peer(&node_a.listen_addr().to_string())
+        .await
+        .unwrap();
+    node_c
+        .join_peer(&node_a.listen_addr().to_string())
+        .await
+        .unwrap();
 
     tokio::time::sleep(Duration::from_millis(250)).await;
     node_a.reconcile_peers_once().await;

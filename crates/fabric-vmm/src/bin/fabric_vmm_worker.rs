@@ -203,6 +203,10 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+        }
         let mut inst: Option<CoreVmmInstance> = None;
         for conn in listener.incoming() {
             let Ok(mut s) = conn else { continue };
