@@ -159,15 +159,29 @@ kernel void affine(
             .map(|&c| f32::from_le_bytes(c))
             .collect()
     };
-    let (dev, outs) = fabric_macos_ffi::metal_compute::run_metal_compute_multi(
+    let (dev, outs) = match fabric_macos_ffi::metal_compute::run_metal_compute_multi(
         msl,
         "affine",
         &[enc_f(&[1.0, 2.0, 3.0]), enc_f(&[2.0, 3.0, 4.0]), enc_f(&[10.0, 20.0, 30.0])],
         &[12],
         [3, 1, 1],
         [3, 1, 1],
-    )
-    .unwrap();
+    ) {
+        Ok(res) => res,
+        Err(err) if err.contains("no Metal device available") => {
+            let in_vm = std::process::Command::new("sysctl")
+                .args(["-n", "kern.hv_vmm_present"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .is_some_and(|s| s.trim() == "1");
+            if in_vm {
+                return;
+            }
+            panic!("Metal compute failed on bare-metal macOS host: {err}");
+        }
+        Err(err) => panic!("Metal compute failed: {err}"),
+    };
     assert!(!dev.is_empty());
     assert_eq!(dec_f(&outs[0]), vec![12.0, 26.0, 42.0]);
 }

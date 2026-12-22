@@ -17,7 +17,10 @@ fn spike_s11_native_macos_host_dataplane_probe() {
     {
         assert!(report.is_macos);
         assert_eq!(report.clock_source, ClockSourceKind::DarwinContinuousTime);
+        #[cfg(target_arch = "aarch64")]
         assert_eq!(report.host_page_size, 16_384);
+        #[cfg(not(target_arch = "aarch64"))]
+        assert_eq!(report.host_page_size, 4_096);
         let in_vm = std::process::Command::new("sysctl")
             .args(["-n", "kern.hv_vmm_present"])
             .output()

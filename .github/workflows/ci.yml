@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, windows-11-arm]
+        os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,29 +56,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - name: Check Intel macOS cross-target
-        if: matrix.os == 'macos-latest'
-        run: |
-          rustup target add x86_64-apple-darwin
-          cargo clippy --locked --target x86_64-apple-darwin -p fabric-cli -p fabric-node -p fabric-vmm -- -D warnings
-      - name: Smoke-test binary versions
+      - name: Smoke-test binary version
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cargo build --release --locked -p fabric-cli
-            target/release/fabric.exe --version
-          else
-            cargo build --release --locked -p fabric-cli -p fabric-node -p fabric-vmm -p fabric-guest-init
-            target/release/fabric --version
-            target/release/fabricd --version
-            target/release/fabric-vmm-worker --version
-            target/release/fabric-guest-init --version
-          fi
+          cargo build --release --locked -p fabric-cli
+          target/release/fabric.exe --version
 
   plan:
-    needs: [check, check-os]
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'release-dry-run')
     runs-on: ubuntu-latest
     outputs:
       released: ${{ steps.next.outputs.released }}
@@ -87,11 +72,18 @@ jobs:
       publish: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && github.ref == 'refs/heads/main') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'release-dry-run')
         with:
           fetch-depth: 0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'release-dry-run')
       - id: next
-        run: cargo run --locked -p xtask -- release-plan --commits commits.json | tee -a "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ contains(github.event.pull_request.labels.*.name, 'release-dry-run') }}" != "true" ]; then
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          else
+            cargo run --locked -p xtask -- release-plan --commits commits.json | tee -a "$GITHUB_OUTPUT"
+          fi
       - if: steps.next.outputs.released == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -234,23 +226,38 @@ jobs:
 
   macos-universal:
     needs: plan
-    if: needs.plan.outputs.released == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust components
+        run: rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-macos-universal
+          key: macos-universal-v1
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Add macOS targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Check Apple Silicon cross-target
+        run: cargo clippy --locked --target aarch64-apple-darwin -p fabric-cli -p fabric-node -p fabric-vmm -- -D warnings
+      - name: Smoke-test binary versions
+        if: needs.plan.outputs.released != 'true'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p fabric-cli -p fabric-node -p fabric-vmm
+          target/release/fabric --version
+          target/release/fabricd --version
+          target/release/fabric-vmm-worker --version
       - name: Set release version
+        if: needs.plan.outputs.released == 'true'
         run: |
           set -euo pipefail
           cargo run --locked -p xtask -- release-set-version "$VERSION"
           cargo update --workspace --offline
-      - name: Add macOS targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Combine universal binaries, ad-hoc sign with entitlements, and build installers
+        if: needs.plan.outputs.released == 'true'
         run: |
           set -euo pipefail
           META="$RUNNER_TEMP/pkgmeta"
@@ -322,13 +329,14 @@ jobs:
           cp LICENSE "$DMG/"
           hdiutil create -volname "fabric $VERSION" -srcfolder "$DMG" -ov -format UDZO \
             "$DIST/fabric-$VERSION-macos-universal.dmg"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: needs.plan.outputs.released == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos-universal
           path: ${{ runner.temp }}/dist/*
 
   release:
-    needs: [plan, build, macos-universal]
+    needs: [plan, check, check-os, build, macos-universal]
     if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.released == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -399,7 +407,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-all, os: macos-latest }
+          - { name: macos-all, os: macos-15-intel }
           - { name: linux-standalone-x86_64, os: ubuntu-latest }
           - { name: linux-deb, os: ubuntu-latest }
           - { name: linux-rpm, os: ubuntu-latest }
@@ -456,11 +464,6 @@ jobs:
               check_macos_bin "$RUNNER_TEMP/install-sh-bin/fabric" 0
               check_macos_bin "$RUNNER_TEMP/install-sh-bin/fabricd" 1
               check_macos_bin "$RUNNER_TEMP/install-sh-bin/fabric-vmm-worker" 1
-              curl -fsSLO "$base/fabric-${VERSION}-macos-universal.pkg"
-              sudo installer -pkg "fabric-${VERSION}-macos-universal.pkg" -target /
-              check_macos_bin /usr/local/bin/fabric 0
-              check_macos_bin /usr/local/bin/fabricd 1
-              check_macos_bin /usr/local/bin/fabric-vmm-worker 1
               brew tap ExaDev/fabric "https://github.com/${{ github.repository }}"
               brew trust ExaDev/fabric || true
               brew install --formula ExaDev/fabric/fabric
@@ -472,7 +475,13 @@ jobs:
               brew install --cask ExaDev/fabric/fabric
               check_macos_bin "$prefix/bin/fabric" 0
               check_macos_bin "$prefix/bin/fabricd" 1
-              check_macos_bin "$prefix/bin/fabric-vmm-worker" 1 ;;
+              check_macos_bin "$prefix/bin/fabric-vmm-worker" 1
+              brew uninstall --cask ExaDev/fabric/fabric
+              curl -fsSLO "$base/fabric-${VERSION}-macos-universal.pkg"
+              sudo installer -pkg "fabric-${VERSION}-macos-universal.pkg" -target /
+              check_macos_bin /usr/local/bin/fabric 0
+              check_macos_bin /usr/local/bin/fabricd 1
+              check_macos_bin /usr/local/bin/fabric-vmm-worker 1 ;;
             linux-standalone-x86_64|linux-standalone-aarch64)
               arch="${{ matrix.name }}"; arch="${arch##*-}"
               for b in fabric fabricd fabric-vmm-worker fabric-guest-init; do

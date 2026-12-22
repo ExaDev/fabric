@@ -64,7 +64,22 @@ kernel void vec_add(
     let a = [1.5f32, 2.25, 3.0, 4.75];
     let b = [10.0f32, 20.0, 30.0, 40.0];
     let (dev, out) =
-        fabric_macos_ffi::metal_compute::run_metal_compute_msl(msl, "vec_add", &a, &b).unwrap();
+        match fabric_macos_ffi::metal_compute::run_metal_compute_msl(msl, "vec_add", &a, &b) {
+            Ok(res) => res,
+            Err(err) if err.contains("no Metal device available") => {
+                let in_vm = std::process::Command::new("sysctl")
+                    .args(["-n", "kern.hv_vmm_present"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .is_some_and(|s| s.trim() == "1");
+                if in_vm {
+                    return;
+                }
+                panic!("Metal compute failed on bare-metal macOS host: {err}");
+            }
+            Err(err) => panic!("Metal compute failed: {err}"),
+        };
     assert!(!dev.is_empty());
     assert_eq!(out, vec![11.5, 22.25, 33.0, 44.75]);
 }
