@@ -1333,7 +1333,18 @@ impl FabricDaemon {
             }
             let ul = UnixListener::bind(&config.socket_path)
                 .map_err(|e| FabricError::Transport(format!("bind fabricd.sock: {e}")))?;
-            fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
+            let mut sock_mode = 0o600u32;
+            if let Some(parent) = config.socket_path.parent() {
+                use std::os::unix::fs::MetadataExt;
+                if let (Ok(pmeta), Ok(smeta)) = (fs::metadata(parent), fs::metadata(&config.socket_path)) {
+                    let (puid, pgid) = (pmeta.uid(), pmeta.gid());
+                    if puid != smeta.uid() && puid != 0 {
+                        let _ = std::os::unix::fs::chown(&config.socket_path, Some(puid), Some(pgid));
+                        sock_mode = 0o660;
+                    }
+                }
+            }
+            fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(sock_mode))
                 .map_err(|e| FabricError::Transport(format!("chmod fabricd.sock: {e}")))?;
             ul
         };

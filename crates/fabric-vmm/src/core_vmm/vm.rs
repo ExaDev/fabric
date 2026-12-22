@@ -203,13 +203,16 @@ fn load_file_into_guest(mem: &CoreVmmMemory, path: &Path, gpa: u64) -> Result<us
     Ok(bytes.len())
 }
 
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn is_all_zero_chunk(buf: &[u8]) -> bool {
     let (chunks, rem) = buf.as_chunks::<8>();
     chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
 }
 
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn write_guest_ram_sparse(memory: &CoreVmmMemory, out_path: &Path) -> Result<u64, String> {
     let mut f = fs::File::create(out_path)
         .map_err(|e| format!("create {}: {e}", out_path.display()))?;
@@ -234,6 +237,7 @@ fn write_guest_ram_sparse(memory: &CoreVmmMemory, out_path: &Path) -> Result<u64
     Ok(ram_len as u64)
 }
 
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn read_ram_sparse_into_guest(
     memory: &CoreVmmMemory,
     ram_path: &Path,

@@ -338,12 +338,22 @@ impl FabricDaemon {
         for (tier, addr) in cands {
             set.spawn(async move {
                 let t0 = Instant::now();
-                let res =
+                let res1 =
                     tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr))
                         .await;
-                let ok = matches!(res, Ok(Ok(_)));
-                let rtt_us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                (tier, addr, ok, rtt_us)
+                let ok1 = matches!(res1, Ok(Ok(_)));
+                let rtt1 = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                if !ok1 {
+                    return (tier, addr, false, rtt1);
+                }
+                let t1 = Instant::now();
+                let res2 =
+                    tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr))
+                        .await;
+                let ok2 = matches!(res2, Ok(Ok(_)));
+                let rtt2 = t1.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let best_rtt = if ok2 { rtt1.min(rtt2) } else { rtt1 };
+                (tier, addr, true, best_rtt)
             });
         }
         let mut best: Option<(UnderlayTier, String, u64)> = None;
@@ -1033,14 +1043,18 @@ impl FabricDaemon {
                 .unwrap_or(&vmm_peers[0])
                 .clone();
 
-            if let Ok(status) = self
+            match self
                 .vm_shadow_enable_core_vmm(&vm_name, &chosen.0, 250, true, false)
                 .await
             {
-                eprintln!(
+                Ok(status) => eprintln!(
                     "fabricd: auto-enabled shadow_live for '{vm_name}' -> '{}' (rtt={}us)",
                     chosen.0, status.rtt_us
-                );
+                ),
+                Err(e) => eprintln!(
+                    "fabricd: auto shadow_live deferred for '{vm_name}' -> '{}': {e}",
+                    chosen.0
+                ),
             }
         }
     }
