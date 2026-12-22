@@ -828,7 +828,7 @@ impl FabricDaemon {
             wg_vip: Some(vip6.to_string()),
             standby_shadow: None,
             durable_disk_root_hex: None,
-            guest_ip: st.unmodified.then(|| "10.200.0.42".to_string()),
+            guest_ip: Some("10.200.0.42".to_string()),
         };
         self.vms.lock().await.insert(
             st.dst_vm_id_hex.clone(),
@@ -885,6 +885,166 @@ impl FabricDaemon {
         Ok((info, restore_ms))
     }
 
+    /// Disarm an active `shadow_live` session cleanly on planned migration or VM stop so
+    /// the shadow peer stops watching and releases staged state without false failover.
+    pub(crate) async fn disarm_active_shadow_session(&self, vm_name: &str, reason: &str) {
+        let removed = {
+            let mut sessions = self.shadow_sessions.lock().await;
+            let is_active = sessions
+                .get(vm_name)
+                .is_some_and(|st| st.role == "active");
+            if is_active {
+                sessions.remove(vm_name)
+            } else {
+                None
+            }
+        };
+        let Some(st) = removed else {
+            return;
+        };
+        st.stop_notify.notify_waiters();
+        let api_sock = {
+            let guard = self.vms.lock().await;
+            guard
+                .values()
+                .find(|v| v.info.vm_name.as_deref() == Some(vm_name) || v.info.vm_id_hex == vm_name)
+                .and_then(|v| v.live_core_vmm_sock.clone())
+        };
+        if let Some(sock) = api_sock {
+            let _ = call_worker(&sock, &CoreVmmWorkerReq::SetShadowLiveActive { active: false });
+        }
+        let req = WitnessVoteReq::RequestDegrade {
+            vm_name: vm_name.to_string(),
+            owner_host_id: self.identity.host_id,
+            reason: reason.to_string(),
+        };
+        if let Ok(enc) = minicbor::to_vec(&req) {
+            let mut targets = vec![st.shadow_peer.clone()];
+            for w in &st.witness_nodes {
+                if !targets.iter().any(|t| t == w) {
+                    targets.push(w.clone());
+                }
+            }
+            for peer_name in targets {
+                if let Ok(peer) = self.resolve_target_peer(&peer_name).await {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        self.call_peer_entry(&peer, PeerFrameOp::WitnessLeaseVote, enc.clone()),
+                    )
+                    .await;
+                }
+            }
+        }
+        if let Some(v) = self
+            .vms
+            .lock()
+            .await
+            .values_mut()
+            .find(|v| v.info.vm_name.as_deref() == Some(vm_name))
+        {
+            v.info.standby_shadow = None;
+        }
+    }
+
+    /// Opportunistically enable `shadow_live` for persistent local `core.vmm` VMs whenever
+    /// a direct `< 2 ms` same-arch `core.vmm` peer and witness quorum are reachable.
+    pub(crate) async fn reconcile_auto_shadow_live_once(&self) {
+        if std::env::var("FABRIC_AUTO_SHADOW_LIVE")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            return;
+        }
+        let candidates: Vec<(String, Option<String>)> = self
+            .vms
+            .lock()
+            .await
+            .values()
+            .filter(|v| v.live_core_vmm_sock.is_some() && v.info.persistent == Some(true))
+            .filter_map(|v| v.info.vm_name.clone().map(|n| (n, v.info.standby_shadow.clone())))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+
+        for (vm_name, standby_hint) in candidates {
+            let already_active = self
+                .shadow_sessions
+                .lock()
+                .await
+                .get(&vm_name)
+                .is_some_and(|st| {
+                    st.role == "active"
+                        && st.ha_mode == HaMode::ShadowLive
+                        && st.degraded_reason.is_none()
+                });
+            if already_active {
+                continue;
+            }
+            {
+                let mut last_map = self.auto_shadow_last_attempt.lock().await;
+                if let Some(prev) = last_map.get(&vm_name) {
+                    if prev.elapsed() < Duration::from_secs(30) {
+                        continue;
+                    }
+                }
+                last_map.insert(vm_name.clone(), Instant::now());
+            }
+
+            let preferred = match standby_hint {
+                Some(h) => Some(h),
+                None => self
+                    .cluster_leases
+                    .lock()
+                    .await
+                    .get(&vm_name)
+                    .and_then(|(l, _)| l.standby_shadow_node.clone()),
+            };
+
+            let all_peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+            let mut direct_under_2ms = 0usize;
+            let mut vmm_peers: Vec<(String, u64)> = Vec::new();
+            for p in &all_peers {
+                let Some((tier, _addr, rtt)) = self.probe_best_direct_rtt_us(p).await else {
+                    continue;
+                };
+                if !matches!(tier, UnderlayTier::DirectLan | UnderlayTier::DirectThunderbolt)
+                    || rtt >= MAX_SHADOW_RTT_US
+                {
+                    continue;
+                }
+                direct_under_2ms += 1;
+                let has_core_vmm = p.meta.arch == std::env::consts::ARCH
+                    && p.meta
+                        .runtimes
+                        .as_deref()
+                        .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"));
+                if has_core_vmm {
+                    vmm_peers.push((p.meta.node_name.clone(), rtt));
+                }
+            }
+            let total_domains = 1 + direct_under_2ms;
+            if total_domains < 3 || vmm_peers.is_empty() {
+                continue;
+            }
+            vmm_peers.sort_by_key(|(name, rtt)| (*rtt, name.clone()));
+            let chosen = preferred
+                .as_deref()
+                .and_then(|pref| vmm_peers.iter().find(|(n, _)| n == pref))
+                .unwrap_or(&vmm_peers[0])
+                .clone();
+
+            if let Ok(status) = self
+                .vm_shadow_enable_core_vmm(&vm_name, &chosen.0, 250, true, false)
+                .await
+            {
+                eprintln!(
+                    "fabricd: auto-enabled shadow_live for '{vm_name}' -> '{}' (rtt={}us)",
+                    chosen.0, status.rtt_us
+                );
+            }
+        }
+    }
+
     async fn handle_core_vmm_mig_cutover(
         &self,
         req: CoreVmmMigCutoverReq,
@@ -895,6 +1055,28 @@ impl FabricDaemon {
             .await
             .remove(&req.mig_id)
             .ok_or_else(|| FabricError::NotFound("unknown core.vmm migration id".into()))?;
+        let persist_rec = st.persistent.then(|| {
+            self.host_caps.default_kernel.clone().map(|kernel_path| {
+                crate::daemon::PersistentVmRecord {
+                    vm_name: st.vm_name.clone(),
+                    kernel_path,
+                    initrd_path: if st.unmodified {
+                        None
+                    } else {
+                        self.host_caps.default_initrd.clone()
+                    },
+                    rootfs_image: Some("auto".to_string()),
+                    cmdline: st.cmdline.clone(),
+                    vcpus: st.vcpus,
+                    memory_bytes: st.memory_bytes,
+                    workspace_dir: Some(st.workspace_dir.display().to_string()),
+                    workspace_id: st.workspace_id.clone(),
+                    enable_rosetta: false,
+                    unmodified: st.unmodified,
+                    enable_gpu: st.enable_gpu,
+                }
+            })
+        }).flatten();
         let ram_path = st.snap_dir.join("memory.raw");
         let mem_bytes = st.memory_bytes;
         let final_pages = req.final_ram_pages;
@@ -918,6 +1100,9 @@ impl FabricDaemon {
             }
         }
         let (mut info, restore_ms) = self.finalize_restored_core_vmm(st, true).await?;
+        if let Some(rec) = persist_rec {
+            let _ = self.upsert_persistent_vm_record(rec);
+        }
         info.last_snapshot_root = Some(req.checkpoint_digest);
         if let Some(v) = self.vms.lock().await.get_mut(&info.vm_id_hex) {
             v.info.last_snapshot_root = info.last_snapshot_root;
@@ -965,6 +1150,8 @@ impl FabricDaemon {
             .vm_name
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.to_string());
+        self.disarm_active_shadow_session(&vm_name, "planned-migration")
+            .await;
         let unmodified = src_info.unmodified.unwrap_or(false);
         let disk_size = disk_path_opt
             .as_deref()
@@ -1205,6 +1392,9 @@ impl FabricDaemon {
             }
         };
         let _ = fs::remove_dir_all(&snap_dir);
+        if src_info.persistent == Some(true) {
+            self.remove_persistent_vm_record(&vm_name);
+        }
         let _ = self.stop_local_vm_internal(src_vm_id_hex, false).await;
 
         let mut moved_info = src_info;

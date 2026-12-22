@@ -7,6 +7,7 @@ pub mod devices;
 pub mod driver;
 pub mod fdt;
 pub mod memory;
+pub mod net_nat;
 pub mod protocol;
 pub mod virtio;
 pub mod vm;

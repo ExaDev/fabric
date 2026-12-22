@@ -126,3 +126,69 @@ fn gate_m21_level0_paging_guards_and_fdt_virtio_invariants() {
     assert_eq!(internet_checksum(&tcp[14..34]), 0);
     assert_eq!(parse_eth_ipv4_tcp(&tcp).unwrap().payload, b"hi");
 }
+
+#[test]
+fn gate_m21_zero_cutover_default_runtime_and_nat_isolation() {
+    use fabric_node::daemon::FabricDaemon;
+    use fabric_vmm::core_vmm::net_nat::{
+        CoreVmmNatGateway, NET_GUEST_IP, NET_GW_IP, NET_GW_MAC,
+    };
+    use std::collections::VecDeque;
+
+    // ARM64 defaults to core.vmm automatically unless overridden, Rosetta, GPU, or unavailable.
+    assert_eq!(
+        FabricDaemon::select_default_runtime_pure(None, None, true, true, false, false, true),
+        RuntimeId::CORE_VMM
+    );
+    assert_eq!(
+        FabricDaemon::select_default_runtime_pure(None, None, false, true, false, false, true),
+        RuntimeId::CORE_VMM
+    );
+    assert_eq!(
+        FabricDaemon::select_default_runtime_pure(None, None, true, true, true, false, true),
+        RuntimeId::CORE_VZ
+    );
+    assert_eq!(
+        FabricDaemon::select_default_runtime_pure(None, None, true, true, false, true, true),
+        RuntimeId::CORE_VZ
+    );
+    assert_eq!(
+        FabricDaemon::select_default_runtime_pure(None, None, false, false, false, false, false),
+        RuntimeId::CORE_KVM
+    );
+    assert_eq!(
+        FabricDaemon::select_default_runtime_pure(
+            Some("core.vz".into()),
+            Some("core.kvm"),
+            true,
+            true,
+            false,
+            false,
+            true
+        ),
+        RuntimeId::CORE_VZ
+    );
+    assert_eq!(
+        FabricDaemon::select_default_runtime_pure(
+            None,
+            Some("core.kvm"),
+            false,
+            true,
+            false,
+            false,
+            true
+        ),
+        RuntimeId::CORE_KVM
+    );
+
+    // Built-in NAT gateway leaves inbound/gateway TCP (guest -> 10.200.0.1) untouched for Level 0 SSH bridging.
+    let mut gw = CoreVmmNatGateway::new();
+    let mut rx = VecDeque::new();
+    let mut gw_tcp = build_eth_ipv4_tcp(22, 41234, 10, 0, 0x02, 65535, &[]);
+    // Swap IPv4 src/dst so the frame is guest (10.200.0.42) -> gateway (10.200.0.1).
+    gw_tcp[26..30].copy_from_slice(&NET_GUEST_IP);
+    gw_tcp[30..34].copy_from_slice(&NET_GW_IP);
+    let _ = NET_GW_MAC;
+    assert!(!gw.handle_guest_tx(&gw_tcp, L2_GUEST_MAC, &mut rx));
+    assert!(rx.is_empty());
+}

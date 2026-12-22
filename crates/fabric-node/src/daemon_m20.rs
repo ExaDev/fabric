@@ -1075,6 +1075,8 @@ impl FabricDaemon {
             .vm_name
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.to_string());
+        self.disarm_active_shadow_session(&vm_name, "planned-migration")
+            .await;
         let disk_size = disk_path_opt
             .as_deref()
             .and_then(|p| fs::metadata(p).ok())
@@ -1496,6 +1498,23 @@ impl FabricDaemon {
             WitnessVoteReq::RequestDegrade { vm_name, .. } => {
                 let mut leases = self.witness_leases.lock().await;
                 leases.remove(&vm_name);
+                drop(leases);
+                let removed = {
+                    let mut sessions = self.shadow_sessions.lock().await;
+                    let should_remove = sessions
+                        .get(&vm_name)
+                        .is_some_and(|st| st.role == "shadow" && !st.promoted);
+                    if should_remove {
+                        sessions.remove(&vm_name)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(st) = removed {
+                    st.stop_notify.notify_waiters();
+                    self.core_vmm_mig_staging.lock().await.remove(&st.mig_id);
+                    self.live_mig_staging.lock().await.remove(&st.mig_id);
+                }
                 WitnessVoteResp {
                     granted: true,
                     fencing_token: 0,

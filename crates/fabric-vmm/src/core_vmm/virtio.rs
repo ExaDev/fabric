@@ -617,6 +617,7 @@ pub struct VirtioNetDevice {
     sock: Option<UnixStream>,
     rx_queue: VecDeque<Vec<u8>>,
     rx_rem: Vec<u8>,
+    nat: crate::core_vmm::net_nat::CoreVmmNatGateway,
 }
 
 impl VirtioNetDevice {
@@ -633,6 +634,7 @@ impl VirtioNetDevice {
             sock: None,
             rx_queue: VecDeque::new(),
             rx_rem: Vec::new(),
+            nat: crate::core_vmm::net_nat::CoreVmmNatGateway::new(),
         }
     }
 
@@ -754,21 +756,23 @@ impl VirtioDeviceBackend for VirtioNetDevice {
                         if let Some(arp_reply) = Self::maybe_build_arp_reply(eth) {
                             self.rx_queue.push_back(arp_reply);
                         }
-                        let mut drop_sock = false;
-                        if let Some(ref mut s) = self.sock {
-                            let len_b = (eth.len() as u32).to_le_bytes();
-                            let mut frame = Vec::with_capacity(4 + eth.len());
-                            frame.extend_from_slice(&len_b);
-                            frame.extend_from_slice(eth);
-                            if let Err(e) = s.write_all(&frame) {
-                                if e.kind() != std::io::ErrorKind::WouldBlock {
-                                    drop_sock = true;
+                        if !self.nat.handle_guest_tx(eth, self.mac, &mut self.rx_queue) {
+                            let mut drop_sock = false;
+                            if let Some(ref mut s) = self.sock {
+                                let len_b = (eth.len() as u32).to_le_bytes();
+                                let mut frame = Vec::with_capacity(4 + eth.len());
+                                frame.extend_from_slice(&len_b);
+                                frame.extend_from_slice(eth);
+                                if let Err(e) = s.write_all(&frame) {
+                                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                                        drop_sock = true;
+                                    }
                                 }
                             }
-                        }
-                        if drop_sock {
-                            self.sock = None;
-                            self.rx_rem.clear();
+                            if drop_sock {
+                                self.sock = None;
+                                self.rx_rem.clear();
+                            }
                         }
                     }
                 }
@@ -782,6 +786,7 @@ impl VirtioDeviceBackend for VirtioNetDevice {
     }
 
     fn poll_async(&mut self, queues: &mut [VirtQueue], mem: &CoreVmmMemory) -> bool {
+        self.nat.poll_rx(self.mac, &mut self.rx_queue);
         self.drain_host_rx();
         if self.rx_queue.is_empty() || queues.is_empty() {
             return false;

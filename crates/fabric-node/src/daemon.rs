@@ -1270,6 +1270,7 @@ pub struct FabricDaemon {
     pub(crate) live_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::LiveMigStaging>>>,
     pub(crate) core_vmm_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m21::CoreVmmMigStaging>>>,
     pub(crate) shadow_sessions: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::ShadowSessionState>>>,
+    pub(crate) auto_shadow_last_attempt: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) witness_leases: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::WitnessLeaseRecord>>>,
     roaming: Arc<RoamingSessionManager>,
     adopt: Arc<FabricAdoptBridge>,
@@ -1393,6 +1394,7 @@ impl FabricDaemon {
             live_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
             core_vmm_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
             shadow_sessions: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            auto_shadow_last_attempt: Arc::new(AsyncMutex::new(BTreeMap::new())),
             witness_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             roaming,
             adopt,
@@ -1643,6 +1645,21 @@ impl FabricDaemon {
                         "fabricd: failed to auto-reconcile persistent vm '{}': {e}",
                         rec.vm_name
                     );
+                }
+            }
+        });
+
+        let auto_shadow_daemon = daemon.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = auto_shadow_daemon.shutdown_notify.notified() => return,
+                () = tokio::time::sleep(Duration::from_secs(12)) => {}
+            }
+            loop {
+                auto_shadow_daemon.reconcile_auto_shadow_live_once().await;
+                tokio::select! {
+                    () = auto_shadow_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_secs(15)) => {}
                 }
             }
         });
@@ -3141,14 +3158,14 @@ impl FabricDaemon {
             .map_err(|e| FabricError::Transport(format!("rename {}: {e}", path.display())))
     }
 
-    fn upsert_persistent_vm_record(&self, rec: PersistentVmRecord) -> FabricResult<()> {
+    pub(crate) fn upsert_persistent_vm_record(&self, rec: PersistentVmRecord) -> FabricResult<()> {
         let mut records = self.load_persistent_vm_records();
         records.retain(|r| r.vm_name != rec.vm_name);
         records.push(rec);
         self.save_persistent_vm_records(&records)
     }
 
-    fn remove_persistent_vm_record(&self, vm_name: &str) {
+    pub(crate) fn remove_persistent_vm_record(&self, vm_name: &str) {
         let mut records = self.load_persistent_vm_records();
         let before = records.len();
         records.retain(|r| r.vm_name != vm_name);
@@ -3360,6 +3377,51 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("decode guest rpc resp: {e}")))
     }
 
+    /// Resolve the default interactive VM runtime for this host:
+    /// explicit `runtime_id` > `FABRIC_DEFAULT_RUNTIME` > `core.vmm` (ARM64 when available and
+    /// neither Rosetta nor GPU passthrough is requested) > platform fallback (`core.vz` / `core.kvm`).
+    pub(crate) fn select_default_interactive_runtime(
+        &self,
+        runtime_id: Option<String>,
+        enable_rosetta: bool,
+        enable_gpu: bool,
+    ) -> String {
+        Self::select_default_runtime_pure(
+            runtime_id,
+            std::env::var("FABRIC_DEFAULT_RUNTIME").ok().as_deref(),
+            cfg!(target_os = "macos"),
+            cfg!(target_arch = "aarch64"),
+            enable_rosetta,
+            enable_gpu,
+            self.core_vmm_driver.is_available(),
+        )
+    }
+
+    pub fn select_default_runtime_pure(
+        runtime_id: Option<String>,
+        env_override: Option<&str>,
+        is_macos: bool,
+        is_aarch64: bool,
+        enable_rosetta: bool,
+        enable_gpu: bool,
+        core_vmm_available: bool,
+    ) -> String {
+        if let Some(rt) = runtime_id {
+            return rt;
+        }
+        if let Some(ov) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return ov.to_string();
+        }
+        if is_aarch64 && !enable_rosetta && !enable_gpu && core_vmm_available {
+            return RuntimeId::CORE_VMM.to_string();
+        }
+        if is_macos {
+            RuntimeId::CORE_VZ.to_string()
+        } else {
+            RuntimeId::CORE_KVM.to_string()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn vm_boot_interactive(
         &self,
@@ -3394,13 +3456,7 @@ impl FabricDaemon {
             }
         }
 
-        let rt = runtime_id.unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                RuntimeId::CORE_VZ.to_string()
-            } else {
-                RuntimeId::CORE_KVM.to_string()
-            }
-        });
+        let rt = self.select_default_interactive_runtime(runtime_id, enable_rosetta, enable_gpu);
         let kpath = PathBuf::from(&kernel_path);
         if !kpath.is_file() {
             return Err(FabricError::NotFound(format!(
@@ -3810,7 +3866,7 @@ impl FabricDaemon {
             wg_vip: vm_vip,
             standby_shadow: None,
             durable_disk_root_hex: None,
-            guest_ip: (rt == RuntimeId::CORE_VMM && unmodified).then(|| "10.200.0.42".to_string()),
+            guest_ip: (rt == RuntimeId::CORE_VMM).then(|| "10.200.0.42".to_string()),
         };
         self.vms.lock().await.insert(
             vm_id_hex.clone(),
@@ -4185,7 +4241,9 @@ impl FabricDaemon {
             })
             .collect();
         for info in &mut all {
-            info.guest_ip = self.resolve_local_guest_ip(&info.vm_id_hex).await;
+            if let Some(ip) = self.resolve_local_guest_ip(&info.vm_id_hex).await {
+                info.guest_ip = Some(ip);
+            }
             if let Some(ref name) = info.vm_name {
                 if let Some((lease, _)) = self.cluster_leases.lock().await.get(name) {
                     info.wg_vip = Some(lease.wg_vip.clone());
@@ -6648,6 +6706,9 @@ impl FabricDaemon {
             .await
             .remove(vm_id_hex)
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        if let Some(ref name) = vm.info.vm_name {
+            self.disarm_active_shadow_session(name, "vm-stop").await;
+        }
         if forget_persistent && vm.info.persistent == Some(true) {
             let key = vm.info.vm_name.as_deref().unwrap_or(vm_id_hex);
             self.remove_persistent_vm_record(key);

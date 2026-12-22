@@ -3,7 +3,8 @@
 //! portable cross-OS snapshot/restore across `hvf` and `kvm` backends.
 
 use std::fs;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -202,6 +203,70 @@ fn load_file_into_guest(mem: &CoreVmmMemory, path: &Path, gpa: u64) -> Result<us
     Ok(bytes.len())
 }
 
+const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+fn is_all_zero_chunk(buf: &[u8]) -> bool {
+    let (chunks, rem) = buf.as_chunks::<8>();
+    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
+}
+
+fn write_guest_ram_sparse(memory: &CoreVmmMemory, out_path: &Path) -> Result<u64, String> {
+    let mut f = fs::File::create(out_path)
+        .map_err(|e| format!("create {}: {e}", out_path.display()))?;
+    let base = memory.ram_base_gpa();
+    let ram_len = memory.ram_len();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES.min(ram_len.max(1))];
+    let mut off = 0usize;
+    while off < ram_len {
+        let take = (ram_len - off).min(STREAM_CHUNK_BYTES);
+        memory.read_guest(base + off as u64, &mut buf[..take])?;
+        if is_all_zero_chunk(&buf[..take]) {
+            f.seek(SeekFrom::Current(take as i64))
+                .map_err(|e| format!("seek {}: {e}", out_path.display()))?;
+        } else {
+            f.write_all(&buf[..take])
+                .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        }
+        off += take;
+    }
+    f.set_len(ram_len as u64)
+        .map_err(|e| format!("set_len {}: {e}", out_path.display()))?;
+    Ok(ram_len as u64)
+}
+
+fn read_ram_sparse_into_guest(
+    memory: &CoreVmmMemory,
+    ram_path: &Path,
+    aligned_mem: usize,
+) -> Result<(), String> {
+    let mut f = fs::File::open(ram_path)
+        .map_err(|e| format!("open {}: {e}", ram_path.display()))?;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES.min(aligned_mem.max(1))];
+    let mut off = 0usize;
+    while off < aligned_mem {
+        let want = (aligned_mem - off).min(STREAM_CHUNK_BYTES);
+        let mut filled = 0usize;
+        while filled < want {
+            match f.read(&mut buf[filled..want]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(format!("read {}: {e}", ram_path.display())),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        if !is_all_zero_chunk(&buf[..filled]) {
+            memory.write_guest(CORE_VMM_RAM_BASE_GPA + off as u64, &buf[..filled])?;
+        }
+        off += filled;
+        if filled < want {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Compute the runtime memory footprint of an ARM64 Linux `Image` (including `.bss`)
 /// from its 64-byte header so `initrd` and `FDT` are never overwritten by early BSS zeroing.
 fn arm64_kernel_runtime_span(path: &Path, file_len: usize) -> u64 {
@@ -290,14 +355,16 @@ impl CoreVmmInstance {
         if snap.magic != CORE_VMM_SNAPSHOT_MAGIC {
             return Err("invalid CoreVmmSnapshot magic".into());
         }
-        let ram_bytes = fs::read(snap_dir.join("memory.raw"))
-            .map_err(|e| format!("read memory.raw: {e}"))?;
-        Self::create_inner(spec, Some((snap, ram_bytes)), None, resume)
+        let ram_path = snap_dir.join("memory.raw");
+        if !ram_path.is_file() {
+            return Err(format!("read {}: file missing", ram_path.display()));
+        }
+        Self::create_inner(spec, Some((snap, ram_path)), None, resume)
     }
 
     fn create_inner(
         spec: &CoreVmmBootSpec,
-        restore: Option<(CoreVmmSnapshot, Vec<u8>)>,
+        restore: Option<(CoreVmmSnapshot, PathBuf)>,
         pager: Option<Arc<dyn RemoteRamPager>>,
         start_running: bool,
     ) -> Result<Self, String> {
@@ -356,9 +423,8 @@ impl CoreVmmInstance {
             let virtio = build_virtio_devices(spec, &spi)?;
             let slot_count = virtio.len();
 
-            let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram_raw)) = restore {
-                let copy_len = ram_raw.len().min(aligned_mem);
-                memory.write_guest(CORE_VMM_RAM_BASE_GPA, &ram_raw[..copy_len])?;
+            let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram_path)) = restore {
+                read_ram_sparse_into_guest(&memory, ram_path, aligned_mem)?;
                 (snap.fdt_bytes.clone(), snap.fdt_gpa, CORE_VMM_RAM_BASE_GPA + 0x0020_0000)
             } else {
                 // ARM64 Linux Image loads cleanly at RAM_BASE + 2 MiB (0x4020_0000).
@@ -883,13 +949,10 @@ impl CoreVmmInstance {
         Ok((self.memory.evicted_count(), self.memory.fault_in_count(), ok, detail))
     }
 
-    /// Write full live guest RAM without pausing vCPUs (Round 1 pre-copy).
+    /// Write full live guest RAM without pausing vCPUs (Round 1 pre-copy), streamed in 4 MiB chunks.
     pub fn dump_ram_live(&self, out_path: &Path) -> Result<(), String> {
-        let mut ram_buf = vec![0u8; self.memory.ram_len()];
-        self.memory
-            .read_guest(self.memory.ram_base_gpa(), &mut ram_buf)?;
-        fs::write(out_path, &ram_buf)
-            .map_err(|e| format!("write {}: {e}", out_path.display()))
+        let _ = write_guest_ram_sparse(&self.memory, out_path)?;
+        Ok(())
     }
 
     fn write_dirty_delta_file(&self, out_path: &Path) -> Result<(u64, u64), String> {
@@ -1010,13 +1073,9 @@ impl CoreVmmInstance {
                 .map_err(|e| format!("write core-vmm-state.cbor: {e}"))?;
 
             let ram_bytes = if full_ram {
-                let mut ram_buf = vec![0u8; self.memory.ram_len()];
-                self.memory
-                    .read_guest(self.memory.ram_base_gpa(), &mut ram_buf)?;
+                let len = write_guest_ram_sparse(&self.memory, &out_dir.join("memory.raw"))?;
                 let _ = self.take_dirty_4kb_pages();
-                fs::write(out_dir.join("memory.raw"), &ram_buf)
-                    .map_err(|e| format!("write memory.raw: {e}"))?;
-                ram_buf.len() as u64
+                len
             } else {
                 let (_cnt, bytes) = self.write_dirty_delta_file(&out_dir.join("dirty-pages.bin"))?;
                 bytes

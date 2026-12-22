@@ -94,6 +94,17 @@ impl CoreVmmDriver {
         PathBuf::from("fabric-vmm-worker")
     }
 
+    pub fn is_available(&self) -> bool {
+        if !cfg!(target_arch = "aarch64") {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if !Path::new("/dev/kvm").exists() {
+            return false;
+        }
+        self.worker_bin.is_file()
+    }
+
     pub async fn is_worker_alive(&self, vm_id: &str) -> bool {
         let mut guard = self.children.lock().await;
         if let Some((child, _)) = guard.get_mut(vm_id) {
