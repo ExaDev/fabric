@@ -359,6 +359,13 @@ impl CoreVmmInstance {
         if snap.magic != CORE_VMM_SNAPSHOT_MAGIC {
             return Err("invalid CoreVmmSnapshot magic".into());
         }
+        if snap.vcpus.len() != snap.vcpus_count as usize {
+            return Err(format!(
+                "CoreVmmSnapshot vcpu count mismatch: {} != {}",
+                snap.vcpus.len(),
+                snap.vcpus_count
+            ));
+        }
         let ram_path = snap_dir.join("memory.raw");
         if !ram_path.is_file() {
             return Err(format!("read {}: file missing", ram_path.display()));
@@ -523,7 +530,9 @@ impl CoreVmmInstance {
                 let ctrl_t = Arc::clone(&ctrl);
                 let ready_t = Arc::clone(&ready_count);
                 let is_restore = restore.is_some();
-                let restore_vcpu = restore.as_ref().and_then(|(s, _)| s.vcpus.get(idx).cloned());
+                let restore_vcpu = restore
+                    .as_ref()
+                    .and_then(|(s, _)| s.vcpus.iter().find(|v| v.vcpu_index == i).cloned());
 
                 threads.push(thread::spawn(move || {
                     if let Some(st) = restore_vcpu {
@@ -613,7 +622,9 @@ impl CoreVmmInstance {
                 let ctrl_t = Arc::clone(&ctrl);
                 let pager_t = Arc::clone(&pager_arc);
                 let ready_t = Arc::clone(&ready_count);
-                let restore_vcpu = restore.as_ref().and_then(|(s, _)| s.vcpus.get(idx).cloned());
+                let restore_vcpu = restore
+                    .as_ref()
+                    .and_then(|(s, _)| s.vcpus.iter().find(|v| v.vcpu_index == i).cloned());
                 let restore_rd = restore
                     .as_ref()
                     .and_then(|(s, _)| s.gic.redistributors.iter().find(|r| r.vcpu_index == i).cloned());
@@ -879,9 +890,13 @@ impl CoreVmmInstance {
     }
 
     pub fn pause(&self) {
+        let _ = self.pause_checked();
+    }
+
+    pub fn pause_checked(&self) -> Result<(), String> {
         self.ctrl.pause.store(true, Ordering::SeqCst);
         self.kick_all_vcpus();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut g = self.ctrl.pause_lock.lock().unwrap();
         while g.parked_vcpus < self.ctrl.vcpus_count && std::time::Instant::now() < deadline {
             let (ng, timed_out) = self
@@ -896,6 +911,17 @@ impl CoreVmmInstance {
                 g = self.ctrl.pause_lock.lock().unwrap();
             }
         }
+        let parked = g.parked_vcpus;
+        drop(g);
+        if parked < self.ctrl.vcpus_count {
+            return Err(format!(
+                "pause timed out: {parked}/{} vCPUs parked",
+                self.ctrl.vcpus_count
+            ));
+        }
+        // Synchronize against any in-flight io_thread poll_async DMA write to guest RAM.
+        let _mb = self.mb.lock().map_err(|_| "mb lock poisoned".to_string())?;
+        Ok(())
     }
 
     pub fn resume(&self) {
@@ -1007,7 +1033,12 @@ impl CoreVmmInstance {
     ) -> Result<(u64, u64, CoreVmmSnapshot), String> {
         fs::create_dir_all(out_dir)
             .map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
-        self.pause();
+        if let Err(e) = self.pause_checked() {
+            if resume_after {
+                self.resume();
+            }
+            return Err(e);
+        }
         let res = (|| -> Result<(u64, u64, CoreVmmSnapshot), String> {
             let _ = self.memory.prefault_all_evicted(self.pager.as_ref())?;
 
@@ -1016,7 +1047,7 @@ impl CoreVmmInstance {
                 g.snap_done_count = 0;
                 self.ctrl.snap_seq.fetch_add(1, Ordering::SeqCst);
                 self.ctrl.pause_cv.notify_all();
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 while g.snap_done_count < self.ctrl.vcpus_count
                     && std::time::Instant::now() < deadline
                 {
@@ -1027,8 +1058,16 @@ impl CoreVmmInstance {
                         .unwrap()
                         .0;
                 }
-                let vs: Vec<Arm64VcpuState> =
+                let mut vs: Vec<Arm64VcpuState> =
                     g.saved_vcpus.iter().filter_map(Clone::clone).collect();
+                if vs.len() != self.ctrl.vcpus_count as usize {
+                    return Err(format!(
+                        "snapshot vcpu capture incomplete: {}/{}",
+                        vs.len(),
+                        self.ctrl.vcpus_count
+                    ));
+                }
+                vs.sort_by_key(|v| v.vcpu_index);
                 let rd: Vec<GicV3RedistSnapshot> =
                     g.saved_redist.iter().filter_map(Clone::clone).collect();
                 let ic: Vec<GicV3IccSnapshot> =

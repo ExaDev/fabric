@@ -187,9 +187,25 @@ impl CoreVmmDriver {
 
     pub async fn stop(&self, vm_id: &str) -> FabricResult<()> {
         if let Some((mut child, sock)) = self.children.lock().await.remove(vm_id) {
-            let _ = call_worker(&sock, &CoreVmmWorkerReq::Shutdown);
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&sock);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = call_worker(&sock, &CoreVmmWorkerReq::Shutdown);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&sock);
+            })
+            .await;
         }
         Ok(())
     }

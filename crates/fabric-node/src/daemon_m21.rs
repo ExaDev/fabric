@@ -10,6 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -228,15 +229,17 @@ fn is_zero_page(buf: &[u8]) -> bool {
     chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
 }
 
+const READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
 fn read_nonzero_raw_ram_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
     let mut f = fs::File::open(path)
         .map_err(|e| FabricError::Transport(format!("open raw ram {}: {e}", path.display())))?;
-    let mut buf = vec![0u8; RAM_PAGE_BYTES];
+    let mut buf = vec![0u8; READ_CHUNK_BYTES];
     let mut out = Vec::new();
-    let mut idx = 0u64;
+    let mut base_idx = 0u64;
     loop {
         let mut filled = 0usize;
-        while filled < RAM_PAGE_BYTES {
+        while filled < READ_CHUNK_BYTES {
             match f.read(&mut buf[filled..]) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
@@ -247,13 +250,21 @@ fn read_nonzero_raw_ram_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
             break;
         }
         if !is_zero_page(&buf[..filled]) {
-            out.push(RamPageEntry {
-                page_index: idx,
-                data: buf[..filled].to_vec(),
-            });
+            let mut off = 0usize;
+            while off < filled {
+                let end = (off + RAM_PAGE_BYTES).min(filled);
+                let page = &buf[off..end];
+                if !is_zero_page(page) {
+                    out.push(RamPageEntry {
+                        page_index: base_idx + (off / RAM_PAGE_BYTES) as u64,
+                        data: page.to_vec(),
+                    });
+                }
+                off = end;
+            }
         }
-        idx += 1;
-        if filled < RAM_PAGE_BYTES {
+        base_idx += (filled / RAM_PAGE_BYTES) as u64;
+        if filled < READ_CHUNK_BYTES {
             break;
         }
     }
@@ -621,6 +632,62 @@ impl FabricDaemon {
         &self,
         req: CoreVmmMigBeginReq,
     ) -> FabricResult<CoreVmmMigBeginResp> {
+        if self
+            .vms
+            .lock()
+            .await
+            .values()
+            .any(|v| v.info.vm_name.as_deref() == Some(req.vm_name.as_str()))
+        {
+            return Err(FabricError::InvalidState(format!(
+                "vm '{}' already running locally",
+                req.vm_name
+            )));
+        }
+        if req.for_shadow {
+            let has_non_shadow = self
+                .core_vmm_mig_staging
+                .lock()
+                .await
+                .values()
+                .any(|s| s.vm_name == req.vm_name);
+            let is_existing_shadow = self
+                .shadow_sessions
+                .lock()
+                .await
+                .get(&req.vm_name)
+                .is_some_and(|st| st.role == "shadow" && !st.promoted);
+            if has_non_shadow && !is_existing_shadow {
+                return Err(FabricError::InvalidState(format!(
+                    "non-shadow migration staging active for '{}'",
+                    req.vm_name
+                )));
+            }
+        }
+        let old_shadow = {
+            let mut sessions = self.shadow_sessions.lock().await;
+            let is_old = sessions
+                .get(&req.vm_name)
+                .is_some_and(|st| st.role == "shadow" && !st.promoted);
+            if is_old {
+                sessions.remove(&req.vm_name)
+            } else {
+                None
+            }
+        };
+        if let Some(old_st) = old_shadow {
+            old_st.cancelled.store(true, Ordering::SeqCst);
+            old_st.stop_notify.notify_waiters();
+            if let Some(old_cst) = self.core_vmm_mig_staging.lock().await.remove(&old_st.mig_id) {
+                let _ = self.core_vmm_driver.stop(&old_cst.dst_vm_id_hex).await;
+                let _ = fs::remove_file(&old_cst.api_socket);
+                let _ = fs::remove_file(&old_cst.vsock_socket);
+                let _ = fs::remove_file(&old_cst.net_socket);
+                if let Some(ref fsock) = old_cst.fleet_socket {
+                    let _ = fs::remove_file(fsock);
+                }
+            }
+        }
         let dst_vm_id = *blake3::hash(
             format!("core.vmm/dst/{}/{}", req.mig_id, BootTime::now().as_millis()).as_bytes(),
         )
@@ -734,6 +801,8 @@ impl FabricDaemon {
                     pending_ram_pages: Vec::new(),
                     pending_disk_blocks: Vec::new(),
                     stop_notify: Arc::new(Notify::new()),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    epoch_in_flight: Arc::new(AsyncMutex::new(())),
                 },
             );
             self.spawn_shadow_watcher(req.vm_name);
@@ -840,27 +909,47 @@ impl FabricDaemon {
             durable_disk_root_hex: None,
             guest_ip: Some("10.200.0.42".to_string()),
         };
-        self.vms.lock().await.insert(
-            st.dst_vm_id_hex.clone(),
-            TrackedDaemonVm {
-                vm_id: st.dst_vm_id,
-                info: info.clone(),
-                live_ch: false,
-                live_core_vmm_sock: Some(st.api_socket),
-                core_vmm_net_socket: Some(st.net_socket),
-                core_vmm_cmdline: Some(st.cmdline),
-                vz_outcome: None,
-                live_vz: None,
-                vsock_socket: (!st.unmodified).then_some(st.vsock_socket),
-                fleet_socket: st.fleet_socket,
-                fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
-                workspace_dir: Some(st.workspace_dir.clone()),
-                ephemeral_rootfs: None,
-                interactive: !st.unmodified,
-                last_synced_ws_root: Arc::clone(&last_synced_ws_root),
-                last_local_ws_hash: Arc::clone(&last_local_ws_hash),
-            },
-        );
+        {
+            let mut vms = self.vms.lock().await;
+            if vms
+                .values()
+                .any(|v| v.info.vm_name.as_deref() == Some(st.vm_name.as_str()))
+            {
+                drop(vms);
+                let _ = self.core_vmm_driver.stop(&st.dst_vm_id_hex).await;
+                let _ = fs::remove_file(&st.api_socket);
+                let _ = fs::remove_file(&st.vsock_socket);
+                let _ = fs::remove_file(&st.net_socket);
+                if let Some(ref fsock) = st.fleet_socket {
+                    let _ = fs::remove_file(fsock);
+                }
+                return Err(FabricError::InvalidState(format!(
+                    "vm '{}' already running locally",
+                    st.vm_name
+                )));
+            }
+            vms.insert(
+                st.dst_vm_id_hex.clone(),
+                TrackedDaemonVm {
+                    vm_id: st.dst_vm_id,
+                    info: info.clone(),
+                    live_ch: false,
+                    live_core_vmm_sock: Some(st.api_socket),
+                    core_vmm_net_socket: Some(st.net_socket),
+                    core_vmm_cmdline: Some(st.cmdline),
+                    vz_outcome: None,
+                    live_vz: None,
+                    vsock_socket: (!st.unmodified).then_some(st.vsock_socket),
+                    fleet_socket: st.fleet_socket,
+                    fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
+                    workspace_dir: Some(st.workspace_dir.clone()),
+                    ephemeral_rootfs: None,
+                    interactive: !st.unmodified,
+                    last_synced_ws_root: Arc::clone(&last_synced_ws_root),
+                    last_local_ws_hash: Arc::clone(&last_local_ws_hash),
+                },
+            );
+        }
         #[cfg(unix)]
         if let Some(listener) = st.fleet_listener {
             self.spawn_guest_fleet_proxy(
@@ -912,7 +1001,11 @@ impl FabricDaemon {
         let Some(st) = removed else {
             return;
         };
+        st.cancelled.store(true, Ordering::SeqCst);
         st.stop_notify.notify_waiters();
+        // Wait for any in-flight SnapshotDelta RPC on api.sock to exit before returning.
+        let _drain = st.epoch_in_flight.lock().await;
+        drop(_drain);
         let api_sock = {
             let guard = self.vms.lock().await;
             guard
@@ -977,6 +1070,9 @@ impl FabricDaemon {
         }
 
         for (vm_name, standby_hint) in candidates {
+            if self.is_vm_migrating(&vm_name) {
+                continue;
+            }
             let already_active = self
                 .shadow_sessions
                 .lock()
@@ -1043,6 +1139,9 @@ impl FabricDaemon {
                 .unwrap_or(&vmm_peers[0])
                 .clone();
 
+            if self.is_vm_migrating(&vm_name) {
+                continue;
+            }
             match self
                 .vm_shadow_enable_core_vmm(&vm_name, &chosen.0, 250, true, false)
                 .await
@@ -1113,10 +1212,12 @@ impl FabricDaemon {
                 let _ = self.hydrate_workspace_dir(&st.workspace_dir, ws).await;
             }
         }
+        let vm_name = st.vm_name.clone();
         let (mut info, restore_ms) = self.finalize_restored_core_vmm(st, true).await?;
         if let Some(rec) = persist_rec {
             let _ = self.upsert_persistent_vm_record(rec);
         }
+        self.auto_shadow_last_attempt.lock().await.remove(&vm_name);
         info.last_snapshot_root = Some(req.checkpoint_digest);
         if let Some(v) = self.vms.lock().await.get_mut(&info.vm_id_hex) {
             v.info.last_snapshot_root = info.last_snapshot_root;
@@ -1164,6 +1265,7 @@ impl FabricDaemon {
             .vm_name
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.to_string());
+        let _mig_guard = self.begin_vm_migration_guard(&vm_name)?;
         self.disarm_active_shadow_session(&vm_name, "planned-migration")
             .await;
         let unmodified = src_info.unmodified.unwrap_or(false);
@@ -1406,14 +1508,11 @@ impl FabricDaemon {
             }
         };
         let _ = fs::remove_dir_all(&snap_dir);
-        if src_info.persistent == Some(true) {
-            self.remove_persistent_vm_record(&vm_name);
-        }
-        let _ = self.stop_local_vm_internal(src_vm_id_hex, false).await;
 
         let mut moved_info = src_info;
         moved_info.vm_id_hex = cut_resp.new_vm_id_hex.clone();
         moved_info.owner_node = Some(dst_peer.meta.node_name.clone());
+        let moved_persistent = moved_info.persistent == Some(true);
         self.remote_vms.lock().await.insert(
             cut_resp.new_vm_id_hex.clone(),
             RemoteVmRoute {
@@ -1424,13 +1523,17 @@ impl FabricDaemon {
         );
         let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
         self.multipath.lock().await.apply_vip_moved(VipMovedRecord {
-            vm_name,
+            vm_name: vm_name.clone(),
             wg_vip: vip6.to_string(),
             nat46_v4: nat46.to_string(),
             owner_host_id: dst_peer.meta.host_id,
             owner_node: dst_peer.meta.node_name.clone(),
             epoch: BootTime::now().as_millis(),
         });
+        if moved_persistent {
+            self.remove_persistent_vm_record(&vm_name);
+        }
+        let _ = self.stop_local_vm_after_migration(src_vm_id_hex).await;
         Ok(DaemonControlResp::VmMigrated {
             old_vm_id_hex: src_vm_id_hex.to_string(),
             new_vm_id_hex: cut_resp.new_vm_id_hex,
@@ -1459,6 +1562,9 @@ impl FabricDaemon {
             let st = guard.get_mut(&req.vm_name).ok_or_else(|| {
                 FabricError::NotFound(format!("no shadow session for '{}'", req.vm_name))
             })?;
+            if st.mig_id != req.mig_id {
+                return Err(FabricError::Denied("stale shadow mig_id".into()));
+            }
             if st.promoted {
                 return Err(FabricError::Denied("shadow already promoted".into()));
             }
@@ -1564,6 +1670,18 @@ impl FabricDaemon {
                 tracked.core_vmm_cmdline.clone().unwrap_or_default(),
             )
         };
+        let canonical_name = src_info
+            .vm_name
+            .clone()
+            .unwrap_or_else(|| src_vm_id_hex.clone());
+        if self.is_vm_migrating(&canonical_name) {
+            return Err(FabricError::InvalidState(format!(
+                "vm '{canonical_name}' is migrating; deferring shadow_live"
+            )));
+        }
+        self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
+            .await;
+
         let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
         let (shadow_tier, _shadow_addr, shadow_rtt_us) = self
             .probe_best_direct_rtt_us(&shadow_peer)
@@ -1614,10 +1732,6 @@ impl FabricDaemon {
         )?;
         let _ = call_worker(&api_sock, &CoreVmmWorkerReq::EnableDirtyLog)?;
 
-        let canonical_name = src_info
-            .vm_name
-            .clone()
-            .unwrap_or_else(|| src_vm_id_hex.clone());
         let unmodified = src_info.unmodified.unwrap_or(false);
         let disk_size = disk_path_opt
             .as_deref()
@@ -1650,6 +1764,8 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
 
         let stop_notify = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let epoch_in_flight = Arc::new(AsyncMutex::new(()));
         let now_ms = BootTime::now().as_millis();
         self.shadow_sessions.lock().await.insert(
             canonical_name.clone(),
@@ -1679,6 +1795,8 @@ impl FabricDaemon {
                 pending_ram_pages: Vec::new(),
                 pending_disk_blocks: Vec::new(),
                 stop_notify: Arc::clone(&stop_notify),
+                cancelled: Arc::clone(&cancelled),
+                epoch_in_flight: Arc::clone(&epoch_in_flight),
             },
         );
         if let Some(v) = self.vms.lock().await.get_mut(&src_vm_id_hex) {
@@ -1688,15 +1806,20 @@ impl FabricDaemon {
         // Spawn 50 ms witness/shadow heartbeat loop over probed direct LAN underlays.
         let hb_daemon = self.clone();
         let hb_name = canonical_name.clone();
+        let hb_mig_id = mig_id.clone();
         let hb_witnesses = lan_witnesses.clone();
         let hb_stop = Arc::clone(&stop_notify);
+        let hb_cancelled = Arc::clone(&cancelled);
         let hb_shadow = shadow_peer.clone();
         tokio::spawn(async move {
             loop {
+                if hb_cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
                 let (ep, tok) = {
                     let guard = hb_daemon.shadow_sessions.lock().await;
                     let Some(st) = guard.get(&hb_name) else { break };
-                    if st.role != "active" || st.degraded_reason.is_some() {
+                    if st.mig_id != hb_mig_id || st.role != "active" || st.degraded_reason.is_some() {
                         break;
                     }
                     (st.committed_epoch, st.fencing_token)
@@ -1746,6 +1869,8 @@ impl FabricDaemon {
                 &src_vm_id_hex,
                 &api_sock,
                 &mig_id,
+                &cancelled,
+                &epoch_in_flight,
                 1,
                 1,
                 true,
@@ -1762,7 +1887,25 @@ impl FabricDaemon {
             )
             .await
         {
+            cancelled.store(true, Ordering::SeqCst);
             stop_notify.notify_waiters();
+            self.shadow_sessions.lock().await.remove(&canonical_name);
+            let _ = call_worker(
+                &api_sock,
+                &CoreVmmWorkerReq::SetShadowLiveActive { active: false },
+            );
+            let req = WitnessVoteReq::RequestDegrade {
+                vm_name: canonical_name.clone(),
+                owner_host_id: self.identity.host_id,
+                reason: format!("epoch-1-failed: {e}"),
+            };
+            if let Ok(enc) = minicbor::to_vec(&req) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.call_peer_entry(&shadow_peer, PeerFrameOp::WitnessLeaseVote, enc),
+                )
+                .await;
+            }
             return Err(e);
         }
 
@@ -1771,15 +1914,22 @@ impl FabricDaemon {
         let loop_vid = src_vm_id_hex.clone();
         let loop_interval = epoch_ms.max(DEFAULT_SHADOW_EPOCH_MS);
         let loop_stop = Arc::clone(&stop_notify);
+        let loop_cancelled = Arc::clone(&cancelled);
+        let loop_in_flight = Arc::clone(&epoch_in_flight);
         tokio::spawn(async move {
             let mut epoch = 2u64;
             let mut fence = 2u64;
             loop {
+                if loop_cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
                 tokio::select! {
                     () = loop_stop.notified() => break,
                     () = loop_daemon.shutdown_notify.notified() => break,
                     () = tokio::time::sleep(Duration::from_millis(loop_interval)) => {
-                        if !loop_daemon.vms.lock().await.contains_key(&loop_vid) {
+                        if loop_cancelled.load(Ordering::SeqCst)
+                            || !loop_daemon.vms.lock().await.contains_key(&loop_vid)
+                        {
                             break;
                         }
                         if let Err(e) = loop_daemon
@@ -1788,6 +1938,8 @@ impl FabricDaemon {
                                 &loop_vid,
                                 &api_sock,
                                 &mig_id,
+                                &loop_cancelled,
+                                &loop_in_flight,
                                 epoch,
                                 fence,
                                 false,
@@ -1804,6 +1956,18 @@ impl FabricDaemon {
                             )
                             .await
                         {
+                            if loop_cancelled.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let still_ours = loop_daemon
+                                .shadow_sessions
+                                .lock()
+                                .await
+                                .get(&loop_name)
+                                .is_some_and(|st| st.mig_id == mig_id);
+                            if !still_ours {
+                                break;
+                            }
                             eprintln!("fabricd: core.vmm shadow epoch {epoch} failed for '{loop_name}': {e}");
                             let mut witness_ack = bmc_pdu_fence;
                             for wn in &lan_witnesses {
@@ -1822,12 +1986,16 @@ impl FabricDaemon {
                                 }
                             }
                             if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
-                                if st.epoch_buffer.try_degrade_to_default(witness_ack, bmc_pdu_fence).is_ok() {
+                                if st.mig_id == mig_id
+                                    && st.epoch_buffer.try_degrade_to_default(witness_ack, bmc_pdu_fence).is_ok()
+                                {
                                     st.degraded_reason = Some(e.to_string());
                                     st.ha_mode = HaMode::DefaultNonLockstep;
                                     let _ = call_worker(&api_sock, &CoreVmmWorkerReq::SetShadowLiveActive { active: false });
                                     break;
                                 }
+                            } else {
+                                break;
                             }
                         }
                         epoch = epoch.saturating_add(1);
@@ -1852,6 +2020,8 @@ impl FabricDaemon {
         vm_id_hex: &str,
         api_sock: &Path,
         mig_id: &str,
+        cancelled: &AtomicBool,
+        epoch_in_flight: &AsyncMutex<()>,
         epoch: u64,
         fencing_token: u64,
         full_ram: bool,
@@ -1866,6 +2036,10 @@ impl FabricDaemon {
         t_max_shadow_ms: u64,
         rtt_us: u64,
     ) -> FabricResult<()> {
+        let _in_flight = epoch_in_flight.lock().await;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(FabricError::InvalidState("shadow session cancelled".into()));
+        }
         let t0 = Instant::now();
         let snap_dir = self
             .config
@@ -1951,6 +2125,9 @@ impl FabricDaemon {
 
         let mut ram_rem = ram_pages;
         while ram_rem.len() > CORE_VMM_PAGES_PER_BATCH {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(FabricError::InvalidState("shadow session cancelled".into()));
+            }
             let batch: Vec<RamPageEntry> = ram_rem.drain(..CORE_VMM_PAGES_PER_BATCH).collect();
             let frame = CoreVmmShadowEpochPushReq {
                 vm_name: vm_name.to_string(),
@@ -1979,6 +2156,9 @@ impl FabricDaemon {
         }
         let mut disk_rem = disk_blocks;
         while disk_rem.len() > 4 {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(FabricError::InvalidState("shadow session cancelled".into()));
+            }
             let batch: Vec<DiskBlockEntry> = disk_rem.drain(..4).collect();
             let frame = CoreVmmShadowEpochPushReq {
                 vm_name: vm_name.to_string(),
@@ -2006,6 +2186,9 @@ impl FabricDaemon {
             .await?;
         }
 
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(FabricError::InvalidState("shadow session cancelled".into()));
+        }
         let final_frame = CoreVmmShadowEpochPushReq {
             vm_name: vm_name.to_string(),
             mig_id: mig_id.to_string(),
@@ -2435,3 +2618,63 @@ impl AsyncWrite for BridgeEthStream {
 
 #[allow(dead_code)]
 fn _assert_profile_used(_p: CoreVmmHostProfile) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, Write};
+
+    #[tokio::test]
+    async fn migration_guard_blocks_overlap_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FabricDaemon::start(crate::daemon::DaemonConfig {
+            state_dir: dir.path().to_path_buf(),
+            node_name: "mig-guard-node".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: dir.path().join("mig.sock"),
+            bootstrap_peers: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        assert!(!daemon.is_vm_migrating("default"));
+        {
+            let _g = daemon.begin_vm_migration_guard("default").unwrap();
+            assert!(daemon.is_vm_migrating("default"));
+            assert!(daemon.begin_vm_migration_guard("default").is_err());
+        }
+        assert!(!daemon.is_vm_migrating("default"));
+        let _g2 = daemon.begin_vm_migration_guard("default").unwrap();
+        assert!(daemon.is_vm_migrating("default"));
+        drop(_g2);
+        daemon.shutdown();
+    }
+
+    #[test]
+    fn read_nonzero_raw_ram_pages_skips_zero_chunks_across_4mib_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.raw");
+        let mut f = fs::File::create(&path).unwrap();
+        // Page 1 (offset 4096) non-zero in first 4 MiB chunk.
+        let mut p1 = vec![0u8; RAM_PAGE_BYTES];
+        p1[0] = 0xab;
+        f.seek(SeekFrom::Start(RAM_PAGE_BYTES as u64)).unwrap();
+        f.write_all(&p1).unwrap();
+        // Second 4 MiB chunk entirely zero (sparse hole).
+        // Page at 8 MiB + 8192 (page_index 2050) non-zero in third 4 MiB chunk.
+        let off3 = (8 * 1024 * 1024 + 2 * RAM_PAGE_BYTES) as u64;
+        let mut p3 = vec![0u8; RAM_PAGE_BYTES];
+        p3[RAM_PAGE_BYTES - 1] = 0xcd;
+        f.seek(SeekFrom::Start(off3)).unwrap();
+        f.write_all(&p3).unwrap();
+        f.set_len(12 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let pages = read_nonzero_raw_ram_pages(&path).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].page_index, 1);
+        assert_eq!(pages[0].data[0], 0xab);
+        assert_eq!(pages[1].page_index, 2050);
+        assert_eq!(pages[1].data[RAM_PAGE_BYTES - 1], 0xcd);
+    }
+}

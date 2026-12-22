@@ -44,6 +44,30 @@ pub enum HvfVcpuExitEvent {
     Unknown(u32),
 }
 
+/// Merge aligned byte offsets of length `step` into sorted, disjoint `(start, len)` runs.
+pub fn coalesce_aligned_runs(offsets: &[usize], step: usize) -> Vec<(usize, usize)> {
+    if offsets.is_empty() || step == 0 {
+        return Vec::new();
+    }
+    let mut aligned: Vec<usize> = offsets.iter().map(|&o| (o / step) * step).collect();
+    aligned.sort_unstable();
+    aligned.dedup();
+    let mut runs = Vec::new();
+    let mut start = aligned[0];
+    let mut end = start + step;
+    for off in aligned.into_iter().skip(1) {
+        if off <= end {
+            end = end.max(off + step);
+        } else {
+            runs.push((start, end - start));
+            start = off;
+            end = off + step;
+        }
+    }
+    runs.push((start, end - start));
+    runs
+}
+
 /// Probe `Hypervisor.framework` host profile (`CTR_EL0`, `DCZID_EL0`, `CNTFRQ_EL0`, `ID_AA64*`).
 pub fn probe_hvf_host_profile() -> Result<CoreVmmHostProfile, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -486,56 +510,67 @@ mod darwin {
             self.meta.lock().map(|m| m.dirty_logging).unwrap_or(false)
         }
 
-        pub fn enable_dirty_log(&self) -> Result<(), String> {
-            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
-            meta.dirty_logging = true;
-            meta.dirty_4k_bitmap.fill(false);
+        fn apply_prot_runs(&self, meta: &mut RamMeta, flags: u64) {
             let step = self.ipa_granule_bytes as usize;
             let mut off = 0usize;
+            let mut run_start: Option<usize> = None;
             while off < self.ram_len {
                 let any_evicted = (off / 4096..((off + step) / 4096))
                     .any(|i| meta.subpage_prot[i] == 0);
                 if !any_evicted {
+                    if run_start.is_none() {
+                        run_start = Some(off);
+                    }
+                } else if let Some(rs) = run_start.take() {
+                    let rlen = off - rs;
                     // SAFETY: Aligned to `ipa_granule_bytes` within mapped guest RAM.
                     let rc = unsafe {
-                        hv_vm_protect(
-                            self.ram_base_gpa + off as u64,
-                            step,
-                            HV_MEMORY_READ | HV_MEMORY_EXEC,
-                        )
+                        hv_vm_protect(self.ram_base_gpa + rs as u64, rlen, flags)
                     };
                     if rc == HV_SUCCESS {
-                        for i in off / 4096..((off + step) / 4096) {
-                            meta.subpage_prot[i] = (HV_MEMORY_READ | HV_MEMORY_EXEC) as u8;
+                        for i in rs / 4096..((rs + rlen) / 4096) {
+                            meta.subpage_prot[i] = flags as u8;
                         }
+                    } else {
+                        eprintln!(
+                            "core.vmm hvf hv_vm_protect(0x{:x}, len=0x{rlen:x}, flags=0x{flags:x}) failed: 0x{rc:08x}",
+                            self.ram_base_gpa + rs as u64
+                        );
                     }
                 }
                 off += step;
             }
+            if let Some(rs) = run_start {
+                let rlen = self.ram_len - rs;
+                // SAFETY: Aligned to `ipa_granule_bytes` within mapped guest RAM.
+                let rc = unsafe {
+                    hv_vm_protect(self.ram_base_gpa + rs as u64, rlen, flags)
+                };
+                if rc == HV_SUCCESS {
+                    for i in rs / 4096..((rs + rlen) / 4096) {
+                        meta.subpage_prot[i] = flags as u8;
+                    }
+                } else {
+                    eprintln!(
+                        "core.vmm hvf hv_vm_protect(0x{:x}, len=0x{rlen:x}, flags=0x{flags:x}) failed: 0x{rc:08x}",
+                        self.ram_base_gpa + rs as u64
+                    );
+                }
+            }
+        }
+
+        pub fn enable_dirty_log(&self) -> Result<(), String> {
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            meta.dirty_logging = true;
+            meta.dirty_4k_bitmap.fill(false);
+            self.apply_prot_runs(&mut meta, HV_MEMORY_READ | HV_MEMORY_EXEC);
             Ok(())
         }
 
         pub fn disable_dirty_log(&self) -> Result<(), String> {
             let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
             meta.dirty_logging = false;
-            let step = self.ipa_granule_bytes as usize;
-            let mut off = 0usize;
-            while off < self.ram_len {
-                let any_evicted = (off / 4096..((off + step) / 4096))
-                    .any(|i| meta.subpage_prot[i] == 0);
-                if !any_evicted {
-                    // SAFETY: Aligned to `ipa_granule_bytes` within mapped guest RAM.
-                    let rc = unsafe {
-                        hv_vm_protect(self.ram_base_gpa + off as u64, step, HV_MEMORY_RWX)
-                    };
-                    if rc == HV_SUCCESS {
-                        for i in off / 4096..((off + step) / 4096) {
-                            meta.subpage_prot[i] = HV_MEMORY_RWX as u8;
-                        }
-                    }
-                }
-                off += step;
-            }
+            self.apply_prot_runs(&mut meta, HV_MEMORY_RWX);
             Ok(())
         }
 
@@ -570,6 +605,7 @@ mod darwin {
                 }
             }
             if meta.dirty_logging {
+                let mut rearm_offsets = Vec::new();
                 for gpa in &out {
                     let off = (gpa - self.ram_base_gpa) as usize;
                     let aligned_off = (off / step) * step;
@@ -577,19 +613,27 @@ mod darwin {
                     let p1 = (aligned_off + step) / 4096;
                     let any_evicted = (p0..p1).any(|i| meta.subpage_prot[i] == 0);
                     if !any_evicted {
-                        // SAFETY: Re-arms write protection for next dirty round on aligned granule.
-                        let rc = unsafe {
-                            hv_vm_protect(
-                                self.ram_base_gpa + aligned_off as u64,
-                                step,
-                                HV_MEMORY_READ | HV_MEMORY_EXEC,
-                            )
-                        };
-                        if rc == HV_SUCCESS {
-                            for i in p0..p1 {
-                                meta.subpage_prot[i] = (HV_MEMORY_READ | HV_MEMORY_EXEC) as u8;
-                            }
+                        rearm_offsets.push(aligned_off);
+                    }
+                }
+                for (rs, rlen) in coalesce_aligned_runs(&rearm_offsets, step) {
+                    // SAFETY: Re-arms write protection for next dirty round on contiguous aligned span.
+                    let rc = unsafe {
+                        hv_vm_protect(
+                            self.ram_base_gpa + rs as u64,
+                            rlen,
+                            HV_MEMORY_READ | HV_MEMORY_EXEC,
+                        )
+                    };
+                    if rc == HV_SUCCESS {
+                        for i in rs / 4096..((rs + rlen) / 4096) {
+                            meta.subpage_prot[i] = (HV_MEMORY_READ | HV_MEMORY_EXEC) as u8;
                         }
+                    } else {
+                        eprintln!(
+                            "core.vmm hvf take_dirty rearm hv_vm_protect(0x{:x}, len=0x{rlen:x}) failed: 0x{rc:08x}",
+                            self.ram_base_gpa + rs as u64
+                        );
                     }
                 }
             }
@@ -1140,3 +1184,23 @@ mod darwin {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use darwin::{HvfArm64Vcpu, HvfArm64Vm};
+
+#[cfg(test)]
+mod tests {
+    use super::coalesce_aligned_runs;
+
+    #[test]
+    fn coalesce_aligned_runs_merges_adjacent_and_dedups() {
+        assert!(coalesce_aligned_runs(&[], 4096).is_empty());
+        assert!(coalesce_aligned_runs(&[0, 4096], 0).is_empty());
+
+        let runs = coalesce_aligned_runs(
+            &[16384, 0, 4096, 4096, 8192, 32768, 36864, 41000],
+            4096,
+        );
+        assert_eq!(runs, vec![(0, 12288), (16384, 4096), (32768, 12288)]);
+
+        let runs_16k = coalesce_aligned_runs(&[0x100, 0x3fff, 0x4000, 0xc000], 16_384);
+        assert_eq!(runs_16k, vec![(0, 32_768), (49_152, 16_384)]);
+    }
+}

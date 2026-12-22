@@ -1202,6 +1202,19 @@ pub(crate) struct PersistentVmRecord {
     pub(crate) enable_gpu: bool,
 }
 
+pub(crate) struct MigratingVmGuard {
+    set: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    vm_name: String,
+}
+
+impl Drop for MigratingVmGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.set.lock() {
+            set.remove(&self.vm_name);
+        }
+    }
+}
+
 pub(crate) enum VmLocation {
     Local(String),
     Remote(Box<RemoteVmRoute>),
@@ -1270,6 +1283,7 @@ pub struct FabricDaemon {
     pub(crate) live_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::LiveMigStaging>>>,
     pub(crate) core_vmm_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m21::CoreVmmMigStaging>>>,
     pub(crate) shadow_sessions: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::ShadowSessionState>>>,
+    pub(crate) migrating_vms: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) auto_shadow_last_attempt: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) witness_leases: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::WitnessLeaseRecord>>>,
     roaming: Arc<RoamingSessionManager>,
@@ -1405,6 +1419,7 @@ impl FabricDaemon {
             live_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
             core_vmm_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
             shadow_sessions: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            migrating_vms: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             auto_shadow_last_attempt: Arc::new(AsyncMutex::new(BTreeMap::new())),
             witness_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             roaming,
@@ -6706,10 +6721,46 @@ impl FabricDaemon {
         self.stop_local_vm_internal(&resolved_id, true).await
     }
 
+    pub(crate) fn begin_vm_migration_guard(&self, vm_name: &str) -> FabricResult<MigratingVmGuard> {
+        let mut set = self
+            .migrating_vms
+            .lock()
+            .map_err(|_| FabricError::InvalidState("migrating_vms lock poisoned".into()))?;
+        if !set.insert(vm_name.to_string()) {
+            return Err(FabricError::InvalidState(format!(
+                "vm '{vm_name}' migration already in progress"
+            )));
+        }
+        Ok(MigratingVmGuard {
+            set: Arc::clone(&self.migrating_vms),
+            vm_name: vm_name.to_string(),
+        })
+    }
+
+    pub(crate) fn is_vm_migrating(&self, vm_name: &str) -> bool {
+        self.migrating_vms
+            .lock()
+            .is_ok_and(|set| set.contains(vm_name))
+    }
+
+    pub(crate) async fn stop_local_vm_after_migration(&self, vm_id_hex: &str) -> FabricResult<()> {
+        self.stop_local_vm_internal_mode(vm_id_hex, false, false).await
+    }
+
     pub(crate) async fn stop_local_vm_internal(
         &self,
         vm_id_hex: &str,
         forget_persistent: bool,
+    ) -> FabricResult<()> {
+        self.stop_local_vm_internal_mode(vm_id_hex, forget_persistent, true)
+            .await
+    }
+
+    async fn stop_local_vm_internal_mode(
+        &self,
+        vm_id_hex: &str,
+        forget_persistent: bool,
+        graceful_guest_and_sync: bool,
     ) -> FabricResult<()> {
         let vm = self
             .vms
@@ -6742,7 +6793,7 @@ impl FabricDaemon {
             let _ = fs::remove_file(fsock);
         }
         #[cfg(unix)]
-        if vm.interactive {
+        if graceful_guest_and_sync && vm.interactive {
             if let Some(ref sock) = vm.vsock_socket {
                 if let Ok(Ok(mut s)) = tokio::time::timeout(
                     Duration::from_secs(1),
@@ -6785,7 +6836,7 @@ impl FabricDaemon {
         if let Some(ref eph) = vm.ephemeral_rootfs {
             let _ = fs::remove_file(eph);
         }
-        if vm.info.persistent == Some(true) {
+        if graceful_guest_and_sync && vm.info.persistent == Some(true) {
             if let Some(ref vm_name) = vm.info.vm_name {
                 let _ = self.sync_durable_disk_once(vm_name).await;
             }
