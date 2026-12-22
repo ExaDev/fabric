@@ -24,7 +24,11 @@ use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
 use minicbor::{Decode, Encode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixListener};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+#[cfg(unix)]
+use crate::daemon_m16::TcpStreamOrUnix;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::daemon::{
@@ -32,7 +36,7 @@ use crate::daemon::{
     RemoteVmRoute, TrackedDaemonVm, compute_local_ws_hash, hex_encode, read_framed_bytes,
     sign_peer_frame, verify_peer_frame, write_framed_bytes,
 };
-use crate::daemon_m16::{ClusterLeaseSyncPayload, TcpStreamOrUnix};
+use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::failover::ClusterVmLease;
 use crate::multipath::{UnderlayTier, VipMovedRecord, derive_vm_vip};
 use crate::shadow_live::{
@@ -47,8 +51,8 @@ pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
 const RAM_PAGES_PER_BATCH: usize = 256;
 const RESUMABLE_HOST_BUF_MAX_BYTES: usize = 512 * 1024;
-const SHADOW_SILENT_DETECT_MS: u64 = 350;
-const WITNESS_STALE_PRIMARY_MS: u64 = 250;
+const SHADOW_SILENT_DETECT_MS: u64 = 600;
+const WITNESS_STALE_PRIMARY_MS: u64 = 450;
 const SHADOW_T_MAX_MS: u64 = 800;
 
 static M20_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -267,7 +271,10 @@ pub(crate) struct LiveMigStaging {
     pub net_taps: Vec<(String, String)>,
     pub vsock_socket: PathBuf,
     pub fleet_socket: PathBuf,
+    #[cfg(unix)]
     pub fleet_listener: Option<UnixListener>,
+    #[cfg(not(unix))]
+    pub fleet_listener: Option<()>,
     pub serial_log: PathBuf,
 }
 
@@ -816,7 +823,7 @@ impl FabricDaemon {
             (fp, Some(fl))
         };
         #[cfg(not(unix))]
-        let (fleet_socket, fleet_listener): (PathBuf, Option<UnixListener>) =
+        let (fleet_socket, fleet_listener): (PathBuf, Option<()>) =
             (PathBuf::new(), None);
 
         let disk_path = if req.disk_size > 0 {
@@ -1475,7 +1482,7 @@ impl FabricDaemon {
         })
     }
 
-    async fn handle_witness_lease_vote(&self, req: WitnessVoteReq) -> WitnessVoteResp {
+    pub(crate) async fn handle_witness_lease_vote(&self, req: WitnessVoteReq) -> WitnessVoteResp {
         let now_ms = BootTime::now().as_millis();
         match req {
             WitnessVoteReq::Heartbeat {
@@ -1557,15 +1564,50 @@ impl FabricDaemon {
                     reason: format!("fenced-old-primary (silence={silence_ms}ms)"),
                 }
             }
-            WitnessVoteReq::RequestDegrade { vm_name, .. } => {
-                let mut leases = self.witness_leases.lock().await;
-                leases.remove(&vm_name);
-                drop(leases);
+            WitnessVoteReq::RequestDegrade {
+                vm_name,
+                owner_host_id,
+                ..
+            } => {
+                let owner_matches = {
+                    let mut leases = self.witness_leases.lock().await;
+                    let matches = match leases.get(&vm_name) {
+                        Some(entry) => {
+                            owner_host_id == HostId([0; 32]) || entry.owner_host_id == owner_host_id
+                        }
+                        None => true,
+                    };
+                    if matches {
+                        leases.remove(&vm_name);
+                    }
+                    matches
+                };
+                if !owner_matches {
+                    return WitnessVoteResp {
+                        granted: false,
+                        fencing_token: 0,
+                        reason: "degrade ignored: requester is not current witness owner".into(),
+                    };
+                }
+                let requester_node = if owner_host_id == self.identity.host_id {
+                    Some(self.identity.node_name.clone())
+                } else {
+                    self.peers
+                        .lock()
+                        .await
+                        .values()
+                        .find(|p| p.meta.host_id == owner_host_id)
+                        .map(|p| p.meta.node_name.clone())
+                };
                 let removed = {
                     let mut sessions = self.shadow_sessions.lock().await;
-                    let should_remove = sessions
-                        .get(&vm_name)
-                        .is_some_and(|st| st.role == "shadow" && !st.promoted);
+                    let should_remove = sessions.get(&vm_name).is_some_and(|st| {
+                        st.role == "shadow"
+                            && !st.promoted
+                            && (st.primary_node.is_empty()
+                                || owner_host_id == HostId([0; 32])
+                                || requester_node.as_deref() == Some(st.primary_node.as_str()))
+                    });
                     if should_remove {
                         sessions.remove(&vm_name)
                     } else {
@@ -1576,13 +1618,7 @@ impl FabricDaemon {
                     st.cancelled.store(true, Ordering::SeqCst);
                     st.stop_notify.notify_waiters();
                     if let Some(cst) = self.core_vmm_mig_staging.lock().await.remove(&st.mig_id) {
-                        let _ = self.core_vmm_driver.stop(&cst.dst_vm_id_hex).await;
-                        let _ = fs::remove_file(&cst.api_socket);
-                        let _ = fs::remove_file(&cst.vsock_socket);
-                        let _ = fs::remove_file(&cst.net_socket);
-                        if let Some(ref fsock) = cst.fleet_socket {
-                            let _ = fs::remove_file(fsock);
-                        }
+                        self.cleanup_core_vmm_staging_entry(cst).await;
                     }
                     if let Some(lst) = self.live_mig_staging.lock().await.remove(&st.mig_id) {
                         let _ = self.ch_driver.quiesce(lst.dst_vm_id).await;
@@ -1692,13 +1728,7 @@ impl FabricDaemon {
                 st.cancelled.store(true, Ordering::SeqCst);
                 st.stop_notify.notify_waiters();
                 if let Some(cst) = self.core_vmm_mig_staging.lock().await.remove(&st.mig_id) {
-                    let _ = self.core_vmm_driver.stop(&cst.dst_vm_id_hex).await;
-                    let _ = fs::remove_file(&cst.api_socket);
-                    let _ = fs::remove_file(&cst.vsock_socket);
-                    let _ = fs::remove_file(&cst.net_socket);
-                    if let Some(ref fsock) = cst.fleet_socket {
-                        let _ = fs::remove_file(fsock);
-                    }
+                    self.cleanup_core_vmm_staging_entry(cst).await;
                 }
                 if let Some(lst) = self.live_mig_staging.lock().await.remove(&st.mig_id) {
                     let _ = self.ch_driver.quiesce(lst.dst_vm_id).await;

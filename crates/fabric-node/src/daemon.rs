@@ -1333,6 +1333,19 @@ impl FabricDaemon {
             .map_err(|e| FabricError::Transport(format!("create exec-work dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("roaming"))
             .map_err(|e| FabricError::Transport(format!("create roaming dir: {e}")))?;
+        let core_vmm_root = config.state_dir.join("core-vmm");
+        if core_vmm_root.is_dir() {
+            if let Ok(entries) = fs::read_dir(&core_vmm_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
 
         let identity = load_or_create_host_identity(&config.state_dir, &config.node_name)?;
         let cas = Arc::new(LocalCasStore::open(
@@ -2241,21 +2254,24 @@ impl FabricDaemon {
                 }
             };
             let req_id = env.request_id;
-            if env.op == PeerFrameOp::VmShellRemote {
-                let _ = self.serve_remote_vm_shell_upgrade(stream, env).await;
-                return Ok(());
-            }
-            if env.op == PeerFrameOp::PeerTcpTunnel {
-                let _ = self.serve_remote_tcp_tunnel_upgrade(stream, env).await;
-                return Ok(());
-            }
-            if env.op == PeerFrameOp::VmTcpProxy {
-                let _ = self.serve_remote_vm_tcp_proxy_upgrade(stream, env).await;
-                return Ok(());
-            }
-            if env.op == PeerFrameOp::CoreVmmNetBridge {
-                let _ = self.serve_remote_core_vmm_net_bridge(stream, env).await;
-                return Ok(());
+            #[cfg(unix)]
+            {
+                if env.op == PeerFrameOp::VmShellRemote {
+                    let _ = self.serve_remote_vm_shell_upgrade(stream, env).await;
+                    return Ok(());
+                }
+                if env.op == PeerFrameOp::PeerTcpTunnel {
+                    let _ = self.serve_remote_tcp_tunnel_upgrade(stream, env).await;
+                    return Ok(());
+                }
+                if env.op == PeerFrameOp::VmTcpProxy {
+                    let _ = self.serve_remote_vm_tcp_proxy_upgrade(stream, env).await;
+                    return Ok(());
+                }
+                if env.op == PeerFrameOp::CoreVmmNetBridge {
+                    let _ = self.serve_remote_core_vmm_net_bridge(stream, env).await;
+                    return Ok(());
+                }
             }
             let resp_env = match self.handle_peer_envelope(env).await {
                 Ok((op, payload)) => sign_peer_frame(&self.identity, req_id, op, payload),
@@ -3690,6 +3706,8 @@ impl FabricDaemon {
                     }
                 }
             };
+            #[cfg(not(unix))]
+            let (fleet_path, fleet_listener): (Option<PathBuf>, Option<()>) = (None, None);
             let disk_images = attached_disk
                 .iter()
                 .map(|p| (p.clone(), false))
@@ -3744,6 +3762,8 @@ impl FabricDaemon {
             } else {
                 "Running (VZ-Interactive)".to_string()
             };
+            #[cfg(not(unix))]
+            let _ = fleet_listener;
             (
                 id,
                 id_hex,
@@ -3754,7 +3774,10 @@ impl FabricDaemon {
                 Some(Arc::new(handle)),
                 (!unmodified).then_some(vsock_path),
                 fleet_path,
+                #[cfg(unix)]
                 fleet_listener,
+                #[cfg(not(unix))]
+                None::<()>,
                 ws_dir,
                 attached_disk,
                 eph_disk,
@@ -3828,6 +3851,8 @@ impl FabricDaemon {
                     }
                 }
             };
+            #[cfg(not(unix))]
+            let (fleet_path, fleet_listener): (Option<PathBuf>, Option<()>) = (None, None);
             let disks = attached_disk
                 .iter()
                 .map(|p| (p.clone(), false))
@@ -3862,6 +3887,8 @@ impl FabricDaemon {
             } else {
                 "Running (KVM-Interactive)".to_string()
             };
+            #[cfg(not(unix))]
+            let _ = fleet_listener;
             (
                 id,
                 id_hex,
@@ -3872,7 +3899,10 @@ impl FabricDaemon {
                 None,
                 (!unmodified).then_some(vsock_path),
                 fleet_path,
+                #[cfg(unix)]
                 fleet_listener,
+                #[cfg(not(unix))]
+                None::<()>,
                 ws_dir,
                 attached_disk,
                 eph_disk,
@@ -6869,7 +6899,7 @@ impl FabricDaemon {
             .await
     }
 
-    async fn stop_local_vm_internal_mode(
+    pub(crate) async fn stop_local_vm_internal_mode(
         &self,
         vm_id_hex: &str,
         forget_persistent: bool,
@@ -6936,6 +6966,7 @@ impl FabricDaemon {
             if let Some(ref vs) = vm.vsock_socket {
                 let _ = fs::remove_file(vs);
             }
+            self.remove_core_vmm_slot_dir(vm_id_hex);
             Ok(())
         } else if let Some(vz) = vm.live_vz {
             let _ = tokio::task::spawn_blocking(move || vz.stop()).await;

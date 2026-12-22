@@ -1,8 +1,10 @@
 //! Tier B `core.vmm` `ExecutionRuntime` and `fabric-vmm-worker` process manager.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::net::Ipv6Addr;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,6 +28,7 @@ use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorker
 pub const CORE_VMM_RUNTIME_ID: &str = RuntimeId::CORE_VMM;
 
 /// Send one framed `minicbor` request to a running `fabric-vmm-worker` Unix socket.
+#[cfg(unix)]
 pub fn call_worker(sock: &Path, req: &CoreVmmWorkerReq) -> FabricResult<CoreVmmWorkerResp> {
     let mut s = UnixStream::connect(sock)
         .map_err(|e| FabricError::Transport(format!("connect worker {}: {e}", sock.display())))?;
@@ -49,6 +52,13 @@ pub fn call_worker(sock: &Path, req: &CoreVmmWorkerReq) -> FabricResult<CoreVmmW
         .map_err(|e| FabricError::Transport(format!("read worker body: {e}")))?;
     minicbor::decode(&buf)
         .map_err(|e| FabricError::InvalidState(format!("decode worker resp: {e}")))
+}
+
+#[cfg(not(unix))]
+pub fn call_worker(_sock: &Path, _req: &CoreVmmWorkerReq) -> FabricResult<CoreVmmWorkerResp> {
+    Err(FabricError::Unsupported(
+        "core.vmm worker requires a Unix host".into(),
+    ))
 }
 
 /// Process manager spawning one unprivileged `fabric-vmm-worker` per VM (`M21-1`).
@@ -164,10 +174,18 @@ impl CoreVmmDriver {
                 api_socket.display()
             )));
         }
-        self.children
+        if let Some((mut old_child, old_sock)) = self
+            .children
             .lock()
             .await
-            .insert(vm_id.to_string(), (child, api_socket.to_path_buf()));
+            .insert(vm_id.to_string(), (child, api_socket.to_path_buf()))
+        {
+            let _ = old_child.kill();
+            let _ = old_child.wait();
+            if old_sock != api_socket {
+                let _ = std::fs::remove_file(&old_sock);
+            }
+        }
         Ok(())
     }
 
