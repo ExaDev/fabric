@@ -97,10 +97,10 @@ mod linux {
     const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
 
     // _IOWR(0xAA, nr, struct)
-    const UFFDIO_API: libc::c_ulong = 0xc018_aa3f;
-    const UFFDIO_REGISTER: libc::c_ulong = 0xc020_aa00;
-    const UFFDIO_UNREGISTER: libc::c_ulong = 0x8010_aa01;
-    const UFFDIO_COPY: libc::c_ulong = 0xc028_aa03;
+    const UFFDIO_API: libc::Ioctl = 0xc018_aa3f_u32 as libc::Ioctl;
+    const UFFDIO_REGISTER: libc::Ioctl = 0xc020_aa00_u32 as libc::Ioctl;
+    const UFFDIO_UNREGISTER: libc::Ioctl = 0x8010_aa01_u32 as libc::Ioctl;
+    const UFFDIO_COPY: libc::Ioctl = 0xc028_aa03_u32 as libc::Ioctl;
 
     #[repr(C)]
     struct UffdioApi {

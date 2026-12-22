@@ -169,6 +169,7 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
             persistent: Some(false),
             unmodified: Some(false),
             enable_gpu: Some(false),
+            runtime_id: None,
         },
     )
     .await

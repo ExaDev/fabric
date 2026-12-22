@@ -608,8 +608,12 @@ impl VirtioDeviceBackend for VirtioRngDevice {
 // virtio-net (`device_id = 1`, bridged via optional Unix stream socket)
 // ============================================================================
 
+const NET_GW_MAC: [u8; 6] = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0xfe];
+const NET_GW_IP: [u8; 4] = [10, 200, 0, 1];
+
 pub struct VirtioNetDevice {
     mac: [u8; 6],
+    listener: Option<UnixListener>,
     sock: Option<UnixStream>,
     rx_queue: VecDeque<Vec<u8>>,
     rx_rem: Vec<u8>,
@@ -617,27 +621,78 @@ pub struct VirtioNetDevice {
 
 impl VirtioNetDevice {
     pub fn new(mac: [u8; 6], net_sock_path: Option<&Path>) -> Self {
-        let sock = net_sock_path
-            .and_then(|p| UnixStream::connect(p).ok())
-            .inspect(|s| {
-                let _ = s.set_nonblocking(true);
-            });
+        let listener = net_sock_path.and_then(|p| {
+            let _ = fs::remove_file(p);
+            let l = UnixListener::bind(p).ok()?;
+            let _ = l.set_nonblocking(true);
+            Some(l)
+        });
         Self {
             mac,
-            sock,
+            listener,
+            sock: None,
             rx_queue: VecDeque::new(),
             rx_rem: Vec::new(),
         }
     }
 
+    pub fn maybe_build_arp_reply(eth: &[u8]) -> Option<Vec<u8>> {
+        if eth.len() < 42 {
+            return None;
+        }
+        if eth[12..14] != [0x08, 0x06] {
+            return None;
+        }
+        if eth[14..20] != [0x00, 0x01, 0x08, 0x00, 0x06, 0x04] {
+            return None;
+        }
+        if eth[20..22] != [0x00, 0x01] || eth[38..42] != NET_GW_IP {
+            return None;
+        }
+        let sender_mac = &eth[22..28];
+        let sender_ip = &eth[28..32];
+        let mut reply = vec![0u8; 42];
+        reply[0..6].copy_from_slice(sender_mac);
+        reply[6..12].copy_from_slice(&NET_GW_MAC);
+        reply[12..14].copy_from_slice(&[0x08, 0x06]);
+        reply[14..20].copy_from_slice(&[0x00, 0x01, 0x08, 0x00, 0x06, 0x04]);
+        reply[20..22].copy_from_slice(&[0x00, 0x02]); // ARP reply
+        reply[22..28].copy_from_slice(&NET_GW_MAC);
+        reply[28..32].copy_from_slice(&NET_GW_IP);
+        reply[32..38].copy_from_slice(sender_mac);
+        reply[38..42].copy_from_slice(sender_ip);
+        Some(reply)
+    }
+
     fn drain_host_rx(&mut self) {
-        let Some(ref mut s) = self.sock else { return };
-        let mut tmp = [0u8; 4096];
-        loop {
-            match s.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => self.rx_rem.extend_from_slice(&tmp[..n]),
+        if let Some(ref listener) = self.listener {
+            while let Ok((s, _)) = listener.accept() {
+                let _ = s.set_nonblocking(true);
+                self.sock = Some(s);
+                self.rx_rem.clear();
             }
+        }
+        let mut drop_sock = false;
+        if let Some(ref mut s) = self.sock {
+            let mut tmp = [0u8; 4096];
+            loop {
+                match s.read(&mut tmp) {
+                    Ok(0) => {
+                        drop_sock = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        drop_sock = true;
+                        break;
+                    }
+                    Ok(n) => self.rx_rem.extend_from_slice(&tmp[..n]),
+                }
+            }
+        }
+        if drop_sock {
+            self.sock = None;
+            self.rx_rem.clear();
         }
         while self.rx_rem.len() >= 4 {
             let len = u32::from_le_bytes([
@@ -696,16 +751,32 @@ impl VirtioDeviceBackend for VirtioNetDevice {
                 if let Ok(raw) = read_chain_readable(mem, &chain) {
                     if raw.len() > 12 {
                         let eth = &raw[12..];
+                        if let Some(arp_reply) = Self::maybe_build_arp_reply(eth) {
+                            self.rx_queue.push_back(arp_reply);
+                        }
+                        let mut drop_sock = false;
                         if let Some(ref mut s) = self.sock {
                             let len_b = (eth.len() as u32).to_le_bytes();
-                            let _ = s.write_all(&len_b).and_then(|()| s.write_all(eth));
+                            let mut frame = Vec::with_capacity(4 + eth.len());
+                            frame.extend_from_slice(&len_b);
+                            frame.extend_from_slice(eth);
+                            if let Err(e) = s.write_all(&frame) {
+                                if e.kind() != std::io::ErrorKind::WouldBlock {
+                                    drop_sock = true;
+                                }
+                            }
+                        }
+                        if drop_sock {
+                            self.sock = None;
+                            self.rx_rem.clear();
                         }
                     }
                 }
                 q.push_used(mem, head, 0);
                 used = true;
             }
-            return used;
+            let rx_irq = self.poll_async(queues, mem);
+            return used || rx_irq;
         }
         self.poll_async(queues, mem)
     }
@@ -1057,6 +1128,18 @@ impl VirtioVsockDevice {
                     } else {
                         self.conns.remove(&key);
                     }
+                } else {
+                    self.rx_queue.push_back(VsockPacket {
+                        src_cid: 2,
+                        dst_cid: self.guest_cid,
+                        src_port: pkt.dst_port,
+                        dst_port: pkt.src_port,
+                        op: VSOCK_OP_RST,
+                        flags: 0,
+                        buf_alloc: 0,
+                        fwd_cnt: 0,
+                        payload: Vec::new(),
+                    });
                 }
             }
             VSOCK_OP_CREDIT_REQUEST => {
@@ -1070,6 +1153,18 @@ impl VirtioVsockDevice {
                         flags: 0,
                         buf_alloc: VSOCK_BUF_ALLOC,
                         fwd_cnt: conn.fwd_cnt,
+                        payload: Vec::new(),
+                    });
+                } else {
+                    self.rx_queue.push_back(VsockPacket {
+                        src_cid: 2,
+                        dst_cid: self.guest_cid,
+                        src_port: pkt.dst_port,
+                        dst_port: pkt.src_port,
+                        op: VSOCK_OP_RST,
+                        flags: 0,
+                        buf_alloc: 0,
+                        fwd_cnt: 0,
                         payload: Vec::new(),
                     });
                 }
@@ -1173,7 +1268,6 @@ const FUSE_CREATE: u32 = 35;
 pub struct VirtioFsDevice {
     tag: [u8; 36],
     root: PathBuf,
-    next_ino: u64,
     next_fh: u64,
     ino_to_path: BTreeMap<u64, PathBuf>,
     path_to_ino: BTreeMap<PathBuf, u64>,
@@ -1195,7 +1289,6 @@ impl VirtioFsDevice {
         Self {
             tag,
             root: root_buf,
-            next_ino: 2,
             next_fh: 1,
             ino_to_path,
             path_to_ino,
@@ -1203,11 +1296,52 @@ impl VirtioFsDevice {
         }
     }
 
-    fn safe_child(&self, parent_ino: u64, name: &str) -> Option<PathBuf> {
+    pub fn deterministic_inode_for(&self, path: &Path) -> u64 {
+        if path == self.root {
+            return 1;
+        }
+        let rel = path
+            .strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy();
+        let digest = blake3::hash(rel.as_bytes());
+        let h = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap_or([2; 8]));
+        h.max(2)
+    }
+
+    fn scan_and_register(&mut self, dir: &Path, depth: usize, visited: &mut usize) {
+        if depth > 8 || *visited >= 4096 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            if *visited >= 4096 {
+                return;
+            }
+            *visited += 1;
+            let p = ent.path();
+            self.register_path(p.clone());
+            if ent.file_type().is_ok_and(|t| t.is_dir()) {
+                self.scan_and_register(&p, depth + 1, visited);
+            }
+        }
+    }
+
+    pub fn resolve_inode(&mut self, nodeid: u64) -> Option<PathBuf> {
+        if let Some(p) = self.ino_to_path.get(&nodeid) {
+            return Some(p.clone());
+        }
+        let mut visited = 0usize;
+        let root = self.root.clone();
+        self.scan_and_register(&root, 0, &mut visited);
+        self.ino_to_path.get(&nodeid).cloned()
+    }
+
+    fn safe_child(&mut self, parent_ino: u64, name: &str) -> Option<PathBuf> {
         if name.is_empty() || name.contains('/') || name == ".." || name == "." {
             return None;
         }
-        let parent = self.ino_to_path.get(&parent_ino)?;
+        let parent = self.resolve_inode(parent_ino)?;
         let candidate = parent.join(name);
         if candidate.starts_with(&self.root) {
             Some(candidate)
@@ -1220,8 +1354,7 @@ impl VirtioFsDevice {
         if let Some(&ino) = self.path_to_ino.get(&p) {
             return ino;
         }
-        let ino = self.next_ino;
-        self.next_ino += 1;
+        let ino = self.deterministic_inode_for(&p);
         self.ino_to_path.insert(ino, p.clone());
         self.path_to_ino.insert(p, ino);
         ino
@@ -1250,8 +1383,8 @@ impl VirtioFsDevice {
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(&ino.to_le_bytes()); // nodeid
         out.extend_from_slice(&1u64.to_le_bytes()); // generation
-        out.extend_from_slice(&1u64.to_le_bytes()); // entry_valid
-        out.extend_from_slice(&1u64.to_le_bytes()); // attr_valid
+        out.extend_from_slice(&0u64.to_le_bytes()); // entry_valid = 0 (always revalidate post-migration)
+        out.extend_from_slice(&0u64.to_le_bytes()); // attr_valid = 0
         out.extend_from_slice(&0u32.to_le_bytes()); // entry_valid_nsec
         out.extend_from_slice(&0u32.to_le_bytes()); // attr_valid_nsec
         out.extend_from_slice(&Self::encode_attr(ino, meta));
@@ -1302,13 +1435,13 @@ impl VirtioFsDevice {
                 }
             }
             FUSE_GETATTR => {
-                let Some(path) = self.ino_to_path.get(&nodeid).cloned() else {
+                let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
                 match fs::symlink_metadata(&path) {
                     Ok(meta) => {
                         let mut body = Vec::with_capacity(104);
-                        body.extend_from_slice(&1u64.to_le_bytes()); // attr_valid
+                        body.extend_from_slice(&0u64.to_le_bytes()); // attr_valid = 0
                         body.extend_from_slice(&0u32.to_le_bytes());
                         body.extend_from_slice(&0u32.to_le_bytes());
                         body.extend_from_slice(&Self::encode_attr(nodeid, &meta));
@@ -1318,7 +1451,7 @@ impl VirtioFsDevice {
                 }
             }
             FUSE_SETATTR => {
-                let Some(path) = self.ino_to_path.get(&nodeid).cloned() else {
+                let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
                 if payload.len() >= 24 {
@@ -1334,7 +1467,7 @@ impl VirtioFsDevice {
                 match fs::symlink_metadata(&path) {
                     Ok(meta) => {
                         let mut body = Vec::with_capacity(104);
-                        body.extend_from_slice(&1u64.to_le_bytes());
+                        body.extend_from_slice(&0u64.to_le_bytes()); // attr_valid = 0
                         body.extend_from_slice(&0u32.to_le_bytes());
                         body.extend_from_slice(&0u32.to_le_bytes());
                         body.extend_from_slice(&Self::encode_attr(nodeid, &meta));
@@ -1344,7 +1477,7 @@ impl VirtioFsDevice {
                 }
             }
             FUSE_OPEN | FUSE_OPENDIR => {
-                let Some(path) = self.ino_to_path.get(&nodeid).cloned() else {
+                let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
                 let fh = self.next_fh;
@@ -1432,7 +1565,7 @@ impl VirtioFsDevice {
                 }
                 let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8])) as usize;
                 let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
-                let Some(dir) = self.ino_to_path.get(&nodeid).cloned() else {
+                let Some(dir) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
                 let mut items: Vec<(u64, u32, String)> = vec![(nodeid, 4, ".".into()), (1, 4, "..".into())];

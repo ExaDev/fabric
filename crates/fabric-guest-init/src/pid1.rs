@@ -770,10 +770,12 @@ fn run_vsock_daemon_loop(is_pid1: bool, workspace_mounted: bool, kernel: &str) -
     let _ = listener.set_nonblocking(true);
     loop {
         if shutdown_rx.try_recv().is_ok() {
-            rustix::fs::sync();
-            let _ = rustix::mount::mount_remount("/", rustix::mount::MountFlags::RDONLY, "");
-            rustix::fs::sync();
-            std::thread::sleep(Duration::from_millis(50));
+            if is_pid1 {
+                rustix::fs::sync();
+                let _ = rustix::mount::mount_remount("/", rustix::mount::MountFlags::RDONLY, "");
+                rustix::fs::sync();
+                std::thread::sleep(Duration::from_millis(50));
+            }
             poweroff_if_pid1(is_pid1);
             return Ok(());
         }
@@ -812,6 +814,11 @@ fn run_vsock_daemon_loop(_is_pid1: bool, _workspace_mounted: bool, _kernel: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leasefail_event_returns_zero() {
+        assert_eq!(crate::seams::handle_udhcpc_event("leasefail"), 0);
+    }
 
     #[test]
     fn parse_flags_rootfs_dev() {

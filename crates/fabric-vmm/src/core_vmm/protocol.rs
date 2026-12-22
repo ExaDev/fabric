@@ -87,6 +87,25 @@ pub enum CoreVmmWorkerReq {
     },
     #[n(11)]
     Shutdown,
+    #[n(12)]
+    DumpRamLive {
+        #[n(0)]
+        out_path: String,
+    },
+    #[n(13)]
+    TakeDirtyRamDelta {
+        #[n(0)]
+        out_path: String,
+    },
+    #[n(14)]
+    SnapshotDelta {
+        #[n(0)]
+        out_dir: String,
+        #[n(1)]
+        resume_after: bool,
+        #[n(2)]
+        full_ram: bool,
+    },
 }
 
 /// Control response returned by `fabric-vmm-worker`.
@@ -120,4 +139,11 @@ pub enum CoreVmmWorkerResp {
     },
     #[n(5)]
     Error(#[n(0)] String),
+    #[n(6)]
+    DirtyDeltaDone {
+        #[n(0)]
+        page_count: u64,
+        #[n(1)]
+        bytes: u64,
+    },
 }

@@ -325,6 +325,13 @@ enum VmSubCmd {
     ShadowPromote {
         vm_id: String,
     },
+    /// Exercise Level 0 host-level remote RAM paging roundtrip on a `core.vmm` VM.
+    TestPaging {
+        #[arg(default_value = "default")]
+        vm_id: String,
+        #[arg(long, default_value_t = 67_108_864)]
+        offset_bytes: u64,
+    },
     /// Bridge stdin/stdout over Layer 6 fabric-proxy to a VM TCP port (OpenSSH ProxyCommand).
     ProxyStdio {
         #[arg(default_value = "default")]
@@ -1185,6 +1192,7 @@ async fn dispatch_daemon_or_probe(
                         persistent: Some(persistent),
                         unmodified: Some(unmodified),
                         enable_gpu: Some(virtio_gpu),
+                        runtime_id: runtime,
                     }
                 } else {
                     DaemonControlReq::VmBoot {
@@ -1387,6 +1395,44 @@ async fn dispatch_daemon_or_probe(
                     }
                     DaemonControlResp::Error { message } => Err(message),
                     other => Err(format!("unexpected vm shadow-promote response: {other:?}")),
+                }
+            }
+            VmSubCmd::TestPaging {
+                vm_id,
+                offset_bytes,
+            } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmTestLevel0Paging {
+                        vm_id_hex: vm_id,
+                        offset_bytes,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::VmLevel0Paging {
+                        evicted,
+                        fault_ins,
+                        roundtrip_ok,
+                        detail,
+                    } => {
+                        if json {
+                            Ok(serde_json::json!({
+                                "evicted": evicted,
+                                "fault_ins": fault_ins,
+                                "roundtrip_ok": roundtrip_ok,
+                                "detail": detail,
+                            })
+                            .to_string())
+                        } else {
+                            Ok(format!(
+                                "vm test-paging evicted={evicted} fault_ins={fault_ins} roundtrip_ok={roundtrip_ok} detail={detail}"
+                            ))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm test-paging response: {other:?}")),
                 }
             }
             VmSubCmd::ProxyStdio { vm_id, port } => {

@@ -54,6 +54,7 @@ use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
 use fabric_vmm::LocalSandboxVmmDriver;
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
+use fabric_vmm::core_vmm::driver::CoreVmmDriver;
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -395,6 +396,8 @@ pub enum DaemonControlReq {
         unmodified: Option<bool>,
         #[n(15)]
         enable_gpu: Option<bool>,
+        #[n(16)]
+        runtime_id: Option<String>,
     },
     /// Migrate a running interactive VM's `/workspace` and session to another fleet peer.
     #[n(22)]
@@ -451,6 +454,14 @@ pub enum DaemonControlReq {
     VmShadowPromote {
         #[n(0)]
         vm_name: String,
+    },
+    /// Exercise Level 0 host-level remote RAM paging roundtrip on a `core.vmm` VM (`M21-3`).
+    #[n(29)]
+    VmTestLevel0Paging {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        offset_bytes: u64,
     },
 }
 
@@ -646,6 +657,17 @@ pub enum DaemonControlResp {
     VmSizing(#[n(0)] crate::sizing::ComputedVmSizing),
     #[n(23)]
     VmShadowStatus(#[n(0)] Vec<crate::shadow_live::ShadowLiveStatus>),
+    #[n(24)]
+    VmLevel0Paging {
+        #[n(0)]
+        evicted: u64,
+        #[n(1)]
+        fault_ins: u64,
+        #[n(2)]
+        roundtrip_ok: bool,
+        #[n(3)]
+        detail: String,
+    },
 }
 
 #[repr(u8)]
@@ -750,6 +772,18 @@ pub(crate) enum PeerFrameOp {
     ShadowPromote = 48,
     #[n(49)]
     WitnessLeaseVote = 49,
+    #[n(50)]
+    CoreVmmMigBegin = 50,
+    #[n(51)]
+    CoreVmmMigRamPages = 51,
+    #[n(52)]
+    CoreVmmMigCutover = 52,
+    #[n(53)]
+    CoreVmmShadowEpochPush = 53,
+    #[n(54)]
+    CoreVmmNetBridge = 54,
+    #[n(55)]
+    CoreVmmTestPaging = 55,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -1168,7 +1202,7 @@ pub(crate) struct PersistentVmRecord {
     pub(crate) enable_gpu: bool,
 }
 
-enum VmLocation {
+pub(crate) enum VmLocation {
     Local(String),
     Remote(Box<RemoteVmRoute>),
 }
@@ -1178,6 +1212,9 @@ pub(crate) struct TrackedDaemonVm {
     pub(crate) vm_id: [u8; 16],
     pub(crate) info: DaemonVmInfo,
     pub(crate) live_ch: bool,
+    pub(crate) live_core_vmm_sock: Option<PathBuf>,
+    pub(crate) core_vmm_net_socket: Option<PathBuf>,
+    pub(crate) core_vmm_cmdline: Option<String>,
     /// Present for a live `core.vz` batch guest; carries the outcome once the guest powers off.
     pub(crate) vz_outcome: Option<tokio::sync::watch::Receiver<Option<VzOutcome>>>,
     /// Present for a live interactive `core.vz` guest on macOS.
@@ -1227,9 +1264,11 @@ pub struct FabricDaemon {
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
     pub(crate) ch_driver: Arc<CloudHypervisorDriver>,
+    pub(crate) core_vmm_driver: Arc<CoreVmmDriver>,
     sandbox_driver: Arc<LocalSandboxVmmDriver>,
     pub(crate) vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
     pub(crate) live_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::LiveMigStaging>>>,
+    pub(crate) core_vmm_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m21::CoreVmmMigStaging>>>,
     pub(crate) shadow_sessions: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::ShadowSessionState>>>,
     pub(crate) witness_leases: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::WitnessLeaseRecord>>>,
     roaming: Arc<RoamingSessionManager>,
@@ -1304,6 +1343,7 @@ impl FabricDaemon {
             PathBuf::from("cloud-hypervisor")
         };
         let ch_driver = Arc::new(CloudHypervisorDriver::open(&config.state_dir, ch_bin)?);
+        let core_vmm_driver = Arc::new(CoreVmmDriver::new(CoreVmmDriver::find_worker_binary()));
         let sandbox_driver = Arc::new(LocalSandboxVmmDriver::open(&config.state_dir, 4, 4096)?);
 
         let roaming = Arc::new(RoamingSessionManager::default());
@@ -1347,9 +1387,11 @@ impl FabricDaemon {
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ch_driver,
+            core_vmm_driver,
             sandbox_driver,
             vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             live_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            core_vmm_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
             shadow_sessions: Arc::new(AsyncMutex::new(BTreeMap::new())),
             witness_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             roaming,
@@ -2157,6 +2199,10 @@ impl FabricDaemon {
                 let _ = self.serve_remote_vm_tcp_proxy_upgrade(stream, env).await;
                 return Ok(());
             }
+            if env.op == PeerFrameOp::CoreVmmNetBridge {
+                let _ = self.serve_remote_core_vmm_net_bridge(stream, env).await;
+                return Ok(());
+            }
             let resp_env = match self.handle_peer_envelope(env).await {
                 Ok((op, payload)) => sign_peer_frame(&self.identity, req_id, op, payload),
                 Err(e) => {
@@ -2440,6 +2486,11 @@ impl FabricDaemon {
                     .await
                 {
                     res
+                } else if let Some(res) = self
+                    .handle_m21_peer_op(env.sender_host_id, other, &env.payload)
+                    .await
+                {
+                    res
                 } else {
                     Err(FabricError::Unsupported(format!(
                         "unsupported inbound peer frame op {other:?}"
@@ -2647,6 +2698,7 @@ impl FabricDaemon {
                 persistent,
                 unmodified,
                 enable_gpu,
+                runtime_id,
             } => match self
                 .vm_boot_fleet(
                     target_peer,
@@ -2665,6 +2717,7 @@ impl FabricDaemon {
                     persistent.unwrap_or(false),
                     unmodified.unwrap_or(false),
                     enable_gpu.unwrap_or(false),
+                    runtime_id,
                 )
                 .await
             {
@@ -2744,6 +2797,22 @@ impl FabricDaemon {
                     },
                 }
             }
+            DaemonControlReq::VmTestLevel0Paging {
+                vm_id_hex,
+                offset_bytes,
+            } => match self.vm_test_level0_paging(&vm_id_hex, offset_bytes).await {
+                Ok((evicted, fault_ins, roundtrip_ok, detail)) => {
+                    DaemonControlResp::VmLevel0Paging {
+                        evicted,
+                        fault_ins,
+                        roundtrip_ok,
+                        detail,
+                    }
+                }
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
             DaemonControlReq::VmPing { vm_id_hex } => match self.vm_ping(&vm_id_hex).await {
                 Ok((kernel, arch, workspace_mounted)) => DaemonControlResp::VmPong {
                     vm_id_hex,
@@ -2910,7 +2979,7 @@ impl FabricDaemon {
         let vm_id_hex = hex_encode(&vm_id);
         let info = DaemonVmInfo {
             vm_id_hex: vm_id_hex.clone(),
-            runtime_id: rt,
+            runtime_id: rt.clone(),
             state,
             vcpus: vcpus.max(1),
             memory_bytes: memory_bytes.max(16 * 1024 * 1024),
@@ -2934,6 +3003,9 @@ impl FabricDaemon {
                 vm_id,
                 info: info.clone(),
                 live_ch,
+                live_core_vmm_sock: None,
+                core_vmm_net_socket: None,
+                core_vmm_cmdline: None,
                 vz_outcome,
                 live_vz: None,
                 vsock_socket: None,
@@ -3100,7 +3172,7 @@ impl FabricDaemon {
         Ok(())
     }
 
-    fn prepare_rootfs_disk(
+    pub(crate) fn prepare_rootfs_disk(
         &self,
         vm_id_hex: &str,
         vm_name: Option<&str>,
@@ -3222,30 +3294,37 @@ impl FabricDaemon {
             FabricError::Transport(format!("connect vsock proxy {}: {e}", vsock_sock.display()))
         })?;
         let req = format!("CONNECT {port}\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| FabricError::Transport(format!("write vsock CONNECT: {e}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| FabricError::Transport(format!("flush vsock CONNECT: {e}")))?;
-
-        let mut line = Vec::with_capacity(32);
-        let mut byte = [0u8; 1];
-        loop {
+        let line = tokio::time::timeout(Duration::from_secs(3), async {
             stream
-                .read_exact(&mut byte)
+                .write_all(req.as_bytes())
                 .await
-                .map_err(|e| FabricError::Transport(format!("read vsock handshake: {e}")))?;
-            if byte[0] == b'\n' {
-                break;
+                .map_err(|e| FabricError::Transport(format!("write vsock CONNECT: {e}")))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| FabricError::Transport(format!("flush vsock CONNECT: {e}")))?;
+
+            let mut line = Vec::with_capacity(32);
+            let mut byte = [0u8; 1];
+            loop {
+                stream
+                    .read_exact(&mut byte)
+                    .await
+                    .map_err(|e| FabricError::Transport(format!("read vsock handshake: {e}")))?;
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if line.len() > 256 {
+                    return Err(FabricError::Transport(
+                        "vsock handshake line too long".into(),
+                    ));
+                }
+                line.push(byte[0]);
             }
-            if line.len() > 256 {
-                return Err(FabricError::Transport("vsock handshake line too long".into()));
-            }
-            line.push(byte[0]);
-        }
+            Ok::<Vec<u8>, FabricError>(line)
+        })
+        .await
+        .map_err(|_| FabricError::Transport("vsock CONNECT handshake timed out".into()))??;
         let reply = String::from_utf8_lossy(&line);
         if !reply.starts_with("OK") {
             return Err(FabricError::Transport(format!(
@@ -3333,7 +3412,9 @@ impl FabricDaemon {
         let orig_cmdline = cmdline.clone();
         let mut full_cmdline = cmdline;
         if !full_cmdline.contains("console=") {
-            let console = if cfg!(target_os = "macos") {
+            let console = if rt == RuntimeId::CORE_VMM {
+                "console=ttyAMA0 earlycon=pl011,0x09000000"
+            } else if cfg!(target_os = "macos") {
                 "console=hvc0"
             } else if cfg!(target_arch = "aarch64") {
                 "console=ttyAMA0"
@@ -3390,6 +3471,9 @@ impl FabricDaemon {
             vm_id,
             vm_id_hex,
             live_ch,
+            live_core_vmm_sock,
+            core_vmm_net_socket,
+            core_vmm_cmdline,
             live_vz,
             vsock_sock,
             fleet_sock,
@@ -3398,7 +3482,51 @@ impl FabricDaemon {
             attached_rootfs,
             ephemeral_rootfs,
             state,
-        ) = if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
+        ) = if rt == RuntimeId::CORE_VMM {
+            let (
+                id,
+                id_hex,
+                api_sock,
+                net_sock,
+                vs_sock,
+                fl_path,
+                fl_listener,
+                ws,
+                att_disk,
+                eph_disk,
+                st_label,
+                eff_cmd,
+            ) = self
+                .vm_boot_core_vmm(
+                    kpath,
+                    eff_initrd.clone(),
+                    full_cmdline,
+                    eff_vcpus,
+                    eff_mem,
+                    vm_name.clone(),
+                    rootfs_image.clone(),
+                    persistent,
+                    unmodified,
+                    persistent_ws_dir.clone(),
+                )
+                .await?;
+            (
+                id,
+                id_hex,
+                false,
+                Some(api_sock),
+                Some(net_sock),
+                Some(eff_cmd),
+                None,
+                vs_sock,
+                fl_path,
+                fl_listener,
+                ws,
+                att_disk,
+                eph_disk,
+                st_label,
+            )
+        } else if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
             let id = self
                 .sandbox_driver
                 .claim_warm_vm(eff_vcpus, eff_mem)
@@ -3516,6 +3644,9 @@ impl FabricDaemon {
                 id,
                 id_hex,
                 false,
+                None,
+                None,
+                None,
                 Some(Arc::new(handle)),
                 (!unmodified).then_some(vsock_path),
                 fleet_path,
@@ -3632,6 +3763,9 @@ impl FabricDaemon {
                 id_hex,
                 true,
                 None,
+                None,
+                None,
+                None,
                 (!unmodified).then_some(vsock_path),
                 fleet_path,
                 fleet_listener,
@@ -3660,7 +3794,7 @@ impl FabricDaemon {
             .unwrap_or((None, None));
         let info = DaemonVmInfo {
             vm_id_hex: vm_id_hex.clone(),
-            runtime_id: rt,
+            runtime_id: rt.clone(),
             state,
             vcpus: eff_vcpus,
             memory_bytes: eff_mem,
@@ -3676,7 +3810,7 @@ impl FabricDaemon {
             wg_vip: vm_vip,
             standby_shadow: None,
             durable_disk_root_hex: None,
-            guest_ip: None,
+            guest_ip: (rt == RuntimeId::CORE_VMM && unmodified).then(|| "10.200.0.42".to_string()),
         };
         self.vms.lock().await.insert(
             vm_id_hex.clone(),
@@ -3684,6 +3818,9 @@ impl FabricDaemon {
                 vm_id,
                 info: info.clone(),
                 live_ch,
+                live_core_vmm_sock,
+                core_vmm_net_socket,
+                core_vmm_cmdline,
                 vz_outcome: None,
                 live_vz,
                 vsock_socket: vsock_sock,
@@ -3769,6 +3906,15 @@ impl FabricDaemon {
                 .read_serial_log(vm_id)
                 .await
                 .unwrap_or_default()
+        } else if rt == RuntimeId::CORE_VMM {
+            fs::read_to_string(
+                self.config
+                    .state_dir
+                    .join("core-vmm")
+                    .join(&vm_id_hex)
+                    .join("serial.log"),
+            )
+            .unwrap_or_default()
         } else {
             self.vms
                 .lock()
@@ -3944,6 +4090,7 @@ impl FabricDaemon {
         persistent: bool,
         unmodified: bool,
         enable_gpu: bool,
+        runtime_id: Option<String>,
     ) -> FabricResult<DaemonVmInfo> {
         let target = self
             .select_placement_peer(
@@ -3975,7 +4122,7 @@ impl FabricDaemon {
                     cmdline,
                     vcpus,
                     memory_bytes,
-                    None,
+                    runtime_id,
                     workspace_dir,
                     workspace_id,
                     enable_rosetta,
@@ -3994,7 +4141,7 @@ impl FabricDaemon {
                     cmdline,
                     vcpus,
                     memory_bytes,
-                    runtime_id: None,
+                    runtime_id,
                     workspace_dir,
                     workspace_id,
                     enable_rosetta,
@@ -4025,7 +4172,7 @@ impl FabricDaemon {
         }
     }
 
-    async fn vm_list_fleet(&self) -> Vec<DaemonVmInfo> {
+    pub(crate) async fn vm_list_fleet(&self) -> Vec<DaemonVmInfo> {
         let mut all: Vec<DaemonVmInfo> = self
             .vms
             .lock()
@@ -4076,7 +4223,7 @@ impl FabricDaemon {
         all
     }
 
-    async fn resolve_vm_owner(&self, id_or_name: &str) -> FabricResult<VmLocation> {
+    pub(crate) async fn resolve_vm_owner(&self, id_or_name: &str) -> FabricResult<VmLocation> {
         if let Some(id) = self.resolve_local_vm_id(id_or_name).await {
             return Ok(VmLocation::Local(id));
         }
@@ -4403,7 +4550,7 @@ impl FabricDaemon {
             }
         });
         for &port in ports {
-            if port == 0 || port == 53 {
+            if matches!(port, 0 | 22 | 53) {
                 continue;
             }
             routes.entry(port).or_insert_with(|| GuestLoopbackRoute {
@@ -4825,14 +4972,25 @@ impl FabricDaemon {
             )));
         }
 
-        // Prefer live pre-copy RAM migration on same-arch Linux `core.kvm` pairs (`M20-1`).
+        // Prefer live pre-copy RAM migration on unified ARM64 `core.vmm` pairs (`M21-4`)
+        // or same-arch Linux `core.kvm` pairs (`M20-1`).
         if let (VmLocation::Local(ref local_id), Some(ref peer)) = (&src_loc, &dst_peer) {
-            let src_is_live_ch = self
+            let (src_is_core_vmm, src_is_live_ch) = self
                 .vms
                 .lock()
                 .await
                 .get(local_id)
-                .is_some_and(|v| v.live_ch);
+                .map(|v| (v.live_core_vmm_sock.is_some(), v.live_ch))
+                .unwrap_or((false, false));
+            let dst_has_core_vmm = peer.meta.arch == "aarch64"
+                && peer
+                    .meta
+                    .runtimes
+                    .as_deref()
+                    .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"));
+            if src_is_core_vmm && dst_has_core_vmm {
+                return self.vm_migrate_live_core_vmm(local_id, peer).await;
+            }
             let dst_has_kvm = peer.meta.os == "linux"
                 && peer.meta.arch == std::env::consts::ARCH
                 && peer
@@ -4942,6 +5100,7 @@ impl FabricDaemon {
                 dst_persistent,
                 dst_unmodified,
                 dst_enable_gpu,
+                Some(src_info.runtime_id.clone()),
             )
             .await?;
 
@@ -5672,7 +5831,7 @@ impl FabricDaemon {
                         }
                     });
                     for &port in &local_ports {
-                        if port == 0 || port == 53 {
+                        if matches!(port, 0 | 22 | 53) {
                             continue;
                         }
                         routes.entry(port).or_insert_with(|| GuestLoopbackRoute {
@@ -6532,7 +6691,17 @@ impl FabricDaemon {
                 }
             }
         }
-        let res = if let Some(vz) = vm.live_vz {
+        let res = if let Some(ref api_sock) = vm.live_core_vmm_sock {
+            let _ = self.core_vmm_driver.stop(vm_id_hex).await;
+            let _ = fs::remove_file(api_sock);
+            if let Some(ref ns) = vm.core_vmm_net_socket {
+                let _ = fs::remove_file(ns);
+            }
+            if let Some(ref vs) = vm.vsock_socket {
+                let _ = fs::remove_file(vs);
+            }
+            Ok(())
+        } else if let Some(vz) = vm.live_vz {
             let _ = tokio::task::spawn_blocking(move || vz.stop()).await;
             let _ = self.sandbox_driver.quiesce(vm.vm_id).await;
             Ok(())
@@ -7100,6 +7269,9 @@ mod tests {
                     guest_ip: None,
                 },
                 live_ch: false,
+                live_core_vmm_sock: None,
+                core_vmm_net_socket: None,
+                core_vmm_cmdline: None,
                 vz_outcome: None,
                 live_vz: None,
                 vsock_socket: None,
@@ -7188,6 +7360,9 @@ mod tests {
                         guest_ip: None,
                     },
                     live_ch: false,
+                    live_core_vmm_sock: None,
+                    core_vmm_net_socket: None,
+                    core_vmm_cmdline: None,
                     vz_outcome: None,
                     live_vz: None,
                     vsock_socket: None,

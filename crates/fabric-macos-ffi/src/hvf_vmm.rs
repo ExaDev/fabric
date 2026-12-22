@@ -573,14 +573,24 @@ mod darwin {
                 for gpa in &out {
                     let off = (gpa - self.ram_base_gpa) as usize;
                     let aligned_off = (off / step) * step;
-                    // SAFETY: Re-arms write protection for next dirty round on aligned granule.
-                    let _ = unsafe {
-                        hv_vm_protect(
-                            self.ram_base_gpa + aligned_off as u64,
-                            step,
-                            HV_MEMORY_READ | HV_MEMORY_EXEC,
-                        )
-                    };
+                    let p0 = aligned_off / 4096;
+                    let p1 = (aligned_off + step) / 4096;
+                    let any_evicted = (p0..p1).any(|i| meta.subpage_prot[i] == 0);
+                    if !any_evicted {
+                        // SAFETY: Re-arms write protection for next dirty round on aligned granule.
+                        let rc = unsafe {
+                            hv_vm_protect(
+                                self.ram_base_gpa + aligned_off as u64,
+                                step,
+                                HV_MEMORY_READ | HV_MEMORY_EXEC,
+                            )
+                        };
+                        if rc == HV_SUCCESS {
+                            for i in p0..p1 {
+                                meta.subpage_prot[i] = (HV_MEMORY_READ | HV_MEMORY_EXEC) as u8;
+                            }
+                        }
+                    }
                 }
             }
             Ok(out)
@@ -892,7 +902,9 @@ mod darwin {
                             let is_ram = ipa >= vm.ram_base_gpa()
                                 && ipa < vm.ram_base_gpa() + (vm.ram_len() as u64);
                             let wnr = (esr >> 6) & 1 != 0;
-                            if is_ram && wnr && vm.is_dirty_logging() {
+                            let dfsc = esr & 0x3f;
+                            let is_perm_fault = (0x0c..=0x0f).contains(&dfsc);
+                            if is_ram && (wnr || is_perm_fault) && vm.is_dirty_logging() {
                                 return Ok(HvfVcpuExitEvent::DirtyWriteFault { ipa });
                             }
                             let sas = (esr >> 22) & 3;

@@ -259,3 +259,62 @@ async fn core_vmm_runtime_advertises_unified_arm64_mobility() {
     assert_ne!(ck.cas_root.0, [0; 32]);
     rt.quiesce(&h).await.unwrap();
 }
+
+#[test]
+fn fdt_prepends_guards_before_level0_init_args() {
+    let fdt = build_arm64_fdt(&Arm64FdtSpec {
+        vcpus: 2,
+        memory_bytes: 512 * 1024 * 1024,
+        cmdline: "root=/dev/vda rw init=/bin/sh -- -c \"echo ok\"".into(),
+        initrd_range: None,
+        virtio_mmio_slots: 3,
+        use_mmio_timer_24mhz: true,
+    })
+    .unwrap();
+    let s = String::from_utf8_lossy(&fdt);
+    let idx_guard = s.find("arm64.nopauth").expect("nopauth guard present");
+    let idx_clk = s
+        .find("clocksource=arch_mmio_counter")
+        .expect("clocksource present");
+    let idx_dash = s.find("-- -c").expect("init args present");
+    assert!(idx_guard < idx_dash);
+    assert!(idx_clk < idx_dash);
+}
+
+#[test]
+fn virtiofs_resolves_deterministic_inode_on_fresh_instance() {
+    let dir = std::env::temp_dir().join(format!("fabric-vfs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("marker.txt");
+    std::fs::write(&marker, b"HELLO").unwrap();
+
+    let fs1 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
+    let ino1 = fs1.deterministic_inode_for(&marker);
+    assert!(ino1 >= 2);
+
+    let mut fs2 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
+    let resolved = fs2.resolve_inode(ino1);
+    assert_eq!(resolved.as_deref(), Some(marker.as_path()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn virtio_net_replies_inline_to_gateway_arp() {
+    let mut arp_req = vec![0u8; 42];
+    arp_req[0..6].fill(0xff);
+    arp_req[6..12].copy_from_slice(&[0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01]);
+    arp_req[12..14].copy_from_slice(&[0x08, 0x06]);
+    arp_req[14..20].copy_from_slice(&[0x00, 0x01, 0x08, 0x00, 0x06, 0x04]);
+    arp_req[20..22].copy_from_slice(&[0x00, 0x01]); // request
+    arp_req[22..28].copy_from_slice(&[0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01]);
+    arp_req[28..32].copy_from_slice(&[10, 200, 0, 42]);
+    arp_req[38..42].copy_from_slice(&[10, 200, 0, 1]);
+
+    let reply = crate::core_vmm::virtio::VirtioNetDevice::maybe_build_arp_reply(&arp_req)
+        .expect("ARP reply synthesized");
+    assert_eq!(&reply[20..22], &[0x00, 0x02]);
+    assert_eq!(&reply[22..28], &[0x02, 0xfa, 0xb0, 0x00, 0x00, 0xfe]);
+    assert_eq!(&reply[28..32], &[10, 200, 0, 1]);
+    assert_eq!(&reply[38..42], &[10, 200, 0, 42]);
+}

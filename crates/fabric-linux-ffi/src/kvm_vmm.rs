@@ -261,6 +261,7 @@ mod linux_arm64 {
         ram_base_gpa: u64,
         uffd: Mutex<Option<KvmUserfaultfd>>,
         dirty_logging: Mutex<bool>,
+        host_dirty_4k: Mutex<Vec<bool>>,
     }
 
     // SAFETY: `ram_ptr` owns an anonymous `mmap` region alive until `Drop`; KVM FDs are thread-safe.
@@ -328,6 +329,7 @@ mod linux_arm64 {
                 ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
                 uffd: Mutex::new(uffd),
                 dirty_logging: Mutex::new(true),
+                host_dirty_4k: Mutex::new(vec![false; aligned_len / 4096]),
             })
         }
 
@@ -424,6 +426,16 @@ mod linux_arm64 {
             unsafe {
                 ptr::copy_nonoverlapping(data.as_ptr(), self.ram_ptr.add(off), data.len());
             }
+            if !data.is_empty() && self.dirty_logging.lock().is_ok_and(|g| *g) {
+                if let Ok(mut hd) = self.host_dirty_4k.lock() {
+                    let p0 = off / 4096;
+                    let p1 = (off + data.len() - 1) / 4096;
+                    let max_idx = hd.len().saturating_sub(1);
+                    for flag in &mut hd[p0.min(max_idx)..=p1.min(max_idx)] {
+                        *flag = true;
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -452,11 +464,24 @@ mod linux_arm64 {
                     w &= w - 1;
                 }
             }
+            if let Ok(mut hd) = self.host_dirty_4k.lock() {
+                for (page_idx, flag) in hd.iter_mut().enumerate() {
+                    if *flag {
+                        *flag = false;
+                        dirty.push(self.ram_base_gpa + (page_idx as u64) * 4096);
+                    }
+                }
+            }
+            dirty.sort_unstable();
+            dirty.dedup();
             Ok(dirty)
         }
 
         pub fn enable_dirty_log(&self) -> Result<(), String> {
             *self.dirty_logging.lock().map_err(|_| "dirty lock".to_string())? = true;
+            if let Ok(mut hd) = self.host_dirty_4k.lock() {
+                hd.fill(false);
+            }
             let _ = self.take_dirty_4kb_pages();
             Ok(())
         }

@@ -29,7 +29,7 @@ fn main() -> ExitCode {
     }
     if matches!(
         args.get(1).map(String::as_str),
-        Some("deconfig" | "bound" | "renew" | "nak")
+        Some("deconfig" | "bound" | "renew" | "nak" | "leasefail")
     ) {
         let code = handle_udhcpc_event(&args[1]);
         return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));

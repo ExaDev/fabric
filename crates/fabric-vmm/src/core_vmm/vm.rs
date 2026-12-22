@@ -883,73 +883,151 @@ impl CoreVmmInstance {
         Ok((self.memory.evicted_count(), self.memory.fault_in_count(), ok, detail))
     }
 
+    /// Write full live guest RAM without pausing vCPUs (Round 1 pre-copy).
+    pub fn dump_ram_live(&self, out_path: &Path) -> Result<(), String> {
+        let mut ram_buf = vec![0u8; self.memory.ram_len()];
+        self.memory
+            .read_guest(self.memory.ram_base_gpa(), &mut ram_buf)?;
+        fs::write(out_path, &ram_buf)
+            .map_err(|e| format!("write {}: {e}", out_path.display()))
+    }
+
+    fn write_dirty_delta_file(&self, out_path: &Path) -> Result<(u64, u64), String> {
+        let base = self.memory.ram_base_gpa();
+        let ram_len = self.memory.ram_len() as u64;
+        let gpas = self.take_dirty_4kb_pages()?;
+        let mut valid_pages = Vec::with_capacity(gpas.len());
+        for gpa in gpas {
+            let aligned = gpa & !0xfff;
+            if aligned >= base && aligned + 4096 <= base + ram_len {
+                valid_pages.push(aligned);
+            }
+        }
+        let mut buf = Vec::with_capacity(4 + valid_pages.len() * (8 + 4096));
+        let count_u32 = u32::try_from(valid_pages.len())
+            .map_err(|_| "dirty page count overflow".to_string())?;
+        buf.extend_from_slice(&count_u32.to_le_bytes());
+        let mut page = [0u8; 4096];
+        for gpa in &valid_pages {
+            self.memory.read_guest(*gpa, &mut page)?;
+            let page_idx = (*gpa - base) / 4096;
+            buf.extend_from_slice(&page_idx.to_le_bytes());
+            buf.extend_from_slice(&page);
+        }
+        fs::write(out_path, &buf)
+            .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        Ok((valid_pages.len() as u64, buf.len() as u64))
+    }
+
+    /// Capture dirty `4 KiB` guest RAM pages without pausing vCPUs (`[u32 count]([u64 idx][4096B])*`).
+    pub fn take_dirty_ram_delta(&self, out_path: &Path) -> Result<(u64, u64), String> {
+        self.write_dirty_delta_file(out_path)
+    }
+
     /// Pause, pre-fault evicted remote pages, and write portable `core-vmm-state.cbor` + `memory.raw`.
     pub fn snapshot_to_dir(&self, out_dir: &Path) -> Result<(u64, u64, CoreVmmSnapshot), String> {
+        self.snapshot_delta_to_dir(out_dir, false, true)
+    }
+
+    /// Pause, pre-fault evicted remote pages, write `core-vmm-state.cbor` plus either full
+    /// `memory.raw` (`full_ram = true`) or dirty-page delta `dirty-pages.bin` (`full_ram = false`),
+    /// optionally resuming vCPUs immediately afterward for `shadow_live` micro-checkpointing.
+    pub fn snapshot_delta_to_dir(
+        &self,
+        out_dir: &Path,
+        resume_after: bool,
+        full_ram: bool,
+    ) -> Result<(u64, u64, CoreVmmSnapshot), String> {
         fs::create_dir_all(out_dir)
             .map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
         self.pause();
-        let _ = self.memory.prefault_all_evicted(self.pager.as_ref())?;
+        let res = (|| -> Result<(u64, u64, CoreVmmSnapshot), String> {
+            let _ = self.memory.prefault_all_evicted(self.pager.as_ref())?;
 
-        let (vcpus, _redist_opt, _icc_opt) = {
-            let mut g = self.ctrl.pause_lock.lock().unwrap();
-            g.snap_done_count = 0;
-            self.ctrl.snap_seq.fetch_add(1, Ordering::SeqCst);
-            self.ctrl.pause_cv.notify_all();
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while g.snap_done_count < self.ctrl.vcpus_count && std::time::Instant::now() < deadline {
-                g = self.ctrl.pause_cv.wait_timeout(g, Duration::from_millis(10)).unwrap().0;
-            }
-            let vs: Vec<Arm64VcpuState> = g.saved_vcpus.iter().filter_map(Clone::clone).collect();
-            let rd: Vec<GicV3RedistSnapshot> = g.saved_redist.iter().filter_map(Clone::clone).collect();
-            let ic: Vec<GicV3IccSnapshot> = g.saved_icc.iter().filter_map(Clone::clone).collect();
-            (vs, rd, ic)
-        };
+            let (vcpus, _redist_opt, _icc_opt) = {
+                let mut g = self.ctrl.pause_lock.lock().unwrap();
+                g.snap_done_count = 0;
+                self.ctrl.snap_seq.fetch_add(1, Ordering::SeqCst);
+                self.ctrl.pause_cv.notify_all();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while g.snap_done_count < self.ctrl.vcpus_count
+                    && std::time::Instant::now() < deadline
+                {
+                    g = self
+                        .ctrl
+                        .pause_cv
+                        .wait_timeout(g, Duration::from_millis(10))
+                        .unwrap()
+                        .0;
+                }
+                let vs: Vec<Arm64VcpuState> =
+                    g.saved_vcpus.iter().filter_map(Clone::clone).collect();
+                let rd: Vec<GicV3RedistSnapshot> =
+                    g.saved_redist.iter().filter_map(Clone::clone).collect();
+                let ic: Vec<GicV3IccSnapshot> =
+                    g.saved_icc.iter().filter_map(Clone::clone).collect();
+                (vs, rd, ic)
+            };
 
-        let mut gic = match self.memory.backend() {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            BackendRam::Hvf(vm) => {
-                let mut g = vm.save_gic_dist()?;
-                g.redistributors = _redist_opt;
-                g.icc = _icc_opt;
-                g
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            BackendRam::Kvm(vm) => vm.save_gic_snapshot(self.ctrl.vcpus_count)?,
-            BackendRam::Mock(_) => GicV3Snapshot::default(),
-        };
-        gic.spi_line_levels = self.spi.snapshot();
+            let mut gic = match self.memory.backend() {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                BackendRam::Hvf(vm) => {
+                    let mut g = vm.save_gic_dist()?;
+                    g.redistributors = _redist_opt;
+                    g.icc = _icc_opt;
+                    g
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                BackendRam::Kvm(vm) => vm.save_gic_snapshot(self.ctrl.vcpus_count)?,
+                BackendRam::Mock(_) => GicV3Snapshot::default(),
+            };
+            gic.spi_line_levels = self.spi.snapshot();
 
-        let devices = self
-            .mb
-            .lock()
-            .map_err(|_| "mb lock".to_string())?
-            .snapshot();
+            let devices = self
+                .mb
+                .lock()
+                .map_err(|_| "mb lock".to_string())?
+                .snapshot();
 
-        let snap = CoreVmmSnapshot {
-            magic: CORE_VMM_SNAPSHOT_MAGIC.to_vec(),
-            version: 1,
-            vcpus_count: self.ctrl.vcpus_count,
-            memory_bytes: self.memory.ram_len() as u64,
-            ram_base_gpa: self.memory.ram_base_gpa(),
-            source_profile: self.profile.clone(),
-            effective_baseline: self.baseline,
-            vcpus,
-            gic,
-            devices,
-            level0_unmodified: self.level0_unmodified,
-            fdt_bytes: self.fdt_bytes.clone(),
-            fdt_gpa: self.fdt_gpa,
-        };
-        let state_bytes = minicbor::to_vec(&snap).map_err(|e| format!("encode snapshot: {e}"))?;
-        fs::write(out_dir.join("core-vmm-state.cbor"), &state_bytes)
-            .map_err(|e| format!("write core-vmm-state.cbor: {e}"))?;
+            let snap = CoreVmmSnapshot {
+                magic: CORE_VMM_SNAPSHOT_MAGIC.to_vec(),
+                version: 1,
+                vcpus_count: self.ctrl.vcpus_count,
+                memory_bytes: self.memory.ram_len() as u64,
+                ram_base_gpa: self.memory.ram_base_gpa(),
+                source_profile: self.profile.clone(),
+                effective_baseline: self.baseline,
+                vcpus,
+                gic,
+                devices,
+                level0_unmodified: self.level0_unmodified,
+                fdt_bytes: self.fdt_bytes.clone(),
+                fdt_gpa: self.fdt_gpa,
+            };
+            let state_bytes =
+                minicbor::to_vec(&snap).map_err(|e| format!("encode snapshot: {e}"))?;
+            fs::write(out_dir.join("core-vmm-state.cbor"), &state_bytes)
+                .map_err(|e| format!("write core-vmm-state.cbor: {e}"))?;
 
-        let mut ram_buf = vec![0u8; self.memory.ram_len()];
-        self.memory.read_guest(self.memory.ram_base_gpa(), &mut ram_buf)?;
-        fs::write(out_dir.join("memory.raw"), &ram_buf)
-            .map_err(|e| format!("write memory.raw: {e}"))?;
+            let ram_bytes = if full_ram {
+                let mut ram_buf = vec![0u8; self.memory.ram_len()];
+                self.memory
+                    .read_guest(self.memory.ram_base_gpa(), &mut ram_buf)?;
+                let _ = self.take_dirty_4kb_pages();
+                fs::write(out_dir.join("memory.raw"), &ram_buf)
+                    .map_err(|e| format!("write memory.raw: {e}"))?;
+                ram_buf.len() as u64
+            } else {
+                let (_cnt, bytes) = self.write_dirty_delta_file(&out_dir.join("dirty-pages.bin"))?;
+                bytes
+            };
 
-        Ok((state_bytes.len() as u64, ram_buf.len() as u64, snap))
+            Ok((state_bytes.len() as u64, ram_bytes, snap))
+        })();
+        if resume_after {
+            self.resume();
+        }
+        res
     }
 
     pub fn shutdown(&mut self) {

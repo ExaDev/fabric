@@ -29,8 +29,8 @@ pub const CORE_VMM_RUNTIME_ID: &str = RuntimeId::CORE_VMM;
 pub fn call_worker(sock: &Path, req: &CoreVmmWorkerReq) -> FabricResult<CoreVmmWorkerResp> {
     let mut s = UnixStream::connect(sock)
         .map_err(|e| FabricError::Transport(format!("connect worker {}: {e}", sock.display())))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
     let payload = minicbor::to_vec(req)
         .map_err(|e| FabricError::InvalidState(format!("encode worker req: {e}")))?;
     s.write_all(&(payload.len() as u32).to_le_bytes())
@@ -62,6 +62,70 @@ impl CoreVmmDriver {
         Self {
             worker_bin: worker_bin.into(),
             children: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Locate `fabric-vmm-worker` from env, sibling executable, user bin, or PATH.
+    pub fn find_worker_binary() -> PathBuf {
+        if let Ok(explicit) = std::env::var("FABRIC_VMM_WORKER_BIN") {
+            let p = PathBuf::from(explicit);
+            if p.is_file() {
+                return p;
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join("fabric-vmm-worker");
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let local_bin = PathBuf::from(home).join(".local/bin/fabric-vmm-worker");
+            if local_bin.is_file() {
+                return local_bin;
+            }
+        }
+        let sys_bin = PathBuf::from("/usr/local/bin/fabric-vmm-worker");
+        if sys_bin.is_file() {
+            return sys_bin;
+        }
+        PathBuf::from("fabric-vmm-worker")
+    }
+
+    pub async fn is_worker_alive(&self, vm_id: &str) -> bool {
+        let mut guard = self.children.lock().await;
+        if let Some((child, _)) = guard.get_mut(vm_id) {
+            matches!(child.try_wait(), Ok(None))
+        } else {
+            false
+        }
+    }
+
+    pub async fn restore(
+        &self,
+        vm_id: &str,
+        api_socket: &Path,
+        snap_dir: &Path,
+        spec: CoreVmmBootSpec,
+        resume: bool,
+    ) -> FabricResult<()> {
+        let alive = self.is_worker_alive(vm_id).await;
+        if !alive || !api_socket.exists() {
+            self.spawn_worker(vm_id, api_socket).await?;
+        }
+        match call_worker(
+            api_socket,
+            &CoreVmmWorkerReq::Restore {
+                snap_dir: snap_dir.display().to_string(),
+                spec,
+                resume,
+            },
+        )? {
+            CoreVmmWorkerResp::Ack => Ok(()),
+            CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
+            other => Err(FabricError::InvalidState(format!("unexpected resp: {other:?}"))),
         }
     }
 

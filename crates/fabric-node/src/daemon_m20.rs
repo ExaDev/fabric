@@ -7,7 +7,6 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -332,7 +331,7 @@ pub(crate) struct WitnessLeaseRecord {
     pub promoted_to: Option<HostId>,
 }
 
-fn write_atomic_local(target: &Path, bytes: &[u8]) -> FabricResult<()> {
+pub(crate) fn write_atomic_local(target: &Path, bytes: &[u8]) -> FabricResult<()> {
     let seq = M20_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = target.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
@@ -419,7 +418,7 @@ fn scan_ram_dirty_pages(
     Ok(dirty)
 }
 
-fn apply_ram_pages_to_file(path: &Path, memory_bytes: u64, pages: &[RamPageEntry]) -> FabricResult<()> {
+pub(crate) fn apply_ram_pages_to_file(path: &Path, memory_bytes: u64, pages: &[RamPageEntry]) -> FabricResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| FabricError::Transport(format!("mkdir {}: {e}", parent.display())))?;
@@ -446,7 +445,7 @@ fn apply_ram_pages_to_file(path: &Path, memory_bytes: u64, pages: &[RamPageEntry
     Ok(())
 }
 
-fn hash_disk_blocks_1mb(path: &Path) -> FabricResult<(u64, Vec<Digest32>)> {
+pub(crate) fn hash_disk_blocks_1mb(path: &Path) -> FabricResult<(u64, Vec<Digest32>)> {
     let mut file = fs::File::open(path)
         .map_err(|e| FabricError::Transport(format!("open disk {}: {e}", path.display())))?;
     let disk_size = file
@@ -475,7 +474,7 @@ fn hash_disk_blocks_1mb(path: &Path) -> FabricResult<(u64, Vec<Digest32>)> {
     Ok((disk_size, out))
 }
 
-fn read_dirty_disk_blocks_1mb(
+pub(crate) fn read_dirty_disk_blocks_1mb(
     path: &Path,
     prev_hashes: &mut Vec<Digest32>,
 ) -> FabricResult<Vec<DiskBlockEntry>> {
@@ -515,7 +514,7 @@ fn read_dirty_disk_blocks_1mb(
     Ok(dirty)
 }
 
-fn apply_disk_blocks_1mb(path: &Path, disk_size: u64, blocks: &[DiskBlockEntry]) -> FabricResult<()> {
+pub(crate) fn apply_disk_blocks_1mb(path: &Path, disk_size: u64, blocks: &[DiskBlockEntry]) -> FabricResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| FabricError::Transport(format!("mkdir {}: {e}", parent.display())))?;
@@ -542,7 +541,7 @@ fn apply_disk_blocks_1mb(path: &Path, disk_size: u64, blocks: &[DiskBlockEntry])
     Ok(())
 }
 
-fn clone_base_disk_if_missing(src: Option<&str>, dst: &Path, disk_size: u64) -> FabricResult<()> {
+pub(crate) fn clone_base_disk_if_missing(src: Option<&str>, dst: &Path, disk_size: u64) -> FabricResult<()> {
     if dst.is_file() {
         return Ok(());
     }
@@ -592,34 +591,6 @@ fn clone_base_disk_if_missing(src: Option<&str>, dst: &Path, disk_size: u64) -> 
             .map_err(|e| FabricError::Transport(format!("set_len disk: {e}")))?;
     }
     Ok(())
-}
-
-fn classify_probe_tier(addr: &str) -> UnderlayTier {
-    if let Ok(sa) = addr.parse::<SocketAddr>() {
-        if sa.ip().is_loopback() {
-            return UnderlayTier::DirectLan;
-        }
-        if let std::net::IpAddr::V4(v4) = sa.ip() {
-            return crate::multipath::classify_ipv4_tier(v4, "");
-        }
-        return UnderlayTier::Wan;
-    }
-    let host = addr.split(':').next().unwrap_or(addr);
-    if host == "localhost" {
-        return UnderlayTier::DirectLan;
-    }
-    UnderlayTier::Wan
-}
-
-async fn probe_direct_rtt_us(addr: &str) -> Option<(UnderlayTier, u64)> {
-    let t0 = Instant::now();
-    let res = tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(addr)).await;
-    if matches!(res, Ok(Ok(_))) {
-        let us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        Some((classify_probe_tier(addr), us))
-    } else {
-        None
-    }
 }
 
 impl FabricDaemon {
@@ -699,7 +670,7 @@ impl FabricDaemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn publish_vip_and_lease(&self, vm_name: &str, vm_id_hex: &str, vcpus: u32, memory_bytes: u64, workspace_id: Option<String>, persistent: bool, enable_gpu: bool, shadow_node: Option<String>) {
+    pub(crate) async fn publish_vip_and_lease(&self, vm_name: &str, vm_id_hex: &str, vcpus: u32, memory_bytes: u64, workspace_id: Option<String>, persistent: bool, enable_gpu: bool, shadow_node: Option<String>) {
         let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, vm_name);
         let next_epoch = {
             let mut leases = self.cluster_leases.lock().await;
@@ -975,6 +946,9 @@ impl FabricDaemon {
                 vm_id: st.dst_vm_id,
                 info: info.clone(),
                 live_ch: true,
+                live_core_vmm_sock: None,
+                core_vmm_net_socket: None,
+                core_vmm_cmdline: None,
                 vz_outcome: None,
                 live_vz: None,
                 vsock_socket: Some(st.vsock_socket),
@@ -1058,7 +1032,7 @@ impl FabricDaemon {
         })
     }
 
-    async fn hydrate_workspace_dir(
+    pub(crate) async fn hydrate_workspace_dir(
         &self,
         dir: &Path,
         manifest: &WorkspaceBundleManifest,
@@ -1531,7 +1505,7 @@ impl FabricDaemon {
         }
     }
 
-    fn spawn_shadow_watcher(&self, vm_name: String) {
+    pub(crate) fn spawn_shadow_watcher(&self, vm_name: String) {
         let daemon = self.clone();
         tokio::spawn(async move {
             loop {
@@ -1623,24 +1597,38 @@ impl FabricDaemon {
             st.role = "promoting".to_string();
             st.mig_id.clone()
         };
-        let staging = match self.live_mig_staging.lock().await.remove(&mig_id) {
-            Some(s) => s,
-            None => {
-                if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-                    st.promoted = false;
-                    st.role = "shadow".to_string();
+        let core_vmm_staging = self.core_vmm_mig_staging.lock().await.remove(&mig_id);
+        let (_info, restore_ms) = if let Some(cst) = core_vmm_staging {
+            match self.finalize_restored_core_vmm(cst, true).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+                        st.promoted = false;
+                        st.role = "shadow".to_string();
+                    }
+                    return Err(e);
                 }
-                return Err(FabricError::NotFound("shadow staging already consumed".into()));
             }
-        };
-        let (_info, restore_ms) = match self.finalize_restored_kvm_vm(staging, true).await {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-                    st.promoted = false;
-                    st.role = "shadow".to_string();
+        } else {
+            let staging = match self.live_mig_staging.lock().await.remove(&mig_id) {
+                Some(s) => s,
+                None => {
+                    if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+                        st.promoted = false;
+                        st.role = "shadow".to_string();
+                    }
+                    return Err(FabricError::NotFound("shadow staging already consumed".into()));
                 }
-                return Err(e);
+            };
+            match self.finalize_restored_kvm_vm(staging, true).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+                        st.promoted = false;
+                        st.role = "shadow".to_string();
+                    }
+                    return Err(e);
+                }
             }
         };
         let now_ms = BootTime::now().as_millis();
@@ -1668,26 +1656,48 @@ impl FabricDaemon {
         writable_layer2: bool,
         bmc_pdu_fence: bool,
     ) -> FabricResult<ShadowLiveStatus> {
-        let (src_vm_id_hex, src_vm_id, src_info, disk_path_opt) = {
+        let (src_vm_id_hex, src_vm_id, src_info, disk_path_opt, is_core_vmm) = {
             let guard = self.vms.lock().await;
             let tracked = guard
                 .values()
                 .find(|v| v.info.vm_name.as_deref() == Some(vm_name) || v.info.vm_id_hex == vm_name)
                 .ok_or_else(|| FabricError::NotFound(format!("local VM '{vm_name}' not found")))?;
-            if !tracked.live_ch {
+            if tracked.live_core_vmm_sock.is_some() {
+                (
+                    tracked.info.vm_id_hex.clone(),
+                    tracked.vm_id,
+                    tracked.info.clone(),
+                    tracked.info.rootfs_image.as_ref().map(PathBuf::from),
+                    true,
+                )
+            } else if tracked.live_ch {
+                (
+                    tracked.info.vm_id_hex.clone(),
+                    tracked.vm_id,
+                    tracked.info.clone(),
+                    tracked.info.rootfs_image.as_ref().map(PathBuf::from),
+                    false,
+                )
+            } else {
                 return Err(FabricError::Unsupported(
-                    "M20 shadow_live requires a running core.kvm VM".into(),
+                    "shadow_live requires a running core.vmm or core.kvm VM".into(),
                 ));
             }
-            (
-                tracked.info.vm_id_hex.clone(),
-                tracked.vm_id,
-                tracked.info.clone(),
-                tracked.info.rootfs_image.as_ref().map(PathBuf::from),
-            )
         };
+        if is_core_vmm {
+            return self
+                .vm_shadow_enable_core_vmm(
+                    vm_name,
+                    shadow_peer_name,
+                    epoch_ms,
+                    writable_layer2,
+                    bmc_pdu_fence,
+                )
+                .await;
+        }
         let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
-        let (shadow_tier, shadow_rtt_us) = probe_direct_rtt_us(&shadow_peer.connect_addr)
+        let (shadow_tier, _shadow_addr, shadow_rtt_us) = self
+            .probe_best_direct_rtt_us(&shadow_peer)
             .await
             .ok_or_else(|| {
                 FabricError::Transport(format!("shadow peer '{shadow_peer_name}' unreachable"))
@@ -1700,7 +1710,7 @@ impl FabricDaemon {
             if p.meta.host_id == shadow_peer.meta.host_id {
                 continue;
             }
-            if let Some((tier, rtt)) = probe_direct_rtt_us(&p.connect_addr).await {
+            if let Some((tier, _addr, rtt)) = self.probe_best_direct_rtt_us(p).await {
                 if matches!(tier, UnderlayTier::DirectLan | UnderlayTier::DirectThunderbolt)
                     && rtt < MAX_SHADOW_RTT_US
                 {
@@ -2208,8 +2218,14 @@ impl FabricDaemon {
             resume_mac,
         })
         .map_err(|e| FabricError::InvalidState(format!("encode TcpDialResumable: {e}")))?;
-        write_framed_bytes(&mut guest, &dial_bytes).await?;
-        let resp_raw = read_framed_bytes(&mut guest).await?;
+        let resp_raw = tokio::time::timeout(Duration::from_secs(3), async {
+            write_framed_bytes(&mut guest, &dial_bytes).await?;
+            read_framed_bytes(&mut guest).await
+        })
+        .await
+        .map_err(|_| {
+            FabricError::Transport("guest TcpDialResumable handshake timed out".into())
+        })??;
         let resp: GuestAgentResp = minicbor::decode(&resp_raw)
             .map_err(|e| FabricError::InvalidState(format!("decode TcpDialResumable resp: {e}")))?;
         if !matches!(resp, GuestAgentResp::StreamReady) {
@@ -2278,7 +2294,7 @@ impl FabricDaemon {
                 .rank_candidates(&underlays, &peer.connect_addr);
             for (_tier, addr) in cands {
                 let Ok(Ok(mut s)) =
-                    tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(&addr)).await
+                    tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(&addr)).await
                 else {
                     self.multipath.lock().await.record_failure(&addr);
                     continue;
@@ -2294,10 +2310,12 @@ impl FabricDaemon {
                 let Ok(raw) = minicbor::to_vec(&env) else {
                     continue;
                 };
-                if write_framed_bytes(&mut s, &raw).await.is_err() {
-                    continue;
-                }
-                let Ok(reply_raw) = read_framed_bytes(&mut s).await else {
+                let Ok(Ok(reply_raw)) = tokio::time::timeout(Duration::from_secs(3), async {
+                    write_framed_bytes(&mut s, &raw).await?;
+                    read_framed_bytes(&mut s).await
+                })
+                .await
+                else {
                     continue;
                 };
                 let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
@@ -2335,10 +2353,47 @@ impl FabricDaemon {
             .finalize();
         resume_key.copy_from_slice(k_hash.as_bytes());
 
-        let initial_backend = self
-            .open_resumable_backend_once(vm_name_or_id, port, stream_id, resume_key, false, 0)
-            .await;
-        let Ok(first_backend) = initial_backend else {
+        // Level 0 black-box core.vmm guests speak raw Ethernet via reconnectable L2/TCP bridge.
+        if self.can_bridge_core_vmm_net(vm_name_or_id).await {
+            self.bridge_core_vmm_l2_tcp(client, vm_name_or_id, port).await;
+            return;
+        }
+
+        let mut first_backend = None;
+        let mut last_err: Option<FabricError> = None;
+        for attempt in 0..8 {
+            match self
+                .open_resumable_backend_once(vm_name_or_id, port, stream_id, resume_key, false, 0)
+                .await
+            {
+                Ok(b) => {
+                    first_backend = Some(b);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 7 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                }
+            }
+        }
+        let Some(first_backend) = first_backend else {
+            let err_msg = last_err.as_ref().map(|e| e.to_string()).unwrap_or_default();
+            let err_lc = err_msg.to_ascii_lowercase();
+            let allow_legacy = err_lc.contains("unsupported")
+                || err_lc.contains("decode")
+                || err_lc.contains("no af_vsock")
+                || err_lc.contains("unknown");
+            if !allow_legacy {
+                eprintln!(
+                    "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) initial connect failed without legacy fallback: {err_msg}"
+                );
+                return;
+            }
+            eprintln!(
+                "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) falling back to legacy TcpDial: {err_msg}"
+            );
             // Fall back cleanly to legacy raw TcpDial proxy for older guests or Level 0.
             if let Ok(raw_target) = self.open_proxy_backend_with_retry(vm_name_or_id, port, stream_id).await {
                 let (mut cr, mut cw) = tokio::io::split(client);
@@ -2378,10 +2433,15 @@ impl FabricDaemon {
 
         loop {
             let Some(mut backend) = backend_opt.take() else {
-                let deadline = Instant::now() + Duration::from_secs(15);
+                eprintln!(
+                    "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) entering reconnect (rx_highest_seq={rx_highest_seq}, tx_buf={})",
+                    tx_buf.len()
+                );
+                let deadline = Instant::now() + Duration::from_secs(25);
                 let mut reconnected = None;
+                let mut last_reconn_err = None;
                 while Instant::now() < deadline {
-                    if let Ok(b) = self
+                    match self
                         .open_resumable_backend_once(
                             vm_name_or_id,
                             port,
@@ -2392,14 +2452,27 @@ impl FabricDaemon {
                         )
                         .await
                     {
-                        reconnected = Some(b);
-                        break;
+                        Ok(b) => {
+                            reconnected = Some(b);
+                            break;
+                        }
+                        Err(e) => {
+                            last_reconn_err = Some(e);
+                        }
                     }
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
                 let Some(mut b) = reconnected else {
+                    eprintln!(
+                        "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) reconnect gave up: {:?}",
+                        last_reconn_err.map(|e| e.to_string())
+                    );
                     break;
                 };
+                eprintln!(
+                    "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) reconnect succeeded (replaying {} frames)",
+                    tx_buf.len()
+                );
                 // Replay all buffered un-acked client->guest frames (guest deduplicates <= rx_highest_seq).
                 let mut replay_ok = true;
                 for (seq, payload) in &tx_buf {

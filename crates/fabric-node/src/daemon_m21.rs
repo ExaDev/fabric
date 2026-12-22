@@ -1,0 +1,2233 @@
+//! Milestone M21 daemon methods:
+//! - Unified pure-Rust `core.vmm` (`kvm` + macOS `hvf`) ARM64 microVM lifecycle
+//! - Parallel direct LAN/Thunderbolt underlay probing for `< 2 ms` `shadow_live` admission
+//! - Cross-OS (`macOS ARM64 <-> Linux ARM64`) live pre-copy RAM migration (`M21-4`)
+//! - Cross-OS 1-to-1 Active/Shadow Remus-style crash survival (`M21-5`)
+//! - Level 0 black-box `virtio-net` L2/TCP SSH bridge (`CoreVmmNetBridge`)
+//! - Live Level 0 host-level remote RAM paging RPC (`M21-3`)
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fabric_schema::arm64_state::CoreVmmHostProfile;
+use fabric_schema::clock::BootTime;
+use fabric_schema::guest_rpc::GuestAgentReq;
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::HaMode;
+use fabric_traits::{FabricError, FabricResult};
+use fabric_vmm::core_vmm::driver::call_worker;
+use fabric_vmm::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
+use minicbor::{Decode, Encode};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+use crate::daemon::{
+    DaemonControlResp, DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp,
+    RemoteVmRoute, TrackedDaemonVm, compute_local_ws_hash, hex_encode, read_framed_bytes,
+    sign_peer_frame, verify_peer_frame, write_framed_bytes,
+};
+use crate::daemon_m20::{
+    DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowSessionState, WitnessVoteReq,
+    apply_disk_blocks_1mb, apply_ram_pages_to_file, clone_base_disk_if_missing,
+    hash_disk_blocks_1mb, read_dirty_disk_blocks_1mb, write_atomic_local,
+};
+use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
+use crate::multipath::{UnderlayTier, VipMovedRecord, derive_vm_vip};
+use crate::shadow_live::{
+    BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
+    MAX_SHADOW_RTT_US, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    evaluate_shadow_live_admission,
+};
+use crate::workspace::WorkspaceBundleManifest;
+
+const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
+const CORE_VMM_SHADOW_T_MAX_MS: u64 = 800;
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmMigBeginReq {
+    #[n(0)]
+    pub mig_id: String,
+    #[n(1)]
+    pub vm_name: String,
+    #[n(2)]
+    pub vcpus: u32,
+    #[n(3)]
+    pub memory_bytes: u64,
+    #[n(4)]
+    pub disk_size: u64,
+    #[n(5)]
+    pub workspace_id: Option<String>,
+    #[n(6)]
+    pub persistent: bool,
+    #[n(7)]
+    pub unmodified: bool,
+    #[n(8)]
+    pub enable_gpu: bool,
+    #[n(9)]
+    pub cmdline: String,
+    #[n(10)]
+    pub for_shadow: bool,
+    #[n(11)]
+    pub shadow_peer_node: Option<String>,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmMigBeginResp {
+    #[n(0)]
+    pub dst_vm_id_hex: String,
+    #[n(1)]
+    pub existing_disk_hashes: Vec<Digest32>,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmMigRamPagesReq {
+    #[n(0)]
+    pub mig_id: String,
+    #[n(1)]
+    pub round: u32,
+    #[n(2)]
+    pub pages: Vec<RamPageEntry>,
+    #[n(3)]
+    pub disk_blocks: Option<Vec<DiskBlockEntry>>,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmMigCutoverReq {
+    #[n(0)]
+    pub mig_id: String,
+    #[n(1)]
+    pub final_ram_pages: Vec<RamPageEntry>,
+    #[n(2)]
+    pub dirty_disk_blocks: Vec<DiskBlockEntry>,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub state_cbor: Vec<u8>,
+    #[n(4)]
+    pub workspace_manifest: Option<WorkspaceBundleManifest>,
+    #[n(5)]
+    pub checkpoint_digest: Digest32,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmMigCutoverResp {
+    #[n(0)]
+    pub new_vm_id_hex: String,
+    #[n(1)]
+    pub restore_ms: u64,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmShadowEpochPushReq {
+    #[n(0)]
+    pub vm_name: String,
+    #[n(1)]
+    pub mig_id: String,
+    #[n(2)]
+    pub epoch: u64,
+    #[n(3)]
+    pub ram_pages: Vec<RamPageEntry>,
+    #[n(4)]
+    pub disk_blocks: Vec<DiskBlockEntry>,
+    #[cbor(n(5), with = "minicbor::bytes")]
+    pub state_cbor: Option<Vec<u8>>,
+    #[n(6)]
+    pub workspace_manifest: Option<WorkspaceBundleManifest>,
+    #[n(7)]
+    pub is_final: bool,
+    #[n(8)]
+    pub writable_layer2: bool,
+    #[n(9)]
+    pub lan_storage_domains: u32,
+    #[n(10)]
+    pub t_max_shadow_ms: u64,
+    #[n(11)]
+    pub rtt_us: u64,
+    #[n(12)]
+    pub primary_node: String,
+    #[n(13)]
+    pub fencing_token: u64,
+    #[n(14)]
+    pub witness_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmNetBridgeReq {
+    #[n(0)]
+    pub vm_name_or_id: String,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmTestPagingReq {
+    #[n(0)]
+    pub vm_name_or_id: String,
+    #[n(1)]
+    pub offset_bytes: u64,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct CoreVmmTestPagingResp {
+    #[n(0)]
+    pub evicted: u64,
+    #[n(1)]
+    pub fault_ins: u64,
+    #[n(2)]
+    pub roundtrip_ok: bool,
+    #[n(3)]
+    pub detail: String,
+}
+
+pub(crate) struct CoreVmmMigStaging {
+    pub dst_vm_id: [u8; 16],
+    pub dst_vm_id_hex: String,
+    pub vm_name: String,
+    pub vcpus: u32,
+    pub memory_bytes: u64,
+    pub disk_size: u64,
+    pub workspace_id: Option<String>,
+    pub persistent: bool,
+    pub unmodified: bool,
+    pub enable_gpu: bool,
+    pub cmdline: String,
+    pub snap_dir: PathBuf,
+    pub api_socket: PathBuf,
+    pub disk_path: Option<PathBuf>,
+    pub workspace_dir: PathBuf,
+    pub vsock_socket: PathBuf,
+    pub net_socket: PathBuf,
+    pub fleet_socket: Option<PathBuf>,
+    pub fleet_listener: Option<UnixListener>,
+    pub serial_log: PathBuf,
+}
+
+fn short_unix_sock(slot_dir: &Path, stem: &str, id_hex: &str, suffix: &str) -> PathBuf {
+    let cand = slot_dir.join(format!("{stem}.{suffix}"));
+    if cand.as_os_str().len() <= 85 {
+        cand
+    } else {
+        let short = &id_hex[..id_hex.len().min(12)];
+        PathBuf::from(format!("/tmp/fcv-{short}-{stem}.{suffix}"))
+    }
+}
+
+fn is_zero_page(buf: &[u8]) -> bool {
+    let (chunks, rem) = buf.as_chunks::<8>();
+    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
+}
+
+fn read_nonzero_raw_ram_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
+    let mut f = fs::File::open(path)
+        .map_err(|e| FabricError::Transport(format!("open raw ram {}: {e}", path.display())))?;
+    let mut buf = vec![0u8; RAM_PAGE_BYTES];
+    let mut out = Vec::new();
+    let mut idx = 0u64;
+    loop {
+        let mut filled = 0usize;
+        while filled < RAM_PAGE_BYTES {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(FabricError::Transport(format!("read raw ram: {e}"))),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        if !is_zero_page(&buf[..filled]) {
+            out.push(RamPageEntry {
+                page_index: idx,
+                data: buf[..filled].to_vec(),
+            });
+        }
+        idx += 1;
+        if filled < RAM_PAGE_BYTES {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn read_dirty_delta_file(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
+    let mut f = fs::File::open(path)
+        .map_err(|e| FabricError::Transport(format!("open delta {}: {e}", path.display())))?;
+    let mut cnt_b = [0u8; 4];
+    f.read_exact(&mut cnt_b)
+        .map_err(|e| FabricError::Transport(format!("read delta count: {e}")))?;
+    let cnt = u32::from_le_bytes(cnt_b) as usize;
+    let mut out = Vec::with_capacity(cnt);
+    for _ in 0..cnt {
+        let mut idx_b = [0u8; 8];
+        f.read_exact(&mut idx_b)
+            .map_err(|e| FabricError::Transport(format!("read delta idx: {e}")))?;
+        let mut page = vec![0u8; RAM_PAGE_BYTES];
+        f.read_exact(&mut page)
+            .map_err(|e| FabricError::Transport(format!("read delta page: {e}")))?;
+        out.push(RamPageEntry {
+            page_index: u64::from_le_bytes(idx_b),
+            data: page,
+        });
+    }
+    Ok(out)
+}
+
+fn ensure_ram_file_len(path: &Path, memory_bytes: u64) -> FabricResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| FabricError::Transport(format!("mkdir {}: {e}", parent.display())))?;
+    }
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| FabricError::Transport(format!("open ram file {}: {e}", path.display())))?;
+    if f.metadata().map(|m| m.len()).unwrap_or(0) < memory_bytes {
+        f.set_len(memory_bytes)
+            .map_err(|e| FabricError::Transport(format!("set_len ram file: {e}")))?;
+    }
+    let mut check = f;
+    let _ = check.seek(SeekFrom::Start(0));
+    Ok(())
+}
+
+impl FabricDaemon {
+    /// Probe all direct LAN/Thunderbolt underlays for `peer` in parallel and return the fastest
+    /// reachable `(tier, addr, rtt_us)`.
+    pub(crate) async fn probe_best_direct_rtt_us(
+        &self,
+        peer: &PeerEntry,
+    ) -> Option<(UnderlayTier, String, u64)> {
+        let mut cands: Vec<(UnderlayTier, String)> = Vec::new();
+        for u in peer.meta.underlays.as_deref().unwrap_or(&[]) {
+            if matches!(u.tier, UnderlayTier::DirectThunderbolt | UnderlayTier::DirectLan)
+                && !cands.iter().any(|(_, a)| a == &u.addr)
+            {
+                cands.push((u.tier, u.addr.clone()));
+            }
+        }
+        if let Ok(sa) = peer.connect_addr.parse::<SocketAddr>() {
+            if sa.ip().is_loopback() && !cands.iter().any(|(_, a)| a == &peer.connect_addr) {
+                cands.push((UnderlayTier::DirectLan, peer.connect_addr.clone()));
+            } else if let std::net::IpAddr::V4(v4) = sa.ip() {
+                let tier = crate::multipath::classify_ipv4_tier(v4, "");
+                if matches!(tier, UnderlayTier::DirectThunderbolt | UnderlayTier::DirectLan)
+                    && !cands.iter().any(|(_, a)| a == &peer.connect_addr)
+                {
+                    cands.push((tier, peer.connect_addr.clone()));
+                }
+            }
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for (tier, addr) in cands {
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res =
+                    tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr))
+                        .await;
+                let ok = matches!(res, Ok(Ok(_)));
+                let rtt_us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                (tier, addr, ok, rtt_us)
+            });
+        }
+        let mut best: Option<(UnderlayTier, String, u64)> = None;
+        while let Some(joined) = set.join_next().await {
+            let Ok((tier, addr, ok, rtt_us)) = joined else {
+                continue;
+            };
+            if ok {
+                self.multipath.lock().await.record_success(&addr, rtt_us);
+                if best.as_ref().is_none_or(|b| rtt_us < b.2) {
+                    best = Some((tier, addr, rtt_us));
+                }
+            } else {
+                self.multipath.lock().await.record_failure(&addr);
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_core_vmm_boot_spec(
+        &self,
+        kernel_path: &Path,
+        initrd_path: Option<&Path>,
+        cmdline: &str,
+        vcpus: u32,
+        memory_bytes: u64,
+        disk_path: Option<&Path>,
+        workspace_dir: &Path,
+        vsock_socket: &Path,
+        net_socket: &Path,
+        serial_log: &Path,
+        unmodified: bool,
+    ) -> CoreVmmBootSpec {
+        CoreVmmBootSpec {
+            kernel_path: kernel_path.display().to_string(),
+            initrd_path: (!unmodified)
+                .then(|| initrd_path.map(|p| p.display().to_string()))
+                .flatten(),
+            cmdline: cmdline.to_string(),
+            vcpus,
+            memory_bytes,
+            disk_path: disk_path.map(|p| p.display().to_string()),
+            disk_readonly: false,
+            workspace_dir: (!unmodified).then(|| workspace_dir.display().to_string()),
+            vsock_socket: (!unmodified).then(|| vsock_socket.display().to_string()),
+            net_socket: Some(net_socket.display().to_string()),
+            serial_log: Some(serial_log.display().to_string()),
+            guest_cid: 3,
+            enable_vsock: !unmodified,
+            use_mmio_timer_24mhz: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn vm_boot_core_vmm(
+        &self,
+        kpath: PathBuf,
+        eff_initrd: Option<String>,
+        mut full_cmdline: String,
+        eff_vcpus: u32,
+        eff_mem: u64,
+        vm_name: Option<String>,
+        rootfs_image: Option<String>,
+        persistent: bool,
+        unmodified: bool,
+        persistent_ws_dir: Option<String>,
+    ) -> FabricResult<(
+        [u8; 16],
+        String,
+        PathBuf,
+        PathBuf,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<UnixListener>,
+        PathBuf,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        String,
+        String,
+    )> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err(FabricError::Unsupported(
+                "core.vmm requires aarch64 host (macOS ARM64 or Linux ARM64)".into(),
+            ));
+        }
+        let id = *blake3::hash(
+            format!(
+                "core.vmm/{}/{}/{}",
+                self.identity.node_name,
+                vm_name.as_deref().unwrap_or("anon"),
+                BootTime::now().as_millis()
+            )
+            .as_bytes(),
+        )
+        .as_bytes()[..16]
+            .as_chunks::<16>()
+            .0
+            .first()
+            .expect("16 bytes");
+        let id_hex = hex_encode(&id);
+        let slot_dir = self.config.state_dir.join("core-vmm").join(&id_hex);
+        fs::create_dir_all(&slot_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir {}: {e}", slot_dir.display())))?;
+
+        let (attached_disk, eph_disk) = self.prepare_rootfs_disk(
+            &id_hex,
+            vm_name.as_deref(),
+            rootfs_image.as_deref(),
+            persistent,
+        )?;
+        if attached_disk.is_some() {
+            if unmodified {
+                if !full_cmdline.contains("root=") {
+                    full_cmdline = format!("root=/dev/vda rw {full_cmdline}").trim().to_string();
+                }
+            } else if !full_cmdline.contains("fabric.rootfs=") {
+                full_cmdline.push_str(" fabric.rootfs=/dev/vda");
+            }
+        }
+        if !full_cmdline.contains("console=") {
+            full_cmdline = format!("console=ttyAMA0 earlycon=pl011,0x09000000 {full_cmdline}")
+                .trim()
+                .to_string();
+        }
+        let ws_dir = persistent_ws_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config.state_dir.join("workspaces").join(&id_hex));
+        fs::create_dir_all(&ws_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir ws {}: {e}", ws_dir.display())))?;
+
+        let api_socket = short_unix_sock(&slot_dir, "api", &id_hex, "sock");
+        let vsock_socket = short_unix_sock(&slot_dir, "vsock", &id_hex, "sock");
+        let net_socket = short_unix_sock(&slot_dir, "net", &id_hex, "sock");
+        let serial_log = slot_dir.join("serial.log");
+
+        #[cfg(unix)]
+        let (fleet_path, fleet_listener) = if unmodified {
+            (None, None)
+        } else {
+            let (fp, fl) = Self::bind_guest_fleet_listener(&vsock_socket)?;
+            (Some(fp), Some(fl))
+        };
+        #[cfg(not(unix))]
+        let (fleet_path, fleet_listener): (Option<PathBuf>, Option<UnixListener>) = (None, None);
+
+        let spec = self.build_core_vmm_boot_spec(
+            &kpath,
+            eff_initrd.as_deref().map(Path::new),
+            &full_cmdline,
+            eff_vcpus,
+            eff_mem,
+            attached_disk.as_deref(),
+            &ws_dir,
+            &vsock_socket,
+            &net_socket,
+            &serial_log,
+            unmodified,
+        );
+        if let Err(e) = self.core_vmm_driver.boot(&id_hex, &api_socket, spec).await {
+            if let Some(ref fp) = fleet_path {
+                let _ = fs::remove_file(fp);
+            }
+            if let Some(ref p) = eph_disk {
+                let _ = fs::remove_file(p);
+            }
+            let _ = fs::remove_file(&api_socket);
+            let _ = fs::remove_file(&vsock_socket);
+            let _ = fs::remove_file(&net_socket);
+            return Err(e);
+        }
+        let st_label = if unmodified {
+            "Running (CoreVMM-Level0)".to_string()
+        } else {
+            "Running (CoreVMM-Interactive)".to_string()
+        };
+        Ok((
+            id,
+            id_hex,
+            api_socket,
+            net_socket,
+            (!unmodified).then_some(vsock_socket),
+            fleet_path,
+            fleet_listener,
+            ws_dir,
+            attached_disk,
+            eph_disk,
+            st_label,
+            full_cmdline,
+        ))
+    }
+
+    pub(crate) async fn handle_m21_peer_op(
+        &self,
+        _sender_host_id: HostId,
+        op: PeerFrameOp,
+        payload: &[u8],
+    ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
+        match op {
+            PeerFrameOp::CoreVmmMigBegin => Some(
+                async {
+                    let req: CoreVmmMigBeginReq = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode CoreVmmMigBegin: {e}")))?;
+                    let resp = self.handle_core_vmm_mig_begin(req).await?;
+                    let out = minicbor::to_vec(&resp)
+                        .map_err(|e| FabricError::InvalidState(format!("encode CoreVmmMigBeginResp: {e}")))?;
+                    Ok((PeerFrameOp::CoreVmmMigBegin, out))
+                }
+                .await,
+            ),
+            PeerFrameOp::CoreVmmMigRamPages => Some(
+                async {
+                    let req: CoreVmmMigRamPagesReq = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode CoreVmmMigRamPages: {e}")))?;
+                    self.handle_core_vmm_mig_ram_pages(req).await?;
+                    Ok((PeerFrameOp::Ack, Vec::new()))
+                }
+                .await,
+            ),
+            PeerFrameOp::CoreVmmMigCutover => Some(
+                async {
+                    let req: CoreVmmMigCutoverReq = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode CoreVmmMigCutover: {e}")))?;
+                    let resp = self.handle_core_vmm_mig_cutover(req).await?;
+                    let out = minicbor::to_vec(&resp)
+                        .map_err(|e| FabricError::InvalidState(format!("encode CoreVmmMigCutoverResp: {e}")))?;
+                    Ok((PeerFrameOp::CoreVmmMigCutover, out))
+                }
+                .await,
+            ),
+            PeerFrameOp::CoreVmmShadowEpochPush => Some(
+                async {
+                    let req: CoreVmmShadowEpochPushReq = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode CoreVmmShadowEpochPush: {e}")))?;
+                    let resp = self.handle_core_vmm_shadow_epoch_push(req).await?;
+                    let out = minicbor::to_vec(&resp)
+                        .map_err(|e| FabricError::InvalidState(format!("encode ShadowEpochAckResp: {e}")))?;
+                    Ok((PeerFrameOp::CoreVmmShadowEpochPush, out))
+                }
+                .await,
+            ),
+            PeerFrameOp::CoreVmmTestPaging => Some(
+                async {
+                    let req: CoreVmmTestPagingReq = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode CoreVmmTestPaging: {e}")))?;
+                    let (evicted, fault_ins, roundtrip_ok, detail) = self
+                        .test_local_core_vmm_paging(&req.vm_name_or_id, req.offset_bytes)
+                        .await?;
+                    let out = minicbor::to_vec(&CoreVmmTestPagingResp {
+                        evicted,
+                        fault_ins,
+                        roundtrip_ok,
+                        detail,
+                    })
+                    .map_err(|e| FabricError::InvalidState(format!("encode CoreVmmTestPagingResp: {e}")))?;
+                    Ok((PeerFrameOp::CoreVmmTestPaging, out))
+                }
+                .await,
+            ),
+            _ => None,
+        }
+    }
+
+    async fn handle_core_vmm_mig_begin(
+        &self,
+        req: CoreVmmMigBeginReq,
+    ) -> FabricResult<CoreVmmMigBeginResp> {
+        let dst_vm_id = *blake3::hash(
+            format!("core.vmm/dst/{}/{}", req.mig_id, BootTime::now().as_millis()).as_bytes(),
+        )
+        .as_bytes()[..16]
+            .as_chunks::<16>()
+            .0
+            .first()
+            .expect("16 bytes");
+        let dst_vm_id_hex = hex_encode(&dst_vm_id);
+        let slot_dir = self.config.state_dir.join("core-vmm").join(&dst_vm_id_hex);
+        let snap_dir = slot_dir.join("mig-snap");
+        fs::create_dir_all(&snap_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir mig-snap: {e}")))?;
+        let ws_dir = self.config.state_dir.join("workspaces").join(if req.persistent {
+            req.vm_name.clone()
+        } else {
+            dst_vm_id_hex.clone()
+        });
+        fs::create_dir_all(&ws_dir)
+            .map_err(|e| FabricError::Transport(format!("mkdir ws_dir: {e}")))?;
+
+        let api_socket = short_unix_sock(&slot_dir, "api", &dst_vm_id_hex, "sock");
+        let vsock_socket = short_unix_sock(&slot_dir, "vsock", &dst_vm_id_hex, "sock");
+        let net_socket = short_unix_sock(&slot_dir, "net", &dst_vm_id_hex, "sock");
+        let serial_log = slot_dir.join("serial.log");
+
+        #[cfg(unix)]
+        let (fleet_socket, fleet_listener) = if req.unmodified {
+            (None, None)
+        } else {
+            let (fp, fl) = Self::bind_guest_fleet_listener(&vsock_socket)?;
+            (Some(fp), Some(fl))
+        };
+        #[cfg(not(unix))]
+        let (fleet_socket, fleet_listener): (Option<PathBuf>, Option<UnixListener>) = (None, None);
+
+        let disk_path = if req.disk_size > 0 {
+            let p = self
+                .config
+                .state_dir
+                .join("disks")
+                .join(format!("{}.ext4", req.vm_name));
+            clone_base_disk_if_missing(self.host_caps.default_rootfs.as_deref(), &p, req.disk_size)?;
+            Some(p)
+        } else {
+            None
+        };
+        let existing_disk_hashes = disk_path
+            .as_deref()
+            .and_then(|p| hash_disk_blocks_1mb(p).ok())
+            .map(|(_, h)| h)
+            .unwrap_or_default();
+
+        ensure_ram_file_len(&snap_dir.join("memory.raw"), req.memory_bytes.max(64 * 1024 * 1024))?;
+        self.core_vmm_driver
+            .spawn_worker(&dst_vm_id_hex, &api_socket)
+            .await?;
+
+        self.core_vmm_mig_staging.lock().await.insert(
+            req.mig_id.clone(),
+            CoreVmmMigStaging {
+                dst_vm_id,
+                dst_vm_id_hex: dst_vm_id_hex.clone(),
+                vm_name: req.vm_name.clone(),
+                vcpus: req.vcpus.max(1),
+                memory_bytes: req.memory_bytes.max(64 * 1024 * 1024),
+                disk_size: req.disk_size,
+                workspace_id: req.workspace_id,
+                persistent: req.persistent,
+                unmodified: req.unmodified,
+                enable_gpu: req.enable_gpu,
+                cmdline: req.cmdline,
+                snap_dir,
+                api_socket,
+                disk_path,
+                workspace_dir: ws_dir,
+                vsock_socket,
+                net_socket,
+                fleet_socket,
+                fleet_listener,
+                serial_log,
+            },
+        );
+        if req.for_shadow {
+            let now_ms = BootTime::now().as_millis();
+            self.shadow_sessions.lock().await.insert(
+                req.vm_name.clone(),
+                ShadowSessionState {
+                    vm_name: req.vm_name.clone(),
+                    mig_id: req.mig_id,
+                    role: "shadow".to_string(),
+                    shadow_peer: self.identity.node_name.clone(),
+                    primary_node: req.shadow_peer_node.unwrap_or_default(),
+                    ha_mode: HaMode::ShadowLive,
+                    committed_epoch: 0,
+                    fencing_token: 0,
+                    last_ack_boot_ms: now_ms,
+                    last_primary_contact_ms: now_ms,
+                    rtt_us: 0,
+                    t_max_shadow_ms: CORE_VMM_SHADOW_T_MAX_MS,
+                    witness_quorum_ok: false,
+                    lan_storage_domains: 0,
+                    writable_layer2: false,
+                    local_exdev_scratch_disabled: true,
+                    epoch_buffer: ShadowEpochBuffer::new(0),
+                    degraded_reason: None,
+                    promoted: false,
+                    rto_ms: None,
+                    witness_nodes: Vec::new(),
+                    pending_epoch: 0,
+                    pending_ram_pages: Vec::new(),
+                    pending_disk_blocks: Vec::new(),
+                    stop_notify: Arc::new(Notify::new()),
+                },
+            );
+            self.spawn_shadow_watcher(req.vm_name);
+        }
+        Ok(CoreVmmMigBeginResp {
+            dst_vm_id_hex,
+            existing_disk_hashes,
+        })
+    }
+
+    async fn handle_core_vmm_mig_ram_pages(
+        &self,
+        req: CoreVmmMigRamPagesReq,
+    ) -> FabricResult<()> {
+        let (ram_path, mem_bytes, disk_path_opt, disk_size) = {
+            let guard = self.core_vmm_mig_staging.lock().await;
+            let st = guard
+                .get(&req.mig_id)
+                .ok_or_else(|| FabricError::NotFound("unknown core.vmm migration id".into()))?;
+            (
+                st.snap_dir.join("memory.raw"),
+                st.memory_bytes,
+                st.disk_path.clone(),
+                st.disk_size,
+            )
+        };
+        let pages = req.pages;
+        let disk_blocks = req.disk_blocks.unwrap_or_default();
+        tokio::task::spawn_blocking(move || -> FabricResult<()> {
+            if !pages.is_empty() {
+                apply_ram_pages_to_file(&ram_path, mem_bytes, &pages)?;
+            }
+            if !disk_blocks.is_empty() {
+                if let Some(ref dp) = disk_path_opt {
+                    apply_disk_blocks_1mb(dp, disk_size, &disk_blocks)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FabricError::Transport(format!("join apply core.vmm pages: {e}")))??;
+        Ok(())
+    }
+
+    pub(crate) async fn finalize_restored_core_vmm(
+        &self,
+        st: CoreVmmMigStaging,
+        resume: bool,
+    ) -> FabricResult<(DaemonVmInfo, u64)> {
+        let t0 = Instant::now();
+        let kpath = self
+            .host_caps
+            .default_kernel
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| FabricError::NotFound("missing default kernel for core.vmm restore".into()))?;
+        let initrd = self.host_caps.default_initrd.as_deref().map(Path::new);
+        let spec = self.build_core_vmm_boot_spec(
+            &kpath,
+            initrd,
+            &st.cmdline,
+            st.vcpus,
+            st.memory_bytes,
+            st.disk_path.as_deref(),
+            &st.workspace_dir,
+            &st.vsock_socket,
+            &st.net_socket,
+            &st.serial_log,
+            st.unmodified,
+        );
+        self.core_vmm_driver
+            .restore(&st.dst_vm_id_hex, &st.api_socket, &st.snap_dir, spec, resume)
+            .await?;
+        let restore_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+        let fleet_shutdown = Arc::new(Notify::new());
+        let last_synced_ws_root = Arc::new(AsyncMutex::new(None));
+        let last_local_ws_hash = Arc::new(AsyncMutex::new(
+            compute_local_ws_hash(&st.workspace_dir).ok(),
+        ));
+        let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
+        let state_label = if st.unmodified {
+            "Running (CoreVMM-Level0)".to_string()
+        } else {
+            "Running (CoreVMM-Interactive)".to_string()
+        };
+        let info = DaemonVmInfo {
+            vm_id_hex: st.dst_vm_id_hex.clone(),
+            runtime_id: "core.vmm".to_string(),
+            state: state_label,
+            vcpus: st.vcpus,
+            memory_bytes: st.memory_bytes,
+            started_at_boot_ms: BootTime::now().as_millis(),
+            last_snapshot_root: None,
+            owner_node: Some(self.identity.node_name.clone()),
+            workspace_id: st.workspace_id.clone(),
+            vm_name: Some(st.vm_name.clone()),
+            rootfs_image: st.disk_path.as_ref().map(|p| p.display().to_string()),
+            persistent: Some(st.persistent),
+            unmodified: Some(st.unmodified),
+            enable_gpu: Some(st.enable_gpu),
+            wg_vip: Some(vip6.to_string()),
+            standby_shadow: None,
+            durable_disk_root_hex: None,
+            guest_ip: st.unmodified.then(|| "10.200.0.42".to_string()),
+        };
+        self.vms.lock().await.insert(
+            st.dst_vm_id_hex.clone(),
+            TrackedDaemonVm {
+                vm_id: st.dst_vm_id,
+                info: info.clone(),
+                live_ch: false,
+                live_core_vmm_sock: Some(st.api_socket),
+                core_vmm_net_socket: Some(st.net_socket),
+                core_vmm_cmdline: Some(st.cmdline),
+                vz_outcome: None,
+                live_vz: None,
+                vsock_socket: (!st.unmodified).then_some(st.vsock_socket),
+                fleet_socket: st.fleet_socket,
+                fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
+                workspace_dir: Some(st.workspace_dir.clone()),
+                ephemeral_rootfs: None,
+                interactive: !st.unmodified,
+                last_synced_ws_root: Arc::clone(&last_synced_ws_root),
+                last_local_ws_hash: Arc::clone(&last_local_ws_hash),
+            },
+        );
+        #[cfg(unix)]
+        if let Some(listener) = st.fleet_listener {
+            self.spawn_guest_fleet_proxy(
+                st.dst_vm_id_hex.clone(),
+                listener,
+                Arc::clone(&fleet_shutdown),
+            );
+        }
+        if !st.unmodified {
+            if let Some(ref ws_id) = st.workspace_id {
+                self.spawn_workspace_auto_sync_watcher(
+                    st.dst_vm_id_hex.clone(),
+                    st.workspace_dir,
+                    ws_id.clone(),
+                    last_synced_ws_root,
+                    last_local_ws_hash,
+                    Arc::clone(&fleet_shutdown),
+                );
+            }
+        }
+        self.publish_vip_and_lease(
+            &st.vm_name,
+            &st.dst_vm_id_hex,
+            st.vcpus,
+            st.memory_bytes,
+            st.workspace_id,
+            st.persistent,
+            st.enable_gpu,
+            None,
+        )
+        .await;
+        Ok((info, restore_ms))
+    }
+
+    async fn handle_core_vmm_mig_cutover(
+        &self,
+        req: CoreVmmMigCutoverReq,
+    ) -> FabricResult<CoreVmmMigCutoverResp> {
+        let st = self
+            .core_vmm_mig_staging
+            .lock()
+            .await
+            .remove(&req.mig_id)
+            .ok_or_else(|| FabricError::NotFound("unknown core.vmm migration id".into()))?;
+        let ram_path = st.snap_dir.join("memory.raw");
+        let mem_bytes = st.memory_bytes;
+        let final_pages = req.final_ram_pages;
+        let disk_path_opt = st.disk_path.clone();
+        let disk_size = st.disk_size;
+        let disk_blocks = req.dirty_disk_blocks;
+        tokio::task::spawn_blocking(move || -> FabricResult<()> {
+            apply_ram_pages_to_file(&ram_path, mem_bytes, &final_pages)?;
+            if let Some(ref dp) = disk_path_opt {
+                apply_disk_blocks_1mb(dp, disk_size, &disk_blocks)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FabricError::Transport(format!("join cutover apply: {e}")))??;
+
+        write_atomic_local(&st.snap_dir.join("core-vmm-state.cbor"), &req.state_cbor)?;
+        if !st.unmodified {
+            if let Some(ref ws) = req.workspace_manifest {
+                let _ = self.hydrate_workspace_dir(&st.workspace_dir, ws).await;
+            }
+        }
+        let (mut info, restore_ms) = self.finalize_restored_core_vmm(st, true).await?;
+        info.last_snapshot_root = Some(req.checkpoint_digest);
+        if let Some(v) = self.vms.lock().await.get_mut(&info.vm_id_hex) {
+            v.info.last_snapshot_root = info.last_snapshot_root;
+        }
+        Ok(CoreVmmMigCutoverResp {
+            new_vm_id_hex: info.vm_id_hex,
+            restore_ms,
+        })
+    }
+
+    /// Execute cross-OS live pre-copy RAM migration across unified ARM64 `core.vmm` (`M21-4`).
+    pub(crate) async fn vm_migrate_live_core_vmm(
+        &self,
+        src_vm_id_hex: &str,
+        dst_peer: &PeerEntry,
+    ) -> FabricResult<DaemonControlResp> {
+        let (api_sock, src_info, disk_path_opt, cmdline) = {
+            let guard = self.vms.lock().await;
+            let tracked = guard
+                .get(src_vm_id_hex)
+                .ok_or_else(|| FabricError::NotFound(format!("vm {src_vm_id_hex} not found")))?;
+            let api = tracked
+                .live_core_vmm_sock
+                .clone()
+                .ok_or_else(|| FabricError::Unsupported("source VM is not core.vmm".into()))?;
+            (
+                api,
+                tracked.info.clone(),
+                tracked.info.rootfs_image.as_ref().map(PathBuf::from),
+                tracked.core_vmm_cmdline.clone().unwrap_or_default(),
+            )
+        };
+        let profile = match call_worker(&api_sock, &CoreVmmWorkerReq::HostProfile)? {
+            CoreVmmWorkerResp::HostProfile(p) => p,
+            CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
+            other => return Err(FabricError::InvalidState(format!("unexpected profile: {other:?}"))),
+        };
+        if profile.host_page_size > 16_384 || profile.host_dax_enabled {
+            return Err(FabricError::Denied(
+                "core.vmm cross-OS live migration requires host_page_size <= 16 KiB and DAX off"
+                    .into(),
+            ));
+        }
+        let vm_name = src_info
+            .vm_name
+            .clone()
+            .unwrap_or_else(|| src_vm_id_hex.to_string());
+        let unmodified = src_info.unmodified.unwrap_or(false);
+        let disk_size = disk_path_opt
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        let mig_id = format!("cvmm-{vm_name}-{}", BootTime::now().as_millis());
+        let begin_req = CoreVmmMigBeginReq {
+            mig_id: mig_id.clone(),
+            vm_name: vm_name.clone(),
+            vcpus: src_info.vcpus,
+            memory_bytes: src_info.memory_bytes,
+            disk_size,
+            workspace_id: src_info.workspace_id.clone(),
+            persistent: src_info.persistent.unwrap_or(false),
+            unmodified,
+            enable_gpu: src_info.enable_gpu.unwrap_or(false),
+            cmdline,
+            for_shadow: false,
+            shadow_peer_node: None,
+        };
+        let begin_env = self
+            .call_peer_entry(
+                dst_peer,
+                PeerFrameOp::CoreVmmMigBegin,
+                minicbor::to_vec(&begin_req)
+                    .map_err(|e| FabricError::InvalidState(format!("encode CoreVmmMigBegin: {e}")))?,
+            )
+            .await?;
+        let begin_resp: CoreVmmMigBeginResp = minicbor::decode(&begin_env.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode CoreVmmMigBeginResp: {e}")))?;
+
+        let slot_dir = self.config.state_dir.join("core-vmm").join(src_vm_id_hex);
+        let _ = fs::create_dir_all(&slot_dir);
+        let _ = call_worker(&api_sock, &CoreVmmWorkerReq::EnableDirtyLog)?;
+
+        let mut precopy_rounds = 1u32;
+        let mut dirty_pages_transferred = 0u64;
+
+        // Round 1: full live RAM dump without pausing vCPUs.
+        let r1_path = slot_dir.join("precopy-r1.raw");
+        match call_worker(
+            &api_sock,
+            &CoreVmmWorkerReq::DumpRamLive {
+                out_path: r1_path.display().to_string(),
+            },
+        )? {
+            CoreVmmWorkerResp::Ack => {}
+            CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
+            other => return Err(FabricError::InvalidState(format!("unexpected DumpRamLive: {other:?}"))),
+        }
+        let r1_path_c = r1_path.clone();
+        let r1_pages = tokio::task::spawn_blocking(move || read_nonzero_raw_ram_pages(&r1_path_c))
+            .await
+            .map_err(|e| FabricError::Transport(format!("join r1 scan: {e}")))??;
+        let _ = fs::remove_file(&r1_path);
+        for chunk in r1_pages.chunks(CORE_VMM_PAGES_PER_BATCH) {
+            let frame = CoreVmmMigRamPagesReq {
+                mig_id: mig_id.clone(),
+                round: 1,
+                pages: chunk.to_vec(),
+                disk_blocks: None,
+            };
+            self.call_peer_entry(
+                dst_peer,
+                PeerFrameOp::CoreVmmMigRamPages,
+                minicbor::to_vec(&frame)
+                    .map_err(|e| FabricError::InvalidState(format!("encode r1 pages: {e}")))?,
+            )
+            .await?;
+            dirty_pages_transferred = dirty_pages_transferred.saturating_add(chunk.len() as u64);
+        }
+
+        // Rounds 2..=4: live dirty-page deltas without pausing vCPUs.
+        let delta_path = slot_dir.join("precopy-delta.bin");
+        for round in 2..=4u32 {
+            match call_worker(
+                &api_sock,
+                &CoreVmmWorkerReq::TakeDirtyRamDelta {
+                    out_path: delta_path.display().to_string(),
+                },
+            )? {
+                CoreVmmWorkerResp::DirtyDeltaDone { .. } => {}
+                CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
+                other => return Err(FabricError::InvalidState(format!("unexpected delta: {other:?}"))),
+            }
+            let dp_c = delta_path.clone();
+            let pages = tokio::task::spawn_blocking(move || read_dirty_delta_file(&dp_c))
+                .await
+                .map_err(|e| FabricError::Transport(format!("join delta read: {e}")))??;
+            let _ = fs::remove_file(&delta_path);
+            precopy_rounds = round;
+            let total_dirty = pages.len();
+            for chunk in pages.chunks(CORE_VMM_PAGES_PER_BATCH) {
+                let frame = CoreVmmMigRamPagesReq {
+                    mig_id: mig_id.clone(),
+                    round,
+                    pages: chunk.to_vec(),
+                    disk_blocks: None,
+                };
+                self.call_peer_entry(
+                    dst_peer,
+                    PeerFrameOp::CoreVmmMigRamPages,
+                    minicbor::to_vec(&frame)
+                        .map_err(|e| FabricError::InvalidState(format!("encode r{round} pages: {e}")))?,
+                )
+                .await?;
+                dirty_pages_transferred = dirty_pages_transferred.saturating_add(chunk.len() as u64);
+            }
+            if total_dirty <= 128 {
+                break;
+            }
+        }
+
+        if !unmodified {
+            #[cfg(unix)]
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.send_guest_agent_rpc(src_vm_id_hex, &GuestAgentReq::FsQuiesce),
+                )
+                .await;
+            }
+        }
+
+        let t_pause = Instant::now();
+        let snap_dir = slot_dir.join("mig-final");
+        match call_worker(
+            &api_sock,
+            &CoreVmmWorkerReq::SnapshotDelta {
+                out_dir: snap_dir.display().to_string(),
+                resume_after: false,
+                full_ram: false,
+            },
+        )? {
+            CoreVmmWorkerResp::SnapshotDone { .. } => {}
+            CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
+            other => return Err(FabricError::InvalidState(format!("unexpected snap: {other:?}"))),
+        }
+        let pause_ms = t_pause.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+        let cut_res: FabricResult<(CoreVmmMigCutoverResp, Option<WorkspaceBundleManifest>)> = async {
+            let dp_final = snap_dir.join("dirty-pages.bin");
+            let final_pages = tokio::task::spawn_blocking(move || read_dirty_delta_file(&dp_final))
+                .await
+                .map_err(|e| FabricError::Transport(format!("join final delta: {e}")))??;
+            let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
+            let dirty_disk_blocks = if let Some(ref dp) = disk_path_opt {
+                let dp_c = dp.clone();
+                tokio::task::spawn_blocking(move || read_dirty_disk_blocks_1mb(&dp_c, &mut prev_disk_hashes))
+                    .await
+                    .map_err(|e| FabricError::Transport(format!("join disk diff: {e}")))??
+            } else {
+                Vec::new()
+            };
+            let state_cbor = fs::read(snap_dir.join("core-vmm-state.cbor"))
+                .map_err(|e| FabricError::Transport(format!("read core-vmm-state.cbor: {e}")))?;
+            let manifest = if unmodified {
+                None
+            } else {
+                self.pack_local_workspace(src_vm_id_hex).await.ok()
+            };
+            if let Some(ref m) = manifest {
+                for entry in &m.files {
+                    if let Ok(data) = self.cas_get(entry.digest).await {
+                        let _ = self
+                            .push_chunk_to_addr(&dst_peer.connect_addr, entry.digest, data)
+                            .await;
+                    }
+                }
+            }
+            let checkpoint_digest = Digest32(*blake3::hash(&state_cbor).as_bytes());
+            let mut send_final = final_pages;
+            if send_final.len() > CORE_VMM_PAGES_PER_BATCH {
+                let tail = send_final.split_off(CORE_VMM_PAGES_PER_BATCH);
+                for chunk in tail.chunks(CORE_VMM_PAGES_PER_BATCH) {
+                    let frame = CoreVmmMigRamPagesReq {
+                        mig_id: mig_id.clone(),
+                        round: precopy_rounds.saturating_add(1),
+                        pages: chunk.to_vec(),
+                        disk_blocks: None,
+                    };
+                    self.call_peer_entry(
+                        dst_peer,
+                        PeerFrameOp::CoreVmmMigRamPages,
+                        minicbor::to_vec(&frame).map_err(|e| {
+                            FabricError::InvalidState(format!("encode tail pages: {e}"))
+                        })?,
+                    )
+                    .await?;
+                    dirty_pages_transferred =
+                        dirty_pages_transferred.saturating_add(chunk.len() as u64);
+                }
+            }
+            dirty_pages_transferred =
+                dirty_pages_transferred.saturating_add(send_final.len() as u64);
+            for chunk in dirty_disk_blocks.chunks(4) {
+                let frame = CoreVmmMigRamPagesReq {
+                    mig_id: mig_id.clone(),
+                    round: precopy_rounds.saturating_add(2),
+                    pages: Vec::new(),
+                    disk_blocks: Some(chunk.to_vec()),
+                };
+                self.call_peer_entry(
+                    dst_peer,
+                    PeerFrameOp::CoreVmmMigRamPages,
+                    minicbor::to_vec(&frame)
+                        .map_err(|e| FabricError::InvalidState(format!("encode disk blocks: {e}")))?,
+                )
+                .await?;
+            }
+            let cut_req = CoreVmmMigCutoverReq {
+                mig_id,
+                final_ram_pages: send_final,
+                dirty_disk_blocks: Vec::new(),
+                state_cbor,
+                workspace_manifest: manifest.clone(),
+                checkpoint_digest,
+            };
+            let cut_env = self
+                .call_peer_entry(
+                    dst_peer,
+                    PeerFrameOp::CoreVmmMigCutover,
+                    minicbor::to_vec(&cut_req)
+                        .map_err(|e| FabricError::InvalidState(format!("encode cutover: {e}")))?,
+                )
+                .await?;
+            let cut_resp: CoreVmmMigCutoverResp = minicbor::decode(&cut_env.payload)
+                .map_err(|e| FabricError::InvalidState(format!("decode cutover resp: {e}")))?;
+            Ok((cut_resp, manifest))
+        }
+        .await;
+
+        let (cut_resp, manifest) = match cut_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
+                return Err(e);
+            }
+        };
+        let _ = fs::remove_dir_all(&snap_dir);
+        let _ = self.stop_local_vm_internal(src_vm_id_hex, false).await;
+
+        let mut moved_info = src_info;
+        moved_info.vm_id_hex = cut_resp.new_vm_id_hex.clone();
+        moved_info.owner_node = Some(dst_peer.meta.node_name.clone());
+        self.remote_vms.lock().await.insert(
+            cut_resp.new_vm_id_hex.clone(),
+            RemoteVmRoute {
+                owner_node: dst_peer.meta.node_name.clone(),
+                connect_addr: dst_peer.connect_addr.clone(),
+                info: moved_info,
+            },
+        );
+        let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
+        self.multipath.lock().await.apply_vip_moved(VipMovedRecord {
+            vm_name,
+            wg_vip: vip6.to_string(),
+            nat46_v4: nat46.to_string(),
+            owner_host_id: dst_peer.meta.host_id,
+            owner_node: dst_peer.meta.node_name.clone(),
+            epoch: BootTime::now().as_millis(),
+        });
+        Ok(DaemonControlResp::VmMigrated {
+            old_vm_id_hex: src_vm_id_hex.to_string(),
+            new_vm_id_hex: cut_resp.new_vm_id_hex,
+            source_node: self.identity.node_name.clone(),
+            target_node: dst_peer.meta.node_name.clone(),
+            workspace_root_hex: manifest
+                .as_ref()
+                .map(|m| hex_encode(&m.root_digest.0))
+                .unwrap_or_default(),
+            files_migrated: manifest.as_ref().map_or(0, |m| m.files.len() as u32),
+            live_precopy: Some(true),
+            precopy_rounds: Some(precopy_rounds),
+            dirty_pages_transferred: Some(dirty_pages_transferred),
+            pause_ms: Some(pause_ms),
+            restore_ms: Some(cut_resp.restore_ms),
+        })
+    }
+
+    async fn handle_core_vmm_shadow_epoch_push(
+        &self,
+        req: CoreVmmShadowEpochPushReq,
+    ) -> FabricResult<crate::daemon_m20::ShadowEpochAckResp> {
+        let now_ms = BootTime::now().as_millis();
+        let (mig_id, ram_pages, disk_blocks) = {
+            let mut guard = self.shadow_sessions.lock().await;
+            let st = guard.get_mut(&req.vm_name).ok_or_else(|| {
+                FabricError::NotFound(format!("no shadow session for '{}'", req.vm_name))
+            })?;
+            if st.promoted {
+                return Err(FabricError::Denied("shadow already promoted".into()));
+            }
+            st.last_primary_contact_ms = now_ms;
+            st.primary_node = req.primary_node.clone();
+            st.fencing_token = req.fencing_token;
+            st.witness_nodes = req.witness_nodes.clone();
+            st.writable_layer2 = req.writable_layer2;
+            st.lan_storage_domains = req.lan_storage_domains;
+            st.t_max_shadow_ms = req.t_max_shadow_ms;
+            st.rtt_us = req.rtt_us;
+            st.witness_quorum_ok = req.witness_nodes.len() + 2 >= 3;
+            if req.epoch != st.pending_epoch {
+                st.pending_ram_pages.clear();
+                st.pending_disk_blocks.clear();
+                st.pending_epoch = req.epoch;
+            }
+            st.pending_ram_pages.extend(req.ram_pages);
+            st.pending_disk_blocks.extend(req.disk_blocks);
+            if !req.is_final {
+                return Ok(crate::daemon_m20::ShadowEpochAckResp {
+                    epoch: req.epoch,
+                    committed: false,
+                });
+            }
+            (
+                st.mig_id.clone(),
+                std::mem::take(&mut st.pending_ram_pages),
+                std::mem::take(&mut st.pending_disk_blocks),
+            )
+        };
+        let (snap_dir, mem_bytes, disk_path_opt, disk_size, ws_dir, unmodified) = {
+            let guard = self.core_vmm_mig_staging.lock().await;
+            let st = guard
+                .get(&mig_id)
+                .ok_or_else(|| FabricError::NotFound("core.vmm shadow staging missing".into()))?;
+            (
+                st.snap_dir.clone(),
+                st.memory_bytes,
+                st.disk_path.clone(),
+                st.disk_size,
+                st.workspace_dir.clone(),
+                st.unmodified,
+            )
+        };
+        let ram_path = snap_dir.join("memory.raw");
+        tokio::task::spawn_blocking(move || -> FabricResult<()> {
+            if !ram_pages.is_empty() {
+                apply_ram_pages_to_file(&ram_path, mem_bytes, &ram_pages)?;
+            }
+            if !disk_blocks.is_empty() {
+                if let Some(ref dp) = disk_path_opt {
+                    apply_disk_blocks_1mb(dp, disk_size, &disk_blocks)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FabricError::Transport(format!("join shadow apply: {e}")))??;
+        if let Some(state_cbor) = req.state_cbor {
+            write_atomic_local(&snap_dir.join("core-vmm-state.cbor"), &state_cbor)?;
+        }
+        if !unmodified {
+            if let Some(ref ws) = req.workspace_manifest {
+                let _ = self.hydrate_workspace_dir(&ws_dir, ws).await;
+            }
+        }
+        if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
+            st.committed_epoch = req.epoch;
+            st.last_ack_boot_ms = BootTime::now().as_millis();
+            st.last_primary_contact_ms = st.last_ack_boot_ms;
+        }
+        Ok(crate::daemon_m20::ShadowEpochAckResp {
+            epoch: req.epoch,
+            committed: true,
+        })
+    }
+
+    /// Enable opt-in cross-OS `ha_mode = shadow_live` on a running `core.vmm` ARM64 VM (`M21-5`).
+    pub(crate) async fn vm_shadow_enable_core_vmm(
+        &self,
+        vm_name: &str,
+        shadow_peer_name: &str,
+        epoch_ms: u64,
+        writable_layer2: bool,
+        bmc_pdu_fence: bool,
+    ) -> FabricResult<ShadowLiveStatus> {
+        let (src_vm_id_hex, api_sock, src_info, disk_path_opt, cmdline) = {
+            let guard = self.vms.lock().await;
+            let tracked = guard
+                .values()
+                .find(|v| v.info.vm_name.as_deref() == Some(vm_name) || v.info.vm_id_hex == vm_name)
+                .ok_or_else(|| FabricError::NotFound(format!("local VM '{vm_name}' not found")))?;
+            let api = tracked
+                .live_core_vmm_sock
+                .clone()
+                .ok_or_else(|| FabricError::Unsupported("VM is not core.vmm".into()))?;
+            (
+                tracked.info.vm_id_hex.clone(),
+                api,
+                tracked.info.clone(),
+                tracked.info.rootfs_image.as_ref().map(PathBuf::from),
+                tracked.core_vmm_cmdline.clone().unwrap_or_default(),
+            )
+        };
+        let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
+        let (shadow_tier, _shadow_addr, shadow_rtt_us) = self
+            .probe_best_direct_rtt_us(&shadow_peer)
+            .await
+            .ok_or_else(|| {
+                FabricError::Denied(format!(
+                    "no direct < 2 ms LAN/Thunderbolt underlay reachable for shadow peer '{shadow_peer_name}'"
+                ))
+            })?;
+
+        let all_peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let mut lan_witnesses = Vec::new();
+        let mut max_witness_rtt_us = shadow_rtt_us;
+        for p in &all_peers {
+            if p.meta.host_id == shadow_peer.meta.host_id {
+                continue;
+            }
+            if let Some((tier, _addr, rtt)) = self.probe_best_direct_rtt_us(p).await {
+                if matches!(tier, UnderlayTier::DirectLan | UnderlayTier::DirectThunderbolt)
+                    && rtt < MAX_SHADOW_RTT_US
+                {
+                    max_witness_rtt_us = max_witness_rtt_us.max(rtt);
+                    lan_witnesses.push(p.meta.node_name.clone());
+                }
+            }
+        }
+        let lan_domains = (2 + lan_witnesses.len()) as u32;
+        let policy = ShadowLivePolicy {
+            confidential: false,
+            underlay_tier: shadow_tier,
+            rtt_us: shadow_rtt_us,
+            bmc_pdu_fence,
+            lan_witness_domains: lan_domains,
+            max_witness_rtt_us,
+            t_max_shadow_ms: CORE_VMM_SHADOW_T_MAX_MS.min(MAX_SHADOW_LEASE_MS),
+            lan_storage_domains: lan_domains,
+            writable_layer2,
+        };
+        let admission = evaluate_shadow_live_admission(&policy);
+        if !admission.admitted {
+            return Err(FabricError::Denied(admission.reason));
+        }
+
+        // Pin/exclude M21-3 remote RAM eviction while shadow_live is active.
+        let _ = call_worker(
+            &api_sock,
+            &CoreVmmWorkerReq::SetShadowLiveActive { active: true },
+        )?;
+        let _ = call_worker(&api_sock, &CoreVmmWorkerReq::EnableDirtyLog)?;
+
+        let canonical_name = src_info
+            .vm_name
+            .clone()
+            .unwrap_or_else(|| src_vm_id_hex.clone());
+        let unmodified = src_info.unmodified.unwrap_or(false);
+        let disk_size = disk_path_opt
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        let mig_id = format!("cvmm-shadow-{canonical_name}-{}", BootTime::now().as_millis());
+        let begin_req = CoreVmmMigBeginReq {
+            mig_id: mig_id.clone(),
+            vm_name: canonical_name.clone(),
+            vcpus: src_info.vcpus,
+            memory_bytes: src_info.memory_bytes,
+            disk_size,
+            workspace_id: src_info.workspace_id.clone(),
+            persistent: src_info.persistent.unwrap_or(false),
+            unmodified,
+            enable_gpu: src_info.enable_gpu.unwrap_or(false),
+            cmdline,
+            for_shadow: true,
+            shadow_peer_node: Some(self.identity.node_name.clone()),
+        };
+        let begin_env = self
+            .call_peer_entry(
+                &shadow_peer,
+                PeerFrameOp::CoreVmmMigBegin,
+                minicbor::to_vec(&begin_req)
+                    .map_err(|e| FabricError::InvalidState(format!("encode shadow begin: {e}")))?,
+            )
+            .await?;
+        let begin_resp: CoreVmmMigBeginResp = minicbor::decode(&begin_env.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
+
+        let stop_notify = Arc::new(Notify::new());
+        let now_ms = BootTime::now().as_millis();
+        self.shadow_sessions.lock().await.insert(
+            canonical_name.clone(),
+            ShadowSessionState {
+                vm_name: canonical_name.clone(),
+                mig_id: mig_id.clone(),
+                role: "active".to_string(),
+                shadow_peer: shadow_peer.meta.node_name.clone(),
+                primary_node: self.identity.node_name.clone(),
+                ha_mode: HaMode::ShadowLive,
+                committed_epoch: 0,
+                fencing_token: 1,
+                last_ack_boot_ms: now_ms,
+                last_primary_contact_ms: now_ms,
+                rtt_us: shadow_rtt_us,
+                t_max_shadow_ms: policy.t_max_shadow_ms,
+                witness_quorum_ok: true,
+                lan_storage_domains: lan_domains,
+                writable_layer2,
+                local_exdev_scratch_disabled: true,
+                epoch_buffer: ShadowEpochBuffer::new(0),
+                degraded_reason: None,
+                promoted: false,
+                rto_ms: None,
+                witness_nodes: lan_witnesses.clone(),
+                pending_epoch: 0,
+                pending_ram_pages: Vec::new(),
+                pending_disk_blocks: Vec::new(),
+                stop_notify: Arc::clone(&stop_notify),
+            },
+        );
+        if let Some(v) = self.vms.lock().await.get_mut(&src_vm_id_hex) {
+            v.info.standby_shadow = Some(shadow_peer.meta.node_name.clone());
+        }
+
+        // Spawn 50 ms witness/shadow heartbeat loop over probed direct LAN underlays.
+        let hb_daemon = self.clone();
+        let hb_name = canonical_name.clone();
+        let hb_witnesses = lan_witnesses.clone();
+        let hb_stop = Arc::clone(&stop_notify);
+        let hb_shadow = shadow_peer.clone();
+        tokio::spawn(async move {
+            loop {
+                let (ep, tok) = {
+                    let guard = hb_daemon.shadow_sessions.lock().await;
+                    let Some(st) = guard.get(&hb_name) else { break };
+                    if st.role != "active" || st.degraded_reason.is_some() {
+                        break;
+                    }
+                    (st.committed_epoch, st.fencing_token)
+                };
+                let hb = WitnessVoteReq::Heartbeat {
+                    vm_name: hb_name.clone(),
+                    owner_host_id: hb_daemon.identity.host_id,
+                    owner_node: hb_daemon.identity.node_name.clone(),
+                    epoch: ep,
+                    fencing_token: tok,
+                    t_max_shadow_ms: CORE_VMM_SHADOW_T_MAX_MS,
+                };
+                if let Ok(enc) = minicbor::to_vec(&hb) {
+                    let d_s = hb_daemon.clone();
+                    let p_s = hb_shadow.clone();
+                    let e_s = enc.clone();
+                    tokio::spawn(async move {
+                        let _ = d_s
+                            .call_peer_entry(&p_s, PeerFrameOp::WitnessLeaseVote, e_s)
+                            .await;
+                    });
+                    for wn in &hb_witnesses {
+                        if let Ok(p) = hb_daemon.resolve_target_peer(wn).await {
+                            let d_w = hb_daemon.clone();
+                            let e_w = enc.clone();
+                            tokio::spawn(async move {
+                                let _ = d_w
+                                    .call_peer_entry(&p, PeerFrameOp::WitnessLeaseVote, e_w)
+                                    .await;
+                            });
+                        }
+                    }
+                }
+                tokio::select! {
+                    () = hb_stop.notified() => break,
+                    () = hb_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        });
+
+        let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
+        let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
+        if let Err(e) = self
+            .push_one_core_vmm_shadow_epoch(
+                &canonical_name,
+                &src_vm_id_hex,
+                &api_sock,
+                &mig_id,
+                1,
+                1,
+                true,
+                unmodified,
+                &shadow_peer,
+                &lan_witnesses,
+                disk_path_opt.as_deref(),
+                &mut prev_disk_hashes,
+                &mut last_disk_meta,
+                writable_layer2,
+                lan_domains,
+                policy.t_max_shadow_ms,
+                shadow_rtt_us,
+            )
+            .await
+        {
+            stop_notify.notify_waiters();
+            return Err(e);
+        }
+
+        let loop_daemon = self.clone();
+        let loop_name = canonical_name.clone();
+        let loop_vid = src_vm_id_hex.clone();
+        let loop_interval = epoch_ms.max(DEFAULT_SHADOW_EPOCH_MS);
+        let loop_stop = Arc::clone(&stop_notify);
+        tokio::spawn(async move {
+            let mut epoch = 2u64;
+            let mut fence = 2u64;
+            loop {
+                tokio::select! {
+                    () = loop_stop.notified() => break,
+                    () = loop_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_millis(loop_interval)) => {
+                        if !loop_daemon.vms.lock().await.contains_key(&loop_vid) {
+                            break;
+                        }
+                        if let Err(e) = loop_daemon
+                            .push_one_core_vmm_shadow_epoch(
+                                &loop_name,
+                                &loop_vid,
+                                &api_sock,
+                                &mig_id,
+                                epoch,
+                                fence,
+                                false,
+                                unmodified,
+                                &shadow_peer,
+                                &lan_witnesses,
+                                disk_path_opt.as_deref(),
+                                &mut prev_disk_hashes,
+                                &mut last_disk_meta,
+                                writable_layer2,
+                                lan_domains,
+                                policy.t_max_shadow_ms,
+                                shadow_rtt_us,
+                            )
+                            .await
+                        {
+                            eprintln!("fabricd: core.vmm shadow epoch {epoch} failed for '{loop_name}': {e}");
+                            let mut witness_ack = bmc_pdu_fence;
+                            for wn in &lan_witnesses {
+                                if let Ok(p) = loop_daemon.resolve_target_peer(wn).await {
+                                    let req = WitnessVoteReq::RequestDegrade {
+                                        vm_name: loop_name.clone(),
+                                        owner_host_id: loop_daemon.identity.host_id,
+                                        reason: e.to_string(),
+                                    };
+                                    if let Ok(enc) = minicbor::to_vec(&req) {
+                                        if loop_daemon.call_peer_entry(&p, PeerFrameOp::WitnessLeaseVote, enc).await.is_ok() {
+                                            witness_ack = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
+                                if st.epoch_buffer.try_degrade_to_default(witness_ack, bmc_pdu_fence).is_ok() {
+                                    st.degraded_reason = Some(e.to_string());
+                                    st.ha_mode = HaMode::DefaultNonLockstep;
+                                    let _ = call_worker(&api_sock, &CoreVmmWorkerReq::SetShadowLiveActive { active: false });
+                                    break;
+                                }
+                            }
+                        }
+                        epoch = epoch.saturating_add(1);
+                        fence = fence.saturating_add(1);
+                    }
+                }
+            }
+        });
+
+        self.shadow_sessions
+            .lock()
+            .await
+            .get(&canonical_name)
+            .map(ShadowSessionState::to_status)
+            .ok_or_else(|| FabricError::NotFound("shadow session missing".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn push_one_core_vmm_shadow_epoch(
+        &self,
+        vm_name: &str,
+        vm_id_hex: &str,
+        api_sock: &Path,
+        mig_id: &str,
+        epoch: u64,
+        fencing_token: u64,
+        full_ram: bool,
+        unmodified: bool,
+        shadow_peer: &PeerEntry,
+        witness_nodes: &[String],
+        disk_path: Option<&Path>,
+        prev_disk_hashes: &mut Vec<Digest32>,
+        last_disk_meta: &mut Option<(u64, std::time::SystemTime)>,
+        writable_layer2: bool,
+        lan_storage_domains: u32,
+        t_max_shadow_ms: u64,
+        rtt_us: u64,
+    ) -> FabricResult<()> {
+        let t0 = Instant::now();
+        let snap_dir = self
+            .config
+            .state_dir
+            .join("core-vmm")
+            .join(vm_id_hex)
+            .join("shadow-snap");
+        match call_worker(
+            api_sock,
+            &CoreVmmWorkerReq::SnapshotDelta {
+                out_dir: snap_dir.display().to_string(),
+                resume_after: true,
+                full_ram,
+            },
+        )? {
+            CoreVmmWorkerResp::SnapshotDone { .. } => {}
+            CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
+            other => return Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
+        }
+
+        let ram_pages = if full_ram {
+            let rp = snap_dir.join("memory.raw");
+            tokio::task::spawn_blocking(move || read_nonzero_raw_ram_pages(&rp))
+                .await
+                .map_err(|e| FabricError::Transport(format!("join shadow full ram: {e}")))??
+        } else {
+            let dp = snap_dir.join("dirty-pages.bin");
+            tokio::task::spawn_blocking(move || read_dirty_delta_file(&dp))
+                .await
+                .map_err(|e| FabricError::Transport(format!("join shadow delta ram: {e}")))??
+        };
+
+        let disk_blocks = if let Some(dp) = disk_path {
+            let cur_meta = fs::metadata(dp)
+                .ok()
+                .and_then(|m| Some((m.len(), m.modified().ok()?)));
+            if last_disk_meta.is_some() && cur_meta == *last_disk_meta {
+                Vec::new()
+            } else {
+                let dp_c = dp.to_path_buf();
+                let mut dh = std::mem::take(prev_disk_hashes);
+                let (d, dh_back) = tokio::task::spawn_blocking(move || {
+                    read_dirty_disk_blocks_1mb(&dp_c, &mut dh).map(|b| (b, dh))
+                })
+                .await
+                .map_err(|e| FabricError::Transport(format!("join shadow disk diff: {e}")))??;
+                *prev_disk_hashes = dh_back;
+                *last_disk_meta = cur_meta;
+                d
+            }
+        } else {
+            Vec::new()
+        };
+
+        let state_cbor = fs::read(snap_dir.join("core-vmm-state.cbor")).ok();
+        let manifest = if unmodified {
+            None
+        } else {
+            self.pack_local_workspace(vm_id_hex).await.ok()
+        };
+        if let Some(ref m) = manifest {
+            for entry in &m.files {
+                if let Ok(data) = self.cas_get(entry.digest).await {
+                    let _ = self
+                        .push_chunk_to_addr(&shadow_peer.connect_addr, entry.digest, data)
+                        .await;
+                }
+            }
+        }
+
+        let dirty_bytes: u64 = ram_pages.iter().map(|p| p.data.len() as u64).sum::<u64>()
+            + disk_blocks.iter().map(|b| b.data.len() as u64).sum::<u64>();
+        if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+            st.epoch_buffer.push(
+                epoch,
+                BufferedIntent::CasPutRoot(
+                    manifest
+                        .as_ref()
+                        .map_or(Digest32([0; 32]), |m| m.root_digest),
+                ),
+            );
+        }
+
+        let mut ram_rem = ram_pages;
+        while ram_rem.len() > CORE_VMM_PAGES_PER_BATCH {
+            let batch: Vec<RamPageEntry> = ram_rem.drain(..CORE_VMM_PAGES_PER_BATCH).collect();
+            let frame = CoreVmmShadowEpochPushReq {
+                vm_name: vm_name.to_string(),
+                mig_id: mig_id.to_string(),
+                epoch,
+                ram_pages: batch,
+                disk_blocks: Vec::new(),
+                state_cbor: None,
+                workspace_manifest: None,
+                is_final: false,
+                writable_layer2,
+                lan_storage_domains,
+                t_max_shadow_ms,
+                rtt_us,
+                primary_node: self.identity.node_name.clone(),
+                fencing_token,
+                witness_nodes: witness_nodes.to_vec(),
+            };
+            self.call_peer_entry(
+                shadow_peer,
+                PeerFrameOp::CoreVmmShadowEpochPush,
+                minicbor::to_vec(&frame)
+                    .map_err(|e| FabricError::InvalidState(format!("encode shadow batch: {e}")))?,
+            )
+            .await?;
+        }
+        let mut disk_rem = disk_blocks;
+        while disk_rem.len() > 4 {
+            let batch: Vec<DiskBlockEntry> = disk_rem.drain(..4).collect();
+            let frame = CoreVmmShadowEpochPushReq {
+                vm_name: vm_name.to_string(),
+                mig_id: mig_id.to_string(),
+                epoch,
+                ram_pages: Vec::new(),
+                disk_blocks: batch,
+                state_cbor: None,
+                workspace_manifest: None,
+                is_final: false,
+                writable_layer2,
+                lan_storage_domains,
+                t_max_shadow_ms,
+                rtt_us,
+                primary_node: self.identity.node_name.clone(),
+                fencing_token,
+                witness_nodes: witness_nodes.to_vec(),
+            };
+            self.call_peer_entry(
+                shadow_peer,
+                PeerFrameOp::CoreVmmShadowEpochPush,
+                minicbor::to_vec(&frame)
+                    .map_err(|e| FabricError::InvalidState(format!("encode shadow disk batch: {e}")))?,
+            )
+            .await?;
+        }
+
+        let final_frame = CoreVmmShadowEpochPushReq {
+            vm_name: vm_name.to_string(),
+            mig_id: mig_id.to_string(),
+            epoch,
+            ram_pages: ram_rem,
+            disk_blocks: disk_rem,
+            state_cbor,
+            workspace_manifest: manifest,
+            is_final: true,
+            writable_layer2,
+            lan_storage_domains,
+            t_max_shadow_ms,
+            rtt_us,
+            primary_node: self.identity.node_name.clone(),
+            fencing_token,
+            witness_nodes: witness_nodes.to_vec(),
+        };
+        let ack_env = self
+            .call_peer_entry(
+                shadow_peer,
+                PeerFrameOp::CoreVmmShadowEpochPush,
+                minicbor::to_vec(&final_frame)
+                    .map_err(|e| FabricError::InvalidState(format!("encode shadow final: {e}")))?,
+            )
+            .await?;
+        let ack: crate::daemon_m20::ShadowEpochAckResp = minicbor::decode(&ack_env.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode ShadowEpochAckResp: {e}")))?;
+        let elapsed_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if ack.committed {
+            let hb = WitnessVoteReq::Heartbeat {
+                vm_name: vm_name.to_string(),
+                owner_host_id: self.identity.host_id,
+                owner_node: self.identity.node_name.clone(),
+                epoch,
+                fencing_token,
+                t_max_shadow_ms,
+            };
+            if let Ok(enc) = minicbor::to_vec(&hb) {
+                for wn in witness_nodes {
+                    if let Ok(p) = self.resolve_target_peer(wn).await {
+                        let _ = self
+                            .call_peer_entry(&p, PeerFrameOp::WitnessLeaseVote, enc.clone())
+                            .await;
+                    }
+                }
+            }
+            if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+                let _ = st.epoch_buffer.commit_epoch_ack(ack.epoch);
+                st.committed_epoch = ack.epoch;
+                st.fencing_token = fencing_token;
+                st.last_ack_boot_ms = BootTime::now().as_millis();
+                if matches!(
+                    st.epoch_buffer
+                        .record_epoch_transfer(dirty_bytes, elapsed_ms, 10_000_000_000),
+                    DivergenceAction::DegradePendingWitness
+                ) {
+                    st.degraded_reason = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn can_bridge_core_vmm_net(&self, vm_name_or_id: &str) -> bool {
+        if let Some(id) = self.resolve_local_vm_id(vm_name_or_id).await {
+            if self
+                .vms
+                .lock()
+                .await
+                .get(&id)
+                .is_some_and(|v| v.core_vmm_net_socket.is_some() && v.info.unmodified == Some(true))
+            {
+                return true;
+            }
+        }
+        if self
+            .remote_vms
+            .lock()
+            .await
+            .values()
+            .any(|r| {
+                (r.info.vm_id_hex == vm_name_or_id
+                    || r.info.vm_name.as_deref() == Some(vm_name_or_id))
+                    && r.info.runtime_id == "core.vmm"
+                    && r.info.unmodified == Some(true)
+            })
+        {
+            return true;
+        }
+        self.vm_list_fleet().await.iter().any(|info| {
+            (info.vm_id_hex == vm_name_or_id || info.vm_name.as_deref() == Some(vm_name_or_id))
+                && info.runtime_id == "core.vmm"
+                && info.unmodified == Some(true)
+        })
+    }
+
+    #[cfg(unix)]
+    async fn open_local_core_vmm_net(&self, vm_name_or_id: &str) -> Option<UnixStream> {
+        let id = self.resolve_local_vm_id(vm_name_or_id).await?;
+        let sock = self
+            .vms
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|v| v.core_vmm_net_socket.clone())?;
+        UnixStream::connect(&sock).await.ok()
+    }
+
+    #[cfg(unix)]
+    async fn open_core_vmm_net_once(
+        &self,
+        vm_name_or_id: &str,
+    ) -> Option<crate::daemon_m16::TcpStreamOrUnix> {
+        if let Some(u) = self.open_local_core_vmm_net(vm_name_or_id).await {
+            return Some(crate::daemon_m16::TcpStreamOrUnix::Unix(u));
+        }
+        let vip_owner = self
+            .multipath
+            .lock()
+            .await
+            .get_vip(vm_name_or_id)
+            .map(|v| v.owner_host_id);
+        let mut peers = Vec::new();
+        if let Some(hid) = vip_owner {
+            if let Some(p) = self.peers.lock().await.get(&hid).cloned() {
+                peers.push(p);
+            }
+        }
+        for p in self.peers.lock().await.values() {
+            if !peers.iter().any(|x| x.meta.host_id == p.meta.host_id) {
+                peers.push(p.clone());
+            }
+        }
+        let req_bytes = minicbor::to_vec(&CoreVmmNetBridgeReq {
+            vm_name_or_id: vm_name_or_id.to_string(),
+        })
+        .ok()?;
+        for peer in peers {
+            let underlays = peer.meta.underlays.clone().unwrap_or_default();
+            let cands = self
+                .multipath
+                .lock()
+                .await
+                .rank_candidates(&underlays, &peer.connect_addr);
+            for (_tier, addr) in cands {
+                let Ok(Ok(mut s)) =
+                    tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(&addr))
+                        .await
+                else {
+                    continue;
+                };
+                let _ = s.set_nodelay(true);
+                let req_id = self
+                    .req_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let env = sign_peer_frame(
+                    &self.identity,
+                    req_id,
+                    PeerFrameOp::CoreVmmNetBridge,
+                    req_bytes.clone(),
+                );
+                let Ok(raw) = minicbor::to_vec(&env) else {
+                    continue;
+                };
+                if write_framed_bytes(&mut s, &raw).await.is_err() {
+                    continue;
+                }
+                let Ok(Ok(reply_raw)) =
+                    tokio::time::timeout(Duration::from_secs(2), read_framed_bytes(&mut s)).await
+                else {
+                    continue;
+                };
+                let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
+                    continue;
+                };
+                if verify_peer_frame(&reply).is_ok() && reply.op == PeerFrameOp::Ack {
+                    return Some(crate::daemon_m16::TcpStreamOrUnix::Tcp(s));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn serve_remote_core_vmm_net_bridge(
+        &self,
+        mut peer_stream: TcpStream,
+        env: PeerFrameEnvelope,
+    ) -> FabricResult<()> {
+        if let Err(e) = verify_peer_frame(&env) {
+            let err = sign_peer_frame(
+                &self.identity,
+                env.request_id,
+                PeerFrameOp::Error,
+                e.to_string().into_bytes(),
+            );
+            if let Ok(b) = minicbor::to_vec(&err) {
+                let _ = write_framed_bytes(&mut peer_stream, &b).await;
+            }
+            return Ok(());
+        }
+        let req: CoreVmmNetBridgeReq = match minicbor::decode(&env.payload) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = sign_peer_frame(
+                    &self.identity,
+                    env.request_id,
+                    PeerFrameOp::Error,
+                    format!("decode CoreVmmNetBridgeReq: {e}").into_bytes(),
+                );
+                if let Ok(b) = minicbor::to_vec(&err) {
+                    let _ = write_framed_bytes(&mut peer_stream, &b).await;
+                }
+                return Ok(());
+            }
+        };
+        let Some(mut net_sock) = self.open_local_core_vmm_net(&req.vm_name_or_id).await else {
+            let err = sign_peer_frame(
+                &self.identity,
+                env.request_id,
+                PeerFrameOp::Error,
+                format!("no local core.vmm net socket for '{}'", req.vm_name_or_id).into_bytes(),
+            );
+            if let Ok(b) = minicbor::to_vec(&err) {
+                let _ = write_framed_bytes(&mut peer_stream, &b).await;
+            }
+            return Ok(());
+        };
+        let ack = sign_peer_frame(&self.identity, env.request_id, PeerFrameOp::Ack, Vec::new());
+        let ack_bytes = minicbor::to_vec(&ack)
+            .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
+        write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
+        let _ = tokio::io::copy_bidirectional(&mut peer_stream, &mut net_sock).await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn bridge_core_vmm_l2_tcp<S>(
+        &self,
+        client: S,
+        vm_name_or_id: &str,
+        port: u16,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(initial) = self.open_core_vmm_net_once(vm_name_or_id).await else {
+            return;
+        };
+        let daemon = self.clone();
+        let vm = vm_name_or_id.to_string();
+        match initial {
+            crate::daemon_m16::TcpStreamOrUnix::Unix(u) => {
+                // Unify into TcpStreamOrUnix enum wrapper implementing AsyncRead+AsyncWrite.
+                bridge_l2_tcp_stream(
+                    client,
+                    port,
+                    BridgeEthStream::Unix(u),
+                    move || {
+                        let d = daemon.clone();
+                        let v = vm.clone();
+                        async move {
+                            d.open_core_vmm_net_once(&v).await.map(|s| match s {
+                                crate::daemon_m16::TcpStreamOrUnix::Unix(us) => {
+                                    BridgeEthStream::Unix(us)
+                                }
+                                crate::daemon_m16::TcpStreamOrUnix::Tcp(ts) => {
+                                    BridgeEthStream::Tcp(ts)
+                                }
+                            })
+                        }
+                    },
+                )
+                .await;
+            }
+            crate::daemon_m16::TcpStreamOrUnix::Tcp(t) => {
+                bridge_l2_tcp_stream(
+                    client,
+                    port,
+                    BridgeEthStream::Tcp(t),
+                    move || {
+                        let d = daemon.clone();
+                        let v = vm.clone();
+                        async move {
+                            d.open_core_vmm_net_once(&v).await.map(|s| match s {
+                                crate::daemon_m16::TcpStreamOrUnix::Unix(us) => {
+                                    BridgeEthStream::Unix(us)
+                                }
+                                crate::daemon_m16::TcpStreamOrUnix::Tcp(ts) => {
+                                    BridgeEthStream::Tcp(ts)
+                                }
+                            })
+                        }
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    pub(crate) async fn test_local_core_vmm_paging(
+        &self,
+        vm_name_or_id: &str,
+        offset_bytes: u64,
+    ) -> FabricResult<(u64, u64, bool, String)> {
+        let id = self
+            .resolve_local_vm_id(vm_name_or_id)
+            .await
+            .ok_or_else(|| FabricError::NotFound(format!("local vm '{vm_name_or_id}' not found")))?;
+        let api_sock = self
+            .vms
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|v| v.live_core_vmm_sock.clone())
+            .ok_or_else(|| FabricError::Unsupported("VM is not core.vmm".into()))?;
+        let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Pause)?;
+        let res = call_worker(&api_sock, &CoreVmmWorkerReq::TestLevel0Paging { offset_bytes });
+        let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
+        match res? {
+            CoreVmmWorkerResp::PagingReport {
+                evicted,
+                fault_ins,
+                roundtrip_ok,
+                detail,
+            } => Ok((evicted, fault_ins, roundtrip_ok, detail)),
+            CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
+            other => Err(FabricError::InvalidState(format!("unexpected paging resp: {other:?}"))),
+        }
+    }
+
+    pub(crate) async fn vm_test_level0_paging(
+        &self,
+        vm_name_or_id: &str,
+        offset_bytes: u64,
+    ) -> FabricResult<(u64, u64, bool, String)> {
+        if let Ok(res) = self
+            .test_local_core_vmm_paging(vm_name_or_id, offset_bytes)
+            .await
+        {
+            return Ok(res);
+        }
+        let owner = self.resolve_vm_owner(vm_name_or_id).await?;
+        match owner {
+            crate::daemon::VmLocation::Local(id) => {
+                self.test_local_core_vmm_paging(&id, offset_bytes).await
+            }
+            crate::daemon::VmLocation::Remote(route) => {
+                let peer = self.resolve_target_peer(&route.owner_node).await?;
+                let req = CoreVmmTestPagingReq {
+                    vm_name_or_id: route.info.vm_id_hex,
+                    offset_bytes,
+                };
+                let env = self
+                    .call_peer_entry(
+                        &peer,
+                        PeerFrameOp::CoreVmmTestPaging,
+                        minicbor::to_vec(&req)
+                            .map_err(|e| FabricError::InvalidState(format!("encode paging req: {e}")))?,
+                    )
+                    .await?;
+                let resp: CoreVmmTestPagingResp = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode paging resp: {e}")))?;
+                Ok((
+                    resp.evicted,
+                    resp.fault_ins,
+                    resp.roundtrip_ok,
+                    resp.detail,
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+enum BridgeEthStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+#[cfg(unix)]
+impl AsyncRead for BridgeEthStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_read(cx, buf),
+            BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for BridgeEthStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_write(cx, buf),
+            BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_flush(cx),
+            BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_shutdown(cx),
+            BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_shutdown(cx),
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_profile_used(_p: CoreVmmHostProfile) {}

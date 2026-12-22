@@ -321,13 +321,16 @@ pub fn spawn_loopback_mesh_thread() {
             for &proxy_port in active_proxies.keys() {
                 local_ports.remove(&proxy_port);
             }
-            let advertised: Vec<u16> = local_ports.into_iter().collect();
+            let advertised: Vec<u16> = local_ports
+                .into_iter()
+                .filter(|&p| !matches!(p, 0 | 22 | 53))
+                .collect();
             if let Ok(GuestFleetResp::LoopbackRoutes(routes)) =
                 send_fleet_rpc(&GuestFleetReq::LoopbackSync { local_ports: advertised }, None)
             {
                 let mut wanted: BTreeMap<u16, GuestLoopbackRoute> = BTreeMap::new();
                 for r in routes {
-                    if r.port > 0 && r.port != 53 {
+                    if !matches!(r.port, 0 | 22 | 53) {
                         wanted.insert(r.port, r);
                     }
                 }

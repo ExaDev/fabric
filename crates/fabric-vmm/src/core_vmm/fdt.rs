@@ -44,23 +44,25 @@ pub fn build_arm64_fdt(spec: &Arm64FdtSpec) -> Result<Vec<u8>, String> {
     fdt.property_u32("interrupt-parent", PHANDLE_GIC)
         .map_err(|e| e.to_string())?;
 
-    // /chosen
+    // /chosen — prepend kernel guards before spec.cmdline so Level 0 `--` init args stay untouched.
     let chosen = fdt.begin_node("chosen").map_err(|e| e.to_string())?;
-    let mut bootargs = spec.cmdline.trim().to_string();
+    let trimmed_cmd = spec.cmdline.trim();
+    let mut prefix: Vec<&str> = Vec::new();
     for guard in ["arm64.nopauth", "arm64.nobti", "arm64.nomte"] {
-        if !bootargs.contains(guard) {
-            if !bootargs.is_empty() {
-                bootargs.push(' ');
-            }
-            bootargs.push_str(guard);
+        if !trimmed_cmd.contains(guard) {
+            prefix.push(guard);
         }
     }
-    if spec.use_mmio_timer_24mhz && !bootargs.contains("clocksource=") {
-        if !bootargs.is_empty() {
-            bootargs.push(' ');
-        }
-        bootargs.push_str("clocksource=arch_mmio_counter");
+    if spec.use_mmio_timer_24mhz && !trimmed_cmd.contains("clocksource=") {
+        prefix.push("clocksource=arch_mmio_counter");
     }
+    let bootargs = if prefix.is_empty() {
+        trimmed_cmd.to_string()
+    } else if trimmed_cmd.is_empty() {
+        prefix.join(" ")
+    } else {
+        format!("{} {}", prefix.join(" "), trimmed_cmd)
+    };
     fdt.property_string("bootargs", &bootargs)
         .map_err(|e| e.to_string())?;
     fdt.property_string("stdout-path", "/pl011@9000000")

@@ -124,6 +124,41 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             }
             (CoreVmmWorkerResp::Ack, true)
         }
+        CoreVmmWorkerReq::DumpRamLive { out_path } => match inst {
+            Some(vm) => match vm.dump_ram_live(Path::new(&out_path)) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::TakeDirtyRamDelta { out_path } => match inst {
+            Some(vm) => match vm.take_dirty_ram_delta(Path::new(&out_path)) {
+                Ok((page_count, bytes)) => (
+                    CoreVmmWorkerResp::DirtyDeltaDone { page_count, bytes },
+                    false,
+                ),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::SnapshotDelta {
+            out_dir,
+            resume_after,
+            full_ram,
+        } => match inst {
+            Some(vm) => match vm.snapshot_delta_to_dir(Path::new(&out_dir), resume_after, full_ram) {
+                Ok((state_bytes, ram_bytes, snapshot)) => (
+                    CoreVmmWorkerResp::SnapshotDone {
+                        state_bytes,
+                        ram_bytes,
+                        snapshot: Box::new(snapshot),
+                    },
+                    false,
+                ),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
     }
 }
 

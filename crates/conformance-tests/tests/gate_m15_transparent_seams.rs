@@ -78,7 +78,7 @@ async fn gate_m15_loopback_route_gossip_and_strict_eaddrinuse() {
     write_cbor_frame(
         &mut sa,
         &GuestFleetReq::LoopbackSync {
-            local_ports: vec![18765],
+            local_ports: vec![22, 53, 18765],
         },
     )
     .await
