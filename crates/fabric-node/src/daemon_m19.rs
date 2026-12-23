@@ -1414,6 +1414,7 @@ impl FabricDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::daemon::DaemonConfig;
 
     #[test]
@@ -1443,6 +1444,7 @@ mod tests {
         assert!(crate::daemon_m17::should_collapse_warm_pool(2 << 30, 122 << 30, 129));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn execute_native_gpu_exec_strips_shims_and_syncs_workspace() {
         let tmp = tempfile::tempdir().unwrap();
