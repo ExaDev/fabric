@@ -126,6 +126,8 @@ pub fn build_guest_initrd_cpio_with_extras(
     cpio.add_file("init", 0o0755, &init_bytes);
     cpio.add_symlink("usr/bin/fabric-offload", "/init");
     cpio.add_symlink("usr/bin/fabric-ctl", "/init");
+    cpio.add_symlink("usr/bin/fabric-gpu", "/init");
+    cpio.add_symlink("usr/bin/fabric-pool", "/init");
     cpio.add_symlink("usr/bin/stub-exec", "/init");
     cpio.add_symlink("usr/bin/nvidia-smi", "/init");
     cpio.add_file("bin/busybox", 0o0755, &busybox_bytes);

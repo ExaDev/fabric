@@ -478,6 +478,29 @@ pub enum DaemonControlReq {
     /// List enrolled peer host Ed25519 public keys.
     #[n(32)]
     ListEnrolledPeers,
+    /// Query cluster-wide worker pool nodes and headroom (`M22-6`).
+    #[n(33)]
+    PoolStatus,
+    /// Execute a command concurrently across selected or all pool nodes (`M22-6`).
+    #[n(34)]
+    PoolExec {
+        #[n(0)]
+        nodes: Vec<String>,
+        #[n(1)]
+        argv: Vec<String>,
+        #[n(2)]
+        timeout_secs: u64,
+    },
+    /// Resize a running `core.vmm` VM's RAM (`virtio-mem`) and online vCPUs live (`M22-3`).
+    #[n(35)]
+    VmResizeLive {
+        #[n(0)]
+        vm_name: String,
+        #[n(1)]
+        vcpus: u32,
+        #[n(2)]
+        memory_bytes: u64,
+    },
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -685,6 +708,17 @@ pub enum DaemonControlResp {
     },
     #[n(25)]
     EnrolledPeers(#[n(0)] Vec<String>),
+    #[n(26)]
+    PoolStatus {
+        #[n(0)]
+        total_vcpus: u32,
+        #[n(1)]
+        total_mem_bytes: u64,
+        #[n(2)]
+        nodes: Vec<fabric_schema::guest_rpc::PoolNodeInfo>,
+    },
+    #[n(27)]
+    PoolExecResult(#[n(0)] Vec<fabric_schema::guest_rpc::PoolExecNodeResult>),
 }
 
 #[repr(u8)]
@@ -1074,6 +1108,8 @@ pub(crate) struct ExecRunPayload {
     pub(crate) env: Option<Vec<(String, String)>>,
     #[n(8)]
     pub(crate) cwd: Option<String>,
+    #[n(9)]
+    pub(crate) gpu_native: Option<String>,
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -1395,7 +1431,10 @@ pub struct FabricDaemon {
     pub(crate) last_rootfs_sync_sig: Arc<AsyncMutex<BTreeMap<String, RootfsSyncSig>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
-    local_underlays: Vec<UnderlayAddr>,
+    pub(crate) local_underlays: Arc<std::sync::RwLock<Vec<UnderlayAddr>>>,
+    pub(crate) inflight_offloads: Arc<std::sync::Mutex<BTreeMap<HostId, u32>>>,
+    pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
+    pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
@@ -1413,8 +1452,8 @@ pub struct FabricDaemon {
     roaming: Arc<RoamingSessionManager>,
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
-    listen_addr: SocketAddr,
-    advertise_addr: String,
+    pub(crate) listen_addr: SocketAddr,
+    pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<Notify>,
 }
 
@@ -1558,7 +1597,10 @@ impl FabricDaemon {
             last_rootfs_sync_sig: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
-            local_underlays,
+            local_underlays: Arc::new(std::sync::RwLock::new(local_underlays)),
+            inflight_offloads: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -1841,6 +1883,37 @@ impl FabricDaemon {
             }
         });
 
+        let underlay_daemon = daemon.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = underlay_daemon.shutdown_notify.notified() => return,
+                () = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+            loop {
+                underlay_daemon.refresh_local_underlays().await;
+                underlay_daemon.probe_stale_direct_underlays_once().await;
+                tokio::select! {
+                    () = underlay_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+            }
+        });
+
+        let elastic_daemon = daemon.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = elastic_daemon.shutdown_notify.notified() => return,
+                () = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
+            loop {
+                elastic_daemon.reconcile_elastic_scaling_once().await;
+                tokio::select! {
+                    () = elastic_daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+            }
+        });
+
         Ok(daemon)
     }
 
@@ -1976,7 +2049,12 @@ impl FabricDaemon {
             cpu_cores: Some(self.host_caps.cpu_cores),
             mem_total_bytes: Some(self.host_caps.mem_total_bytes),
             default_rootfs: self.host_caps.default_rootfs.clone(),
-            underlays: Some(self.local_underlays.clone()),
+            underlays: Some(
+                self.local_underlays
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
+            ),
             mem_free_bytes: Some(crate::workspace::probe_mem_free_bytes()),
             psi_mem_some_avg10_bp: Some(crate::workspace::probe_psi_some_avg10_bp(
                 "/proc/pressure/memory",
@@ -2411,6 +2489,7 @@ impl FabricDaemon {
                     rootfs_epoch: None,
                     env: None,
                     cwd: None,
+                    gpu_native: None,
                 })
                 .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
                 let resp = self
@@ -2433,7 +2512,7 @@ impl FabricDaemon {
             .await
     }
 
-    async fn call_peer_addr(
+    pub(crate) async fn call_peer_addr(
         &self,
         addr: &str,
         op: PeerFrameOp,
@@ -2572,7 +2651,11 @@ impl FabricDaemon {
             PeerFrameOp::ExecRun => {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode ExecRun: {e}")))?;
-                let outcome = self.execute_in_rootfs_matched_warm_peer_vm(&req).await?;
+                let outcome = if req.gpu_native.is_some() {
+                    self.execute_native_gpu_exec(&req).await?
+                } else {
+                    self.execute_in_rootfs_matched_warm_peer_vm(&req).await?
+                };
                 let bytes = minicbor::to_vec(&outcome)
                     .map_err(|e| FabricError::InvalidState(format!("encode ExecResult: {e}")))?;
                 Ok((PeerFrameOp::ExecResult, bytes))
@@ -3274,6 +3357,36 @@ impl FabricDaemon {
                     .map(|h| hex_encode(&h.0))
                     .collect(),
             ),
+            DaemonControlReq::PoolStatus => {
+                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
+                DaemonControlResp::PoolStatus {
+                    total_vcpus,
+                    total_mem_bytes,
+                    nodes,
+                }
+            }
+            DaemonControlReq::PoolExec {
+                nodes,
+                argv,
+                timeout_secs,
+            } => {
+                match self.exec_pool(nodes, argv, false, timeout_secs.max(1), None).await {
+                    Ok(results) => DaemonControlResp::PoolExecResult(results),
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonControlReq::VmResizeLive {
+                vm_name,
+                vcpus,
+                memory_bytes,
+            } => match self.vm_resize_live(&vm_name, vcpus, memory_bytes).await {
+                Ok(info) => DaemonControlResp::VmInfo(info),
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
         }
     }
 
@@ -3842,6 +3955,42 @@ impl FabricDaemon {
                 if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                     full_cmdline.push_str(&format!(" fabric.epoch={}", dur.as_secs()));
                 }
+            }
+            if !full_cmdline.contains("fabric.swap_mb=") {
+                let local_meta = self.local_meta();
+                let local_sample = crate::sizing::HostHeadroomSample {
+                    node_name: local_meta.node_name,
+                    arch: local_meta.arch,
+                    cpu_cores: local_meta.cpu_cores.unwrap_or(2),
+                    mem_total_bytes: local_meta.mem_total_bytes.unwrap_or(memory_bytes),
+                    mem_free_bytes: local_meta.mem_free_bytes.unwrap_or(memory_bytes),
+                    psi_mem_bp: local_meta.psi_mem_some_avg10_bp.unwrap_or(0),
+                    is_local: true,
+                };
+                let peer_samples: Vec<crate::sizing::HostHeadroomSample> = self
+                    .peers
+                    .lock()
+                    .await
+                    .values()
+                    .map(|p| crate::sizing::HostHeadroomSample {
+                        node_name: p.meta.node_name.clone(),
+                        arch: p.meta.arch.clone(),
+                        cpu_cores: p.meta.cpu_cores.unwrap_or(2),
+                        mem_total_bytes: p.meta.mem_total_bytes.unwrap_or(8 << 30),
+                        mem_free_bytes: p.meta.mem_free_bytes.unwrap_or(4 << 30),
+                        psi_mem_bp: p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
+                        is_local: false,
+                    })
+                    .collect();
+                let committed_swap_bytes = (self.swap_extents.lock().await.len() as u64)
+                    .saturating_mul(crate::daemon_m17::SWAP_EXTENT_BYTES);
+                let swap_ceiling = crate::sizing::compute_fleet_swap_ceiling_bytes(
+                    &local_sample,
+                    &peer_samples,
+                    memory_bytes,
+                    committed_swap_bytes,
+                );
+                full_cmdline = crate::daemon_m19::set_cmdline_swap_mb(&full_cmdline, swap_ceiling);
             }
             if !full_cmdline.contains("lsm=") {
                 full_cmdline.push_str(" lsm=landlock,lockdown,yama,integrity,apparmor,bpf");
@@ -5972,6 +6121,7 @@ impl FabricDaemon {
                 arch,
                 argv,
                 sync_workspace,
+                require_gpu,
             } => {
                 let source_vm_name = if let Some(vid) = vm_id_hex {
                     self.vms
@@ -5984,12 +6134,25 @@ impl FabricDaemon {
                     None
                 };
                 let eff_arch = arch.or_else(|| {
-                    source_vm_name
-                        .is_some()
+                    (source_vm_name.is_some() && require_gpu.is_none())
                         .then(|| self.local_meta().arch)
                 });
                 let target_res: FabricResult<Option<String>> = if let Some(p) = peer {
                     Ok(Some(p))
+                } else if let Some(ref gpu_backend) = require_gpu {
+                    match self.select_best_gpu_peer(gpu_backend).await {
+                        Some(p) => Ok(Some(p.meta.node_name)),
+                        None if crate::daemon_m19::host_matches_gpu_backend(
+                            &self.host_caps.gpus,
+                            gpu_backend,
+                        ) =>
+                        {
+                            Ok(None)
+                        }
+                        None => Err(FabricError::NotFound(format!(
+                            "no fleet host found with GPU backend '{gpu_backend}'"
+                        ))),
+                    }
                 } else if let Some(a) = eff_arch {
                     if let Some(p) = self.select_best_offload_peer(Some(&a)).await {
                         Ok(Some(p.meta.node_name))
@@ -6027,11 +6190,15 @@ impl FabricDaemon {
                         } else {
                             None
                         };
-                        let rootfs_meta = match (vm_id_hex, source_vm_name.as_deref()) {
-                            (Some(vid), Some(name)) => {
-                                self.flush_and_sync_parent_rootfs(vid, name).await.ok()
+                        let rootfs_meta = if require_gpu.is_none() {
+                            match (vm_id_hex, source_vm_name.as_deref()) {
+                                (Some(vid), Some(name)) => {
+                                    self.flush_and_sync_parent_rootfs(vid, name).await.ok()
+                                }
+                                _ => None,
                             }
-                            _ => None,
+                        } else {
+                            None
                         };
                         let local_hex = hex_encode(&self.identity.host_id.0);
                         let exec_res = match target {
@@ -6040,15 +6207,25 @@ impl FabricDaemon {
                             {
                                 match self.resolve_target_peer(t).await {
                                     Ok(peer_entry) => {
+                                        let _inflight =
+                                            crate::daemon_m19::InflightOffloadGuard::acquire(
+                                                Arc::clone(&self.inflight_offloads),
+                                                peer_entry.meta.host_id,
+                                            );
                                         let payload = minicbor::to_vec(ExecRunPayload {
                                             command: argv,
-                                            timeout_secs: 60,
+                                            timeout_secs: if require_gpu.is_some() { 300 } else { 60 },
                                             workspace_manifest: manifest,
-                                            source_vm_name: source_vm_name.clone(),
+                                            source_vm_name: if require_gpu.is_some() {
+                                                None
+                                            } else {
+                                                source_vm_name.clone()
+                                            },
                                             rootfs_digest: rootfs_meta.map(|(d, _)| d),
                                             rootfs_epoch: rootfs_meta.map(|(_, e)| e),
                                             env: None,
                                             cwd: Some("/workspace".to_string()),
+                                            gpu_native: require_gpu.clone(),
                                         });
                                         match payload {
                                             Ok(bytes) => {
@@ -6082,8 +6259,23 @@ impl FabricDaemon {
                                 }
                             }
                             _ => {
-                                self.run_local_sandboxed_exec(&argv, 60, manifest.as_ref())
-                                    .await
+                                if require_gpu.is_some() {
+                                    let req_payload = ExecRunPayload {
+                                        command: argv,
+                                        timeout_secs: 300,
+                                        workspace_manifest: manifest,
+                                        source_vm_name: None,
+                                        rootfs_digest: None,
+                                        rootfs_epoch: None,
+                                        env: None,
+                                        cwd: Some("/workspace".to_string()),
+                                        gpu_native: require_gpu.clone(),
+                                    };
+                                    self.execute_native_gpu_exec(&req_payload).await
+                                } else {
+                                    self.run_local_sandboxed_exec(&argv, 60, manifest.as_ref())
+                                        .await
+                                }
                             }
                         };
                         match exec_res {
@@ -6671,6 +6863,55 @@ impl FabricDaemon {
             | GuestFleetReq::MetalCompute { .. }
             | GuestFleetReq::MetalComputeMulti { .. }) => {
                 let _ = self.handle_m18_guest_req(other, &mut stream).await?;
+            }
+            GuestFleetReq::ClusterHeadroom => {
+                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
+                let local_meta = self.local_meta();
+                let best_peer = self.select_best_offload_peer(None).await;
+                let resp = GuestFleetResp::ClusterHeadroom {
+                    local_vcpus: local_meta.cpu_cores.unwrap_or(2),
+                    local_mem_bytes: local_meta.mem_total_bytes.unwrap_or(0),
+                    best_peer_name: best_peer.as_ref().map(|p| p.meta.node_name.clone()),
+                    best_peer_vcpus: best_peer
+                        .as_ref()
+                        .and_then(|p| p.meta.cpu_cores)
+                        .unwrap_or(0),
+                    best_peer_mem_free_bytes: best_peer
+                        .as_ref()
+                        .and_then(|p| p.meta.mem_free_bytes)
+                        .unwrap_or(0),
+                    total_cluster_vcpus: total_vcpus,
+                    total_cluster_mem_bytes: total_mem_bytes,
+                };
+                let _ = nodes;
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::PoolStatus => {
+                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
+                if let Ok(b) = send_resp(GuestFleetResp::PoolStatus {
+                    total_vcpus,
+                    total_mem_bytes,
+                    nodes,
+                }) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::PoolExec {
+                nodes,
+                argv,
+                sync_workspace,
+            } => {
+                let resp = match self.exec_pool(nodes, argv, sync_workspace, 120, vm_id_hex).await {
+                    Ok(results) => GuestFleetResp::PoolExecResult { results },
+                    Err(e) => GuestFleetResp::Error {
+                        message: e.to_string(),
+                    },
+                };
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
             }
         }
         Ok(())
@@ -8052,6 +8293,7 @@ mod tests {
                     rootfs_epoch: None,
                     env: None,
                     cwd: None,
+                    gpu_native: None,
                 })
                 .unwrap(),
             ),
@@ -8219,6 +8461,7 @@ mod tests {
                     rootfs_epoch: None,
                     env: None,
                     cwd: None,
+                    gpu_native: None,
                 })
                 .unwrap(),
             ),

@@ -542,7 +542,7 @@ fn stage_in_ram_fabric_seams() {
     if init_path.is_file() && fs::copy(init_path, stub_path).is_ok() {
         let _ = fs::set_permissions(stub_path, fs::Permissions::from_mode(0o755));
     }
-    for tool in ["fabric-offload", "fabric-ctl", "nvidia-smi", "stub-exec"] {
+    for tool in ["fabric-offload", "fabric-ctl", "fabric-gpu", "fabric-pool", "nvidia-smi", "stub-exec"] {
         let link_path = Path::new(crate::seams::FABRIC_BIN_DIR).join(tool);
         let _ = fs::remove_file(&link_path);
         let _ = std::os::unix::fs::symlink(stub_path, &link_path);
@@ -575,6 +575,19 @@ fn stage_in_ram_fabric_seams() {
     let nbd_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("nbd.ko");
     if nbd_src.is_file() {
         let _ = fs::copy(nbd_src, &nbd_dst);
+    }
+
+    let vmem_src = Path::new("/lib/modules/virtio_mem.ko");
+    if vmem_src.is_file() {
+        let vmem_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("virtio_mem.ko");
+        let _ = fs::copy(vmem_src, &vmem_dst);
+        let _ = std::process::Command::new("/bin/busybox")
+            .args(["insmod", "/run/fabric/lib/virtio_mem.ko"])
+            .status();
+    }
+    let auto_online = Path::new("/sys/devices/system/memory/auto_online_blocks");
+    if auto_online.exists() && fs::write(auto_online, "online_movable\n").is_err() {
+        let _ = fs::write(auto_online, "online\n");
     }
 
     let _ = fs::write(
@@ -663,6 +676,7 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
             crate::seams::spawn_guest_dns_proxy();
             crate::ebpf::spawn_sockbridge_ebpf();
             crate::remexec_ctl::spawn_remexec_listener();
+            crate::seams::spawn_cluster_headroom_poller();
             crate::swap::spawn_remote_nbd_swap();
             crate::seams::spawn_loopback_mesh_thread();
             crate::devtrap::spawn_devtrap_supervisor();

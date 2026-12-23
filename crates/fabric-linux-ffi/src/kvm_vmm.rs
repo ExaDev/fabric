@@ -3,8 +3,9 @@
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
-    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, GicV3IccSnapshot, GicV3RedistSnapshot,
-    GicV3Snapshot,
+    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
+    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, CORE_VMM_VIRTIO_MEM_SECTION_BYTES, GicV3IccSnapshot,
+    GicV3RedistSnapshot, GicV3Snapshot,
 };
 use fabric_schema::arm64_state::CoreVmmHostProfile;
 
@@ -127,6 +128,7 @@ mod linux_arm64 {
     const SR_ID_AA64DFR0_EL1: u64 = sys_reg_id(3, 0, 0, 5, 0);
     const SR_ID_AA64ISAR0_EL1: u64 = sys_reg_id(3, 0, 0, 6, 0);
     const SR_ID_AA64ISAR1_EL1: u64 = sys_reg_id(3, 0, 0, 6, 1);
+    const SR_ID_AA64ISAR2_EL1: u64 = sys_reg_id(3, 0, 0, 6, 2);
     const SR_ID_AA64MMFR0_EL1: u64 = sys_reg_id(3, 0, 0, 7, 0);
     const SR_ID_AA64MMFR1_EL1: u64 = sys_reg_id(3, 0, 0, 7, 1);
     const SR_ID_AA64MMFR2_EL1: u64 = sys_reg_id(3, 0, 0, 7, 2);
@@ -259,6 +261,11 @@ mod linux_arm64 {
         ram_ptr: *mut u8,
         ram_len: usize,
         ram_base_gpa: u64,
+        hotplug_ptr: *mut u8,
+        hotplug_len: usize,
+        hotplug_base_gpa: u64,
+        hotplug_plugged_2m: Mutex<Vec<bool>>,
+        host_dirty_hp_4k: Mutex<Vec<bool>>,
         uffd: Mutex<Option<KvmUserfaultfd>>,
         dirty_logging: Mutex<bool>,
         host_dirty_4k: Mutex<Vec<bool>>,
@@ -270,9 +277,19 @@ mod linux_arm64 {
 
     impl KvmArm64Vm {
         pub fn create(memory_bytes: u64) -> Result<Self, String> {
+            Self::create_with_hotplug(memory_bytes, memory_bytes)
+        }
+
+        pub fn create_with_hotplug(
+            memory_bytes: u64,
+            max_memory_bytes: u64,
+        ) -> Result<Self, String> {
             install_pause_signal_handler();
             let aligned_len = ((memory_bytes.max(64 * 1024 * 1024) as usize) + (2 * 1024 * 1024 - 1))
                 & !(2 * 1024 * 1024 - 1);
+            let sec = CORE_VMM_VIRTIO_MEM_SECTION_BYTES as usize;
+            let extra_raw = max_memory_bytes.saturating_sub(aligned_len as u64) as usize;
+            let hotplug_len = (extra_raw / sec) * sec;
             let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
             let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
             let vm = kvm
@@ -306,6 +323,40 @@ mod linux_arm64 {
                 return Err(format!("KVM_SET_USER_MEMORY_REGION: {e}"));
             }
 
+            let hotplug_ptr = if hotplug_len > 0 {
+                let hp = unsafe {
+                    libc::mmap(
+                        ptr::null_mut(),
+                        hotplug_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                        -1,
+                        0,
+                    )
+                };
+                if hp == libc::MAP_FAILED {
+                    unsafe { libc::munmap(ptr, aligned_len) };
+                    return Err(format!("mmap virtio-mem region ({hotplug_len}) failed"));
+                }
+                let hp_region = kvm_userspace_memory_region {
+                    slot: 1,
+                    flags: KVM_MEM_LOG_DIRTY_PAGES,
+                    guest_phys_addr: CORE_VMM_VIRTIO_MEM_BASE_GPA,
+                    memory_size: hotplug_len as u64,
+                    userspace_addr: hp as u64,
+                };
+                if let Err(e) = unsafe { vm.set_user_memory_region(hp_region) } {
+                    unsafe {
+                        libc::munmap(hp, hotplug_len);
+                        libc::munmap(ptr, aligned_len);
+                    }
+                    return Err(format!("KVM_SET_USER_MEMORY_REGION(slot1): {e}"));
+                }
+                hp.cast::<u8>()
+            } else {
+                ptr::null_mut()
+            };
+
             let mut dev = kvm_create_device {
                 type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
                 fd: 0,
@@ -314,11 +365,18 @@ mod linux_arm64 {
             let gic = match vm.create_device(&mut dev) {
                 Ok(g) => g,
                 Err(e) => {
-                    unsafe { libc::munmap(ptr, aligned_len) };
+                    unsafe {
+                        if !hotplug_ptr.is_null() {
+                            libc::munmap(hotplug_ptr.cast(), hotplug_len);
+                        }
+                        libc::munmap(ptr, aligned_len);
+                    }
                     return Err(format!("KVM_CREATE_DEVICE(VGIC_V3): {e}"));
                 }
             };
 
+            let hp_blocks = hotplug_len / (CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize);
+            let hp_4k = hotplug_len / 4096;
             let uffd = KvmUserfaultfd::open_and_register(ptr as usize, aligned_len).ok();
             Ok(Self {
                 _kvm: kvm,
@@ -327,10 +385,80 @@ mod linux_arm64 {
                 ram_ptr: ptr.cast::<u8>(),
                 ram_len: aligned_len,
                 ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
+                hotplug_ptr,
+                hotplug_len,
+                hotplug_base_gpa: CORE_VMM_VIRTIO_MEM_BASE_GPA,
+                hotplug_plugged_2m: Mutex::new(vec![false; hp_blocks]),
+                host_dirty_hp_4k: Mutex::new(vec![false; hp_4k]),
                 uffd: Mutex::new(uffd),
                 dirty_logging: Mutex::new(true),
                 host_dirty_4k: Mutex::new(vec![false; aligned_len / 4096]),
             })
+        }
+
+        pub fn hotplug_base_gpa(&self) -> u64 {
+            self.hotplug_base_gpa
+        }
+
+        pub fn hotplug_len(&self) -> usize {
+            self.hotplug_len
+        }
+
+        pub fn plug_hotplug_range(&self, gpa: u64, len: usize) -> Result<(), String> {
+            let off = gpa
+                .checked_sub(self.hotplug_base_gpa)
+                .ok_or_else(|| format!("hotplug GPA 0x{gpa:x} below base"))? as usize;
+            if len == 0 || off + len > self.hotplug_len {
+                return Err(format!("invalid hotplug plug range 0x{gpa:x}+{len}"));
+            }
+            let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+            if let Ok(mut bm) = self.hotplug_plugged_2m.lock() {
+                let b0 = off / bs;
+                let b1 = (off + len) / bs;
+                let end = b1.min(bm.len());
+                for slot in &mut bm[b0..end] {
+                    *slot = true;
+                }
+            }
+            Ok(())
+        }
+
+        pub fn unplug_hotplug_range(&self, gpa: u64, len: usize) -> Result<(), String> {
+            let off = gpa
+                .checked_sub(self.hotplug_base_gpa)
+                .ok_or_else(|| format!("hotplug GPA 0x{gpa:x} below base"))? as usize;
+            if len == 0 || off + len > self.hotplug_len {
+                return Err(format!("invalid hotplug unplug range 0x{gpa:x}+{len}"));
+            }
+            unsafe {
+                let _ = libc::madvise(self.hotplug_ptr.add(off).cast(), len, libc::MADV_DONTNEED);
+            }
+            let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+            if let Ok(mut bm) = self.hotplug_plugged_2m.lock() {
+                let b0 = off / bs;
+                let b1 = (off + len) / bs;
+                let end = b1.min(bm.len());
+                for slot in &mut bm[b0..end] {
+                    *slot = false;
+                }
+            }
+            if let Ok(mut hd) = self.host_dirty_hp_4k.lock() {
+                let p0 = off / 4096;
+                let p1 = (off + len) / 4096;
+                let end = p1.min(hd.len());
+                for flag in &mut hd[p0..end] {
+                    *flag = false;
+                }
+            }
+            Ok(())
+        }
+
+        pub fn reclaim_guest_page(&self, gpa: u64) {
+            if let Ok(off) = self.gpa_to_off(gpa & !0xfff, 4096) {
+                unsafe {
+                    let _ = libc::madvise(self.ram_ptr.add(off).cast(), 4096, libc::MADV_DONTNEED);
+                }
+            }
         }
 
         /// Finalize GICv3 address map and initialize after creating all vCPUs.
@@ -413,26 +541,56 @@ mod linux_arm64 {
             Ok(off)
         }
 
+        fn gpa_to_ptr_off(&self, gpa: u64, len: usize) -> Result<(*mut u8, usize, bool), String> {
+            if gpa >= self.ram_base_gpa && gpa < self.ram_base_gpa + self.ram_len as u64 {
+                let off = (gpa - self.ram_base_gpa) as usize;
+                let end = off.checked_add(len).ok_or_else(|| "GPA len overflow".to_string())?;
+                if end > self.ram_len {
+                    return Err(format!("GPA 0x{gpa:x}+{len} beyond RAM len {}", self.ram_len));
+                }
+                return Ok((self.ram_ptr, off, false));
+            }
+            if !self.hotplug_ptr.is_null()
+                && gpa >= self.hotplug_base_gpa
+                && gpa < self.hotplug_base_gpa + self.hotplug_len as u64
+            {
+                let off = (gpa - self.hotplug_base_gpa) as usize;
+                let end = off.checked_add(len).ok_or_else(|| "GPA len overflow".to_string())?;
+                if end > self.hotplug_len {
+                    return Err(format!("GPA 0x{gpa:x}+{len} beyond hotplug RAM len {}", self.hotplug_len));
+                }
+                return Ok((self.hotplug_ptr, off, true));
+            }
+            Err(format!("GPA 0x{gpa:x}+{len} outside guest RAM"))
+        }
+
         pub fn read_guest(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa, out.len())?;
+            let (base, off, _) = self.gpa_to_ptr_off(gpa, out.len())?;
             unsafe {
-                ptr::copy_nonoverlapping(self.ram_ptr.add(off), out.as_mut_ptr(), out.len());
+                ptr::copy_nonoverlapping(base.add(off), out.as_mut_ptr(), out.len());
             }
             Ok(())
         }
 
         pub fn write_guest(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa, data.len())?;
+            let (base, off, is_hp) = self.gpa_to_ptr_off(gpa, data.len())?;
             unsafe {
-                ptr::copy_nonoverlapping(data.as_ptr(), self.ram_ptr.add(off), data.len());
+                ptr::copy_nonoverlapping(data.as_ptr(), base.add(off), data.len());
             }
             if !data.is_empty() && self.dirty_logging.lock().is_ok_and(|g| *g) {
-                if let Ok(mut hd) = self.host_dirty_4k.lock() {
+                let target_lock = if is_hp {
+                    &self.host_dirty_hp_4k
+                } else {
+                    &self.host_dirty_4k
+                };
+                if let Ok(mut hd) = target_lock.lock() {
                     let p0 = off / 4096;
                     let p1 = (off + data.len() - 1) / 4096;
                     let max_idx = hd.len().saturating_sub(1);
-                    for flag in &mut hd[p0.min(max_idx)..=p1.min(max_idx)] {
-                        *flag = true;
+                    if !hd.is_empty() {
+                        for flag in &mut hd[p0.min(max_idx)..=p1.min(max_idx)] {
+                            *flag = true;
+                        }
                     }
                 }
             }
@@ -472,6 +630,42 @@ mod linux_arm64 {
                     }
                 }
             }
+            if !self.hotplug_ptr.is_null() && self.hotplug_len > 0 {
+                let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+                let plugged = self
+                    .hotplug_plugged_2m
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let Ok(hp_bitmap) = self.vm.get_dirty_log(1, self.hotplug_len) {
+                    let total_hp_pages = self.hotplug_len / 4096;
+                    for (wi, &word) in hp_bitmap.iter().enumerate() {
+                        let mut w = word;
+                        while w != 0 {
+                            let tz = w.trailing_zeros() as usize;
+                            let page_idx = wi * 64 + tz;
+                            if page_idx < total_hp_pages {
+                                let b_idx = (page_idx * 4096) / bs;
+                                if plugged.get(b_idx).copied().unwrap_or(false) {
+                                    dirty.push(self.hotplug_base_gpa + (page_idx as u64) * 4096);
+                                }
+                            }
+                            w &= w - 1;
+                        }
+                    }
+                }
+                if let Ok(mut hd) = self.host_dirty_hp_4k.lock() {
+                    for (page_idx, flag) in hd.iter_mut().enumerate() {
+                        if *flag {
+                            *flag = false;
+                            let b_idx = (page_idx * 4096) / bs;
+                            if plugged.get(b_idx).copied().unwrap_or(false) {
+                                dirty.push(self.hotplug_base_gpa + (page_idx as u64) * 4096);
+                            }
+                        }
+                    }
+                }
+            }
             dirty.sort_unstable();
             dirty.dedup();
             Ok(dirty)
@@ -480,6 +674,9 @@ mod linux_arm64 {
         pub fn enable_dirty_log(&self) -> Result<(), String> {
             *self.dirty_logging.lock().map_err(|_| "dirty lock".to_string())? = true;
             if let Ok(mut hd) = self.host_dirty_4k.lock() {
+                hd.fill(false);
+            }
+            if let Ok(mut hd) = self.host_dirty_hp_4k.lock() {
                 hd.fill(false);
             }
             let _ = self.take_dirty_4kb_pages();
@@ -615,7 +812,7 @@ mod linux_arm64 {
             let mut redistributors = Vec::with_capacity(vcpus_count as usize);
             let mut icc = Vec::with_capacity(vcpus_count as usize);
             for v in 0..vcpus_count {
-                let mpidr = u64::from(v);
+                let mpidr = fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(v);
                 let rd = |off: u64| (mpidr << 32) | off;
                 let mut ipriorityr = Vec::with_capacity(8);
                 for i in 0..8u64 {
@@ -690,7 +887,7 @@ mod linux_arm64 {
             self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR, snap.gicd_ctlr)?;
 
             for rd_s in &snap.redistributors {
-                let mpidr = u64::from(rd_s.vcpu_index);
+                let mpidr = fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(rd_s.vcpu_index);
                 let rd = |off: u64| (mpidr << 32) | off;
                 // Explicitly clear GICR_WAKER.ProcessorSleep = 0 and restore GICR_CTLR (`M21-1`).
                 let _ = self.gic_set_u32(
@@ -710,7 +907,7 @@ mod linux_arm64 {
                 self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISPENDR0), rd_s.ispendr0)?;
             }
             for ic in &snap.icc {
-                let mpidr = u64::from(ic.vcpu_index);
+                let mpidr = fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(ic.vcpu_index);
                 let si = |op1, crn, crm, op2, val| {
                     let _ = self.gic_set_u64(
                         KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
@@ -742,6 +939,9 @@ mod linux_arm64 {
     impl Drop for KvmArm64Vm {
         fn drop(&mut self) {
             unsafe {
+                if !self.hotplug_ptr.is_null() {
+                    let _ = libc::munmap(self.hotplug_ptr.cast(), self.hotplug_len);
+                }
                 let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
             }
         }
@@ -754,20 +954,40 @@ mod linux_arm64 {
     }
 
     impl KvmArm64Vcpu {
+        fn apply_id_reg_nibblewise(vcpu: &VcpuFd, reg_id: u64, target: u64) {
+            if set_one_u64(vcpu, reg_id, target).is_ok() {
+                return;
+            }
+            let Ok(mut cur) = get_one_u64(vcpu, reg_id) else {
+                return;
+            };
+            for i in 0..16u32 {
+                let shift = i * 4;
+                let mask = 0xfu64 << shift;
+                if (cur & mask) != (target & mask) {
+                    let cand = (cur & !mask) | (target & mask);
+                    if set_one_u64(vcpu, reg_id, cand).is_ok() {
+                        cur = cand;
+                    }
+                }
+            }
+        }
+
         pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {
             let pfr0 = if ((b.id_aa64pfr0_el1 >> 24) & 0xf) == 0 {
                 b.id_aa64pfr0_el1 | (1u64 << 24)
             } else {
                 b.id_aa64pfr0_el1
             };
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64PFR0_EL1, pfr0);
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
-            let _ = set_one_u64(&self.vcpu, SR_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR0_EL1, pfr0);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR2_EL1, 0);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
             Ok(())
         }
 

@@ -59,6 +59,27 @@ fn fdt_emits_24mhz_mmio_timer_or_armv8_timer() {
 }
 
 #[test]
+fn fdt_supports_20_vcpus_and_7_virtio_slots() {
+    let fdt = build_arm64_fdt(&Arm64FdtSpec {
+        vcpus: 20,
+        memory_bytes: 2 * 1024 * 1024 * 1024,
+        cmdline: "maxcpus=4 console=ttyAMA0".into(),
+        initrd_range: None,
+        virtio_mmio_slots: 7,
+        use_mmio_timer_24mhz: true,
+    })
+    .unwrap();
+    let s = String::from_utf8_lossy(&fdt);
+    assert!(s.contains("cpu@103"));
+    assert!(fdt.windows(4).any(|w| w == 0x0000_0103u32.to_be_bytes()));
+    assert!(s.contains("virtio_mmio@a006000"));
+    assert!(s.contains("maxcpus=4"));
+    // Confirm GICv3 redistributor length covers 20 * 128 KiB (0x0028_0000).
+    let expected_gicr_len = (20u64 * 0x0002_0000).to_be_bytes();
+    assert!(fdt.windows(8).any(|w| w == expected_gicr_len));
+}
+
+#[test]
 fn arm64_feature_baseline_and_cross_os_gates() {
     let raw = Arm64FeatureBaseline {
         id_aa64pfr0_el1: 0x1101_0010_2111_1111, // SVE nibble = 1
@@ -66,8 +87,8 @@ fn arm64_feature_baseline_and_cross_os_gates() {
         id_aa64isar0_el1: 0x1221_1111_1021_2120,
         id_aa64isar1_el1: 0x1111_1111_0021_1002,
         id_aa64mmfr0_el1: 0x1000_0f10_0002,
-        id_aa64mmfr1_el1: 0x1121_2000,
-        id_aa64mmfr2_el1: 0x1001_0011_0000_1011,
+        id_aa64mmfr1_el1: 0x1000_1110_1031_2122, // HCX [43:40] = 1, ECBHB [63:60] = 1
+        id_aa64mmfr2_el1: 0x1221_0111_1000_1011, // E0PD [63:60] = 1, EVT [51:48] = 1
         id_aa64dfr0_el1: 0x1030_50f9,
     };
     let san = Arm64FeatureBaseline::sanitize_host(raw);
@@ -75,6 +96,9 @@ fn arm64_feature_baseline_and_cross_os_gates() {
     assert_eq!(san.id_aa64pfr1_el1, 0); // BTI/SSBS/MTE/SME cleared
     assert_eq!((san.id_aa64isar1_el1 >> 4) & 0xff, 0); // PAC cleared
     assert_eq!((san.id_aa64isar1_el1 >> 24) & 0xff, 0); // GPA/GPI cleared
+    assert_eq!((san.id_aa64mmfr1_el1 >> 40) & 0xf, 0); // HCX cleared
+    assert_eq!((san.id_aa64mmfr1_el1 >> 60) & 0xf, 0); // ECBHB cleared
+    assert_eq!((san.id_aa64mmfr2_el1 >> 60) & 0xf, 0); // E0PD cleared
     assert_eq!((san.id_aa64dfr0_el1 >> 4) & 0xff, 0); // Trace/PMU cleared
 
     // Apple Silicon reports GIC [27:24] = 0 in ID_AA64PFR0_EL1 even though HVF enables GICv3.
@@ -317,4 +341,64 @@ fn virtio_net_replies_inline_to_gateway_arp() {
     assert_eq!(&reply[22..28], &[0x02, 0xfa, 0xb0, 0x00, 0x00, 0xfe]);
     assert_eq!(&reply[28..32], &[10, 200, 0, 1]);
     assert_eq!(&reply[38..42], &[10, 200, 0, 42]);
+}
+
+#[test]
+fn virtiofs_fuse_create_and_mkdir_use_linux_offsets() {
+    let dir = std::env::temp_dir().join(format!("fabric-vfs-create-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut dev = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
+
+    let mut create_req = Vec::new();
+    create_req.extend_from_slice(&0u32.to_le_bytes()); // len (unused by handle_fuse)
+    create_req.extend_from_slice(&35u32.to_le_bytes()); // FUSE_CREATE
+    create_req.extend_from_slice(&1u64.to_le_bytes()); // unique
+    create_req.extend_from_slice(&1u64.to_le_bytes()); // nodeid (root)
+    create_req.extend_from_slice(&0u64.to_le_bytes()); // uid, gid
+    create_req.extend_from_slice(&0u64.to_le_bytes()); // pid, padding
+    create_req.extend_from_slice(&0u32.to_le_bytes()); // flags
+    create_req.extend_from_slice(&0o100644u32.to_le_bytes()); // mode
+    create_req.extend_from_slice(&0o022u32.to_le_bytes()); // umask
+    create_req.extend_from_slice(&0u32.to_le_bytes()); // open_flags
+    create_req.extend_from_slice(b"hello.py\0");
+
+    let create_resp = dev.handle_fuse(&create_req).expect("create reply");
+    assert_eq!(i32::from_le_bytes(create_resp[4..8].try_into().unwrap()), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("hello.py"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    let mut mkdir_req = Vec::new();
+    mkdir_req.extend_from_slice(&0u32.to_le_bytes());
+    mkdir_req.extend_from_slice(&9u32.to_le_bytes()); // FUSE_MKDIR
+    mkdir_req.extend_from_slice(&2u64.to_le_bytes());
+    mkdir_req.extend_from_slice(&1u64.to_le_bytes());
+    mkdir_req.extend_from_slice(&0u64.to_le_bytes());
+    mkdir_req.extend_from_slice(&0u64.to_le_bytes());
+    mkdir_req.extend_from_slice(&0o755u32.to_le_bytes()); // mode
+    mkdir_req.extend_from_slice(&0o022u32.to_le_bytes()); // umask
+    mkdir_req.extend_from_slice(b"sub\0");
+
+    let mkdir_resp = dev.handle_fuse(&mkdir_req).expect("mkdir reply");
+    assert_eq!(i32::from_le_bytes(mkdir_resp[4..8].try_into().unwrap()), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("sub"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

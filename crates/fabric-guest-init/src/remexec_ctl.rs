@@ -12,7 +12,90 @@ use std::sync::{Arc, Mutex};
 
 pub const REMEXEC_CTL_SOCK: &str = "/run/fabric/remexec.sock";
 pub const REMEXEC_STATS_PATH: &str = "/run/fabric/remexec-stats.json";
+pub const CLUSTER_HEADROOM_PATH: &str = "/run/fabric/cluster-headroom.json";
 pub const PSI_OFFLOAD_THRESHOLD_BP: u32 = 1000; // 10.00% some avg10
+
+/// Return `true` for CPU/RAM-heavy single commands eligible for placement onto a larger idle
+/// same-architecture peer even when `active_count == 0` (`M22-5`).
+pub fn is_heavy_single_command(cmd: &str) -> bool {
+    let base = cmd.rsplit('/').next().unwrap_or(cmd);
+    if matches!(
+        base,
+        "cargo"
+            | "rustc"
+            | "cc"
+            | "clang"
+            | "clang++"
+            | "gcc"
+            | "g++"
+            | "c++"
+            | "ld"
+            | "lld"
+            | "ld.lld"
+            | "mold"
+            | "cmake"
+            | "ninja"
+            | "make"
+            | "ffmpeg"
+            | "llama-cli"
+            | "llama-server"
+            | "pytest"
+    ) {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("FABRIC_REMEXEC_HEAVY_CMDS") {
+        return extra
+            .split([',', ':', ' '])
+            .any(|tok| !tok.is_empty() && tok == base);
+    }
+    false
+}
+
+/// Extended depth-1 offload decision factoring in heavy single commands and live cluster headroom.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_offload_with_headroom(
+    active_count: usize,
+    psi_cpu_bp: u32,
+    psi_mem_bp: u32,
+    force: bool,
+    cmd: &str,
+    local_vcpus: u32,
+    best_peer_vcpus: u32,
+    prefer_peers: bool,
+) -> bool {
+    if force
+        || active_count >= 1
+        || psi_cpu_bp >= PSI_OFFLOAD_THRESHOLD_BP
+        || psi_mem_bp >= PSI_OFFLOAD_THRESHOLD_BP
+    {
+        return true;
+    }
+    if is_heavy_single_command(cmd)
+        && (prefer_peers
+            || (local_vcpus > 0 && best_peer_vcpus >= local_vcpus.saturating_mul(2)))
+    {
+        return true;
+    }
+    false
+}
+
+fn read_cluster_headroom() -> (u32, u32) {
+    let Ok(raw) = fs::read_to_string(CLUSTER_HEADROOM_PATH) else {
+        return (0, 0);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (0, 0);
+    };
+    let lv = val
+        .get("local_vcpus")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let pv = val
+        .get("best_peer_vcpus")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    (lv, pv)
+}
 
 /// Parse `some avg10=12.34 ...` from Linux `/proc/pressure/{cpu,memory}` into basis points (`1234`).
 pub fn parse_psi_some_avg10_bp(contents: &str) -> u32 {
@@ -32,10 +115,7 @@ pub fn parse_psi_some_avg10_bp(contents: &str) -> u32 {
 
 /// Decision state machine for depth-1 `execve` offloading.
 pub fn decide_offload(active_count: usize, psi_cpu_bp: u32, psi_mem_bp: u32, force: bool) -> bool {
-    force
-        || active_count >= 1
-        || psi_cpu_bp >= PSI_OFFLOAD_THRESHOLD_BP
-        || psi_mem_bp >= PSI_OFFLOAD_THRESHOLD_BP
+    decide_offload_with_headroom(active_count, psi_cpu_bp, psi_mem_bp, force, "", 0, 0, false)
 }
 
 #[derive(Default)]
@@ -106,11 +186,23 @@ pub fn spawn_remexec_listener() {
                 let force = parts.next() == Some("1");
                 let psi_cpu = read_psi_file("/proc/pressure/cpu");
                 let psi_mem = read_psi_file("/proc/pressure/memory");
+                let (local_vcpus, best_peer_vcpus) = read_cluster_headroom();
+                let prefer_peers = std::env::var("FABRIC_REMEXEC_PREFER_PEERS")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
                 let offload = if let Ok(mut g) = st.lock() {
                     prune_dead_pids(&mut g.active_pids);
                     g.active_pids.remove(&pid);
-                    let off = decide_offload(g.active_pids.len(), psi_cpu, psi_mem, force);
+                    let off = decide_offload_with_headroom(
+                        g.active_pids.len(),
+                        psi_cpu,
+                        psi_mem,
+                        force,
+                        cmd,
+                        local_vcpus,
+                        best_peer_vcpus,
+                        prefer_peers,
+                    );
                     if off {
                         g.offload_count.fetch_add(1, Ordering::Relaxed);
                         write_stats(&g, psi_cpu, psi_mem, cmd, "OFFLOAD");
@@ -146,5 +238,12 @@ mod tests {
         assert!(decide_offload(0, 1000, 0, false));
         assert!(decide_offload(0, 0, 1500, false));
         assert!(decide_offload(0, 0, 0, true));
+        assert!(is_heavy_single_command("/usr/bin/cargo"));
+        assert!(is_heavy_single_command("ffmpeg"));
+        assert!(!is_heavy_single_command("ls"));
+        assert!(!decide_offload_with_headroom(0, 0, 0, false, "cargo", 4, 4, false));
+        assert!(decide_offload_with_headroom(0, 0, 0, false, "cargo", 4, 8, false));
+        assert!(decide_offload_with_headroom(0, 0, 0, false, "cargo", 4, 4, true));
+        assert!(!decide_offload_with_headroom(0, 0, 0, false, "echo", 4, 20, true));
     }
 }

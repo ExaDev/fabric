@@ -39,6 +39,12 @@ pub struct CoreVmmBootSpec {
     /// Use canonical `24 MHz` `arm,armv7-timer-mem` MMIO timer for cross-OS Linux migration.
     #[n(13)]
     pub use_mmio_timer_24mhz: bool,
+    /// Maximum elastic vCPU topology exposed in FDT/GICv3 for live hotplug (`M22-3`).
+    #[n(14)]
+    pub max_vcpus: Option<u32>,
+    /// Maximum elastic memory ceiling (base + sparse `virtio-mem` region, `M22-3`).
+    #[n(15)]
+    pub max_memory_bytes: Option<u64>,
 }
 
 /// Control request sent over `AF_UNIX` to `fabric-vmm-worker`.
@@ -106,6 +112,18 @@ pub enum CoreVmmWorkerReq {
         #[n(2)]
         full_ram: bool,
     },
+    #[n(15)]
+    ResizeMemory {
+        #[n(0)]
+        target_memory_bytes: u64,
+    },
+    #[n(16)]
+    SetBalloon {
+        #[n(0)]
+        inflate_bytes: u64,
+    },
+    #[n(17)]
+    MemoryStatus,
 }
 
 /// Control response returned by `fabric-vmm-worker`.
@@ -145,5 +163,18 @@ pub enum CoreVmmWorkerResp {
         page_count: u64,
         #[n(1)]
         bytes: u64,
+    },
+    #[n(7)]
+    MemoryStatus {
+        #[n(0)]
+        base_bytes: u64,
+        #[n(1)]
+        plugged_bytes: u64,
+        #[n(2)]
+        requested_bytes: u64,
+        #[n(3)]
+        max_bytes: u64,
+        #[n(4)]
+        balloon_bytes: u64,
     },
 }

@@ -11,7 +11,9 @@ use fabric_guest_init::devtrap::run_devtrap_exec;
 #[cfg(unix)]
 use fabric_guest_init::pid1::run_guest_init;
 #[cfg(unix)]
-use fabric_guest_init::seams::{handle_udhcpc_event, run_nvidia_smi, run_stub_exec};
+use fabric_guest_init::seams::{
+    handle_udhcpc_event, run_fabric_gpu, run_fabric_pool, run_nvidia_smi, run_stub_exec,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -67,6 +69,14 @@ fn main() -> ExitCode {
             }
             if base == "nvidia-smi" {
                 let code = run_nvidia_smi(&args[1..]);
+                return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+            }
+            if base == "fabric-gpu" {
+                let code = run_fabric_gpu(&args[1..]);
+                return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+            }
+            if base == "fabric-pool" {
+                let code = run_fabric_pool(&args[1..]);
                 return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
             }
         }

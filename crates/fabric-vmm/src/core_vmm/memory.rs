@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use fabric_schema::arm64_state::CORE_VMM_RAM_BASE_GPA;
+use fabric_schema::arm64_state::{
+    CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BLOCK_BYTES,
+};
 #[cfg(unix)]
 use vm_memory::GuestAddress;
 
@@ -61,6 +63,11 @@ pub enum BackendRam {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Kvm(Arc<fabric_linux_ffi::kvm_vmm::KvmArm64Vm>),
     Mock(Arc<Mutex<Vec<u8>>>),
+    MockWithHotplug {
+        base: Arc<Mutex<Vec<u8>>>,
+        hotplug: Arc<Mutex<Vec<u8>>>,
+        hotplug_len: usize,
+    },
 }
 
 /// Thread-safe guest physical memory manager enforcing DMA residency pinning and
@@ -69,6 +76,9 @@ pub struct CoreVmmMemory {
     backend: BackendRam,
     ram_base: u64,
     ram_len: usize,
+    hotplug_base: u64,
+    hotplug_len: usize,
+    hotplug_plugged: Mutex<Vec<bool>>,
     pinned_pages: Mutex<BTreeMap<u64, u32>>,
     evicted_pages: Mutex<BTreeSet<u64>>,
     shadow_live_active: AtomicBool,
@@ -104,10 +114,23 @@ impl Drop for DmaPinGuard<'_> {
 
 impl CoreVmmMemory {
     pub fn from_backend(backend: BackendRam, ram_base: u64, ram_len: usize) -> Arc<Self> {
+        Self::from_backend_with_hotplug(backend, ram_base, ram_len, 0)
+    }
+
+    pub fn from_backend_with_hotplug(
+        backend: BackendRam,
+        ram_base: u64,
+        ram_len: usize,
+        hotplug_len: usize,
+    ) -> Arc<Self> {
+        let hp_blocks = hotplug_len / (CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize);
         Arc::new(Self {
             backend,
             ram_base,
             ram_len,
+            hotplug_base: CORE_VMM_VIRTIO_MEM_BASE_GPA,
+            hotplug_len,
+            hotplug_plugged: Mutex::new(vec![false; hp_blocks]),
             pinned_pages: Mutex::new(BTreeMap::new()),
             evicted_pages: Mutex::new(BTreeSet::new()),
             shadow_live_active: AtomicBool::new(false),
@@ -123,6 +146,117 @@ impl CoreVmmMemory {
             CORE_VMM_RAM_BASE_GPA,
             ram_len,
         )
+    }
+
+    pub fn new_mock_with_hotplug(ram_len: usize, hotplug_len: usize) -> Arc<Self> {
+        Self::from_backend_with_hotplug(
+            BackendRam::MockWithHotplug {
+                base: Arc::new(Mutex::new(vec![0u8; ram_len])),
+                hotplug: Arc::new(Mutex::new(vec![0u8; hotplug_len])),
+                hotplug_len,
+            },
+            CORE_VMM_RAM_BASE_GPA,
+            ram_len,
+            hotplug_len,
+        )
+    }
+
+    pub fn hotplug_base_gpa(&self) -> u64 {
+        self.hotplug_base
+    }
+
+    pub fn hotplug_len(&self) -> usize {
+        self.hotplug_len
+    }
+
+    pub fn hotplug_plugged_bitmap(&self) -> Vec<bool> {
+        self.hotplug_plugged
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Plug a `2 MiB`-aligned slice of the secondary `virtio-mem` region.
+    pub fn plug_hotplug_range(&self, gpa: u64, len: usize) -> Result<(), String> {
+        let off = gpa
+            .checked_sub(self.hotplug_base)
+            .ok_or_else(|| format!("hotplug GPA 0x{gpa:x} below base"))? as usize;
+        if len == 0 || off + len > self.hotplug_len {
+            return Err(format!("invalid hotplug plug range 0x{gpa:x}+{len}"));
+        }
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.plug_hotplug_range(gpa, len)?,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.plug_hotplug_range(gpa, len)?,
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => {
+                let _ = gpa;
+            }
+        }
+        let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+        if let Ok(mut bm) = self.hotplug_plugged.lock() {
+            let b0 = off / bs;
+            let b1 = (off + len) / bs;
+            let end = b1.min(bm.len());
+            for slot in &mut bm[b0..end] {
+                *slot = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unplug and reclaim a `2 MiB`-aligned slice of the secondary `virtio-mem` region.
+    pub fn unplug_hotplug_range(&self, gpa: u64, len: usize) -> Result<(), String> {
+        let off = gpa
+            .checked_sub(self.hotplug_base)
+            .ok_or_else(|| format!("hotplug GPA 0x{gpa:x} below base"))? as usize;
+        if len == 0 || off + len > self.hotplug_len {
+            return Err(format!("invalid hotplug unplug range 0x{gpa:x}+{len}"));
+        }
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.unplug_hotplug_range(gpa, len)?,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.unplug_hotplug_range(gpa, len)?,
+            BackendRam::Mock(_) => {}
+            BackendRam::MockWithHotplug { hotplug, .. } => {
+                if let Ok(mut g) = hotplug.lock() {
+                    g[off..off + len].fill(0);
+                }
+            }
+        }
+        let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+        if let Ok(mut bm) = self.hotplug_plugged.lock() {
+            let b0 = off / bs;
+            let b1 = (off + len) / bs;
+            let end = b1.min(bm.len());
+            for slot in &mut bm[b0..end] {
+                *slot = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Advise host OS to reclaim one guest `4 KiB` page (`virtio-balloon` inflate).
+    pub fn reclaim_guest_page(&self, gpa: u64) {
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.reclaim_guest_page(gpa),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.reclaim_guest_page(gpa),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => {
+                let _ = gpa;
+            }
+        }
+    }
+
+    /// Return `true` if `gpa` lies inside base RAM or the secondary `virtio-mem` region.
+    fn in_any_ram(&self, gpa: u64, end: u64) -> bool {
+        let in_base = gpa >= self.ram_base && end < self.ram_base + self.ram_len as u64;
+        let in_hp = self.hotplug_len > 0
+            && gpa >= self.hotplug_base
+            && end < self.hotplug_base + self.hotplug_len as u64;
+        in_base || in_hp
     }
 
     pub fn backend(&self) -> &BackendRam {
@@ -173,7 +307,7 @@ impl CoreVmmMemory {
         let end = gpa
             .checked_add(len as u64 - 1)
             .ok_or_else(|| "pin_range overflow".to_string())?;
-        if gpa < self.ram_base || end >= self.ram_base + self.ram_len as u64 {
+        if !self.in_any_ram(gpa, end) {
             return Err(format!("pin_range 0x{gpa:x}+{len} out of guest RAM"));
         }
         let first = gpa & !0xfff;
@@ -207,6 +341,18 @@ impl CoreVmmMemory {
                 out.copy_from_slice(&g[off..off + out.len()]);
                 Ok(())
             }
+            BackendRam::MockWithHotplug { base, hotplug, hotplug_len } => {
+                if gpa >= self.hotplug_base && gpa < self.hotplug_base + *hotplug_len as u64 {
+                    let off = (gpa - self.hotplug_base) as usize;
+                    let g = hotplug.lock().map_err(|_| "mock hp lock".to_string())?;
+                    out.copy_from_slice(&g[off..off + out.len()]);
+                } else {
+                    let off = (gpa - self.ram_base) as usize;
+                    let g = base.lock().map_err(|_| "mock ram lock".to_string())?;
+                    out.copy_from_slice(&g[off..off + out.len()]);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -221,6 +367,18 @@ impl CoreVmmMemory {
                 let off = (gpa - self.ram_base) as usize;
                 let mut g = buf.lock().map_err(|_| "mock ram lock".to_string())?;
                 g[off..off + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+            BackendRam::MockWithHotplug { base, hotplug, hotplug_len } => {
+                if gpa >= self.hotplug_base && gpa < self.hotplug_base + *hotplug_len as u64 {
+                    let off = (gpa - self.hotplug_base) as usize;
+                    let mut g = hotplug.lock().map_err(|_| "mock hp lock".to_string())?;
+                    g[off..off + data.len()].copy_from_slice(data);
+                } else {
+                    let off = (gpa - self.ram_base) as usize;
+                    let mut g = base.lock().map_err(|_| "mock ram lock".to_string())?;
+                    g[off..off + data.len()].copy_from_slice(data);
+                }
                 Ok(())
             }
         }
@@ -262,6 +420,11 @@ impl CoreVmmMemory {
                 let mut g = buf.lock().map_err(|_| "mock ram lock".to_string())?;
                 g[off..off + 4096].fill(0);
             }
+            BackendRam::MockWithHotplug { base, .. } => {
+                let off = (aligned - self.ram_base) as usize;
+                let mut g = base.lock().map_err(|_| "mock ram lock".to_string())?;
+                g[off..off + 4096].fill(0);
+            }
         }
         self.evicted_pages
             .lock()
@@ -283,6 +446,11 @@ impl CoreVmmMemory {
             BackendRam::Mock(buf) => {
                 let off = (aligned - self.ram_base) as usize;
                 let mut g = buf.lock().map_err(|_| "mock ram lock".to_string())?;
+                g[off..off + 4096].copy_from_slice(&data);
+            }
+            BackendRam::MockWithHotplug { base, .. } => {
+                let off = (aligned - self.ram_base) as usize;
+                let mut g = base.lock().map_err(|_| "mock ram lock".to_string())?;
                 g[off..off + 4096].copy_from_slice(&data);
             }
         }

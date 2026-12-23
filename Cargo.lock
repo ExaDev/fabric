@@ -671,6 +671,7 @@ dependencies = [
  "fabric-schema",
  "fabric-traits",
  "fabric-vmm",
+ "linkd-fabric",
  "minicbor",
  "rustix",
  "serde",
@@ -928,6 +929,45 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "link-core"
+version = "0.1.0"
+source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+
+[[package]]
+name = "link-linux"
+version = "0.1.0"
+source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+dependencies = [
+ "link-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "link-macos"
+version = "0.1.0"
+source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+dependencies = [
+ "link-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "linkd-fabric"
+version = "0.1.0"
+source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+dependencies = [
+ "async-trait",
+ "fabric-schema",
+ "fabric-traits",
+ "link-core",
+ "link-linux",
+ "link-macos",
+ "tokio",
+]
 
 [[package]]
 name = "linux-raw-sys"

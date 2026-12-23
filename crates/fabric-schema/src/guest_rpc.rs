@@ -79,6 +79,13 @@ pub enum GuestAgentReq {
     },
     #[n(7)]
     FsQuiesce,
+    #[n(8)]
+    SetOnlineVcpus {
+        #[n(0)]
+        count: u32,
+    },
+    #[n(9)]
+    Telemetry,
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.
@@ -114,6 +121,25 @@ pub enum GuestAgentResp {
     Error {
         #[n(0)]
         message: String,
+    },
+    #[n(5)]
+    Telemetry {
+        #[n(0)]
+        online_vcpus: u32,
+        #[n(1)]
+        total_vcpus: u32,
+        #[n(2)]
+        mem_total_bytes: u64,
+        #[n(3)]
+        mem_available_bytes: u64,
+        #[n(4)]
+        swap_total_bytes: u64,
+        #[n(5)]
+        swap_used_bytes: u64,
+        #[n(6)]
+        psi_cpu_bp: u32,
+        #[n(7)]
+        psi_mem_bp: u32,
     },
 }
 
@@ -306,6 +332,42 @@ pub struct RawBuffer {
     pub data: Vec<u8>,
 }
 
+/// Distributed worker-pool node descriptor returned by `PoolStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct PoolNodeInfo {
+    #[n(0)]
+    pub node_name: String,
+    #[n(1)]
+    pub os: String,
+    #[n(2)]
+    pub arch: String,
+    #[n(3)]
+    pub vcpus: u32,
+    #[n(4)]
+    pub mem_total_bytes: u64,
+    #[n(5)]
+    pub mem_free_bytes: u64,
+    #[n(6)]
+    pub gpus: Vec<String>,
+    #[n(7)]
+    pub mesh_fqdn: String,
+}
+
+/// Per-node execution output returned by `PoolExec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct PoolExecNodeResult {
+    #[n(0)]
+    pub node_name: String,
+    #[n(1)]
+    pub exit_code: i32,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub stdout: Vec<u8>,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub stderr: Vec<u8>,
+}
+
 /// Request sent from inside a guest VM (`fabric-offload` / in-RAM seams) to host `fabricd` port `5001`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub enum GuestFleetReq {
@@ -321,6 +383,8 @@ pub enum GuestFleetReq {
         argv: Vec<String>,
         #[n(3)]
         sync_workspace: bool,
+        #[n(4)]
+        require_gpu: Option<String>,
     },
     #[n(2)]
     FleetTcpConnect {
@@ -459,6 +523,19 @@ pub enum GuestFleetReq {
         #[n(6)]
         threadgroup_dim: [u32; 3],
     },
+    #[n(18)]
+    ClusterHeadroom,
+    #[n(19)]
+    PoolStatus,
+    #[n(20)]
+    PoolExec {
+        #[n(0)]
+        nodes: Vec<String>,
+        #[n(1)]
+        argv: Vec<String>,
+        #[n(2)]
+        sync_workspace: bool,
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
@@ -539,6 +616,37 @@ pub enum GuestFleetResp {
         device_name: String,
         #[n(2)]
         outputs: Vec<RawBuffer>,
+    },
+    #[n(14)]
+    ClusterHeadroom {
+        #[n(0)]
+        local_vcpus: u32,
+        #[n(1)]
+        local_mem_bytes: u64,
+        #[n(2)]
+        best_peer_name: Option<String>,
+        #[n(3)]
+        best_peer_vcpus: u32,
+        #[n(4)]
+        best_peer_mem_free_bytes: u64,
+        #[n(5)]
+        total_cluster_vcpus: u32,
+        #[n(6)]
+        total_cluster_mem_bytes: u64,
+    },
+    #[n(15)]
+    PoolStatus {
+        #[n(0)]
+        total_vcpus: u32,
+        #[n(1)]
+        total_mem_bytes: u64,
+        #[n(2)]
+        nodes: Vec<PoolNodeInfo>,
+    },
+    #[n(16)]
+    PoolExecResult {
+        #[n(0)]
+        results: Vec<PoolExecNodeResult>,
     },
 }
 

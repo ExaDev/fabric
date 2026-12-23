@@ -89,16 +89,22 @@ pub fn select_swap_extent_owner(extent_idx: u64, ring: &[HostId]) -> Option<Host
     best.map(|(_, h)| h)
 }
 
-/// Score a peer for transparent offloading: prefer warm slots, lower PSI, more free memory.
+/// Score a peer for transparent offloading: prefer healthy (non-stalled) peers, warm slots,
+/// lower PSI bucket, and higher free memory (`M22-5`).
 pub fn score_offload_peer(
     warm_slots_ready: u32,
     psi_cpu_bp: u32,
     psi_mem_bp: u32,
     mem_free_bytes: u64,
-) -> (u8, u32, std::cmp::Reverse<u64>) {
+) -> (u8, u8, u32, std::cmp::Reverse<u64>) {
     let warm_rank = u8::from(warm_slots_ready == 0);
     let psi_sum = psi_cpu_bp.saturating_add(psi_mem_bp);
-    (warm_rank, psi_sum, std::cmp::Reverse(mem_free_bytes))
+    (
+        u8::from(psi_sum >= 2_500),
+        warm_rank,
+        psi_sum / 500,
+        std::cmp::Reverse(mem_free_bytes),
+    )
 }
 
 /// Return `true` when host memory headroom / PSI requires collapsing warm peer slots.
@@ -106,7 +112,9 @@ pub fn should_collapse_warm_pool(mem_free_bytes: u64, mem_total_bytes: u64, psi_
     if psi_mem_bp >= 1_000 {
         return true;
     }
-    mem_total_bytes > 0 && mem_free_bytes.saturating_mul(100) / mem_total_bytes < 15
+    mem_total_bytes > 0
+        && mem_free_bytes < 4 * 1024 * 1024 * 1024
+        && mem_free_bytes.saturating_mul(100) / mem_total_bytes < 15
 }
 
 impl FabricDaemon {
@@ -503,19 +511,25 @@ impl FabricDaemon {
 
     /// Choose the best peer for transparent depth-1 offload using warm slots, PSI, and free memory.
     pub(crate) async fn select_best_offload_peer(&self, arch: Option<&str>) -> Option<PeerEntry> {
+        let inflight = self
+            .inflight_offloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
         if let Some(a) = arch {
             peers.retain(|p| p.meta.arch == a);
         }
         peers.sort_by_key(|p| {
             let linux_rank = u8::from(p.meta.os != "linux");
+            let busy = inflight.get(&p.meta.host_id).copied().unwrap_or(0);
             let score = score_offload_peer(
                 p.meta.warm_slots_ready.unwrap_or(0),
                 p.meta.psi_cpu_some_avg10_bp.unwrap_or(0),
                 p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
                 p.meta.mem_free_bytes.unwrap_or(0),
             );
-            (linux_rank, score)
+            (linux_rank, busy, score)
         });
         peers.into_iter().next()
     }

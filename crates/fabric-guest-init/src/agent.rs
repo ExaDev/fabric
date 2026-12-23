@@ -1098,6 +1098,110 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             }
             write_frame(&mut stream, &GuestAgentResp::Ack)?;
         }
+        GuestAgentReq::SetOnlineVcpus { count } => {
+            let target = count.max(1);
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+                    let mut idxs: Vec<u32> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            e.file_name()
+                                .to_str()?
+                                .strip_prefix("cpu")?
+                                .parse::<u32>()
+                                .ok()
+                        })
+                        .filter(|&i| i >= 1)
+                        .collect();
+                    idxs.sort_unstable();
+                    for idx in idxs {
+                        let online_path = format!("/sys/devices/system/cpu/cpu{idx}/online");
+                        let val = if idx < target { "1\n" } else { "0\n" };
+                        let _ = std::fs::write(online_path, val);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = target;
+            write_frame(&mut stream, &GuestAgentResp::Ack)?;
+        }
+        GuestAgentReq::Telemetry => {
+            let (online_vcpus, total_vcpus) = {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut total = 1u32;
+                    let mut online = 1u32;
+                    if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+                        let mut found = 0u32;
+                        let mut on = 0u32;
+                        for e in entries.flatten() {
+                            if let Some(num) = e
+                                .file_name()
+                                .to_str()
+                                .and_then(|s| s.strip_prefix("cpu"))
+                                .and_then(|s| s.parse::<u32>().ok())
+                            {
+                                found += 1;
+                                if num == 0 {
+                                    on += 1;
+                                } else {
+                                    let p = format!("/sys/devices/system/cpu/cpu{num}/online");
+                                    if std::fs::read_to_string(p)
+                                        .is_ok_and(|s| s.trim() == "1")
+                                    {
+                                        on += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if found > 0 {
+                            total = found;
+                            online = on.max(1);
+                        }
+                    }
+                    (online, total)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    (1u32, 1u32)
+                }
+            };
+            let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            let parse_kib = |key: &str| -> u64 {
+                meminfo
+                    .lines()
+                    .find_map(|l| l.strip_prefix(key))
+                    .and_then(|r| r.split_whitespace().next())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .saturating_mul(1024)
+            };
+            let mem_total_bytes = parse_kib("MemTotal:");
+            let mem_available_bytes = parse_kib("MemAvailable:");
+            let swap_total_bytes = parse_kib("SwapTotal:");
+            let swap_free_bytes = parse_kib("SwapFree:");
+            let swap_used_bytes = swap_total_bytes.saturating_sub(swap_free_bytes);
+            let psi_cpu_bp = std::fs::read_to_string("/proc/pressure/cpu")
+                .map(|s| crate::remexec_ctl::parse_psi_some_avg10_bp(&s))
+                .unwrap_or(0);
+            let psi_mem_bp = std::fs::read_to_string("/proc/pressure/memory")
+                .map(|s| crate::remexec_ctl::parse_psi_some_avg10_bp(&s))
+                .unwrap_or(0);
+            write_frame(
+                &mut stream,
+                &GuestAgentResp::Telemetry {
+                    online_vcpus,
+                    total_vcpus,
+                    mem_total_bytes,
+                    mem_available_bytes,
+                    swap_total_bytes,
+                    swap_used_bytes,
+                    psi_cpu_bp,
+                    psi_mem_bp,
+                },
+            )?;
+        }
         GuestAgentReq::Shutdown => {
             let _ = write_frame(&mut stream, &GuestAgentResp::Ack);
             let _ = stream.flush();
@@ -1169,6 +1273,7 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 arch,
                 argv,
                 sync_workspace,
+                require_gpu: None,
             }
         }
         "sync" => GuestFleetReq::WorkspaceSync {
@@ -1528,6 +1633,10 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
         }
         Ok(GuestFleetResp::Error { message }) => {
             eprintln!("fabric-offload error: {message}");
+            1
+        }
+        Ok(other) => {
+            eprintln!("fabric-offload unexpected response: {other:?}");
             1
         }
         Err(e) => {

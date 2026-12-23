@@ -92,8 +92,9 @@ pub fn build_arm64_fdt(spec: &Arm64FdtSpec) -> Result<Vec<u8>, String> {
     fdt.property_u32("#size-cells", 0)
         .map_err(|e| e.to_string())?;
     for i in 0..spec.vcpus.max(1) {
+        let mpidr = fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(i) as u32;
         let cpu = fdt
-            .begin_node(&format!("cpu@{i}"))
+            .begin_node(&format!("cpu@{mpidr:x}"))
             .map_err(|e| e.to_string())?;
         fdt.property_string("device_type", "cpu")
             .map_err(|e| e.to_string())?;
@@ -101,7 +102,7 @@ pub fn build_arm64_fdt(spec: &Arm64FdtSpec) -> Result<Vec<u8>, String> {
             .map_err(|e| e.to_string())?;
         fdt.property_string("enable-method", "psci")
             .map_err(|e| e.to_string())?;
-        fdt.property_u32("reg", i).map_err(|e| e.to_string())?;
+        fdt.property_u32("reg", mpidr).map_err(|e| e.to_string())?;
         fdt.end_node(cpu).map_err(|e| e.to_string())?;
     }
     fdt.end_node(cpus).map_err(|e| e.to_string())?;

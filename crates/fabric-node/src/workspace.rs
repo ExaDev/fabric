@@ -110,8 +110,16 @@ fn walk_regular_files(
     dir: &Path,
     out: &mut Vec<(String, u32, Vec<u8>)>,
 ) -> FabricResult<()> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| FabricError::Transport(format!("read workspace {}: {e}", dir.display())))?;
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(e) => {
+            return Err(FabricError::Transport(format!(
+                "read workspace {}: {e}",
+                dir.display()
+            )));
+        }
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(ft) = entry.file_type() else {
@@ -128,8 +136,16 @@ fn walk_regular_files(
                 .map_err(|e| FabricError::InvalidState(format!("strip_prefix: {e}")))?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let data = fs::read(&path)
-                .map_err(|e| FabricError::Transport(format!("read {}: {e}", path.display())))?;
+            let data = match fs::read(&path) {
+                Ok(d) => d,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+                Err(e) => {
+                    return Err(FabricError::Transport(format!(
+                        "read {}: {e}",
+                        path.display()
+                    )));
+                }
+            };
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;

@@ -39,8 +39,30 @@ pub const CORE_VMM_VIRTIO_MMIO_SIZE: u64 = 0x1000;
 pub const CORE_VMM_VIRTIO_MMIO_SLOTS: usize = 8;
 pub const CORE_VMM_VIRTIO_SPI_BASE: u32 = 16;
 
+/// Canonical sparse `virtio-mem` secondary hotplug RAM window (`16 GiB`, `128 MiB`-aligned).
+pub const CORE_VMM_VIRTIO_MEM_BASE_GPA: u64 = 0x4_0000_0000;
+/// `virtio-mem` logical block size (`2 MiB`).
+pub const CORE_VMM_VIRTIO_MEM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
+/// Linux ARM64 memory hotplug section alignment (`128 MiB`).
+pub const CORE_VMM_VIRTIO_MEM_SECTION_BYTES: u64 = 128 * 1024 * 1024;
+/// High bit marking a dirty-RAM / pre-copy `page_index` as belonging to the sparse `virtio-mem`
+/// hotplug region (`CORE_VMM_VIRTIO_MEM_BASE_GPA + (idx & !bit) * 4096`).
+pub const CORE_VMM_HOTPLUG_PAGE_BIT: u64 = 1u64 << 63;
+
 /// Canonical snapshot magic & version for `core.vmm` cross-OS wire format.
 pub const CORE_VMM_SNAPSHOT_MAGIC: [u8; 8] = *b"FBRCVMM1";
+
+/// Encode a linear ARM64 vCPU index into canonical KVM `reset_mpidr` affinity bits (`Aff2:Aff1:Aff0`, 16 vCPUs per `Aff0` cluster).
+pub const fn arm64_vcpu_mpidr_aff(vcpu_index: u32) -> u64 {
+    (((vcpu_index >> 12) & 0xff) as u64) << 16
+        | (((vcpu_index >> 4) & 0xff) as u64) << 8
+        | ((vcpu_index & 0xf) as u64)
+}
+
+/// Decode canonical KVM `reset_mpidr` affinity bits (`Aff2:Aff1:Aff0`) back to a linear ARM64 vCPU index.
+pub const fn arm64_mpidr_to_vcpu_index(mpidr: u64) -> usize {
+    ((((mpidr >> 16) & 0xff) << 12) | (((mpidr >> 8) & 0xff) << 4) | (mpidr & 0xf)) as usize
+}
 
 /// Read-only ARM64 cache geometry decoded from `CTR_EL0` and `DCZID_EL0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
@@ -184,10 +206,13 @@ impl Arm64FeatureBaseline {
             // Clear APA [7:4], API [11:8], GPA [27:24], GPI [31:28], APA3 [15:12] (PAC differences across silicon).
             id_aa64isar1_el1: raw.id_aa64isar1_el1
                 & !((0xffu64 << 4) | (0xfu64 << 12) | (0xffu64 << 24)),
-            // Keep host PA range & granule flags conservative.
+            // Keep host PA range & granule flags conservative; mask diverging ARMv8.5+/v9 optional
+            // nibbles (`TWED`, `HCX`, `AFP`, `ECBHB` in MMFR1; `EVT`, `E0PD` in MMFR2) so VMs
+            // migrating between ARMv9 Linux and Apple Silicon keep identical CPU hotplug caps.
             id_aa64mmfr0_el1: raw.id_aa64mmfr0_el1,
-            id_aa64mmfr1_el1: raw.id_aa64mmfr1_el1,
-            id_aa64mmfr2_el1: raw.id_aa64mmfr2_el1,
+            id_aa64mmfr1_el1: raw.id_aa64mmfr1_el1
+                & !((0xfu64 << 36) | (0xfu64 << 40) | (0xfu64 << 44) | (0xfu64 << 60)),
+            id_aa64mmfr2_el1: raw.id_aa64mmfr2_el1 & !((0xfu64 << 48) | (0xfu64 << 60)),
             // Clear PMUVer [11:8] (avoids host PMU trap mismatches) and TraceVer [7:4].
             id_aa64dfr0_el1: raw.id_aa64dfr0_el1 & !((0xfu64 << 4) | (0xfu64 << 8)),
         }
@@ -526,6 +551,14 @@ pub struct MotherboardDeviceSnapshot {
     pub timer_mem: TimerMemSnapshot,
     #[n(4)]
     pub virtio_mmio: Vec<VirtioMmioDeviceSnapshot>,
+    #[n(5)]
+    pub virtio_mem_requested_bytes: Option<u64>,
+    #[cbor(n(6), with = "minicbor::bytes")]
+    pub virtio_mem_plugged_bitmap: Option<Vec<u8>>,
+    #[n(7)]
+    pub virtio_balloon_num_pages: Option<u32>,
+    #[n(8)]
+    pub virtio_mem_region_bytes: Option<u64>,
 }
 
 /// Full portable cross-OS `core.vmm` ARM64 VM snapshot envelope.
@@ -558,4 +591,21 @@ pub struct CoreVmmSnapshot {
     pub fdt_bytes: Vec<u8>,
     #[n(12)]
     pub fdt_gpa: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{arm64_mpidr_to_vcpu_index, arm64_vcpu_mpidr_aff};
+
+    #[test]
+    fn arm64_mpidr_round_trips_linear_vcpu_indices() {
+        for idx in 0..=20u32 {
+            let aff = arm64_vcpu_mpidr_aff(idx);
+            assert_eq!(arm64_mpidr_to_vcpu_index(aff), idx as usize);
+            assert_eq!(arm64_mpidr_to_vcpu_index(0x8000_0000 | aff), idx as usize);
+        }
+        assert_eq!(arm64_vcpu_mpidr_aff(15), 0x0f);
+        assert_eq!(arm64_vcpu_mpidr_aff(16), 0x100);
+        assert_eq!(arm64_vcpu_mpidr_aff(19), 0x103);
+    }
 }

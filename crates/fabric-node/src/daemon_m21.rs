@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fabric_schema::arm64_state::CoreVmmHostProfile;
+use fabric_schema::arm64_state::{CORE_VMM_HOTPLUG_PAGE_BIT, CoreVmmHostProfile};
 use fabric_schema::clock::BootTime;
 use fabric_schema::guest_rpc::GuestAgentReq;
 use fabric_schema::identity::HostId;
@@ -97,6 +97,17 @@ pub(crate) struct CoreVmmMigBeginResp {
 
 #[derive(Debug, Clone, Encode, Decode)]
 #[cbor(map)]
+pub(crate) struct VirtioMemChunk {
+    #[n(0)]
+    pub offset: u64,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub data: Vec<u8>,
+    #[n(2)]
+    pub truncate_to: Option<u64>,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
 pub(crate) struct CoreVmmMigRamPagesReq {
     #[n(0)]
     pub mig_id: String,
@@ -106,6 +117,8 @@ pub(crate) struct CoreVmmMigRamPagesReq {
     pub pages: Vec<RamPageEntry>,
     #[n(3)]
     pub disk_blocks: Option<Vec<DiskBlockEntry>>,
+    #[n(4)]
+    pub virtio_mem_chunk: Option<VirtioMemChunk>,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -327,6 +340,62 @@ fn ensure_ram_file_len(path: &Path, memory_bytes: u64) -> FabricResult<()> {
     Ok(())
 }
 
+/// Partition `pages` into base RAM (`memory.raw`) and sparse `virtio-mem` hotplug RAM
+/// (`virtio-mem.bin`, tagged with `CORE_VMM_HOTPLUG_PAGE_BIT`).
+pub(crate) fn apply_core_vmm_ram_pages(
+    snap_dir: &Path,
+    memory_bytes: u64,
+    pages: &[RamPageEntry],
+) -> FabricResult<()> {
+    let mut base_pages = Vec::new();
+    let mut hp_pages = Vec::new();
+    for p in pages {
+        if (p.page_index & CORE_VMM_HOTPLUG_PAGE_BIT) != 0 {
+            hp_pages.push(p);
+        } else {
+            base_pages.push(p.clone());
+        }
+    }
+    if !base_pages.is_empty() {
+        apply_ram_pages_to_file(&snap_dir.join("memory.raw"), memory_bytes, &base_pages)?;
+    }
+    if !hp_pages.is_empty() {
+        let vm_path = snap_dir.join("virtio-mem.bin");
+        if let Some(parent) = vm_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| FabricError::Transport(format!("mkdir virtio-mem dir: {e}")))?;
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&vm_path)
+            .map_err(|e| FabricError::Transport(format!("open virtio-mem.bin: {e}")))?;
+        use std::io::Write;
+        for p in hp_pages {
+            let off = (p.page_index & !CORE_VMM_HOTPLUG_PAGE_BIT)
+                .saturating_mul(RAM_PAGE_BYTES as u64);
+            f.seek(SeekFrom::Start(off))
+                .map_err(|e| FabricError::Transport(format!("seek virtio-mem.bin: {e}")))?;
+            f.write_all(&p.data)
+                .map_err(|e| FabricError::Transport(format!("write virtio-mem.bin: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_nonzero_hotplug_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut pages = read_nonzero_raw_ram_pages(path)?;
+    for p in &mut pages {
+        p.page_index |= CORE_VMM_HOTPLUG_PAGE_BIT;
+    }
+    Ok(pages)
+}
+
 impl FabricDaemon {
     /// Probe all direct LAN/Thunderbolt underlays for `peer` in parallel and return the fastest
     /// reachable `(tier, addr, rtt_us)`.
@@ -404,6 +473,8 @@ impl FabricDaemon {
         cmdline: &str,
         vcpus: u32,
         memory_bytes: u64,
+        max_vcpus: Option<u32>,
+        max_memory_bytes: Option<u64>,
         disk_path: Option<&Path>,
         workspace_dir: &Path,
         vsock_socket: &Path,
@@ -428,6 +499,8 @@ impl FabricDaemon {
             guest_cid: 3,
             enable_vsock: !unmodified,
             use_mmio_timer_24mhz: true,
+            max_vcpus,
+            max_memory_bytes,
         }
     }
 
@@ -523,12 +596,59 @@ impl FabricDaemon {
         #[cfg(not(unix))]
         let (fleet_path, fleet_listener): (Option<PathBuf>, Option<()>) = (None, None);
 
+        let (max_vcpus, max_memory_bytes) = if persistent && !unmodified {
+            let local_meta = self.local_meta();
+            let local_sample = crate::sizing::HostHeadroomSample {
+                node_name: local_meta.node_name,
+                arch: local_meta.arch,
+                cpu_cores: local_meta.cpu_cores.unwrap_or(eff_vcpus),
+                mem_total_bytes: local_meta.mem_total_bytes.unwrap_or(eff_mem),
+                mem_free_bytes: local_meta.mem_free_bytes.unwrap_or(eff_mem),
+                psi_mem_bp: local_meta.psi_mem_some_avg10_bp.unwrap_or(0),
+                is_local: true,
+            };
+            let peer_samples: Vec<crate::sizing::HostHeadroomSample> = self
+                .peers
+                .lock()
+                .await
+                .values()
+                .map(|p| crate::sizing::HostHeadroomSample {
+                    node_name: p.meta.node_name.clone(),
+                    arch: p.meta.arch.clone(),
+                    cpu_cores: p.meta.cpu_cores.unwrap_or(2),
+                    mem_total_bytes: p.meta.mem_total_bytes.unwrap_or(8 << 30),
+                    mem_free_bytes: p.meta.mem_free_bytes.unwrap_or(4 << 30),
+                    psi_mem_bp: p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
+                    is_local: false,
+                })
+                .collect();
+            let (cv, mut cm) = crate::sizing::compute_max_cluster_topology(&local_sample, &peer_samples);
+            let has_macos_peer = local_meta.os == "macos"
+                || self
+                    .peers
+                    .lock()
+                    .await
+                    .values()
+                    .any(|p| p.meta.arch == local_sample.arch && p.meta.os == "macos");
+            if has_macos_peer {
+                // Keep hotplug window inside 36-bit Apple Silicon IPA space (0x4_0000_0000 + 48 GiB).
+                const MACOS_MAX_HOTPLUG_BYTES: u64 = 48 * 1024 * 1024 * 1024;
+                cm = cm.min(eff_mem.saturating_add(MACOS_MAX_HOTPLUG_BYTES));
+                cm = (cm / crate::sizing::VIRTIO_MEM_ALIGN_BYTES)
+                    * crate::sizing::VIRTIO_MEM_ALIGN_BYTES;
+            }
+            (Some(cv.max(eff_vcpus)), Some(cm.max(eff_mem)))
+        } else {
+            (None, None)
+        };
         let spec = self.build_core_vmm_boot_spec(
             &kpath,
             eff_initrd.as_deref().map(Path::new),
             &full_cmdline,
             eff_vcpus,
             eff_mem,
+            max_vcpus,
+            max_memory_bytes,
             attached_disk.as_deref(),
             &ws_dir,
             &vsock_socket,
@@ -911,13 +1031,23 @@ impl FabricDaemon {
         &self,
         req: CoreVmmMigRamPagesReq,
     ) -> FabricResult<()> {
-        let (ram_path, mem_bytes, disk_path_opt, disk_size) = {
+        let (snap_dir, mem_bytes, disk_path_opt, disk_size) = {
             let guard = self.core_vmm_mig_staging.lock().await;
-            let st = guard
-                .get(&req.mig_id)
-                .ok_or_else(|| FabricError::NotFound("unknown core.vmm migration id".into()))?;
+            let Some(st) = guard.get(&req.mig_id) else {
+                drop(guard);
+                let promoted = self
+                    .shadow_sessions
+                    .lock()
+                    .await
+                    .values()
+                    .any(|s| s.mig_id == req.mig_id && s.promoted);
+                if promoted {
+                    return Err(FabricError::Denied("shadow already promoted".into()));
+                }
+                return Err(FabricError::NotFound("unknown core.vmm migration id".into()));
+            };
             (
-                st.snap_dir.join("memory.raw"),
+                st.snap_dir.clone(),
                 st.memory_bytes,
                 st.disk_path.clone(),
                 st.disk_size,
@@ -925,13 +1055,49 @@ impl FabricDaemon {
         };
         let pages = req.pages;
         let disk_blocks = req.disk_blocks.unwrap_or_default();
+        let vm_chunk = req.virtio_mem_chunk;
         tokio::task::spawn_blocking(move || -> FabricResult<()> {
             if !pages.is_empty() {
-                apply_ram_pages_to_file(&ram_path, mem_bytes, &pages)?;
+                apply_core_vmm_ram_pages(&snap_dir, mem_bytes, &pages)?;
             }
             if !disk_blocks.is_empty() {
                 if let Some(ref dp) = disk_path_opt {
                     apply_disk_blocks_1mb(dp, disk_size, &disk_blocks)?;
+                }
+            }
+            if let Some(ch) = vm_chunk {
+                let vm_mem_path = snap_dir.join("virtio-mem.bin");
+                if ch.truncate_to == Some(0) && ch.data.is_empty() {
+                    let _ = fs::remove_file(&vm_mem_path);
+                } else {
+                    if let Some(parent) = vm_mem_path.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            FabricError::Transport(format!("mkdir virtio-mem dir: {e}"))
+                        })?;
+                    }
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&vm_mem_path)
+                        .map_err(|e| {
+                            FabricError::Transport(format!("open virtio-mem.bin: {e}"))
+                        })?;
+                    if !ch.data.is_empty() {
+                        f.seek(SeekFrom::Start(ch.offset)).map_err(|e| {
+                            FabricError::Transport(format!("seek virtio-mem.bin: {e}"))
+                        })?;
+                        use std::io::Write;
+                        f.write_all(&ch.data).map_err(|e| {
+                            FabricError::Transport(format!("write virtio-mem.bin: {e}"))
+                        })?;
+                    }
+                    if let Some(total) = ch.truncate_to {
+                        f.set_len(total).map_err(|e| {
+                            FabricError::Transport(format!("set_len virtio-mem.bin: {e}"))
+                        })?;
+                    }
                 }
             }
             Ok(())
@@ -960,6 +1126,8 @@ impl FabricDaemon {
             &st.cmdline,
             st.vcpus,
             st.memory_bytes,
+            None,
+            None,
             st.disk_path.as_deref(),
             &st.workspace_dir,
             &st.vsock_socket,
@@ -1308,14 +1476,14 @@ impl FabricDaemon {
                 }
             })
         }).flatten();
-        let ram_path = st.snap_dir.join("memory.raw");
+        let snap_dir_c = st.snap_dir.clone();
         let mem_bytes = st.memory_bytes;
         let final_pages = req.final_ram_pages;
         let disk_path_opt = st.disk_path.clone();
         let disk_size = st.disk_size;
         let disk_blocks = req.dirty_disk_blocks;
         tokio::task::spawn_blocking(move || -> FabricResult<()> {
-            apply_ram_pages_to_file(&ram_path, mem_bytes, &final_pages)?;
+            apply_core_vmm_ram_pages(&snap_dir_c, mem_bytes, &final_pages)?;
             if let Some(ref dp) = disk_path_opt {
                 apply_disk_blocks_1mb(dp, disk_size, &disk_blocks)?;
             }
@@ -1437,16 +1605,24 @@ impl FabricDaemon {
             other => return Err(FabricError::InvalidState(format!("unexpected DumpRamLive: {other:?}"))),
         }
         let r1_path_c = r1_path.clone();
-        let r1_pages = tokio::task::spawn_blocking(move || read_nonzero_raw_ram_pages(&r1_path_c))
-            .await
-            .map_err(|e| FabricError::Transport(format!("join r1 scan: {e}")))??;
+        let r1_hp_path = r1_path.with_file_name("virtio-mem.bin");
+        let r1_hp_c = r1_hp_path.clone();
+        let r1_pages = tokio::task::spawn_blocking(move || -> FabricResult<Vec<RamPageEntry>> {
+            let mut pages = read_nonzero_raw_ram_pages(&r1_path_c)?;
+            pages.extend(read_nonzero_hotplug_pages(&r1_hp_c)?);
+            Ok(pages)
+        })
+        .await
+        .map_err(|e| FabricError::Transport(format!("join r1 scan: {e}")))??;
         let _ = fs::remove_file(&r1_path);
+        let _ = fs::remove_file(&r1_hp_path);
         for chunk in r1_pages.chunks(CORE_VMM_PAGES_PER_BATCH) {
             let frame = CoreVmmMigRamPagesReq {
                 mig_id: mig_id.clone(),
                 round: 1,
                 pages: chunk.to_vec(),
                 disk_blocks: None,
+                virtio_mem_chunk: None,
             };
             self.call_peer_entry(
                 dst_peer,
@@ -1484,6 +1660,7 @@ impl FabricDaemon {
                     round,
                     pages: chunk.to_vec(),
                     disk_blocks: None,
+                    virtio_mem_chunk: None,
                 };
                 self.call_peer_entry(
                     dst_peer,
@@ -1566,6 +1743,7 @@ impl FabricDaemon {
                         round: precopy_rounds.saturating_add(1),
                         pages: chunk.to_vec(),
                         disk_blocks: None,
+                        virtio_mem_chunk: None,
                     };
                     self.call_peer_entry(
                         dst_peer,
@@ -1587,6 +1765,7 @@ impl FabricDaemon {
                     round: precopy_rounds.saturating_add(2),
                     pages: Vec::new(),
                     disk_blocks: Some(chunk.to_vec()),
+                    virtio_mem_chunk: None,
                 };
                 self.call_peer_entry(
                     dst_peer,
@@ -1728,10 +1907,10 @@ impl FabricDaemon {
                 st.unmodified,
             )
         };
-        let ram_path = snap_dir.join("memory.raw");
+        let snap_dir_c = snap_dir.clone();
         tokio::task::spawn_blocking(move || -> FabricResult<()> {
             if !ram_pages.is_empty() {
-                apply_ram_pages_to_file(&ram_path, mem_bytes, &ram_pages)?;
+                apply_core_vmm_ram_pages(&snap_dir_c, mem_bytes, &ram_pages)?;
             }
             if !disk_blocks.is_empty() {
                 if let Some(ref dp) = disk_path_opt {
@@ -2206,13 +2385,20 @@ impl FabricDaemon {
 
         let ram_pages = if full_ram {
             let rp = snap_dir.join("memory.raw");
+            let hp = snap_dir.join("virtio-mem.bin");
             let res = tokio::task::spawn_blocking({
                 let rp = rp.clone();
-                move || read_nonzero_raw_ram_pages(&rp)
+                let hp = hp.clone();
+                move || -> FabricResult<Vec<RamPageEntry>> {
+                    let mut pages = read_nonzero_raw_ram_pages(&rp)?;
+                    pages.extend(read_nonzero_hotplug_pages(&hp)?);
+                    Ok(pages)
+                }
             })
             .await
             .map_err(|e| FabricError::Transport(format!("join shadow full ram: {e}")))?;
             let _ = fs::remove_file(&rp);
+            let _ = fs::remove_file(&hp);
             res?
         } else {
             let dp = snap_dir.join("dirty-pages.bin");
@@ -2251,6 +2437,7 @@ impl FabricDaemon {
         let state_cbor = fs::read(snap_dir.join("core-vmm-state.cbor")).ok();
         let _ = fs::remove_file(snap_dir.join("memory.raw"));
         let _ = fs::remove_file(snap_dir.join("dirty-pages.bin"));
+        let _ = fs::remove_file(snap_dir.join("virtio-mem.bin"));
         let manifest = if unmodified {
             None
         } else {
@@ -3024,5 +3211,27 @@ mod tests {
         assert!(err.to_string().contains("already owned by active primary"));
         assert!(daemon.shadow_sessions.lock().await.contains_key("default"));
         daemon.shutdown();
+    }
+
+    #[test]
+    fn apply_core_vmm_ram_pages_routes_base_and_hotplug_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_data = vec![0xaa; RAM_PAGE_BYTES];
+        let hp_data = vec![0xbb; RAM_PAGE_BYTES];
+        let pages = vec![
+            RamPageEntry {
+                page_index: 2,
+                data: base_data.clone(),
+            },
+            RamPageEntry {
+                page_index: CORE_VMM_HOTPLUG_PAGE_BIT | 3,
+                data: hp_data.clone(),
+            },
+        ];
+        apply_core_vmm_ram_pages(dir.path(), 64 * 1024, &pages).unwrap();
+        let base_raw = fs::read(dir.path().join("memory.raw")).unwrap();
+        assert_eq!(&base_raw[2 * RAM_PAGE_BYTES..3 * RAM_PAGE_BYTES], &base_data[..]);
+        let hp_raw = fs::read(dir.path().join("virtio-mem.bin")).unwrap();
+        assert_eq!(&hp_raw[3 * RAM_PAGE_BYTES..4 * RAM_PAGE_BYTES], &hp_data[..]);
     }
 }

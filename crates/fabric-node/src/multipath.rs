@@ -74,6 +74,13 @@ pub fn derive_vm_vip(fabric_id: FabricId, vm_name: &str) -> (Ipv6Addr, Ipv4Addr)
 
 /// Classify an IPv4 address into `DirectThunderbolt`, `DirectLan`, or `Wan`.
 pub fn classify_ipv4_tier(ip: Ipv4Addr, iface: &str) -> UnderlayTier {
+    classify_underlay_path(ip, iface, false)
+}
+
+/// Classify an IPv4 address into `DirectThunderbolt`, `DirectLan`, or `Wan`, accepting
+/// `linkd`-managed `169.254.0.0/16` link-local direct cables and `/32` transit routes when
+/// `is_linkd_direct` is true.
+pub fn classify_underlay_path(ip: Ipv4Addr, iface: &str, is_linkd_direct: bool) -> UnderlayTier {
     let o = ip.octets();
     let if_low = iface.to_ascii_lowercase();
     if o[0] == 10 && o[1] == 77 {
@@ -81,6 +88,13 @@ pub fn classify_ipv4_tier(ip: Ipv4Addr, iface: &str) -> UnderlayTier {
     }
     if o[0] == 10 && o[1] == 42 && o[2] == 0 && (if_low.starts_with("bridge") || if_low.starts_with("en")) {
         return UnderlayTier::DirectThunderbolt;
+    }
+    if is_linkd_direct && ip.is_link_local() {
+        return if if_low.starts_with("bridge") || if_low.starts_with("tb") || if_low.starts_with("usb") {
+            UnderlayTier::DirectThunderbolt
+        } else {
+            UnderlayTier::DirectLan
+        };
     }
     // Tailscale CGNAT space (100.64.0.0/10) is treated as overlay WAN.
     if o[0] == 100 && (64..=127).contains(&o[1]) {
@@ -246,8 +260,10 @@ impl MultipathRouter {
             if !u.addr.is_empty() && seen.insert(u.addr.clone()) {
                 let h = self.health.get(&u.addr);
                 let cooled = h.is_some_and(|st| st.cooldown_until_ms > now_ms);
+                // Only demote an unproven failed path while its cooldown is active so direct
+                // links recover automatically ahead of WAN once the peer comes back online.
                 let failed_unproven =
-                    h.is_some_and(|st| st.fail_count > 0 && st.rtt_us.is_none());
+                    cooled && h.is_some_and(|st| st.fail_count > 0 && st.rtt_us.is_none());
                 let rtt = h.and_then(|st| st.rtt_us).unwrap_or(u64::MAX / 2);
                 cands.push((cooled, failed_unproven, u.tier, rtt, u.addr.clone()));
             }
@@ -255,7 +271,8 @@ impl MultipathRouter {
         if !fallback.is_empty() && seen.insert(fallback.to_string()) {
             let h = self.health.get(fallback);
             let cooled = h.is_some_and(|st| st.cooldown_until_ms > now_ms);
-            let failed_unproven = h.is_some_and(|st| st.fail_count > 0 && st.rtt_us.is_none());
+            let failed_unproven =
+                cooled && h.is_some_and(|st| st.fail_count > 0 && st.rtt_us.is_none());
             let rtt = h.and_then(|st| st.rtt_us).unwrap_or(u64::MAX / 2);
             cands.push((
                 cooled,
@@ -267,6 +284,40 @@ impl MultipathRouter {
         }
         cands.sort_by(|a, b| (a.0, a.1, a.2, a.3, &a.4).cmp(&(b.0, b.1, b.2, b.3, &b.4)));
         cands.into_iter().map(|(_, _, t, _, a)| (t, a)).collect()
+    }
+
+    /// Return higher-tier direct underlay addresses that are either unprobed or past cooldown
+    /// so the background prober can promote them back ahead of WAN automatically.
+    pub fn stale_higher_tier_candidates(
+        &self,
+        underlays: &[UnderlayAddr],
+        fallback: &str,
+    ) -> Vec<String> {
+        let now_ms = BootTime::now().as_millis();
+        let active = self.active_summary(underlays, fallback);
+        let active_addr = active.as_ref().map(|(_, _, a)| a.as_str());
+        let active_tier = active.as_ref().map(|(t, _, _)| *t).unwrap_or(UnderlayTier::Wan);
+        let mut out = Vec::new();
+        for u in underlays {
+            if !matches!(u.tier, UnderlayTier::DirectThunderbolt | UnderlayTier::DirectLan) {
+                continue;
+            }
+            let cooled = self
+                .health
+                .get(&u.addr)
+                .is_some_and(|st| st.cooldown_until_ms > now_ms);
+            let unproven = self
+                .health
+                .get(&u.addr)
+                .is_none_or(|st| st.rtt_us.is_none());
+            if active_addr == Some(u.addr.as_str()) && !unproven {
+                continue;
+            }
+            if !cooled && (u.tier < active_tier || unproven) {
+                out.push(u.addr.clone());
+            }
+        }
+        out
     }
 
     /// Return best observed `(tier, rtt_us, addr)` for diagnostics.
@@ -355,5 +406,48 @@ mod tests {
             classify_ipv4_tier(Ipv4Addr::new(100, 114, 248, 85), "utun1"),
             UnderlayTier::Wan
         );
+        assert_eq!(
+            classify_underlay_path(Ipv4Addr::new(169, 254, 12, 1), "bridge0", true),
+            UnderlayTier::DirectThunderbolt
+        );
+        assert_eq!(
+            classify_underlay_path(Ipv4Addr::new(169, 254, 12, 1), "en5", true),
+            UnderlayTier::DirectLan
+        );
+    }
+
+    #[test]
+    fn failed_unproven_direct_link_recovers_after_cooldown_and_surfaces_for_probing() {
+        let mut router = MultipathRouter::default();
+        let underlays = vec![
+            UnderlayAddr {
+                tier: UnderlayTier::DirectThunderbolt,
+                addr: "169.254.12.1:19471".into(),
+                iface: "bridge0".into(),
+                ula_v6: "fd00::1".into(),
+            },
+            UnderlayAddr {
+                tier: UnderlayTier::Wan,
+                addr: "100.70.0.1:19471".into(),
+                iface: "wan".into(),
+                ula_v6: "fd00::2".into(),
+            },
+        ];
+        router.record_failure("169.254.12.1:19471");
+        let during_cooldown = router.rank_candidates(&underlays, "100.70.0.1:19471");
+        assert_eq!(during_cooldown[0].1, "100.70.0.1:19471");
+        assert!(
+            router
+                .stale_higher_tier_candidates(&underlays, "100.70.0.1:19471")
+                .is_empty()
+        );
+        router.health.get_mut("169.254.12.1:19471").unwrap().cooldown_until_ms = 0;
+        let recovered = router.rank_candidates(&underlays, "100.70.0.1:19471");
+        assert_eq!(recovered[0].1, "169.254.12.1:19471");
+
+        router.health.remove("169.254.12.1:19471");
+        router.record_success("100.70.0.1:19471", 25_000);
+        let stale = router.stale_higher_tier_candidates(&underlays, "100.70.0.1:19471");
+        assert_eq!(stale, vec!["169.254.12.1:19471".to_string()]);
     }
 }

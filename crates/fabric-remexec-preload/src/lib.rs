@@ -13,6 +13,11 @@ const NODE_BOUND_CUDA_MARKERS: &[&[u8]] = &[
     b"cuMemHostRegister",
     b"cuGetExportTable",
     b"libcudart_static",
+    b"libcudnn",
+    b"libcublas",
+    b"libnccl",
+    b"libtorch_cuda",
+    b"libnvrtc",
 ];
 
 /// Pre-`execve()` ELF/dependency heuristic detecting binaries that require an unshimmed
@@ -285,30 +290,35 @@ mod linux_hook {
                 return unsafe { real(pathname, argv, envp) };
             }
         }
-        // Authoritative declared `node-bound` policy OR pre-`execve()` ELF heuristic:
-        // strip `/run/fabric/lib` before `execve()` so unshimmed vendor libraries load cleanly.
+        // Authoritative declared `node-bound` / native GPU policy OR pre-`execve()` ELF heuristic:
+        // strip `/run/fabric/lib` before `execve()` and route to a native GPU peer when no local
+        // NVIDIA device is present.
         // SAFETY: Caller passes NUL-terminated `envp`.
         let declared_node_bound = unsafe { env_value(envp, b"FABRIC_GPU_POLICY=") }
-            .is_some_and(|v| v == b"node-bound");
+            .is_some_and(|v| v == b"node-bound")
+            || unsafe { env_value(envp, b"FABRIC_GPU_NATIVE=") }.is_some_and(|v| v == b"1");
         let node_bound = declared_node_bound || elf_requests_node_bound(path_str);
+        let route_gpu_native = node_bound && !Path::new("/dev/nvidia0").exists();
 
         // SAFETY: Caller passes NUL-terminated `envp`.
         let force = unsafe { env_value(envp, b"FABRIC_REMEXEC_FORCE_OFFLOAD=") }
             .is_some_and(|v| v == b"1");
 
-        let offload = !node_bound && query_remexec_decision(base, force);
+        let offload = route_gpu_native || (!node_bound && query_remexec_decision(base, force));
         // SAFETY: Builds owned CStrings from NUL-terminated `envp`.
         let new_envs = unsafe { build_env_with_depth_one(envp, node_bound) };
         let mut new_envp: Vec<*const c_char> = new_envs.iter().map(|s| s.as_ptr()).collect();
         new_envp.push(std::ptr::null());
 
         if offload && Path::new(STUB_EXEC_PATH).is_file() {
-            let mut owned_args = vec![
-                CString::new(STUB_EXEC_PATH).expect("stub path"),
-                CString::new("--depth1").expect("flag"),
-                CString::new("--").expect("sep"),
-                CString::new(path_bytes).expect("pathname"),
-            ];
+            let mut owned_args = vec![CString::new(STUB_EXEC_PATH).expect("stub path")];
+            if route_gpu_native {
+                owned_args.push(CString::new("--gpu-native").expect("flag"));
+                owned_args.push(CString::new("cuda").expect("backend"));
+            }
+            owned_args.push(CString::new("--depth1").expect("flag"));
+            owned_args.push(CString::new("--").expect("sep"));
+            owned_args.push(CString::new(path_bytes).expect("pathname"));
             let mut idx = 1usize;
             while idx <= 1024 {
                 // SAFETY: Caller passes NUL-terminated `argv`.
