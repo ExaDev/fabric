@@ -1,22 +1,22 @@
 class Fabric < Formula
   desc "Decentralized three-tier execution fabric for heterogeneous microVM clusters"
   homepage "https://github.com/ExaDev/fabric"
-  version "0.1.1"
+  version "0.2.0"
   license "Apache-2.0"
 
   on_macos do
-    url "https://github.com/ExaDev/fabric/releases/download/v0.1.1/fabric-0.1.1-macos-universal.tar.gz"
-    sha256 "f7d2eab047235ead5013c1bf8856ce5bf9bc8654e2ada000bad0cb3f758cf704"
+    url "https://github.com/ExaDev/fabric/releases/download/v0.2.0/fabric-0.2.0-macos-universal.tar.gz"
+    sha256 "90856090d492a20ad80b04faed20475e02a6b4ecbdbb0bcfe9a548da772ec91b"
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/ExaDev/fabric/releases/download/v0.1.1/fabric-0.1.1-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "eebd75e0b6be70623ec787e72a5281042dcd8dc12e32503e679fa3067582f336"
+      url "https://github.com/ExaDev/fabric/releases/download/v0.2.0/fabric-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "e9851cd16dfb59605136da5c9e8df7192d995f2c392d728fb70288ba2a55f52e"
     end
     on_arm do
-      url "https://github.com/ExaDev/fabric/releases/download/v0.1.1/fabric-0.1.1-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "9715e44c139e76cacfa3e92b0503755e8e251a4913abb7ac091919e45382a3f5"
+      url "https://github.com/ExaDev/fabric/releases/download/v0.2.0/fabric-0.2.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "b8627db440bbb139eb3f7b9d1f30c7295958d3ea39ec2f1ab4d346b46b4219e5"
     end
   end
 
