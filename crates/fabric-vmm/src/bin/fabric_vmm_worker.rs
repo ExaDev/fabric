@@ -166,6 +166,36 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
+        CoreVmmWorkerReq::ResizeMemory { target_memory_bytes } => match inst {
+            Some(vm) => match vm.resize_memory(target_memory_bytes) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::SetBalloon { inflate_bytes } => match inst {
+            Some(vm) => match vm.set_balloon_bytes(inflate_bytes) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::MemoryStatus => match inst {
+            Some(vm) => match vm.memory_status() {
+                Ok((base_bytes, plugged_bytes, requested_bytes, max_bytes, balloon_bytes)) => (
+                    CoreVmmWorkerResp::MemoryStatus {
+                        base_bytes,
+                        plugged_bytes,
+                        requested_bytes,
+                        max_bytes,
+                        balloon_bytes,
+                    },
+                    false,
+                ),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
     }
 }
 

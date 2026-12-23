@@ -56,6 +56,7 @@ fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
         arch: Some("aarch64".into()),
         argv: vec!["uname".into(), "-sm".into()],
         sync_workspace: true,
+        require_gpu: None,
     };
     let enc = minicbor::to_vec(&fleet_req).unwrap();
     let dec: GuestFleetReq = minicbor::decode(&enc).unwrap();

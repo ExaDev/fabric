@@ -5,8 +5,9 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
-    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, GicV3IccSnapshot, GicV3RedistSnapshot,
-    GicV3Snapshot,
+    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
+    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, CORE_VMM_VIRTIO_MEM_SECTION_BYTES, GicV3IccSnapshot,
+    GicV3RedistSnapshot, GicV3Snapshot,
 };
 use fabric_schema::arm64_state::CoreVmmHostProfile;
 
@@ -202,6 +203,8 @@ mod darwin {
     #[link(name = "Hypervisor", kind = "framework")]
     unsafe extern "C" {
         fn hv_vm_config_create() -> *mut c_void;
+        fn hv_vm_config_get_max_ipa_size(ipa_bit_length: *mut u32) -> i32;
+        fn hv_vm_config_set_ipa_size(config: *mut c_void, ipa_bit_length: u32) -> i32;
         fn hv_vm_create(config: *mut c_void) -> i32;
         fn hv_vm_destroy() -> i32;
         fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> i32;
@@ -349,6 +352,8 @@ mod darwin {
         subpage_prot: Vec<u8>,
         host_16k_mapped: Vec<bool>,
         dirty_4k_bitmap: Vec<bool>,
+        hotplug_plugged_2m: Vec<bool>,
+        hotplug_dirty_4k: Vec<bool>,
     }
 
     /// Process-scoped Apple Silicon `Hypervisor.framework` ARM64 VM + GICv3 backend.
@@ -356,6 +361,9 @@ mod darwin {
         ram_ptr: *mut u8,
         ram_len: usize,
         ram_base_gpa: u64,
+        hotplug_ptr: *mut u8,
+        hotplug_len: usize,
+        hotplug_base_gpa: u64,
         ipa_granule_bytes: u64,
         meta: Mutex<RamMeta>,
     }
@@ -368,8 +376,31 @@ mod darwin {
     impl HvfArm64Vm {
         /// Create an HVF VM with canonical guest RAM at `CORE_VMM_RAM_BASE_GPA` and GICv3.
         pub fn create(memory_bytes: u64) -> Result<Self, String> {
+            Self::create_with_hotplug(memory_bytes, memory_bytes)
+        }
+
+        /// Create an HVF VM with base RAM plus a sparse, initially unmapped `virtio-mem` region
+        /// so a smaller host never commits or Stage-2-maps unused elastic capacity (`M22-3`).
+        pub fn create_with_hotplug(
+            memory_bytes: u64,
+            max_memory_bytes: u64,
+        ) -> Result<Self, String> {
             let aligned_len = ((memory_bytes.max(64 * 1024 * 1024) as usize) + (2 * 1024 * 1024 - 1))
                 & !(2 * 1024 * 1024 - 1);
+            let sec = CORE_VMM_VIRTIO_MEM_SECTION_BYTES as usize;
+            let extra_raw = max_memory_bytes.saturating_sub(aligned_len as u64) as usize;
+            // SAFETY: Queries Apple Silicon maximum supported IPA width before allocating/mapping.
+            let ipa_bits = unsafe {
+                let mut max_ipa = 0u32;
+                if hv_vm_config_get_max_ipa_size(&mut max_ipa) == HV_SUCCESS && max_ipa >= 36 {
+                    max_ipa.min(40)
+                } else {
+                    36
+                }
+            };
+            let max_hp_for_ipa = (1u64 << ipa_bits).saturating_sub(CORE_VMM_VIRTIO_MEM_BASE_GPA);
+            let clamped_extra = extra_raw.min(max_hp_for_ipa as usize);
+            let hotplug_len = (clamped_extra / sec) * sec;
             // SAFETY: Allocates anonymous read-write page-aligned memory and initializes HVF VM + GICv3.
             unsafe {
                 let ptr = libc::mmap(
@@ -383,15 +414,39 @@ mod darwin {
                 if ptr == libc::MAP_FAILED {
                     return Err(format!("mmap guest RAM ({aligned_len}) failed"));
                 }
+                let hotplug_ptr = if hotplug_len > 0 {
+                    let hp = libc::mmap(
+                        ptr::null_mut(),
+                        hotplug_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON,
+                        -1,
+                        0,
+                    );
+                    if hp == libc::MAP_FAILED {
+                        libc::munmap(ptr, aligned_len);
+                        return Err(format!("mmap virtio-mem region ({hotplug_len}) failed"));
+                    }
+                    hp.cast::<u8>()
+                } else {
+                    ptr::null_mut()
+                };
                 let cfg = hv_vm_config_create();
                 if cfg.is_null() {
+                    if !hotplug_ptr.is_null() {
+                        libc::munmap(hotplug_ptr.cast(), hotplug_len);
+                    }
                     libc::munmap(ptr, aligned_len);
                     return Err("hv_vm_config_create returned null".into());
                 }
+                let _ = hv_vm_config_set_ipa_size(cfg, ipa_bits);
                 let ipa_granule = try_set_4kb_ipa_granule(cfg);
                 let cr = hv_vm_create(cfg);
                 os_release(cfg);
                 if cr != HV_SUCCESS {
+                    if !hotplug_ptr.is_null() {
+                        libc::munmap(hotplug_ptr.cast(), hotplug_len);
+                    }
                     libc::munmap(ptr, aligned_len);
                     return Err(format!("hv_vm_create failed: 0x{cr:08x}"));
                 }
@@ -400,6 +455,9 @@ mod darwin {
                     hv_vm_map(ptr, CORE_VMM_RAM_BASE_GPA, aligned_len, HV_MEMORY_RWX),
                 ) {
                     let _ = hv_vm_destroy();
+                    if !hotplug_ptr.is_null() {
+                        libc::munmap(hotplug_ptr.cast(), hotplug_len);
+                    }
                     libc::munmap(ptr, aligned_len);
                     return Err(e);
                 }
@@ -407,6 +465,9 @@ mod darwin {
                 if gcfg.is_null() {
                     let _ = hv_vm_unmap(CORE_VMM_RAM_BASE_GPA, aligned_len);
                     let _ = hv_vm_destroy();
+                    if !hotplug_ptr.is_null() {
+                        libc::munmap(hotplug_ptr.cast(), hotplug_len);
+                    }
                     libc::munmap(ptr, aligned_len);
                     return Err("hv_gic_config_create returned null".into());
                 }
@@ -417,23 +478,140 @@ mod darwin {
                 if gr != HV_SUCCESS {
                     let _ = hv_vm_unmap(CORE_VMM_RAM_BASE_GPA, aligned_len);
                     let _ = hv_vm_destroy();
+                    if !hotplug_ptr.is_null() {
+                        libc::munmap(hotplug_ptr.cast(), hotplug_len);
+                    }
                     libc::munmap(ptr, aligned_len);
                     return Err(format!("hv_gic_create failed: 0x{gr:08x}"));
                 }
                 let n4k = aligned_len / 4096;
                 let n16k = aligned_len / 16_384;
+                let hp_blocks = hotplug_len / (CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize);
+                let hp_4k = hotplug_len / 4096;
                 Ok(Self {
                     ram_ptr: ptr.cast::<u8>(),
                     ram_len: aligned_len,
                     ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
+                    hotplug_ptr,
+                    hotplug_len,
+                    hotplug_base_gpa: CORE_VMM_VIRTIO_MEM_BASE_GPA,
                     ipa_granule_bytes: ipa_granule,
                     meta: Mutex::new(RamMeta {
                         dirty_logging: false,
                         subpage_prot: vec![HV_MEMORY_RWX as u8; n4k],
                         host_16k_mapped: vec![true; n16k],
                         dirty_4k_bitmap: vec![false; n4k],
+                        hotplug_plugged_2m: vec![false; hp_blocks],
+                        hotplug_dirty_4k: vec![false; hp_4k],
                     }),
                 })
+            }
+        }
+
+        pub fn hotplug_base_gpa(&self) -> u64 {
+            self.hotplug_base_gpa
+        }
+
+        pub fn hotplug_len(&self) -> usize {
+            self.hotplug_len
+        }
+
+        /// Stage-2 map a `2 MiB`-aligned `virtio-mem` block range into HVF guest IPA space.
+        pub fn plug_hotplug_range(&self, gpa: u64, len: usize) -> Result<(), String> {
+            let off = gpa
+                .checked_sub(self.hotplug_base_gpa)
+                .ok_or_else(|| format!("hotplug GPA 0x{gpa:x} below base"))? as usize;
+            if len == 0 || off + len > self.hotplug_len || !off.is_multiple_of(16_384) || !len.is_multiple_of(16_384) {
+                return Err(format!("invalid hotplug plug range 0x{gpa:x}+{len}"));
+            }
+            let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            let flags = if meta.dirty_logging {
+                HV_MEMORY_READ | HV_MEMORY_EXEC
+            } else {
+                HV_MEMORY_RWX
+            };
+            let b0 = off / bs;
+            let b1 = (off + len) / bs;
+            let b_end = b1.min(meta.hotplug_plugged_2m.len());
+            // Map only newly-plugged 2 MiB blocks so restore_virtio_mem stays idempotent.
+            let mut run_start: Option<usize> = None;
+            for b in b0..b_end {
+                if !meta.hotplug_plugged_2m[b] {
+                    if run_start.is_none() {
+                        run_start = Some(b);
+                    }
+                } else if let Some(rs) = run_start.take() {
+                    let r_off = rs * bs;
+                    let r_len = (b - rs) * bs;
+                    // SAFETY: Bounded inside `[hotplug_ptr, hotplug_ptr + hotplug_len)` and 16 KiB aligned.
+                    check_hv("hv_vm_map(virtio-mem)", unsafe {
+                        hv_vm_map(
+                            self.hotplug_ptr.add(r_off).cast(),
+                            self.hotplug_base_gpa + r_off as u64,
+                            r_len,
+                            flags,
+                        )
+                    })?;
+                    meta.hotplug_plugged_2m[rs..b].fill(true);
+                }
+            }
+            if let Some(rs) = run_start {
+                let r_off = rs * bs;
+                let r_len = (b_end - rs) * bs;
+                // SAFETY: Bounded inside `[hotplug_ptr, hotplug_ptr + hotplug_len)` and 16 KiB aligned.
+                check_hv("hv_vm_map(virtio-mem)", unsafe {
+                    hv_vm_map(
+                        self.hotplug_ptr.add(r_off).cast(),
+                        self.hotplug_base_gpa + r_off as u64,
+                        r_len,
+                        flags,
+                    )
+                })?;
+                meta.hotplug_plugged_2m[rs..b_end].fill(true);
+            }
+            Ok(())
+        }
+
+        /// Stage-2 unmap and advise XNU to reclaim a `virtio-mem` block range.
+        pub fn unplug_hotplug_range(&self, gpa: u64, len: usize) -> Result<(), String> {
+            let off = gpa
+                .checked_sub(self.hotplug_base_gpa)
+                .ok_or_else(|| format!("hotplug GPA 0x{gpa:x} below base"))? as usize;
+            if len == 0 || off + len > self.hotplug_len || !off.is_multiple_of(16_384) || !len.is_multiple_of(16_384) {
+                return Err(format!("invalid hotplug unplug range 0x{gpa:x}+{len}"));
+            }
+            let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            // SAFETY: Unmaps the aligned hotplug slice and advises XNU to reclaim backing pages.
+            unsafe {
+                let _ = hv_vm_unmap(gpa, len);
+                let _ = libc::madvise(self.hotplug_ptr.add(off).cast(), len, libc::MADV_FREE_REUSABLE);
+            }
+            let b0 = off / bs;
+            let b1 = (off + len) / bs;
+            for b in b0..b1.min(meta.hotplug_plugged_2m.len()) {
+                meta.hotplug_plugged_2m[b] = false;
+            }
+            let p0 = off / 4096;
+            let p1 = (off + len) / 4096;
+            for p in p0..p1.min(meta.hotplug_dirty_4k.len()) {
+                meta.hotplug_dirty_4k[p] = false;
+            }
+            Ok(())
+        }
+
+        /// Advise XNU to reclaim one guest `4 KiB`-aligned page (for `virtio-balloon`).
+        pub fn reclaim_guest_page(&self, gpa: u64) {
+            if let Ok(off) = self.gpa_to_off(gpa & !0x3fff, 16_384) {
+                // SAFETY: Aligned 16 KiB host page inside owned base guest RAM.
+                unsafe {
+                    let _ = libc::madvise(
+                        self.ram_ptr.add(off).cast(),
+                        16_384,
+                        libc::MADV_FREE_REUSABLE,
+                    );
+                }
             }
         }
 
@@ -467,27 +645,57 @@ mod darwin {
             Ok(off)
         }
 
+        fn gpa_to_ptr_off(&self, gpa: u64, len: usize) -> Result<(*mut u8, usize, bool), String> {
+            if gpa >= self.ram_base_gpa && gpa < self.ram_base_gpa + self.ram_len as u64 {
+                let off = (gpa - self.ram_base_gpa) as usize;
+                let end = off.checked_add(len).ok_or_else(|| "GPA len overflow".to_string())?;
+                if end > self.ram_len {
+                    return Err(format!("GPA 0x{gpa:x}+{len} beyond base RAM len {}", self.ram_len));
+                }
+                return Ok((self.ram_ptr, off, false));
+            }
+            if !self.hotplug_ptr.is_null()
+                && gpa >= self.hotplug_base_gpa
+                && gpa < self.hotplug_base_gpa + self.hotplug_len as u64
+            {
+                let off = (gpa - self.hotplug_base_gpa) as usize;
+                let end = off.checked_add(len).ok_or_else(|| "GPA len overflow".to_string())?;
+                if end > self.hotplug_len {
+                    return Err(format!("GPA 0x{gpa:x}+{len} beyond hotplug RAM len {}", self.hotplug_len));
+                }
+                return Ok((self.hotplug_ptr, off, true));
+            }
+            Err(format!("GPA 0x{gpa:x}+{len} outside guest RAM"))
+        }
+
         pub fn read_guest(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa, out.len())?;
-            // SAFETY: Bounds checked against `[ram_ptr, ram_ptr + ram_len)`.
+            let (base, off, _) = self.gpa_to_ptr_off(gpa, out.len())?;
+            // SAFETY: Bounds checked against owned base or hotplug mmap region.
             unsafe {
-                ptr::copy_nonoverlapping(self.ram_ptr.add(off), out.as_mut_ptr(), out.len());
+                ptr::copy_nonoverlapping(base.add(off), out.as_mut_ptr(), out.len());
             }
             Ok(())
         }
 
         pub fn write_guest(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa, data.len())?;
-            // SAFETY: Bounds checked against `[ram_ptr, ram_ptr + ram_len)`.
+            let (base, off, is_hp) = self.gpa_to_ptr_off(gpa, data.len())?;
+            // SAFETY: Bounds checked against owned base or hotplug mmap region.
             unsafe {
-                ptr::copy_nonoverlapping(data.as_ptr(), self.ram_ptr.add(off), data.len());
+                ptr::copy_nonoverlapping(data.as_ptr(), base.add(off), data.len());
             }
-            if let Ok(mut meta) = self.meta.lock() {
-                if meta.dirty_logging {
-                    let p0 = off / 4096;
-                    let p1 = (off + data.len().saturating_sub(1)) / 4096;
-                    for idx in p0..=p1.min(meta.dirty_4k_bitmap.len().saturating_sub(1)) {
-                        meta.dirty_4k_bitmap[idx] = true;
+            if !data.is_empty() {
+                if let Ok(mut meta) = self.meta.lock() {
+                    if meta.dirty_logging {
+                        let p0 = off / 4096;
+                        let p1 = (off + data.len().saturating_sub(1)) / 4096;
+                        let bm = if is_hp {
+                            &mut meta.hotplug_dirty_4k
+                        } else {
+                            &mut meta.dirty_4k_bitmap
+                        };
+                        for idx in p0..=p1.min(bm.len().saturating_sub(1)) {
+                            bm[idx] = true;
+                        }
                     }
                 }
             }
@@ -555,11 +763,54 @@ mod darwin {
             }
         }
 
+        fn apply_hotplug_prot(&self, meta: &RamMeta, flags: u64) {
+            if self.hotplug_ptr.is_null() || self.hotplug_len == 0 {
+                return;
+            }
+            let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+            let mut run_start: Option<usize> = None;
+            for (idx, &plugged) in meta.hotplug_plugged_2m.iter().enumerate() {
+                let off = idx * bs;
+                if plugged {
+                    if run_start.is_none() {
+                        run_start = Some(off);
+                    }
+                } else if let Some(rs) = run_start.take() {
+                    let rlen = off - rs;
+                    // SAFETY: Aligned contiguous span of stage-2 mapped hotplug 2 MiB blocks.
+                    let rc = unsafe {
+                        hv_vm_protect(self.hotplug_base_gpa + rs as u64, rlen, flags)
+                    };
+                    if rc != HV_SUCCESS {
+                        eprintln!(
+                            "core.vmm hvf hotplug hv_vm_protect(0x{:x}, len=0x{rlen:x}, flags=0x{flags:x}) failed: 0x{rc:08x}",
+                            self.hotplug_base_gpa + rs as u64
+                        );
+                    }
+                }
+            }
+            if let Some(rs) = run_start {
+                let rlen = self.hotplug_len - rs;
+                // SAFETY: Aligned contiguous span of stage-2 mapped hotplug 2 MiB blocks.
+                let rc = unsafe {
+                    hv_vm_protect(self.hotplug_base_gpa + rs as u64, rlen, flags)
+                };
+                if rc != HV_SUCCESS {
+                    eprintln!(
+                        "core.vmm hvf hotplug hv_vm_protect(0x{:x}, len=0x{rlen:x}, flags=0x{flags:x}) failed: 0x{rc:08x}",
+                        self.hotplug_base_gpa + rs as u64
+                    );
+                }
+            }
+        }
+
         pub fn enable_dirty_log(&self) -> Result<(), String> {
             let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
             meta.dirty_logging = true;
             meta.dirty_4k_bitmap.fill(false);
+            meta.hotplug_dirty_4k.fill(false);
             self.apply_prot_runs(&mut meta, HV_MEMORY_READ | HV_MEMORY_EXEC);
+            self.apply_hotplug_prot(&meta, HV_MEMORY_READ | HV_MEMORY_EXEC);
             Ok(())
         }
 
@@ -567,24 +818,44 @@ mod darwin {
             let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
             meta.dirty_logging = false;
             self.apply_prot_runs(&mut meta, HV_MEMORY_RWX);
+            self.apply_hotplug_prot(&meta, HV_MEMORY_RWX);
             Ok(())
         }
 
         pub fn mark_dirty_and_unprotect(&self, ipa: u64) -> Result<(), String> {
-            let off = self.gpa_to_off(ipa & !0xfff, 4096)?;
+            let aligned_ipa = ipa & !0xfff;
+            let (_, off, is_hp) = self.gpa_to_ptr_off(aligned_ipa, 4096)?;
             let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
             let step = self.ipa_granule_bytes as usize;
             let aligned_off = (off / step) * step;
+            let base_gpa = if is_hp {
+                self.hotplug_base_gpa
+            } else {
+                self.ram_base_gpa
+            };
+            if is_hp {
+                let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+                let b_idx = aligned_off / bs;
+                if !meta.hotplug_plugged_2m.get(b_idx).copied().unwrap_or(false) {
+                    return Err(format!("hotplug GPA 0x{aligned_ipa:x} is not plugged"));
+                }
+            }
             // SAFETY: Unprotects the enclosing IPA granule to RWX after recording dirty 4K pages.
             check_hv(
                 "hv_vm_protect(rw)",
-                unsafe {
-                    hv_vm_protect(self.ram_base_gpa + aligned_off as u64, step, HV_MEMORY_RWX)
-                },
+                unsafe { hv_vm_protect(base_gpa + aligned_off as u64, step, HV_MEMORY_RWX) },
             )?;
-            for i in (aligned_off / 4096)..((aligned_off + step) / 4096) {
-                meta.subpage_prot[i] = HV_MEMORY_RWX as u8;
-                meta.dirty_4k_bitmap[i] = true;
+            if is_hp {
+                for i in (aligned_off / 4096)..((aligned_off + step) / 4096) {
+                    if let Some(slot) = meta.hotplug_dirty_4k.get_mut(i) {
+                        *slot = true;
+                    }
+                }
+            } else {
+                for i in (aligned_off / 4096)..((aligned_off + step) / 4096) {
+                    meta.subpage_prot[i] = HV_MEMORY_RWX as u8;
+                    meta.dirty_4k_bitmap[i] = true;
+                }
             }
             Ok(())
         }
@@ -592,7 +863,9 @@ mod darwin {
         pub fn take_dirty_4kb_pages(&self) -> Result<Vec<u64>, String> {
             let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
             let mut out = Vec::new();
+            let mut hp_rearm_offsets = Vec::new();
             let step = self.ipa_granule_bytes as usize;
+            let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
             for (idx, dirty) in meta.dirty_4k_bitmap.iter_mut().enumerate() {
                 if *dirty {
                     *dirty = false;
@@ -600,8 +873,8 @@ mod darwin {
                     out.push(gpa);
                 }
             }
+            let mut base_rearm_offsets = Vec::new();
             if meta.dirty_logging {
-                let mut rearm_offsets = Vec::new();
                 for gpa in &out {
                     let off = (gpa - self.ram_base_gpa) as usize;
                     let aligned_off = (off / step) * step;
@@ -609,10 +882,32 @@ mod darwin {
                     let p1 = (aligned_off + step) / 4096;
                     let any_evicted = (p0..p1).any(|i| meta.subpage_prot[i] == 0);
                     if !any_evicted {
-                        rearm_offsets.push(aligned_off);
+                        base_rearm_offsets.push(aligned_off);
                     }
                 }
-                for (rs, rlen) in coalesce_aligned_runs(&rearm_offsets, step) {
+            }
+            let RamMeta {
+                hotplug_dirty_4k,
+                hotplug_plugged_2m,
+                dirty_logging,
+                ..
+            } = &mut *meta;
+            let hp_dirty_logging = *dirty_logging;
+            for (idx, dirty) in hotplug_dirty_4k.iter_mut().enumerate() {
+                if *dirty {
+                    *dirty = false;
+                    let off = idx * 4096;
+                    let b_idx = off / bs;
+                    if hotplug_plugged_2m.get(b_idx).copied().unwrap_or(false) {
+                        out.push(self.hotplug_base_gpa + off as u64);
+                        if hp_dirty_logging {
+                            hp_rearm_offsets.push((off / step) * step);
+                        }
+                    }
+                }
+            }
+            if meta.dirty_logging {
+                for (rs, rlen) in coalesce_aligned_runs(&base_rearm_offsets, step) {
                     // SAFETY: Re-arms write protection for next dirty round on contiguous aligned span.
                     let rc = unsafe {
                         hv_vm_protect(
@@ -628,6 +923,22 @@ mod darwin {
                         eprintln!(
                             "core.vmm hvf take_dirty rearm hv_vm_protect(0x{:x}, len=0x{rlen:x}) failed: 0x{rc:08x}",
                             self.ram_base_gpa + rs as u64
+                        );
+                    }
+                }
+                for (rs, rlen) in coalesce_aligned_runs(&hp_rearm_offsets, step) {
+                    // SAFETY: Re-arms write protection on plugged hotplug span.
+                    let rc = unsafe {
+                        hv_vm_protect(
+                            self.hotplug_base_gpa + rs as u64,
+                            rlen,
+                            HV_MEMORY_READ | HV_MEMORY_EXEC,
+                        )
+                    };
+                    if rc != HV_SUCCESS {
+                        eprintln!(
+                            "core.vmm hvf hotplug take_dirty rearm hv_vm_protect(0x{:x}, len=0x{rlen:x}) failed: 0x{rc:08x}",
+                            self.hotplug_base_gpa + rs as u64
                         );
                     }
                 }
@@ -814,10 +1125,16 @@ mod darwin {
 
     impl Drop for HvfArm64Vm {
         fn drop(&mut self) {
-            // SAFETY: Unmaps and releases the owned guest RAM region and destroys the HVF VM.
+            // SAFETY: Unmaps and releases the owned guest RAM and hotplug regions and destroys the HVF VM.
             unsafe {
+                if !self.hotplug_ptr.is_null() {
+                    let _ = hv_vm_unmap(self.hotplug_base_gpa, self.hotplug_len);
+                }
                 let _ = hv_vm_unmap(self.ram_base_gpa, self.ram_len);
                 let _ = hv_vm_destroy();
+                if !self.hotplug_ptr.is_null() {
+                    let _ = libc::munmap(self.hotplug_ptr.cast(), self.hotplug_len);
+                }
                 let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
             }
         }
@@ -843,8 +1160,11 @@ mod darwin {
                 exit_ptr,
                 vcpu_index,
             };
-            // Always set MPIDR_EL1 Aff0 = vcpu_index cleanly.
-            let _ = me.set_sys_reg(HV_SYS_REG_MPIDR_EL1, 0x8000_0000 | u64::from(vcpu_index));
+            // Set canonical KVM-compatible MPIDR_EL1 affinity (16 vCPUs per Aff0 cluster).
+            let _ = me.set_sys_reg(
+                HV_SYS_REG_MPIDR_EL1,
+                0x8000_0000 | fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(vcpu_index),
+            );
             if let Some(b) = baseline {
                 let _ = me.apply_feature_baseline(b);
             }
@@ -855,15 +1175,34 @@ mod darwin {
             self.vcpu
         }
 
+        fn apply_id_reg_nibblewise(&self, reg: u32, target: u64) {
+            if self.set_sys_reg(reg, target).is_ok() {
+                return;
+            }
+            let Ok(mut cur) = self.get_sys_reg(reg) else {
+                return;
+            };
+            for i in 0..16u32 {
+                let shift = i * 4;
+                let mask = 0xfu64 << shift;
+                if (cur & mask) != (target & mask) {
+                    let cand = (cur & !mask) | (target & mask);
+                    if self.set_sys_reg(reg, cand).is_ok() {
+                        cur = cand;
+                    }
+                }
+            }
+        }
+
         pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64PFR0_EL1, b.id_aa64pfr0_el1);
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
-            let _ = self.set_sys_reg(HV_SYS_REG_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64PFR0_EL1, b.id_aa64pfr0_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
             Ok(())
         }
 
@@ -938,8 +1277,12 @@ mod darwin {
                             if vm.is_subpage_evicted(ipa) {
                                 return Ok(HvfVcpuExitEvent::RemotePageFault { ipa });
                             }
-                            let is_ram = ipa >= vm.ram_base_gpa()
+                            let is_base_ram = ipa >= vm.ram_base_gpa()
                                 && ipa < vm.ram_base_gpa() + (vm.ram_len() as u64);
+                            let is_hotplug_ram = vm.hotplug_len() > 0
+                                && ipa >= vm.hotplug_base_gpa()
+                                && ipa < vm.hotplug_base_gpa() + (vm.hotplug_len() as u64);
+                            let is_ram = is_base_ram || is_hotplug_ram;
                             let wnr = (esr >> 6) & 1 != 0;
                             let dfsc = esr & 0x3f;
                             let is_perm_fault = (0x0c..=0x0f).contains(&dfsc);

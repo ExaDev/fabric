@@ -118,6 +118,7 @@ async fn phase3_guest_fleet_proxy_exec_tcp_tunnel_workspace_sync_and_gpu_dispatc
             arch: None,
             argv: vec!["/usr/bin/uname".into(), "-s".into()],
             sync_workspace: false,
+            require_gpu: None,
         },
     )
     .await

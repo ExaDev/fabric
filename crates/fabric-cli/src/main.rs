@@ -171,6 +171,19 @@ enum SubCmd {
     RevokePeer { host_id_hex: String },
     /// List enrolled peer Ed25519 host keys.
     EnrolledPeers,
+    /// Manage the fleet-wide worker pool (status, exec, hostfile).
+    Pool {
+        #[command(subcommand)]
+        action: PoolSubCmd,
+    },
+    /// Resize a running core.vmm VM's RAM and online vCPUs live without reboot.
+    VmResizeLive {
+        vm_name: String,
+        #[arg(long)]
+        vcpus: u32,
+        #[arg(long)]
+        memory_bytes: u64,
+    },
     /// Store and replicate a file via local fabricd.sock and print its CAS manifest digest.
     CasPut { file: PathBuf },
     /// Retrieve a replicated CAS object from fabricd.sock (or peer fallback) to a file.
@@ -230,6 +243,30 @@ enum SubCmd {
     Stack {
         #[command(subcommand)]
         action: StackSubCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PoolSubCmd {
+    /// Show aggregate fleet worker pool cores, RAM, and GPUs.
+    Status,
+    /// Execute a command concurrently across selected or all pool nodes.
+    Exec {
+        #[arg(long = "node")]
+        nodes: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Print an MPI, Ray, PyTorch DDP, or Dask hostfile from live pool nodes.
+    Hostfile {
+        #[arg(long, default_value = "mpi")]
+        runtime: String,
+        #[arg(long)]
+        gpu_only: bool,
     },
 }
 
@@ -1121,6 +1158,206 @@ async fn dispatch_daemon_or_probe(
                 other => Err(format!("unexpected enrolled-peers response: {other:?}")),
             }
         }
+        SubCmd::VmResizeLive {
+            vm_name,
+            vcpus,
+            memory_bytes,
+        } => {
+            let resp = send_daemon_request(
+                socket_path,
+                &DaemonControlReq::VmResizeLive {
+                    vm_name,
+                    vcpus,
+                    memory_bytes,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match resp {
+                DaemonControlResp::VmInfo(info) => {
+                    if json {
+                        serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+                    } else {
+                        Ok(format!(
+                            "resized {} live: vcpus={} memory_bytes={}",
+                            info.vm_name.as_deref().unwrap_or(&info.vm_id_hex),
+                            info.vcpus,
+                            info.memory_bytes
+                        ))
+                    }
+                }
+                DaemonControlResp::Error { message } => Err(message),
+                other => Err(format!("unexpected vm-resize-live response: {other:?}")),
+            }
+        }
+        SubCmd::Pool { action } => match action {
+            PoolSubCmd::Status => {
+                let resp = send_daemon_request(socket_path, &DaemonControlReq::PoolStatus)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::PoolStatus {
+                        total_vcpus,
+                        total_mem_bytes,
+                        nodes,
+                    } => {
+                        if json {
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "total_vcpus": total_vcpus,
+                                "total_mem_bytes": total_mem_bytes,
+                                "nodes": nodes,
+                            }))
+                            .map_err(|e| e.to_string())
+                        } else {
+                            let mut lines = vec![format!(
+                                "pool: {} nodes, {} vcpus, {:.1} GiB RAM",
+                                nodes.len(),
+                                total_vcpus,
+                                (total_mem_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+                            )];
+                            for n in nodes {
+                                lines.push(format!(
+                                    "  {:<12} {}/{:<7} {:>2} vcpus  {:>5.1}/{:>5.1} GiB  gpus={}  {}",
+                                    n.node_name,
+                                    n.os,
+                                    n.arch,
+                                    n.vcpus,
+                                    (n.mem_free_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                                    (n.mem_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                                    if n.gpus.is_empty() {
+                                        "-".into()
+                                    } else {
+                                        n.gpus.join(",")
+                                    },
+                                    n.mesh_fqdn
+                                ));
+                            }
+                            Ok(lines.join("\n"))
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected pool status response: {other:?}")),
+                }
+            }
+            PoolSubCmd::Exec {
+                nodes,
+                all,
+                timeout_secs,
+                command,
+            } => {
+                let target_nodes = if all { Vec::new() } else { nodes };
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::PoolExec {
+                        nodes: target_nodes,
+                        argv: command,
+                        timeout_secs,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::PoolExecResult(results) => {
+                        if json {
+                            serde_json::to_string_pretty(&results).map_err(|e| e.to_string())
+                        } else {
+                            let mut out = String::new();
+                            let mut failed = false;
+                            for r in results {
+                                if r.exit_code != 0 {
+                                    failed = true;
+                                }
+                                out.push_str(&format!(
+                                    "[{} exit={}]\n",
+                                    r.node_name, r.exit_code
+                                ));
+                                if !r.stdout.is_empty() {
+                                    out.push_str(&String::from_utf8_lossy(&r.stdout));
+                                    if !r.stdout.ends_with(b"\n") {
+                                        out.push('\n');
+                                    }
+                                }
+                                if !r.stderr.is_empty() {
+                                    out.push_str(&String::from_utf8_lossy(&r.stderr));
+                                    if !r.stderr.ends_with(b"\n") {
+                                        out.push('\n');
+                                    }
+                                }
+                            }
+                            if failed {
+                                Err(out)
+                            } else {
+                                Ok(out.trim_end().to_string())
+                            }
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected pool exec response: {other:?}")),
+                }
+            }
+            PoolSubCmd::Hostfile { runtime, gpu_only } => {
+                let resp = send_daemon_request(socket_path, &DaemonControlReq::PoolStatus)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::PoolStatus { nodes, .. } => {
+                        let filtered: Vec<_> = nodes
+                            .into_iter()
+                            .filter(|n| !gpu_only || !n.gpus.is_empty())
+                            .collect();
+                        let rt = runtime.to_ascii_lowercase();
+                        let lines: Vec<String> = match rt.as_str() {
+                            "mpi" | "openmpi" => filtered
+                                .iter()
+                                .map(|n| format!("{} slots={}", n.mesh_fqdn, n.vcpus.max(1)))
+                                .collect(),
+                            "ray" => filtered
+                                .iter()
+                                .enumerate()
+                                .map(|(i, n)| {
+                                    let role = if i == 0 { "head" } else { "worker" };
+                                    format!(
+                                        "{role} {} num_cpus={} num_gpus={}",
+                                        n.mesh_fqdn,
+                                        n.vcpus.max(1),
+                                        n.gpus.len()
+                                    )
+                                })
+                                .collect(),
+                            "torch" | "pytorch" | "ddp" => filtered
+                                .iter()
+                                .enumerate()
+                                .map(|(i, n)| {
+                                    format!(
+                                        "node_rank={i} addr={} nproc_per_node={}",
+                                        n.mesh_fqdn,
+                                        n.gpus.len().max(1)
+                                    )
+                                })
+                                .collect(),
+                            "dask" => filtered
+                                .iter()
+                                .map(|n| {
+                                    format!(
+                                        "{} nthreads={}",
+                                        n.mesh_fqdn,
+                                        n.vcpus.max(1)
+                                    )
+                                })
+                                .collect(),
+                            other => {
+                                return Err(format!(
+                                    "unsupported hostfile runtime '{other}' (expected mpi, ray, torch, or dask)"
+                                ));
+                            }
+                        };
+                        Ok(lines.join("\n"))
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected pool status response: {other:?}")),
+                }
+            }
+        },
         SubCmd::CasPut { file } => {
             let data = fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
             let resp = send_daemon_request(socket_path, &DaemonControlReq::CasPut { data })
@@ -1887,6 +2124,8 @@ async fn dispatch(
         | SubCmd::EnrollPeer { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
+            | SubCmd::Pool { .. }
+            | SubCmd::VmResizeLive { .. }
             | SubCmd::CasPut { .. }
             | SubCmd::CasGet { .. }
             | SubCmd::RemoteExec { .. }
@@ -2537,6 +2776,8 @@ async fn dispatch(
         | SubCmd::EnrollPeer { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
+        | SubCmd::Pool { .. }
+        | SubCmd::VmResizeLive { .. }
         | SubCmd::CasPut { .. }
         | SubCmd::CasGet { .. }
         | SubCmd::RemoteExec { .. }

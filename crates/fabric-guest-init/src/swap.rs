@@ -6,12 +6,12 @@ pub const REMOTE_SWAP_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const REMOTE_SWAP_CHUNK_BYTES: usize = 64 * 1024;
 pub const SWAP_STATUS_PATH: &str = "/run/fabric/swap-status.json";
 
-/// Parse optional `fabric.swap_mb=<N>` kernel cmdline token (clamped to `[512, 32768]` MiB).
+/// Parse optional `fabric.swap_mb=<N>` kernel cmdline token (clamped to `[512, 131072]` MiB).
 pub fn parse_cmdline_swap_bytes(cmdline: &str) -> u64 {
     for tok in cmdline.split_whitespace() {
         if let Some(val) = tok.strip_prefix("fabric.swap_mb=") {
             if let Ok(mb) = val.parse::<u64>() {
-                return mb.clamp(512, 32_768).saturating_mul(1024 * 1024);
+                return mb.clamp(512, 131_072).saturating_mul(1024 * 1024);
             }
         }
     }

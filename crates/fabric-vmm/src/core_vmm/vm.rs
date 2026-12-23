@@ -21,12 +21,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use fabric_schema::arm64_state::{
-    Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_PL011_BASE, CORE_VMM_PL031_BASE,
-    CORE_VMM_RAM_BASE_GPA, CORE_VMM_SNAPSHOT_MAGIC, CORE_VMM_TIMER_CTL_BASE,
+    Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_HOTPLUG_PAGE_BIT, CORE_VMM_PL011_BASE,
+    CORE_VMM_PL031_BASE, CORE_VMM_RAM_BASE_GPA, CORE_VMM_SNAPSHOT_MAGIC, CORE_VMM_TIMER_CTL_BASE,
     CORE_VMM_TIMER_FRAME_BASE, CORE_VMM_TIMER_FRAME_STRIDE, CORE_VMM_TIMER_MAX_FRAMES,
-    CORE_VMM_VIRTIO_MMIO_BASE, CORE_VMM_VIRTIO_MMIO_SIZE, CORE_VMM_VMGENID_BASE,
-    CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot, GicV3RedistSnapshot,
-    GicV3Snapshot, MotherboardDeviceSnapshot,
+    CORE_VMM_VIRTIO_MEM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BLOCK_BYTES,
+    CORE_VMM_VIRTIO_MEM_SECTION_BYTES, CORE_VMM_VIRTIO_MMIO_BASE, CORE_VMM_VIRTIO_MMIO_SIZE,
+    CORE_VMM_VMGENID_BASE, CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot,
+    GicV3RedistSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
 };
 
 use crate::core_vmm::devices::{
@@ -47,8 +48,8 @@ use crate::core_vmm::memory::InMemoryRamPager;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 use crate::core_vmm::virtio::{
-    VirtioBlkDevice, VirtioFsDevice, VirtioMmioSlot, VirtioNetDevice, VirtioRngDevice,
-    VirtioVsockDevice,
+    VirtioBalloonDevice, VirtioBlkDevice, VirtioFsDevice, VirtioMemDevice, VirtioMmioSlot,
+    VirtioNetDevice, VirtioRngDevice, VirtioVsockDevice,
 };
 
 /// Shared motherboard state locked cleanly per MMIO access.
@@ -146,16 +147,30 @@ impl Motherboard {
     }
 
     fn snapshot(&self) -> MotherboardDeviceSnapshot {
+        let (virtio_mem_requested_bytes, virtio_mem_region_bytes, virtio_mem_plugged_bitmap) = self
+            .virtio
+            .iter()
+            .find_map(|s| s.backend.virtio_mem_state())
+            .map(|(_p, req, reg, bm)| (Some(req), Some(reg), Some(bm)))
+            .unwrap_or((None, None, None));
+        let virtio_balloon_num_pages = self
+            .virtio
+            .iter()
+            .find_map(|s| s.backend.balloon_pages());
         MotherboardDeviceSnapshot {
             pl011: self.pl011.snapshot(),
             pl031: self.pl031.snapshot(),
             vmgenid_uuid: self.vmgenid.snapshot(),
             timer_mem: self.timer_mem.snapshot(),
             virtio_mmio: self.virtio.iter().map(VirtioMmioSlot::snapshot).collect(),
+            virtio_mem_requested_bytes,
+            virtio_mem_plugged_bitmap,
+            virtio_balloon_num_pages,
+            virtio_mem_region_bytes,
         }
     }
 
-    fn restore(&mut self, s: &MotherboardDeviceSnapshot) {
+    fn restore(&mut self, s: &MotherboardDeviceSnapshot, mem: &CoreVmmMemory) {
         self.pl011.restore(&s.pl011);
         self.pl031.restore(&s.pl031);
         self.vmgenid.restore(&s.vmgenid_uuid);
@@ -163,6 +178,21 @@ impl Motherboard {
         for ds in &s.virtio_mmio {
             if let Some(slot) = self.virtio.get_mut(ds.slot_index as usize) {
                 slot.restore(ds);
+            }
+        }
+        if let (Some(req), Some(ref bm)) = (s.virtio_mem_requested_bytes, &s.virtio_mem_plugged_bitmap)
+        {
+            for slot in &mut self.virtio {
+                if slot.backend.device_id() == 24 {
+                    slot.backend.restore_virtio_mem(req, bm, mem);
+                }
+            }
+        }
+        if let Some(pages) = s.virtio_balloon_num_pages {
+            for slot in &mut self.virtio {
+                if slot.backend.device_id() == 5 {
+                    let _ = slot.backend.set_balloon_pages(pages);
+                }
             }
         }
     }
@@ -310,6 +340,106 @@ fn read_ram_sparse_into_guest(
     Ok(())
 }
 
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn write_virtio_mem_bin(memory: &CoreVmmMemory, out_path: &Path) -> Result<u64, String> {
+    let hp_len = memory.hotplug_len();
+    if hp_len == 0 {
+        let _ = fs::remove_file(out_path);
+        return Ok(0);
+    }
+    let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+    let base = memory.hotplug_base_gpa();
+    let bm = memory.hotplug_plugged_bitmap();
+    let plugged_indices: Vec<usize> = bm
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| p.then_some(i))
+        .collect();
+    if plugged_indices.is_empty() {
+        let _ = fs::remove_file(out_path);
+        return Ok(0);
+    }
+    let mut f = fs::File::create(out_path)
+        .map_err(|e| format!("create {}: {e}", out_path.display()))?;
+    let mut buf = vec![0u8; bs];
+    let mut written = 0u64;
+    for idx in plugged_indices {
+        let gpa = base + (idx as u64) * (bs as u64);
+        memory.read_guest(gpa, &mut buf)?;
+        if !is_all_zero_chunk(&buf) {
+            let off = (idx as u64) * (bs as u64);
+            f.seek(SeekFrom::Start(off))
+                .map_err(|e| format!("seek virtio-mem.bin: {e}"))?;
+            f.write_all(&buf)
+                .map_err(|e| format!("write virtio-mem block: {e}"))?;
+            written = written.saturating_add(bs as u64);
+        }
+    }
+    f.set_len(hp_len as u64)
+        .map_err(|e| format!("set_len virtio-mem.bin: {e}"))?;
+    Ok(written)
+}
+
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+fn read_virtio_mem_bin_into_guest(
+    memory: &CoreVmmMemory,
+    vm_path: &Path,
+    snap: &CoreVmmSnapshot,
+) -> Result<(), String> {
+    let Some(ref bm) = snap.devices.virtio_mem_plugged_bitmap else {
+        return Ok(());
+    };
+    let hp_len = memory.hotplug_len();
+    if hp_len == 0 || !vm_path.is_file() {
+        return Ok(());
+    }
+    let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+    let max_blocks = hp_len / bs;
+    let base = memory.hotplug_base_gpa();
+    let mut f = fs::File::open(vm_path)
+        .map_err(|e| format!("open {}: {e}", vm_path.display()))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", vm_path.display()))?
+        .len();
+    let mut buf = vec![0u8; bs];
+    for idx in 0..max_blocks {
+        let is_plugged = bm
+            .get(idx / 8)
+            .is_some_and(|&byte| (byte >> (idx % 8)) & 1 != 0);
+        if !is_plugged {
+            continue;
+        }
+        let gpa = base + (idx as u64) * (bs as u64);
+        memory.plug_hotplug_range(gpa, bs)?;
+        let off = (idx as u64) * (bs as u64);
+        if off >= file_len {
+            continue;
+        }
+        f.seek(SeekFrom::Start(off))
+            .map_err(|e| format!("seek virtio-mem.bin: {e}"))?;
+        let want = bs.min((file_len - off) as usize);
+        let mut filled = 0usize;
+        while filled < want {
+            match f.read(&mut buf[filled..want]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(format!("read virtio-mem.bin: {e}")),
+            }
+        }
+        if filled > 0 && !is_all_zero_chunk(&buf[..filled]) {
+            memory.write_guest(gpa, &buf[..filled])?;
+        }
+    }
+    Ok(())
+}
+
 /// Compute the runtime memory footprint of an ARM64 Linux `Image` (including `.bss`)
 /// from its 64-byte header so `initrd` and `FDT` are never overwritten by early BSS zeroing.
 #[cfg_attr(
@@ -343,6 +473,7 @@ fn arm64_kernel_runtime_span(path: &Path, file_len: usize) -> u64 {
 fn build_virtio_devices(
     spec: &CoreVmmBootSpec,
     spi: &Arc<GicSpiShadow>,
+    hotplug_len: u64,
 ) -> Result<Vec<VirtioMmioSlot>, String> {
     let mut slots = Vec::new();
     let mut next_slot = 0u32;
@@ -375,6 +506,23 @@ fn build_virtio_devices(
     if let Some(ref ws) = spec.workspace_dir {
         let fs_dev = VirtioFsDevice::new("workspace", Path::new(ws));
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(fs_dev), Arc::clone(spi)));
+        next_slot += 1;
+    }
+    if hotplug_len > 0 && (next_slot as usize) < 7 {
+        let mem_dev = VirtioMemDevice::new(
+            CORE_VMM_VIRTIO_MEM_BASE_GPA,
+            hotplug_len,
+            CORE_VMM_VIRTIO_MEM_BLOCK_BYTES,
+        );
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(mem_dev), Arc::clone(spi)));
+        next_slot += 1;
+    }
+    if (next_slot as usize) < 8 {
+        slots.push(VirtioMmioSlot::new(
+            next_slot,
+            Box::new(VirtioBalloonDevice::default()),
+            Arc::clone(spi),
+        ));
     }
     Ok(slots)
 }
@@ -436,7 +584,7 @@ impl CoreVmmInstance {
         let vcpus_count = restore
             .as_ref()
             .map(|(s, _)| s.vcpus_count)
-            .unwrap_or(spec.vcpus)
+            .unwrap_or_else(|| spec.max_vcpus.unwrap_or(spec.vcpus).max(spec.vcpus))
             .max(1);
         let mem_bytes = restore
             .as_ref()
@@ -444,6 +592,17 @@ impl CoreVmmInstance {
             .unwrap_or(spec.memory_bytes)
             .max(64 * 1024 * 1024);
         let aligned_mem = ((mem_bytes as usize) + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+        let snap_hp_len = restore
+            .as_ref()
+            .and_then(|(s, _)| s.devices.virtio_mem_region_bytes)
+            .unwrap_or(0);
+        let max_mem_bytes = spec
+            .max_memory_bytes
+            .unwrap_or(aligned_mem as u64)
+            .max((aligned_mem as u64).saturating_add(snap_hp_len));
+        let hotplug_len = ((max_mem_bytes.saturating_sub(aligned_mem as u64))
+            / CORE_VMM_VIRTIO_MEM_SECTION_BYTES)
+            * CORE_VMM_VIRTIO_MEM_SECTION_BYTES;
 
         let baseline = match &restore {
             Some((s, _)) => Arm64FeatureBaseline::intersect(profile.id_aa64, s.effective_baseline),
@@ -451,21 +610,31 @@ impl CoreVmmInstance {
         };
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let (backend_ram, spi_sink): (BackendRam, crate::core_vmm::devices::SpiSink) = {
-            let vm = Arc::new(fabric_macos_ffi::hvf_vmm::HvfArm64Vm::create(aligned_mem as u64)?);
+        let (backend_ram, spi_sink, effective_hotplug_len): (BackendRam, crate::core_vmm::devices::SpiSink, u64) = {
+            let vm = Arc::new(fabric_macos_ffi::hvf_vmm::HvfArm64Vm::create_with_hotplug(
+                aligned_mem as u64,
+                (aligned_mem as u64).saturating_add(hotplug_len),
+            )?);
+            let eff_hp = vm.hotplug_len() as u64;
             let vm_s = Arc::clone(&vm);
             (
                 BackendRam::Hvf(vm),
                 Arc::new(move |intid, level| vm_s.set_spi(intid, level)),
+                eff_hp,
             )
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (backend_ram, spi_sink): (BackendRam, crate::core_vmm::devices::SpiSink) = {
-            let vm = Arc::new(fabric_linux_ffi::kvm_vmm::KvmArm64Vm::create(aligned_mem as u64)?);
+        let (backend_ram, spi_sink, effective_hotplug_len): (BackendRam, crate::core_vmm::devices::SpiSink, u64) = {
+            let vm = Arc::new(fabric_linux_ffi::kvm_vmm::KvmArm64Vm::create_with_hotplug(
+                aligned_mem as u64,
+                (aligned_mem as u64).saturating_add(hotplug_len),
+            )?);
+            let eff_hp = vm.hotplug_len() as u64;
             let vm_s = Arc::clone(&vm);
             (
                 BackendRam::Kvm(vm),
                 Arc::new(move |intid, level| vm_s.set_spi(intid, level)),
+                eff_hp,
             )
         };
         #[cfg(not(any(
@@ -473,7 +642,7 @@ impl CoreVmmInstance {
             all(target_os = "linux", target_arch = "aarch64")
         )))]
         {
-            let _ = (spec, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count);
+            let _ = (spec, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len);
             Err("core.vmm requires macOS or Linux aarch64".to_string())
         }
 
@@ -482,13 +651,23 @@ impl CoreVmmInstance {
             all(target_os = "linux", target_arch = "aarch64")
         ))]
         {
-            let memory = CoreVmmMemory::from_backend(backend_ram, CORE_VMM_RAM_BASE_GPA, aligned_mem);
+            let memory = CoreVmmMemory::from_backend_with_hotplug(
+                backend_ram,
+                CORE_VMM_RAM_BASE_GPA,
+                aligned_mem,
+                effective_hotplug_len as usize,
+            );
             let spi = GicSpiShadow::new(spi_sink);
-            let virtio = build_virtio_devices(spec, &spi)?;
+            let virtio = build_virtio_devices(spec, &spi, effective_hotplug_len)?;
             let slot_count = virtio.len();
 
             let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram_path)) = restore {
                 read_ram_sparse_into_guest(&memory, ram_path, aligned_mem)?;
+                read_virtio_mem_bin_into_guest(
+                    &memory,
+                    &ram_path.with_file_name("virtio-mem.bin"),
+                    snap,
+                )?;
                 (snap.fdt_bytes.clone(), snap.fdt_gpa, CORE_VMM_RAM_BASE_GPA + 0x0020_0000)
             } else {
                 // ARM64 Linux Image loads cleanly at RAM_BASE + 2 MiB (0x4020_0000).
@@ -502,10 +681,20 @@ impl CoreVmmInstance {
                     initrd_range = Some((next_free, next_free + ilen as u64));
                     next_free = (next_free + ilen as u64 + 0x001f_ffff) & !0x001f_ffff;
                 }
+                let eff_cmdline = if vcpus_count > spec.vcpus.max(1)
+                    && !spec.cmdline.contains("maxcpus=")
+                    && !spec.cmdline.contains("nr_cpus=")
+                {
+                    format!("maxcpus={} {}", spec.vcpus.max(1), spec.cmdline)
+                        .trim()
+                        .to_string()
+                } else {
+                    spec.cmdline.clone()
+                };
                 let fdt_bytes = build_arm64_fdt(&Arm64FdtSpec {
                     vcpus: vcpus_count,
                     memory_bytes: aligned_mem as u64,
-                    cmdline: spec.cmdline.clone(),
+                    cmdline: eff_cmdline,
                     initrd_range,
                     virtio_mmio_slots: slot_count,
                     use_mmio_timer_24mhz: spec.use_mmio_timer_24mhz,
@@ -523,7 +712,7 @@ impl CoreVmmInstance {
                 virtio,
             };
             if let Some((ref snap, _)) = restore {
-                mb_inner.restore(&snap.devices);
+                mb_inner.restore(&snap.devices, &memory);
                 spi.restore(&snap.gic.spi_line_levels);
             }
             let mb = Arc::new(Mutex::new(mb_inner));
@@ -815,7 +1004,7 @@ impl CoreVmmInstance {
                                         let _ = vcpu.set_reg(0, ret);
                                     }
                                     PsciOutcome::CpuOn { target_mpidr, entry_gpa, context_id } => {
-                                        let ti = (target_mpidr & 0xff) as usize;
+                                        let ti = fabric_schema::arm64_state::arm64_mpidr_to_vcpu_index(target_mpidr);
                                         if ti < ctrl_t.vcpus_count as usize && ti != idx {
                                             if let Ok(mut g) = ctrl_t.pause_lock.lock() {
                                                 g.pending_cpu_on[ti] = Some((entry_gpa, context_id));
@@ -917,6 +1106,58 @@ impl CoreVmmInstance {
         &self.profile
     }
 
+    /// Update `virtio-mem` requested memory ceiling live (`target_memory_bytes` includes base RAM).
+    pub fn resize_memory(&self, target_memory_bytes: u64) -> Result<(), String> {
+        let base = self.memory.ram_len() as u64;
+        let extra = target_memory_bytes.saturating_sub(base);
+        let mut mb = self.mb.lock().map_err(|_| "mb lock".to_string())?;
+        for slot in &mut mb.virtio {
+            if slot.backend.set_virtio_mem_requested(extra) {
+                slot.raise_config_irq();
+                return Ok(());
+            }
+            if slot.backend.device_id() == 24 {
+                return Ok(());
+            }
+        }
+        Err("virtio-mem slot not attached to VM".into())
+    }
+
+    /// Update `virtio-balloon` inflation target in bytes.
+    pub fn set_balloon_bytes(&self, inflate_bytes: u64) -> Result<(), String> {
+        let pages = u32::try_from(inflate_bytes / 4096).unwrap_or(u32::MAX);
+        let mut mb = self.mb.lock().map_err(|_| "mb lock".to_string())?;
+        for slot in &mut mb.virtio {
+            if slot.backend.set_balloon_pages(pages) {
+                slot.raise_config_irq();
+                return Ok(());
+            }
+            if slot.backend.device_id() == 5 {
+                return Ok(());
+            }
+        }
+        Err("virtio-balloon slot not attached to VM".into())
+    }
+
+    /// Return `(base_bytes, plugged_bytes, requested_bytes, max_bytes, balloon_bytes)`.
+    pub fn memory_status(&self) -> Result<(u64, u64, u64, u64, u64), String> {
+        let base = self.memory.ram_len() as u64;
+        let mb = self.mb.lock().map_err(|_| "mb lock".to_string())?;
+        let (plugged, requested, region) = mb
+            .virtio
+            .iter()
+            .find_map(|s| s.backend.virtio_mem_state())
+            .map(|(p, r, reg, _)| (p, r, reg))
+            .unwrap_or((0, 0, 0));
+        let balloon = mb
+            .virtio
+            .iter()
+            .find_map(|s| s.backend.balloon_pages())
+            .map(|pg| u64::from(pg) * 4096)
+            .unwrap_or(0);
+        Ok((base, plugged, requested, base.saturating_add(region), balloon))
+    }
+
     fn kick_all_vcpus(&self) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let BackendRam::Hvf(ref vm) = *self.memory.backend() {
@@ -988,7 +1229,7 @@ impl CoreVmmInstance {
             BackendRam::Hvf(vm) => vm.enable_dirty_log(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             BackendRam::Kvm(vm) => vm.enable_dirty_log(),
-            BackendRam::Mock(_) => Ok(()),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => Ok(()),
         }
     }
 
@@ -998,7 +1239,7 @@ impl CoreVmmInstance {
             BackendRam::Hvf(vm) => vm.take_dirty_4kb_pages(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             BackendRam::Kvm(vm) => vm.take_dirty_4kb_pages(),
-            BackendRam::Mock(_) => Ok(Vec::new()),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => Ok(Vec::new()),
         }
     }
 
@@ -1027,7 +1268,7 @@ impl CoreVmmInstance {
             BackendRam::Hvf(vm) => format!("hvf ipa_granule={}", vm.ipa_granule_bytes()),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             BackendRam::Kvm(vm) => format!("kvm uffd_user_mode_only={}", vm.uffd_is_user_mode_only()),
-            BackendRam::Mock(_) => "mock".to_string(),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => "mock".to_string(),
         };
         Ok((self.memory.evicted_count(), self.memory.fault_in_count(), ok, detail))
     }
@@ -1035,18 +1276,26 @@ impl CoreVmmInstance {
     /// Write full live guest RAM without pausing vCPUs (Round 1 pre-copy), streamed in 4 MiB chunks.
     pub fn dump_ram_live(&self, out_path: &Path) -> Result<(), String> {
         let _ = write_guest_ram_sparse(&self.memory, out_path)?;
+        let _ = write_virtio_mem_bin(&self.memory, &out_path.with_file_name("virtio-mem.bin"))?;
         Ok(())
     }
 
     fn write_dirty_delta_file(&self, out_path: &Path) -> Result<(u64, u64), String> {
         let base = self.memory.ram_base_gpa();
         let ram_len = self.memory.ram_len() as u64;
+        let hp_base = self.memory.hotplug_base_gpa();
+        let hp_len = self.memory.hotplug_len() as u64;
         let gpas = self.take_dirty_4kb_pages()?;
-        let mut valid_pages = Vec::with_capacity(gpas.len());
+        let mut valid_pages: Vec<(u64, u64)> = Vec::with_capacity(gpas.len());
         for gpa in gpas {
             let aligned = gpa & !0xfff;
             if aligned >= base && aligned + 4096 <= base + ram_len {
-                valid_pages.push(aligned);
+                valid_pages.push((aligned, (aligned - base) / 4096));
+            } else if hp_len > 0 && aligned >= hp_base && aligned + 4096 <= hp_base + hp_len {
+                valid_pages.push((
+                    aligned,
+                    CORE_VMM_HOTPLUG_PAGE_BIT | ((aligned - hp_base) / 4096),
+                ));
             }
         }
         let mut buf = Vec::with_capacity(4 + valid_pages.len() * (8 + 4096));
@@ -1054,9 +1303,8 @@ impl CoreVmmInstance {
             .map_err(|_| "dirty page count overflow".to_string())?;
         buf.extend_from_slice(&count_u32.to_le_bytes());
         let mut page = [0u8; 4096];
-        for gpa in &valid_pages {
-            self.memory.read_guest(*gpa, &mut page)?;
-            let page_idx = (*gpa - base) / 4096;
+        for &(gpa, page_idx) in &valid_pages {
+            self.memory.read_guest(gpa, &mut page)?;
             buf.extend_from_slice(&page_idx.to_le_bytes());
             buf.extend_from_slice(&page);
         }
@@ -1138,7 +1386,7 @@ impl CoreVmmInstance {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 BackendRam::Kvm(vm) => vm.save_gic_snapshot(self.ctrl.vcpus_count)?,
-                BackendRam::Mock(_) => GicV3Snapshot::default(),
+                BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => GicV3Snapshot::default(),
             };
             gic.spi_line_levels = self.spi.snapshot();
 
@@ -1168,16 +1416,17 @@ impl CoreVmmInstance {
             fs::write(out_dir.join("core-vmm-state.cbor"), &state_bytes)
                 .map_err(|e| format!("write core-vmm-state.cbor: {e}"))?;
 
-            let ram_bytes = if full_ram {
+            let (ram_bytes, hp_bytes) = if full_ram {
                 let len = write_guest_ram_sparse(&self.memory, &out_dir.join("memory.raw"))?;
+                let hp = write_virtio_mem_bin(&self.memory, &out_dir.join("virtio-mem.bin"))?;
                 let _ = self.take_dirty_4kb_pages();
-                len
+                (len, hp)
             } else {
                 let (_cnt, bytes) = self.write_dirty_delta_file(&out_dir.join("dirty-pages.bin"))?;
-                bytes
+                (bytes, 0)
             };
 
-            Ok((state_bytes.len() as u64, ram_bytes, snap))
+            Ok((state_bytes.len() as u64, ram_bytes.saturating_add(hp_bytes), snap))
         })();
         if resume_after {
             self.resume();

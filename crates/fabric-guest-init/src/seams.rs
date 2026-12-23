@@ -502,10 +502,13 @@ pub fn register_foreign_binfmt_misc() {}
 
 /// Multi-call `/run/fabric/stub-exec` entrypoint handling:
 /// 1. Foreign-ISA `binfmt_misc` invocation (`stub-exec <bin_path> <orig_argv0> [args...]`)
-/// 2. Depth-1 offload invocation (`stub-exec --depth1 [--arch ARCH] [--peer PEER] -- <cmd> ...`)
+/// 2. Depth-1 / native-GPU offload (`stub-exec [--gpu-native <backend>] --depth1 [--arch ARCH] [--peer PEER] -- <cmd> ...`)
 pub fn run_stub_exec(args: &[String]) -> i32 {
-    if args.first().map(String::as_str) == Some("--depth1") {
-        return run_depth1_offload(&args[1..]);
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--depth1" | "--gpu-native")
+    ) {
+        return run_depth1_offload(args);
     }
     let Some(bin_path) = args.first() else {
         eprintln!("stub-exec: missing binary path");
@@ -588,10 +591,16 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
 fn run_depth1_offload(args: &[String]) -> i32 {
     let mut peer = None;
     let mut arch = None;
+    let mut require_gpu = None;
     let mut cmd_argv = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--depth1" => i += 1,
+            "--gpu-native" if i + 1 < args.len() => {
+                require_gpu = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--peer" if i + 1 < args.len() => {
                 peer = Some(args[i + 1].clone());
                 i += 2;
@@ -639,6 +648,7 @@ fn run_depth1_offload(args: &[String]) -> i32 {
         arch,
         argv: cmd_argv,
         sync_workspace: true,
+        require_gpu,
     };
     match send_fleet_rpc(&req, unix_override.as_deref()) {
         Ok(GuestFleetResp::ExecResult {
@@ -666,6 +676,246 @@ fn run_depth1_offload(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// In-guest `fabric-gpu <cmd...>` wrapper dispatching full-stack GPU jobs natively to a
+/// matching GPU peer with `/workspace` sync and stripped guest shim library paths (`M22-4`).
+pub fn run_fabric_gpu(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: fabric-gpu [--backend cuda|metal] [--peer NODE] [--] <cmd> [args...]");
+        return 2;
+    }
+    let mut backend = "cuda".to_string();
+    let mut peer = None;
+    let mut cmd_argv = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" if i + 1 < args.len() => {
+                backend = args[i + 1].clone();
+                i += 2;
+            }
+            "--peer" if i + 1 < args.len() => {
+                peer = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--" => {
+                cmd_argv.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            _other => {
+                cmd_argv.extend(args[i..].iter().cloned());
+                break;
+            }
+        }
+    }
+    let mut fwd = vec!["--gpu-native".to_string(), backend];
+    if let Some(p) = peer {
+        fwd.push("--peer".to_string());
+        fwd.push(p);
+    }
+    fwd.push("--depth1".to_string());
+    fwd.push("--".to_string());
+    fwd.extend(cmd_argv);
+    run_depth1_offload(&fwd)
+}
+
+/// Format a distributed runtime hostfile (`mpi`, `ray`, `torch`, `dask`) from `PoolNodeInfo`.
+pub fn format_pool_hostfile(runtime: &str, nodes: &[fabric_schema::guest_rpc::PoolNodeInfo]) -> String {
+    let mut lines = Vec::new();
+    match runtime {
+        "ray" | "dask" | "torch" => {
+            for n in nodes {
+                lines.push(format!("{}:{} # vcpus={} arch={} os={}", n.mesh_fqdn, n.vcpus, n.vcpus, n.arch, n.os));
+            }
+        }
+        _ => {
+            for n in nodes {
+                lines.push(format!("{} slots={}", n.mesh_fqdn, n.vcpus.max(1)));
+            }
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// In-guest `fabric-pool status|exec|hostfile` CLI talking to `HOST_FLEET_VSOCK_PORT` (`M22-6`).
+pub fn run_fabric_pool(args: &[String]) -> i32 {
+    let unix_override = std::env::var("FABRIC_STUB_EXEC_UNIX").ok();
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "status" => match send_fleet_rpc(&GuestFleetReq::PoolStatus, unix_override.as_deref()) {
+            Ok(GuestFleetResp::PoolStatus {
+                total_vcpus,
+                total_mem_bytes,
+                nodes,
+            }) => {
+                println!(
+                    "pool_nodes={} total_vcpus={} total_mem_gib={:.1}",
+                    nodes.len(),
+                    total_vcpus,
+                    (total_mem_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+                );
+                for n in nodes {
+                    println!(
+                        "  {} ({}/{}) vcpus={} mem_free_gib={:.1}/{:.1} gpus={:?} host={}",
+                        n.node_name,
+                        n.os,
+                        n.arch,
+                        n.vcpus,
+                        (n.mem_free_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                        (n.mem_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                        n.gpus,
+                        n.mesh_fqdn
+                    );
+                }
+                0
+            }
+            Ok(GuestFleetResp::Error { message }) => {
+                eprintln!("fabric-pool status error: {message}");
+                1
+            }
+            other => {
+                eprintln!("fabric-pool status failed: {other:?}");
+                1
+            }
+        },
+        "hostfile" => {
+            let mut runtime = "mpi".to_string();
+            let mut out_path = "/run/fabric/pool-hostfile".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--runtime" if i + 1 < args.len() => {
+                        runtime = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--out" if i + 1 < args.len() => {
+                        out_path = args[i + 1].clone();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            match send_fleet_rpc(&GuestFleetReq::PoolStatus, unix_override.as_deref()) {
+                Ok(GuestFleetResp::PoolStatus { nodes, .. }) => {
+                    let body = format_pool_hostfile(&runtime, &nodes);
+                    let _ = fs::create_dir_all("/run/fabric");
+                    if let Err(e) = fs::write(&out_path, &body) {
+                        eprintln!("write {out_path}: {e}");
+                        return 1;
+                    }
+                    if let Ok(json) = serde_json::to_string_pretty(&nodes) {
+                        let _ = fs::write("/run/fabric/pool-nodes.json", format!("{json}\n"));
+                    }
+                    print!("{body}");
+                    0
+                }
+                other => {
+                    eprintln!("fabric-pool hostfile failed: {other:?}");
+                    1
+                }
+            }
+        }
+        "exec" => {
+            let mut nodes = Vec::new();
+            let mut argv = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--all" => i += 1,
+                    "--nodes" if i + 1 < args.len() => {
+                        nodes.extend(
+                            args[i + 1]
+                                .split(',')
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned),
+                        );
+                        i += 2;
+                    }
+                    "--" => {
+                        argv.extend(args[i + 1..].iter().cloned());
+                        break;
+                    }
+                    other => {
+                        argv.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            if argv.is_empty() {
+                eprintln!("usage: fabric-pool exec [--all|--nodes a,b] -- <cmd> [args...]");
+                return 2;
+            }
+            match send_fleet_rpc(
+                &GuestFleetReq::PoolExec {
+                    nodes,
+                    argv,
+                    sync_workspace: true,
+                },
+                unix_override.as_deref(),
+            ) {
+                Ok(GuestFleetResp::PoolExecResult { results }) => {
+                    let mut rc = 0;
+                    for r in results {
+                        if r.exit_code != 0 && rc == 0 {
+                            rc = r.exit_code;
+                        }
+                        print!("[{} exit={}] ", r.node_name, r.exit_code);
+                        let _ = io::stdout().write_all(&r.stdout);
+                        if !r.stdout.ends_with(b"\n") {
+                            println!();
+                        }
+                        if !r.stderr.is_empty() {
+                            let _ = io::stderr().write_all(&r.stderr);
+                        }
+                    }
+                    rc
+                }
+                other => {
+                    eprintln!("fabric-pool exec failed: {other:?}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown fabric-pool subcommand '{other}' (expected status|exec|hostfile)");
+            2
+        }
+    }
+}
+
+/// Periodically refresh `/run/fabric/cluster-headroom.json` from host `fabricd` (`M22-5`).
+pub fn spawn_cluster_headroom_poller() {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(|| {
+        loop {
+            if let Ok(GuestFleetResp::ClusterHeadroom {
+                local_vcpus,
+                local_mem_bytes,
+                best_peer_name,
+                best_peer_vcpus,
+                best_peer_mem_free_bytes,
+                total_cluster_vcpus,
+                total_cluster_mem_bytes,
+            }) = send_fleet_rpc(&GuestFleetReq::ClusterHeadroom, None)
+            {
+                let json = serde_json::json!({
+                    "local_vcpus": local_vcpus,
+                    "local_mem_bytes": local_mem_bytes,
+                    "best_peer_name": best_peer_name,
+                    "best_peer_vcpus": best_peer_vcpus,
+                    "best_peer_mem_free_bytes": best_peer_mem_free_bytes,
+                    "total_cluster_vcpus": total_cluster_vcpus,
+                    "total_cluster_mem_bytes": total_cluster_mem_bytes,
+                });
+                let _ = fs::create_dir_all("/run/fabric");
+                let _ = fs::write(
+                    crate::remexec_ctl::CLUSTER_HEADROOM_PATH,
+                    format!("{json}\n"),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    });
 }
 
 fn parse_kv(payload: &str, key: &str) -> Option<String> {

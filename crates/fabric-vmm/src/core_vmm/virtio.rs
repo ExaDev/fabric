@@ -170,6 +170,19 @@ pub trait VirtioDeviceBackend: Send + Sync {
     fn poll_async(&mut self, _queues: &mut [VirtQueue], _mem: &CoreVmmMemory) -> bool {
         false
     }
+    fn set_virtio_mem_requested(&mut self, _bytes: u64) -> bool {
+        false
+    }
+    fn virtio_mem_state(&self) -> Option<(u64, u64, u64, Vec<u8>)> {
+        None
+    }
+    fn restore_virtio_mem(&mut self, _requested: u64, _bitmap: &[u8], _mem: &CoreVmmMemory) {}
+    fn set_balloon_pages(&mut self, _num_pages: u32) -> bool {
+        false
+    }
+    fn balloon_pages(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// VirtIO MMIO v2 transport wrapping one device backend.
@@ -211,6 +224,13 @@ impl VirtioMmioSlot {
 
     fn raise_irq(&mut self) {
         self.interrupt_status |= 1;
+        self.spi
+            .set_spi_level(CORE_VMM_VIRTIO_SPI_BASE + self.slot_index, true);
+    }
+
+    pub fn raise_config_irq(&mut self) {
+        self.config_generation = self.config_generation.wrapping_add(1);
+        self.interrupt_status |= 2;
         self.spi
             .set_spi_level(CORE_VMM_VIRTIO_SPI_BASE + self.slot_index, true);
     }
@@ -1546,7 +1566,7 @@ impl VirtioFsDevice {
         out
     }
 
-    fn handle_fuse(&mut self, req: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn handle_fuse(&mut self, req: &[u8]) -> Option<Vec<u8>> {
         if req.len() < 40 {
             return None;
         }
@@ -1643,8 +1663,10 @@ impl VirtioFsDevice {
                     } else {
                         0
                     };
-                    let write = (flags & 3) != 0;
-                    let Ok(f) = OpenOptions::new().read(true).write(write).open(&path) else {
+                    let acc = flags & 3;
+                    let read = acc != 1;
+                    let write = acc != 0;
+                    let Ok(f) = OpenOptions::new().read(read).write(write).open(&path) else {
                         return Some(Self::reply(unique, -13, &[]));
                     };
                     self.handles.insert(fh, f);
@@ -1657,8 +1679,8 @@ impl VirtioFsDevice {
                 if payload.len() < 16 {
                     return Some(Self::reply(unique, -22, &[]));
                 }
-                let mode = u32::from_le_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
-                let umask = u32::from_le_bytes(payload[12..16].try_into().unwrap_or([0; 4]));
+                let mode = u32::from_le_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
+                let umask = u32::from_le_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
                 let name_bytes = &payload[16..];
                 let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
                 let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
@@ -1765,6 +1787,8 @@ impl VirtioFsDevice {
                 if payload.len() < 8 {
                     return Some(Self::reply(unique, -22, &[]));
                 }
+                let mode = u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
+                let umask = u32::from_le_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
                 let nb = &payload[8..];
                 let end = nb.iter().position(|&b| b == 0).unwrap_or(nb.len());
                 let name = String::from_utf8_lossy(&nb[..end]).into_owned();
@@ -1774,6 +1798,15 @@ impl VirtioFsDevice {
                 if fs::create_dir(&path).is_err() {
                     return Some(Self::reply(unique, -17, &[]));
                 }
+                #[cfg(unix)]
+                if mode != 0 {
+                    let _ = fs::set_permissions(
+                        &path,
+                        fs::Permissions::from_mode((mode & !umask) & 0o7777),
+                    );
+                }
+                #[cfg(not(unix))]
+                let _ = (mode, umask);
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     return Some(Self::reply(unique, -5, &[]));
                 };
@@ -1889,6 +1922,324 @@ impl VirtioDeviceBackend for VirtioFsDevice {
             used = true;
         }
         used
+    }
+}
+
+// ============================================================================
+// virtio-mem (`device_id = 24`, VirtIO 1.2 §5.15)
+// ============================================================================
+
+const VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE: u64 = 1 << 1;
+const VIRTIO_MEM_REQ_PLUG: u16 = 0;
+const VIRTIO_MEM_REQ_UNPLUG: u16 = 1;
+const VIRTIO_MEM_REQ_UNPLUG_ALL: u16 = 2;
+const VIRTIO_MEM_REQ_STATE: u16 = 3;
+const VIRTIO_MEM_RESP_ACK: u16 = 0;
+const VIRTIO_MEM_RESP_NACK: u16 = 1;
+const VIRTIO_MEM_RESP_ERROR: u16 = 3;
+const VIRTIO_MEM_STATE_PLUGGED: u16 = 0;
+const VIRTIO_MEM_STATE_UNPLUGGED: u16 = 1;
+const VIRTIO_MEM_STATE_MIXED: u16 = 2;
+
+/// Pure-Rust VirtIO 1.2 `virtio-mem` device supporting live `2 MiB`-block plug/unplug (`M22-3`).
+pub struct VirtioMemDevice {
+    block_size: u64,
+    addr: u64,
+    region_size: u64,
+    usable_region_size: u64,
+    plugged_size: u64,
+    requested_size: u64,
+    bitmap: Vec<bool>,
+}
+
+impl VirtioMemDevice {
+    pub fn new(addr: u64, region_size: u64, block_size: u64) -> Self {
+        let bs = block_size.max(2 * 1024 * 1024);
+        let nblocks = (region_size / bs) as usize;
+        Self {
+            block_size: bs,
+            addr,
+            region_size,
+            usable_region_size: region_size,
+            plugged_size: 0,
+            requested_size: 0,
+            bitmap: vec![false; nblocks],
+        }
+    }
+
+    pub fn block_bitmap_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.bitmap.len().div_ceil(8)];
+        for (i, &set) in self.bitmap.iter().enumerate() {
+            if set {
+                out[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out
+    }
+
+    fn handle_req(&mut self, raw: &[u8], mem: &CoreVmmMemory) -> [u8; 16] {
+        let mut resp = [0u8; 16];
+        if raw.len() < 18 {
+            resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+            return resp;
+        }
+        let rtype = u16::from_le_bytes([raw[0], raw[1]]);
+        let addr = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+        let nb_blocks = u16::from_le_bytes([raw[16], raw[17]]) as usize;
+        match rtype {
+            VIRTIO_MEM_REQ_PLUG => {
+                if addr < self.addr || !(addr - self.addr).is_multiple_of(self.block_size) {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                let start = ((addr - self.addr) / self.block_size) as usize;
+                let end = start.saturating_add(nb_blocks);
+                if nb_blocks == 0 || end > self.bitmap.len() {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                if (start..end).any(|i| self.bitmap[i]) {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_NACK.to_le_bytes());
+                    return resp;
+                }
+                let len = (nb_blocks as u64) * self.block_size;
+                if mem.plug_hotplug_range(addr, len as usize).is_err() {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                for i in start..end {
+                    self.bitmap[i] = true;
+                    self.plugged_size = self.plugged_size.saturating_add(self.block_size);
+                }
+                resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ACK.to_le_bytes());
+            }
+            VIRTIO_MEM_REQ_UNPLUG => {
+                if addr < self.addr || !(addr - self.addr).is_multiple_of(self.block_size) {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                let start = ((addr - self.addr) / self.block_size) as usize;
+                let end = start.saturating_add(nb_blocks);
+                if nb_blocks == 0 || end > self.bitmap.len() {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                let len = (nb_blocks as u64) * self.block_size;
+                if mem.unplug_hotplug_range(addr, len as usize).is_err() {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                for i in start..end {
+                    if self.bitmap[i] {
+                        self.bitmap[i] = false;
+                        self.plugged_size = self.plugged_size.saturating_sub(self.block_size);
+                    }
+                }
+                resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ACK.to_le_bytes());
+            }
+            VIRTIO_MEM_REQ_UNPLUG_ALL => {
+                if self.region_size > 0 {
+                    let _ = mem.unplug_hotplug_range(self.addr, self.region_size as usize);
+                }
+                self.bitmap.fill(false);
+                self.plugged_size = 0;
+                resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ACK.to_le_bytes());
+            }
+            VIRTIO_MEM_REQ_STATE => {
+                if addr < self.addr || !(addr - self.addr).is_multiple_of(self.block_size) {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                let start = ((addr - self.addr) / self.block_size) as usize;
+                let end = start.saturating_add(nb_blocks);
+                if nb_blocks == 0 || end > self.bitmap.len() {
+                    resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+                    return resp;
+                }
+                let plugged = self.bitmap[start..end].iter().filter(|&&b| b).count();
+                let st = if plugged == 0 {
+                    VIRTIO_MEM_STATE_UNPLUGGED
+                } else if plugged == nb_blocks {
+                    VIRTIO_MEM_STATE_PLUGGED
+                } else {
+                    VIRTIO_MEM_STATE_MIXED
+                };
+                resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ACK.to_le_bytes());
+                resp[8..10].copy_from_slice(&st.to_le_bytes());
+            }
+            _ => {
+                resp[0..2].copy_from_slice(&VIRTIO_MEM_RESP_ERROR.to_le_bytes());
+            }
+        }
+        resp
+    }
+}
+
+impl VirtioDeviceBackend for VirtioMemDevice {
+    fn device_id(&self) -> u32 {
+        24
+    }
+
+    fn device_features(&self) -> u64 {
+        VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE
+    }
+
+    fn queue_count(&self) -> usize {
+        1
+    }
+
+    fn read_config(&self, off: u64, out: &mut [u8]) {
+        let mut cfg = [0u8; 56];
+        cfg[0..8].copy_from_slice(&self.block_size.to_le_bytes());
+        cfg[16..24].copy_from_slice(&self.addr.to_le_bytes());
+        cfg[24..32].copy_from_slice(&self.region_size.to_le_bytes());
+        cfg[32..40].copy_from_slice(&self.usable_region_size.to_le_bytes());
+        cfg[40..48].copy_from_slice(&self.plugged_size.to_le_bytes());
+        cfg[48..56].copy_from_slice(&self.requested_size.to_le_bytes());
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
+        }
+    }
+
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool {
+        let Some(q) = queues.get_mut(queue_idx) else {
+            return false;
+        };
+        let mut used = false;
+        while let Some((head, chain)) = q.pop_chain(mem) {
+            let written = if let Ok(raw) = read_chain_readable(mem, &chain) {
+                let resp = self.handle_req(&raw, mem);
+                write_chain_writable(mem, &chain, &resp).unwrap_or(0)
+            } else {
+                0
+            };
+            q.push_used(mem, head, written);
+            used = true;
+        }
+        used
+    }
+
+    fn set_virtio_mem_requested(&mut self, bytes: u64) -> bool {
+        let aligned = (bytes / self.block_size) * self.block_size;
+        let clamped = aligned.min(self.usable_region_size);
+        if clamped != self.requested_size {
+            self.requested_size = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn virtio_mem_state(&self) -> Option<(u64, u64, u64, Vec<u8>)> {
+        Some((
+            self.plugged_size,
+            self.requested_size,
+            self.region_size,
+            self.block_bitmap_bytes(),
+        ))
+    }
+
+    fn restore_virtio_mem(&mut self, requested: u64, bitmap: &[u8], mem: &CoreVmmMemory) {
+        self.requested_size = requested.min(self.usable_region_size);
+        self.plugged_size = 0;
+        for i in 0..self.bitmap.len() {
+            let set = bitmap
+                .get(i / 8)
+                .is_some_and(|&byte| (byte >> (i % 8)) & 1 != 0);
+            self.bitmap[i] = set;
+            if set {
+                let gpa = self.addr + (i as u64) * self.block_size;
+                let _ = mem.plug_hotplug_range(gpa, self.block_size as usize);
+                self.plugged_size = self.plugged_size.saturating_add(self.block_size);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// virtio-balloon (`device_id = 5`, VirtIO 1.2 §5.5)
+// ============================================================================
+
+/// Pure-Rust VirtIO 1.2 `virtio-balloon` device reclaiming guest-reported `4 KiB` PFNs (`M22-3`).
+#[derive(Default)]
+pub struct VirtioBalloonDevice {
+    num_pages: u32,
+    actual: u32,
+}
+
+impl VirtioDeviceBackend for VirtioBalloonDevice {
+    fn device_id(&self) -> u32 {
+        5
+    }
+
+    fn device_features(&self) -> u64 {
+        0
+    }
+
+    fn queue_count(&self) -> usize {
+        2 // 0 = inflate, 1 = deflate
+    }
+
+    fn read_config(&self, off: u64, out: &mut [u8]) {
+        let mut cfg = [0u8; 8];
+        cfg[0..4].copy_from_slice(&self.num_pages.to_le_bytes());
+        cfg[4..8].copy_from_slice(&self.actual.to_le_bytes());
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
+        }
+    }
+
+    fn write_config(&mut self, off: u64, data: &[u8]) {
+        if off == 4 && data.len() >= 4 {
+            self.actual = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        }
+    }
+
+    fn handle_queue_notify(
+        &mut self,
+        queue_idx: usize,
+        queues: &mut [VirtQueue],
+        mem: &CoreVmmMemory,
+    ) -> bool {
+        let Some(q) = queues.get_mut(queue_idx) else {
+            return false;
+        };
+        let mut used = false;
+        while let Some((head, chain)) = q.pop_chain(mem) {
+            if queue_idx == 0 {
+                if let Ok(raw) = read_chain_readable(mem, &chain) {
+                    for &chunk in raw.as_chunks::<4>().0 {
+                        let pfn = u32::from_le_bytes(chunk);
+                        let gpa = mem.ram_base_gpa() + (u64::from(pfn) << 12);
+                        mem.reclaim_guest_page(gpa);
+                    }
+                    self.actual = self.actual.saturating_add((raw.len() / 4) as u32);
+                }
+            } else if let Ok(raw) = read_chain_readable(mem, &chain) {
+                self.actual = self.actual.saturating_sub((raw.len() / 4) as u32);
+            }
+            q.push_used(mem, head, 0);
+            used = true;
+        }
+        used
+    }
+
+    fn set_balloon_pages(&mut self, num_pages: u32) -> bool {
+        if num_pages != self.num_pages {
+            self.num_pages = num_pages;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn balloon_pages(&self) -> Option<u32> {
+        Some(self.num_pages)
     }
 }
 
@@ -2052,5 +2403,53 @@ mod tests {
         assert_eq!(i32::from_le_bytes(resp[4..8].try_into().unwrap()), 0);
         let actual = fs::symlink_metadata(&file).unwrap().mode() & 0o777;
         assert_eq!(actual, 0o755);
+    }
+
+    #[test]
+    fn virtio_mem_plug_unplug_state_and_restore_roundtrip() {
+        let base_len = 256 * 1024;
+        let hp_len = 8 * 1024 * 1024;
+        let mem = CoreVmmMemory::new_mock_with_hotplug(base_len, hp_len);
+        let mut dev = VirtioMemDevice::new(mem.hotplug_base_gpa(), hp_len as u64, 2 * 1024 * 1024);
+        assert!(dev.set_virtio_mem_requested(4 * 1024 * 1024));
+        assert!(!dev.set_virtio_mem_requested(4 * 1024 * 1024));
+
+        // PLUG 2 blocks (4 MiB)
+        let mut req = [0u8; 24];
+        req[0..2].copy_from_slice(&VIRTIO_MEM_REQ_PLUG.to_le_bytes());
+        req[8..16].copy_from_slice(&mem.hotplug_base_gpa().to_le_bytes());
+        req[16..18].copy_from_slice(&2u16.to_le_bytes());
+        let resp = dev.handle_req(&req, &mem);
+        assert_eq!(u16::from_le_bytes([resp[0], resp[1]]), VIRTIO_MEM_RESP_ACK);
+        assert_eq!(dev.plugged_size, 4 * 1024 * 1024);
+
+        // STATE across 4 blocks -> MIXED
+        req[0..2].copy_from_slice(&VIRTIO_MEM_REQ_STATE.to_le_bytes());
+        req[16..18].copy_from_slice(&4u16.to_le_bytes());
+        let st_resp = dev.handle_req(&req, &mem);
+        assert_eq!(u16::from_le_bytes([st_resp[8], st_resp[9]]), VIRTIO_MEM_STATE_MIXED);
+
+        let (plugged, requested, _region, bitmap) = dev.virtio_mem_state().unwrap();
+        let mut restored = VirtioMemDevice::new(mem.hotplug_base_gpa(), hp_len as u64, 2 * 1024 * 1024);
+        restored.restore_virtio_mem(requested, &bitmap, &mem);
+        assert_eq!(restored.plugged_size, plugged);
+        assert_eq!(restored.requested_size, requested);
+
+        // UNPLUG 2 blocks
+        req[0..2].copy_from_slice(&VIRTIO_MEM_REQ_UNPLUG.to_le_bytes());
+        req[16..18].copy_from_slice(&2u16.to_le_bytes());
+        let up_resp = restored.handle_req(&req, &mem);
+        assert_eq!(u16::from_le_bytes([up_resp[0], up_resp[1]]), VIRTIO_MEM_RESP_ACK);
+        assert_eq!(restored.plugged_size, 0);
+    }
+
+    #[test]
+    fn virtio_balloon_config_and_target_update() {
+        let mut b = VirtioBalloonDevice::default();
+        assert!(b.set_balloon_pages(512));
+        assert_eq!(b.balloon_pages(), Some(512));
+        let mut cfg = [0u8; 8];
+        b.read_config(0, &mut cfg);
+        assert_eq!(u32::from_le_bytes([cfg[0], cfg[1], cfg[2], cfg[3]]), 512);
     }
 }
