@@ -60,7 +60,7 @@ A distributed ("many-to-one") hypervisor creates the illusion that a single gues
 | **Historic Ethernet / ATM page-fault DSM** | `~500–2,800 µs` (`500 µs` RTT and `2,792 µs` remote 4 KB fault on 100 Mbps ATM) [11] | ≈4,000–25,000× | Severe contention and communication overhead (`>80%` kernel socket/signal time) [11], [12] |
 | **Cross-country / Internet WAN** | `21–341 ms` (`21 ms` CA–OR, `~50 ms` US-wide, `86 ms` CA–VA, `341 ms` Ireland–Singapore) [1], [2] | **≈200,000–3,000,000×** | **Functionally broken** |
 
-Two regimes are clear: **"usably slower" (≈2×–7×)** and **"functionally broken" (10,000×+)**, with a graded band between them (RDMA racks at roughly `20×`–`769×`, and Ethernet/ATM DSM from about `4,000×`) that is viable only for tightly coupled trusted racks and shows severe contention:
+Two regimes are clear: **"usably slower" (≈2×–7×)** and **"functionally broken" (10,000×+)**, with a graded band between them (same-datacenter RDMA at ≈21–39× wire and ≈350× via OS swap, which is viable only for tightly coupled trusted racks, and Ethernet/ATM DSM at ≈4,000–25,000×, which shows severe contention):
 
 1. **The fault-rate wall and shared-kernel collapse:**
    - At a `20–50 ms` WAN round-trip [1], [2], a thread stalling on sequential remote page faults caps at **≈20–50 faults/s**. Even locally, Linux's software page-fault and legacy swap-trap pipeline adds `24–34 µs` (`24–30 µs` page-fault pipeline [4]; `34 µs` swap path [5])—`~100×` slower than CXL hardware [4].
