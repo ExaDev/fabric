@@ -56,6 +56,8 @@ use crate::workspace::WorkspaceBundleManifest;
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
 const CORE_VMM_SHADOW_T_MAX_MS: u64 = 800;
+/// Age at which a non-shadow core.vmm migration staging entry is reaped.
+const CORE_VMM_STAGING_STALE_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, Encode, Decode)]
 #[cbor(map)]
@@ -779,7 +781,12 @@ impl FabricDaemon {
     }
 
     pub(crate) async fn reap_stale_core_vmm_staging(&self) {
-        let now_ms = BootTime::now().as_millis();
+        self.reap_stale_core_vmm_staging_at(BootTime::now().as_millis()).await;
+    }
+
+    /// Reaps staging entries as of `now_ms` on the boot clock: shadow entries with no active shadow
+    /// session, and non-shadow entries at least [`CORE_VMM_STAGING_STALE_MS`] old.
+    pub(crate) async fn reap_stale_core_vmm_staging_at(&self, now_ms: u64) {
         let active_shadow_mig_ids: std::collections::BTreeSet<String> = self
             .shadow_sessions
             .lock()
@@ -796,7 +803,7 @@ impl FabricDaemon {
                     if cst.for_shadow {
                         !active_shadow_mig_ids.contains(*mig_id)
                     } else {
-                        now_ms.saturating_sub(cst.created_at_boot_ms) >= 120_000
+                        now_ms.saturating_sub(cst.created_at_boot_ms) >= CORE_VMM_STAGING_STALE_MS
                     }
                 })
                 .map(|(k, _)| k.clone())
@@ -3072,7 +3079,7 @@ mod tests {
         };
 
         let orphan_shadow = make_staging("aaaa1111", "mig-orphan-shadow", true, now_ms);
-        let stale_mig = make_staging("bbbb2222", "mig-stale-nonshadow", false, now_ms.saturating_sub(130_000));
+        let stale_mig = make_staging("bbbb2222", "mig-stale-nonshadow", false, now_ms);
         let active_shadow = make_staging("cccc3333", "mig-active-shadow", true, now_ms);
         {
             let mut map = daemon.core_vmm_mig_staging.lock().await;
@@ -3113,7 +3120,8 @@ mod tests {
             },
         );
 
-        daemon.reap_stale_core_vmm_staging().await;
+        // Evaluated at a later boot-clock instant so the result does not depend on host uptime.
+        daemon.reap_stale_core_vmm_staging_at(now_ms + CORE_VMM_STAGING_STALE_MS + 10_000).await;
         assert!(!dir.path().join("core-vmm/aaaa1111").exists());
         assert!(!dir.path().join("core-vmm/bbbb2222").exists());
         assert!(dir.path().join("core-vmm/cccc3333").exists());
