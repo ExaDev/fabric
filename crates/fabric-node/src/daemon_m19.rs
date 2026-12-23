@@ -875,7 +875,10 @@ impl FabricDaemon {
 }
 
 fn bwrap_usable() -> bool {
-    if !cfg!(target_os = "linux") || !Path::new("/usr/bin/bwrap").is_file() {
+    if !cfg!(target_os = "linux")
+        || !Path::new("/usr/bin/bwrap").is_file()
+        || !Path::new("/workspace").is_dir()
+    {
         return false;
     }
     static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -988,11 +991,11 @@ impl FabricDaemon {
             port,
             &self.advertise_addr,
         );
-        let mut seen: std::collections::BTreeSet<String> =
-            found.iter().map(|u| u.addr.clone()).collect();
 
         #[cfg(unix)]
         {
+            let mut seen: std::collections::BTreeSet<String> =
+                found.iter().map(|u| u.addr.clone()).collect();
             let disc = linkd_fabric::LinkdUnderlayDiscovery::new();
             if let Ok((paths, _routes)) = disc
                 .probe_local_underlays_and_routes(self.identity.host_id, &self.identity.node_name)
