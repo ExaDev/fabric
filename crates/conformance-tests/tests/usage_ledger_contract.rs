@@ -4,13 +4,14 @@ use conformance_tests::{InMemoryUsageLedger, LedgerParty};
 use ed25519_dalek::SigningKey;
 use fabric_ledger::FabricLedger;
 use fabric_schema::clock::BootTime;
-use fabric_schema::cose::{ResourceUsage, TierPerfWeight, UsageReceipt};
+use fabric_schema::cose::{ResourceUsage, StorageSettlementReceipt, TierPerfWeight, UsageReceipt};
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::UsageLedger;
 
 const UNITS: u64 = 40;
+const BYTE_HOURS: u64 = 70;
 
 fn principal(name: &str) -> PrincipalId {
     PrincipalId(name.into())
@@ -48,6 +49,20 @@ fn receipt(provider: HostId, workload: u8, provider_owner: Option<&str>, chain: 
 async fn admit(ledger: &dyn UsageLedger, receipt: &UsageReceipt, consumer: HostId) -> bool {
     let envelope = ledger.counter_sign_receipt(receipt, consumer).await.unwrap();
     ledger.record_window_receipt(envelope).await.is_ok()
+}
+
+/// Settles `BYTE_HOURS` of storage `storer` holds for `data_host`, reporting whether the ledger admitted it.
+async fn settle(ledger: &dyn UsageLedger, storer: HostId, data_host: HostId, id: u8) -> bool {
+    ledger
+        .settle_storage_byte_hours(StorageSettlementReceipt {
+            settlement_id: [id; 16],
+            storer_host_id: storer,
+            owner_host_id: data_host,
+            byte_hours: BYTE_HOURS,
+            pos_challenge_epoch: 1,
+        })
+        .await
+        .is_ok()
 }
 
 async fn assert_contract(ledger: &dyn UsageLedger, parties: &[LedgerParty; 4]) {
@@ -100,6 +115,19 @@ async fn assert_contract(ledger: &dyn UsageLedger, parties: &[LedgerParty; 4]) {
 
     // An owner the ledger knows to be someone else is refused.
     assert!(!admit(ledger, &receipt(provider, 7, Some("org-c"), &["org-b"]), consumer).await);
+
+    // Storage settlement mints credit by the same rule as a usage receipt: only between two known, different owners.
+    let byte_hours = i64::try_from(BYTE_HOURS).unwrap();
+    assert!(settle(ledger, consumer, sibling, 1).await);
+    assert_eq!(ledger.query_balance(consumer, sibling).await.unwrap(), byte_hours, "different owners");
+    assert_eq!(ledger.query_balance(sibling, consumer).await.unwrap(), -byte_hours);
+    assert!(settle(ledger, provider, sibling, 2).await, "same owner is admitted");
+    assert_eq!(ledger.query_balance(provider, sibling).await.unwrap(), 0, "same owner");
+    assert!(settle(ledger, unowned, sibling, 3).await, "unknown storer owner is admitted");
+    assert_eq!(ledger.query_balance(unowned, sibling).await.unwrap(), 0, "unknown storer owner");
+    assert!(settle(ledger, sibling, unowned, 4).await, "unknown data owner is admitted");
+    assert_eq!(ledger.query_balance(sibling, unowned).await.unwrap(), 0, "unknown data owner");
+    assert!(!settle(ledger, provider, provider, 5).await, "a host cannot store for itself");
 }
 
 fn parties() -> [LedgerParty; 4] {

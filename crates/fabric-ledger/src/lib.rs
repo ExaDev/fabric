@@ -5,7 +5,7 @@
 //! - Credit minted only when `provider_owner_principal != consumer_root_owner_principal` and both are known
 //! - Proxy wall-clock & TEE `SecureTSC`/`PMC` upper-bound validation
 //! - Bilateral `max_bilateral_credit` + `K * max_debit` anti-wash-trading caps & `BalanceCheckpoint`
-//! - `StorageSettlementReceipt` settlement, `reciprocity_boost`, `requeue_waive`, & `fabric drain --borrow`
+//! - `StorageSettlementReceipt` settlement (credit follows the same owner rule as `UsageReceipt`), `reciprocity_boost`, `requeue_waive`, & `fabric drain --borrow`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -454,11 +454,16 @@ impl UsageLedger for FabricLedger {
                 "self-storage settlement denied (storer == owner)".into(),
             ));
         }
-        let units = i64::try_from(settlement.byte_hours).unwrap_or(i64::MAX);
         let mut guard = self
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
+        // The receipt names hosts, so the owners are the ones this ledger recorded, as for a `UsageReceipt`.
+        let units = i64::try_from(settlement.mintable_units(
+            guard.owner_principals.get(&settlement.storer_host_id),
+            guard.owner_principals.get(&settlement.owner_host_id),
+        ))
+        .map_err(|_| FabricError::Denied("settlement units exceed the ledger range".into()))?;
         if guard.seen_settlements.contains(&settlement.settlement_id) {
             return Err(FabricError::AlreadyExists(
                 "duplicate StorageSettlementReceipt".into(),
@@ -472,28 +477,32 @@ impl UsageLedger for FabricLedger {
                 settlement.pos_challenge_epoch
             )));
         }
-        enforce_caps_locked(
-            &guard,
-            &self.policy,
-            settlement.storer_host_id,
-            settlement.owner_host_id,
-            units,
-        )?;
+        if units > 0 {
+            enforce_caps_locked(
+                &guard,
+                &self.policy,
+                settlement.storer_host_id,
+                settlement.owner_host_id,
+                units,
+            )?;
+        }
         guard
             .last_pos_epoch
             .insert(pair, settlement.pos_challenge_epoch);
         guard.seen_settlements.insert(settlement.settlement_id);
 
-        let sb = guard
-            .bilateral_balances
-            .entry((settlement.storer_host_id, settlement.owner_host_id))
-            .or_insert(0);
-        *sb = sb.saturating_add(units);
-        let ob = guard
-            .bilateral_balances
-            .entry((settlement.owner_host_id, settlement.storer_host_id))
-            .or_insert(0);
-        *ob = ob.saturating_sub(units);
+        if units > 0 {
+            let sb = guard
+                .bilateral_balances
+                .entry((settlement.storer_host_id, settlement.owner_host_id))
+                .or_insert(0);
+            *sb = sb.saturating_add(units);
+            let ob = guard
+                .bilateral_balances
+                .entry((settlement.owner_host_id, settlement.storer_host_id))
+                .or_insert(0);
+            *ob = ob.saturating_sub(units);
+        }
 
         let raw_cbor = minicbor::to_vec(&settlement)
             .map_err(|e| FabricError::InvalidState(format!("encode settlement: {e}")))?;

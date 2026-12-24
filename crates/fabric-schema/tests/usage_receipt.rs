@@ -2,7 +2,7 @@
 
 use fabric_schema::SchemaError;
 use fabric_schema::clock::BootTime;
-use fabric_schema::cose::{ResourceUsage, TierPerfWeight, UsageReceipt};
+use fabric_schema::cose::{mints_credit, ResourceUsage, StorageSettlementReceipt, TierPerfWeight, UsageReceipt};
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::RuntimeId;
@@ -65,6 +65,32 @@ fn only_two_known_different_owners_mint_credit() {
     assert_eq!(r.mintable_units(None, Some(&b)), Ok(0));
     assert_eq!(r.mintable_units(Some(&a), None), Ok(0));
     assert_eq!(r.mintable_units(None, None), Ok(0));
+}
+
+/// Usage receipts and storage settlements share one rule, so neither can mint credit the other refuses.
+#[test]
+fn a_storage_settlement_mints_credit_by_the_rule_of_a_usage_receipt() {
+    let (a, b) = (PrincipalId("org-a".into()), PrincipalId("org-b".into()));
+    let settlement = StorageSettlementReceipt {
+        settlement_id: [1; 16],
+        storer_host_id: HostId([1; 32]),
+        owner_host_id: HostId([2; 32]),
+        byte_hours: 70,
+        pos_challenge_epoch: 1,
+    };
+    let r = receipt();
+    for (storer, data_owner) in [
+        (Some(&a), Some(&b)),
+        (Some(&a), Some(&a)),
+        (None, Some(&b)),
+        (Some(&a), None),
+        (None, None),
+    ] {
+        let mints = mints_credit(storer, data_owner);
+        assert_eq!(settlement.mintable_units(storer, data_owner), if mints { 70 } else { 0 });
+        assert_eq!(r.mintable_units(storer, data_owner).map(|units| units > 0), Ok(mints));
+    }
+    assert!(mints_credit(Some(&a), Some(&b)));
 }
 
 #[test]
