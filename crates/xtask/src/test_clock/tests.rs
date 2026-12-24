@@ -27,6 +27,12 @@ fn a_bound_on_a_latency_field_named_by_a_string_fails() {
 }
 
 #[test]
+fn an_assertion_is_reported_once_however_many_words_name_time() {
+    let source = "fn t(wake_elapsed_ms: u64) { assert!(wake_elapsed_ms < 100, \"wake took {wake_elapsed_ms}ms\"); }";
+    flagged(&check_source("t.rs", true, source), "wake_elapsed_ms");
+}
+
+#[test]
 fn a_bound_across_several_lines_fails() {
     let source = "fn t(t0: Instant) {\n    assert!(\n        t0.elapsed()\n            < Duration::from_secs(5),\n        \"slow\"\n    );\n}";
     let errors = check_source("t.rs", true, source);
