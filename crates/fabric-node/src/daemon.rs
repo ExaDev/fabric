@@ -512,9 +512,9 @@ pub enum DaemonControlReq {
     /// With `owner` and the key of the daemon's own host, only the owner is recorded: a host is not its own peer. Answered with `EnrolledPeers`, or `Error` when the host has another owner; the peer is then not enrolled either.
     #[n(30)]
     EnrollPeer {
-        #[n(0)]
-        host_id_hex: String,
         #[n(1)]
+        host_id_hex: String,
+        #[n(0)]
         owner: Option<PrincipalId>,
     },
     /// Revoke an enrolled peer host Ed25519 public key and evict active peer state. The owner of the host stays recorded.
