@@ -11,6 +11,8 @@ pub mod devtrap;
 #[cfg(unix)]
 pub mod ebpf;
 #[cfg(unix)]
+mod own_state;
+#[cfg(unix)]
 pub mod pid1;
 #[cfg(unix)]
 pub mod remexec_ctl;

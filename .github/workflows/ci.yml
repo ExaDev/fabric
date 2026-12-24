@@ -64,7 +64,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
-        run: cargo test --locked -p fabric-guest-init --test process_state -- --ignored
+        run: cargo test --locked -p fabric-guest-init --test process_state --test offload_state -- --ignored
 
   check-os:
     strategy:
