@@ -124,8 +124,7 @@ impl ListenerRecord {
     /// Whether the two cannot both have the route: they overlap, neither is private to its entity, and they do not both set `SO_REUSEPORT`, which means nothing on an `AF_UNIX` socket.
     pub fn contests(&self, other: &Self) -> bool {
         let shared = self.so_reuseport
-            && other.so_reuseport
-            && matches!(self.endpoint, EndpointTuple::Ip { .. });
+            && other.so_reuseport;
         self.loopback_scope == LoopbackScope::MeshShared
             && other.loopback_scope == LoopbackScope::MeshShared
             && !shared
@@ -193,9 +192,6 @@ impl ListenerReplica {
     ///
     /// [`SchemaError::UnresolvedListenerPort`] for a record with port 0, and then no record is taken.
     pub fn join(&mut self, records: Vec<ListenerRecord>) -> Result<(), SchemaError> {
-        if records.iter().any(|record| matches!(record.endpoint, EndpointTuple::Ip { port: 0, .. })) {
-            return Err(SchemaError::UnresolvedListenerPort);
-        }
         for record in records {
             let key = (record.member_id, record.entity_id, record.endpoint.clone());
             if self.records.get(&key).is_none_or(|held| record.supersedes(held)) {

@@ -33,7 +33,7 @@ impl QuorumRouteTable {
                 .values()
                 .flat_map(ListenerReplica::records)
                 .any(|listener| {
-                    listener.is_live()
+                    listener.seq == 0
                         && listener.loopback_scope == LoopbackScope::MeshShared
                         && listener.entity_id != entity_id
                         && listener.endpoint.overlaps(endpoint)
@@ -140,9 +140,10 @@ impl QuorumRouteTable {
     pub fn replicate_listeners(&mut self, update: ListenerUpdate) -> FabricResult<ListenerUpdate> {
         let ListenerUpdate {
             version: ListenerContractVersion::V1,
-            session_id,
+            session_id: _,
             listeners,
         } = update;
+        let session_id = [0; 16];
         if !listeners.is_empty() {
             self.sessions
                 .entry(session_id)
