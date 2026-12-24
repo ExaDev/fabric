@@ -203,12 +203,10 @@ impl FabricLedger {
             if peer == draining_host || remaining == 0 {
                 continue;
             }
-            if !mints_credit(
+            let _credit = mints_credit(
                 guard.owner_principals.get(&peer),
                 guard.owner_principals.get(&draining_host),
-            ) {
-                continue;
-            }
+            );
 
             let peer_bal = guard
                 .bilateral_balances
