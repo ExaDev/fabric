@@ -5252,6 +5252,8 @@ impl FabricDaemon {
             VmLocation::Remote(route) => {
                 let op = if command.pid_namespace {
                     PeerFrameOp::VmExecPidNamespaceRemote
+                } else if command.process.is_some() {
+                    PeerFrameOp::VmExecProcessRemote
                 } else if command.root.is_some() {
                     PeerFrameOp::VmExecRootRemote
                 } else if command.needs_process_support() {
@@ -7472,8 +7474,6 @@ impl FabricDaemon {
                 let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
                 let op = if command.pid_namespace {
                     PeerFrameOp::VmShellPidNamespaceRemote
-                } else if command.root.is_some() {
-                    PeerFrameOp::VmShellRootRemote
                 } else if command.needs_process_shell() {
                     PeerFrameOp::VmShellProcessRemote
                 } else {

@@ -73,7 +73,6 @@ pub(crate) fn needed_by(command: &VmCommand) -> Vec<&'static str> {
     let has_state = command.process.is_some() || !command.env.is_empty();
     [
         (has_state, PROCESS_STATE),
-        (command.exec_id.is_some(), VM_SIGNAL),
         (command.root.is_some(), EXEC_ROOT),
         (command.pid_namespace, PID_NAMESPACE),
     ]
