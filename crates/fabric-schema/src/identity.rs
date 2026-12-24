@@ -47,6 +47,13 @@ pub struct EntityId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 #[cbor(transparent)]
 pub struct MemberId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 
+/// Owner principal (`User`, `Team`, `Dept` or `Org`) that contributes hosts, is charged for usage, and holds credit.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+#[cbor(transparent)]
+pub struct PrincipalId(pub String);
+
 /// Domain-separated entity identifier derivation:
 /// `entity_id = BLAKE3("fabric/entity_id" || u32_le(len(hw_pubkey)) || hw_pubkey || local_session_id)`.
 pub fn derive_entity_id(hw_pubkey: &[u8], local_session_id: &[u8]) -> Result<EntityId, SchemaError> {

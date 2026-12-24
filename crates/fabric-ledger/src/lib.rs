@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Tier A Mutual-Credit Ledger (`FabricLedger`) implementing [`UsageLedger`]:
 //! - Single-store append-only `COSE_Sign`/`COSE_Sign1` hash-chained `minicbor` `LedgerLogRecord` WAL
-//! - Anti-self-dealing (`provider_owner_principal != consumer_root_owner_principal`)
+//! - `UsageReceipt` hash chains per `(provider_host_id, workload_id)`, admitted only with both signatures
+//! - Credit minted only when `provider_owner_principal != consumer_root_owner_principal` and both are known
 //! - Proxy wall-clock & TEE `SecureTSC`/`PMC` upper-bound validation
 //! - Bilateral `max_bilateral_credit` + `K * max_debit` anti-wash-trading caps & `BalanceCheckpoint`
 //! - `StorageSettlementReceipt` settlement, `reciprocity_boost`, `requeue_waive`, & `fabric drain --borrow`
@@ -13,14 +14,13 @@ use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
-    BalanceCheckpoint, CoseSignEnvelope, LedgerLogRecord, StorageSettlementReceipt, UsageReceipt,
+    BalanceCheckpoint, CoseSignEnvelope, LedgerLogRecord, ResourceUsage, StorageSettlementReceipt,
+    USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt,
 };
-use fabric_schema::identity::HostId;
+use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, UsageLedger};
 use serde::{Deserialize, Serialize};
-
-pub const USAGE_RECEIPT_AAD: &[u8] = b"fabric/ledger/usage-receipt/v1";
 
 /// Quantitative bounds enforced on every metered window receipt and bilateral balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,12 +73,19 @@ pub struct BorrowDrainPlan {
     pub allocations: Vec<BorrowAllocation>,
 }
 
+/// Newest admitted receipt of one `(provider_host_id, workload_id)` chain.
+#[derive(Debug, Clone, Copy)]
+struct ChainHead {
+    seq: u64,
+    hash: Digest32,
+}
+
 #[derive(Debug, Default)]
 struct LedgerState {
     trusted_verifiers: BTreeMap<HostId, VerifyingKey>,
     signing_keys: BTreeMap<HostId, SigningKey>,
-    owner_principals: BTreeMap<HostId, String>,
-    seen_receipts: BTreeSet<[u8; 16]>,
+    owner_principals: BTreeMap<HostId, PrincipalId>,
+    receipt_chains: BTreeMap<(HostId, [u8; 16]), ChainHead>,
     seen_settlements: BTreeSet<[u8; 16]>,
     /// Oriented bilateral net credit: `balances[(a, b)]` > 0 means `a` has net credit owed by `b`.
     bilateral_balances: BTreeMap<(HostId, HostId), i64>,
@@ -124,12 +131,15 @@ impl FabricLedger {
         Ok(())
     }
 
+    /// Record which principal owns `host_id`. The ledger mints credit only from owners established here, never from a receipt's own claim.
     pub fn set_owner_principal(&self, host_id: HostId, principal: impl Into<String>) -> FabricResult<()> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
-        guard.owner_principals.insert(host_id, principal.into());
+        guard
+            .owner_principals
+            .insert(host_id, PrincipalId(principal.into()));
         Ok(())
     }
 
@@ -285,99 +295,81 @@ impl FabricLedger {
 
 #[async_trait]
 impl UsageLedger for FabricLedger {
-    async fn record_window_receipt(&self, receipt: UsageReceipt) -> FabricResult<()> {
-        receipt.validate_invariants()?;
-
-        if receipt.wall_clock_ms > self.policy.t_receipt_max_ms {
-            return Err(FabricError::Denied(format!(
-                "receipt wall_clock_ms {} exceeds T_receipt bound {}",
-                receipt.wall_clock_ms, self.policy.t_receipt_max_ms
-            )));
-        }
-        let max_cpu_ms = receipt
-            .wall_clock_ms
-            .saturating_mul(u64::from(self.policy.max_vcpus_per_host));
-        if receipt.cpu_core_ms > max_cpu_ms {
-            return Err(FabricError::Denied(format!(
-                "inflated cpu_core_ms {} exceeds wall_clock_ms * max_vcpus ({max_cpu_ms})",
-                receipt.cpu_core_ms
-            )));
-        }
-        if let Some(pmc_cycles) = receipt.pmc_cycles {
-            // `<= ceil(wall_clock_ms / 1000 * max_cpu_freq_hz) * max_vcpus`
-            let budget = ((u128::from(receipt.wall_clock_ms)
-                .saturating_mul(u128::from(self.policy.max_cpu_freq_hz)))
-            .saturating_add(999)
-                / 1_000)
-                .saturating_mul(u128::from(self.policy.max_vcpus_per_host));
-            if u128::from(pmc_cycles) > budget {
-                return Err(FabricError::Denied(format!(
-                    "TEE PMC cycles {pmc_cycles} exceeds physical ceiling {budget}"
-                )));
-            }
-        }
-
-        let units = compute_receipt_units(&receipt);
+    async fn record_window_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
 
-        if guard.seen_receipts.contains(&receipt.receipt_id) {
-            return Err(FabricError::AlreadyExists(
-                "duplicate UsageReceipt receipt_id".into(),
-            ));
-        }
-
-        if let (Some(p_owner), Some(c_owner)) = (
-            guard.owner_principals.get(&receipt.provider_host_id),
-            guard.owner_principals.get(&receipt.consumer_host_id),
-        ) {
-            if p_owner == c_owner {
+        // Signatures first: nothing in the payload is trusted before them.
+        let signers = envelope.verify_ed25519_all(&guard.trusted_verifiers, &[], USAGE_RECEIPT_AAD)?;
+        let receipt: UsageReceipt = minicbor::decode(&envelope.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode UsageReceipt: {e}")))?;
+        let provider = receipt.provider_host_id;
+        let consumer = match signers.as_slice() {
+            [a, b] if *a == provider && *b != provider => *b,
+            [a, b] if *b == provider && *a != provider => *a,
+            _ => {
                 return Err(FabricError::Denied(
-                    "provider_owner_principal == consumer_root_owner_principal anti-self-dealing violation"
+                    "UsageReceipt needs exactly the provider's signature and one counter-signature"
                         .into(),
                 ));
             }
+        };
+        receipt.validate_invariants()?;
+        enforce_physical_bounds(&self.policy, &receipt)?;
+
+        let receipt_hash = receipt.chain_hash()?;
+        let chain = (provider, receipt.workload_id);
+        extend_chain(guard.receipt_chains.get(&chain), &receipt, receipt_hash)?;
+
+        let provider_owner = established_owner(
+            guard.owner_principals.get(&provider),
+            receipt.provider_owner_principal.as_ref(),
+        )?;
+        let consumer_owner = established_owner(
+            guard.owner_principals.get(&consumer),
+            receipt.consumer_root_owner_principal(),
+        )?;
+        let units = i64::try_from(receipt.mintable_units(provider_owner, consumer_owner)?)
+            .map_err(|_| FabricError::Denied("receipt units exceed the ledger range".into()))?;
+        if units > 0 {
+            enforce_caps_locked(&guard, &self.policy, provider, consumer, units)?;
         }
+        let signed_envelope_cbor = minicbor::to_vec(&envelope)
+            .map_err(|e| FabricError::InvalidState(format!("encode UsageReceipt envelope: {e}")))?;
 
         if units > 0 {
-            enforce_caps_locked(
-                &guard,
-                &self.policy,
-                receipt.provider_host_id,
-                receipt.consumer_host_id,
-                units,
-            )?;
-            let pb = guard
-                .bilateral_balances
-                .entry((receipt.provider_host_id, receipt.consumer_host_id))
-                .or_insert(0);
+            let pb = guard.bilateral_balances.entry((provider, consumer)).or_insert(0);
             *pb = pb.saturating_add(units);
-            let cb = guard
-                .bilateral_balances
-                .entry((receipt.consumer_host_id, receipt.provider_host_id))
-                .or_insert(0);
+            let cb = guard.bilateral_balances.entry((consumer, provider)).or_insert(0);
             *cb = cb.saturating_sub(units);
         }
-
-        guard.seen_receipts.insert(receipt.receipt_id);
-        let raw_cbor = minicbor::to_vec(&receipt)
-            .map_err(|e| FabricError::InvalidState(format!("encode UsageReceipt: {e}")))?;
+        guard.receipt_chains.insert(
+            chain,
+            ChainHead {
+                seq: receipt.receipt_seq,
+                hash: receipt_hash,
+            },
+        );
         append_wal_and_audit(
             &mut guard,
             "usage_receipt",
-            receipt.provider_host_id,
-            receipt.consumer_host_id,
+            provider,
+            consumer,
             units,
             false,
             receipt.window_end_boot,
-            raw_cbor,
+            signed_envelope_cbor,
         );
         Ok(())
     }
 
-    async fn counter_sign_receipt(&self, receipt: &UsageReceipt) -> FabricResult<CoseSignEnvelope> {
+    async fn counter_sign_receipt(
+        &self,
+        receipt: &UsageReceipt,
+        counter_signer: HostId,
+    ) -> FabricResult<CoseSignEnvelope> {
         receipt.validate_invariants()?;
         let guard = self
             .state
@@ -389,16 +381,13 @@ impl UsageLedger for FabricLedger {
             .ok_or_else(|| FabricError::NotFound("provider signing key missing".into()))?;
         let c_sk = guard
             .signing_keys
-            .get(&receipt.consumer_host_id)
-            .ok_or_else(|| FabricError::NotFound("consumer signing key missing".into()))?;
+            .get(&counter_signer)
+            .ok_or_else(|| FabricError::NotFound("counter-signer signing key missing".into()))?;
         let payload = minicbor::to_vec(receipt)
             .map_err(|e| FabricError::InvalidState(format!("encode UsageReceipt: {e}")))?;
         let env = CoseSignEnvelope::sign_ed25519_multi(
-            &[
-                (receipt.provider_host_id, p_sk),
-                (receipt.consumer_host_id, c_sk),
-            ],
-            Some("application/fabric-usage-receipt+cbor"),
+            &[(receipt.provider_host_id, p_sk), (counter_signer, c_sk)],
+            Some(USAGE_RECEIPT_CONTENT_TYPE),
             payload,
             USAGE_RECEIPT_AAD,
         )?;
@@ -543,13 +532,72 @@ impl UsageLedger for FabricLedger {
     }
 }
 
-fn compute_receipt_units(r: &UsageReceipt) -> i64 {
-    let raw = (r.cpu_core_ms / 100)
-        .saturating_add(r.gpu_ms / 10)
-        .saturating_add(r.mem_kib_ms / (1024 * 1024))
-        .saturating_add(r.storage_kib_ms / (4 * 1024 * 1024))
-        .saturating_add(r.net_bytes / (1024 * 1024));
-    i64::try_from(raw).unwrap_or(i64::MAX)
+/// Refuse a window longer than `T_receipt`, or processor time and cycles beyond what the hardware can deliver in it.
+fn enforce_physical_bounds(policy: &LedgerPolicy, receipt: &UsageReceipt) -> FabricResult<()> {
+    let window_ms = receipt.window_ms();
+    if window_ms > policy.t_receipt_max_ms {
+        return Err(FabricError::Denied(format!(
+            "receipt window {window_ms} ms exceeds T_receipt bound {}",
+            policy.t_receipt_max_ms
+        )));
+    }
+    let max_cpu_ms = u128::from(window_ms) * u128::from(policy.max_vcpus_per_host);
+    let cpu_core_ms = receipt.raw_quantity(ResourceUsage::CPU_CORE_MS);
+    if u128::from(cpu_core_ms) > max_cpu_ms {
+        return Err(FabricError::Denied(format!(
+            "inflated cpu_core_ms {cpu_core_ms} exceeds window * max_vcpus ({max_cpu_ms})"
+        )));
+    }
+    let max_cycles = (u128::from(window_ms) * u128::from(policy.max_cpu_freq_hz)).div_ceil(1_000)
+        * u128::from(policy.max_vcpus_per_host);
+    let pmc_cycles = receipt.raw_quantity(ResourceUsage::PMC_CYCLES);
+    if u128::from(pmc_cycles) > max_cycles {
+        return Err(FabricError::Denied(format!(
+            "TEE PMC cycles {pmc_cycles} exceeds physical ceiling {max_cycles}"
+        )));
+    }
+    Ok(())
+}
+
+/// Check that `receipt` is the direct successor of `head`, the newest receipt of its chain.
+fn extend_chain(
+    head: Option<&ChainHead>,
+    receipt: &UsageReceipt,
+    receipt_hash: Digest32,
+) -> FabricResult<()> {
+    let (last_seq, last_hash) =
+        head.map_or((0, UsageReceipt::CHAIN_START), |head| (head.seq, head.hash));
+    if receipt.receipt_seq == last_seq && receipt_hash == last_hash {
+        return Err(FabricError::AlreadyExists("UsageReceipt already recorded".into()));
+    }
+    if Some(receipt.receipt_seq) != last_seq.checked_add(1) {
+        return Err(FabricError::InvalidState(format!(
+            "receipt_seq {} does not follow {last_seq}",
+            receipt.receipt_seq
+        )));
+    }
+    if receipt.prev_receipt_hash != last_hash {
+        return Err(FabricError::Denied(format!(
+            "receipt_seq {} forks the chain: prev_receipt_hash is not the hash of receipt {last_seq}",
+            receipt.receipt_seq
+        )));
+    }
+    Ok(())
+}
+
+/// Owner of one side of a receipt: known only when this ledger recorded the owner and the receipt names the same one.
+fn established_owner<'a>(
+    recorded: Option<&'a PrincipalId>,
+    claimed: Option<&PrincipalId>,
+) -> FabricResult<Option<&'a PrincipalId>> {
+    match (recorded, claimed) {
+        (Some(recorded), Some(claimed)) if recorded != claimed => Err(FabricError::Denied(format!(
+            "receipt names owner '{}' for a host owned by '{}'",
+            claimed.0, recorded.0
+        ))),
+        (Some(recorded), Some(_)) => Ok(Some(recorded)),
+        _ => Ok(None),
+    }
 }
 
 fn aggregate_debit(state: &LedgerState, host: HostId) -> i64 {
@@ -641,99 +689,286 @@ fn append_wal_and_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabric_schema::clock::ClockSourceKind;
-    use fabric_schema::identity::EntityId;
+    use fabric_schema::cose::TierPerfWeight;
+    use fabric_schema::runtime::RuntimeId;
 
-    fn signer(seed: u8) -> (HostId, SigningKey) {
-        let sk = SigningKey::from_bytes(&[seed; 32]);
-        (HostId(sk.verifying_key().to_bytes()), sk)
+    const WORKLOAD: [u8; 16] = [7; 16];
+
+    struct Fixture {
+        ledger: FabricLedger,
+        alice: HostId,
+        bob: HostId,
+        carol: HostId,
+        keys: BTreeMap<HostId, SigningKey>,
     }
 
-    fn base_receipt(id: u8, provider: HostId, consumer: HostId) -> UsageReceipt {
+    /// Three signing hosts owned by three principals named after them.
+    fn fixture(policy: LedgerPolicy) -> Fixture {
+        let ledger = FabricLedger::new(policy);
+        let mut keys = BTreeMap::new();
+        let mut host = |seed: u8, owner: &str| {
+            let sk = SigningKey::from_bytes(&[seed; 32]);
+            let id = HostId(sk.verifying_key().to_bytes());
+            ledger.register_host_signer(id, sk.clone()).unwrap();
+            ledger.set_owner_principal(id, owner).unwrap();
+            keys.insert(id, sk);
+            id
+        };
+        let (alice, bob, carol) = (host(1, "alice"), host(2, "bob"), host(3, "carol"));
+        Fixture { ledger, alice, bob, carol, keys }
+    }
+
+    /// First receipt of `WORKLOAD`: `alice` provides 200 units to `bob` over one second.
+    fn receipt(provider: HostId) -> UsageReceipt {
         UsageReceipt {
-            receipt_id: [id; 16],
             provider_host_id: provider,
-            consumer_host_id: consumer,
-            owner_entity_id: EntityId([9; 32]),
-            clock_source: ClockSourceKind::TeeSecureTsc,
+            workload_id: WORKLOAD,
+            receipt_seq: UsageReceipt::FIRST_SEQ,
+            prev_receipt_hash: UsageReceipt::CHAIN_START,
             window_start_boot: BootTime::from_millis(1_000),
             window_end_boot: BootTime::from_millis(2_000),
-            wall_clock_ms: 1_000,
-            cpu_core_ms: 10_000,
-            mem_kib_ms: 0,
-            gpu_ms: 1_000,
-            storage_kib_ms: 0,
-            net_bytes: 0,
-            charging_chain: vec![provider, consumer],
-            pmc_cycles: Some(5_000_000_000),
+            runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).unwrap(),
+            artifact_root: Digest32([3; 32]),
+            oci_manifest_digest: None,
+            fabric_kernel_digest: None,
+            provider_owner_principal: Some(PrincipalId("alice".into())),
+            consumer_charging_chain: vec![PrincipalId("bob".into())],
+            pool_scope: None,
+            trace_id: None,
+            resource_vector: usage(200),
+        }
+    }
+
+    fn usage(cpu_core_ms: u64) -> Vec<ResourceUsage> {
+        vec![
+            ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, cpu_core_ms, TierPerfWeight::ONE)
+                .unwrap(),
+        ]
+    }
+
+    fn successor(prev: &UsageReceipt) -> UsageReceipt {
+        UsageReceipt {
+            receipt_seq: prev.receipt_seq + 1,
+            prev_receipt_hash: prev.chain_hash().unwrap(),
+            ..prev.clone()
+        }
+    }
+
+    impl Fixture {
+        async fn admit(&self, receipt: &UsageReceipt, consumer: HostId) -> FabricResult<()> {
+            let envelope = self.ledger.counter_sign_receipt(receipt, consumer).await?;
+            self.ledger.record_window_receipt(envelope).await
+        }
+
+        async fn credit(&self, provider: HostId, consumer: HostId) -> i64 {
+            self.ledger.query_balance(provider, consumer).await.unwrap()
+        }
+
+        fn sign(&self, receipt: &UsageReceipt, signers: &[HostId], aad: &[u8]) -> CoseSignEnvelope {
+            let signers: Vec<_> = signers.iter().map(|id| (*id, &self.keys[id])).collect();
+            CoseSignEnvelope::sign_ed25519_multi(
+                &signers,
+                Some(USAGE_RECEIPT_CONTENT_TYPE),
+                minicbor::to_vec(receipt).unwrap(),
+                aad,
+            )
+            .unwrap()
         }
     }
 
     #[tokio::test]
-    async fn ledger_enforces_tee_pmc_anti_wash_trading_and_borrow_drain() {
-        let ledger = FabricLedger::new(LedgerPolicy {
+    async fn chain_admits_only_the_direct_successor() {
+        let f = fixture(LedgerPolicy::default());
+        let first = receipt(f.alice);
+        f.admit(&first, f.bob).await.unwrap();
+        assert!(matches!(f.admit(&first, f.bob).await, Err(FabricError::AlreadyExists(_))));
+
+        let second = successor(&first);
+        let gap = successor(&second);
+        assert!(matches!(f.admit(&gap, f.bob).await, Err(FabricError::InvalidState(_))));
+        let wrong_prev = UsageReceipt { prev_receipt_hash: Digest32([9; 32]), ..second.clone() };
+        assert!(matches!(f.admit(&wrong_prev, f.bob).await, Err(FabricError::Denied(_))));
+        assert_eq!(f.credit(f.alice, f.bob).await, 200);
+
+        f.admit(&second, f.bob).await.unwrap();
+        let fork = UsageReceipt { resource_vector: usage(1), ..second };
+        assert!(matches!(f.admit(&fork, f.bob).await, Err(FabricError::InvalidState(_))));
+        assert_eq!(f.credit(f.alice, f.bob).await, 400);
+    }
+
+    #[tokio::test]
+    async fn chains_of_different_workloads_are_independent() {
+        let f = fixture(LedgerPolicy::default());
+        let first = receipt(f.alice);
+        f.admit(&first, f.bob).await.unwrap();
+        let other = UsageReceipt { workload_id: [8; 16], ..first };
+        f.admit(&other, f.bob).await.unwrap();
+        assert_eq!(f.credit(f.alice, f.bob).await, 400);
+    }
+
+    #[tokio::test]
+    async fn envelope_needs_the_provider_and_one_counter_signer() {
+        let f = fixture(LedgerPolicy::default());
+        let r = receipt(f.alice);
+        for signers in [
+            vec![f.alice],
+            vec![f.bob],
+            vec![f.alice, f.alice],
+            vec![f.bob, f.carol],
+            vec![f.alice, f.bob, f.carol],
+        ] {
+            let envelope = f.sign(&r, &signers, USAGE_RECEIPT_AAD);
+            assert!(f.ledger.record_window_receipt(envelope).await.is_err());
+        }
+
+        let mut tampered = f.sign(&r, &[f.alice, f.bob], USAGE_RECEIPT_AAD);
+        let inflated = UsageReceipt { resource_vector: usage(999), ..r.clone() };
+        tampered.payload = minicbor::to_vec(&inflated).unwrap();
+        assert!(f.ledger.record_window_receipt(tampered).await.is_err());
+        let other_domain = f.sign(&r, &[f.alice, f.bob], b"another domain");
+        assert!(f.ledger.record_window_receipt(other_domain).await.is_err());
+
+        assert_eq!(f.credit(f.alice, f.bob).await, 0);
+        assert!(f.ledger.audit_log().unwrap().is_empty());
+        let either_order = f.sign(&r, &[f.bob, f.alice], USAGE_RECEIPT_AAD);
+        f.ledger.record_window_receipt(either_order).await.unwrap();
+        assert_eq!(f.credit(f.alice, f.bob).await, 200);
+    }
+
+    #[tokio::test]
+    async fn same_owner_usage_is_recorded_without_credit() {
+        let f = fixture(LedgerPolicy::default());
+        f.ledger.set_owner_principal(f.bob, "alice").unwrap();
+        let r = UsageReceipt {
+            consumer_charging_chain: vec![PrincipalId("alice".into())],
+            ..receipt(f.alice)
+        };
+        f.admit(&r, f.bob).await.unwrap();
+        assert_eq!(f.credit(f.alice, f.bob).await, 0);
+        let audit = f.ledger.audit_log().unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!((audit[0].kind.as_str(), audit[0].units_delta), ("usage_receipt", 0));
+    }
+
+    #[tokio::test]
+    async fn unknown_owner_on_either_side_earns_no_credit() {
+        let f = fixture(LedgerPolicy::default());
+        let provider_unclaimed =
+            UsageReceipt { provider_owner_principal: None, ..receipt(f.alice) };
+        f.admit(&provider_unclaimed, f.bob).await.unwrap();
+        let consumer_unclaimed = UsageReceipt {
+            workload_id: [8; 16],
+            consumer_charging_chain: vec![],
+            ..receipt(f.alice)
+        };
+        f.admit(&consumer_unclaimed, f.bob).await.unwrap();
+
+        // `dave` signs but no owner was recorded for him, so his claim alone establishes nothing.
+        let dave_key = SigningKey::from_bytes(&[4; 32]);
+        let dave = HostId(dave_key.verifying_key().to_bytes());
+        f.ledger.register_host_signer(dave, dave_key).unwrap();
+        let to_dave = UsageReceipt {
+            workload_id: [9; 16],
+            consumer_charging_chain: vec![PrincipalId("dave".into())],
+            ..receipt(f.alice)
+        };
+        f.admit(&to_dave, dave).await.unwrap();
+        let by_dave = UsageReceipt {
+            provider_owner_principal: Some(PrincipalId("dave".into())),
+            ..receipt(dave)
+        };
+        f.admit(&by_dave, f.bob).await.unwrap();
+
+        for (a, b) in [(f.alice, f.bob), (f.alice, dave), (dave, f.bob)] {
+            assert_eq!(f.credit(a, b).await, 0);
+        }
+        assert_eq!(f.ledger.audit_log().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn receipt_naming_another_owner_is_refused() {
+        let f = fixture(LedgerPolicy::default());
+        let provider = UsageReceipt {
+            provider_owner_principal: Some(PrincipalId("carol".into())),
+            ..receipt(f.alice)
+        };
+        assert!(matches!(f.admit(&provider, f.bob).await, Err(FabricError::Denied(_))));
+        let consumer = UsageReceipt {
+            consumer_charging_chain: vec![PrincipalId("carol".into())],
+            ..receipt(f.alice)
+        };
+        assert!(matches!(f.admit(&consumer, f.bob).await, Err(FabricError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn physical_bounds_are_enforced_at_the_ceiling() {
+        let policy = LedgerPolicy {
+            max_cpu_freq_hz: 1_000_000,
+            max_vcpus_per_host: 2,
+            t_receipt_max_ms: 1_000,
+            ..LedgerPolicy::default()
+        };
+        let f = fixture(policy);
+        let pmc = |cycles| {
+            vec![
+                ResourceUsage::weighted(ResourceUsage::PMC_CYCLES, cycles, TierPerfWeight::ZERO)
+                    .unwrap(),
+            ]
+        };
+        let long_window =
+            UsageReceipt { window_end_boot: BootTime::from_millis(2_001), ..receipt(f.alice) };
+        for bad in [
+            UsageReceipt { resource_vector: usage(2_001), ..receipt(f.alice) },
+            UsageReceipt { resource_vector: pmc(2_000_001), ..receipt(f.alice) },
+            long_window,
+        ] {
+            assert!(matches!(f.admit(&bad, f.bob).await, Err(FabricError::Denied(_))));
+        }
+        let at_cpu = UsageReceipt { resource_vector: usage(2_000), ..receipt(f.alice) };
+        f.admit(&at_cpu, f.bob).await.unwrap();
+        let at_pmc = UsageReceipt { resource_vector: pmc(2_000_000), ..successor(&at_cpu) };
+        f.admit(&at_pmc, f.bob).await.unwrap();
+        assert_eq!(f.credit(f.alice, f.bob).await, 2_000);
+    }
+
+    #[tokio::test]
+    async fn caps_refuse_a_receipt_without_advancing_its_chain() {
+        let f = fixture(LedgerPolicy {
             max_bilateral_credit: 250,
             max_debit: 150,
-            k_factor: 2, // aggregate max debit = 300
-            max_cpu_freq_hz: 5_000_000_000,
-            max_vcpus_per_host: 16,
-            t_receipt_max_ms: 10_000,
+            k_factor: 2,
+            ..LedgerPolicy::default()
         });
-        let (h1, sk1) = signer(1);
-        let (h2, sk2) = signer(2);
-        let (h3, sk3) = signer(3);
-        ledger.register_host_signer(h1, sk1).unwrap();
-        ledger.register_host_signer(h2, sk2).unwrap();
-        ledger.register_host_signer(h3, sk3).unwrap();
-        ledger.set_owner_principal(h1, "alice").unwrap();
-        ledger.set_owner_principal(h2, "bob").unwrap();
-        ledger.set_owner_principal(h3, "carol").unwrap();
+        let dormant = UsageReceipt { resource_vector: vec![], ..receipt(f.alice) };
+        f.admit(&dormant, f.bob).await.unwrap();
+        assert_eq!(f.credit(f.alice, f.bob).await, 0);
 
-        // Dormant zero-metric receipt commits 0 debit cleanly.
-        let mut dormant = base_receipt(1, h1, h2);
-        dormant.cpu_core_ms = 0;
-        dormant.gpu_ms = 0;
-        dormant.pmc_cycles = None;
-        ledger.record_window_receipt(dormant).await.unwrap();
-        assert_eq!(ledger.query_balance(h1, h2).await.unwrap(), 0);
+        let second = UsageReceipt { resource_vector: usage(200), ..successor(&dormant) };
+        f.admit(&second, f.bob).await.unwrap();
+        assert!(f.ledger.reciprocity_boost(f.bob, f.alice) > 0);
 
-        // Inflated PMC exceeding physical hardware envelope is denied!
-        let mut inflated = base_receipt(2, h1, h2);
-        inflated.pmc_cycles = Some(u64::MAX);
-        assert!(matches!(
-            ledger.record_window_receipt(inflated).await,
-            Err(FabricError::Denied(_))
-        ));
+        let over = successor(&second);
+        assert!(matches!(f.admit(&over, f.bob).await, Err(FabricError::Denied(_))));
+        assert_eq!(f.credit(f.alice, f.bob).await, 200);
+        let within = UsageReceipt { resource_vector: usage(50), ..over };
+        f.admit(&within, f.bob).await.unwrap();
+        assert_eq!(f.credit(f.alice, f.bob).await, 250);
 
-        // Valid COSE_Sign counter-signed receipt credits h1 (+200) and boosts reciprocity.
-        let r = base_receipt(3, h1, h2); // 100 cpu + 100 gpu = 200 units
-        let cose = ledger.counter_sign_receipt(&r).await.unwrap();
-        assert_eq!(cose.signatures.len(), 2);
-        ledger.record_window_receipt(r).await.unwrap();
-        assert_eq!(ledger.query_balance(h1, h2).await.unwrap(), 200);
-        assert!(ledger.reciprocity_boost(h2, h1) > 0);
+        // `bob` owes 250 of an aggregate 300, so 50 more can be borrowed, and only from `carol`.
+        let plan = f.ledger.plan_borrow_drain(f.bob, &[f.alice, f.carol], 50).unwrap();
+        assert_eq!(plan.allocations.len(), 1);
+        assert_eq!(plan.allocations[0].lender_host_id, f.carol);
+        assert!(f.ledger.plan_borrow_drain(f.bob, &[f.alice, f.carol], 51).is_err());
+        assert_eq!(f.ledger.verify_wal_chain().unwrap(), 3);
+    }
 
-        // Attempt to push h2 over bilateral cap (200 + 200 = 400 > 250) fails closed!
-        let r2 = base_receipt(4, h1, h2);
-        assert!(matches!(
-            ledger.record_window_receipt(r2).await,
-            Err(FabricError::Denied(_))
-        ));
-
-        // Borrow drain splits cleanly across peers within aggregate cap (already owes 200, max=300 -> room 100).
-        let plan = ledger.plan_borrow_drain(h2, &[h1, h3], 100).unwrap();
-        assert_eq!(plan.total_borrowed, 100);
-        assert!(ledger.plan_borrow_drain(h2, &[h1, h3], 200).is_err());
-
-        // Same owner principal denied cleanly!
-        ledger.set_owner_principal(h3, "alice").unwrap();
-        assert!(matches!(
-            ledger
-                .record_window_receipt(base_receipt(5, h1, h3))
-                .await,
-            Err(FabricError::Denied(_))
-        ));
-
-        assert!(ledger.verify_wal_chain().unwrap() >= 1);
+    #[tokio::test]
+    async fn wal_keeps_the_signed_envelope() {
+        let f = fixture(LedgerPolicy::default());
+        let envelope = f.sign(&receipt(f.alice), &[f.alice, f.bob], USAGE_RECEIPT_AAD);
+        f.ledger.record_window_receipt(envelope.clone()).await.unwrap();
+        let wal = f.ledger.wal_records().unwrap();
+        let stored: CoseSignEnvelope = minicbor::decode(&wal[0].signed_envelope_cbor).unwrap();
+        assert_eq!(stored, envelope);
     }
 }

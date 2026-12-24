@@ -2,10 +2,13 @@
 //! Shared cross-repository golden vector conformance suite & 17-trait contract tests.
 
 use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
 use fabric_schema::clock::LeaseTimingPolicy;
 use fabric_schema::clock::BootTime;
-use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope, UsageReceipt};
-use fabric_schema::identity::{EntityId, HostId, MemberId};
+use fabric_schema::cose::{
+    CoseSign1Envelope, CoseSignEnvelope, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt,
+};
+use fabric_schema::identity::{EntityId, HostId, MemberId, PrincipalId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
@@ -351,31 +354,109 @@ impl RouteTableSync for InMemoryRouteTable {
     }
 }
 
-#[derive(Default)]
+/// Signing host known to a ledger under test, with the owner the ledger has on record for it.
+#[derive(Clone)]
+pub struct LedgerParty {
+    pub signing_key: SigningKey,
+    pub owner: Option<PrincipalId>,
+}
+
+impl LedgerParty {
+    pub fn host_id(&self) -> HostId {
+        HostId(self.signing_key.verifying_key().to_bytes())
+    }
+}
+
+/// Last accepted `(seq, chain_hash)` of each `(provider_host_id, workload_id)` receipt chain.
+type ReceiptChainTips = BTreeMap<(HostId, [u8; 16]), (u64, Digest32)>;
+
+/// Reference `UsageLedger` with no caps, WAL or physical bounds: only the rules every implementation shares.
 pub struct InMemoryUsageLedger {
+    parties: BTreeMap<HostId, LedgerParty>,
     balances: Mutex<BTreeMap<(HostId, HostId), i64>>,
+    chains: Mutex<ReceiptChainTips>,
+}
+
+impl InMemoryUsageLedger {
+    pub fn new(parties: impl IntoIterator<Item = LedgerParty>) -> Self {
+        Self {
+            parties: parties.into_iter().map(|party| (party.host_id(), party)).collect(),
+            balances: Mutex::default(),
+            chains: Mutex::default(),
+        }
+    }
+
+    fn owner(&self, host: HostId, claimed: Option<&PrincipalId>) -> FabricResult<Option<&PrincipalId>> {
+        let recorded = self.parties.get(&host).and_then(|party| party.owner.as_ref());
+        match (recorded, claimed) {
+            (Some(recorded), Some(claimed)) if recorded != claimed => {
+                Err(FabricError::Denied("receipt names another owner".into()))
+            }
+            (Some(recorded), Some(_)) => Ok(Some(recorded)),
+            _ => Ok(None),
+        }
+    }
 }
 
 #[async_trait]
 impl UsageLedger for InMemoryUsageLedger {
-    async fn record_window_receipt(&self, receipt: UsageReceipt) -> FabricResult<()> {
+    async fn record_window_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()> {
+        let keys = self
+            .parties
+            .iter()
+            .map(|(id, party)| (*id, party.signing_key.verifying_key()))
+            .collect();
+        let signers = envelope.verify_ed25519_all(&keys, &[], USAGE_RECEIPT_AAD)?;
+        let receipt: UsageReceipt = minicbor::decode(&envelope.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode UsageReceipt: {e}")))?;
         receipt.validate_invariants()?;
-        let mut bal = self.balances.lock().await;
-        let delta = i64::try_from(receipt.wall_clock_ms).unwrap_or(i64::MAX);
-        *bal.entry((receipt.provider_host_id, receipt.consumer_host_id)).or_insert(0) += delta;
-        *bal.entry((receipt.consumer_host_id, receipt.provider_host_id)).or_insert(0) -= delta;
+        let provider = receipt.provider_host_id;
+        let consumer = match signers.as_slice() {
+            [a, b] if *a == provider && *b != provider => *b,
+            [a, b] if *b == provider && *a != provider => *a,
+            _ => return Err(FabricError::Denied("receipt is not bilaterally signed".into())),
+        };
+
+        let mut chains = self.chains.lock().await;
+        let chain = (provider, receipt.workload_id);
+        let (last_seq, last_hash) =
+            chains.get(&chain).copied().unwrap_or((0, UsageReceipt::CHAIN_START));
+        if (receipt.receipt_seq, receipt.prev_receipt_hash) != (last_seq + 1, last_hash) {
+            return Err(FabricError::InvalidState("receipt does not extend its chain".into()));
+        }
+        let units = i64::try_from(receipt.mintable_units(
+            self.owner(provider, receipt.provider_owner_principal.as_ref())?,
+            self.owner(consumer, receipt.consumer_root_owner_principal())?,
+        )?)
+        .map_err(|_| FabricError::Denied("receipt units exceed the ledger range".into()))?;
+
+        chains.insert(chain, (receipt.receipt_seq, receipt.chain_hash()?));
+        let mut balances = self.balances.lock().await;
+        *balances.entry((provider, consumer)).or_insert(0) += units;
+        *balances.entry((consumer, provider)).or_insert(0) -= units;
         Ok(())
     }
 
-    async fn counter_sign_receipt(&self, receipt: &UsageReceipt) -> FabricResult<CoseSignEnvelope> {
+    async fn counter_sign_receipt(
+        &self,
+        receipt: &UsageReceipt,
+        counter_signer: HostId,
+    ) -> FabricResult<CoseSignEnvelope> {
         receipt.validate_invariants()?;
-        let payload = minicbor::to_vec(receipt).map_err(|e| fabric_schema::SchemaError::CborEncode(e.to_string()))?;
-        Ok(CoseSignEnvelope {
-            protected_bytes: Vec::new(),
-            unprotected: BTreeMap::new(),
+        let key = |host: HostId| {
+            self.parties
+                .get(&host)
+                .map(|party| (host, &party.signing_key))
+                .ok_or_else(|| FabricError::NotFound("signing key missing".into()))
+        };
+        let payload = minicbor::to_vec(receipt)
+            .map_err(|e| fabric_schema::SchemaError::CborEncode(e.to_string()))?;
+        Ok(CoseSignEnvelope::sign_ed25519_multi(
+            &[key(receipt.provider_host_id)?, key(counter_signer)?],
+            Some(USAGE_RECEIPT_CONTENT_TYPE),
             payload,
-            signatures: Vec::new(),
-        })
+            USAGE_RECEIPT_AAD,
+        )?)
     }
 
     async fn commit_balance_checkpoint(
@@ -519,7 +600,7 @@ mod tests {
         let receipt_env: CoseSignEnvelope =
             minicbor::decode(&decode_hex_vec(&cose.usage_receipt_cosesign_cbor_hex)).unwrap();
         receipt_env
-            .verify_ed25519_all(&trusted, &[mid_id, leaf_id], b"fabric-ledger")
+            .verify_ed25519_all(&trusted, &[mid_id, leaf_id], USAGE_RECEIPT_AAD)
             .unwrap();
         let receipt: UsageReceipt = minicbor::decode(&receipt_env.payload).unwrap();
         receipt.validate_invariants().unwrap();
@@ -636,26 +717,5 @@ mod tests {
 
         let quorum = InMemoryQuorumStore::default();
         assert!(quorum.break_glass_recover(3, 5).await.unwrap().recovered_shares == 3);
-
-        let ledger = InMemoryUsageLedger::default();
-        let r = UsageReceipt {
-            receipt_id: [6u8; 16],
-            provider_host_id: HostId([10u8; 32]),
-            consumer_host_id: HostId([11u8; 32]),
-            owner_entity_id: EntityId([12u8; 32]),
-            clock_source: fabric_schema::clock::ClockSourceKind::LinuxClockBoottime,
-            window_start_boot: BootTime::from_millis(100),
-            window_end_boot: BootTime::from_millis(600),
-            wall_clock_ms: 500,
-            cpu_core_ms: 1_000,
-            mem_kib_ms: 500,
-            gpu_ms: 0,
-            storage_kib_ms: 0,
-            net_bytes: 0,
-            charging_chain: vec![HostId([10u8; 32])],
-            pmc_cycles: None,
-        };
-        ledger.record_window_receipt(r).await.unwrap();
-        assert_eq!(ledger.query_balance(HostId([10u8; 32]), HostId([11u8; 32])).await.unwrap(), 500);
     }
 }

@@ -43,10 +43,12 @@ pub enum SchemaError {
     UnknownStackNode(String),
     #[error("cycle detected in StackRelease DAG at node '{node}'")]
     StackCycleDetected { node: String },
-    #[error("anti-self-dealing violation: provider_host_id == consumer_host_id")]
-    AntiSelfDealingViolation,
     #[error("invalid usage accounting window")]
     InvalidUsageWindow,
+    #[error("usage receipt {seq} has a previous hash that does not fit its chain position")]
+    InvalidReceiptChain { seq: u64 },
+    #[error("invalid usage resource vector: {0}")]
+    InvalidUsageResource(String),
     #[error("invalid W3C traceparent header")]
     InvalidTraceparent,
     #[error("CBOR encode failure: {0}")]
@@ -60,14 +62,15 @@ pub enum SchemaError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+    use crate::clock::{BootTime, LeaseTimingPolicy};
     use crate::cose::{
         CapabilityToken, CapabilityVerifier, CoseAlgorithm, CoseProtectedHeader, CoseSign1Envelope,
-        CoseSignEnvelope, PeeringGrant, UsageReceipt, VerificationContext,
+        CoseSignEnvelope, PeeringGrant, ResourceUsage, TierPerfWeight, UsageReceipt,
+        VerificationContext,
     };
     use crate::identity::{
-        EndpointRecord, EndpointState, EntityId, FabricId, FaultDomainTuple, HostId, MemberId,
-        derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
+        EndpointRecord, EndpointState, FabricId, FaultDomainTuple, HostId, MemberId,
+        PrincipalId, derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
         ipv4_to_nat64_v6,
     };
     use crate::lease::{
@@ -426,21 +429,24 @@ mod tests {
         let (consumer_id, consumer_sk) = sample_signing_key(22);
 
         let receipt = UsageReceipt {
-            receipt_id: [31u8; 16],
             provider_host_id: provider_id,
-            consumer_host_id: consumer_id,
-            owner_entity_id: EntityId([9u8; 32]),
-            clock_source: ClockSourceKind::LinuxClockBoottime,
+            workload_id: [31u8; 16],
+            receipt_seq: UsageReceipt::FIRST_SEQ,
+            prev_receipt_hash: UsageReceipt::CHAIN_START,
             window_start_boot: BootTime::from_millis(1_000),
             window_end_boot: BootTime::from_millis(61_000),
-            wall_clock_ms: 60_000,
-            cpu_core_ms: 240_000,
-            mem_kib_ms: 60_000 * 1024 * 512,
-            gpu_ms: 0,
-            storage_kib_ms: 1_000,
-            net_bytes: 8_192,
-            charging_chain: vec![provider_id],
-            pmc_cycles: Some(123_456_789),
+            runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).unwrap(),
+            artifact_root: Digest32([9u8; 32]),
+            oci_manifest_digest: None,
+            fabric_kernel_digest: Some(Digest32([8u8; 32])),
+            provider_owner_principal: Some(PrincipalId("org/provider".into())),
+            consumer_charging_chain: vec![PrincipalId("org/consumer".into())],
+            pool_scope: None,
+            trace_id: Some([7u8; 16]),
+            resource_vector: vec![
+                ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, 240_000, TierPerfWeight::ONE)
+                    .unwrap(),
+            ],
         };
         receipt.validate_invariants().unwrap();
 

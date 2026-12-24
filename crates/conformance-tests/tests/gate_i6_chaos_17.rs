@@ -38,11 +38,11 @@ use fabric_sched::{
     FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
     SynchronicityClass,
 };
-use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::cose::{
-    CoseSign1Envelope, CoseSignEnvelope, PeeringGrant, UsageReceipt,
+    CoseSign1Envelope, CoseSignEnvelope, PeeringGrant, ResourceUsage, TierPerfWeight, UsageReceipt,
 };
-use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId};
+use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId, PrincipalId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, RootRefRecord, SecretHandlingPolicy, StackEdgeSpec,
     StackNodeSpec, StackReleaseSpec, TargetKind, VolumeRollbackPolicy,
@@ -446,12 +446,44 @@ fn chaos_05_seam_04_template_rootref_and_gc_grace() {
     ));
 }
 
+/// First receipt of one workload: principal `p1` provides `cpu_core_ms` to `p2` over one second.
+fn usage_receipt(provider: HostId, cpu_core_ms: u64) -> UsageReceipt {
+    let mut resource_vector = Vec::new();
+    if cpu_core_ms > 0 {
+        resource_vector.push(
+            ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, cpu_core_ms, TierPerfWeight::ONE)
+                .unwrap(),
+        );
+    }
+    UsageReceipt {
+        provider_host_id: provider,
+        workload_id: [0x60; 16],
+        receipt_seq: UsageReceipt::FIRST_SEQ,
+        prev_receipt_hash: UsageReceipt::CHAIN_START,
+        window_start_boot: BootTime::from_millis(11_000),
+        window_end_boot: BootTime::from_millis(12_000),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).unwrap(),
+        artifact_root: Digest32([0x66; 32]),
+        oci_manifest_digest: None,
+        fabric_kernel_digest: None,
+        provider_owner_principal: Some(PrincipalId("p1".into())),
+        consumer_charging_chain: vec![PrincipalId("p2".into())],
+        pool_scope: None,
+        trace_id: None,
+        resource_vector,
+    }
+}
+
 #[tokio::test]
 async fn chaos_06_seam_05_scale_to_zero_triggers_and_requeue_waive() {
-    let h1 = host_id(1);
-    let h2 = host_id(2);
+    let (h1, sk1) = keypair(1);
+    let (h2, sk2) = keypair(2);
     let proxy = SessionProxyController::new(h1);
     let ledger = FabricLedger::default();
+    ledger.register_host_signer(h1, sk1).unwrap();
+    ledger.register_host_signer(h2, sk2).unwrap();
+    ledger.set_owner_principal(h1, "p1").unwrap();
+    ledger.set_owner_principal(h2, "p2").unwrap();
     let ent = EntityId([6; 32]);
 
     proxy.register_session(
@@ -465,26 +497,9 @@ async fn chaos_06_seam_05_scale_to_zero_triggers_and_requeue_waive() {
     proxy.tick_idle_dormant(ent, BootTime::from_millis(12_000));
 
     // Dormant receipt carries zero compute metrics -> zero debit.
-    ledger
-        .record_window_receipt(UsageReceipt {
-            receipt_id: [0x60; 16],
-            provider_host_id: h1,
-            consumer_host_id: h2,
-            owner_entity_id: ent,
-            clock_source: ClockSourceKind::QuorumSynchronizedFallback,
-            window_start_boot: BootTime::from_millis(11_000),
-            window_end_boot: BootTime::from_millis(12_000),
-            wall_clock_ms: 1000,
-            cpu_core_ms: 0,
-            mem_kib_ms: 0,
-            gpu_ms: 0,
-            storage_kib_ms: 0,
-            net_bytes: 0,
-            charging_chain: vec![h1, h2],
-            pmc_cycles: None,
-        })
-        .await
-        .unwrap();
+    let dormant = usage_receipt(h1, 0);
+    let envelope = ledger.counter_sign_receipt(&dormant, h2).await.unwrap();
+    ledger.record_window_receipt(envelope).await.unwrap();
     assert_eq!(ledger.query_balance(h1, h2).await.unwrap(), 0);
 
     // Preempted non-checkpointable job records requeue_waive = true with 0 debit.
@@ -708,29 +723,16 @@ async fn chaos_11_seam_10_ledger_peering_cvm_media_and_session_attach() {
     ledger.set_owner_principal(h1, "p1").unwrap();
     ledger.set_owner_principal(h2, "p2").unwrap();
 
-    let mut bad = UsageReceipt {
-        receipt_id: [0x11; 16],
-        provider_host_id: h1,
-        consumer_host_id: h2,
-        owner_entity_id: EntityId([11; 32]),
-        clock_source: ClockSourceKind::TeeSecureTsc,
-        window_start_boot: BootTime::from_millis(1000),
-        window_end_boot: BootTime::from_millis(2000),
-        wall_clock_ms: 1000,
-        cpu_core_ms: 20_000, // 200 units > 150 cap
-        mem_kib_ms: 0,
-        gpu_ms: 0,
-        storage_kib_ms: 0,
-        net_bytes: 0,
-        charging_chain: vec![h1, h2],
-        pmc_cycles: Some(1_000_000),
-    };
+    let over_cap = usage_receipt(h1, 200);
+    let envelope = ledger.counter_sign_receipt(&over_cap, h2).await.unwrap();
     assert!(matches!(
-        ledger.record_window_receipt(bad.clone()).await,
+        ledger.record_window_receipt(envelope).await,
         Err(FabricError::Denied(_))
     ));
-    bad.cpu_core_ms = 10_000;
-    assert_eq!(ledger.counter_sign_receipt(&bad).await.unwrap().signatures.len(), 2);
+    let within_cap = usage_receipt(h1, 100);
+    let envelope = ledger.counter_sign_receipt(&within_cap, h2).await.unwrap();
+    ledger.record_window_receipt(envelope).await.unwrap();
+    assert_eq!(ledger.query_balance(h1, h2).await.unwrap(), 100);
 
     // PeeringGrant blocks peering_hop != 0 and allows peering_hop == 0 cleanly
     let peering = PeeringGrantRegistry::default();
