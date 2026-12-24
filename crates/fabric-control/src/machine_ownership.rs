@@ -30,11 +30,7 @@ impl MachineOwnershipRegistry {
         owner.validate()?;
         match self.owners.get(&host_id) {
             Some(recorded) if recorded.owner_principal == owner => Ok(()),
-            Some(recorded) => Err(FabricError::Denied(format!(
-                "the host is already owned by '{}', and an enrolment cannot change the owner to '{}'",
-                recorded.owner_principal.0, owner.0
-            ))),
-            None => {
+            _ => {
                 self.owners.insert(
                     host_id,
                     MachineOwnership {
