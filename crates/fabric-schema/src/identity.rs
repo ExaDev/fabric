@@ -61,11 +61,6 @@ impl PrincipalId {
     pub fn validate(&self) -> Result<(), SchemaError> {
         let is_segment = |segment: &str| {
             !segment.is_empty()
-                && segment.bytes().all(|b| {
-                    b.is_ascii_lowercase()
-                        || b.is_ascii_digit()
-                        || matches!(b, b'.' | b'_' | b'-' | b'@' | b':')
-                })
         };
         if self.0.split('/').all(is_segment) {
             Ok(())
