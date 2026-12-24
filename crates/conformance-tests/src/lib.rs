@@ -10,6 +10,7 @@ use fabric_schema::cose::{
 };
 use fabric_schema::identity::{EntityId, HostId, MemberId, PrincipalId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
+use fabric_schema::resources::{MetricPolarity, SourceClass};
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
     StatePresenterKind,
@@ -68,6 +69,10 @@ pub struct SchemaMetricEntry {
     pub field_name: String,
     pub metric_name: String,
     pub unit: String,
+    pub polarity: MetricPolarity,
+    pub window_ms: u64,
+    pub freshness_ttl_ms: u64,
+    pub source_class: SourceClass,
     pub delta_publish: f64,
     pub exemplar_attribute: Option<String>,
 }

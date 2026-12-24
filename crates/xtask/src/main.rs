@@ -32,7 +32,7 @@ use fabric_schema::lease::{
     StackNodeSpec, StackReleaseSpec, TargetKind, VolumeRollbackPolicy,
 };
 use fabric_schema::otel::{OtelMetricDescriptor, W3cTraceContext};
-use fabric_schema::resources::{DeadbandFilter, all_core_metric_descriptors};
+use fabric_schema::resources::{DeadbandFilter, MetricPolarity, SourceClass, all_core_metric_descriptors};
 use fabric_schema::runtime::{
     ArtifactRoot, BootPayloadSpec, MediaType, RuntimeId,
 };
@@ -144,6 +144,10 @@ pub struct SchemaMetricEntry {
     pub field_name: String,
     pub metric_name: String,
     pub unit: String,
+    pub polarity: MetricPolarity,
+    pub window_ms: u64,
+    pub freshness_ttl_ms: u64,
+    pub source_class: SourceClass,
     pub delta_publish: f64,
     pub exemplar_attribute: Option<String>,
 }
@@ -430,6 +434,10 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
             field_name: d.field_name.to_string(),
             metric_name: d.metric_name.to_string(),
             unit: d.unit.to_string(),
+            polarity: d.polarity,
+            window_ms: d.window_ms,
+            freshness_ttl_ms: d.freshness_ttl_ms,
+            source_class: d.source_class,
             delta_publish: d.delta_publish,
             exemplar_attribute: d.exemplar_attribute.map(ToOwned::to_owned),
         })
