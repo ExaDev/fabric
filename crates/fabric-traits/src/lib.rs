@@ -19,6 +19,7 @@ use fabric_schema::identity::{EndpointRecord, EntityId, FabricId, HostId, Member
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
 use fabric_schema::otel::{OtelSignalKind, W3cTraceContext};
 use fabric_schema::resources::{DeviceMetrics, EdgeLinkMetrics, PairwiseLinkTier};
+use fabric_schema::route::ListenerUpdate;
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
     StatePresenterKind,
@@ -522,17 +523,42 @@ pub trait RemoteRunner: Send + Sync {
 }
 
 /// Trait #7 (`fabric-control` / `overwire` -> `sockbridge`).
+///
+/// The table keeps two things. A reservation is an address that the control plane hands out to one entity, such as a published container port: [`publish_bind`](Self::publish_bind) refuses an overlap. A listener is a socket that a `bind()` in a session has already opened: [`replicate_listeners`](Self::replicate_listeners) takes every one, and overlaps are settled by [`ListenerReplica::routes`](fabric_schema::route::ListenerReplica::routes).
 #[async_trait]
 pub trait RouteTableSync: Send + Sync {
+    /// Reserves an address for `entity_id` by quorum and returns it, with a free port in place of 0 when `port_zero` is set.
+    ///
+    /// Not for the `bind()` of a workload, which must not wait for a quorum: the call names neither the member nor `SO_REUSEPORT`, so the table can only refuse an overlap.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::AddrInUse`] when the address overlaps another reservation, or a listener that another entity shares over the mesh.
     async fn publish_bind(
         &self,
         entity_id: EntityId,
         tuple: EndpointTuple,
         port_zero: bool,
     ) -> FabricResult<EndpointTuple>;
+    /// Writes the state of a reservation, or ends it when the count is 0. Leaves replicated listeners alone, since `state` does not say whose it is.
     async fn set_listen_refcount(&self, state: ListenerState) -> FabricResult<()>;
+    /// The reservations of `entity_id` and those of its listeners that have the route to their address.
     async fn query_endpoint(&self, entity_id: EntityId) -> FabricResult<Vec<ListenerState>>;
+    /// Ends a reservation whose first packet was rejected. To withdraw a replicated listener, replicate its record as [`withdrawn`](fabric_schema::route::ListenerRecord::withdrawn).
     async fn invalidate_rejected(&self, entity_id: EntityId, endpoint: EndpointTuple) -> FabricResult<()>;
+    /// Joins `update` into the table's replica of that session and returns the whole replica, for the caller to join into its own. An update without listeners only reads.
+    ///
+    /// Call it after a `bind()` has succeeded and outside its path. A failure is a reason to send the listeners again, never to fail the `bind()`. The join needs no quorum, because its result does not depend on the order of updates, so the hosts of a minority partition can use the table too.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::Unsupported`] from a table without this contract, which has then taken nothing. Do not fall back to [`publish_bind`](Self::publish_bind), which would lose the member and `SO_REUSEPORT`. [`FabricError::Schema`] for a listener with port 0. Never [`FabricError::AddrInUse`].
+    async fn replicate_listeners(&self, update: ListenerUpdate) -> FabricResult<ListenerUpdate> {
+        Err(FabricError::Unsupported(format!(
+            "this route table does not replicate listeners; {} were not taken",
+            update.listeners.len()
+        )))
+    }
 }
 
 /// Trait #8 (`devlease` -> `fabric-node`, `fabric-vmm`).

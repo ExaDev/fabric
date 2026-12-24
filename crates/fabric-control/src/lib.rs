@@ -20,6 +20,7 @@ use fabric_schema::clock::{BootTime, ClockSourceKind};
 use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, VerificationContext};
 use fabric_schema::identity::{EntityId, HostId, MemberId};
 use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
+use fabric_schema::route::ListenerUpdate;
 use fabric_schema::runtime::AttestationProfile;
 use fabric_traits::{
     AttestationVerifier, EndpointTuple, FabricError, FabricResult, ListenerState, QuorumClockStamp,
@@ -518,6 +519,14 @@ impl RouteTableSync for ControlQuorum {
         Self::check_quorum_online(&g)?;
         g.route_table.invalidate_rejected(entity_id, endpoint);
         Ok(())
+    }
+
+    async fn replicate_listeners(&self, update: ListenerUpdate) -> FabricResult<ListenerUpdate> {
+        self.inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?
+            .route_table
+            .replicate_listeners(update)
     }
 }
 
