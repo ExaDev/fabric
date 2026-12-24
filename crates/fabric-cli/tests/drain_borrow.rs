@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use fabric_node::daemon::{
     DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, send_daemon_request,
@@ -23,7 +23,11 @@ struct Node {
 
 impl Node {
     async fn start(name: &str) -> Self {
-        let state_dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), name).await
+    }
+
+    /// Starts on what `state_dir` already holds.
+    async fn start_in(state_dir: tempfile::TempDir, name: &str) -> Self {
         let daemon = FabricDaemon::start(DaemonConfig {
             state_dir: state_dir.path().to_path_buf(),
             node_name: name.into(),
@@ -34,6 +38,34 @@ impl Node {
         .await
         .unwrap();
         Self { daemon, state_dir }
+    }
+
+    /// Stops the daemon and starts another on the same state directory.
+    async fn restart(self, name: &str) -> Self {
+        self.daemon.shutdown();
+        Self::start_in(self.state_dir, name).await
+    }
+
+    /// Runs the `fabric` binary against this daemon's control socket.
+    async fn fabric(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fabric"));
+        cmd.arg("--state-dir").arg(self.state_dir.path()).arg("--socket").arg(self.socket()).args(args);
+        tokio::task::spawn_blocking(move || cmd.output().unwrap()).await.unwrap()
+    }
+
+    /// `fabric enroll-peer` as an operator runs it on this host for `host`, which may be this host itself.
+    async fn enroll(&self, host: &Node, owner: Option<&str>) -> Result<(), String> {
+        let host_id = hex(&host.host());
+        let mut args = vec!["enroll-peer", host_id.as_str()];
+        if let Some(owner) = owner {
+            args.extend(["--owner", owner]);
+        }
+        let output = self.fabric(&args).await;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
     }
 
     fn host(&self) -> HostId {
@@ -48,6 +80,16 @@ impl Node {
     fn record_owner(&self, host: &Node, owner: &str) {
         self.daemon.ledger().set_owner_principal(host.host(), owner).unwrap();
     }
+}
+
+fn hex(host: &HostId) -> String {
+    host.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Makes `lender` a joined peer of `drainer`, which has enrolled it already.
+async fn join_enrolled(drainer: &Node, lender: &Node) {
+    lender.enroll(drainer, None).await.unwrap();
+    drainer.daemon.join_peer(&lender.daemon.listen_addr().to_string()).await.unwrap();
 }
 
 /// Joins `lenders` to `drainer`, so the drainer lists them as its peers.
@@ -150,40 +192,23 @@ async fn the_cli_prints_the_plan_of_the_daemon_and_reports_its_refusal() {
     let drainer = Node::start("drainer").await;
     let lender = Node::start("lender").await;
     join_all(&drainer, &[&lender]).await;
-    let socket = drainer.socket();
-    let state = drainer.state_dir.path().to_path_buf();
+    let units = UNITS.to_string();
+    let borrow = ["drain", "--borrow", "--units", units.as_str()];
+    let borrow_json = ["--json", "drain", "--borrow", "--units", units.as_str()];
 
-    let run = move |json: bool| {
-        let socket = socket.clone();
-        let state = state.clone();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let mut cmd = Command::new(env!("CARGO_BIN_EXE_fabric"));
-                cmd.arg("--state-dir").arg(&state).arg("--socket").arg(&socket);
-                if json {
-                    cmd.arg("--json");
-                }
-                cmd.args(["drain", "--borrow", "--units", &UNITS.to_string()]).output().unwrap()
-            })
-            .await
-            .unwrap()
-        }
-    };
-
-    let refused = run(false).await;
+    let refused = drainer.fabric(&borrow).await;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("drain --borrow denied"));
 
     drainer.record_owner(&drainer, "alice");
     drainer.record_owner(&lender, "bob");
-    let text = run(false).await;
+    let text = drainer.fabric(&borrow).await;
     assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
     let text = String::from_utf8_lossy(&text.stdout).into_owned();
     assert!(text.contains(&format!("total_borrowed={UNITS} peers=1")), "{text}");
-    let lender_hex: String = lender.host().0.iter().map(|b| format!("{b:02x}")).collect();
-    assert!(text.contains(&format!("lender={lender_hex} units={UNITS}")), "{text}");
+    assert!(text.contains(&format!("lender={} units={UNITS}", hex(&lender.host()))), "{text}");
 
-    let json = run(true).await;
+    let json = drainer.fabric(&borrow_json).await;
     assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
     let planned: BorrowDrainPlan = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(planned.total_borrowed, UNITS);
@@ -191,4 +216,97 @@ async fn the_cli_prints_the_plan_of_the_daemon_and_reports_its_refusal() {
         planned.allocations,
         vec![BorrowAllocation { lender_host_id: lender.host(), borrow_units: UNITS }]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_bound_at_enrolment_decide_who_lends() {
+    let drainer = Node::start("drainer").await;
+    let same_owner = Node::start("same-owner").await;
+    let credited = Node::start("credited").await;
+    drainer.enroll(&drainer, Some("alice")).await.unwrap();
+    drainer.enroll(&same_owner, Some("alice")).await.unwrap();
+    drainer.enroll(&credited, Some("bob")).await.unwrap();
+
+    join_enrolled(&drainer, &same_owner).await;
+    expect_denied(plan(&drainer).await, "the only peer has the draining host's owner");
+
+    join_enrolled(&drainer, &credited).await;
+    expect_plan(plan(&drainer).await, &drainer, &credited, "a peer of another owner joined");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_enrolled_without_an_owner_neither_borrows_nor_lends_until_one_is_enrolled() {
+    let drainer = Node::start("drainer").await;
+    let lender = Node::start("lender").await;
+    drainer.enroll(&lender, Some("bob")).await.unwrap();
+    join_enrolled(&drainer, &lender).await;
+    expect_denied(plan(&drainer).await, "the draining host has no owner");
+    drainer.enroll(&drainer, Some("alice")).await.unwrap();
+    expect_plan(plan(&drainer).await, &drainer, &lender, "both hosts have an owner");
+
+    let drainer = Node::start("drainer").await;
+    drainer.enroll(&drainer, Some("alice")).await.unwrap();
+    drainer.enroll(&lender, None).await.unwrap();
+    join_enrolled(&drainer, &lender).await;
+    expect_denied(plan(&drainer).await, "the lender has no owner");
+    drainer.enroll(&lender, Some("bob")).await.unwrap();
+    expect_plan(plan(&drainer).await, &drainer, &lender, "the enrolled lender was enrolled again with an owner");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrolment_never_changes_a_recorded_owner() {
+    let drainer = Node::start("drainer").await;
+    let lender = Node::start("lender").await;
+    drainer.enroll(&drainer, Some("alice")).await.unwrap();
+    drainer.enroll(&lender, Some("bob")).await.unwrap();
+    join_enrolled(&drainer, &lender).await;
+
+    let expect_refused = |outcome: Result<(), String>, case: &str| {
+        let message = outcome.expect_err(case);
+        assert!(message.contains("already owned by"), "{case}: {message}");
+    };
+    expect_refused(drainer.enroll(&lender, Some("alice")).await, "the lender's owner");
+    expect_refused(drainer.enroll(&drainer, Some("bob")).await, "the draining host's owner");
+    expect_plan(plan(&drainer).await, &drainer, &lender, "after the refusals");
+
+    drainer.enroll(&lender, Some("bob")).await.unwrap();
+    drainer.enroll(&lender, None).await.unwrap();
+    expect_plan(plan(&drainer).await, &drainer, &lender, "enrolled again with the same owner and with none");
+
+    assert!(drainer.fabric(&["revoke-peer", &hex(&lender.host())]).await.status.success());
+    expect_refused(drainer.enroll(&lender, Some("alice")).await, "the owner of a revoked lender");
+    assert!(!drainer.daemon.is_peer_enrolled(&lender.host()).await, "a refused enrolment admits no peer");
+
+    let drainer = drainer.restart("drainer").await;
+    expect_refused(drainer.enroll(&lender, Some("alice")).await, "the lender's owner after a restart");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owners_outlive_the_daemon_that_recorded_them() {
+    let drainer = Node::start("drainer").await;
+    let lender = Node::start("lender").await;
+    drainer.enroll(&drainer, Some("alice")).await.unwrap();
+    drainer.enroll(&lender, Some("bob")).await.unwrap();
+    join_enrolled(&drainer, &lender).await;
+
+    let drainer = drainer.restart("drainer").await;
+    drainer.daemon.join_peer(&lender.daemon.listen_addr().to_string()).await.unwrap();
+    expect_plan(plan(&drainer).await, &drainer, &lender, "after a restart, with no enrolment since");
+}
+
+/// A daemon from before owners wrote only `authorized_peers`, one host key a line, and skipped what followed the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_enrolled_before_owners_were_recorded_stay_enrolled_and_have_none() {
+    let lender = Node::start("lender").await;
+    let state_dir = tempfile::tempdir().unwrap();
+    let peers = format!("# lab\n{} bob\n", hex(&lender.host()));
+    std::fs::write(state_dir.path().join("authorized_peers"), peers).unwrap();
+
+    let drainer = Node::start_in(state_dir, "drainer").await;
+    join_enrolled(&drainer, &lender).await;
+    drainer.enroll(&drainer, Some("alice")).await.unwrap();
+    expect_denied(plan(&drainer).await, "the text after a host key is a label, not an owner");
+
+    drainer.enroll(&lender, Some("bob")).await.unwrap();
+    expect_plan(plan(&drainer).await, &drainer, &lender, "the lender was enrolled again with an owner");
 }
