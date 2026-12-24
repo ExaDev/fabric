@@ -175,6 +175,14 @@ pub enum GuestAgentReq {
         #[n(0)]
         request: Box<GuestAgentReq>,
     },
+    /// Start the command of `request` in the PID namespace of the running command `exec_id`, with a `/proc` that shows only that. It is killed with everything else there when the first process of that namespace ends. `request` is as for `InPidNamespace`, which excludes this. Answered with `Error` when no such command is running; the command of `request` has not started then. An agent that does not know this refuses it.
+    #[n(16)]
+    JoinPidNamespace {
+        #[n(0)]
+        exec_id: GuestExecId,
+        #[n(1)]
+        request: Box<GuestAgentReq>,
+    },
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.

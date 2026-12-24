@@ -19,11 +19,11 @@ thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 fabric-linux-ffi = { path = "../fabric-linux-ffi" }
-rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "fs", "net"] }
+rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "fs", "net", "event"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = { version = "0.16", default-features = false }
-rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty", "termios", "stdio", "net", "time"] }
+rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty", "termios", "stdio", "net", "time", "event"] }
 vsock = "0.5"
 
 [dev-dependencies]
