@@ -347,6 +347,14 @@ pub struct RuntimeHandle {
     pub wg_vip: Ipv6Addr,
 }
 
+/// Size of one claimed VM as it runs now, after its claim and every later resize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInstanceStatus {
+    pub session_id: [u8; 16],
+    pub active_vcpus: u32,
+    pub memory_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointHandle {
     pub checkpoint_id: [u8; 16],
@@ -568,6 +576,17 @@ pub trait ExecutionRuntime: Send + Sync {
     fn capabilities(&self) -> &RuntimeCapabilities;
     async fn claim(&self, spec: RuntimeClaimSpec) -> FabricResult<RuntimeHandle>;
     async fn resize(&self, handle: &RuntimeHandle, vcpus: u32, memory_bytes: u64) -> FabricResult<()>;
+    /// Size of the claimed instance as it runs now. Read it after `claim` or `resize`, because a runtime may grant less or more than was asked.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::NotFound`] when `handle` names no claimed instance, and [`FabricError::Unsupported`] from a runtime that does not size its instances.
+    async fn instance_status(&self, handle: &RuntimeHandle) -> FabricResult<RuntimeInstanceStatus> {
+        Err(FabricError::Unsupported(format!(
+            "{} does not report instance status",
+            handle.runtime_id.as_str()
+        )))
+    }
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle>;
     async fn quiesce(&self, handle: &RuntimeHandle) -> FabricResult<()>;
 }

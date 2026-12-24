@@ -240,6 +240,30 @@ pub struct HostComputeMetrics {
     pub cpu_psi_some_avg10: f64,
 }
 
+/// `core.compute/*` record of one VM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode, FabricMetricRecord)]
+#[fabric_record(version = 1)]
+#[cbor(map)]
+pub struct VmComputeMetrics {
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub session_id: [u8; 16],
+    /// vCPUs that run in the VM now. They change while it runs, so they are never part of `RuntimeCapabilities`.
+    #[n(2)]
+    #[fabric(
+        name = "core.compute.active_vcpus",
+        unit = "1",
+        scope = "instance",
+        agg = "non_schedulable_signal_only",
+        role = "scoring_signal",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
+        delta = 1.0
+    )]
+    pub active_vcpus: u32,
+}
+
 /// `core.memory/*` host RAM & pressure record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode, FabricMetricRecord)]
 #[fabric_record(version = 1)]
@@ -559,6 +583,7 @@ pub type ExtensionBag = BTreeMap<String, Vec<u8>>;
 pub fn all_core_metric_descriptors() -> Vec<&'static OtelMetricDescriptor> {
     let mut out = Vec::new();
     out.extend(HostComputeMetrics::otel_descriptors().iter());
+    out.extend(VmComputeMetrics::otel_descriptors().iter());
     out.extend(HostMemoryMetrics::otel_descriptors().iter());
     out.extend(StoragePoolMetrics::otel_descriptors().iter());
     out.extend(NetAdapterMetrics::otel_descriptors().iter());

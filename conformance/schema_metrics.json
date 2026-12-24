@@ -1,5 +1,5 @@
 {
-  "descriptor_count": 19,
+  "descriptor_count": 20,
   "descriptors": [
     {
       "field_name": "cpu_free_millis",
@@ -22,6 +22,17 @@
       "source_class": "kernel_psi",
       "delta_publish": 0.02,
       "exemplar_attribute": "fabric.workload_id"
+    },
+    {
+      "field_name": "active_vcpus",
+      "metric_name": "core.compute.active_vcpus",
+      "unit": "1",
+      "polarity": "higher_better",
+      "window_ms": 2000,
+      "freshness_ttl_ms": 30000,
+      "source_class": "hardware_counter",
+      "delta_publish": 1.0,
+      "exemplar_attribute": null
     },
     {
       "field_name": "free_bytes",
