@@ -49,7 +49,6 @@ struct QuorumState {
     voter_boot_clocks: BTreeMap<HostId, BootTime>,
     trusted_keys: BTreeMap<HostId, VerifyingKey>,
     revoked_token_ids: BTreeSet<[u8; 16]>,
-    require_tee_profile: bool,
     nonce_counter: u64,
     active_nonces: BTreeMap<HostId, [u8; 32]>,
     verified_quotes: BTreeMap<HostId, [u8; 32]>,
@@ -91,7 +90,6 @@ impl ControlQuorum {
                 voter_boot_clocks,
                 trusted_keys,
                 revoked_token_ids: BTreeSet::new(),
-                require_tee_profile: false,
                 nonce_counter: 1,
                 active_nonces: BTreeMap::new(),
                 verified_quotes: BTreeMap::new(),
@@ -106,13 +104,6 @@ impl ControlQuorum {
                 route_table: route_table::QuorumRouteTable::default(),
                 stack_rollout: stack_release::StackRolloutController::default(),
             }),
-        }
-    }
-
-    /// Enforce strict hardware/worker attestation policy when set to `true`.
-    pub fn set_require_tee_profile(&self, require: bool) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.require_tee_profile = require;
         }
     }
 
@@ -340,12 +331,7 @@ impl QuorumStore for ControlQuorum {
 #[async_trait]
 impl AttestationVerifier for ControlQuorum {
     async fn verify_profile(&self, profile: &AttestationProfile) -> FabricResult<bool> {
-        let g = self
-            .inner
-            .lock()
-            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
         match profile {
-            AttestationProfile::LocalUnattested => Ok(!g.require_tee_profile),
             AttestationProfile::HardwareTeeQuote { tee_kind } => {
                 Ok(!tee_kind.is_empty())
             }

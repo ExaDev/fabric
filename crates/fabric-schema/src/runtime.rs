@@ -91,8 +91,6 @@ pub enum AttestationProfile {
     SignedArtifactOnly,
     #[n(2)]
     SignedWorkerQuote,
-    #[n(3)]
-    LocalUnattested,
 }
 
 /// Open media type identifier (`application/vnd.*`) decoupling CAS artifacts from OCI.
