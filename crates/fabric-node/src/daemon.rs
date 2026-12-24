@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
-use fabric_checkpoint::{CAS_CHUNK_BYTES, LocalCasStore};
+use fabric_checkpoint::LocalCasStore;
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
+use fabric_schema::tree::CAS_CHUNK_BYTES;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};

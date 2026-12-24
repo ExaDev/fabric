@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
-fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-control = { path = "../fabric-control" }
 async-trait.workspace = true
 blake3.workspace = true

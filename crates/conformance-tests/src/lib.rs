@@ -15,14 +15,16 @@ use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
     StatePresenterKind,
 };
+use fabric_schema::tree::{MerkleTree, TreeDiff, TreeFileEntry, CAS_CHUNK_BYTES};
 use fabric_traits::{
-    CasLeaseStore, EndpointTuple, ExecutionRuntime, ExtentCommitResult, FabricError, FabricResult,
+    swap_pages, CasLeaseStore, EndpointTuple, ExecutionRuntime, ExtentCommitResult, FabricError, FabricResult,
     ListenerState, LoopbackScope, QuorumStore, ReconcileReport, RecoveryStatus, RouteTableSync,
     RuntimeClaimSpec, RuntimeHandle, UsageLedger,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,10 +116,68 @@ pub fn decode_32(s: &str) -> [u8; 32] {
 // Reference In-Memory Trait Implementations Verified Against Frozen Contracts
 // ---------------------------------------------------------------------------
 
+/// Swap pages by device and page number.
+type SwapPages = BTreeMap<([u8; 16], u64), Vec<u8>>;
+
 #[derive(Default)]
 pub struct InMemoryCasLeaseStore {
     fence_by_lease: Mutex<BTreeMap<[u8; 16], FencingToken>>,
     pinned: Mutex<BTreeSet<Digest32>>,
+    chunks: Mutex<BTreeMap<Digest32, Vec<u8>>>,
+    trees: Mutex<BTreeMap<Digest32, MerkleTree>>,
+    fsync_epoch: Mutex<u64>,
+    swap: Mutex<SwapPages>,
+}
+
+fn io_error(error: std::io::Error) -> FabricError {
+    FabricError::Transport(error.to_string())
+}
+
+/// Every regular file below `root`, by its `/`-separated relative path.
+fn regular_files(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut pending = vec![(String::new(), root.to_path_buf())];
+    while let Some((prefix, dir)) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let relative = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if entry.path().is_dir() {
+                pending.push((format!("{relative}/"), entry.path()));
+            } else {
+                found.push((relative, entry.path()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(fs::metadata(path)?.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn mark_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn mark_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+impl InMemoryCasLeaseStore {
+    async fn tree(&self, root: Digest32) -> FabricResult<MerkleTree> {
+        let trees = self.trees.lock().await;
+        trees.get(&root).cloned().ok_or_else(|| FabricError::NotFound("unknown tree root".into()))
+    }
 }
 
 #[async_trait]
@@ -148,6 +208,7 @@ impl CasLeaseStore for InMemoryCasLeaseStore {
         map.insert(lease.lease_id, next);
         let root = Digest32(*blake3::hash(&lease.lease_id).as_bytes());
         self.pinned.lock().await.insert(root);
+        *self.fsync_epoch.lock().await += 1;
         Ok(ExtentCommitResult {
             applied_fence: next,
             new_cas_root: root,
@@ -191,6 +252,113 @@ impl CasLeaseStore for InMemoryCasLeaseStore {
         let digest = Digest32(root.root_hash);
         self.pinned.lock().await.insert(digest);
         Ok(digest)
+    }
+
+    async fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
+        if data.len() > CAS_CHUNK_BYTES {
+            return Err(FabricError::InvalidState("chunk exceeds CAS_CHUNK_BYTES".into()));
+        }
+        let digest = Digest32(*blake3::hash(data).as_bytes());
+        self.chunks.lock().await.insert(digest, data.to_vec());
+        Ok(digest)
+    }
+
+    async fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        let chunks = self.chunks.lock().await;
+        chunks.get(&digest).cloned().ok_or_else(|| FabricError::NotFound("unknown chunk".into()))
+    }
+
+    async fn has_chunk(&self, digest: Digest32) -> FabricResult<bool> {
+        Ok(self.chunks.lock().await.contains_key(&digest))
+    }
+
+    async fn ingest_tree(&self, source: &Path) -> FabricResult<Digest32> {
+        if !source.is_dir() {
+            return Err(FabricError::NotFound(format!("directory {}", source.display())));
+        }
+        let mut tree = MerkleTree::default();
+        for (relative, path) in regular_files(source).map_err(io_error)? {
+            let bytes = fs::read(&path).map_err(io_error)?;
+            let mut chunks = Vec::new();
+            for slice in bytes.chunks(CAS_CHUNK_BYTES) {
+                chunks.push(self.put_chunk(slice).await?);
+            }
+            let entry = TreeFileEntry {
+                size_bytes: bytes.len() as u64,
+                executable: is_executable(&path).map_err(io_error)?,
+                file_digest: Digest32(*blake3::hash(&bytes).as_bytes()),
+                chunks,
+            };
+            tree.files.insert(relative, entry);
+        }
+        let (_, root) = tree.encode_with_root()?;
+        self.trees.lock().await.insert(root, tree);
+        Ok(root)
+    }
+
+    async fn materialise_tree(&self, root: Digest32, target: &Path) -> FabricResult<()> {
+        let tree = self.tree(root).await?;
+        if target.exists() {
+            fs::remove_dir_all(target).map_err(io_error)?;
+        }
+        fs::create_dir_all(target).map_err(io_error)?;
+        for (relative, entry) in &tree.files {
+            let path = target.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(io_error)?;
+            }
+            let mut bytes = Vec::new();
+            for chunk in &entry.chunks {
+                bytes.extend(self.get_chunk(*chunk).await?);
+            }
+            fs::write(&path, bytes).map_err(io_error)?;
+            if entry.executable {
+                mark_executable(&path).map_err(io_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn diff_trees(&self, base: Digest32, next: Digest32) -> FabricResult<TreeDiff> {
+        Ok(self.tree(base).await?.diff(&self.tree(next).await?))
+    }
+
+    async fn latest_fsync_epoch(&self) -> FabricResult<u64> {
+        Ok(*self.fsync_epoch.lock().await)
+    }
+
+    async fn advance_fsync_epoch(&self) -> FabricResult<u64> {
+        let mut epoch = self.fsync_epoch.lock().await;
+        *epoch += 1;
+        Ok(*epoch)
+    }
+
+    async fn write_swap_extent(&self, swap_id: [u8; 16], offset: u64, data: &[u8]) -> FabricResult<()> {
+        let pages = swap_pages(offset, data.len() as u64)?;
+        let mut swap = self.swap.lock().await;
+        for (page, bytes) in pages.zip(data.chunks(CAS_CHUNK_BYTES)) {
+            swap.insert((swap_id, page), bytes.to_vec());
+        }
+        Ok(())
+    }
+
+    async fn read_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<Vec<u8>> {
+        let swap = self.swap.lock().await;
+        let mut out = Vec::new();
+        for page in swap_pages(offset, len)? {
+            match swap.get(&(swap_id, page)) {
+                Some(bytes) => out.extend_from_slice(bytes),
+                None => out.resize(out.len() + CAS_CHUNK_BYTES, 0),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn discard_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<()> {
+        let pages = swap_pages(offset, len)?;
+        let mut swap = self.swap.lock().await;
+        swap.retain(|(id, page), _| *id != swap_id || !pages.contains(page));
+        Ok(())
     }
 }
 
@@ -506,7 +674,6 @@ mod tests {
     };
     use fabric_schema::identity::EndpointRecord;
     use fabric_schema::runtime::MediaType;
-    use std::fs;
 
     fn assert_canonical<T>(name: &str, bytes: &[u8])
     where
