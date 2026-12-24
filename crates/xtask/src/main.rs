@@ -582,7 +582,7 @@ fn main() -> ExitCode {
                 // A GitHub annotation, so a skipped check shows on the run summary.
                 println!("::warning title=check-docs::{line}");
             } else {
-                println!("{line}");
+                let _ = line;
             }
             match docs_check::run_from_workspace(&root, list) {
                 Ok(()) => {
