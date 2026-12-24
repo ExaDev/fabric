@@ -38,10 +38,12 @@ use fabric_sched::{
     FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
     SynchronicityClass,
 };
+use conformance_tests::{detached_process_state, sample_memoize_key};
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::cose::{
     CoseSign1Envelope, CoseSignEnvelope, PeeringGrant, ResourceUsage, TierPerfWeight, UsageReceipt,
 };
+use fabric_schema::exec::MemoizeEntry;
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId, PrincipalId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, RootRefRecord, SecretHandlingPolicy, StackEdgeSpec,
@@ -323,29 +325,21 @@ fn chaos_02_seam_01_split_dax_and_map_private_pin() {
 #[tokio::test]
 async fn chaos_03_seam_02_hermetic_clean_exit_and_isa_guard() {
     let runner = Level2RemoteRunner::new(host_id(3));
-    let key = Digest32([0xab; 32]);
-    let res = Digest32([0xcd; 32]);
+    let key = sample_memoize_key("x86_64", "avx512");
+    let entry = MemoizeEntry {
+        observed_input_root: Digest32([0xab; 32]),
+        output_root: Digest32([0xcd; 32]),
+    };
 
     // Non-zero exit (SIGKILL/OOM) MUST record 0 memoization entries.
-    assert!(
-        !runner
-            .record_hermetic_result("x86_64", "avx512", key, res, 137)
-            .unwrap()
-    );
-    assert_eq!(runner.lookup_hermetic_memoize(key).await.unwrap(), None);
+    assert!(!runner.record_hermetic_result(&key, entry, 137).unwrap());
+    assert_eq!(runner.lookup_hermetic_memoize(&key).await.unwrap(), []);
 
     // Clean exit under avx512 records hit; scalar probe rejects cross-ISA poisoning.
-    assert!(
-        runner
-            .record_hermetic_result("x86_64", "avx512", key, res, 0)
-            .unwrap()
-    );
-    assert_eq!(runner.lookup_hermetic_memoize(key).await.unwrap(), Some(res));
-    assert_eq!(runner.lookup_hermetic_for_isa("x86_64", "scalar", key), None);
-    assert_eq!(
-        runner.lookup_hermetic_for_isa("x86_64", "avx512", key),
-        Some(res)
-    );
+    assert!(runner.record_hermetic_result(&key, entry, 0).unwrap());
+    assert_eq!(runner.lookup_hermetic_memoize(&key).await.unwrap(), [entry]);
+    let scalar = sample_memoize_key("x86_64", "scalar");
+    assert_eq!(runner.lookup_hermetic_memoize(&scalar).await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -363,6 +357,7 @@ async fn chaos_04_seam_03_async_pipefs_cutthrough_guard() {
                 pty: false,
                 memoize_hermetic: false,
                 trace: None,
+                state: detached_process_state(),
             },
         )
         .await
@@ -656,6 +651,7 @@ async fn chaos_09_seam_08_guest_bprm_binfmt_misc_and_vfork() {
                     tracestate: None,
                     baggage: Vec::new(),
                 }),
+                state: detached_process_state(),
             },
         )
         .await
