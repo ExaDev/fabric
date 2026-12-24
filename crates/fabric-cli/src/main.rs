@@ -13,7 +13,9 @@ use fabric_macos_ffi::probe_macos_dataplane;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
 #[cfg(unix)]
-use fabric_node::daemon::{open_daemon_vm_shell, read_cbor_frame, write_cbor_frame};
+use fabric_node::daemon::{
+    VmCommand, VmTerminal, open_daemon_vm_shell, read_cbor_frame, write_cbor_frame,
+};
 #[cfg(unix)]
 use fabric_schema::guest_rpc::ShellFrame;
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
@@ -739,11 +741,8 @@ async fn run_interactive_vm_shell(
         let stream = open_daemon_vm_shell(
             socket_path,
             vm_id,
-            command,
-            cwd,
-            Some(use_tty),
-            Some(rows),
-            Some(cols),
+            VmCommand { argv: command, cwd, ..Default::default() },
+            VmTerminal { tty: Some(use_tty), rows: Some(rows), cols: Some(cols) },
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1905,6 +1904,8 @@ async fn dispatch_daemon_or_probe(
                         cwd,
                         env: Vec::new(),
                         stdin: Vec::new(),
+                        exec_id: None,
+                        process: None,
                     },
                 )
                 .await

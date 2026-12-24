@@ -15,11 +15,13 @@ use std::sync::mpsc;
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
 use fabric_node::bundle::build_guest_initrd_cpio;
 use fabric_node::daemon::{
-    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, open_daemon_vm_shell,
-    read_cbor_frame, send_daemon_request, write_cbor_frame,
+    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, VmCommand, VmTerminal,
+    open_daemon_vm_shell, read_cbor_frame, send_daemon_request, write_cbor_frame,
 };
+use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit};
 use fabric_schema::guest_rpc::{
-    GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp, GuestPeerSummary, ShellFrame,
+    GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
+    GuestPeerSummary, ShellFrame,
 };
 
 #[test]
@@ -304,6 +306,8 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
         },
     )
     .await
@@ -326,15 +330,89 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     let from_guest = fs::read_to_string(ws_dir.join("from_guest.txt")).unwrap();
     assert_eq!(from_guest.trim(), "hello-from-guest");
 
-    // 3. Interactive VmShell round-trip.
+    // 3. VmExec with a user, a umask, limits and a dropped capability, which the process itself reports.
+    let process = ProcessAttributes {
+        uid: 1000,
+        gid: 1001,
+        groups: vec![10, 20],
+        umask: 0o027,
+        rlimits: vec![ResourceLimit { resource: 7, soft: 256, hard: 512 }],
+        dropped_caps: DroppedCapabilities { bounding: 1 << 21, ..Default::default() },
+        ..Default::default()
+    };
+    match send_daemon_request(
+        &sock,
+        &DaemonControlReq::VmExec {
+            vm_id_hex: vm_id_hex.clone(),
+            argv: vec!["cat".into(), "/proc/self/status".into(), "/proc/self/limits".into()],
+            cwd: Some("/".into()),
+            env: Vec::new(),
+            stdin: Vec::new(),
+            exec_id: None,
+            process: Some(process),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        DaemonControlResp::GuestExec { exit_code, stdout, stderr } => {
+            let report = String::from_utf8_lossy(&stdout);
+            assert_eq!(exit_code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+            let field = |name: &str| -> Vec<&str> {
+                let line = report.lines().find(|line| line.starts_with(name));
+                let line = line.unwrap_or_else(|| panic!("no {name} in {report}"));
+                line[name.len()..].split_whitespace().collect()
+            };
+            assert_eq!(field("Uid:"), ["1000"; 4]);
+            assert_eq!(field("Gid:"), ["1001"; 4]);
+            assert_eq!(field("Groups:"), ["10", "20"]);
+            assert_eq!(field("Umask:"), ["0027"]);
+            assert_eq!(field("Max open files"), ["256", "512", "files"]);
+            let bounding = u64::from_str_radix(field("CapBnd:")[0], 16).unwrap();
+            assert_eq!(bounding & (1 << 21), 0, "CAP_SYS_ADMIN stays in the bounding set");
+            println!("PHASE1 PROCESS STATE OK");
+        }
+        other => panic!("unexpected exec resp: {other:?}"),
+    }
+
+    // 4. A signal reaches a command that is still running.
+    let exec_id = GuestExecId([7; 16]);
+    let running = DaemonControlReq::VmExec {
+        vm_id_hex: vm_id_hex.clone(),
+        argv: vec!["sleep".into(), "1000".into()],
+        cwd: None,
+        env: Vec::new(),
+        stdin: Vec::new(),
+        exec_id: Some(exec_id),
+        process: None,
+    };
+    let running = tokio::spawn({
+        let sock = sock.clone();
+        async move { send_daemon_request(&sock, &running).await.unwrap() }
+    });
+    let signal = DaemonControlReq::VmSignal {
+        vm_id_hex: vm_id_hex.clone(),
+        exec_id,
+        signal: 15,
+        all: false,
+    };
+    // The guest refuses the signal until it has started the command.
+    while !matches!(send_daemon_request(&sock, &signal).await.unwrap(), DaemonControlResp::Ack) {
+        assert!(!running.is_finished(), "the command ended before it was signalled");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    match running.await.unwrap() {
+        DaemonControlResp::GuestExec { exit_code, .. } => assert_eq!(exit_code, 128 + 15),
+        other => panic!("unexpected exec resp: {other:?}"),
+    }
+    println!("PHASE1 SIGNAL OK");
+
+    // 5. Interactive VmShell round-trip.
     let shell_stream = open_daemon_vm_shell(
         &sock,
         &vm_id_hex,
-        vec!["/bin/sh".into()],
-        None,
-        Some(false),
-        None,
-        None,
+        VmCommand { argv: vec!["/bin/sh".into()], ..Default::default() },
+        VmTerminal { tty: Some(false), ..Default::default() },
     )
         .await
         .expect("open_daemon_vm_shell");
@@ -360,7 +438,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     assert!(shell_s.contains("shell-1") && shell_s.contains("hello-from-host"));
     println!("PHASE1 SHELL OK: {}", shell_s.trim().replace('\n', " | "));
 
-    // 4. Clean stop.
+    // 6. Clean stop.
     assert_eq!(
         send_daemon_request(
             &sock,

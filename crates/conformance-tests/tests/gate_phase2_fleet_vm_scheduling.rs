@@ -11,8 +11,8 @@ use std::fs;
 use std::net::SocketAddr;
 
 use fabric_node::daemon::{
-    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, open_daemon_vm_shell,
-    read_cbor_frame, send_daemon_request, write_cbor_frame,
+    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, VmCommand, VmTerminal,
+    open_daemon_vm_shell, read_cbor_frame, send_daemon_request, write_cbor_frame,
 };
 use fabric_node::workspace::{
     WorkspaceBundleManifest, WorkspaceFileEntry, collect_workspace_files,
@@ -223,6 +223,8 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
         },
     )
     .await
@@ -243,11 +245,8 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
     let sh = open_daemon_vm_shell(
         &sock,
         &vm_id,
-        vec!["/bin/sh".into()],
-        None,
-        Some(false),
-        None,
-        None,
+        VmCommand { argv: vec!["/bin/sh".into()], ..Default::default() },
+        VmTerminal { tty: Some(false), ..Default::default() },
     )
         .await
         .expect("remote shell");
@@ -302,6 +301,8 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
                 cwd: None,
                 env: Vec::new(),
                 stdin: Vec::new(),
+                exec_id: None,
+                process: None,
             },
         )
         .await
