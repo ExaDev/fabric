@@ -54,6 +54,47 @@ pub struct MemberId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 #[cbor(transparent)]
 pub struct PrincipalId(pub String);
 
+impl PrincipalId {
+    /// Check that this is the only spelling of its principal: one or more `/`-separated segments, each of one or more of `a-z`, `0-9`, `.`, `_`, `-`, `@` and `:`.
+    ///
+    /// Credit is minted between owners that differ, so a second accepted spelling of one owner (another case, a space) would let that owner earn credit from itself. Such a spelling is refused, never rewritten.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        let is_segment = |segment: &str| {
+            !segment.is_empty()
+                && segment.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'.' | b'_' | b'-' | b'@' | b':')
+                })
+        };
+        if self.0.split('/').all(is_segment) {
+            Ok(())
+        } else {
+            Err(SchemaError::InvalidPrincipal(self.0.clone()))
+        }
+    }
+}
+
+/// Which principal owns the machine with a host key, as bound at Day-0 enrolment (Architecture Section 6.6).
+///
+/// Wire form: a CBOR map with integer keys; new fields take the next unused key, so a reader that predates one skips it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct MachineOwnership {
+    #[n(1)]
+    pub host_id: HostId,
+    #[n(2)]
+    pub owner_principal: PrincipalId,
+    /// [`Self::DAY0_EPOCH`] at enrolment; each transfer to another owner raises it by one.
+    #[n(3)]
+    pub ownership_epoch: u64,
+}
+
+impl MachineOwnership {
+    /// `ownership_epoch` of the owner bound at enrolment.
+    pub const DAY0_EPOCH: u64 = 1;
+}
+
 /// Domain-separated entity identifier derivation:
 /// `entity_id = BLAKE3("fabric/entity_id" || u32_le(len(hw_pubkey)) || hw_pubkey || local_session_id)`.
 pub fn derive_entity_id(hw_pubkey: &[u8], local_session_id: &[u8]) -> Result<EntityId, SchemaError> {

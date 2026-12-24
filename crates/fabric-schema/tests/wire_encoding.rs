@@ -9,7 +9,7 @@ use fabric_schema::cose::{
     PeerAdvert, RevocationEntry,
 };
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestExecId, compute_stream_resume_mac};
-use fabric_schema::identity::{EntityId, FabricId, HostId, MemberId};
+use fabric_schema::identity::{EntityId, FabricId, HostId, MachineOwnership, MemberId, PrincipalId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
     VolumeRollbackPolicy,
@@ -323,6 +323,40 @@ fn borrow_drain_plan_is_a_key_map_that_new_fields_extend() {
 
     let decoded: BorrowDrainPlan = minicbor::decode(&bytes).expect("decode");
     assert_eq!(decoded, plan);
+}
+
+#[test]
+fn machine_ownership_is_a_key_map_that_new_fields_extend() {
+    let host = HostId([1; 32]);
+    let ownership = MachineOwnership {
+        host_id: host,
+        owner_principal: PrincipalId("org/lab".into()),
+        ownership_epoch: MachineOwnership::DAY0_EPOCH,
+    };
+    let bytes = cbor(&ownership);
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 3), cbor(&1_u64));
+
+    // The same record from a later version, with a field that this one does not know.
+    let mut later = Vec::new();
+    minicbor::Encoder::new(&mut later).map(4).expect("map");
+    later.extend_from_slice(&bytes[1..]);
+    minicbor::Encoder::new(&mut later).u32(4).expect("key").bytes(b"certificate").expect("value");
+    let decoded: MachineOwnership = minicbor::decode(&later).expect("decode");
+    assert_eq!(decoded, ownership);
+}
+
+#[test]
+fn a_principal_has_one_accepted_spelling() {
+    let check = |name: &str| PrincipalId(name.into()).validate();
+    for name in ["alice", "org/dept/team", "alice@example.com", "ed25519:0a1b", "org-1/lab_2"] {
+        assert_eq!(check(name), Ok(()), "{name}");
+    }
+    for name in ["", " alice", "alice ", "Alice", "al ice", "alice\n", "/alice", "alice/", "org//lab", "al\u{0456}ce"] {
+        assert!(check(name).is_err(), "{name:?} is accepted");
+    }
 }
 
 /// A guest agent from before `InRoot`, `InPidNamespace` and `JoinPidNamespace`, as far as this request goes.
