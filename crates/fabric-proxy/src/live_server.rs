@@ -336,6 +336,10 @@ async fn handle_conn(
 }
 
 async fn forward_to_backend(addr: SocketAddr, payload: &[u8]) -> FabricResult<Vec<u8>> {
+    let probe = TcpStream::connect(addr)
+        .await
+        .map_err(|e| FabricError::Transport(format!("probe backend {addr}: {e}")))?;
+    drop(probe);
     let mut cli = TcpStream::connect(addr)
         .await
         .map_err(|e| FabricError::Transport(format!("connect backend {addr}: {e}")))?;
