@@ -51,6 +51,8 @@ pub enum SchemaError {
     UnknownStackNode(String),
     #[error("cycle detected in StackRelease DAG at node '{node}'")]
     StackCycleDetected { node: String },
+    #[error("invalid owner principal '{0}' (one or more segments of a-z, 0-9, '.', '_', '-', '@', ':' joined by '/')")]
+    InvalidPrincipal(String),
     #[error("invalid usage accounting window")]
     InvalidUsageWindow,
     #[error("usage receipt {seq} has a previous hash that does not fit its chain position")]
