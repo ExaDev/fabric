@@ -38,6 +38,7 @@ use fabric_sched::{
     FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
     StoragePoolHeadroom, SynchronicityClass,
 };
+use remexec::{BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision, InterceptFlags};
 use conformance_tests::{detached_process_state, sample_memoize_key};
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::cose::{
@@ -632,13 +633,54 @@ async fn chaos_08_seam_07_hybrid_fuse_io_uring_recall() {
 
 #[tokio::test]
 async fn chaos_09_seam_08_guest_bprm_binfmt_misc_and_vfork() {
+    let hook = BprmInterceptor::default();
+    let exec = |program: &str, flags: InterceptFlags| BprmExecContext {
+        binary_name: program.into(),
+        intercept_armed: flags.intercept_armed,
+        skip_next_exec: flags.skip_next_exec,
+        in_stub: flags.in_stub,
+        ..BprmExecContext::default()
+    };
+    let local = |ctx: &BprmExecContext| match hook.evaluate_exec(ctx) {
+        InterceptDecision::RunLocal { reason, .. } => reason,
+        redirect => panic!("{} was redirected: {redirect:?}", ctx.binary_name),
+    };
+    let armed = InterceptFlags { intercept_armed: true, skip_next_exec: false, in_stub: false };
+
+    // The shell runs in the guest and passes the armed flag on to the commands that it starts.
+    let shell = exec("/bin/sh", armed);
+    assert_eq!(local(&shell), BypassReason::WrapperShellPenetration);
+    let in_shell = hook.evaluate_exec(&shell).flags_after();
+    assert_eq!(in_shell, armed);
+
+    // A shell starts a command with vfork(), so the child still shares the address space of its parent. Any other sharing keeps the command here.
+    let child = in_shell.after_copy_process();
+    let command = BprmExecContext { mm_users: 2, vfork_done: true, ..exec("/usr/bin/cc", child) };
+    assert_eq!(
+        local(&BprmExecContext { vfork_done: false, ..command.clone() }),
+        BypassReason::SharedMm
+    );
+    let redirect = hook.evaluate_exec(&command);
+    assert!(matches!(redirect, InterceptDecision::RedirectToStub { .. }), "{redirect:?}");
+
+    // The kernel remembers the redirect in the task. Whatever the stub starts itself runs here, also when the task was armed again, and is no longer the stub.
+    let stub = redirect.flags_after();
+    assert_eq!(stub, InterceptFlags { intercept_armed: false, skip_next_exec: false, in_stub: true });
+    for flags in [stub, InterceptFlags { intercept_armed: true, ..stub }] {
+        let original = exec("/usr/bin/cc", flags);
+        assert_eq!(local(&original), BypassReason::AlreadyInStub);
+        assert!(!hook.evaluate_exec(&original).flags_after().in_stub);
+    }
+    assert!(!stub.after_copy_process().in_stub);
+
+    // The command leaves the guest with the environment of its caller, where nothing marks the redirect.
     let runner = Level2RemoteRunner::new(host_id(9));
     let handle = runner
         .spawn(
             [9; 16],
             ExecSpec {
-                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
-                env: vec![("FABRIC_IN_STUB".into(), "1".into()), ("INTERCEPT_ARMED".into(), "0".into())],
+                argv: vec![command.binary_name, "-c".into(), "main.c".into()],
+                env: vec![("LANG".into(), "C".into())],
                 cwd: "/workspace".into(),
                 uid: 1000,
                 gid: 1000,
