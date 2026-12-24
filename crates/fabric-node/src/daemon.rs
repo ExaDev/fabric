@@ -1515,7 +1515,14 @@ const MACHINE_OWNERS_FILE: &str = "machine_owners.cbor";
 fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistry> {
     let path = state_dir.join(MACHINE_OWNERS_FILE);
     if !path.exists() {
-        return Ok(MachineOwnershipRegistry::default());
+        let mut owners = MachineOwnershipRegistry::default();
+        let peers = fs::read_to_string(state_dir.join("authorized_peers")).unwrap_or_default();
+        for line in peers.lines().filter(|line| !line.starts_with('#')) {
+            if let Some((host, label)) = line.split_once(' ') {
+                owners.bind_at_enrolment(parse_host_id_hex(host)?, PrincipalId(label.into()))?;
+            }
+        }
+        return Ok(owners);
     }
     let bytes = fs::read(&path)
         .map_err(|e| FabricError::Transport(format!("read {MACHINE_OWNERS_FILE}: {e}")))?;
