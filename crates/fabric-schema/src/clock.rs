@@ -215,17 +215,33 @@ impl LeaseTimingPolicy {
         t_req_send_boot.checked_add_ms(lease_ttl_ms)
     }
 
-    /// Compute conservative GC amnesia hold `gc_start_boot + T_gc_grace + epsilon`.
+    /// Compute the GC amnesia hold `gc_start_boot + T_gc_grace`, where `gc_start_boot` is the boot or resume time of the shard. No clock-skew allowance is added, because both ends are read from the shard's own clock.
     pub fn gc_amnesia_until(&self, gc_start_boot: BootTime) -> Result<BootTime, SchemaError> {
-        gc_start_boot
-            .checked_add_ms(self.t_gc_grace_ms)?
-            .checked_add_ms(self.epsilon_ms)
+        gc_start_boot.checked_add_ms(self.t_gc_grace_ms)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_amnesia_hold_is_the_grace_window_alone() {
+        let policy = LeaseTimingPolicy {
+            t_gc_grace_ms: 60_000,
+            epsilon_ms: 500,
+            ..LeaseTimingPolicy::default()
+        };
+        let gc_start_boot = BootTime::from_millis(1_000);
+        assert_eq!(
+            policy.gc_amnesia_until(gc_start_boot),
+            Ok(BootTime::from_millis(61_000))
+        );
+        assert_eq!(
+            policy.gc_amnesia_until(BootTime::from_millis(u64::MAX)),
+            Err(SchemaError::TimestampOverflow)
+        );
+    }
 
     #[test]
     fn boot_time_now_is_monotonic_and_darwin_clock_roundtrips() {
