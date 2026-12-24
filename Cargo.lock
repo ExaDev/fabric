@@ -932,12 +932,12 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "link-core"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+source = "git+https://github.com/Mearman/linkd.git?rev=d67a6028499273d810ea3f4959252e41bb4f6a13#d67a6028499273d810ea3f4959252e41bb4f6a13"
 
 [[package]]
 name = "link-linux"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+source = "git+https://github.com/Mearman/linkd.git?rev=d67a6028499273d810ea3f4959252e41bb4f6a13#d67a6028499273d810ea3f4959252e41bb4f6a13"
 dependencies = [
  "link-core",
  "serde",
@@ -947,7 +947,7 @@ dependencies = [
 [[package]]
 name = "link-macos"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+source = "git+https://github.com/Mearman/linkd.git?rev=d67a6028499273d810ea3f4959252e41bb4f6a13#d67a6028499273d810ea3f4959252e41bb4f6a13"
 dependencies = [
  "link-core",
  "serde",
@@ -957,7 +957,7 @@ dependencies = [
 [[package]]
 name = "linkd-fabric"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=142c3d5908bed15d27f2691299b4c9c65c9bc86f#142c3d5908bed15d27f2691299b4c9c65c9bc86f"
+source = "git+https://github.com/Mearman/linkd.git?rev=d67a6028499273d810ea3f4959252e41bb4f6a13#d67a6028499273d810ea3f4959252e41bb4f6a13"
 dependencies = [
  "async-trait",
  "fabric-schema",
