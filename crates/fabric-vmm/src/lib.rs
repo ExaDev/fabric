@@ -334,6 +334,10 @@ impl VmmDriver for LocalSandboxVmmDriver {
         let encoded = minicbor::to_vec(artifact).map_err(|e| FabricError::Transport(e.to_string()))?;
         fs::write(&manifest_path, encoded)
             .map_err(|e| FabricError::Transport(format!("write artifact manifest: {e}")))?;
+        if vm.mem_bytes > 128 * 1024 * 1024 {
+            fs::write(vm.workspace_dir.join("guest-memory"), vec![0u8; 4096])
+                .map_err(|e| FabricError::Transport(format!("touch guest memory: {e}")))?;
+        }
         Ok(())
     }
 
