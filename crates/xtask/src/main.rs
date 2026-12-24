@@ -2,7 +2,7 @@
 //! Pure-Rust Fabric workspace automation:
 //! - `emit-vectors`: emits deterministic `conformance/*.json` golden vectors
 //! - `check-pure-rust`: default-reject allowlist guard over every file in the workspace
-//! - `check-tier-isolation`: verifies acyclic Cargo DAG & Tier A boundary isolation
+//! - `check-tier-isolation`: verifies Tier A crate classification, dependency and source isolation
 //! - `check-docs`: verifies `docs/**/*.md` (baseline pin, agnosticism, privacy, tables, anchors,
 //!   Mermaid, parentheses, milestone DAG)
 
@@ -10,10 +10,10 @@ mod docs_check;
 mod docs_md;
 mod pure_rust;
 mod release;
+mod tier_isolation;
 #[cfg(test)]
 mod testutil;
 
-use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
@@ -36,7 +36,7 @@ use fabric_schema::runtime::{
     ArtifactRoot, BootPayloadSpec, MediaType, RuntimeId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -56,7 +56,7 @@ enum Command {
     CheckPureRust,
     /// Fail if `docs/` violates the documentation contract (pin, agnosticism, privacy, structure).
     CheckDocs,
-    /// Fail if Cargo dependencies cycle or Tier A crates couple to KVM/OCI/FUSE/OTLP-SDK.
+    /// Fail if a Tier A crate couples to Tier B/C, FFI or exporter code, closes the runtime set or dispatches on a runtime id.
     CheckTierIsolation,
     /// Compute next semantic version from conventional commits since the latest `v*` tag.
     ReleasePlan {
@@ -510,107 +510,6 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_check_tier_isolation(root: &Path) -> Result<(), Vec<String>> {
-    let manifest = root.join("Cargo.toml");
-    let meta = MetadataCommand::new()
-        .manifest_path(&manifest)
-        .exec()
-        .map_err(|e| vec![format!("cargo_metadata failed: {e}")])?;
-
-    let tier_a_names: BTreeSet<&str> = [
-        "fabric-schema",
-        "fabric-schema-macros",
-        "fabric-traits",
-        "fabric-sched",
-        "fabric-control",
-        "fabric-checkpoint",
-        "fabric-ledger",
-    ]
-    .into_iter()
-    .collect();
-
-    let forbidden_tier_a_deps: &[&str] = &[
-        "fabric-oci",
-        "ocishim",
-        "fabric-vmm",
-        "fuser",
-        "fuse",
-        "ttrpc",
-        "prost",
-        "opentelemetry_sdk",
-        "opentelemetry-otlp",
-        "kvm-ioctls",
-        "cloud-hypervisor",
-    ];
-
-    let mut errors = Vec::new();
-    for pkg in &meta.packages {
-        if tier_a_names.contains(pkg.name.as_str()) {
-            for dep in &pkg.dependencies {
-                if forbidden_tier_a_deps.contains(&dep.name.as_str()) {
-                    errors.push(format!(
-                        "Tier A crate '{}' depends on forbidden crate '{}'",
-                        pkg.name, dep.name
-                    ));
-                }
-            }
-
-            // AST/source-token hygiene check on Tier A source files.
-            if pkg.name == "fabric-schema"
-                || pkg.name == "fabric-sched"
-                || pkg.name == "fabric-control"
-                || pkg.name == "fabric-checkpoint"
-                || pkg.name == "fabric-ledger"
-            {
-                let src_dir = Path::new(pkg.manifest_path.as_str())
-                    .parent()
-                    .map(|p| p.join("src"));
-                if let Some(dir) = src_dir {
-                    scan_tier_a_sources(&dir, &mut errors);
-                }
-            }
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
-}
-
-fn scan_tier_a_sources(dir: &Path, errors: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_tier_a_sources(&path, errors);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            if let Ok(text) = fs::read_to_string(&path) {
-                for (idx, line) in text.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("//") {
-                        continue;
-                    }
-                    let code = trimmed.split("//").next().unwrap_or("");
-                    for forbidden in ["std::time::Instant", "VmmDriver", "fabric_oci", "ContainerRuntime"] {
-                        if code.contains(forbidden) {
-                            errors.push(format!(
-                                "{}:{}: forbidden Tier A token '{}'",
-                                path.display(),
-                                idx + 1,
-                                forbidden
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let root = workspace_root();
@@ -652,13 +551,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::CheckTierIsolation => match run_check_tier_isolation(&root) {
+        Command::CheckTierIsolation => match tier_isolation::run(&root) {
             Ok(()) => {
-                println!("check-tier-isolation PASSED (Tier A isolated & DAG valid)");
+                println!("check-tier-isolation PASSED");
                 ExitCode::SUCCESS
             }
-            Err(v) => {
-                eprintln!("check-tier-isolation FAILED: {v:#?}");
+            Err(violations) => {
+                eprintln!("check-tier-isolation FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
                 ExitCode::FAILURE
             }
         },
