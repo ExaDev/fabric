@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use fabric_checkpoint::LocalCasStore;
+use fabric_ledger::FabricLedger;
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
@@ -503,6 +504,14 @@ pub enum DaemonControlReq {
         #[n(2)]
         memory_bytes: u64,
     },
+    /// Plan `units` of `fabric drain --borrow` for this host against the daemon's own ledger, lending from its joined peers.
+    ///
+    /// Answered with `DaemonControlResp::BorrowDrainPlan`, or `Error` when the ledger refuses (no credit-minting lender covers `units` within the caps, or `units` is not positive).
+    #[n(36)]
+    PlanBorrowDrain {
+        #[n(0)]
+        units: i64,
+    },
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -721,6 +730,8 @@ pub enum DaemonControlResp {
     },
     #[n(27)]
     PoolExecResult(#[n(0)] Vec<fabric_schema::guest_rpc::PoolExecNodeResult>),
+    #[n(28)]
+    BorrowDrainPlan(#[n(0)] fabric_schema::cose::BorrowDrainPlan),
 }
 
 #[repr(u8)]
@@ -1438,6 +1449,7 @@ pub struct FabricDaemon {
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
+    ledger: Arc<FabricLedger>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
@@ -1604,6 +1616,7 @@ impl FabricDaemon {
             elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
+            ledger: Arc::new(FabricLedger::default()),
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2033,6 +2046,11 @@ impl FabricDaemon {
 
     pub fn identity(&self) -> &HostIdentityAnchor {
         &self.identity
+    }
+
+    /// The ledger `fabricd` plans against. It knows only the owners recorded in it, so until owners are recorded every borrow-drain plan is refused.
+    pub fn ledger(&self) -> &FabricLedger {
+        &self.ledger
     }
 
     pub fn local_meta(&self) -> PeerMeta {
@@ -3389,6 +3407,18 @@ impl FabricDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonControlReq::PlanBorrowDrain { units } => {
+                let lenders: Vec<HostId> = self.peers.lock().await.keys().copied().collect();
+                match self
+                    .ledger
+                    .plan_borrow_drain(self.identity.host_id, &lenders, units)
+                {
+                    Ok(plan) => DaemonControlResp::BorrowDrainPlan(plan),
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
     }
 

@@ -664,6 +664,7 @@ dependencies = [
  "ed25519-dalek",
  "fabric-adopt",
  "fabric-checkpoint",
+ "fabric-ledger",
  "fabric-linux-ffi",
  "fabric-macos-ffi",
  "fabric-proxy",
