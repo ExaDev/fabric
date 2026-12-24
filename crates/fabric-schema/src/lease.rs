@@ -90,7 +90,7 @@ pub struct LeaseRecord {
     pub deadline_boot: BootTime,
     #[n(9)]
     pub local_epoch_e_expiry_ms: u64,
-    #[n(10)]
+    #[cbor(n(10), with = "crate::extension_bag")]
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 
@@ -189,7 +189,7 @@ pub struct StackNodeSpec {
     pub volume_rollback: VolumeRollbackPolicy,
     #[n(6)]
     pub secret_policy: SecretHandlingPolicy,
-    #[n(7)]
+    #[cbor(n(7), with = "crate::extension_bag")]
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 

@@ -10,7 +10,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct FabricId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 5]);
+#[cbor(transparent)]
+pub struct FabricId(#[cbor(with = "minicbor::bytes")] pub [u8; 5]);
 
 impl FabricId {
     /// Parse a 10-hex-character 40-bit Fabric ID.
@@ -29,19 +30,22 @@ impl FabricId {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct HostId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 32]);
+#[cbor(transparent)]
+pub struct HostId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 
 /// 256-bit deterministic entity identifier used for `wg_vip` allocation.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct EntityId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 32]);
+#[cbor(transparent)]
+pub struct EntityId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 
 /// 256-bit group / team / tenant membership identifier.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct MemberId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 32]);
+#[cbor(transparent)]
+pub struct MemberId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 
 /// Domain-separated entity identifier derivation:
 /// `entity_id = BLAKE3("fabric/entity_id" || u32_le(len(hw_pubkey)) || hw_pubkey || local_session_id)`.

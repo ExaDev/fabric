@@ -46,7 +46,7 @@ struct WireClaimSpec {
     vcpus: u32,
     #[n(9)]
     memory_bytes: u64,
-    #[n(10)]
+    #[cbor(n(10), with = "fabric_schema::extension_bag")]
     extra: BTreeMap<String, Vec<u8>>,
 }
 

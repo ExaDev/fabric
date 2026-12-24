@@ -36,18 +36,20 @@ impl CoseAlgorithm {
 }
 
 /// Protected header encoded inside `COSE_Sign1` / `COSE_Sign` (`bstr` of canonical CBOR).
+///
+/// Labels are the RFC 9052 common header parameters: `1` alg, `2` crit, `3` content type, `4` kid (the bare 32-byte signer identity as a `bstr`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct CoseProtectedHeader {
     #[n(1)]
     pub alg: CoseAlgorithm,
-    #[n(4)]
-    pub kid: Option<HostId>,
+    /// Critical header IDs that verifiers must understand (Obligation #1). Omitted from the wire when empty, because RFC 9052 Section 3.1 requires at least one label in a `crit` that is present.
+    #[cbor(n(2), skip_if = "Vec::is_empty")]
+    pub crit: Vec<i64>,
     #[n(3)]
     pub content_type: Option<String>,
-    /// Critical header IDs that verifiers must understand (Obligation #1).
-    #[n(2)]
-    pub crit: Vec<i64>,
+    #[n(4)]
+    pub kid: Option<HostId>,
 }
 
 /// Single-signer RFC 9052 `COSE_Sign1` envelope (`[protected, unprotected, payload, signature]`).
@@ -56,7 +58,7 @@ pub struct CoseProtectedHeader {
 pub struct CoseSign1Envelope {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub protected_bytes: Vec<u8>,
-    #[n(1)]
+    #[cbor(n(1), with = "crate::extension_bag")]
     pub unprotected: BTreeMap<i64, Vec<u8>>,
     #[cbor(n(2), with = "minicbor::bytes")]
     pub payload: Vec<u8>,
@@ -70,7 +72,7 @@ pub struct CoseSign1Envelope {
 pub struct CoseSignatureEntry {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub protected_bytes: Vec<u8>,
-    #[n(1)]
+    #[cbor(n(1), with = "crate::extension_bag")]
     pub unprotected: BTreeMap<i64, Vec<u8>>,
     #[cbor(n(2), with = "minicbor::bytes")]
     pub signature: Vec<u8>,
@@ -82,7 +84,7 @@ pub struct CoseSignatureEntry {
 pub struct CoseSignEnvelope {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub protected_bytes: Vec<u8>,
-    #[n(1)]
+    #[cbor(n(1), with = "crate::extension_bag")]
     pub unprotected: BTreeMap<i64, Vec<u8>>,
     #[cbor(n(2), with = "minicbor::bytes")]
     pub payload: Vec<u8>,
@@ -323,6 +325,8 @@ fn validate_protected_header(header: &CoseProtectedHeader) -> Result<(), SchemaE
 
 // ---------------------------------------------------------------------------
 // Core & Fabric Canonical Security Envelope Payloads (Integer Keys 1..N)
+//
+// The `n(..)` indices below are the canonical key map every implementation of these envelopes shares. An index is never renumbered or reused; `tests/wire_encoding.rs` pins them.
 // ---------------------------------------------------------------------------
 
 /// Envelope #1: Attenuatable capability token (`wire-mesh-kernel` + Fabric).
@@ -359,7 +363,7 @@ pub struct CapabilityToken {
     pub memoize_scope: Option<String>,
     #[cbor(n(15), with = "minicbor::bytes")]
     pub nonce: [u8; 16],
-    #[n(16)]
+    #[cbor(n(16), with = "crate::extension_bag")]
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 
