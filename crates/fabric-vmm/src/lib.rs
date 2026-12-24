@@ -271,6 +271,11 @@ impl LocalSandboxVmmDriver {
         })
     }
 
+    /// Number of pre-warmed slots a claim can still take, so a claim that creates a VM instead of taking one is observable.
+    pub async fn warm_slots_available(&self) -> usize {
+        self.warm_pool.lock().await.len()
+    }
+
     /// Inspect ELF magic (`\x7fELF`) for Level 0 declarative `BootPayloadSpec` images on disk.
     pub fn verify_elf_file(path: &Path) -> FabricResult<Digest32> {
         let bytes =
