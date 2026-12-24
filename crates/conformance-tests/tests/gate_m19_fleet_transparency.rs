@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! Gate M19 conformance tests:
 //! - Headroom-aware VM right-sizing bounded across eligible failover peers + macOS `vm_stat`
-//! - `ExecIsolated` / `MetalComputeMulti` / expanded `CudaRpcOp` CBOR roundtrips
+//! - `ExecIsolated` / `ExecIsolatedProcess` / `MetalComputeMulti` / expanded `CudaRpcOp` CBOR roundtrips
 //! - Pre-`execve()` `node-bound` CUDA ELF heuristic and `LD_LIBRARY_PATH` stripping
 //! - Live macOS multi-buffer Metal 2D compute execution (on macOS hosts)
 
@@ -9,8 +9,9 @@ use fabric_node::daemon_m19::set_cmdline_swap_mb;
 use fabric_node::sizing::{HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use fabric_node::workspace::parse_macos_vm_stat_available_bytes;
 use fabric_remexec_preload::{requires_node_bound_cuda_elf, strip_fabric_lib_from_ld_path};
+use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
-    CudaRpcOp, CudaRpcReply, GuestAgentReq, GuestFleetReq, GuestFleetResp, RawBuffer,
+    CudaRpcOp, CudaRpcReply, GuestAgentReq, GuestExecId, GuestFleetReq, GuestFleetResp, RawBuffer,
 };
 
 #[test]
@@ -60,16 +61,32 @@ Pages purgeable:                              500.
 
 #[test]
 fn gate_m19_wire_roundtrips_and_node_bound_heuristic() {
-    let req = GuestAgentReq::ExecIsolated {
-        argv: vec!["jq".into(), "--version".into()],
-        cwd: Some("/workspace".into()),
-        env: vec![("K".into(), "V".into())],
-        stdin: b"hello".to_vec(),
-        rootfs_epoch: 42,
-    };
-    let enc = minicbor::to_vec(&req).unwrap();
-    let dec: GuestAgentReq = minicbor::decode(&enc).unwrap();
-    assert_eq!(dec, req);
+    let argv = vec!["jq".to_string(), "--version".to_string()];
+    let cwd = Some("/workspace".to_string());
+    let env = vec![("K".to_string(), "V".to_string())];
+    let stdin = b"hello".to_vec();
+    for req in [
+        GuestAgentReq::ExecIsolated {
+            argv: argv.clone(),
+            cwd: cwd.clone(),
+            env: env.clone(),
+            stdin: stdin.clone(),
+            rootfs_epoch: 42,
+        },
+        GuestAgentReq::ExecIsolatedProcess {
+            argv,
+            cwd,
+            env,
+            stdin,
+            rootfs_epoch: 42,
+            exec_id: Some(GuestExecId([7; 16])),
+            process: Some(ProcessAttributes { uid: 1000, gid: 1001, ..Default::default() }),
+        },
+    ] {
+        let enc = minicbor::to_vec(&req).unwrap();
+        let dec: GuestAgentReq = minicbor::decode(&enc).unwrap();
+        assert_eq!(dec, req);
+    }
 
     for op in [
         CudaRpcOp::MemGetInfo,

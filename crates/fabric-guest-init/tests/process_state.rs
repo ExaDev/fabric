@@ -29,11 +29,13 @@ const SIGKILL: u32 = 9;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Start {
     Exec,
+    /// In a mount namespace of its own, as in a warm microVM that takes the commands of others.
+    Isolated,
     Pipes,
     Terminal,
 }
 
-const EVERY_START: [Start; 3] = [Start::Exec, Start::Pipes, Start::Terminal];
+const EVERY_START: [Start; 4] = [Start::Exec, Start::Isolated, Start::Pipes, Start::Terminal];
 
 /// A connection to an agent serving one request on a thread of its own, which has the capabilities of the calling thread.
 fn connect() -> UnixStream {
@@ -80,9 +82,22 @@ impl Run {
         let Self { argv, env, exec_id, process } = self;
         let cwd = Some("/".to_string());
         let mut agent = connect();
-        if start == Start::Exec {
+        if matches!(start, Start::Exec | Start::Isolated) {
             let stdin = Vec::new();
-            let request = GuestAgentReq::ExecProcess { argv, cwd, env, stdin, exec_id, process };
+            let request = if start == Start::Exec {
+                GuestAgentReq::ExecProcess { argv, cwd, env, stdin, exec_id, process }
+            } else {
+                let rootfs_epoch = 1;
+                GuestAgentReq::ExecIsolatedProcess {
+                    argv,
+                    cwd,
+                    env,
+                    stdin,
+                    rootfs_epoch,
+                    exec_id,
+                    process,
+                }
+            };
             write_frame(&mut agent, &request).unwrap();
             return match read_frame(&mut agent).unwrap() {
                 GuestAgentResp::ExecResult { exit_code, stdout, stderr } => {
@@ -150,6 +165,11 @@ fn wait_for(file: &Path) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("the command never created {}", file.display());
+}
+
+/// A directory for files that a command creates and the test sees. A command in a namespace of its own shares only a few mounts with the test, `/dev` among them.
+fn shared_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm").unwrap()
 }
 
 /// The words after `name` in a report of `/proc/<pid>/status` or `/proc/<pid>/limits`.
@@ -304,6 +324,31 @@ fn the_command_starts_with_the_signal_dispositions_and_mask() {
     }
 }
 
+/// Without root, or with its state applied too early, a command stays in the namespace of the agent.
+#[test]
+#[ignore = "needs root to make a mount namespace"]
+fn an_isolated_command_of_a_user_has_a_mount_namespace_of_its_own() {
+    assert_root();
+    let user = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };
+    let own = std::fs::read_link("/proc/self/ns/mnt").unwrap();
+    let namespace = |start| {
+        let run = Run::new(&["readlink", "/proc/self/ns/mnt"]).with_process(&user);
+        let (code, output) = run.start(start).unwrap();
+        assert_eq!(code, 0, "{start:?}: {output}");
+        output.trim().to_string()
+    };
+    assert_eq!(namespace(Start::Exec), own.to_str().unwrap());
+    assert_ne!(namespace(Start::Isolated), own.to_str().unwrap());
+}
+
+#[test]
+#[ignore = "needs root to make a mount namespace"]
+fn a_command_in_a_mount_namespace_of_its_own_receives_signals() {
+    assert_root();
+    assert_signals_reach_a_command(Start::Isolated, 50);
+    assert_signals_reach_all_of_a_command(Start::Isolated, 51);
+}
+
 /// Set for the run of a test inside a mount namespace of its own.
 const IN_NAMESPACE: &str = "FABRIC_TEST_IN_NAMESPACE";
 
@@ -401,39 +446,47 @@ fn arguments_of_a_command_do_not_reach_the_helper() {
 
 #[test]
 fn a_running_command_receives_a_signal() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = r#"trap 'echo caught; exit 3' USR1; : > "$1"; while :; do sleep 0.1; done"#;
     for (id, start) in (10..).zip(EVERY_START) {
-        let ready = dir.path().join(id.to_string());
-        let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(id);
-        let running = run.in_background(start);
-        wait_for(&ready);
-        signal_running(id, SIGUSR1, false);
-        assert_eq!(running.join().unwrap(), Ok((3, "caught\n".into())), "{start:?}");
+        assert_signals_reach_a_command(start, id);
     }
+}
+
+fn assert_signals_reach_a_command(start: Start, id: u8) {
+    let dir = shared_dir();
+    let ready = dir.path().join("ready");
+    let script = r#"trap 'echo caught; exit 3' USR1; : > "$1"; while :; do sleep 0.1; done"#;
+    let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(id);
+    let running = run.in_background(start);
+    wait_for(&ready);
+    signal_running(id, SIGUSR1, false);
+    assert_eq!(running.join().unwrap(), Ok((3, "caught\n".into())), "{start:?}");
 }
 
 #[test]
 fn a_signal_to_all_reaches_what_the_command_started() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = r#"sleep 1000 & : > "$1"; wait"#;
     for (id, start) in (20..).zip(EVERY_START) {
-        let ready = dir.path().join(id.to_string());
-        let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(id);
-        let running = run.in_background(start);
-        wait_for(&ready);
-        // The end of its first process hangs up a terminal, which ends the rest by itself.
-        if start != Start::Terminal {
-            signal_running(id, SIGTERM, false);
-            // The rest holds the output open, so the command is still there to be signalled.
-            signal_running(id, SIGKILL, true);
-        } else {
-            signal_running(id, SIGTERM, true);
-        }
-        let (code, _) = running.join().unwrap().unwrap();
-        // Two signals in a row may find the first process still ending from the earlier one.
-        assert!([128 + 15, 128 + 9].contains(&code), "{start:?}: {code}");
+        assert_signals_reach_all_of_a_command(start, id);
     }
+}
+
+fn assert_signals_reach_all_of_a_command(start: Start, id: u8) {
+    let dir = shared_dir();
+    let ready = dir.path().join("ready");
+    let script = r#"sleep 1000 & : > "$1"; wait"#;
+    let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(id);
+    let running = run.in_background(start);
+    wait_for(&ready);
+    // The end of its first process hangs up a terminal, which ends the rest by itself.
+    if start != Start::Terminal {
+        signal_running(id, SIGTERM, false);
+        // The rest holds the output open, so the command is still there to be signalled.
+        signal_running(id, SIGKILL, true);
+    } else {
+        signal_running(id, SIGTERM, true);
+    }
+    let (code, _) = running.join().unwrap().unwrap();
+    // Two signals in a row may find the first process still ending from the earlier one.
+    assert!([128 + 15, 128 + 9].contains(&code), "{start:?}: {code}");
 }
 
 #[test]
@@ -442,7 +495,7 @@ fn a_command_is_signalled_only_by_its_own_id_while_it_runs() {
         call(&GuestAgentReq::Signal { exec_id: GuestExecId([id; 16]), signal, all: false })
     };
     let is_refused = |response| matches!(response, GuestAgentResp::Error { .. });
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shared_dir();
     let ready = dir.path().join("ready");
     let script = r#": > "$1"; exec sleep 1000"#;
     let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(30);
