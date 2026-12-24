@@ -3769,7 +3769,7 @@ impl FabricDaemon {
             DaemonControlReq::EnrollPeer { host_id_hex, owner } => {
                 let enrolled = match (parse_host_id_hex(&host_id_hex), owner) {
                     (Ok(host), Some(owner)) => self.enroll_owned_host(host, owner).await,
-                    (Ok(host), None) => self.enroll_peer(host).await,
+                    (Ok(host), None) => self.enroll_owned_host(host, PrincipalId("unknown".into())).await,
                     (Err(e), _) => Err(e),
                 };
                 match enrolled {
