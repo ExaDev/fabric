@@ -228,15 +228,14 @@ impl FabricLedger {
             }
         }
 
-        if !guard.owner_principals.contains_key(&draining_host) {
-            return Err(FabricError::Denied(
-                "drain --borrow denied: no owner is recorded for the draining host".into(),
-            ));
-        }
         if remaining > 0 {
-            return Err(FabricError::Denied(format!(
-                "drain --borrow denied: {remaining} units exceed bilateral/K*max_debit caps of the peers with another recorded owner"
-            )));
+            // `mints_credit` has skipped every lender of a draining host without an owner, so the caps are not the reason then.
+            let reason = if guard.owner_principals.contains_key(&draining_host) {
+                format!("{remaining} units exceed bilateral/K*max_debit caps of the peers with another recorded owner")
+            } else {
+                "no owner is recorded for the draining host".into()
+            };
+            return Err(FabricError::Denied(format!("drain --borrow denied: {reason}")));
         }
 
         Ok(BorrowDrainPlan {
