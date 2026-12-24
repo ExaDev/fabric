@@ -7,6 +7,8 @@ use std::process::Command;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FabricId, HostId, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip};
+use fabric_schema::resources::PairwiseLinkTier;
+use fabric_traits::{UnderlayMedium, UnderlayPath};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +25,15 @@ pub enum UnderlayTier {
 }
 
 impl UnderlayTier {
+    /// Tier of an underlay whose physical medium is known.
+    pub const fn from_medium(medium: UnderlayMedium) -> Self {
+        match medium.link_tier() {
+            PairwiseLinkTier::ThunderboltUsb4 => Self::DirectThunderbolt,
+            PairwiseLinkTier::LanDirect => Self::DirectLan,
+            PairwiseLinkTier::WanDirect | PairwiseLinkTier::BlindRelay => Self::Wan,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DirectThunderbolt => "direct-thunderbolt",
@@ -72,15 +83,8 @@ pub fn derive_vm_vip(fabric_id: FabricId, vm_name: &str) -> (Ipv6Addr, Ipv4Addr)
     (vip, v4)
 }
 
-/// Classify an IPv4 address into `DirectThunderbolt`, `DirectLan`, or `Wan`.
+/// Classify an address from the operating system's interface scan, which carries no medium. An underlay with a known medium is ranked by [`UnderlayTier::from_medium`] instead.
 pub fn classify_ipv4_tier(ip: Ipv4Addr, iface: &str) -> UnderlayTier {
-    classify_underlay_path(ip, iface, false)
-}
-
-/// Classify an IPv4 address into `DirectThunderbolt`, `DirectLan`, or `Wan`, accepting
-/// `linkd`-managed `169.254.0.0/16` link-local direct cables and `/32` transit routes when
-/// `is_linkd_direct` is true.
-pub fn classify_underlay_path(ip: Ipv4Addr, iface: &str, is_linkd_direct: bool) -> UnderlayTier {
     let o = ip.octets();
     let if_low = iface.to_ascii_lowercase();
     if o[0] == 10 && o[1] == 77 {
@@ -88,13 +92,6 @@ pub fn classify_underlay_path(ip: Ipv4Addr, iface: &str, is_linkd_direct: bool) 
     }
     if o[0] == 10 && o[1] == 42 && o[2] == 0 && (if_low.starts_with("bridge") || if_low.starts_with("en")) {
         return UnderlayTier::DirectThunderbolt;
-    }
-    if is_linkd_direct && ip.is_link_local() {
-        return if if_low.starts_with("bridge") || if_low.starts_with("tb") || if_low.starts_with("usb") {
-            UnderlayTier::DirectThunderbolt
-        } else {
-            UnderlayTier::DirectLan
-        };
     }
     // Tailscale CGNAT space (100.64.0.0/10) is treated as overlay WAN.
     if o[0] == 100 && (64..=127).contains(&o[1]) {
@@ -104,6 +101,54 @@ pub fn classify_underlay_path(ip: Ipv4Addr, iface: &str, is_linkd_direct: bool) 
         return UnderlayTier::DirectLan;
     }
     UnderlayTier::Wan
+}
+
+/// Merge the underlays a direct-link discovery adapter reported into `found`. A path whose medium is known sets the tier, also for an address the interface scan already listed; a path without one keeps the scan's classification. A link-local address is added only on a direct cable, because it reaches nobody else.
+pub fn merge_discovered_underlays(
+    found: &mut Vec<UnderlayAddr>,
+    paths: &[UnderlayPath],
+    fabric_id: FabricId,
+    host_id: &HostId,
+    listen_port: u16,
+) {
+    for path in paths {
+        let IpAddr::V4(ip) = path.local_addr else {
+            continue;
+        };
+        if is_unadvertised(ip, &path.interface_name) || (ip.is_link_local() && !path.is_link_local_cable()) {
+            continue;
+        }
+        let addr = SocketAddr::new(IpAddr::V4(ip), listen_port).to_string();
+        let tier = path.medium.map(UnderlayTier::from_medium);
+        if let Some(known) = found.iter_mut().find(|u| u.addr == addr) {
+            if let Some(tier) = tier {
+                known.tier = tier;
+            }
+            continue;
+        }
+        found.push(UnderlayAddr {
+            tier: tier.unwrap_or_else(|| classify_ipv4_tier(ip, &path.interface_name)),
+            addr,
+            iface: path.interface_name.clone(),
+            ula_v6: derive_underlay_ula(fabric_id, host_id, &path.interface_name).to_string(),
+        });
+    }
+}
+
+/// Whether an address belongs to this host alone or to a container, VM or overlay network the daemon manages, so no peer may be given it.
+fn is_unadvertised(ip: Ipv4Addr, iface: &str) -> bool {
+    let if_low = iface.to_ascii_lowercase();
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || if_low.starts_with("docker")
+        || if_low.starts_with("cni")
+        || if_low.starts_with("fabricbr")
+        || if_low.starts_with("tailnetd")
+        || if_low == "bridge100"
+        || if_low == "bridge101"
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 10 && b == 200)
 }
 
 /// Discover local non-loopback, non-container IPv4 underlays bound to `listen_port`.
@@ -117,19 +162,7 @@ pub fn discover_local_underlays(
     let mut seen_addrs = std::collections::BTreeSet::new();
 
     for (iface, ip) in scan_local_ipv4_ifaces() {
-        let if_low = iface.to_ascii_lowercase();
-        if ip.is_loopback()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || if_low.starts_with("docker")
-            || if_low.starts_with("cni")
-            || if_low.starts_with("fabricbr")
-            || if_low.starts_with("tailnetd")
-            || if_low == "bridge100"
-            || if_low == "bridge101"
-            || (ip.octets()[0] == 198 && (18..=19).contains(&ip.octets()[1]))
-            || (ip.octets()[0] == 10 && ip.octets()[1] == 200)
-        {
+        if ip.is_link_local() || is_unadvertised(ip, &iface) {
             continue;
         }
         let tier = classify_ipv4_tier(ip, &iface);
@@ -406,14 +439,67 @@ mod tests {
             classify_ipv4_tier(Ipv4Addr::new(100, 114, 248, 85), "utun1"),
             UnderlayTier::Wan
         );
+    }
+
+    fn path(name: &str, medium: Option<UnderlayMedium>, ip: [u8; 4]) -> UnderlayPath {
+        UnderlayPath {
+            underlay_id: name.into(),
+            interface_name: name.into(),
+            medium,
+            local_addr: IpAddr::V4(Ipv4Addr::from(ip)),
+            mtu: 1500,
+            transit_routes: Vec::new(),
+        }
+    }
+
+    fn merged(found: Vec<UnderlayAddr>, paths: &[UnderlayPath]) -> Vec<(UnderlayTier, String)> {
+        let mut found = found;
+        merge_discovered_underlays(&mut found, paths, FabricId([1; 5]), &HostId([2; 32]), 19471);
+        found.into_iter().map(|u| (u.tier, u.addr)).collect()
+    }
+
+    #[test]
+    fn tier_follows_the_medium_and_ignores_interface_name_and_subnet() {
+        // Every interface name and address here suggests a different tier from the medium.
+        for (name, medium, ip, tier) in [
+            ("en5", UnderlayMedium::Thunderbolt, [169, 254, 12, 1], UnderlayTier::DirectThunderbolt),
+            ("eth0", UnderlayMedium::UsbNcm, [192, 0, 2, 1], UnderlayTier::DirectThunderbolt),
+            ("bridge0", UnderlayMedium::DirectEthernet, [169, 254, 12, 1], UnderlayTier::DirectLan),
+            ("tb0", UnderlayMedium::Lan, [198, 51, 100, 7], UnderlayTier::DirectLan),
+            ("tb1", UnderlayMedium::Wan, [192, 168, 1, 9], UnderlayTier::Wan),
+        ] {
+            let got = merged(Vec::new(), &[path(name, Some(medium), ip)]);
+            assert_eq!(got.len(), 1, "{name}");
+            assert_eq!(got[0].0, tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn known_medium_replaces_the_tier_the_interface_scan_guessed() {
+        let scanned = UnderlayAddr {
+            tier: UnderlayTier::DirectLan,
+            addr: "192.168.7.1:19471".into(),
+            iface: "en5".into(),
+            ula_v6: "fd00::1".into(),
+        };
+        let cable = path("en5", Some(UnderlayMedium::Thunderbolt), [192, 168, 7, 1]);
         assert_eq!(
-            classify_underlay_path(Ipv4Addr::new(169, 254, 12, 1), "bridge0", true),
-            UnderlayTier::DirectThunderbolt
+            merged(vec![scanned.clone()], &[cable]),
+            [(UnderlayTier::DirectThunderbolt, scanned.addr.clone())]
         );
+        // Without a medium the scan's own classification stands.
+        let unknown = path("en5", None, [192, 168, 7, 1]);
         assert_eq!(
-            classify_underlay_path(Ipv4Addr::new(169, 254, 12, 1), "en5", true),
-            UnderlayTier::DirectLan
+            merged(vec![scanned.clone()], &[unknown]),
+            [(UnderlayTier::DirectLan, scanned.addr)]
         );
+    }
+
+    #[test]
+    fn link_local_address_is_advertised_only_on_a_direct_cable() {
+        for medium in [None, Some(UnderlayMedium::Lan), Some(UnderlayMedium::Wan)] {
+            assert!(merged(Vec::new(), &[path("en0", medium, [169, 254, 3, 4])]).is_empty(), "{medium:?}");
+        }
     }
 
     #[test]

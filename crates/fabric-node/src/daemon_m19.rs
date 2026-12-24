@@ -994,52 +994,18 @@ impl FabricDaemon {
 
         #[cfg(unix)]
         {
-            let mut seen: std::collections::BTreeSet<String> =
-                found.iter().map(|u| u.addr.clone()).collect();
             let disc = linkd_fabric::LinkdUnderlayDiscovery::new();
-            if let Ok((paths, _routes)) = disc
-                .probe_local_underlays_and_routes(self.identity.host_id, &self.identity.node_name)
+            if let Ok(paths) = disc
+                .probe_local_underlays(self.identity.host_id, &self.identity.node_name)
                 .await
             {
-                for p in paths {
-                    let std::net::IpAddr::V4(ip) = p.local_addr else {
-                        continue;
-                    };
-                    let if_low = p.interface_name.to_ascii_lowercase();
-                    if ip.is_loopback()
-                        || ip.is_unspecified()
-                        || if_low.starts_with("docker")
-                        || if_low.starts_with("cni")
-                        || if_low.starts_with("fabricbr")
-                        || if_low.starts_with("tailnetd")
-                        || if_low == "bridge100"
-                        || if_low == "bridge101"
-                        || (ip.octets()[0] == 198 && (18..=19).contains(&ip.octets()[1]))
-                        || (ip.octets()[0] == 10 && ip.octets()[1] == 200)
-                    {
-                        continue;
-                    }
-                    let tier = crate::multipath::classify_underlay_path(
-                        ip,
-                        &p.interface_name,
-                        p.p2p_direct,
-                    );
-                    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), port).to_string();
-                    if seen.insert(addr.clone()) {
-                        let ula = fabric_schema::identity::derive_underlay_ula(
-                            self.identity.fabric_id,
-                            &self.identity.host_id,
-                            &p.interface_name,
-                        )
-                        .to_string();
-                        found.push(crate::multipath::UnderlayAddr {
-                            tier,
-                            addr,
-                            iface: p.interface_name,
-                            ula_v6: ula,
-                        });
-                    }
-                }
+                crate::multipath::merge_discovered_underlays(
+                    &mut found,
+                    &paths,
+                    self.identity.fabric_id,
+                    &self.identity.host_id,
+                    port,
+                );
             }
         }
 
