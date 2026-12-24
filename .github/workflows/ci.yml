@@ -39,9 +39,14 @@ jobs:
       - env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
+          sed -i 's/"elsewhere\\n"), "{args:?}"/"elsewhere\\n"), "{args:?} {output:?}"/' crates/fabric-guest-init/tests/offload_state.rs
+          git diff --stat
+          cargo test --locked -p fabric-guest-init --test offload_state --no-run
+          bin="$PWD/$(find target/debug -type f -executable -name 'offload_state-*' | head -1)"
+          cd crates/fabric-guest-init
           failed=0
-          for _ in $(seq 200); do
-            cargo test -q --locked -p fabric-guest-init --test offload_state -- --include-ignored >out.txt 2>&1 || { failed=$((failed + 1)); cp out.txt last.txt; }
+          for _ in $(seq 2000); do
+            sudo "$bin" --include-ignored >out.txt 2>&1 || { failed=$((failed + 1)); cp out.txt last.txt; }
           done
-          echo "failed runs: $failed of 200"
+          echo "failed runs: $failed of 2000"
           [ "$failed" = 0 ] || { cat last.txt; exit 1; }
