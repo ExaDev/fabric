@@ -207,7 +207,7 @@ impl GuestCommand {
         let pids = match self.pids {
             None => None,
             Some(RequestedPids::Own) => Some(StartPids::Own),
-            Some(RequestedPids::Of(id)) => Some(StartPids::Of(commands::pid_namespace(id)?)),
+            Some(RequestedPids::Of(id)) => commands::pid_namespace(id).ok().map(StartPids::Of),
         };
         Ok(Admission { slot, pids })
     }

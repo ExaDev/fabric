@@ -145,7 +145,10 @@ mod linux {
             check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
             mount(None, c"/", libc::MS_REC | libc::MS_SLAVE)?;
             let Some(dir) = &self.root else {
-                return self.pids.map_or(Ok(()), |pids| mount_proc(c"/proc", pids));
+                return match self.pids {
+                    Some(CommandPids::Own) => mount_proc(c"/proc", CommandPids::Own),
+                    _ => Ok(()),
+                };
             };
             let root_device = device(&dir.root)?;
             for (source, target) in SYSTEM_DIRS.into_iter().zip(&dir.system_dirs) {
@@ -155,7 +158,7 @@ mod linux {
                         return Err(e);
                     }
                 }
-                if let (Some(pids), true) = (self.pids, source == c"/proc") {
+                if let (Some(pids @ CommandPids::Own), true) = (self.pids, source == c"/proc") {
                     mount_proc(target, pids)?;
                     continue;
                 }

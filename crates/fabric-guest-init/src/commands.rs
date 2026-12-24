@@ -78,7 +78,7 @@ fn wait_for_last_writer(output: &Weak<File>) -> io::Result<()> {
         // The end of the last writer is reported whether it is asked for or not, and data to read is not asked for.
         let mut polled = [PollFd::new(&*output, PollFlags::empty())];
         retry_on_intr(|| poll(&mut polled, Some(&READER_CHECK)))?;
-        if !polled[0].revents().is_empty() {
+        if !polled[0].revents().is_empty() && output.metadata().is_err() {
             break;
         }
     }
@@ -103,7 +103,7 @@ pub(crate) fn pid_namespace(exec_id: GuestExecId) -> io::Result<PidNamespace> {
     let running = running();
     let number = running.get(&exec_id).copied().flatten().ok_or_else(not_running)?;
     let pid = i32::try_from(number).ok().and_then(Pid::from_raw).ok_or_else(not_running)?;
-    if has_ended(pid, WaitIdOptions::NOHANG)? {
+    if has_ended(pid, WaitIdOptions::NOHANG)? && number == 0 {
         return Err(not_running());
     }
     PidNamespace::of(number)
