@@ -3,11 +3,15 @@
 //! A daemon that does not know a field skips it, and a client or peer cannot tell from the answer. The names here let it find out before it relies on one.
 
 use crate::daemon::PeerFrameOp;
+#[cfg(unix)]
+use crate::daemon::VmCommand;
 
 /// Process state on `VmExec` and `VmShell`, and the environment of `VmShell`.
 pub const PROCESS_STATE: &str = "process_state";
 /// `VmSignal`, and the id on `VmExec` and `VmShell` that it names a command by.
 pub const VM_SIGNAL: &str = "vm_signal";
+/// `root` on `VmExec` and `VmShell`.
+pub const EXEC_ROOT: &str = "exec_root";
 /// `PlanBorrowDrain`.
 pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
 /// Process state and an id on commands that a peer runs in a warm microVM.
@@ -17,7 +21,7 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 4] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 5] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -27,6 +31,11 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 4] = [
         VM_SIGNAL,
         &[(18, Some(5)), (19, Some(7)), (36, None)],
         &[PeerFrameOp::VmSignalRemote],
+    ),
+    (
+        EXEC_ROOT,
+        &[(18, Some(7)), (19, Some(9))],
+        &[PeerFrameOp::VmExecRootRemote, PeerFrameOp::VmShellRootRemote],
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
     (
@@ -48,6 +57,21 @@ pub(crate) fn names() -> Vec<String> {
 /// The name a peer has to report before it is sent `op`, or `None` for one that every peer understands.
 pub(crate) fn needed_for(op: PeerFrameOp) -> Option<&'static str> {
     CAPABILITIES.iter().find(|(_, _, ops)| ops.contains(&op)).map(|(name, ..)| *name)
+}
+
+/// The names a daemon has to report before it is sent `command`.
+#[cfg(unix)]
+pub(crate) fn needed_by(command: &VmCommand) -> Vec<&'static str> {
+    // The environment is newer than `VmShell` itself.
+    let has_state = command.process.is_some() || !command.env.is_empty();
+    [
+        (has_state, PROCESS_STATE),
+        (command.exec_id.is_some(), VM_SIGNAL),
+        (command.root.is_some(), EXEC_ROOT),
+    ]
+    .into_iter()
+    .filter_map(|(needed, name)| needed.then_some(name))
+    .collect()
 }
 
 #[cfg(test)]
@@ -98,6 +122,7 @@ mod tests {
             stdin: Vec::new(),
             exec_id: Some(fabric_schema::guest_rpc::GuestExecId([1; 16])),
             process: Some(Default::default()),
+            root: Some(String::new()),
         };
         let shell = DaemonControlReq::VmShell {
             vm_id_hex: String::new(),
@@ -109,6 +134,7 @@ mod tests {
             env: Some(Vec::new()),
             exec_id: Some(fabric_schema::guest_rpc::GuestExecId([1; 16])),
             process: Some(Default::default()),
+            root: Some(String::new()),
         };
         for (index, request, first_added) in [(18, exec, 5), (19, shell, 6)] {
             let count = field_count(&request);

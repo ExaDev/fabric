@@ -6,7 +6,7 @@
 //! Every way of starting a command is covered. The tests that need root to give it up are ignored by default; run them with `sudo` as the test runner.
 
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -62,6 +62,9 @@ struct Run {
     env: Vec<(String, String)>,
     exec_id: Option<GuestExecId>,
     process: Option<ProcessAttributes>,
+    /// `/` when absent.
+    cwd: Option<String>,
+    root: Option<PathBuf>,
 }
 
 impl Run {
@@ -77,10 +80,21 @@ impl Run {
         Self { exec_id: Some(GuestExecId([id; 16])), ..self }
     }
 
+    fn in_root(self, root: &Path) -> Self {
+        Self { root: Some(root.into()), ..self }
+    }
+
     /// Exit code and output of the command, or why the agent did not start it.
     fn start(self, start: Start) -> Result<(i32, String), String> {
-        let Self { argv, env, exec_id, process } = self;
-        let cwd = Some("/".to_string());
+        let Self { argv, env, exec_id, process, cwd, root } = self;
+        let cwd = cwd.or(Some("/".to_string()));
+        let in_root = |request| match &root {
+            Some(root) => GuestAgentReq::InRoot {
+                root: root.to_str().unwrap().into(),
+                request: Box::new(request),
+            },
+            None => request,
+        };
         let mut agent = connect();
         if matches!(start, Start::Exec | Start::Isolated) {
             let stdin = Vec::new();
@@ -98,7 +112,7 @@ impl Run {
                     process,
                 }
             };
-            write_frame(&mut agent, &request).unwrap();
+            write_frame(&mut agent, &in_root(request)).unwrap();
             return match read_frame(&mut agent).unwrap() {
                 GuestAgentResp::ExecResult { exit_code, stdout, stderr } => {
                     Ok((exit_code, String::from_utf8([stdout, stderr].concat()).unwrap()))
@@ -117,7 +131,7 @@ impl Run {
             exec_id,
             process,
         };
-        write_frame(&mut agent, &request).unwrap();
+        write_frame(&mut agent, &in_root(request)).unwrap();
         match read_frame(&mut agent).unwrap() {
             GuestAgentResp::StreamReady => {}
             GuestAgentResp::Error { message } => return Err(message),
@@ -349,6 +363,115 @@ fn a_command_in_a_mount_namespace_of_its_own_receives_signals() {
     assert_signals_reach_all_of_a_command(Start::Isolated, 51);
 }
 
+/// A root with the programs that the tests below run, their libraries, and a file named `marker`. It is on the root file system, which a command in a namespace of its own shares.
+fn image() -> tempfile::TempDir {
+    let image = tempfile::tempdir_in("/var/tmp").unwrap();
+    let open = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(image.path(), open).unwrap();
+    let place = |file: &str| {
+        let target = image.path().join(file.trim_start_matches('/'));
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(file, target).unwrap();
+    };
+    for program in ["/bin/sh", "/bin/cat"] {
+        place(program);
+        let ldd = std::process::Command::new("ldd").arg(program).output().unwrap();
+        let libraries = String::from_utf8(ldd.stdout).unwrap();
+        for library in libraries.split_whitespace().filter(|word| word.starts_with('/')) {
+            place(library);
+        }
+    }
+    // It has the name of no program outside.
+    std::fs::rename(image.path().join("bin/sh"), image.path().join("bin/only-here")).unwrap();
+    std::fs::create_dir(image.path().join("work")).unwrap();
+    std::fs::write(image.path().join("work/marker"), "inside\n").unwrap();
+    image
+}
+
+/// Root, and a user of an unprivileged container, neither of whom could enter a root by itself.
+fn users_without_chroot() -> [ProcessAttributes; 2] {
+    let bounding = CapabilitySet::SYS_CHROOT.bits();
+    let dropped_caps = DroppedCapabilities { bounding, ..Default::default() };
+    let root = ProcessAttributes { dropped_caps, ..Default::default() };
+    let user = ProcessAttributes { uid: 1000, gid: 1001, groups: vec![10, 20], ..root.clone() };
+    [root, user]
+}
+
+#[test]
+#[ignore = "needs root to enter another"]
+fn the_command_runs_in_the_root_asked_for() {
+    assert_root();
+    let image = image();
+    let outside = tempfile::NamedTempFile::new_in("/var/tmp").unwrap();
+    let script = r#"
+        cat marker
+        [ -e "$1" ] && echo "sees outside"
+        echo "$PWD"
+        echo null > /dev/null && [ -d /sys/kernel ] && echo "has the system"
+        cat /proc/self/status
+    "#;
+    for start in EVERY_START {
+        for process in users_without_chroot() {
+            let mut run = Run::new(&["only-here", "-c", script, "sh"]);
+            run.argv.push(outside.path().to_str().unwrap().into());
+            run.cwd = Some("/work".into());
+            let run = run.with_process(&process).in_root(image.path());
+            let (code, output) = run.start(start).unwrap();
+            assert_eq!(code, 0, "{start:?}: {output}");
+            let status = output.strip_prefix("inside\n/work\nhas the system\n");
+            let status = status.unwrap_or_else(|| panic!("{start:?}: {output}"));
+            assert_eq!(field(status, "Uid:"), [process.uid.to_string().as_str(); 4], "{start:?}");
+            let chroot = CapabilitySet::SYS_CHROOT.bits();
+            assert_eq!(mask(status, "CapBnd:") & chroot, 0, "{start:?}");
+            assert_eq!(mask(status, "CapEff:") & chroot, 0, "{start:?}");
+        }
+    }
+    // What a command is given to see is gone with it.
+    assert_eq!(std::fs::read_dir(image.path().join("proc")).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "needs root to enter another"]
+fn a_command_that_cannot_enter_its_directory_does_not_run() {
+    assert_root();
+    let image = image();
+    for start in EVERY_START {
+        let mut run = Run::new(&["only-here", "-c", "echo ran"]).in_root(image.path());
+        assert_eq!(run.clone().start(start), Ok((0, "ran\n".into())), "{start:?}");
+        // It is there only outside.
+        run.cwd = Some("/var/tmp".into());
+        match run.start(start) {
+            Ok((code, output)) => {
+                assert_eq!(code, 127, "{start:?}: {output}");
+                assert!(!output.lines().any(|line| line == "ran"), "{start:?}: {output}");
+            }
+            Err(refusal) => assert!(refusal.contains("No such file"), "{start:?}: {refusal}"),
+        }
+    }
+}
+
+#[test]
+fn only_a_request_that_starts_a_command_takes_a_root() {
+    let in_root = |request| {
+        GuestAgentReq::InRoot { root: "/".into(), request: Box::new(request) }
+    };
+    for request in [in_root(GuestAgentReq::Ping), in_root(in_root(GuestAgentReq::Ping))] {
+        let answer = call(&request);
+        assert!(matches!(answer, GuestAgentResp::Error { .. }), "{request:?}: {answer:?}");
+    }
+}
+
+#[test]
+fn a_root_that_is_not_a_directory_is_refused() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for root in [file.path(), Path::new("/missing"), Path::new("tmp")] {
+        for start in EVERY_START {
+            let refusal = Run::new(&["echo", "ran"]).in_root(root).start(start).unwrap_err();
+            assert!(refusal.contains("not an absolute path"), "{start:?}: {refusal}");
+        }
+    }
+}
+
 /// Set for the run of a test inside a mount namespace of its own.
 const IN_NAMESPACE: &str = "FABRIC_TEST_IN_NAMESPACE";
 
@@ -400,6 +523,11 @@ fn a_command_with_a_file_supervisor_has_its_state_and_signals() {
     assert_eq!(mask(&report, "SigIgn:"), process.signals.ignored);
     assert_eq!(field(&report, "Max open files"), ["256", "512", "files"]);
     assert_eq!(mask(&report, "CapBnd:") & process.dropped_caps.bounding, 0);
+
+    let image = image();
+    let mut run = Run::new(&["cat", "marker"]).with_process(&process).in_root(image.path());
+    run.cwd = Some("/work".into());
+    assert_eq!(run.start(Start::Exec), Ok((0, "inside\n".into())));
 
     // The supervisor opens nothing itself, so the user gets no further than its permissions.
     let user = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };

@@ -1906,6 +1906,7 @@ async fn dispatch_daemon_or_probe(
                         stdin: Vec::new(),
                         exec_id: None,
                         process: None,
+                        root: None,
                     },
                 )
                 .await
