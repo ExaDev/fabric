@@ -21,11 +21,13 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
 #[cfg(target_os = "linux")]
 use fabric_schema::guest_rpc::GuestLoopbackRoute;
 
 use crate::agent::{read_frame, write_frame};
+use crate::own_state::own_process_attributes;
 
 pub const FABRIC_RUN_DIR: &str = "/run/fabric";
 pub const FABRIC_BIN_DIR: &str = "/run/fabric/bin";
@@ -500,6 +502,11 @@ pub fn register_foreign_binfmt_misc() {
 #[cfg(not(target_os = "linux"))]
 pub fn register_foreign_binfmt_misc() {}
 
+/// Whether a request without process state gives the command no more than `process` has: root with every capability. Its limits, umask and signals are lost that way.
+const fn is_unrestricted_root(process: &ProcessAttributes) -> bool {
+    process.uid == 0 && process.dropped_caps.bounding == 0
+}
+
 /// Multi-call `/run/fabric/stub-exec` entrypoint handling:
 /// 1. Foreign-ISA `binfmt_misc` invocation (`stub-exec <bin_path> <orig_argv0> [args...]`)
 /// 2. Depth-1 / native-GPU offload (`stub-exec [--gpu-native <backend>] --depth1 [--arch ARCH] [--peer PEER] -- <cmd> ...`)
@@ -551,16 +558,40 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
     }
 
     let unix_override = std::env::var("FABRIC_STUB_EXEC_UNIX").ok();
-    let req = GuestFleetReq::FleetExecBinary {
-        target_arch: target_arch.to_string(),
-        binary_bytes,
-        argv,
-        env,
-        cwd,
-        stdin: stdin_bytes,
-        sync_workspace: true,
+    let process = match own_process_attributes() {
+        Ok(process) => process,
+        Err(e) => {
+            eprintln!("stub-exec: read own process state: {e}");
+            return 126;
+        }
     };
-    match send_fleet_rpc(&req, unix_override.as_deref()) {
+    let unrestricted_root = is_unrestricted_root(&process);
+    let req = GuestFleetReq::FleetExecBinaryProcess {
+        target_arch: target_arch.to_string(),
+        binary_bytes: binary_bytes.clone(),
+        argv: argv.clone(),
+        env: env.clone(),
+        cwd: cwd.clone(),
+        stdin: stdin_bytes.clone(),
+        sync_workspace: true,
+        exec_id: None,
+        process: Some(process),
+    };
+    let mut answer = send_fleet_rpc(&req, unix_override.as_deref());
+    // This guest cannot run the binary itself, so the only other place is a host without a microVM for it.
+    if unrestricted_root && matches!(answer, Ok(GuestFleetResp::NotStarted { .. })) {
+        let req = GuestFleetReq::FleetExecBinary {
+            target_arch: target_arch.to_string(),
+            binary_bytes,
+            argv,
+            env,
+            cwd,
+            stdin: stdin_bytes,
+            sync_workspace: true,
+        };
+        answer = send_fleet_rpc(&req, unix_override.as_deref());
+    }
+    match answer {
         Ok(GuestFleetResp::ExecResult {
             exit_code,
             stdout,
@@ -573,7 +604,7 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
             let _ = io::stderr().flush();
             exit_code
         }
-        Ok(GuestFleetResp::Error { message }) => {
+        Ok(GuestFleetResp::Error { message } | GuestFleetResp::NotStarted { message }) => {
             eprintln!("stub-exec error: {message}");
             126
         }
@@ -586,6 +617,15 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
             126
         }
     }
+}
+
+/// Replace this program with the command it stands in for. Returns only if that fails.
+fn run_here(prog: &str, args: &[String]) -> i32 {
+    use std::os::unix::process::CommandExt;
+
+    let err = Command::new(prog).args(args).env("FABRIC_REMEXEC_DEPTH", "1").exec();
+    eprintln!("stub-exec local exec {prog}: {err}");
+    127
 }
 
 fn run_depth1_offload(args: &[String]) -> i32 {
@@ -643,14 +683,43 @@ fn run_depth1_offload(args: &[String]) -> i32 {
     }
 
     let unix_override = std::env::var("FABRIC_STUB_EXEC_UNIX").ok();
-    let req = GuestFleetReq::FleetExec {
-        peer,
-        arch,
-        argv: cmd_argv,
+    let runs_here = peer.is_none() && arch.is_none();
+    let plain = GuestFleetReq::FleetExec {
+        peer: peer.clone(),
+        arch: arch.clone(),
+        argv: cmd_argv.clone(),
         sync_workspace: true,
-        require_gpu,
+        require_gpu: require_gpu.clone(),
     };
-    match send_fleet_rpc(&req, unix_override.as_deref()) {
+    // A native GPU command runs on the host itself, which has none of the users of this guest.
+    let answer = if require_gpu.is_some() {
+        send_fleet_rpc(&plain, unix_override.as_deref())
+    } else {
+        let process = match own_process_attributes() {
+            Ok(process) => process,
+            Err(e) => {
+                eprintln!("stub-exec --depth1: read own process state: {e}");
+                return 1;
+            }
+        };
+        let unrestricted_root = is_unrestricted_root(&process);
+        let req = GuestFleetReq::FleetExecProcess {
+            peer,
+            arch,
+            argv: cmd_argv.clone(),
+            sync_workspace: true,
+            exec_id: None,
+            process: Some(process),
+        };
+        match send_fleet_rpc(&req, unix_override.as_deref()) {
+            Ok(GuestFleetResp::NotStarted { .. }) if runs_here => return run_here(prog, prog_args),
+            Ok(GuestFleetResp::NotStarted { .. }) if unrestricted_root => {
+                send_fleet_rpc(&plain, unix_override.as_deref())
+            }
+            answer => answer,
+        }
+    };
+    match answer {
         Ok(GuestFleetResp::ExecResult {
             exit_code,
             stdout,
@@ -663,7 +732,7 @@ fn run_depth1_offload(args: &[String]) -> i32 {
             let _ = io::stderr().flush();
             exit_code
         }
-        Ok(GuestFleetResp::Error { message }) => {
+        Ok(GuestFleetResp::Error { message } | GuestFleetResp::NotStarted { message }) => {
             eprintln!("stub-exec --depth1 error: {message}");
             1
         }
