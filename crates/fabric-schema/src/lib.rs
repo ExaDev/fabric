@@ -17,6 +17,7 @@ pub mod lease;
 pub mod otel;
 pub mod resources;
 pub mod runtime;
+pub mod shadow_timing;
 pub mod tree;
 
 pub use fabric_schema_macros::FabricMetricRecord;
@@ -36,6 +37,8 @@ pub enum SchemaError {
     InputTooLarge,
     #[error("invalid lease TTL {requested_ms} ms (allowed 1..={max_ms} ms)")]
     InvalidLeaseTtl { requested_ms: u64, max_ms: u64 },
+    #[error("shadow_live timing breaks the rule {rule}")]
+    ShadowTiming { rule: &'static str },
     #[error("invalid hex length: expected {expected} chars, got {actual}")]
     InvalidHexLength { expected: usize, actual: usize },
     #[error("invalid hex character '{0}'")]
