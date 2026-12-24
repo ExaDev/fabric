@@ -9294,6 +9294,31 @@ pub(crate) mod tests {
         pair
     }
 
+    /// What the fleet lists of a running microVM that `owner_node` holds.
+    #[cfg(unix)]
+    fn fake_vm_info(vm_id_hex: &str, owner_node: &str, vm_name: Option<&str>) -> DaemonVmInfo {
+        DaemonVmInfo {
+            vm_id_hex: vm_id_hex.to_string(),
+            runtime_id: RuntimeId::CORE_KVM.into(),
+            state: "Running".into(),
+            vcpus: 1,
+            memory_bytes: 256 << 20,
+            started_at_boot_ms: 1,
+            last_snapshot_root: None,
+            owner_node: Some(owner_node.to_string()),
+            workspace_id: None,
+            vm_name: vm_name.map(ToString::to_string),
+            rootfs_image: None,
+            persistent: None,
+            unmodified: None,
+            enable_gpu: None,
+            wg_vip: None,
+            standby_shadow: None,
+            durable_disk_root_hex: None,
+            guest_ip: None,
+        }
+    }
+
     /// Have `daemon` run a microVM that is only the guest agent at `vsock`, and return its id.
     #[cfg(unix)]
     pub(crate) async fn track_fake_vm(
@@ -9307,26 +9332,7 @@ pub(crate) mod tests {
             vm_id_hex.clone(),
             TrackedDaemonVm {
                 vm_id,
-                info: DaemonVmInfo {
-                    vm_id_hex: vm_id_hex.clone(),
-                    runtime_id: RuntimeId::CORE_KVM.into(),
-                    state: "Running".into(),
-                    vcpus: 1,
-                    memory_bytes: 256 << 20,
-                    started_at_boot_ms: 1,
-                    last_snapshot_root: None,
-                    owner_node: Some(daemon.identity.node_name.clone()),
-                    workspace_id: None,
-                    vm_name: vm_name.map(ToString::to_string),
-                    rootfs_image: None,
-                    persistent: None,
-                    unmodified: None,
-                    enable_gpu: None,
-                    wg_vip: None,
-                    standby_shadow: None,
-                    durable_disk_root_hex: None,
-                    guest_ip: None,
-                },
+                info: fake_vm_info(&vm_id_hex, &daemon.identity.node_name, vm_name),
                 live_ch: false,
                 live_core_vmm_sock: None,
                 core_vmm_net_socket: None,
@@ -9556,5 +9562,181 @@ pub(crate) mod tests {
         for daemon in [owner, peer] {
             daemon.shutdown();
         }
+    }
+    /// The peer operations that start a command in a guest, from the oldest. Each carries what those before it do and one kind more, so a peer from before one of them skips what the later ones add.
+    #[cfg(unix)]
+    const PEER_EXEC_OPS: [PeerFrameOp; 4] = [
+        PeerFrameOp::VmExecRemote,
+        PeerFrameOp::VmExecProcessRemote,
+        PeerFrameOp::VmExecRootRemote,
+        PeerFrameOp::VmExecPidNamespaceRemote,
+    ];
+    #[cfg(unix)]
+    const PEER_SHELL_OPS: [PeerFrameOp; 4] = [
+        PeerFrameOp::VmShellRemote,
+        PeerFrameOp::VmShellProcessRemote,
+        PeerFrameOp::VmShellRootRemote,
+        PeerFrameOp::VmShellPidNamespaceRemote,
+    ];
+
+    /// What a peer saw of one request to start a command.
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq)]
+    struct PeerSaw {
+        op: PeerFrameOp,
+        /// The peer knew the operation and ran the command.
+        ran: bool,
+        /// Fields that the request had and the peer did not know, so that it ran the command without them.
+        dropped: Vec<&'static str>,
+    }
+
+    /// A peer as old as the operation at place `age` of [`PEER_EXEC_OPS`] and [`PEER_SHELL_OPS`], which runs every command it is asked for and returns what it saw with its address. A peer fails to decode an operation from after its time and answers with an error. For one that it knows, it applies the fields that existed in its time and skips the others without a word.
+    #[cfg(unix)]
+    async fn serve_older_peer(
+        identity: HostIdentityAnchor,
+        age: usize,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<PeerSaw>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let raw = read_framed_bytes(&mut stream).await.unwrap();
+                let request: PeerFrameEnvelope = minicbor::decode(&raw).unwrap();
+                let op = request.op;
+                // The fields that the request sets, with the place of the oldest operation that has each.
+                let (op_age, set) = if let Some(op_age) = PEER_EXEC_OPS.iter().position(|o| *o == op) {
+                    let req: RemoteVmExecReq = minicbor::decode(&request.payload).unwrap();
+                    let set = [
+                        (req.exec_id.is_some(), "exec_id", 1),
+                        (req.process.is_some(), "process", 1),
+                        (req.root.is_some(), "root", 2),
+                        (req.pid_namespace == Some(true), "pid_namespace", 3),
+                    ];
+                    (op_age, set.to_vec())
+                } else if let Some(op_age) = PEER_SHELL_OPS.iter().position(|o| *o == op) {
+                    let req: RemoteVmShellReq = minicbor::decode(&request.payload).unwrap();
+                    let set = [
+                        (req.env.is_some(), "env", 1),
+                        (req.exec_id.is_some(), "exec_id", 1),
+                        (req.process.is_some(), "process", 1),
+                        (req.root.is_some(), "root", 2),
+                        (req.pid_namespace == Some(true), "pid_namespace", 3),
+                    ];
+                    (op_age, set.to_vec())
+                } else {
+                    panic!("{op:?} does not start a command");
+                };
+                let ran = op_age <= age;
+                let dropped = set
+                    .into_iter()
+                    .filter_map(|(is_set, name, first)| (ran && is_set && first > age).then_some(name))
+                    .collect();
+                seen.send(PeerSaw { op, ran, dropped }).unwrap();
+                let (reply, payload) = match (ran, PEER_EXEC_OPS.contains(&op)) {
+                    (false, _) => (PeerFrameOp::Error, b"decode peer envelope: unknown variant".to_vec()),
+                    (true, true) => (op, minicbor::to_vec((0_i32, b"older".to_vec(), Vec::<u8>::new())).unwrap()),
+                    (true, false) => (PeerFrameOp::Ack, Vec::new()),
+                };
+                let reply = sign_peer_frame(&identity, request.request_id, reply, payload);
+                write_framed_bytes(&mut stream, &minicbor::to_vec(&reply).unwrap()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, requests)
+    }
+
+    /// A microVM that belongs to another node, which that node's daemon is older than some of what a command can ask for. A command goes to it in the oldest operation that carries all of it: a plain one still reaches the oldest peer, and one with a field that the peer does not know is refused, never run without it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_for_a_vm_of_another_node_asks_for_nothing_that_its_daemon_would_skip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [local, owner] = &enrolled_pair(tmp.path()).await;
+        let sock = tmp.path().join("a.sock");
+        let terminal = VmTerminal { tty: Some(false), ..Default::default() };
+
+        let id = GuestExecId([7; 16]);
+        let process = ProcessAttributes { uid: 1000, ..Default::default() };
+        let env = vec![("A".to_string(), "1".to_string())];
+        let plain = VmCommand { argv: vec!["id".into()], cwd: Some("/tmp".into()), ..Default::default() };
+        let rooted = VmCommand { root: Some("/srv/image".into()), ..plain.clone() };
+        // The place of the oldest operation that carries what the command has, for a shell and for an exec. Only a shell carries the environment in a request that is newer than its first form.
+        let commands = [
+            (plain.clone(), 0, 0),
+            (VmCommand { env: env.clone(), ..plain.clone() }, 1, 0),
+            (VmCommand { exec_id: Some(id), ..plain.clone() }, 1, 1),
+            (VmCommand { process: Some(process.clone()), ..plain.clone() }, 1, 1),
+            (rooted.clone(), 2, 2),
+            (VmCommand { pid_namespace: true, ..plain.clone() }, 3, 3),
+            (VmCommand { pid_namespace: true, ..rooted.clone() }, 3, 3),
+            (VmCommand { env, exec_id: Some(id), process: Some(process), pid_namespace: true, ..rooted }, 3, 3),
+        ];
+
+        let mut wrong = Vec::new();
+        for age in 0..PEER_EXEC_OPS.len() {
+            let (connect_addr, mut seen) = serve_older_peer(owner.identity.clone(), age).await;
+            let vm_id_hex = hex_encode(&[0xa0 + u8::try_from(age).unwrap(); 16]);
+            let info = fake_vm_info(&vm_id_hex, &owner.identity.node_name, None);
+            local.remote_vms.lock().await.insert(
+                vm_id_hex.clone(),
+                RemoteVmRoute { owner_node: owner.identity.node_name.clone(), connect_addr, info },
+            );
+            for (command, shell_needs, exec_needs) in &commands {
+                for (needs, ops, kind) in [
+                    (*exec_needs, PEER_EXEC_OPS, "exec"),
+                    (*shell_needs, PEER_SHELL_OPS, "shell"),
+                ] {
+                    let label = format!("{kind} of {command:?} for a peer of age {age}");
+                    let started = if kind == "shell" {
+                        open_daemon_vm_shell(&sock, &vm_id_hex, command.clone(), terminal)
+                            .await
+                            .map(drop)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        let VmCommand { argv, cwd, env, exec_id, process, root, pid_namespace } = command.clone();
+                        let request = DaemonControlReq::VmExec {
+                            vm_id_hex: vm_id_hex.clone(),
+                            argv,
+                            cwd,
+                            env,
+                            stdin: Vec::new(),
+                            exec_id,
+                            process,
+                            root,
+                            pid_namespace: pid_namespace.then_some(true),
+                        };
+                        match send_daemon_request(&sock, &request).await.unwrap() {
+                            DaemonControlResp::GuestExec { exit_code: 0, stdout, .. } if stdout == b"older" => Ok(()),
+                            DaemonControlResp::Error { message } => Err(message),
+                            other => panic!("{label}: {other:?}"),
+                        }
+                    };
+                    // The peer saw one request, whatever it made of it.
+                    let Ok(saw) = seen.try_recv() else {
+                        wrong.push(format!("{label}: the peer was not asked"));
+                        continue;
+                    };
+                    if saw.op != ops[needs] {
+                        wrong.push(format!("{label}: sent as {:?}, not {:?}", saw.op, ops[needs]));
+                    }
+                    if !saw.dropped.is_empty() {
+                        wrong.push(format!("{label}: the peer ran it without {:?}", saw.dropped));
+                    }
+                    if (needs <= age) != started.is_ok() {
+                        wrong.push(format!("{label}: {started:?}"));
+                    }
+                    if (needs <= age) != saw.ran {
+                        wrong.push(format!("{label}: {saw:?}"));
+                    }
+                    if let Ok(extra) = seen.try_recv() {
+                        wrong.push(format!("{label}: the peer was asked again, as {:?}", extra.op));
+                    }
+                }
+            }
+        }
+        for daemon in [local, owner] {
+            daemon.shutdown();
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
