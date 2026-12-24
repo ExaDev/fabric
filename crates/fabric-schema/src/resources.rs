@@ -117,6 +117,19 @@ pub enum EnduranceClass {
     StandardReadIntensive,
     #[n(2)]
     VolatileRam,
+    /// Flash with few write cycles, such as QLC. It holds cold chunks and never write-heavy data.
+    #[n(3)]
+    WriteAverse,
+}
+
+impl EnduranceClass {
+    /// Whether a pool of this class may hold data that is rewritten often: staging, the write-ahead log, a standby shadow or ephemeral swap.
+    pub const fn accepts_write_heavy(self) -> bool {
+        match self {
+            Self::EnterpriseHighDwpd | Self::StandardReadIntensive | Self::VolatileRam => true,
+            Self::WriteAverse => false,
+        }
+    }
 }
 
 /// Cost tier for `core.net.link/*` WAN-aware routing & transfer steering.

@@ -16,7 +16,7 @@ use fabric_otel::OtelRingStore;
 use fabric_proxy::{CoDelVerdict, ProxyLifecycleState, SessionProxyController};
 use fabric_sched::{
     FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
-    SynchronicityClass, WorkloadPlacementRequest,
+    StoragePoolHeadroom, StorageUse, SynchronicityClass, WorkloadPlacementRequest,
 };
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::cose::{CoseAlgorithm, CoseProtectedHeader, CoseSign1Envelope};
@@ -95,7 +95,7 @@ fn host_profile(
         cpu_free_millis: 16_000,
         mem_total_bytes: 64 * 1024 * 1024 * 1024,
         mem_free_bytes: 64 * 1024 * 1024 * 1024,
-        storage_free_bytes: 1_000_000_000_000,
+        storage_pools: vec![StoragePoolHeadroom::standard(1_000_000_000_000)],
         tier_ceiling_pct: 90,
         net_credit_balance: 0,
         max_debit: 1_000,
@@ -264,6 +264,7 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
                 cpu_millis: 2_000,
                 mem_bytes: 512 * 1024 * 1024,
                 storage_bytes: 1_000_000,
+                storage_use: StorageUse::HotStaging,
                 residency_allow: vec!["eu-west".into()],
                 anti_affinity_sites: vec!["site-lon-1".into()],
                 preferred_peer: Some(voters[0]),

@@ -21,7 +21,8 @@ use fabric_node::packaging::RollingUpgradeNegotiator;
 use fabric_node::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use fabric_proxy::SessionProxyController;
 use fabric_sched::{
-    FabricScheduler, HostCapacityProfile, SynchronicityClass, WorkloadPlacementRequest,
+    FabricScheduler, HostCapacityProfile, StoragePoolHeadroom, StorageUse, SynchronicityClass,
+    WorkloadPlacementRequest,
 };
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::cose::CoseSign1Envelope;
@@ -73,7 +74,7 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
         cpu_free_millis: 8_000,
         mem_total_bytes: 32 << 30,
         mem_free_bytes: 20 << 30,
-        storage_free_bytes: 200 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(200 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -90,7 +91,7 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
         cpu_free_millis: 6_000,
         mem_total_bytes: 16 << 30,
         mem_free_bytes: 12 << 30,
-        storage_free_bytes: 100 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(100 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -107,7 +108,7 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
         cpu_free_millis: 18_000,
         mem_total_bytes: 120 << 30,
         mem_free_bytes: 100 << 30,
-        storage_free_bytes: 500 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(500 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -127,6 +128,7 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
                 cpu_millis: 1_000,
                 mem_bytes: 2 << 30,
                 storage_bytes: 2 << 30,
+                storage_use: StorageUse::HotStaging,
                 residency_allow: vec!["lon".into()],
                 anti_affinity_sites: Vec::new(),
                 preferred_peer: None,
