@@ -1203,7 +1203,11 @@ async fn chaos_17_seam_16_zero_repo_change_3_tier_and_4mode_airgap() {
         Err(FabricError::Unsupported(_))
     ));
 
+    // A drain borrows only from lenders that would earn credit, so each host needs a distinct owner on record.
     let ledger = FabricLedger::default();
+    for (seed, owner) in [(1, "draining-owner"), (2, "lender-owner-a"), (3, "lender-owner-b")] {
+        ledger.set_owner_principal(host_id(seed), owner).unwrap();
+    }
     let drain_plan = ledger
         .plan_borrow_drain(host_id(1), &[host_id(2), host_id(3)], 25_000)
         .unwrap();
