@@ -2514,7 +2514,6 @@ impl FabricDaemon {
         let mut bound = owners.clone();
         bound.bind_at_enrolment(host_id, owner)?;
         write_state_file(&self.config.state_dir, MACHINE_OWNERS_FILE, &bound.to_cbor()?)?;
-        record_owners(&self.ledger, &bound)?;
         *owners = bound;
         drop(owners);
         if host_id == self.identity.host_id {
