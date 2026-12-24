@@ -120,6 +120,9 @@ pub struct PeerMeta {
     pub psi_cpu_some_avg10_bp: Option<u32>,
     #[n(19)]
     pub warm_slots_ready: Option<u32>,
+    /// Names of what the daemon understands beyond the first form of its requests; absent from one older than the list.
+    #[n(20)]
+    pub capabilities: Option<Vec<String>>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -158,6 +161,9 @@ pub struct DaemonStatusReport {
     pub active_underlays: Option<Vec<String>>,
     #[n(16)]
     pub ssh_proxy_addr: Option<String>,
+    /// Names of the request fields and requests the daemon understands beyond the first form of its requests, such as `process_state` and `vm_signal`; absent from a daemon older than the list. A daemon skips a field it does not know, so a client looks for the name before it relies on one.
+    #[n(17)]
+    pub capabilities: Option<Vec<String>>,
 }
 
 /// Output of local or peer-routed `ExecRemote` invocation.
@@ -2221,6 +2227,7 @@ impl FabricDaemon {
                 "/proc/pressure/cpu",
             )),
             warm_slots_ready: self.warm_slots.try_lock().ok().map(|g| g.len() as u32),
+            capabilities: Some(crate::capabilities::names()),
         }
     }
 
@@ -2279,6 +2286,7 @@ impl FabricDaemon {
             peers,
             active_underlays: Some(active_underlays),
             ssh_proxy_addr,
+            capabilities: Some(crate::capabilities::names()),
         }
     }
 
@@ -8546,6 +8554,7 @@ mod tests {
             psi_mem_some_avg10_bp: None,
             psi_cpu_some_avg10_bp: None,
             warm_slots_ready: None,
+            capabilities: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -8758,6 +8767,7 @@ mod tests {
             psi_mem_some_avg10_bp: None,
             psi_cpu_some_avg10_bp: None,
             warm_slots_ready: None,
+            capabilities: None,
         };
 
         let ops = vec![
@@ -8996,6 +9006,61 @@ mod tests {
         assert_eq!(wire_field(&signal, 3), (36, vec![0xf5]));
     }
 
+    /// Clients outside this repository read the list, so its place is fixed too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_reports_what_it_understands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _daemons = enrolled_pair(tmp.path()).await;
+        let answer = send_daemon_request(&tmp.path().join("a.sock"), &DaemonControlReq::Status)
+            .await
+            .unwrap();
+        let DaemonControlResp::Status(report) = answer else { panic!("{answer:?}") };
+        let names = report.capabilities.clone().unwrap();
+        for name in ["process_state", "vm_signal"] {
+            assert!(names.iter().any(|known| known == name), "{name} is not in {names:?}");
+        }
+        assert_eq!(report.peers[0].capabilities.as_ref(), Some(&names), "peers are told as well");
+
+        let bytes = minicbor::to_vec(&report).unwrap();
+        let mut decoder = minicbor::Decoder::new(&bytes);
+        let mut listed = None;
+        for _ in 0..decoder.map().unwrap().unwrap() {
+            if decoder.u32().unwrap() == 17 {
+                listed = Some(decoder.decode::<Vec<String>>().unwrap());
+            } else {
+                decoder.skip().unwrap();
+            }
+        }
+        assert_eq!(listed, Some(names));
+
+        // A daemon from before the list sends none.
+        let older = DaemonStatusReport { capabilities: None, ..report };
+        let decoded: DaemonStatusReport =
+            minicbor::decode(&minicbor::to_vec(&older).unwrap()).unwrap();
+        assert_eq!(decoded.capabilities, None);
+    }
+
+    /// The daemons `a` and `b`, enrolled with each other, whose state and control sockets are in `dir`.
+    #[cfg(unix)]
+    async fn enrolled_pair(dir: &Path) -> [FabricDaemon; 2] {
+        let start = |name: &str| {
+            FabricDaemon::start(DaemonConfig {
+                state_dir: dir.join(name),
+                node_name: name.into(),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                socket_path: dir.join(format!("{name}.sock")),
+                bootstrap_peers: Vec::new(),
+            })
+        };
+        let pair = [start("a").await.unwrap(), start("b").await.unwrap()];
+        let [a, b] = &pair;
+        a.enroll_peer(b.identity().host_id).await.unwrap();
+        b.enroll_peer(a.identity().host_id).await.unwrap();
+        b.join_peer(&a.listen_addr().to_string()).await.unwrap();
+        pair
+    }
+
     /// Answer guest agent requests on `sock` as a guest would, passing each one on first. The command `wait` runs until the command `known` is signalled, and signals to any other are refused.
     #[cfg(unix)]
     fn serve_fake_guest(
@@ -9049,23 +9114,7 @@ mod tests {
     #[tokio::test]
     async fn process_state_and_signals_reach_the_guest_from_this_host_and_from_a_peer() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut daemons = Vec::new();
-        for name in ["a", "b"] {
-            let daemon = FabricDaemon::start(DaemonConfig {
-                state_dir: tmp.path().join(name),
-                node_name: name.into(),
-                listen_addr: "127.0.0.1:0".parse().unwrap(),
-                socket_path: tmp.path().join(format!("{name}.sock")),
-                bootstrap_peers: Vec::new(),
-            })
-            .await
-            .unwrap();
-            daemons.push(daemon);
-        }
-        let [owner, peer] = &daemons[..] else { unreachable!() };
-        owner.enroll_peer(peer.identity().host_id).await.unwrap();
-        peer.enroll_peer(owner.identity().host_id).await.unwrap();
-        peer.join_peer(&owner.listen_addr().to_string()).await.unwrap();
+        let [owner, peer] = &enrolled_pair(tmp.path()).await;
 
         let id = GuestExecId([7; 16]);
         let vsock = tmp.path().join("guest.sock");
@@ -9269,7 +9318,7 @@ mod tests {
             );
             guest.recv().await.unwrap();
         }
-        for daemon in &daemons {
+        for daemon in [owner, peer] {
             daemon.shutdown();
         }
     }

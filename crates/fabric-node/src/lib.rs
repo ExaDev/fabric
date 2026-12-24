@@ -6,6 +6,7 @@
 //! - [`RoamingSessionManager`] (`fabric untether` / `fabric tether` + `@offline` reconciliation)
 
 pub mod bundle;
+mod capabilities;
 pub mod daemon;
 mod daemon_m16;
 pub mod daemon_m17;
