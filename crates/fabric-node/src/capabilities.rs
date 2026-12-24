@@ -12,6 +12,8 @@ pub const PROCESS_STATE: &str = "process_state";
 pub const VM_SIGNAL: &str = "vm_signal";
 /// `root` on `VmExec` and `VmShell`.
 pub const EXEC_ROOT: &str = "exec_root";
+/// `pid_namespace` on `VmExec` and `VmShell`.
+pub const PID_NAMESPACE: &str = "pid_namespace";
 /// `PlanBorrowDrain`.
 pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
 /// Process state and an id on commands that a peer runs in a warm microVM.
@@ -21,7 +23,7 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 5] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 6] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -36,6 +38,11 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 5] = [
         EXEC_ROOT,
         &[(18, Some(7)), (19, Some(9))],
         &[PeerFrameOp::VmExecRootRemote, PeerFrameOp::VmShellRootRemote],
+    ),
+    (
+        PID_NAMESPACE,
+        &[(18, Some(8)), (19, Some(10))],
+        &[PeerFrameOp::VmExecPidNamespaceRemote, PeerFrameOp::VmShellPidNamespaceRemote],
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
     (
@@ -68,6 +75,7 @@ pub(crate) fn needed_by(command: &VmCommand) -> Vec<&'static str> {
         (has_state, PROCESS_STATE),
         (command.exec_id.is_some(), VM_SIGNAL),
         (command.root.is_some(), EXEC_ROOT),
+        (command.pid_namespace, PID_NAMESPACE),
     ]
     .into_iter()
     .filter_map(|(needed, name)| needed.then_some(name))
@@ -123,6 +131,7 @@ mod tests {
             exec_id: Some(fabric_schema::guest_rpc::GuestExecId([1; 16])),
             process: Some(Default::default()),
             root: Some(String::new()),
+            pid_namespace: Some(true),
         };
         let shell = DaemonControlReq::VmShell {
             vm_id_hex: String::new(),
@@ -135,6 +144,7 @@ mod tests {
             exec_id: Some(fabric_schema::guest_rpc::GuestExecId([1; 16])),
             process: Some(Default::default()),
             root: Some(String::new()),
+            pid_namespace: Some(true),
         };
         for (index, request, first_added) in [(18, exec, 5), (19, shell, 6)] {
             let count = field_count(&request);

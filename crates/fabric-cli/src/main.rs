@@ -1907,6 +1907,7 @@ async fn dispatch_daemon_or_probe(
                         exec_id: None,
                         process: None,
                         root: None,
+                        pid_namespace: None,
                     },
                 )
                 .await
