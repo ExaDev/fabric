@@ -474,7 +474,7 @@ sequenceDiagram
 2. **Scenario B — First sequential command on idle Host A, spiking mid-command (Layer 3 rebalance):**
    - Because Host A is idle and sequential at `t = 0` (matching ISA, `memoize = hermetic` not active, and without opt-in constrained-headroom peer placement), the command executes natively inside the session VM on Host A (`0 ms` dispatch overhead) under Host A's local write-delegation lease.
    - **Pre-copy live migration & transparent cutover:** If another workload later triggers sustained PSI pressure [57], Layer 3 evacuates lighter neighbor VMs first (`evacuate-smallest-first`)—or live-migrates eligible non-CVM VMs without un-yielded `node-bound` leases (not `core.vz` cross-host) via **CAS-dedup pre-copy** over WAN (with Layer 3 convergence fallback), reserving `userfaultfd` post-copy strictly for non-CVM Linux KVM on wired `< 2 ms` local links, plus incremental thin disk delta [58] over concurrent subflows to an idle peer.
-   - **Endpoint preservation & long-job checkpoints:** Active mesh IPs survive via hairpinning + `VIP-Moved` / `HRW(wg_vip, epoch)` cutover (`<1 RTT` [40]), external internet TCP sockets survive where the optional stable egress NAT is configured, Layer 6 re-anchors client streams, and long jobs checkpoint incrementally to Layer 2 in the background.
+   - **Endpoint preservation & long-job checkpoints:** Active mesh IPs survive via hairpinning + `VIP-Moved` / `HRW(wg_vip, epoch)` cutover (`<1 RTT` / `<0.5 s` [40]), external internet TCP sockets survive where the optional stable egress NAT is configured, Layer 6 re-anchors client streams, and long jobs checkpoint incrementally to Layer 2 in the background.
 
 ### Generic Resolution of the Three Classic Failure Modes
 
