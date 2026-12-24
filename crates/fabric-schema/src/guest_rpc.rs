@@ -610,6 +610,56 @@ pub enum GuestFleetReq {
         #[n(2)]
         sync_workspace: bool,
     },
+    /// `FleetExec` with an identity and process state, answered with `NotStarted` where they cannot be applied. A separate request, because a host that does not know these fields would skip them and run the command as root.
+    #[n(21)]
+    FleetExecProcess {
+        #[n(0)]
+        peer: Option<String>,
+        #[n(1)]
+        arch: Option<String>,
+        #[n(2)]
+        argv: Vec<String>,
+        #[n(3)]
+        sync_workspace: bool,
+        #[n(4)]
+        exec_id: Option<GuestExecId>,
+        #[n(5)]
+        process: Option<ProcessAttributes>,
+    },
+    /// `FleetExecBinary` with an identity and process state; separate for the same reason as `FleetExecProcess`.
+    #[n(22)]
+    FleetExecBinaryProcess {
+        #[n(0)]
+        target_arch: String,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        binary_bytes: Vec<u8>,
+        #[n(2)]
+        argv: Vec<String>,
+        #[n(3)]
+        env: Vec<(String, String)>,
+        #[n(4)]
+        cwd: Option<String>,
+        #[cbor(n(5), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+        #[n(6)]
+        sync_workspace: bool,
+        #[n(7)]
+        exec_id: Option<GuestExecId>,
+        #[n(8)]
+        process: Option<ProcessAttributes>,
+    },
+    /// Send a signal to a command this guest started with `FleetExecProcess` or `FleetExecBinaryProcess` under `exec_id`. Answered with `Ack` once it is sent, or `Error` when no such command is running.
+    #[n(23)]
+    FleetSignal {
+        #[n(0)]
+        exec_id: GuestExecId,
+        /// Linux signal number, 1 to 64.
+        #[n(1)]
+        signal: u32,
+        /// Signal the whole process group of the command instead of only its first process.
+        #[n(2)]
+        all: bool,
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
@@ -722,6 +772,14 @@ pub enum GuestFleetResp {
         #[n(0)]
         results: Vec<PoolExecNodeResult>,
     },
+    /// The command was refused before it started, so running it elsewhere does not run it twice.
+    #[n(17)]
+    NotStarted {
+        #[n(0)]
+        message: String,
+    },
+    #[n(18)]
+    Ack,
 }
 
 /// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).

@@ -10,12 +10,14 @@ pub const PROCESS_STATE: &str = "process_state";
 pub const VM_SIGNAL: &str = "vm_signal";
 /// `PlanBorrowDrain`.
 pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
+/// Process state and an id on commands that a peer runs in a warm microVM.
+pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 3] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 4] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -27,11 +29,25 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 3] = [
         &[PeerFrameOp::VmSignalRemote],
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
+    (
+        OFFLOAD_PROCESS_STATE,
+        &[],
+        &[
+            PeerFrameOp::ExecRunProcess,
+            PeerFrameOp::ExecBinaryProcessRemote,
+            PeerFrameOp::ExecNotStarted,
+        ],
+    ),
 ];
 
 /// Every name, as a daemon reports them.
 pub(crate) fn names() -> Vec<String> {
     CAPABILITIES.iter().map(|(name, ..)| (*name).to_string()).collect()
+}
+
+/// The name a peer has to report before it is sent `op`, or `None` for one that every peer understands.
+pub(crate) fn needed_for(op: PeerFrameOp) -> Option<&'static str> {
+    CAPABILITIES.iter().find(|(_, _, ops)| ops.contains(&op)).map(|(name, ..)| *name)
 }
 
 #[cfg(test)]
@@ -113,8 +129,8 @@ mod tests {
         let first = PeerFrameOp::VmExecProcessRemote as u32;
         assert_eq!(decode(first), Some(PeerFrameOp::VmExecProcessRemote));
         for op in (first..).map_while(decode) {
-            let named = CAPABILITIES.iter().any(|(_, _, ops)| ops.contains(&op));
-            assert!(named, "{op:?} has no name");
+            assert!(needed_for(op).is_some(), "{op:?} has no name");
         }
+        assert_eq!(needed_for(PeerFrameOp::ExecRun), None);
     }
 }

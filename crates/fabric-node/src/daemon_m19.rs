@@ -14,10 +14,11 @@ use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::{
-    ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, RemoteExecOutcome,
-    hex_encode,
+    ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, RemoteExecOutcome, VmCommand,
+    hex_encode, outside_guest,
 };
 use crate::daemon_m17::SWAP_EXTENT_BYTES;
+use crate::offload::{X86_WARM_KEY, warm_vm_name};
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use crate::workspace::{
     WorkspaceBundleManifest, WorkspaceFileEntry, collect_workspace_files,
@@ -172,7 +173,7 @@ impl FabricDaemon {
             .default_initrd
             .clone()
             .ok_or_else(|| FabricError::NotFound("no local default_initrd for warm peer VM".into()))?;
-        let warm_name = format!("warm-exec-{key}");
+        let warm_name = warm_vm_name(key);
         let warm_disk = self
             .config
             .state_dir
@@ -204,7 +205,7 @@ impl FabricDaemon {
                 warm_mem,
                 None,
                 Some(ws_dir.display().to_string()),
-                Some(format!("warm-exec-{key}")),
+                Some(warm_name.clone()),
                 false,
                 Some(warm_name),
                 Some(warm_disk.display().to_string()),
@@ -310,6 +311,25 @@ impl FabricDaemon {
         })
     }
 
+    /// Run `command` in a mount namespace of its own in the microVM `vm_id_hex`.
+    #[cfg(unix)]
+    pub(crate) async fn exec_isolated(
+        &self,
+        vm_id_hex: &str,
+        command: VmCommand,
+        rootfs_epoch: u64,
+    ) -> FabricResult<GuestAgentResp> {
+        let request = command.clone().into_isolated_request(Vec::new(), rootfs_epoch);
+        match self.send_guest_agent_rpc(vm_id_hex, &request).await {
+            // An older guest agent may have only `Exec`. It would run a command with process state as root, so that one fails instead.
+            Err(_) if !command.needs_process_support() => {
+                self.send_guest_agent_rpc(vm_id_hex, &command.into_exec_request(Vec::new()))
+                    .await
+            }
+            answer => answer,
+        }
+    }
+
     /// Execute a rootfs-matched command inside a warm peer microVM sharing `source_vm_name`'s
     /// durable Layer 2 rootfs (with `CLONE_NEWNS`/optional `overlayfs`+`pivot_root` isolation and
     /// `/workspace` round-trip sync).
@@ -318,14 +338,10 @@ impl FabricDaemon {
         req: &ExecRunPayload,
     ) -> FabricResult<RemoteExecOutcome> {
         let Some(ref vm_name) = req.source_vm_name else {
-            return self
-                .run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
-                .await;
+            return self.run_exec_on_host(req).await;
         };
         if self.host_caps.default_kernel.is_none() || self.host_caps.default_initrd.is_none() {
-            return self
-                .run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
-                .await;
+            return self.run_exec_on_host(req).await;
         }
 
         let local_disk = self
@@ -335,15 +351,14 @@ impl FabricDaemon {
             .join(format!("{vm_name}.ext4"));
         let _ = self.reconstruct_durable_disk(vm_name).await?;
         if !local_disk.is_file() {
-            return self
-                .run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
-                .await;
+            return self.run_exec_on_host(req).await;
         }
 
         let epoch = req.rootfs_epoch.unwrap_or(1);
         let warm = self
             .ensure_warm_peer_vm(vm_name, &local_disk, req.rootfs_digest, epoch)
-            .await?;
+            .await
+            .map_err(|e| FabricError::Unsupported(format!("no warm microVM: {e}")))?;
 
         let orig_hashes = if let Some(ref manifest) = req.workspace_manifest {
             self.hydrate_dir_recording_hashes(&warm.workspace_dir, manifest)
@@ -356,38 +371,20 @@ impl FabricDaemon {
         let env = req.env.clone().unwrap_or_default();
 
         #[cfg(unix)]
-        let guest_res = match self
-            .send_guest_agent_rpc(
-                &warm.vm_id_hex,
-                &GuestAgentReq::ExecIsolated {
-                    argv: req.command.clone(),
-                    cwd: cwd.clone(),
-                    env: env.clone(),
-                    stdin: Vec::new(),
-                    rootfs_epoch: epoch,
-                },
-            )
-            .await
-        {
-            Ok(resp) => resp,
-            Err(_) => {
-                // Fall back to standard Exec if an older guest initrd lacks ExecIsolated.
-                self.send_guest_agent_rpc(
-                    &warm.vm_id_hex,
-                    &GuestAgentReq::Exec {
-                        argv: req.command.clone(),
-                        cwd,
-                        env,
-                        stdin: Vec::new(),
-                    },
-                )
-                .await?
-            }
+        let guest_res = {
+            let command = VmCommand {
+                argv: req.command.clone(),
+                cwd,
+                env,
+                exec_id: req.exec_id,
+                process: req.process.clone(),
+            };
+            self.exec_isolated(&warm.vm_id_hex, command, epoch).await?
         };
         #[cfg(not(unix))]
         {
-            self.run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
-                .await
+            let _ = (warm, cwd, env);
+            self.run_exec_on_host(req).await
         }
         #[cfg(unix)]
         {
@@ -432,29 +429,53 @@ impl FabricDaemon {
     }
 
     /// Execute a foreign-ISA `x86_64` ELF inside a warm Linux KVM microVM when available,
-    /// falling back transparently to `run_local_exec_binary`.
+    /// falling back to `run_local_exec_binary` unless the command has process state or an id.
     pub(crate) async fn execute_in_warm_x86_peer_vm(
         &self,
         req: &ExecBinaryPayload,
     ) -> FabricResult<ExecBinaryOutcome> {
+        let ran = match self.warm_x86_peer_vm().await {
+            Ok(warm) => self.run_binary_in_warm_vm(req, &warm).await,
+            Err(e) => Err(FabricError::Unsupported(format!("no warm x86_64 microVM: {e}"))),
+        };
+        match ran {
+            Err(_) if !req.needs_process_support() => self.run_local_exec_binary(req).await,
+            ran => ran,
+        }
+    }
+
+    async fn warm_x86_peer_vm(&self) -> FabricResult<WarmPeerVm> {
         let can_boot_vm = cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && Path::new("/dev/kvm").exists()
             && self.host_caps.default_kernel.is_some()
-            && self.host_caps.default_initrd.is_some()
-            && self.host_caps.default_rootfs.is_some();
-        if !can_boot_vm {
-            return self.run_local_exec_binary(req).await;
-        }
-        let Some(ref rootfs_str) = self.host_caps.default_rootfs else {
-            return self.run_local_exec_binary(req).await;
-        };
-        let warm = match self
-            .ensure_warm_peer_vm("x86_64", Path::new(rootfs_str), None, 0)
+            && self.host_caps.default_initrd.is_some();
+        let rootfs = self.host_caps.default_rootfs.as_ref().filter(|_| can_boot_vm);
+        let rootfs = rootfs.ok_or_else(|| {
+            FabricError::NotFound("needs KVM on x86_64, a kernel, an initrd and a rootfs".into())
+        })?;
+        self.ensure_warm_peer_vm(X86_WARM_KEY, Path::new(rootfs), None, 0)
             .await
-        {
-            Ok(w) => w,
-            Err(_) => return self.run_local_exec_binary(req).await,
-        };
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) async fn run_binary_in_warm_vm(
+        &self,
+        _req: &ExecBinaryPayload,
+        warm: &WarmPeerVm,
+    ) -> FabricResult<ExecBinaryOutcome> {
+        Err(FabricError::Unsupported(format!(
+            "commands in microVM {} require Unix",
+            warm.vm_id_hex
+        )))
+    }
+
+    /// Run the binary of `req` in the microVM `warm`.
+    #[cfg(unix)]
+    pub(crate) async fn run_binary_in_warm_vm(
+        &self,
+        req: &ExecBinaryPayload,
+        warm: &WarmPeerVm,
+    ) -> FabricResult<ExecBinaryOutcome> {
         let orig_hashes = if let Some(ref manifest) = req.workspace_manifest {
             self.hydrate_dir_recording_hashes(&warm.workspace_dir, manifest)
                 .await?
@@ -465,50 +486,53 @@ impl FabricDaemon {
         let host_bin = warm.workspace_dir.join(bin_name);
         fs::write(&host_bin, &req.binary_bytes)
             .map_err(|e| FabricError::Transport(format!("write warm x86 bin: {e}")))?;
-        #[cfg(unix)]
         let _ = fs::set_permissions(&host_bin, std::fs::Permissions::from_mode(0o755));
 
         let mut argv = vec![format!("/workspace/{bin_name}")];
-        if req.argv.len() > 1 {
-            argv.extend(req.argv[1..].iter().cloned());
-        }
-        #[cfg(unix)]
+        argv.extend(req.argv.iter().skip(1).cloned());
+        let command = VmCommand {
+            argv,
+            cwd: Some("/workspace".to_string()),
+            env: req.env.clone(),
+            exec_id: req.exec_id,
+            process: req.process.clone(),
+        };
         let res = self
             .send_guest_agent_rpc(
                 &warm.vm_id_hex,
-                &GuestAgentReq::ExecIsolated {
-                    argv,
-                    cwd: Some("/workspace".to_string()),
-                    env: req.env.clone(),
-                    stdin: req.stdin.clone(),
-                    rootfs_epoch: 0,
-                },
+                &command.into_isolated_request(req.stdin.clone(), 0),
             )
             .await;
         let _ = fs::remove_file(&host_bin);
-        #[cfg(unix)]
-        if let Ok(GuestAgentResp::ExecResult {
-            exit_code,
-            stdout,
-            stderr,
-        }) = res
-        {
-            let ws_id = req
-                .workspace_manifest
-                .as_ref()
-                .and_then(|m| m.workspace_id.clone());
-            let updated_workspace = self
-                .diff_dir_to_manifest(&warm.workspace_dir, ws_id, &orig_hashes)
-                .await;
-            return Ok(ExecBinaryOutcome {
+        let (exit_code, stdout, stderr) = match res? {
+            GuestAgentResp::ExecResult {
                 exit_code,
                 stdout,
                 stderr,
-                executed_on_node: self.identity.node_name.clone(),
-                updated_workspace,
-            });
-        }
-        self.run_local_exec_binary(req).await
+            } => (exit_code, stdout, stderr),
+            GuestAgentResp::Error { message } => {
+                return Err(FabricError::Transport(format!("warm x86 vm exec: {message}")));
+            }
+            other => {
+                return Err(FabricError::Transport(format!(
+                    "unexpected warm x86 vm resp: {other:?}"
+                )));
+            }
+        };
+        let ws_id = req
+            .workspace_manifest
+            .as_ref()
+            .and_then(|m| m.workspace_id.clone());
+        let updated_workspace = self
+            .diff_dir_to_manifest(&warm.workspace_dir, ws_id, &orig_hashes)
+            .await;
+        Ok(ExecBinaryOutcome {
+            exit_code,
+            stdout,
+            stderr,
+            executed_on_node: self.identity.node_name.clone(),
+            updated_workspace,
+        })
     }
 
     /// Compute (and optionally apply via clean quiesced reboot) headroom-aware right-sizing for
@@ -742,11 +766,15 @@ impl FabricDaemon {
 
     /// Execute a command natively against the host GPU stack (CUDA/cuDNN/cuBLAS/NCCL/Metal),
     /// sandboxing inside `bwrap` on Linux when present and stripping `/run/fabric/lib` + `LD_PRELOAD`
-    /// so guest shims never recurse (`M22-4`).
+    /// so guest shims never recurse (`M22-4`). Fails with `Unsupported` if the command has process
+    /// state or an id, which only a guest agent applies.
     pub(crate) async fn execute_native_gpu_exec(
         &self,
         req: &ExecRunPayload,
     ) -> FabricResult<RemoteExecOutcome> {
+        if req.needs_process_support() {
+            return Err(outside_guest(&self.identity.node_name));
+        }
         if req.command.is_empty() {
             return Err(FabricError::InvalidState(
                 "native GPU exec requires a non-empty command".into(),
@@ -1323,6 +1351,8 @@ impl FabricDaemon {
                     env: None,
                     cwd: Some("/workspace".to_string()),
                     gpu_native: None,
+                    exec_id: None,
+                    process: None,
                 }) {
                     Ok(b) => b,
                     Err(e) => {
@@ -1451,6 +1481,8 @@ mod tests {
             ]),
             cwd: Some("/workspace".into()),
             gpu_native: Some("cuda".into()),
+            exec_id: None,
+            process: None,
         };
         let out = daemon.execute_native_gpu_exec(&req).await.unwrap();
         assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
@@ -1484,6 +1516,8 @@ mod tests {
             env: None,
             cwd: Some("/workspace/sub".into()),
             gpu_native: Some("cuda".into()),
+            exec_id: None,
+            process: None,
         };
         let sub_out = daemon.execute_native_gpu_exec(&sub_req).await.unwrap();
         assert_eq!(
