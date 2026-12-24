@@ -12,7 +12,6 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fabric_checkpoint::CAS_CHUNK_BYTES;
 use fabric_control::ControlQuorum;
 use fabric_schema::identity::{EntityId, FabricId, HostId, derive_entity_id, derive_wg_vip};
 use fabric_schema::lease::{
@@ -180,7 +179,6 @@ impl FabricOciRuntime {
         fabric_id: FabricId,
         artifact_policy: OciArtifactPolicy,
     ) -> Self {
-        let _chunk_bytes_check = CAS_CHUNK_BYTES;
         Self {
             quorum,
             inner: Mutex::new(OciRuntimeState {

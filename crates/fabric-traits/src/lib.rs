@@ -19,9 +19,11 @@ use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
     StatePresenterKind,
 };
+use fabric_schema::tree::TreeDiff;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use thiserror::Error;
 
 /// Unified cross-repository error returned across all 17 Fabric trait boundaries.
@@ -365,6 +367,43 @@ pub trait CasLeaseStore: Send + Sync {
         exclude_globs: &[String],
     ) -> FabricResult<ReconcileReport>;
     async fn pin_cas_pack(&self, root: &ArtifactRoot, ttl_ms: u64) -> FabricResult<Digest32>;
+
+    /// Store at most `CAS_CHUNK_BYTES` bytes under their BLAKE3 digest. Storing the same bytes again has no effect.
+    async fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32>;
+    /// Return the bytes stored under `digest`, having checked that they still hash to it; `NotFound` when absent.
+    async fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>>;
+    async fn has_chunk(&self, digest: Digest32) -> FabricResult<bool>;
+
+    /// Snapshot the regular files under the directory `source` and return the root of their `MerkleTree`.
+    async fn ingest_tree(&self, source: &Path) -> FabricResult<Digest32>;
+    /// Replace the directory `target` with the snapshot `root`. An unknown `root` is `NotFound` and leaves `target` as it was.
+    async fn materialise_tree(&self, root: Digest32, target: &Path) -> FabricResult<()>;
+    /// Changes that lead from the snapshot `base` to the snapshot `next`.
+    async fn diff_trees(&self, base: Digest32, next: Digest32) -> FabricResult<TreeDiff>;
+
+    /// Highest durable epoch, which a checkpoint compares with its own to refuse a rollback behind acknowledged writes.
+    async fn latest_fsync_epoch(&self) -> FabricResult<u64>;
+    /// Durably advance the epoch and return its new value. `commit_extents_fenced` advances it too, and nothing lowers it.
+    async fn advance_fsync_epoch(&self) -> FabricResult<u64>;
+
+    /// Write whole pages of the `class = ephemeral-swap` device `swap_id`.
+    ///
+    /// Swap extents hold guest memory: they take no part in CAS roots, leases or the fsync epoch, and need not survive a restart. An implementation that lets them leave the memory of the process encrypts them. Offsets and lengths of every swap operation are multiples of `CAS_CHUNK_BYTES`, and any other range is refused.
+    async fn write_swap_extent(&self, swap_id: [u8; 16], offset: u64, data: &[u8]) -> FabricResult<()>;
+    /// Read whole pages; a page never written, or discarded since, reads as zeros.
+    async fn read_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<Vec<u8>>;
+    /// Release whole pages and the storage behind them.
+    async fn discard_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<()>;
+}
+
+/// Page numbers covered by a swap range, refusing one that is not page-aligned or overflows.
+pub fn swap_pages(offset: u64, len: u64) -> FabricResult<std::ops::Range<u64>> {
+    const PAGE: u64 = fabric_schema::tree::CAS_CHUNK_BYTES as u64;
+    let end = offset.checked_add(len).filter(|end| offset.is_multiple_of(PAGE) && end.is_multiple_of(PAGE));
+    let end = end.ok_or_else(|| {
+        FabricError::InvalidState(format!("swap range at {offset} of {len} bytes is not whole pages"))
+    })?;
+    Ok(offset / PAGE..end / PAGE)
 }
 
 /// Trait #5 (`presenter-{cas-direct,vm-attach,fuse}` -> `ExecutionRuntime`, `fabric-adopt`).

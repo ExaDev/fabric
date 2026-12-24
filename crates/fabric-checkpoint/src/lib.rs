@@ -10,7 +10,10 @@ use async_trait::async_trait;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, StackReleaseSpec};
 use fabric_schema::runtime::ArtifactRoot;
-use fabric_traits::{CasLeaseStore, ExtentCommitResult, FabricError, FabricResult, ReconcileReport};
+use fabric_schema::tree::{MerkleTree, TreeDiff, TreeFileEntry, CAS_CHUNK_BYTES};
+use fabric_traits::{
+    swap_pages, CasLeaseStore, ExtentCommitResult, FabricError, FabricResult, ReconcileReport,
+};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,8 +24,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub const CAS_CHUNK_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -44,37 +45,6 @@ struct ExtentVolume {
     extents: Vec<ExtentRef>,
 }
 
-/// Content-addressed regular file or executable stored as ordered `4 KB` chunk digests.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-pub struct TreeFileEntry {
-    #[n(1)]
-    pub size_bytes: u64,
-    #[n(2)]
-    pub executable: bool,
-    #[n(3)]
-    pub file_digest: Digest32,
-    #[n(4)]
-    pub chunks: Vec<Digest32>,
-}
-
-/// Immutable Merkle directory snapshot stored in CAS under `<state_dir>/cas/trees/`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-pub struct MerkleTree {
-    #[n(1)]
-    pub files: BTreeMap<String, TreeFileEntry>,
-}
-
-/// Structural $O(1)$ Merkle delta between two directory snapshots.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct TreeDiff {
-    pub added: Vec<String>,
-    pub modified: Vec<String>,
-    pub removed: Vec<String>,
-    pub bytes_changed: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 struct WalFenceState {
@@ -90,12 +60,17 @@ struct WalFenceState {
     latest_extent_root: Digest32,
 }
 
+/// Swap pages by device and page number.
+type SwapPages = BTreeMap<([u8; 16], u64), Vec<u8>>;
+
 /// Local Tier A `CasLeaseStore` storing `4 KB` CAS chunks, Merkle directory trees, and `fsync()` WAL fences.
 #[derive(Debug)]
 pub struct LocalCasStore {
     cas_dir: PathBuf,
     policy: LeaseTimingPolicy,
     state: Mutex<WalFenceState>,
+    /// Held in memory only, so guest memory never reaches the disk in the clear.
+    swap: Mutex<SwapPages>,
 }
 
 impl LocalCasStore {
@@ -128,6 +103,7 @@ impl LocalCasStore {
             cas_dir,
             policy,
             state: Mutex::new(state),
+            swap: Mutex::default(),
         };
         store.flush_wal_blocking()?;
         Ok(store)
@@ -177,9 +153,7 @@ impl LocalCasStore {
     }
 
     pub fn put_tree(&self, tree: &MerkleTree) -> FabricResult<Digest32> {
-        let cbor = minicbor::to_vec(tree)
-            .map_err(|e| FabricError::Transport(format!("encode merkle tree: {e}")))?;
-        let digest = Digest32(*blake3::hash(&cbor).as_bytes());
+        let (cbor, digest) = tree.encode_with_root()?;
         let p = self.cas_dir.join("trees").join(format!("{}.cbor", hex(&digest.0)));
         if !p.exists() {
             write_atomic_sync(&p, &cbor)?;
@@ -257,13 +231,13 @@ impl LocalCasStore {
 
     /// Reconstruct a directory cleanly from CAS chunks into `target_dir`.
     pub fn materialize_tree(&self, root: Digest32, target_dir: &Path) -> FabricResult<()> {
+        let tree = self.get_tree(root)?;
         if target_dir.exists() {
             fs::remove_dir_all(target_dir)
                 .map_err(|e| FabricError::Transport(format!("clean target_dir: {e}")))?;
         }
         fs::create_dir_all(target_dir)
             .map_err(|e| FabricError::Transport(format!("create target_dir: {e}")))?;
-        let tree = self.get_tree(root)?;
         for (rel, entry) in &tree.files {
             if let Some(parent) = Path::new(rel).parent() {
                 if !parent.as_os_str().is_empty() {
@@ -287,34 +261,9 @@ impl LocalCasStore {
         Ok(())
     }
 
-    /// $O(1)$ Merkle metadata comparison between two snapshot roots without reading chunks.
+    /// Compare two snapshots by their metadata, without reading chunks.
     pub fn diff_trees(&self, root_a: Digest32, root_b: Digest32) -> FabricResult<TreeDiff> {
-        let a = self.get_tree(root_a)?;
-        let b = self.get_tree(root_b)?;
-        let mut diff = TreeDiff::default();
-
-        for (path, entry_b) in &b.files {
-            match a.files.get(path) {
-                None => {
-                    diff.added.push(path.clone());
-                    diff.bytes_changed = diff.bytes_changed.saturating_add(entry_b.size_bytes);
-                }
-                Some(entry_a) if entry_a.file_digest != entry_b.file_digest => {
-                    diff.modified.push(path.clone());
-                    diff.bytes_changed = diff
-                        .bytes_changed
-                        .saturating_add(entry_a.size_bytes.max(entry_b.size_bytes));
-                }
-                Some(_) => {}
-            }
-        }
-        for (path, entry_a) in &a.files {
-            if !b.files.contains_key(path) {
-                diff.removed.push(path.clone());
-                diff.bytes_changed = diff.bytes_changed.saturating_add(entry_a.size_bytes);
-            }
-        }
-        Ok(diff)
+        Ok(self.get_tree(root_a)?.diff(&self.get_tree(root_b)?))
     }
 
     /// Apply `include_globs` / `exclude_globs` overlay reconciliation over directory trees.
@@ -497,6 +446,81 @@ impl CasLeaseStore for LocalCasStore {
             .map_err(|e| FabricError::Transport(e.to_string()))?;
         write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &wal_bytes)?;
         Ok(Digest32(root.root_hash))
+    }
+
+    async fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
+        if data.len() > CAS_CHUNK_BYTES {
+            return Err(FabricError::InvalidState(format!(
+                "chunk of {} bytes exceeds {CAS_CHUNK_BYTES}",
+                data.len()
+            )));
+        }
+        LocalCasStore::put_chunk(self, data)
+    }
+
+    async fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        let data = LocalCasStore::get_chunk(self, digest)?;
+        if blake3::hash(&data).as_bytes() != &digest.0 {
+            return Err(FabricError::Transport(format!("chunk {} is corrupt", hex(&digest.0))));
+        }
+        Ok(data)
+    }
+
+    async fn has_chunk(&self, digest: Digest32) -> FabricResult<bool> {
+        self.cas_dir
+            .join("chunks")
+            .join(format!("{}.blk", hex(&digest.0)))
+            .try_exists()
+            .map_err(|e| FabricError::Transport(e.to_string()))
+    }
+
+    async fn ingest_tree(&self, source: &Path) -> FabricResult<Digest32> {
+        if !source.is_dir() {
+            return Err(FabricError::NotFound(format!("directory {}", source.display())));
+        }
+        self.ingest_directory(source)
+    }
+
+    async fn materialise_tree(&self, root: Digest32, target: &Path) -> FabricResult<()> {
+        self.materialize_tree(root, target)
+    }
+
+    async fn diff_trees(&self, base: Digest32, next: Digest32) -> FabricResult<TreeDiff> {
+        LocalCasStore::diff_trees(self, base, next)
+    }
+
+    async fn latest_fsync_epoch(&self) -> FabricResult<u64> {
+        Ok(LocalCasStore::latest_fsync_epoch(self).await)
+    }
+
+    async fn advance_fsync_epoch(&self) -> FabricResult<u64> {
+        self.bump_fsync_epoch().await
+    }
+
+    async fn write_swap_extent(&self, swap_id: [u8; 16], offset: u64, data: &[u8]) -> FabricResult<()> {
+        let pages = swap_pages(offset, data.len() as u64)?;
+        let mut swap = self.swap.lock().await;
+        swap.extend(pages.zip(data.chunks(CAS_CHUNK_BYTES)).map(|(page, bytes)| ((swap_id, page), bytes.to_vec())));
+        Ok(())
+    }
+
+    async fn read_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<Vec<u8>> {
+        let swap = self.swap.lock().await;
+        Ok(swap_pages(offset, len)?
+            .flat_map(|page| match swap.get(&(swap_id, page)) {
+                Some(bytes) => bytes.clone(),
+                None => vec![0; CAS_CHUNK_BYTES],
+            })
+            .collect())
+    }
+
+    async fn discard_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<()> {
+        let pages = swap_pages(offset, len)?;
+        self.swap
+            .lock()
+            .await
+            .retain(|(id, page), _| *id != swap_id || !pages.contains(page));
+        Ok(())
     }
 }
 

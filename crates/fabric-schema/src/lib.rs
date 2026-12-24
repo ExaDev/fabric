@@ -15,6 +15,7 @@ pub mod lease;
 pub mod otel;
 pub mod resources;
 pub mod runtime;
+pub mod tree;
 
 pub use fabric_schema_macros::FabricMetricRecord;
 
