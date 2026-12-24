@@ -216,7 +216,9 @@ impl ListenerReplica {
     pub fn routes(&self) -> ListenerRoutes<'_> {
         let mut routes = ListenerRoutes::default();
         // The key starts with the member, so this visits the listeners by ascending `member_id`, in the same order in every replica.
-        for record in self.records.values().filter(|record| record.is_live()) {
+        let mut live: Vec<_> = self.records.values().filter(|record| record.is_live()).collect();
+        live.sort_by_key(|record| record.host_id);
+        for record in live {
             match routes.routed.iter().find(|routed| routed.contests(record)) {
                 Some(winner) => routes.conflicts.push(ListenerConflict { winner, loser: record }),
                 None => routes.routed.push(record),
