@@ -459,10 +459,7 @@ impl UsageLedger for FabricLedger {
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
         // The receipt names hosts, so the owners are the ones this ledger recorded, as for a `UsageReceipt`.
-        let units = i64::try_from(settlement.mintable_units(
-            guard.owner_principals.get(&settlement.storer_host_id),
-            guard.owner_principals.get(&settlement.owner_host_id),
-        ))
+        let units = i64::try_from(settlement.byte_hours)
         .map_err(|_| FabricError::Denied("settlement units exceed the ledger range".into()))?;
         if guard.seen_settlements.contains(&settlement.settlement_id) {
             return Err(FabricError::AlreadyExists(
