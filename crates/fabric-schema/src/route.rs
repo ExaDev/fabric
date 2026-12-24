@@ -123,13 +123,7 @@ impl ListenerRecord {
 
     /// Whether the two cannot both have the route: they overlap, neither is private to its entity, and they do not both set `SO_REUSEPORT`, which means nothing on an `AF_UNIX` socket.
     pub fn contests(&self, other: &Self) -> bool {
-        let shared = self.so_reuseport
-            && other.so_reuseport
-            && matches!(self.endpoint, EndpointTuple::Ip { .. });
-        self.loopback_scope == LoopbackScope::MeshShared
-            && other.loopback_scope == LoopbackScope::MeshShared
-            && !shared
-            && self.endpoint.overlaps(&other.endpoint)
+        self.endpoint.overlaps(&other.endpoint)
     }
 
     /// Order in which descriptions of one listener supersede each other. It is total, so that replicas agree even on two that carry the same `seq`; a withdrawal then wins.
