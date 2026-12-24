@@ -60,7 +60,7 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 8] = [
         &[PeerFrameOp::VmExecJoinPidNamespaceRemote, PeerFrameOp::VmShellJoinPidNamespaceRemote],
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
-    (ENROLL_OWNER, &[(30, Some(1))], &[]),
+    (ENROLL_OWNER, &[], &[]),
     (
         OFFLOAD_PROCESS_STATE,
         &[],

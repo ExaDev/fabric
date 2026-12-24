@@ -514,7 +514,7 @@ pub enum DaemonControlReq {
     EnrollPeer {
         #[n(0)]
         host_id_hex: String,
-        #[n(1)]
+        #[cbor(n(1), decode_with = "mandatory_owner")]
         owner: Option<PrincipalId>,
     },
     /// Revoke an enrolled peer host Ed25519 public key and evict active peer state. The owner of the host stays recorded.
@@ -1510,6 +1510,13 @@ pub fn write_authorized_peers_file(
 }
 
 const MACHINE_OWNERS_FILE: &str = "machine_owners.cbor";
+
+fn mandatory_owner<C>(
+    d: &mut minicbor::Decoder<'_>,
+    _: &mut C,
+) -> Result<Option<PrincipalId>, minicbor::decode::Error> {
+    d.decode::<PrincipalId>().map(Some)
+}
 
 /// Load the owners bound at enrolment from `<state_dir>/machine_owners.cbor`, or none when the file is absent, as it is in a state directory from before owners were recorded.
 fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistry> {
