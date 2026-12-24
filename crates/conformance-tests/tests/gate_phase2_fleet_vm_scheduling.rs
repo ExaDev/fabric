@@ -225,6 +225,7 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
             stdin: Vec::new(),
             exec_id: None,
             process: None,
+            root: None,
         },
     )
     .await
@@ -303,6 +304,7 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
                 stdin: Vec::new(),
                 exec_id: None,
                 process: None,
+                root: None,
             },
         )
         .await

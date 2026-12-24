@@ -6,4 +6,5 @@ pub mod kvm_vmm;
 pub mod nbd;
 pub mod ns_exec;
 pub mod process_state;
+pub mod root_dir;
 pub mod seccomp;

@@ -8,7 +8,7 @@ use fabric_schema::cose::{
     BorrowAllocation, BorrowDrainPlan, CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, CoseSignatureEntry, HandleRecord,
     PeerAdvert, RevocationEntry,
 };
-use fabric_schema::guest_rpc::compute_stream_resume_mac;
+use fabric_schema::guest_rpc::{GuestAgentReq, compute_stream_resume_mac};
 use fabric_schema::identity::{EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
@@ -19,7 +19,7 @@ use fabric_schema::runtime::{
     RuntimeCapabilities, RuntimeId,
 };
 use minicbor::data::Type;
-use minicbor::{Decoder, Encode};
+use minicbor::{Decode, Decoder, Encode};
 
 const BAG_KEY: &str = "ext.example/key";
 const BAG_VALUE: [u8; 3] = [0xde, 0xad, 0xbf];
@@ -323,4 +323,36 @@ fn borrow_drain_plan_is_a_key_map_that_new_fields_extend() {
 
     let decoded: BorrowDrainPlan = minicbor::decode(&bytes).expect("decode");
     assert_eq!(decoded, plan);
+}
+
+/// A guest agent from before `InRoot`, as far as this request goes.
+#[derive(Debug, Decode)]
+enum OlderAgentReq {
+    #[n(10)]
+    ExecProcess {
+        #[n(0)]
+        _argv: Vec<String>,
+    },
+}
+
+/// It would skip a field and run the command in its own root.
+#[test]
+fn an_older_guest_agent_refuses_a_command_with_a_root() {
+    let command = GuestAgentReq::ExecProcess {
+        argv: vec!["id".into()],
+        cwd: None,
+        env: Vec::new(),
+        stdin: Vec::new(),
+        exec_id: None,
+        process: None,
+    };
+    let known = cbor(&command);
+    assert!(minicbor::decode::<OlderAgentReq>(&known).is_ok());
+    let rooted = GuestAgentReq::InRoot { root: "/srv/image".into(), request: Box::new(command) };
+    let refused = minicbor::decode::<OlderAgentReq>(&cbor(&rooted)).unwrap_err();
+    assert!(refused.is_unknown_variant(), "{refused}");
+
+    let [mut expected, root] = [vec![0x82, 14, 0x82], tstr("/srv/image")];
+    expected.extend([root, known].concat());
+    assert_eq!(cbor(&rooted), expected);
 }

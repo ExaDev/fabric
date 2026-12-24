@@ -87,14 +87,14 @@ mod linux_devtrap {
     }
 
     pub fn run_devtrap_exec(args: &[String]) -> i32 {
-        let [process, prog, tail @ ..] = args else {
-            eprintln!("__devtrap-exec: expected <process> <prog> [args...]");
+        let [start_state, prog, tail @ ..] = args else {
+            eprintln!("__devtrap-exec: expected <start_state> <prog> [args...]");
             return 2;
         };
         let _ = fabric_linux_ffi::seccomp::install_openat_notify_and_send_fd(DEVTRAP_SOCK_PATH);
         let mut command = Command::new(prog);
         command.args(tail);
-        if let Err(e) = crate::agent::apply_process_argument(&mut command, process) {
+        if let Err(e) = crate::agent::apply_start_argument(&mut command, start_state) {
             eprintln!("__devtrap-exec {prog}: {e}");
             return 127;
         }
