@@ -311,7 +311,7 @@ fn unparseable_source_fails_loudly() {
 }
 
 #[test]
-fn run_scans_the_sources_of_the_listed_crates() {
+fn scan_dir_reports_every_nested_source_with_a_slash_separated_label() {
     let t = crate::testutil::TempTree::new("tier");
     t.write("src/lib.rs", "fn f(_: &dyn VmmDriver) {}");
     t.write(
