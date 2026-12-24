@@ -210,6 +210,11 @@ fn main() -> ExitCode {
         println!("fabric-vmm-worker {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    // A diagnostic for the tests that check each binary's startup.
+    if matches!(args.get(1).map(String::as_str), Some("--print-clock-source")) {
+        println!("{}", fabric_schema::clock::clock_source_name());
+        return ExitCode::SUCCESS;
+    }
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         println!("usage: fabric-vmm-worker --api-socket <path>");
         return ExitCode::SUCCESS;
