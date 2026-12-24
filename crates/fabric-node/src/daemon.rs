@@ -9146,7 +9146,7 @@ pub(crate) mod tests {
         assert_eq!(decoded.capabilities, None);
     }
 
-    /// The daemon would skip the field and run the command in the wrong root.
+    /// The daemon would skip the field and run the command in the wrong root, as the user it asked for, or out of reach of its signals.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_shell_is_not_opened_by_a_daemon_that_would_skip_a_field() {
@@ -9158,12 +9158,32 @@ pub(crate) mod tests {
         let terminal = VmTerminal::default();
         let rooted = VmCommand { root: Some("/srv/image".into()), ..Default::default() };
         let own_pids = VmCommand { pid_namespace: true, ..Default::default() };
+        let as_user = VmCommand { process: Some(ProcessAttributes::default()), ..Default::default() };
+        let with_env = VmCommand { env: vec![("A".into(), "1".into())], ..Default::default() };
+        let signalled = VmCommand { exec_id: Some(GuestExecId([1; 16])), ..Default::default() };
         let process_state = || Some(vec!["process_state".to_string()]);
-        for (capabilities, command, missing) in [
+        let all_but = |name: &str| {
+            let others = crate::capabilities::names().into_iter().filter(|known| known != name);
+            Some(others.collect::<Vec<String>>())
+        };
+        // Each field has the name that a daemon has to report for it, and a daemon that reports every other name is no excuse.
+        let by_field = [
+            (&rooted, "exec_root"),
+            (&own_pids, "pid_namespace"),
+            (&as_user, "process_state"),
+            (&with_env, "process_state"),
+            (&signalled, "vm_signal"),
+        ];
+        let mut refused = vec![
             (None, &rooted, "exec_root"),
             (process_state(), &rooted, "exec_root"),
             (process_state(), &own_pids, "pid_namespace"),
-        ] {
+        ];
+        for (command, name) in by_field {
+            refused.push((None, command, name));
+            refused.push((all_but(name), command, name));
+        }
+        for (capabilities, command, missing) in refused {
             older.capabilities = capabilities;
             let answer = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
