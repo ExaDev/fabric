@@ -691,6 +691,32 @@ pub struct BalanceCheckpoint {
     pub k_factor: u32,
 }
 
+/// One lender's share of a borrow-drain plan.
+///
+/// Wire form: a CBOR map with integer keys; new fields take the next unused key, so a reader that predates one skips it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct BorrowAllocation {
+    #[n(1)]
+    pub lender_host_id: HostId,
+    #[n(2)]
+    pub borrow_units: i64,
+}
+
+/// The lenders a host that is draining can borrow from, within the bilateral and aggregate-debit caps.
+///
+/// Every allocation names a lender whose lending would mint credit under [`mints_credit`], and the allocations sum to `total_borrowed`. Wire form: a CBOR map with integer keys, additive as for [`BorrowAllocation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct BorrowDrainPlan {
+    #[n(1)]
+    pub draining_host: HostId,
+    #[n(2)]
+    pub total_borrowed: i64,
+    #[n(3)]
+    pub allocations: Vec<BorrowAllocation>,
+}
+
 /// Proof-of-storage settlement receipt for hosted CAS replication byte-hours.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]

@@ -14,8 +14,9 @@ use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
-    BalanceCheckpoint, CoseSignEnvelope, LedgerLogRecord, ResourceUsage, StorageSettlementReceipt,
-    USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt, mints_credit,
+    BalanceCheckpoint, BorrowAllocation, BorrowDrainPlan, CoseSignEnvelope, LedgerLogRecord,
+    ResourceUsage, StorageSettlementReceipt, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE,
+    UsageReceipt, mints_credit,
 };
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
@@ -56,21 +57,6 @@ pub struct LedgerAuditEntry {
     pub units_delta: i64,
     pub requeue_waive: bool,
     pub recorded_at_boot: BootTime,
-}
-
-/// Pre-evacuation borrow allocation targeting peer lenders during `fabric drain --borrow`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BorrowAllocation {
-    pub lender_host_id: HostId,
-    pub borrow_units: i64,
-}
-
-/// Approved borrow-drain plan respecting `max_bilateral_credit` and `K * max_debit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BorrowDrainPlan {
-    pub draining_host: HostId,
-    pub total_borrowed: i64,
-    pub allocations: Vec<BorrowAllocation>,
 }
 
 /// Newest admitted receipt of one `(provider_host_id, workload_id)` chain.
