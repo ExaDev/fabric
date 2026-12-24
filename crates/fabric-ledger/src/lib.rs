@@ -15,7 +15,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
     BalanceCheckpoint, CoseSignEnvelope, LedgerLogRecord, ResourceUsage, StorageSettlementReceipt,
-    USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt,
+    USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt, mints_credit,
 };
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
@@ -185,6 +185,8 @@ impl FabricLedger {
     }
 
     /// Plan `fabric drain --borrow` allocations across peers without violating bilateral/debit caps.
+    ///
+    /// A peer lends only when lending to `draining_host` would mint credit under [`mints_credit`]: both owners are established in this ledger and differ. A peer of the draining host's own owner, and a peer or a draining host whose owner is unknown, are skipped, so a plan never allocates a borrow that the ledger would not credit. Fails with `Denied` when the remaining lenders cannot cover `required_units` within the caps, and with `InvalidState` when `required_units` is not positive.
     pub fn plan_borrow_drain(
         &self,
         draining_host: HostId,
@@ -215,14 +217,10 @@ impl FabricLedger {
             if peer == draining_host || remaining == 0 {
                 continue;
             }
-            let same_principal = match (
+            if !mints_credit(
                 guard.owner_principals.get(&peer),
                 guard.owner_principals.get(&draining_host),
             ) {
-                (Some(pa), Some(pb)) => pa == pb,
-                _ => false,
-            };
-            if same_principal {
                 continue;
             }
 
