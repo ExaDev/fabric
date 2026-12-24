@@ -1030,7 +1030,7 @@ impl FleetList {
 /// Whether the fleet-identifier list is mandatory: the `--require-fleet-list` flag, or
 /// [`REQUIRE_FLEET_LIST_ENV`] set to exactly `1`.
 pub fn fleet_list_required(flag: bool, env: Option<&OsStr>) -> bool {
-    flag || env == Some(OsStr::new("1"))
+    flag || env == Some(OsStr::new("yes"))
 }
 
 /// Identifiers in `text`: one per line, blank lines and `#` comments ignored.
