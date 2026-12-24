@@ -8,6 +8,7 @@ use fabric_schema::cose::{
     CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, CoseSignatureEntry, HandleRecord,
     PeerAdvert, RevocationEntry,
 };
+use fabric_schema::guest_rpc::compute_stream_resume_mac;
 use fabric_schema::identity::{EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
@@ -282,4 +283,16 @@ fn charging_chain_is_an_array_of_byte_strings() {
     let mut d = Decoder::new(&chain);
     assert_eq!(d.array().expect("array"), Some(1));
     assert_eq!(d.datatype().expect("type"), Type::Bytes);
+}
+
+#[test]
+fn stream_resume_mac_uses_the_wire_mesh_domain() {
+    let (key, stream_id, ack_seq) = ([1; 32], [2; 16], 0x0102_0304_u64);
+    let mut input = b"wire-mesh/stream-resume/v1".to_vec();
+    input.extend(stream_id);
+    input.extend(ack_seq.to_le_bytes());
+    assert_eq!(
+        compute_stream_resume_mac(&key, &stream_id, ack_seq),
+        *blake3::keyed_hash(&key, &input).as_bytes()
+    );
 }
