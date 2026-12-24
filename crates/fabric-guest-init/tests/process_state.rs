@@ -65,6 +65,7 @@ struct Run {
     /// `/` when absent.
     cwd: Option<String>,
     root: Option<PathBuf>,
+    own_pids: bool,
 }
 
 impl Run {
@@ -84,16 +85,28 @@ impl Run {
         Self { root: Some(root.into()), ..self }
     }
 
+    /// The command is the first process of a PID namespace.
+    fn with_own_pids(self) -> Self {
+        Self { own_pids: true, ..self }
+    }
+
     /// Exit code and output of the command, or why the agent did not start it.
     fn start(self, start: Start) -> Result<(i32, String), String> {
-        let Self { argv, env, exec_id, process, cwd, root } = self;
+        let Self { argv, env, exec_id, process, cwd, root, own_pids } = self;
         let cwd = cwd.or(Some("/".to_string()));
-        let in_root = |request| match &root {
-            Some(root) => GuestAgentReq::InRoot {
-                root: root.to_str().unwrap().into(),
-                request: Box::new(request),
-            },
-            None => request,
+        let in_surroundings = |request| {
+            let request = match &root {
+                Some(root) => GuestAgentReq::InRoot {
+                    root: root.to_str().unwrap().into(),
+                    request: Box::new(request),
+                },
+                None => request,
+            };
+            if own_pids {
+                GuestAgentReq::InPidNamespace { request: Box::new(request) }
+            } else {
+                request
+            }
         };
         let mut agent = connect();
         if matches!(start, Start::Exec | Start::Isolated) {
@@ -112,7 +125,7 @@ impl Run {
                     process,
                 }
             };
-            write_frame(&mut agent, &in_root(request)).unwrap();
+            write_frame(&mut agent, &in_surroundings(request)).unwrap();
             return match read_frame(&mut agent).unwrap() {
                 GuestAgentResp::ExecResult { exit_code, stdout, stderr } => {
                     Ok((exit_code, String::from_utf8([stdout, stderr].concat()).unwrap()))
@@ -131,7 +144,7 @@ impl Run {
             exec_id,
             process,
         };
-        write_frame(&mut agent, &in_root(request)).unwrap();
+        write_frame(&mut agent, &in_surroundings(request)).unwrap();
         match read_frame(&mut agent).unwrap() {
             GuestAgentResp::StreamReady => {}
             GuestAgentResp::Error { message } => return Err(message),
@@ -450,12 +463,114 @@ fn a_command_that_cannot_enter_its_directory_does_not_run() {
     }
 }
 
+/// Whether a process of the machine has `word` among its arguments.
+fn is_running(word: &str) -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        // A process may end in the meantime.
+        let arguments = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        arguments.split(|&byte| byte == 0).any(|argument| argument == word.as_bytes())
+    })
+}
+
 #[test]
-fn only_a_request_that_starts_a_command_takes_a_root() {
+#[ignore = "needs root to make a PID namespace"]
+fn the_end_of_a_command_with_its_own_pids_kills_everything_it_started() {
+    assert_root();
+    let dir = shared_dir();
+    let ready = dir.path().join("ready");
+    // The child leaves the session and the process group of the command, and its output.
+    let script = r#"
+        setsid sh -c ': > "$1"; exec sleep "$2"' sh "$1" "$2" < /dev/null > /dev/null 2>&1 &
+        while [ ! -e "$1" ]; do sleep 0.01; done
+        echo "$$"
+    "#;
+    for (seconds, start) in (3_000_001..).zip(EVERY_START) {
+        let seconds = seconds.to_string();
+        let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap(), &seconds]);
+        let (code, output) = run.with_own_pids().start(start).unwrap();
+        assert_eq!((code, output.as_str()), (0, "1\n"), "{start:?}");
+        assert!(ready.exists(), "{start:?}: the child never ran");
+        assert!(!is_running(&seconds), "{start:?}: the child is still there");
+        std::fs::remove_file(&ready).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs root to make a PID namespace"]
+fn a_command_with_its_own_pids_sees_only_its_own_processes() {
+    assert_root();
+    let image = image();
+    let other = Run::new(&["sleep", "3000100"]).with_own_pids().named(60);
+    let other = other.in_background(Start::Exec);
+    while !is_running("3000100") {
+        assert!(!other.is_finished(), "the other command has ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let user = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };
+    let script = r#"for process in /proc/[0-9]*; do cat "$process/cmdline"; echo; done"#;
+    let list = Run::new(&["only-here", "-c", script]).with_process(&user).in_root(image.path());
+    for start in EVERY_START {
+        let (code, all) = list.clone().start(start).unwrap();
+        assert_eq!(code, 0, "{start:?}: {all}");
+        assert!(all.contains("3000100"), "{start:?}: nothing to hide");
+        let (code, own) = list.clone().with_own_pids().start(start).unwrap();
+        assert_eq!(code, 0, "{start:?}: {own}");
+        assert!(!own.contains("3000100"), "{start:?}: {own}");
+        assert!(own.contains("only-here"), "{start:?}: {own}");
+
+        // Without a root of its own as well.
+        let own = Run::new(&["sh", "-c", script]).with_own_pids().start(start).unwrap().1;
+        assert!(!own.contains("3000100"), "{start:?}: {own}");
+    }
+
+    signal_running(60, SIGKILL, false);
+    assert_eq!(other.join().unwrap(), Ok((128 + 9, String::new())));
+}
+
+#[test]
+#[ignore = "needs root to make a PID namespace"]
+fn a_command_with_its_own_pids_receives_signals_it_handles() {
+    assert_root();
+    for (id, start) in (70..).zip(EVERY_START) {
+        let dir = shared_dir();
+        let ready = dir.path().join("ready");
+        let script = r#"trap 'echo caught; exit 3' USR1; : > "$1"; while :; do sleep 0.1; done"#;
+        let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(id);
+        let running = run.with_own_pids().in_background(start);
+        wait_for(&ready);
+        signal_running(id, SIGUSR1, false);
+        assert_eq!(running.join().unwrap(), Ok((3, "caught\n".into())), "{start:?}");
+    }
+}
+
+/// The agent of these tests has the privilege to make a namespace only as root.
+#[test]
+fn a_command_that_cannot_have_its_own_pids_does_not_run() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    for start in EVERY_START {
+        match Run::new(&["echo", "ran"]).with_own_pids().start(start) {
+            Ok((code, output)) => assert_eq!((code, output.contains("not permitted")), (127, true)),
+            Err(refusal) => assert!(refusal.contains("not permitted"), "{start:?}: {refusal}"),
+        }
+    }
+}
+
+#[test]
+fn only_a_request_that_starts_a_command_takes_surroundings() {
     let in_root = |request| {
         GuestAgentReq::InRoot { root: "/".into(), request: Box::new(request) }
     };
-    for request in [in_root(GuestAgentReq::Ping), in_root(in_root(GuestAgentReq::Ping))] {
+    let in_pids = |request| GuestAgentReq::InPidNamespace { request: Box::new(request) };
+    for request in [
+        in_root(GuestAgentReq::Ping),
+        in_root(in_root(GuestAgentReq::Ping)),
+        in_pids(GuestAgentReq::Ping),
+        in_pids(in_pids(GuestAgentReq::Ping)),
+        in_pids(in_root(GuestAgentReq::Ping)),
+    ] {
         let answer = call(&request);
         assert!(matches!(answer, GuestAgentResp::Error { .. }), "{request:?}: {answer:?}");
     }
@@ -528,6 +643,9 @@ fn a_command_with_a_file_supervisor_has_its_state_and_signals() {
     let mut run = Run::new(&["cat", "marker"]).with_process(&process).in_root(image.path());
     run.cwd = Some("/work".into());
     assert_eq!(run.start(Start::Exec), Ok((0, "inside\n".into())));
+    let run = Run::new(&["only-here", "-c", "echo $$"]).with_process(&process);
+    let run = run.in_root(image.path()).with_own_pids();
+    assert_eq!(run.start(Start::Exec), Ok((0, "1\n".into())));
 
     // The supervisor opens nothing itself, so the user gets no further than its permissions.
     let user = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };
