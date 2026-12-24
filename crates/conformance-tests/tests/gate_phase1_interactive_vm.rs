@@ -38,7 +38,8 @@ const EVERY_START: [Start; 3] = [Start::Exec, Start::ShellOnPipes, Start::ShellO
 async fn run_in_guest(sock: &Path, vm_id_hex: &str, start: Start, command: VmCommand) -> (i32, String) {
     let tty = match start {
         Start::Exec => {
-            let VmCommand { argv, cwd, env, exec_id, process, root, pid_namespace } = command;
+            let VmCommand { argv, cwd, env, exec_id, process, root, pid_namespace, join_pid_namespace } =
+                command;
             let request = DaemonControlReq::VmExec {
                 vm_id_hex: vm_id_hex.to_string(),
                 argv,
@@ -49,6 +50,7 @@ async fn run_in_guest(sock: &Path, vm_id_hex: &str, start: Start, command: VmCom
                 process,
                 root,
                 pid_namespace: pid_namespace.then_some(true),
+                join_pid_namespace,
             };
             return match send_daemon_request(sock, &request).await.unwrap() {
                 DaemonControlResp::GuestExec { exit_code, stdout, .. } => {
@@ -380,6 +382,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             process: None,
             root: None,
             pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -424,6 +427,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             process: Some(process),
             root: None,
             pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -461,6 +465,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
         process: None,
         root: None,
         pid_namespace: None,
+        join_pid_namespace: None,
     };
     let running = tokio::spawn({
         let sock = sock.clone();

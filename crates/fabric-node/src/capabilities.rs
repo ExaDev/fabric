@@ -4,7 +4,13 @@
 
 use crate::daemon::PeerFrameOp;
 #[cfg(unix)]
-use crate::daemon::VmCommand;
+use crate::daemon::DaemonControlReq;
+#[cfg(unix)]
+use fabric_traits::{FabricError, FabricResult};
+#[cfg(unix)]
+use minicbor::Decoder;
+#[cfg(unix)]
+use minicbor::data::Type;
 
 /// Process state on `VmExec` and `VmShell`, and the environment of `VmShell`.
 pub const PROCESS_STATE: &str = "process_state";
@@ -14,6 +20,8 @@ pub const VM_SIGNAL: &str = "vm_signal";
 pub const EXEC_ROOT: &str = "exec_root";
 /// `pid_namespace` on `VmExec` and `VmShell`.
 pub const PID_NAMESPACE: &str = "pid_namespace";
+/// `join_pid_namespace` on `VmExec` and `VmShell`.
+pub const JOIN_PID_NAMESPACE: &str = "join_pid_namespace";
 /// `PlanBorrowDrain`.
 pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
 /// Process state and an id on commands that a peer runs in a warm microVM.
@@ -23,7 +31,7 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 6] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 7] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -43,6 +51,11 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 6] = [
         PID_NAMESPACE,
         &[(18, Some(8)), (19, Some(10))],
         &[PeerFrameOp::VmExecPidNamespaceRemote, PeerFrameOp::VmShellPidNamespaceRemote],
+    ),
+    (
+        JOIN_PID_NAMESPACE,
+        &[(18, Some(9)), (19, Some(11))],
+        &[PeerFrameOp::VmExecJoinPidNamespaceRemote, PeerFrameOp::VmShellJoinPidNamespaceRemote],
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
     (
@@ -66,20 +79,29 @@ pub(crate) fn needed_for(op: PeerFrameOp) -> Option<&'static str> {
     CAPABILITIES.iter().find(|(_, _, ops)| ops.contains(&op)).map(|(name, ..)| *name)
 }
 
-/// The names a daemon has to report before it is sent `command`.
+/// The names a daemon has to report before it is sent `request`: those of the fields that the request sets. A request that is itself newer than the list needs none, because a daemon that does not know it refuses it.
 #[cfg(unix)]
-pub(crate) fn needed_by(command: &VmCommand) -> Vec<&'static str> {
-    // The environment is newer than `VmShell` itself.
-    let has_state = command.process.is_some() || !command.env.is_empty();
-    [
-        (has_state, PROCESS_STATE),
-        (command.exec_id.is_some(), VM_SIGNAL),
-        (command.root.is_some(), EXEC_ROOT),
-        (command.pid_namespace, PID_NAMESPACE),
-    ]
-    .into_iter()
-    .filter_map(|(needed, name)| needed.then_some(name))
-    .collect()
+pub(crate) fn needed_by(request: &DaemonControlReq) -> FabricResult<Vec<&'static str>> {
+    let invalid = |e: String| FabricError::InvalidState(format!("fields of a control request: {e}"));
+    let bytes = minicbor::to_vec(request).map_err(|e| invalid(e.to_string()))?;
+    let mut decoder = Decoder::new(&bytes);
+    let mut set_fields = || {
+        decoder.array()?;
+        let request = decoder.u32()?;
+        let mut set = Vec::new();
+        for field in 0..decoder.array()?.unwrap_or_default() {
+            if decoder.datatype()? != Type::Null {
+                set.push((request, Some(field)));
+            }
+            decoder.skip()?;
+        }
+        Ok(set)
+    };
+    let set = set_fields().map_err(|e: minicbor::decode::Error| invalid(e.to_string()))?;
+    let names = CAPABILITIES.iter().filter(|(_, additions, _)| {
+        additions.iter().any(|addition| set.contains(addition))
+    });
+    Ok(names.map(|(name, ..)| *name).collect())
 }
 
 #[cfg(test)]
@@ -132,6 +154,7 @@ mod tests {
             process: Some(Default::default()),
             root: Some(String::new()),
             pid_namespace: Some(true),
+            join_pid_namespace: Some(fabric_schema::guest_rpc::GuestExecId([1; 16])),
         };
         let shell = DaemonControlReq::VmShell {
             vm_id_hex: String::new(),
@@ -145,6 +168,7 @@ mod tests {
             process: Some(Default::default()),
             root: Some(String::new()),
             pid_namespace: Some(true),
+            join_pid_namespace: Some(fabric_schema::guest_rpc::GuestExecId([1; 16])),
         };
         for (index, request, first_added) in [(18, exec, 5), (19, shell, 6)] {
             let count = field_count(&request);

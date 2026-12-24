@@ -325,6 +325,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             process: None,
             root: None,
             pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -362,6 +363,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             process: None,
             root: None,
             pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -401,6 +403,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             process: None,
             root: None,
             pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -445,6 +448,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             process: None,
             root: None,
             pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await

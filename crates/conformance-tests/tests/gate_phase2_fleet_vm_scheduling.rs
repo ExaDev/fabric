@@ -227,6 +227,7 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
             process: None,
             root: None,
             pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -307,6 +308,7 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
                 process: None,
                 root: None,
                 pid_namespace: None,
+                join_pid_namespace: None,
             },
         )
         .await
