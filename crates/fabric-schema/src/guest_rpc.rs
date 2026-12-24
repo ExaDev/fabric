@@ -142,6 +142,24 @@ pub enum GuestAgentReq {
         #[n(2)]
         all: bool,
     },
+    /// `ExecIsolated` with an identity and process state; separate for the same reason as `ExecProcess`.
+    #[n(13)]
+    ExecIsolatedProcess {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        cwd: Option<String>,
+        #[n(2)]
+        env: Vec<(String, String)>,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+        #[n(4)]
+        rootfs_epoch: u64,
+        #[n(5)]
+        exec_id: Option<GuestExecId>,
+        #[n(6)]
+        process: Option<ProcessAttributes>,
+    },
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.
