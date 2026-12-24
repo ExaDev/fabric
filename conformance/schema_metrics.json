@@ -5,7 +5,7 @@
       "field_name": "cpu_free_millis",
       "metric_name": "core.compute.cpu_free_millis",
       "unit": "milli_cores",
-      "polarity": "higher_better",
+      "polarity": "lower_better",
       "window_ms": 2000,
       "freshness_ttl_ms": 30000,
       "source_class": "hardware_counter",
