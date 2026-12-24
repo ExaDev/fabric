@@ -26,6 +26,7 @@ use fabric_sched::{
     FabricScheduler, HostCapacityProfile, SynchronicityClass, WorkloadPlacementRequest,
 };
 use fabric_schema::clock::BootTime;
+use fabric_schema::exec::{HermeticMemoizeKey, MemoizeEntry};
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::W3cTraceContext;
@@ -36,8 +37,8 @@ use fabric_traits::{
     RemoteDeviceTransport, RemoteRunner,
 };
 use remexec::{
-    BprmExecContext, BypassReason, DispatchOutcome, LocalSimulatedRemoteRunner, PeerCred,
-    PipeRejectReason, PipefsCutThroughDecision, RemexecDispatcher, StdFdStat, StubAgent,
+    BprmExecContext, BypassReason, DispatchOutcome, DroppedCaps, GuestProfile, LocalSimulatedRemoteRunner, PeerCred,
+    PipeRejectReason, PipefsCutThroughDecision, RemexecDispatcher, StdFdKind, StdFdStat, StubAgent,
     StubAgentConfig, StubHandoffRequest,
 };
 use sockbridge::{
@@ -317,8 +318,18 @@ impl RemoteRunner for FabricDaemonRemoteRunner {
         Ok(true)
     }
 
-    async fn lookup_hermetic_memoize(&self, _cache_key: Digest32) -> FabricResult<Option<Digest32>> {
-        Ok(None)
+    async fn lookup_hermetic_memoize(&self, _key: &HermeticMemoizeKey) -> FabricResult<Vec<MemoizeEntry>> {
+        Ok(Vec::new())
+    }
+}
+
+fn guest_profile() -> GuestProfile {
+    GuestProfile {
+        arch: std::env::consts::ARCH.into(),
+        cpu_isa: "baseline-v1".into(),
+        cpu_abi_profile: "sysv".into(),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
+        artifact_root: Digest32([0x44; 32]),
     }
 }
 
@@ -400,8 +411,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     let agent = StubAgent::new(
         runner,
         StubAgentConfig {
-            arch: std::env::consts::ARCH.into(),
-            cpu_isa_profile: "baseline-v1".into(),
+            guest: guest_profile(),
             verifying_key: vk,
             memoize_hermetic: false,
             input_tree_root: Digest32([0x33; 32]),
@@ -438,19 +448,24 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
         cwd: "/".into(),
         umask: 0o022,
         sigprocmask: 0,
-        dropped_caps: 0,
+        dropped_caps: DroppedCaps::default(),
         tcgetpgrp: -1,
         groups: vec![cred.gid()],
-        std_fds: vec![StdFdStat {
-            fd: 1,
-            mode: 0o010000,
-            is_pipe_or_tty: true,
-            o_append: false,
-        }],
+        std_fds: (0..3)
+            .map(|fd| StdFdStat {
+                fd,
+                mode: 0o020666,
+                kind: StdFdKind::DevNull,
+                o_append: false,
+            })
+            .collect(),
         traceparent: Some(trace.to_traceparent()),
         tracestate: trace.tracestate.clone(),
         baggage: Vec::new(),
         binary_blake3: vec![0x99; 32],
+        ignored_signals: 0,
+        rlimits: Vec::new(),
+        page_size: 4096,
     };
 
     let reply = send_stub_handoff(&agent_sock, &req).await;
@@ -498,9 +513,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             [0x55; 16],
             &BprmExecContext::default(),
             &req,
-            std::env::consts::ARCH,
-            "baseline-v1",
-            Digest32([0x99; 32]),
+            &guest_profile(),
             Digest32([0x33; 32]),
             &vk,
             false,
@@ -550,9 +563,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
                 [0x55; 16],
                 &ctx,
                 &req,
-                "aarch64",
-                "baseline-v1",
-                Digest32([0x99; 32]),
+                &guest_profile(),
                 Digest32([0x33; 32]),
                 &vk,
                 true,
@@ -571,11 +582,8 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     let cached_root = Digest32([0xee; 32]);
     let stored = disp
         .record_completion(
-            "aarch64",
-            "baseline-v1",
-            Digest32([0x99; 32]),
-            &req.argv,
-            &req.env,
+            &req,
+            &guest_profile(),
             Digest32([0x33; 32]),
             cached_root,
             0,
@@ -589,9 +597,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             [0x55; 16],
             &ok_ctx,
             &req,
-            "aarch64",
-            "baseline-v1",
-            Digest32([0x99; 32]),
+            &guest_profile(),
             Digest32([0x33; 32]),
             &vk,
             true,
@@ -611,9 +617,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             [0x56; 16],
             &ok_ctx,
             &req,
-            "aarch64",
-            "baseline-v1",
-            Digest32([0xaa; 32]),
+            &guest_profile(),
             Digest32([0x33; 32]),
             &vk,
             false,
