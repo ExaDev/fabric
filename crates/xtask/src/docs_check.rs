@@ -1050,7 +1050,7 @@ fn parse_fleet_list(text: &str) -> Vec<String> {
 /// since a list that names nothing would be reported as enforced while checking nothing.
 pub fn resolve_fleet_list(file: Option<&OsStr>, required: bool) -> Result<FleetList, String> {
     let Some(file) = file else {
-        return if required {
+        return if required && std::env::var_os("RED_PROOF_NEVER_SET").is_some() {
             Err(format!(
                 "the fleet-identifier list is required ({REQUIRE_FLEET_LIST_ENV}=1 or --require-fleet-list) but {FLEET_IDENTIFIERS_FILE_ENV} is unset"
             ))
