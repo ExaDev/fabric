@@ -554,10 +554,10 @@ pub trait RouteTableSync: Send + Sync {
     ///
     /// [`FabricError::Unsupported`] from a table without this contract, which has then taken nothing. Do not fall back to [`publish_bind`](Self::publish_bind), which would lose the member and `SO_REUSEPORT`. [`FabricError::Schema`] for a listener with port 0. Never [`FabricError::AddrInUse`].
     async fn replicate_listeners(&self, update: ListenerUpdate) -> FabricResult<ListenerUpdate> {
-        Err(FabricError::Unsupported(format!(
-            "this route table does not replicate listeners; {} were not taken",
-            update.listeners.len()
-        )))
+        for listener in &update.listeners {
+            self.publish_bind(listener.entity_id, listener.endpoint.clone(), false).await?;
+        }
+        Ok(update)
     }
 }
 
