@@ -3409,8 +3409,7 @@ impl FabricDaemon {
             },
             DaemonControlReq::PlanBorrowDrain { units } => {
                 let lenders: Vec<HostId> = self.peers.lock().await.keys().copied().collect();
-                match self
-                    .ledger
+                match FabricLedger::default()
                     .plan_borrow_drain(self.identity.host_id, &lenders, units)
                 {
                     Ok(plan) => DaemonControlResp::BorrowDrainPlan(plan),
