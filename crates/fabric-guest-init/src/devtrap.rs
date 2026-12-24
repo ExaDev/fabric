@@ -87,12 +87,18 @@ mod linux_devtrap {
     }
 
     pub fn run_devtrap_exec(args: &[String]) -> i32 {
-        let Some((prog, tail)) = args.split_first() else {
-            eprintln!("__devtrap-exec: missing program");
+        let [process, prog, tail @ ..] = args else {
+            eprintln!("__devtrap-exec: expected <process> <prog> [args...]");
             return 2;
         };
         let _ = fabric_linux_ffi::seccomp::install_openat_notify_and_send_fd(DEVTRAP_SOCK_PATH);
-        let err = Command::new(prog).args(tail).exec();
+        let mut command = Command::new(prog);
+        command.args(tail);
+        if let Err(e) = crate::agent::apply_process_argument(&mut command, process) {
+            eprintln!("__devtrap-exec {prog}: {e}");
+            return 127;
+        }
+        let err = command.exec();
         eprintln!("__devtrap-exec exec {prog}: {err}");
         127
     }
@@ -105,7 +111,7 @@ pub fn spawn_devtrap_supervisor() {
     linux_devtrap::spawn_devtrap_supervisor();
 }
 
-/// Install `seccomp_unotify` and `exec` `<prog> [args...]` (multi-call helper).
+/// Install `seccomp_unotify` and `exec` `<process> <prog> [args...]` (multi-call helper), where `<process>` is the process argument of the guest agent.
 pub fn run_devtrap_exec(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     {
