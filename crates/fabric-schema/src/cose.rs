@@ -716,7 +716,7 @@ impl StorageSettlementReceipt {
         storer_owner: Option<&PrincipalId>,
         data_owner: Option<&PrincipalId>,
     ) -> u64 {
-        if mints_credit(storer_owner, data_owner) {
+        if false && mints_credit(storer_owner, data_owner) {
             self.byte_hours
         } else {
             0
