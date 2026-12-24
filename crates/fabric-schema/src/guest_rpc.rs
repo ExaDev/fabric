@@ -675,14 +675,14 @@ pub enum StreamRelayFrame {
     Fin,
 }
 
-/// Deterministic keyed BLAKE3 MAC matching `SessionProxyController::compute_resume_mac`.
+/// Proof of possession of `session_key` for resuming `stream_id` at `ack_seq`: keyed BLAKE3 over the domain `wire-mesh/stream-resume/v1`, the stream ID and the little-endian acknowledged sequence, as computed by `wire-mesh-kernel`.
 pub fn compute_stream_resume_mac(
     session_key: &[u8; 32],
     stream_id: &[u8; 16],
     ack_seq: u64,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new_keyed(session_key);
-    h.update(b"fabric/proxy_stream_resume/v1");
+    h.update(b"wire-mesh/stream-resume/v1");
     h.update(stream_id);
     h.update(&ack_seq.to_le_bytes());
     *h.finalize().as_bytes()
