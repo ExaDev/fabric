@@ -40,5 +40,5 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "74026600a0080777afd4cbe5d2bd07d795579c4d" }
-remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6" }
+remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "8c21ec1b6597aa07c1116319f1d1026f7f854355" }
 devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }

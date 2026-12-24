@@ -770,7 +770,7 @@ dependencies = [
 [[package]]
 name = "fabric-stub-exec"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/remexec.git?rev=1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6#1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6"
+source = "git+https://github.com/ExaDev/remexec.git?rev=8c21ec1b6597aa07c1116319f1d1026f7f854355#8c21ec1b6597aa07c1116319f1d1026f7f854355"
 dependencies = [
  "blake3",
  "minicbor",
@@ -1177,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "remexec"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/remexec.git?rev=1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6#1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6"
+source = "git+https://github.com/ExaDev/remexec.git?rev=8c21ec1b6597aa07c1116319f1d1026f7f854355#8c21ec1b6597aa07c1116319f1d1026f7f854355"
 dependencies = [
  "async-trait",
  "blake3",
