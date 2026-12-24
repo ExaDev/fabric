@@ -755,6 +755,7 @@ dependencies = [
  "minicbor",
  "rustix",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "zeroize",

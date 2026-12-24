@@ -16,6 +16,7 @@ pub mod identity;
 pub mod lease;
 pub mod otel;
 pub mod resources;
+pub mod route;
 pub mod runtime;
 pub mod shadow_timing;
 pub mod tree;
@@ -59,6 +60,8 @@ pub enum SchemaError {
     InvalidUsageResource(String),
     #[error("invalid process attributes: {0}")]
     InvalidProcessAttributes(String),
+    #[error("a listener is described with port 0 instead of the port it was given")]
+    UnresolvedListenerPort,
     #[error("invalid W3C traceparent header")]
     InvalidTraceparent,
     #[error("CBOR encode failure: {0}")]

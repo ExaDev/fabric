@@ -285,25 +285,7 @@ pub struct ExecProcessHandle {
     pub cutthrough_upgraded: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopbackScope {
-    Isolated,
-    MeshShared,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EndpointTuple {
-    Ip {
-        ip: IpAddr,
-        port: u16,
-        protocol: String,
-        v6only: bool,
-    },
-    Unix {
-        sun_path: String,
-        abstract_ns: bool,
-    },
-}
+pub use fabric_schema::route::{EndpointTuple, LoopbackScope};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerState {
