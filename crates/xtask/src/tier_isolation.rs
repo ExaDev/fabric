@@ -204,7 +204,8 @@ pub fn check_crates(crates: &[CrateInfo]) -> Vec<String> {
     errors
 }
 
-fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
+/// True for an item marked `#[test]` or `#[cfg(...test...)]`.
+pub(crate) fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("test")
             || (a.path().is_ident("cfg")

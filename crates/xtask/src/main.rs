@@ -3,6 +3,7 @@
 //! - `emit-vectors`: emits deterministic `conformance/*.json` golden vectors
 //! - `check-pure-rust`: default-reject allowlist guard over every file in the workspace
 //! - `check-tier-isolation`: verifies Tier A crate classification, dependency and source isolation
+//! - `check-test-clock`: fails an assertion in test code that bounds elapsed time
 //! - `check-docs`: verifies `docs/**/*.md` (baseline pin, agnosticism, privacy, tables, anchors,
 //!   Mermaid, parentheses, milestone DAG)
 
@@ -10,6 +11,7 @@ mod docs_check;
 mod docs_md;
 mod pure_rust;
 mod release;
+mod test_clock;
 mod tier_isolation;
 #[cfg(test)]
 mod testutil;
@@ -64,6 +66,8 @@ enum Command {
     },
     /// Fail if a Tier A crate couples to Tier B/C, FFI or exporter code, closes the runtime set or dispatches on a runtime id.
     CheckTierIsolation,
+    /// Fail if an assertion in test code bounds elapsed time instead of the work done.
+    CheckTestClock,
     /// Compute next semantic version from conventional commits since the latest `v*` tag.
     ReleasePlan {
         /// Optional path to write parsed commits JSON for `release-render-notes`.
@@ -605,6 +609,19 @@ fn main() -> ExitCode {
             }
             Err(violations) => {
                 eprintln!("check-tier-isolation FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Command::CheckTestClock => match test_clock::run(&root) {
+            Ok(()) => {
+                println!("check-test-clock PASSED");
+                ExitCode::SUCCESS
+            }
+            Err(violations) => {
+                eprintln!("check-test-clock FAILED:");
                 for v in violations {
                     eprintln!("  {v}");
                 }
