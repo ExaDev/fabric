@@ -10,6 +10,7 @@ pub mod clock;
 pub mod cose;
 pub mod exec;
 pub mod extension_bag;
+pub mod gpu;
 pub mod guest_rpc;
 pub mod identity;
 pub mod lease;
