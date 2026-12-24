@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -417,6 +418,9 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             memoize_hermetic: false,
             input_tree_root: Digest32([0x33; 32]),
             session_id: [0x55; 16],
+            session_pid: std::process::id(),
+            // The kernel of a test host has no exec hook.
+            require_in_stub: false,
         },
     );
 
@@ -436,13 +440,15 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
         tracestate: Some("fabric=m12".into()),
         baggage: Vec::new(),
     };
+    // The agent opens this descriptor of the process that sends the handoff, to read what it is.
+    let executable = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
     let req = StubHandoffRequest {
         peer_cred: PeerCred {
             pid: cred.pid().unwrap() as u32,
             uid: cred.uid(),
             gid: cred.gid(),
         },
-        execfd: 7,
+        execfd: executable.as_raw_fd(),
         fd_cloexec_verified: true,
         argv: vec!["/bin/echo".into(), "m12-depth1-ok".into()],
         env: vec![("LANG".into(), "C".into())],
@@ -467,6 +473,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
         ignored_signals: 0,
         rlimits: Vec::new(),
         page_size: 4096,
+        securebits: 0,
     };
 
     let reply = send_stub_handoff(&agent_sock, &req).await;
@@ -557,6 +564,55 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             },
             BypassReason::StdFdOAppend,
         ),
+        (
+            BprmExecContext {
+                securebits: 1,
+                ..BprmExecContext::default()
+            },
+            BypassReason::Securebits,
+        ),
+        (
+            BprmExecContext {
+                nsproxy_differs: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::NamespaceMismatch,
+        ),
+        (
+            BprmExecContext {
+                user_ns_differs: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::NamespaceMismatch,
+        ),
+        (
+            BprmExecContext {
+                root_differs: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::ChrootMismatch,
+        ),
+        (
+            BprmExecContext {
+                mm_users: 2,
+                ..BprmExecContext::default()
+            },
+            BypassReason::SharedMm,
+        ),
+        (
+            BprmExecContext {
+                secureexec: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::SecureExec,
+        ),
+        (
+            BprmExecContext {
+                executable_unlinked: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::UnlinkedExecutable,
+        ),
     ];
     for (ctx, expected_reason) in bypass_cases {
         let out = disp
@@ -633,7 +689,6 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     // 3. Depth-1 pipefs cut-through (Host A relay -> direct Host B -> Host C).
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
         let (rx, tx) = std::io::pipe().expect("std::io::pipe");
         let pid = std::process::id();
         let clean = remexec::procfs::inspect_pipeline(
