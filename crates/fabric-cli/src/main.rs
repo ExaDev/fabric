@@ -2657,25 +2657,33 @@ async fn dispatch(
             }
         }
         SubCmd::Drain { borrow, units } => {
-            let node = load_or_init_node(state_dir, None)?;
-            let local_bytes: [u8; 32] = unhex(&node.host_id_hex)?
-                .try_into()
-                .map_err(|_| "invalid local host_id".to_string())?;
-            let local = HostId(local_bytes);
             if borrow {
-                let ledger = FabricLedger::default();
-                let peer = HostId([0xee; 32]);
-                let plan = ledger
-                    .plan_borrow_drain(local, &[peer], units)
+                // The daemon holds the ledger and its owners, so the plan is made there, never here.
+                let resp = send_daemon_request(socket_path, &DaemonControlReq::PlanBorrowDrain { units })
+                    .await
                     .map_err(|e| e.to_string())?;
-                if json {
-                    serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
-                } else {
-                    Ok(format!(
-                        "drain --borrow planned total_borrowed={} peers={}",
-                        plan.total_borrowed,
-                        plan.allocations.len()
-                    ))
+                match resp {
+                    DaemonControlResp::BorrowDrainPlan(plan) => {
+                        if json {
+                            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+                        } else {
+                            let mut out = format!(
+                                "drain --borrow planned total_borrowed={} peers={}",
+                                plan.total_borrowed,
+                                plan.allocations.len()
+                            );
+                            for allocation in &plan.allocations {
+                                out.push_str(&format!(
+                                    "\n  lender={} units={}",
+                                    hex(&allocation.lender_host_id.0),
+                                    allocation.borrow_units
+                                ));
+                            }
+                            Ok(out)
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected drain --borrow response: {other:?}")),
                 }
             } else if json {
                 Ok(serde_json::json!({ "drained": true, "borrow": false }).to_string())
