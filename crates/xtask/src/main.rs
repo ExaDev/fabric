@@ -565,18 +565,27 @@ fn main() -> ExitCode {
                 require_fleet_list,
                 std::env::var_os(docs_check::REQUIRE_FLEET_LIST_ENV).as_deref(),
             );
-            match docs_check::run_from_workspace(&root, required) {
-                Ok(check) => {
-                    let line = check.report_line();
-                    match check {
-                        // A GitHub annotation, so a skipped check shows on the run summary.
-                        docs_check::FleetCheck::Skipped
-                            if std::env::var_os("GITHUB_ACTIONS").is_some() =>
-                        {
-                            println!("::warning title=check-docs::{line}");
-                        }
-                        _ => println!("{line}"),
-                    }
+            let list = match docs_check::resolve_fleet_list(
+                std::env::var_os(docs_check::FLEET_IDENTIFIERS_FILE_ENV).as_deref(),
+                required,
+            ) {
+                Ok(list) => list,
+                Err(e) => {
+                    eprintln!("check-docs FAILED:\n  {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Reported before the corpus check, so a run that also finds violations still says it skipped.
+            let check = list.check();
+            let line = check.report_line();
+            if check == docs_check::FleetCheck::Skipped && std::env::var_os("GITHUB_ACTIONS").is_some() {
+                // A GitHub annotation, so a skipped check shows on the run summary.
+                println!("::warning title=check-docs::{line}");
+            } else {
+                println!("{line}");
+            }
+            match docs_check::run_from_workspace(&root, list) {
+                Ok(()) => {
                     println!("check-docs PASSED");
                     ExitCode::SUCCESS
                 }

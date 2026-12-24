@@ -1016,7 +1016,8 @@ impl FleetCheck {
 }
 
 impl FleetList {
-    fn check(&self) -> FleetCheck {
+    /// What `check-docs` reports about this list.
+    pub fn check(&self) -> FleetCheck {
         match self {
             Self::Skipped => FleetCheck::Skipped,
             Self::Entries(entries) => FleetCheck::Enforced {
@@ -1070,9 +1071,9 @@ pub fn resolve_fleet_list(file: Option<&OsStr>, required: bool) -> Result<FleetL
 }
 
 /// Runs `check-docs` for the workspace at `root`: crate names come from Cargo metadata and the
-/// operator fleet-identifier list from [`FLEET_IDENTIFIERS_FILE_ENV`]. `require_fleet_list` makes
-/// an unset variable an error instead of a reported skip.
-pub fn run_from_workspace(root: &Path, require_fleet_list: bool) -> Result<FleetCheck, Vec<String>> {
+/// fleet identifiers from `fleet_list`, which [`resolve_fleet_list`] read from
+/// [`FLEET_IDENTIFIERS_FILE_ENV`].
+pub fn run_from_workspace(root: &Path, fleet_list: FleetList) -> Result<(), Vec<String>> {
     let meta = cargo_metadata::MetadataCommand::new()
         .manifest_path(root.join("Cargo.toml"))
         .no_deps()
@@ -1083,13 +1084,7 @@ pub fn run_from_workspace(root: &Path, require_fleet_list: bool) -> Result<Fleet
         .iter()
         .map(|p| p.name.to_string())
         .collect();
-    let list = resolve_fleet_list(
-        std::env::var_os(FLEET_IDENTIFIERS_FILE_ENV).as_deref(),
-        require_fleet_list,
-    )
-    .map_err(|e| vec![e])?;
-    let check = list.check();
-    let fleet_tokens = match list {
+    let fleet_tokens = match fleet_list {
         FleetList::Skipped => Vec::new(),
         FleetList::Entries(entries) => entries,
     };
@@ -1099,8 +1094,7 @@ pub fn run_from_workspace(root: &Path, require_fleet_list: bool) -> Result<Fleet
             workspace_crates,
             fleet_tokens,
         },
-    )?;
-    Ok(check)
+    )
 }
 
 #[cfg(test)]
