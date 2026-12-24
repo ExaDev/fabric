@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ed25519_dalek::SigningKey;
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
-    CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, CoseSignatureEntry, HandleRecord,
+    BorrowAllocation, BorrowDrainPlan, CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, CoseSignatureEntry, HandleRecord,
     PeerAdvert, RevocationEntry,
 };
 use fabric_schema::guest_rpc::compute_stream_resume_mac;
@@ -295,4 +295,32 @@ fn stream_resume_mac_uses_the_wire_mesh_domain() {
         compute_stream_resume_mac(&key, &stream_id, ack_seq),
         *blake3::keyed_hash(&key, &input).as_bytes()
     );
+}
+
+#[test]
+fn borrow_drain_plan_is_a_key_map_that_new_fields_extend() {
+    let (drainer, lender) = (HostId([1; 32]), HostId([2; 32]));
+    let plan = BorrowDrainPlan {
+        draining_host: drainer,
+        total_borrowed: 50,
+        allocations: vec![BorrowAllocation {
+            lender_host_id: lender,
+            borrow_units: 50,
+        }],
+    };
+    let bytes = cbor(&plan);
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), bstr(&drainer.0));
+    assert_eq!(value_at(&bytes, 2), cbor(&50_i64));
+
+    let allocations = value_at(&bytes, 3);
+    let mut d = Decoder::new(&allocations);
+    assert_eq!(d.array().expect("array"), Some(1));
+    let entry = &allocations[d.position()..];
+    assert_eq!(map_keys(entry), [1, 2]);
+    assert_eq!(value_at(entry, 1), bstr(&lender.0));
+    assert_eq!(value_at(entry, 2), cbor(&50_i64));
+
+    let decoded: BorrowDrainPlan = minicbor::decode(&bytes).expect("decode");
+    assert_eq!(decoded, plan);
 }
