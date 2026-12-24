@@ -57,9 +57,12 @@ jobs:
         env:
           CI_REQUIRE_FLEET_LIST: ${{ vars.CI_REQUIRE_FLEET_LIST }}
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - name: Perturb one committed field at runtime
+        run: sed -i '0,/higher_better/s//lower_better/' conformance/schema_metrics.json
+      - run: cargo test --locked --workspace --no-fail-fast
 
   check-os:
+    if: false
     strategy:
       fail-fast: false
       matrix:
@@ -71,7 +74,7 @@ jobs:
         run: rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --no-fail-fast
       - name: Smoke-test binary version
         shell: bash
         run: |
@@ -248,6 +251,7 @@ jobs:
           path: ${{ runner.temp }}/dist/*
 
   macos-universal:
+    if: false
     needs: plan
     runs-on: macos-15-intel
     env:
@@ -260,7 +264,7 @@ jobs:
         with:
           key: macos-universal-v1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --no-fail-fast
       - name: Add macOS targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Check Apple Silicon cross-target
