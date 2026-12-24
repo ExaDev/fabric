@@ -1567,9 +1567,11 @@ dependencies = [
  "ed25519-dalek",
  "fabric-schema",
  "minicbor",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
 ]
 
 [[package]]
