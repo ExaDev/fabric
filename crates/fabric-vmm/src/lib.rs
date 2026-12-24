@@ -297,7 +297,7 @@ impl VmmDriver for LocalSandboxVmmDriver {
     async fn claim_warm_vm(&self, vcpus: u32, mem_bytes: u64) -> FabricResult<[u8; 16]> {
         let vm_id = {
             let mut pool = self.warm_pool.lock().await;
-            pool.pop().unwrap_or_else(|| {
+            pool.last().copied().unwrap_or_else(|| {
                 let ts = BootTime::now().as_millis();
                 let mut id = [0u8; 16];
                 id[0..8].copy_from_slice(&ts.to_le_bytes());
