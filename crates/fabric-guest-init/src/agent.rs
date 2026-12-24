@@ -631,10 +631,6 @@ fn serve_shell_session_pty<S: DuplexStream>(
         }
     };
 
-    let master_reader = Arc::new(master_file.try_clone()?);
-    let output = Arc::downgrade(&master_reader);
-    let master_writer = Arc::new(Mutex::new(master_file));
-
     let helper_bin = helper_binary();
     let mut cmd = Command::new(&helper_bin);
     cmd.arg("__pty-exec")
@@ -680,9 +676,12 @@ fn serve_shell_session_pty<S: DuplexStream>(
     // Not before: until then the helper has not left the process group of the agent.
     admission.slot.started(&child);
 
+    let master_reader = Arc::new(master_file.try_clone()?);
+    let output = Arc::downgrade(&master_reader);
+    let master_writer = Arc::new(Mutex::new(master_file));
+
     if let Ok(mut w) = writer.lock() {
-        // A client that has gone away is noticed below. The command has started, so it has to be reaped.
-        let _ = write_frame(&mut *w, &GuestAgentResp::StreamReady);
+        write_frame(&mut *w, &GuestAgentResp::StreamReady)?;
     }
 
     let mw_in = Arc::clone(&master_writer);
@@ -816,8 +815,7 @@ fn serve_shell_session<S: DuplexStream>(
     };
 
     if let Ok(mut w) = writer.lock() {
-        // A client that has gone away is noticed below. The command has started, so it has to be reaped.
-        let _ = write_frame(&mut *w, &GuestAgentResp::StreamReady);
+        write_frame(&mut *w, &GuestAgentResp::StreamReady)?;
     }
 
     let child_stdin = child.stdin.take();

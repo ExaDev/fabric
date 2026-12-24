@@ -55,11 +55,9 @@ impl CommandSlot {
         let ended = has_ended(Pid::from_child(&child), WaitIdOptions::empty());
         let released = outputs.iter().try_for_each(wait_for_last_writer);
         drop(self);
-        // Whatever went wrong above, the child is reaped.
-        let status = child.wait();
         ended?;
         released?;
-        status
+        child.wait()
     }
 }
 
