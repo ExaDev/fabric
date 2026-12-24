@@ -633,11 +633,6 @@ fn run_sandbox_cmd(cwd: &Path, cmd: &[String]) -> Result<i32, String> {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "macos")]
-    if let Err(err) = fabric_macos_ffi::clock::register_continuous_clock() {
-        eprintln!("error: {err}");
-        return ExitCode::FAILURE;
-    }
     let spawned = std::thread::Builder::new()
         .name("fabric-main".into())
         .stack_size(8 * 1024 * 1024)

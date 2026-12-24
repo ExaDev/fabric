@@ -70,11 +70,6 @@ fn default_state_dir() -> PathBuf {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    #[cfg(target_os = "macos")]
-    if let Err(err) = fabric_macos_ffi::clock::register_continuous_clock() {
-        eprintln!("error: {err}");
-        return ExitCode::FAILURE;
-    }
     let args = Args::parse();
     if args.print_clock_source {
         println!("{}", fabric_schema::clock::clock_source_name());
