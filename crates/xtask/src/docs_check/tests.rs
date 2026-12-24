@@ -604,3 +604,105 @@ fn run_reads_every_markdown_document_under_docs() {
         "{err:#?}"
     );
 }
+
+// ---- the operator fleet-identifier list ----
+
+#[test]
+fn an_unset_list_is_skipped_and_the_skip_is_reported() {
+    let list = resolve_fleet_list(None, false).expect("an optional list may be absent");
+    assert_eq!(list, FleetList::Skipped);
+    let line = list.check().report_line();
+    assert!(line.contains("SKIPPED"), "{line}");
+    assert!(line.contains(FLEET_IDENTIFIERS_FILE_ENV), "{line}");
+    assert!(line.contains(REQUIRE_FLEET_LIST_ENV), "{line}");
+}
+
+#[test]
+fn a_required_list_that_is_unset_fails() {
+    let err = resolve_fleet_list(None, true).expect_err("required but unset");
+    assert!(err.contains(FLEET_IDENTIFIERS_FILE_ENV), "{err}");
+    assert!(err.contains("required"), "{err}");
+}
+
+#[test]
+fn the_list_is_required_by_the_flag_or_by_exactly_one() {
+    assert!(fleet_list_required(true, None));
+    assert!(fleet_list_required(false, Some(OsStr::new("1"))));
+    for env in [None, Some(""), Some("0"), Some("true"), Some("11")] {
+        assert!(
+            !fleet_list_required(false, env.map(OsStr::new)),
+            "{env:?} must not require the list"
+        );
+    }
+}
+
+#[test]
+fn a_supplied_list_is_enforced_against_every_document() {
+    let t = TempTree::new("fleet-list");
+    t.write(
+        "fleet.txt",
+        "# operator list\n\n  Exampletoken  \nSecondtoken\n",
+    );
+    let file = t.root().join("fleet.txt");
+    let list = resolve_fleet_list(Some(file.as_os_str()), false).expect("readable list");
+    assert_eq!(list.check(), FleetCheck::Enforced { entries: 2 });
+    assert!(list.check().report_line().contains("2 identifiers"));
+    let FleetList::Entries(fleet_tokens) = list else {
+        panic!("a supplied list must not be skipped");
+    };
+    assert_eq!(fleet_tokens, ["Exampletoken", "Secondtoken"]);
+
+    let o = Options { fleet_tokens, ..opts() };
+    only(
+        &check_corpus(
+            &corpus(
+                &arch_with("The exampletoken host."),
+                &plan_for(&arch_with("The exampletoken host.")),
+            ),
+            &o,
+        ),
+        PRIVACY_CHECK,
+        "entry 1",
+    );
+    assert_eq!(check_corpus(&good(), &o), Vec::<String>::new());
+}
+
+#[test]
+fn a_required_list_that_is_supplied_passes_and_one_naming_nothing_fails() {
+    let t = TempTree::new("fleet-list-empty");
+    t.write("fleet.txt", "Exampletoken\n");
+    t.write("empty.txt", "# comments only\n\n");
+    let file = t.root().join("fleet.txt");
+    assert!(resolve_fleet_list(Some(file.as_os_str()), true).is_ok());
+
+    let empty = t.root().join("empty.txt");
+    for required in [false, true] {
+        let err = resolve_fleet_list(Some(empty.as_os_str()), required)
+            .expect_err("a list naming nothing checks nothing");
+        assert!(err.contains("no identifier"), "{err}");
+    }
+    let missing = t.root().join("missing.txt");
+    assert!(resolve_fleet_list(Some(missing.as_os_str()), false).is_err());
+}
+
+/// The list can only reach CI as a repository secret, so the workflow must write it to a file, point
+/// the variable at that file and do so before `check-docs` runs.
+#[test]
+fn the_ci_workflow_supplies_the_list_from_the_secret_before_check_docs() {
+    let ci = fs::read_to_string(crate::workspace_root().join(".github/workflows/ci.yml"))
+        .expect("read ci.yml");
+    let write = ci
+        .find("secrets.FABRIC_FLEET_IDENTIFIERS")
+        .expect("ci.yml reads the FABRIC_FLEET_IDENTIFIERS secret");
+    let export = ci
+        .find(&format!("{FLEET_IDENTIFIERS_FILE_ENV}="))
+        .expect("ci.yml exports the list file variable");
+    let run = ci
+        .find("xtask -- check-docs")
+        .expect("ci.yml runs check-docs");
+    assert!(write < run && export < run, "the list must be written before check-docs runs");
+    assert!(
+        ci[write..run].contains("-n \"$FLEET_IDENTIFIERS\""),
+        "the variable is set only when the secret is non-empty"
+    );
+}

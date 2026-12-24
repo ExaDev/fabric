@@ -40,7 +40,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo run --locked -p xtask -- check-pure-rust
       - run: cargo run --locked -p xtask -- check-tier-isolation
+      # The fleet identifiers are never committed (the repository is public), so the list reaches
+      # this job only as a secret. A repository without the secret skips the identifier check and
+      # `check-docs` says so; set the repository variable CI_REQUIRE_FLEET_LIST to 1 to make a
+      # missing list an error.
+      - name: Write the fleet identifier list
+        env:
+          FLEET_IDENTIFIERS: ${{ secrets.FABRIC_FLEET_IDENTIFIERS }}
+        run: |
+          if [ -n "$FLEET_IDENTIFIERS" ]; then
+            list="$RUNNER_TEMP/fleet-identifiers.txt"
+            printf '%s\n' "$FLEET_IDENTIFIERS" > "$list"
+            echo "FABRIC_FLEET_IDENTIFIERS_FILE=$list" >> "$GITHUB_ENV"
+          fi
       - run: cargo run --locked -p xtask -- check-docs
+        env:
+          CI_REQUIRE_FLEET_LIST: ${{ vars.CI_REQUIRE_FLEET_LIST }}
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 

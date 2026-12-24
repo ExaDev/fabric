@@ -56,7 +56,12 @@ enum Command {
     /// Fail if any file in the repository is not admitted by the pure-Rust allowlist.
     CheckPureRust,
     /// Fail if `docs/` violates the documentation contract (pin, agnosticism, privacy, structure).
-    CheckDocs,
+    CheckDocs {
+        /// Fail instead of reporting a skip when no fleet-identifier list is supplied; also
+        /// enabled by `CI_REQUIRE_FLEET_LIST=1`.
+        #[arg(long)]
+        require_fleet_list: bool,
+    },
     /// Fail if a Tier A crate couples to Tier B/C, FFI or exporter code, closes the runtime set or dispatches on a runtime id.
     CheckTierIsolation,
     /// Compute next semantic version from conventional commits since the latest `v*` tag.
@@ -555,19 +560,35 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::CheckDocs => match docs_check::run_from_workspace(&root) {
-            Ok(()) => {
-                println!("check-docs PASSED");
-                ExitCode::SUCCESS
-            }
-            Err(violations) => {
-                eprintln!("check-docs FAILED:");
-                for v in violations {
-                    eprintln!("  {v}");
+        Command::CheckDocs { require_fleet_list } => {
+            let required = docs_check::fleet_list_required(
+                require_fleet_list,
+                std::env::var_os(docs_check::REQUIRE_FLEET_LIST_ENV).as_deref(),
+            );
+            match docs_check::run_from_workspace(&root, required) {
+                Ok(check) => {
+                    let line = check.report_line();
+                    match check {
+                        // A GitHub annotation, so a skipped check shows on the run summary.
+                        docs_check::FleetCheck::Skipped
+                            if std::env::var_os("GITHUB_ACTIONS").is_some() =>
+                        {
+                            println!("::warning title=check-docs::{line}");
+                        }
+                        _ => println!("{line}"),
+                    }
+                    println!("check-docs PASSED");
+                    ExitCode::SUCCESS
                 }
-                ExitCode::FAILURE
+                Err(violations) => {
+                    eprintln!("check-docs FAILED:");
+                    for v in violations {
+                        eprintln!("  {v}");
+                    }
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Command::CheckTierIsolation => match tier_isolation::run(&root) {
             Ok(()) => {
                 println!("check-tier-isolation PASSED");

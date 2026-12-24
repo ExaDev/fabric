@@ -11,6 +11,7 @@ use crate::docs_md::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -977,27 +978,101 @@ pub fn run(root: &Path, opts: &Options) -> Result<(), Vec<String>> {
 /// kept outside the repository so the identifiers themselves are never committed.
 pub const FLEET_IDENTIFIERS_FILE_ENV: &str = "FABRIC_FLEET_IDENTIFIERS_FILE";
 
-fn fleet_tokens_from_env() -> Result<Vec<String>, String> {
-    let Some(path) = std::env::var_os(FLEET_IDENTIFIERS_FILE_ENV) else {
-        return Ok(Vec::new());
-    };
-    let text = fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "{FLEET_IDENTIFIERS_FILE_ENV}: {}: {e}",
-            Path::new(&path).display()
-        )
-    })?;
-    Ok(text
-        .lines()
+/// Environment variable that makes the fleet-identifier list mandatory when it is set to `1`.
+pub const REQUIRE_FLEET_LIST_ENV: &str = "CI_REQUIRE_FLEET_LIST";
+
+/// Operator fleet-identifier list, or the fact that none was supplied.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FleetList {
+    /// [`FLEET_IDENTIFIERS_FILE_ENV`] is unset and the list is not required.
+    Skipped,
+    /// The identifiers read from the file, never empty.
+    Entries(Vec<String>),
+}
+
+/// Outcome of the fleet-identifier half of `check-docs`, reported on every run so that a skipped
+/// check is never mistaken for a passed one.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FleetCheck {
+    /// No list was supplied, so no document was compared with fleet identifiers.
+    Skipped,
+    /// Every document was compared with `entries` identifiers.
+    Enforced { entries: usize },
+}
+
+impl FleetCheck {
+    /// The line `check-docs` prints about this check. It names the environment variables, never an
+    /// identifier.
+    pub fn report_line(&self) -> String {
+        match self {
+            Self::Skipped => format!(
+                "fleet-identifier check SKIPPED: {FLEET_IDENTIFIERS_FILE_ENV} is unset, so no document was compared with the operator fleet list (set {REQUIRE_FLEET_LIST_ENV}=1 or pass --require-fleet-list to make this an error)"
+            ),
+            Self::Enforced { entries } => format!(
+                "fleet-identifier check ran against {entries} identifiers from {FLEET_IDENTIFIERS_FILE_ENV}"
+            ),
+        }
+    }
+}
+
+impl FleetList {
+    fn check(&self) -> FleetCheck {
+        match self {
+            Self::Skipped => FleetCheck::Skipped,
+            Self::Entries(entries) => FleetCheck::Enforced {
+                entries: entries.len(),
+            },
+        }
+    }
+}
+
+/// Whether the fleet-identifier list is mandatory: the `--require-fleet-list` flag, or
+/// [`REQUIRE_FLEET_LIST_ENV`] set to exactly `1`.
+pub fn fleet_list_required(flag: bool, env: Option<&OsStr>) -> bool {
+    flag || env == Some(OsStr::new("1"))
+}
+
+/// Identifiers in `text`: one per line, blank lines and `#` comments ignored.
+fn parse_fleet_list(text: &str) -> Vec<String> {
+    text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
-        .collect())
+        .collect()
+}
+
+/// Reads the operator fleet-identifier list from `file` (the value of [`FLEET_IDENTIFIERS_FILE_ENV`]).
+///
+/// # Errors
+///
+/// The list is required but `file` is unset; or `file` cannot be read; or it holds no identifier,
+/// since a list that names nothing would be reported as enforced while checking nothing.
+pub fn resolve_fleet_list(file: Option<&OsStr>, required: bool) -> Result<FleetList, String> {
+    let Some(file) = file else {
+        return if required {
+            Err(format!(
+                "the fleet-identifier list is required ({REQUIRE_FLEET_LIST_ENV}=1 or --require-fleet-list) but {FLEET_IDENTIFIERS_FILE_ENV} is unset"
+            ))
+        } else {
+            Ok(FleetList::Skipped)
+        };
+    };
+    let text = fs::read_to_string(file)
+        .map_err(|e| format!("{FLEET_IDENTIFIERS_FILE_ENV}: {}: {e}", Path::new(file).display()))?;
+    let entries = parse_fleet_list(&text);
+    if entries.is_empty() {
+        return Err(format!(
+            "{FLEET_IDENTIFIERS_FILE_ENV}: {} lists no identifier",
+            Path::new(file).display()
+        ));
+    }
+    Ok(FleetList::Entries(entries))
 }
 
 /// Runs `check-docs` for the workspace at `root`: crate names come from Cargo metadata and the
-/// operator fleet-identifier list from [`FLEET_IDENTIFIERS_FILE_ENV`].
-pub fn run_from_workspace(root: &Path) -> Result<(), Vec<String>> {
+/// operator fleet-identifier list from [`FLEET_IDENTIFIERS_FILE_ENV`]. `require_fleet_list` makes
+/// an unset variable an error instead of a reported skip.
+pub fn run_from_workspace(root: &Path, require_fleet_list: bool) -> Result<FleetCheck, Vec<String>> {
     let meta = cargo_metadata::MetadataCommand::new()
         .manifest_path(root.join("Cargo.toml"))
         .no_deps()
@@ -1008,14 +1083,24 @@ pub fn run_from_workspace(root: &Path) -> Result<(), Vec<String>> {
         .iter()
         .map(|p| p.name.to_string())
         .collect();
-    let fleet_tokens = fleet_tokens_from_env().map_err(|e| vec![e])?;
+    let list = resolve_fleet_list(
+        std::env::var_os(FLEET_IDENTIFIERS_FILE_ENV).as_deref(),
+        require_fleet_list,
+    )
+    .map_err(|e| vec![e])?;
+    let check = list.check();
+    let fleet_tokens = match list {
+        FleetList::Skipped => Vec::new(),
+        FleetList::Entries(entries) => entries,
+    };
     run(
         root,
         &Options {
             workspace_crates,
             fleet_tokens,
         },
-    )
+    )?;
+    Ok(check)
 }
 
 #[cfg(test)]
