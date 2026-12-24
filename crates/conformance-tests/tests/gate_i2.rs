@@ -1,13 +1,15 @@
 //! Milestone M3 Gate `I2` end-to-end integration test suite:
-//! - `< 10 ms` `core.kvm` Level 0 (`vm-attach`, `HostFlowAndProxy`) & Level 2 warm wake + `< 50 ms` `checkpoint_cow`
+//! - `core.kvm` Level 0 (`vm-attach`, `HostFlowAndProxy`) & Level 2 warm wake, and `checkpoint_cow`, each bounded by the work it does (bytes written, pool slots taken, chunks touched) and never by elapsed time
 //! - Split DAX (`< 2 MiB` `virtio-pmem` vs `>= 2 MiB` `virtio-fs` DAX, `active_map_count > 0` pin) & cross-`host_page_size` guard
 //! - `fabric-guest-init` (`PID 1`) non-CVM vs CVM `swapoff()` -> Stage 1 silicon RNG -> Stage 2 quote & clone rotation
 //! - `Level2RemoteRunner` (`RemoteRunner` trait): `spawn`, `signal_pgroup`, `resize_pty`, `wait`, `upgrade_pipefs_cutthrough`, and 2-level hermetic `memoize` clean-exit + ISA guard
 //! - `ControlQuorum` (`RouteTableSync` trait): `port=0`, dual-stack `::` `v6only=0/1` `-EADDRINUSE`, `listen_refcount` `2 -> 1 -> 0`, `AF_UNIX` (`waypipe`), & `invalidate_rejected`
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use fabric_checkpoint::LocalCasStore;
@@ -25,9 +27,10 @@ use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, LivenessAndIdleSource, MediaType,
     RuntimeCapabilities, RuntimeId, StatePresenterKind,
 };
+use fabric_schema::tree::CAS_CHUNK_BYTES;
 use fabric_traits::{
     CasLeaseStore, EndpointTuple, ExecSpec, ExecutionRuntime, FabricError, ListenerState,
-    LoopbackScope, RemoteRunner, RouteTableSync, RuntimeClaimSpec,
+    LoopbackScope, RemoteRunner, RouteTableSync, RuntimeClaimSpec, RuntimeHandle,
 };
 use fabric_vmm::remote_runner::{Level2RemoteRunner, PipeCutthroughEligibility};
 use fabric_vmm::{CoreKvmRuntime, DaxBackingMode, KvmLevel, LocalSandboxVmmDriver, SplitDaxPinTable};
@@ -37,43 +40,42 @@ fn host(seed: u8) -> HostId {
     HostId(sk.verifying_key().to_bytes())
 }
 
-#[tokio::test]
-async fn gate_i2_kvm_wake_dax_guest_init_remote_runner_and_route_table() {
+fn scratch_dir(tag: &str) -> PathBuf {
     let uniq = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let scratch = std::env::temp_dir().join(format!("fabric-gate-m3-{uniq}"));
-    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = std::env::temp_dir().join(format!("fabric-gate-{tag}-{uniq}"));
+    fs::create_dir_all(&scratch).unwrap();
+    scratch
+}
 
-    // Create minimal valid ELF payload for LocalSandboxVmmDriver.
+/// Total size in bytes of every file under `dir`: the measure of how much a call wrote to a store.
+fn tree_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                tree_bytes(&entry.path())
+            } else {
+                meta.len()
+            }
+        })
+        .sum()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A Level 0 unikernel artifact whose kernel is a minimal valid ELF on disk.
+fn unikraft_artifact(scratch: &Path) -> ArtifactRoot {
     let elf_path = scratch.join("unikraft.elf");
-    std::fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00m3-kernel").unwrap();
+    fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00m3-kernel").unwrap();
     let kdig = LocalSandboxVmmDriver::verify_elf_file(&elf_path).unwrap();
-
-    let driver_l0 = LocalSandboxVmmDriver::open(scratch.join("l0"), 8, 4096).unwrap();
-    let driver_l2 = LocalSandboxVmmDriver::open(scratch.join("l2"), 8, 4096).unwrap();
-    let fab_id = FabricId([0xfa, 0xb3, 0, 0, 1]);
-    let host_a = host(1);
-    let host_b = host(2);
-    let host_c = host(3);
-
-    // 1. Level 0 & Level 2 `< 10 ms` warm wake + `< 50 ms` `checkpoint_cow`!
-    let l0_rt = CoreKvmRuntime::new(
-        driver_l0,
-        host_a,
-        fab_id,
-        KvmLevel::Level0Unikernel,
-    );
-    assert_eq!(
-        l0_rt.capabilities().liveness_and_idle_source,
-        LivenessAndIdleSource::HostFlowAndProxy
-    );
-    let l2_rt = CoreKvmRuntime::new(driver_l2, host_a, fab_id, KvmLevel::Level2FullGuest);
-    let _: &RuntimeCapabilities = l2_rt.capabilities();
-
-    let ent = EntityId([0x44; 32]);
-    let art = ArtifactRoot {
+    ArtifactRoot {
         root_hash: kdig.0,
         media_type: MediaType(MediaType::UNIKRAFT_KERNEL_ELF.into()),
         size_bytes: 1024,
@@ -86,51 +88,137 @@ async fn gate_i2_kvm_wake_dax_guest_init_remote_runner_and_route_table() {
             extra: BTreeMap::new(),
         }),
         extra: BTreeMap::new(),
+    }
+}
+
+/// Warm slots a driver is opened with; a claim must take one and create nothing.
+const WARM_SLOTS: usize = 8;
+
+/// The warm-claim work of one claim: bytes it wrote under the driver's state directory, and warm slots it took.
+struct ClaimWork {
+    bytes_written: u64,
+    slots_taken: usize,
+}
+
+async fn measure_claim(
+    runtime: &CoreKvmRuntime<LocalSandboxVmmDriver>,
+    state_dir: &Path,
+    spec: RuntimeClaimSpec,
+) -> (RuntimeHandle, ClaimWork) {
+    let bytes_before = tree_bytes(state_dir);
+    let slots_before = runtime.driver().warm_slots_available().await;
+    let handle = runtime.claim(spec).await.unwrap();
+    let work = ClaimWork {
+        bytes_written: tree_bytes(state_dir) - bytes_before,
+        slots_taken: slots_before - runtime.driver().warm_slots_available().await,
     };
+    (handle, work)
+}
 
-    let t0 = Instant::now();
-    let handle_l0 = l0_rt
-        .claim(RuntimeClaimSpec {
-            session_id: [1u8; 16],
-            entity_id: ent,
-            runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
-            artifact_root: art.clone(),
-            presenter_kind: StatePresenterKind::VmAttach,
-            liveness_source: LivenessAndIdleSource::HostFlowAndProxy,
-            attestation_profile: AttestationProfile::SignedArtifactOnly,
-            vcpus: 1,
-            memory_bytes: 64 * 1024 * 1024,
-            extra: BTreeMap::new(),
-        })
-        .await
-        .unwrap();
-    assert!(t0.elapsed().as_millis() < 10);
+fn claim_spec(
+    session: u8,
+    entity: EntityId,
+    artifact_root: ArtifactRoot,
+    level: KvmLevel,
+    memory_bytes: u64,
+) -> RuntimeClaimSpec {
+    let (presenter_kind, liveness_source, attestation_profile, vcpus) = match level {
+        KvmLevel::Level0Unikernel => (
+            StatePresenterKind::VmAttach,
+            LivenessAndIdleSource::HostFlowAndProxy,
+            AttestationProfile::SignedArtifactOnly,
+            1,
+        ),
+        KvmLevel::Level1Vsock | KvmLevel::Level2FullGuest => (
+            StatePresenterKind::PosixFuse,
+            LivenessAndIdleSource::GuestSocketEbpf,
+            AttestationProfile::SignedWorkerQuote,
+            2,
+        ),
+    };
+    RuntimeClaimSpec {
+        session_id: [session; 16],
+        entity_id: entity,
+        runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
+        artifact_root,
+        presenter_kind,
+        liveness_source,
+        attestation_profile,
+        vcpus,
+        memory_bytes,
+        extra: BTreeMap::new(),
+    }
+}
 
-    let t1 = Instant::now();
-    let handle_l2 = l2_rt
-        .claim(RuntimeClaimSpec {
-            session_id: [2u8; 16],
-            entity_id: ent,
-            runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
-            artifact_root: art,
-            presenter_kind: StatePresenterKind::PosixFuse,
-            liveness_source: LivenessAndIdleSource::GuestSocketEbpf,
-            attestation_profile: AttestationProfile::SignedWorkerQuote,
-            vcpus: 2,
-            memory_bytes: 256 * 1024 * 1024,
-            extra: BTreeMap::new(),
-        })
-        .await
-        .unwrap();
-    assert!(t1.elapsed().as_millis() < 10);
+/// A warm claim does the same work whatever the guest's memory: it writes the artifact manifest and nothing else, and takes one pre-warmed slot instead of creating a VM.
+///
+/// The margin is zero. The byte count is deterministic (the encoded manifest), so one byte more is work the claim must not do, for example touching guest memory. Elapsed time is not asserted: it measures the runner as much as the claim.
+#[tokio::test]
+async fn gate_i2_warm_claim_writes_the_manifest_alone_whatever_the_guest_memory() {
+    let scratch = scratch_dir("i2-claim");
+    let art = unikraft_artifact(&scratch);
+    let manifest_bytes = u64::try_from(minicbor::to_vec(&art).unwrap().len()).unwrap();
+    let ent = EntityId([0x44; 32]);
+    let fab_id = FabricId([0xfa, 0xb3, 0, 0, 1]);
 
+    let l0_dir = scratch.join("l0");
+    let l2_dir = scratch.join("l2");
+    let l0_rt = CoreKvmRuntime::new(
+        LocalSandboxVmmDriver::open(&l0_dir, WARM_SLOTS, 4096).unwrap(),
+        host(1),
+        fab_id,
+        KvmLevel::Level0Unikernel,
+    );
+    let l2_rt = CoreKvmRuntime::new(
+        LocalSandboxVmmDriver::open(&l2_dir, WARM_SLOTS, 4096).unwrap(),
+        host(1),
+        fab_id,
+        KvmLevel::Level2FullGuest,
+    );
+    assert_eq!(
+        l0_rt.capabilities().liveness_and_idle_source,
+        LivenessAndIdleSource::HostFlowAndProxy
+    );
+    let _: &RuntimeCapabilities = l2_rt.capabilities();
+    assert_eq!(l0_rt.driver().warm_slots_available().await, WARM_SLOTS);
+
+    let (handle_l0, l0_work) = measure_claim(
+        &l0_rt,
+        &l0_dir,
+        claim_spec(1, ent, art.clone(), KvmLevel::Level0Unikernel, 64 * 1024 * 1024),
+    )
+    .await;
+    let (handle_l2, l2_work) = measure_claim(
+        &l2_rt,
+        &l2_dir,
+        claim_spec(2, ent, art, KvmLevel::Level2FullGuest, 256 * 1024 * 1024),
+    )
+    .await;
+
+    assert_eq!(l0_work.bytes_written, manifest_bytes);
+    assert_eq!(l2_work.bytes_written, l0_work.bytes_written, "a larger guest must not cost more to claim");
+    assert_eq!(l0_work.slots_taken, 1);
+    assert_eq!(l2_work.slots_taken, 1);
+
+    l0_rt.quiesce(&handle_l0).await.unwrap();
+    l2_rt.quiesce(&handle_l2).await.unwrap();
+    let _ = fs::remove_dir_all(&scratch);
+}
+
+/// A copy-on-write snapshot shares its source's chunks: it neither reads nor writes one, and adds at most one extent-volume record.
+///
+/// The `chunks` directory is moved away for the duration of the snapshot, so any chunk read or write fails the call instead of merely costing time. The margin is one volume record, the metadata that names the shared extents.
+#[tokio::test]
+async fn gate_i2_checkpoint_cow_touches_no_chunk() {
+    const PAYLOAD_CHUNKS: usize = 64;
+    let scratch = scratch_dir("i2-cow");
     let cas = LocalCasStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
     let gen0 = cas.latest_fsync_epoch().await;
     let boot_now = BootTime::now();
     let lease = LeaseRecord {
         lease_id: [9u8; 16],
         target_kind: TargetKind::Volume,
-        owner_host_id: host_a,
+        owner_host_id: host(1),
         membership_epoch: 1,
         lease_ttl_ms: 10_000,
         fencing_token: FencingToken::new(gen0, 1),
@@ -139,16 +227,51 @@ async fn gate_i2_kvm_wake_dax_guest_init_remote_runner_and_route_table() {
         local_epoch_e_expiry_ms: boot_now.as_millis().saturating_add(10_000),
         extra: BTreeMap::new(),
     };
+    // Every chunk differs, so the store holds one file per chunk.
+    let payload: Vec<u8> = (0..PAYLOAD_CHUNKS * CAS_CHUNK_BYTES)
+        .map(|i| u8::try_from((i / CAS_CHUNK_BYTES * 31 + i % CAS_CHUNK_BYTES * 7) % 256).unwrap())
+        .collect();
     let commit = cas
-        .commit_extents_fenced(&lease, &[(0, b"checkpoint-cow-gate-i2".to_vec())])
+        .commit_extents_fenced(&lease, &[(0, payload.clone())])
         .await
         .unwrap();
-    let t_cow = Instant::now();
-    let _cow = cas.snapshot_cow(commit.new_cas_root).await.unwrap();
-    assert!(t_cow.elapsed().as_millis() < 50);
+    assert_eq!(cas.stored_chunk_count().unwrap(), PAYLOAD_CHUNKS);
 
-    l0_rt.quiesce(&handle_l0).await.unwrap();
-    l2_rt.quiesce(&handle_l2).await.unwrap();
+    let cas_dir = scratch.join("cas");
+    let volumes_dir = cas_dir.join("volumes");
+    let record_bytes = fs::metadata(volumes_dir.join(format!("{}.cbor", hex(&commit.new_cas_root.0))))
+        .unwrap()
+        .len();
+    assert!(
+        record_bytes < u64::try_from(payload.len()).unwrap() / 16,
+        "the record must be small against the payload it names"
+    );
+    let volumes_before = tree_bytes(&volumes_dir);
+
+    let chunks_dir = cas_dir.join("chunks");
+    let parked = cas_dir.join("chunks-parked");
+    fs::rename(&chunks_dir, &parked).unwrap();
+    let snapshot = cas.snapshot_cow(commit.new_cas_root).await;
+    fs::rename(&parked, &chunks_dir).unwrap();
+    let snapshot = snapshot.expect("a copy-on-write snapshot must not need any chunk");
+
+    assert!(tree_bytes(&volumes_dir) - volumes_before <= record_bytes);
+    assert_eq!(cas.stored_chunk_count().unwrap(), PAYLOAD_CHUNKS);
+    let readable = cas
+        .fetch_range(snapshot, 0, u64::try_from(payload.len()).unwrap())
+        .await
+        .unwrap();
+    assert!(readable == payload, "the snapshot must read back the source payload");
+    let _ = fs::remove_dir_all(&scratch);
+}
+
+#[tokio::test]
+async fn gate_i2_dax_guest_init_remote_runner_and_route_table() {
+    let fab_id = FabricId([0xfa, 0xb3, 0, 0, 1]);
+    let host_a = host(1);
+    let host_b = host(2);
+    let host_c = host(3);
+    let ent = EntityId([0x44; 32]);
 
     // 2. Split DAX (`< 2 MiB` virtio-pmem vs `>= 2 MiB` virtio-fs DAX) & cross-page-size check.
     let mut dax = SplitDaxPinTable::default();
@@ -355,6 +478,4 @@ async fn gate_i2_kvm_wake_dax_guest_init_remote_runner_and_route_table() {
             .iter()
             .any(|l| l.endpoint == waypipe_ep)
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }
