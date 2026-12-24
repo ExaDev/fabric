@@ -3,6 +3,8 @@
 //! `FSKit` / `FileProvider`, `Security.framework`, `utun*` / `bridge*`,
 //! `CLOCK_MONOTONIC_RAW`, and APFS `F_FULLFSYNC`).
 
+#[cfg(target_os = "macos")]
+pub mod clock;
 pub mod fsevents_watch;
 pub mod hvf_driver;
 pub mod hvf_vmm;

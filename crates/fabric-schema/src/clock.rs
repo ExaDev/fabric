@@ -1,8 +1,6 @@
-//! Monotonic `CLOCK_BOOTTIME` timing and lease deadline primitives.
+//! Suspend-aware monotonic timing and lease deadline primitives.
 //!
-//! Fabric strictly forbids `std::time::Instant` for lease, fencing, amnesia,
-//! or GC-grace timing because `CLOCK_MONOTONIC` pauses during host sleep/suspend
-//! while `CLOCK_BOOTTIME` advances across suspend/resume.
+//! Fabric strictly forbids `std::time::Instant` for lease, fencing, amnesia, or GC-grace timing, because the clock behind it stops while the host sleeps: Linux `CLOCK_MONOTONIC` and Apple `mach_absolute_time()` both do. [`BootTime`] reads a clock that keeps running across suspend and resume.
 
 use crate::SchemaError;
 use minicbor::{Decode, Encode};
@@ -10,19 +8,56 @@ use minicbor::{Decode, Encode};
 use rustix::time::{clock_gettime, ClockId};
 use serde::{Deserialize, Serialize};
 
-/// Monotonic timestamp sampled from a suspend-aware host clock (`CLOCK_BOOTTIME` on Linux,
-/// `CLOCK_MONOTONIC` / `mach_continuous_time()` on Darwin, or a hardware TEE clock)
-/// represented in milliseconds since an arbitrary epoch.
+/// Monotonic timestamp in milliseconds since an arbitrary epoch, sampled from a suspend-aware host clock: `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC_RAW` (`mach_continuous_time()`) on Apple hosts once [`register_clock_source`] has run, or a hardware TEE clock.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
 pub struct BootTime(#[n(0)] u64);
 
+/// Function that samples the host's suspend-aware monotonic clock.
+#[cfg(target_vendor = "apple")]
+pub type ClockSource = fn() -> BootTime;
+
+#[cfg(target_vendor = "apple")]
+static CLOCK_SOURCE: std::sync::OnceLock<ClockSource> = std::sync::OnceLock::new();
+
+/// Make `source` the clock that every later [`BootTime::now`] in this process reads.
+///
+/// Safe Rust cannot read `CLOCK_MONOTONIC_RAW` on Apple hosts, so `fabric-macos-ffi` supplies the function and each binary registers it as the first statement of `main`. The first reading fixes the clock for the life of the process, because two clocks with different epochs must never be compared.
+///
+/// # Errors
+///
+/// [`SchemaError::ClockSourceFixed`] when a source is already registered or [`BootTime::now`] has already been read.
+#[cfg(target_vendor = "apple")]
+pub fn register_clock_source(source: ClockSource) -> Result<(), SchemaError> {
+    CLOCK_SOURCE
+        .set(source)
+        .map_err(|_| SchemaError::ClockSourceFixed)
+}
+
+/// `CLOCK_MONOTONIC`, which on Apple hosts also counts suspended time but is slewed by clock discipline. It serves a process that registered no source.
+#[cfg(target_vendor = "apple")]
+fn slewed_monotonic() -> BootTime {
+    BootTime::read(ClockId::Monotonic)
+}
+
 impl BootTime {
-    /// Sample the host kernel's suspend-aware monotonic clock.
+    #[cfg(unix)]
+    fn read(clock_id: ClockId) -> Self {
+        let ts = clock_gettime(clock_id);
+        let secs = u64::try_from(ts.tv_sec.max(0)).unwrap_or(u64::MAX);
+        let sub_ms = u64::try_from(ts.tv_nsec.max(0)).unwrap_or(0) / 1_000_000;
+        Self(secs.saturating_mul(1_000).saturating_add(sub_ms))
+    }
+
+    /// Sample the host kernel's suspend-aware monotonic clock. On Apple hosts this is the source given to [`register_clock_source`].
     #[inline]
     pub fn now() -> Self {
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
+        {
+            CLOCK_SOURCE.get_or_init(|| slewed_monotonic)()
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
         {
             #[cfg(any(
                 target_os = "linux",
@@ -39,10 +74,7 @@ impl BootTime {
             )))]
             let clock_id = ClockId::Monotonic;
 
-            let ts = clock_gettime(clock_id);
-            let secs = u64::try_from(ts.tv_sec.max(0)).unwrap_or(u64::MAX);
-            let sub_ms = u64::try_from(ts.tv_nsec.max(0)).unwrap_or(0) / 1_000_000;
-            Self(secs.saturating_mul(1_000).saturating_add(sub_ms))
+            Self::read(clock_id)
         }
         #[cfg(not(unix))]
         {

@@ -200,6 +200,11 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = fabric_macos_ffi::clock::register_continuous_clock() {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<String> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
         println!("fabric-vmm-worker {}", env!("CARGO_PKG_VERSION"));

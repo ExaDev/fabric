@@ -27,6 +27,8 @@ use thiserror::Error;
 pub enum SchemaError {
     #[error("timestamp arithmetic overflow")]
     TimestampOverflow,
+    #[error("the clock source of this process is already fixed")]
+    ClockSourceFixed,
     #[error("sequence arithmetic overflow")]
     SequenceOverflow,
     #[error("input too large for length-prefixed hashing")]
