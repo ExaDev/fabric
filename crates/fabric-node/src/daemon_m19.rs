@@ -378,6 +378,7 @@ impl FabricDaemon {
                 env,
                 exec_id: req.exec_id,
                 process: req.process.clone(),
+                root: None,
             };
             self.exec_isolated(&warm.vm_id_hex, command, epoch).await?
         };
@@ -496,6 +497,7 @@ impl FabricDaemon {
             env: req.env.clone(),
             exec_id: req.exec_id,
             process: req.process.clone(),
+            root: None,
         };
         let res = self
             .send_guest_agent_rpc(

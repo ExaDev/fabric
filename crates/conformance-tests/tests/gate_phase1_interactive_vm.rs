@@ -308,6 +308,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             stdin: Vec::new(),
             exec_id: None,
             process: None,
+            root: None,
         },
     )
     .await
@@ -350,6 +351,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             stdin: Vec::new(),
             exec_id: None,
             process: Some(process),
+            root: None,
         },
     )
     .await
@@ -385,6 +387,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
         stdin: Vec::new(),
         exec_id: Some(exec_id),
         process: None,
+        root: None,
     };
     let running = tokio::spawn({
         let sock = sock.clone();

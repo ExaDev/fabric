@@ -1,6 +1,7 @@
 //! Persistent `AF_VSOCK` guest control/exec/shell/TCP-dial agent and multi-call
 //! `fabric-offload` guest CLI client.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -14,6 +15,7 @@ use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
     MAX_GUEST_RPC_FRAME_LEN, RawBuffer, ShellFrame, StreamRelayFrame, compute_stream_resume_mac,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::commands::{self, CommandSlot};
 
@@ -141,6 +143,8 @@ struct GuestCommand {
     process: Option<ProcessAttributes>,
     /// Run the command in a mount namespace of its own, on the root filesystem of this epoch.
     isolated_at_epoch: Option<u64>,
+    /// Directory of the guest that is the root of the command; `None` for that of the guest agent.
+    root: Option<String>,
 }
 
 impl GuestCommand {
@@ -151,20 +155,26 @@ impl GuestCommand {
                 .validate()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
+        if let Some(root) = &self.root {
+            fabric_linux_ffi::root_dir::check_root(Path::new(root))?;
+        }
         CommandSlot::reserve(self.exec_id)
     }
 
+    /// Where in the guest to start the command, or its helper. That of a command with a root of its own is in its [`StartState`].
     fn working_directory(&self, workspace_mounted: bool) -> &str {
+        if self.root.is_some() {
+            return "/";
+        }
         self.cwd.as_deref().unwrap_or_else(|| default_cwd(workspace_mounted))
     }
 
     /// Give `cmd` the environment of the guest with that of the command over it. `shell` is the program a terminal session runs.
     fn set_environment(&self, cmd: &mut Command, shell: Option<&str>) {
         let uid = self.process.as_ref().map_or(0, |process| process.uid);
-        let account = Account::of(uid);
+        let account = Account::of(uid, Path::new(self.root.as_deref().unwrap_or("/")));
         cmd.env_clear()
             .env("PATH", DEFAULT_GUEST_PATH)
-            .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
             .env("HOME", account.home)
             .env("TERM", "xterm-256color");
         if let Some(shell) = shell {
@@ -173,24 +183,62 @@ impl GuestCommand {
                 cmd.env("USER", name);
             }
         }
-        if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
-            cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
+        // These libraries are not in another root.
+        if self.root.is_none() {
+            cmd.env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH);
+            if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
+                cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
+            }
         }
         cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
     }
 
-    /// The process attributes as the argument the `__pty-exec`, `__ns-exec` and `__devtrap-exec` helpers take, since those have work to do as root before the command starts.
-    fn process_argument(&self) -> io::Result<String> {
-        Ok(serde_json::to_string(&self.process)?)
+    fn start_state(&self) -> StartState<'_> {
+        StartState {
+            root: self.root.as_deref().map(|dir| CommandRoot {
+                dir: dir.into(),
+                cwd: self.cwd.as_deref().unwrap_or("/").into(),
+            }),
+            process: self.process.as_ref().map(Cow::Borrowed),
+        }
+    }
+
+    /// The start state as the argument the `__pty-exec`, `__ns-exec` and `__devtrap-exec` helpers take, since those have work to do as root before the command starts.
+    fn start_argument(&self) -> io::Result<String> {
+        Ok(serde_json::to_string(&self.start_state())?)
     }
 }
 
-/// Have `command` start with the process attributes in `argument`, the counterpart of [`GuestCommand::process_argument`].
-pub(crate) fn apply_process_argument(command: &mut Command, argument: &str) -> io::Result<()> {
-    match serde_json::from_str::<Option<ProcessAttributes>>(argument)? {
-        Some(process) => fabric_linux_ffi::process_state::start_with(command, &process),
-        None => Ok(()),
+/// The root a command is started in, and its working directory there.
+#[derive(Debug, Serialize, Deserialize)]
+struct CommandRoot<'a> {
+    dir: Cow<'a, str>,
+    cwd: Cow<'a, str>,
+}
+
+/// What a command is given between `fork` and `execve`, on every way of starting one.
+#[derive(Debug, Serialize, Deserialize)]
+struct StartState<'a> {
+    root: Option<CommandRoot<'a>>,
+    process: Option<Cow<'a, ProcessAttributes>>,
+}
+
+impl StartState<'_> {
+    /// Have `command` start with this state, or not at all.
+    fn apply(&self, command: &mut Command) -> io::Result<()> {
+        if let Some(CommandRoot { dir, cwd }) = &self.root {
+            fabric_linux_ffi::root_dir::start_in(command, Path::new(&**dir), Path::new(&**cwd))?;
+        }
+        if let Some(process) = &self.process {
+            fabric_linux_ffi::process_state::start_with(command, process)?;
+        }
+        Ok(())
     }
+}
+
+/// Have `command` start with the state in `argument`, the counterpart of [`GuestCommand::start_argument`].
+pub(crate) fn apply_start_argument(command: &mut Command, argument: &str) -> io::Result<()> {
+    serde_json::from_str::<StartState>(argument)?.apply(command)
 }
 
 /// Name and home directory of a user of the guest.
@@ -202,13 +250,14 @@ struct Account {
 }
 
 impl Account {
-    fn of(uid: u32) -> Self {
+    /// The user `uid` of the system in the directory `root`.
+    fn of(uid: u32, root: &Path) -> Self {
         // The guest agent's own user does not depend on what the image lists.
         if uid == 0 {
             return Self { name: Some("root".into()), home: "/root".into() };
         }
         // An image need not have the file.
-        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap_or_default();
         Self::listed(&passwd, uid).unwrap_or(Self { name: None, home: "/".into() })
     }
 
@@ -246,23 +295,21 @@ fn execute_oneshot(
         c.arg("__ns-exec")
             .arg(rootfs_epoch.to_string())
             .arg(cwd)
-            .arg(command.process_argument()?)
+            .arg(command.start_argument()?)
             .arg(prog)
             .args(args);
         c
     } else if use_devtrap {
         let mut c = Command::new(crate::seams::FABRIC_STUB_EXEC_PATH);
         c.arg("__devtrap-exec")
-            .arg(command.process_argument()?)
+            .arg(command.start_argument()?)
             .arg(prog)
             .args(args);
         c
     } else {
         let mut c = Command::new(prog);
         c.args(args);
-        if let Some(process) = &command.process {
-            fabric_linux_ffi::process_state::start_with(&mut c, process)?;
-        }
+        command.start_state().apply(&mut c)?;
         c
     };
     command.set_environment(&mut cmd, None);
@@ -341,13 +388,13 @@ fn lead_own_group(cmd: &mut Command, command: &GuestCommand) {
 
 /// Multi-call child helper: creates a new session, attaches `<slave_pts>` as controlling TTY,
 /// dup2s stdin/stdout/stderr onto it, chdirs into `<cwd>`, and execs `<prog> [args...]` with the
-/// attributes in `<process>`.
+/// root and process attributes in `<start_state>`.
 #[cfg(unix)]
 pub fn run_pty_exec_helper(args: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
 
-    let [slave_path, cwd, process, prog, prog_args @ ..] = args else {
-        eprintln!("__pty-exec: expected <slave_pts> <cwd> <process> <prog> [args...]");
+    let [slave_path, cwd, start_state, prog, prog_args @ ..] = args else {
+        eprintln!("__pty-exec: expected <slave_pts> <cwd> <start_state> <prog> [args...]");
         return 127;
     };
 
@@ -374,7 +421,7 @@ pub fn run_pty_exec_helper(args: &[String]) -> i32 {
     let _ = std::env::set_current_dir(cwd);
     let mut command = Command::new(prog);
     command.args(prog_args);
-    if let Err(e) = apply_process_argument(&mut command, process) {
+    if let Err(e) = apply_start_argument(&mut command, start_state) {
         eprintln!("__pty-exec {prog}: {e}");
         return 127;
     }
@@ -390,13 +437,13 @@ pub fn run_pty_exec_helper(_args: &[String]) -> i32 {
 
 /// Multi-call child helper: enters an isolated per-exec mount namespace (`CLONE_NEWNS` +
 /// optional `overlayfs`/`pivot_root`), sets `FABRIC_REMEXEC_DEPTH=1`, chdirs into `<cwd>`, and
-/// execs `<prog> [args...]` with the attributes in `<process>`.
+/// execs `<prog> [args...]` with the root and process attributes in `<start_state>`.
 #[cfg(unix)]
 pub fn run_ns_exec_helper(args: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
 
-    let [rootfs_epoch, cwd, process, prog, prog_args @ ..] = args else {
-        eprintln!("__ns-exec: expected <rootfs_epoch> <cwd> <process> <prog> [args...]");
+    let [rootfs_epoch, cwd, start_state, prog, prog_args @ ..] = args else {
+        eprintln!("__ns-exec: expected <rootfs_epoch> <cwd> <start_state> <prog> [args...]");
         return 127;
     };
     let rootfs_epoch = rootfs_epoch.parse::<u64>().unwrap_or(0);
@@ -413,7 +460,7 @@ pub fn run_ns_exec_helper(args: &[String]) -> i32 {
     }
     let mut command = Command::new(prog);
     command.args(prog_args).env("FABRIC_REMEXEC_DEPTH", "1");
-    if let Err(e) = apply_process_argument(&mut command, process) {
+    if let Err(e) = apply_start_argument(&mut command, start_state) {
         eprintln!("__ns-exec {prog}: {e}");
         return 127;
     }
@@ -427,8 +474,9 @@ pub fn run_ns_exec_helper(_args: &[String]) -> i32 {
     127
 }
 
-fn default_shell_argv() -> Vec<String> {
-    if Path::new("/bin/bash").is_file() {
+/// The shell of the system in the directory `root`.
+fn default_shell_argv(root: Option<&str>) -> Vec<String> {
+    if Path::new(root.unwrap_or("/")).join("bin/bash").is_file() {
         vec!["/bin/bash".to_string()]
     } else {
         vec!["/bin/sh".to_string()]
@@ -468,7 +516,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
     let mut reader = stream.try_clone_stream()?;
     let writer = Arc::new(Mutex::new(stream));
 
-    let fallback_argv = default_shell_argv();
+    let fallback_argv = default_shell_argv(command.root.as_deref());
     let chosen = if command.argv.is_empty() {
         fallback_argv.as_slice()
     } else {
@@ -477,7 +525,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
     let (prog, args) = chosen
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
-    let process_argument = command.process_argument()?;
+    let start_argument = command.start_argument()?;
 
     let init_pty = (|| -> io::Result<(std::fs::File, String, std::fs::File)> {
         let master_fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
@@ -535,7 +583,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
     cmd.arg("__pty-exec")
         .arg(&slave_path)
         .arg(command.working_directory(workspace_mounted))
-        .arg(process_argument)
+        .arg(start_argument)
         .arg(prog)
         .args(args)
         .stdin(Stdio::null())
@@ -669,7 +717,7 @@ fn serve_shell_session<S: DuplexStream>(
     }
     let _ = (tty, rows, cols);
 
-    let fallback_argv = default_shell_argv();
+    let fallback_argv = default_shell_argv(command.root.as_deref());
     let chosen = if command.argv.is_empty() {
         fallback_argv.as_slice()
     } else {
@@ -688,10 +736,8 @@ fn serve_shell_session<S: DuplexStream>(
         .stderr(Stdio::piped());
     command.set_environment(&mut cmd_sh, None);
     lead_own_group(&mut cmd_sh, command);
-    if let Some(process) = &command.process {
-        if let Err(e) = fabric_linux_ffi::process_state::start_with(&mut cmd_sh, process) {
-            return refuse(&mut stream, &e);
-        }
+    if let Err(e) = command.start_state().apply(&mut cmd_sh) {
+        return refuse(&mut stream, &e);
     }
 
     let mut reader = stream.try_clone_stream()?;
@@ -1137,6 +1183,18 @@ fn serve_exec<S: DuplexStream>(
     }
 }
 
+const fn starts_command(request: &GuestAgentReq) -> bool {
+    matches!(
+        request,
+        GuestAgentReq::Exec { .. }
+            | GuestAgentReq::ExecProcess { .. }
+            | GuestAgentReq::ExecIsolated { .. }
+            | GuestAgentReq::ExecIsolatedProcess { .. }
+            | GuestAgentReq::ShellStart { .. }
+            | GuestAgentReq::ShellStartProcess { .. }
+    )
+}
+
 /// Serve a single host-initiated `GuestAgentReq` connection over `stream`.
 pub fn serve_guest_agent_stream<S: DuplexStream>(
     mut stream: S,
@@ -1144,8 +1202,16 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
     kernel: &str,
     shutdown_tx: Option<Sender<()>>,
 ) -> io::Result<()> {
-    let req: GuestAgentReq = read_frame(&mut stream)?;
+    let (root, req) = match read_frame(&mut stream)? {
+        GuestAgentReq::InRoot { root, request } => (Some(root), *request),
+        req => (None, req),
+    };
+    if root.is_some() && !starts_command(&req) {
+        let message = "only a request that starts a command takes a root, and only one".to_string();
+        return write_frame(&mut stream, &GuestAgentResp::Error { message });
+    }
     match req {
+        GuestAgentReq::InRoot { .. } => unreachable!("its request is taken out above"),
         GuestAgentReq::Ping => {
             write_frame(
                 &mut stream,
@@ -1164,7 +1230,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             env,
             stdin,
         } => {
-            let command = GuestCommand { argv, cwd, env, ..Default::default() };
+            let command = GuestCommand { argv, cwd, env, root, ..Default::default() };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecProcess {
@@ -1175,7 +1241,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             exec_id,
             process,
         } => {
-            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated_at_epoch: None };
+            let command = GuestCommand { argv, cwd, env, exec_id, process, root, ..Default::default() };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecIsolated {
@@ -1186,7 +1252,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             rootfs_epoch,
         } => {
             let isolated_at_epoch = Some(rootfs_epoch);
-            let command = GuestCommand { argv, cwd, env, isolated_at_epoch, ..Default::default() };
+            let command = GuestCommand { argv, cwd, env, isolated_at_epoch, root, ..Default::default() };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecIsolatedProcess {
@@ -1199,7 +1265,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             process,
         } => {
             let isolated_at_epoch = Some(rootfs_epoch);
-            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated_at_epoch };
+            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated_at_epoch, root };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ShellStart {
@@ -1209,7 +1275,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             rows,
             cols,
         } => {
-            let command = GuestCommand { argv, cwd, ..Default::default() };
+            let command = GuestCommand { argv, cwd, root, ..Default::default() };
             serve_shell_session(stream, &command, workspace_mounted, tty, rows, cols)?;
         }
         GuestAgentReq::ShellStartProcess {
@@ -1222,7 +1288,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             exec_id,
             process,
         } => {
-            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated_at_epoch: None };
+            let command = GuestCommand { argv, cwd, env, exec_id, process, root, ..Default::default() };
             serve_shell_session(stream, &command, workspace_mounted, tty, rows, cols)?;
         }
         GuestAgentReq::Signal {
@@ -1895,17 +1961,31 @@ mod tests {
     }
 
     #[test]
-    fn helpers_read_back_the_attributes_they_are_given() {
-        let none = GuestCommand::default().process_argument().unwrap();
-        apply_process_argument(&mut Command::new("true"), &none).unwrap();
+    fn a_user_of_another_root_has_the_home_directory_listed_there() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("etc")).unwrap();
+        std::fs::write(root.path().join("etc/passwd"), PASSWD).unwrap();
+        assert_eq!(Account::of(1000, root.path()).home, "/srv/app");
+    }
+
+    #[test]
+    fn helpers_read_back_the_state_they_are_given() {
+        let none = GuestCommand::default().start_argument().unwrap();
+        apply_start_argument(&mut Command::new("true"), &none).unwrap();
 
         // The value is refused, which shows that the helper got it.
         let nobody = ProcessAttributes { uid: u32::MAX, ..Default::default() };
         let command = GuestCommand { process: Some(nobody), ..Default::default() };
-        let argument = command.process_argument().unwrap();
-        let refused = apply_process_argument(&mut Command::new("true"), &argument).unwrap_err();
+        let argument = command.start_argument().unwrap();
+        let refused = apply_start_argument(&mut Command::new("true"), &argument).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 
-        assert!(apply_process_argument(&mut Command::new("true"), "{}").is_err());
+        // So is a root that is not there.
+        let command = GuestCommand { root: Some("/missing".into()), ..Default::default() };
+        let argument = command.start_argument().unwrap();
+        let refused = apply_start_argument(&mut Command::new("true"), &argument).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+
+        assert!(apply_start_argument(&mut Command::new("true"), "null").is_err());
     }
 }

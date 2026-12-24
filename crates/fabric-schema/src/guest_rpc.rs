@@ -160,6 +160,15 @@ pub enum GuestAgentReq {
         #[n(6)]
         process: Option<ProcessAttributes>,
     },
+    /// Start the command of `request` with the directory `root` as its root: the working directory, `/` by default, and the program are looked up inside it, and `/proc`, `/dev` and `/sys` are there. `request` is any of the requests that start a command, and the answer is the one to it. A guest agent that does not know this refuses it, where it would skip a field and run the command in the wrong root.
+    #[n(14)]
+    InRoot {
+        /// Absolute path of a directory in the guest.
+        #[n(0)]
+        root: String,
+        #[n(1)]
+        request: Box<GuestAgentReq>,
+    },
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.
