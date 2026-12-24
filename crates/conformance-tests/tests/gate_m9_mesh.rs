@@ -81,10 +81,11 @@ async fn gate_m9_live_sleep_proxy_stream_resume_codel_and_session_attach() {
     match wake_resp {
         ProxyWireResp::Forwarded {
             wake_host_id,
-            wake_elapsed_ms: _,
+            wake_elapsed_ms,
             response,
         } => {
             assert!(wake_host_id == h1.0 || wake_host_id == h2.0);
+            assert!(wake_elapsed_ms < 100, "wake took {wake_elapsed_ms}ms");
             assert_eq!(response, b"backend-echo:hello-fabric-m9");
         }
         other => panic!("unexpected wake response: {other:?}"),
