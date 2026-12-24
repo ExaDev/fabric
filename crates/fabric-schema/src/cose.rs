@@ -650,17 +650,25 @@ impl UsageReceipt {
 
     /// Units the provider earns as mutual credit, given the owners the caller has established for each side.
     ///
-    /// Credit is minted only between two known, different owners: the same owner on both sides, or an unknown owner on either, earns zero.
+    /// Credit is minted only between two known, different owners ([`mints_credit`]): the same owner on both sides, or an unknown owner on either, earns zero.
     pub fn mintable_units(
         &self,
         provider_owner: Option<&PrincipalId>,
         consumer_root_owner: Option<&PrincipalId>,
     ) -> Result<u64, SchemaError> {
-        match (provider_owner, consumer_root_owner) {
-            (Some(provider), Some(consumer)) if provider != consumer => self.total_units(),
-            _ => Ok(0),
+        if mints_credit(provider_owner, consumer_root_owner) {
+            self.total_units()
+        } else {
+            Ok(0)
         }
     }
+}
+
+/// The anti-wash-trading rule every mutual-credit accrual follows: credit is minted only between two known, different owners.
+///
+/// The same owner on both sides is admitted for showback and earns zero, and an owner that is unknown on either side earns zero (fail closed), because credit between parties that may be one owner could be wash-traded.
+pub fn mints_credit(provider_owner: Option<&PrincipalId>, consumer_owner: Option<&PrincipalId>) -> bool {
+    matches!((provider_owner, consumer_owner), (Some(provider), Some(consumer)) if provider != consumer)
 }
 
 /// Mutual-credit bilateral balance checkpoint with anti-hoarding credit/debit limits.
@@ -697,6 +705,23 @@ pub struct StorageSettlementReceipt {
     pub byte_hours: u64,
     #[n(5)]
     pub pos_challenge_epoch: u64,
+}
+
+impl StorageSettlementReceipt {
+    /// Units the storer earns as mutual credit, given the owners the caller has established for the storer and for the host whose data it holds.
+    ///
+    /// The receipt names hosts, not owners, so the caller supplies the owners it has on record. The rule is [`mints_credit`], the same as for a `UsageReceipt`.
+    pub fn mintable_units(
+        &self,
+        storer_owner: Option<&PrincipalId>,
+        data_owner: Option<&PrincipalId>,
+    ) -> u64 {
+        if mints_credit(storer_owner, data_owner) {
+            self.byte_hours
+        } else {
+            0
+        }
+    }
 }
 
 /// Canonical persisted `minicbor` log record for ledger / control-plane WAL append.

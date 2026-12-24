@@ -685,8 +685,19 @@ impl UsageLedger for InMemoryUsageLedger {
 
     async fn settle_storage_byte_hours(
         &self,
-        _settlement: fabric_schema::cose::StorageSettlementReceipt,
+        settlement: fabric_schema::cose::StorageSettlementReceipt,
     ) -> FabricResult<()> {
+        let (storer, data_host) = (settlement.storer_host_id, settlement.owner_host_id);
+        if storer == data_host {
+            return Err(FabricError::Denied("a host cannot settle storage with itself".into()));
+        }
+        // The receipt names hosts, so the owners are the ones this ledger has on record.
+        let owner = |host: HostId| self.parties.get(&host).and_then(|party| party.owner.as_ref());
+        let units = i64::try_from(settlement.mintable_units(owner(storer), owner(data_host)))
+            .map_err(|_| FabricError::Denied("settlement units exceed the ledger range".into()))?;
+        let mut balances = self.balances.lock().await;
+        *balances.entry((storer, data_host)).or_insert(0) += units;
+        *balances.entry((data_host, storer)).or_insert(0) -= units;
         Ok(())
     }
 
