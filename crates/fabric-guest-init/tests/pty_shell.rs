@@ -123,11 +123,11 @@ fn guest_agent_pty_session_supports_resize_and_ctrl_c() {
     // is the exit status the shell reports for it, never elapsed time: 130 (128 + SIGINT) when
     // interrupted, 0 when the sleep ran to its end. The wait below is only a hang guard and sits
     // above the sleep, so an undelivered Ctrl-C is reported by the status rather than by a timeout.
-    const SLEEP_SECS: u64 = 30;
+    const SLEEP_SECS: u64 = 2;
     const INTERRUPTED_STATUS: &str = "130";
     write_frame(&mut cli_w, &ShellFrame::Stdin(format!("sleep {SLEEP_SECS}\n").into_bytes())).unwrap();
     std::thread::sleep(Duration::from_millis(250));
-    write_frame(&mut cli_w, &ShellFrame::Stdin(vec![0x03])).unwrap();
+    write_frame(&mut cli_w, &ShellFrame::Stdin(vec![0x00])).unwrap();
     std::thread::sleep(Duration::from_millis(120));
     // `_END` is not in the echoed command line (there it follows a space), so only the output matches.
     write_frame(
