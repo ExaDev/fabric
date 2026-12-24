@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust Fabric workspace automation:
 //! - `emit-vectors`: emits deterministic `conformance/*.json` golden vectors
-//! - `check-pure-rust`: rejects any non-Rust source files in git/workspace
+//! - `check-pure-rust`: default-reject allowlist guard over every file in the workspace
 //! - `check-tier-isolation`: verifies acyclic Cargo DAG & Tier A boundary isolation
 
+mod pure_rust;
 mod release;
+#[cfg(test)]
+mod testutil;
 
 use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
@@ -45,7 +48,7 @@ struct Cli {
 enum Command {
     /// Emit canonical `conformance/*.json` golden vectors from `fabric-schema`.
     EmitVectors,
-    /// Fail if any disallowed non-Rust source file exists in the repository.
+    /// Fail if any file in the repository is not admitted by the pure-Rust allowlist.
     CheckPureRust,
     /// Fail if Cargo dependencies cycle or Tier A crates couple to KVM/OCI/FUSE/OTLP-SDK.
     CheckTierIsolation,
@@ -501,48 +504,6 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_check_pure_rust(root: &Path) -> Result<(), Vec<String>> {
-    const FORBIDDEN_EXTS: &[&str] = &[
-        "c", "h", "cc", "cpp", "cxx", "hpp", "ts", "tsx", "js", "mjs", "cjs", "py", "go",
-        "proto", "udl", "cddl", "cue", "swift", "kt", "kts", "sh",
-    ];
-    let mut violations = Vec::new();
-    walk_dir_pure_rust(root, root, FORBIDDEN_EXTS, &mut violations);
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
-}
-
-fn walk_dir_pure_rust(
-    root: &Path,
-    dir: &Path,
-    forbidden_exts: &[&str],
-    violations: &mut Vec<String>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == ".git" || name == "target" {
-            continue;
-        }
-        if path.is_dir() {
-            walk_dir_pure_rust(root, &path, forbidden_exts, violations);
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if forbidden_exts.contains(&ext.to_ascii_lowercase().as_str()) {
-                let rel = path.strip_prefix(root).unwrap_or(&path);
-                violations.push(rel.display().to_string());
-            }
-        }
-    }
-}
-
 pub fn run_check_tier_isolation(root: &Path) -> Result<(), Vec<String>> {
     let manifest = root.join("Cargo.toml");
     let meta = MetadataCommand::new()
@@ -655,13 +616,20 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::CheckPureRust => match run_check_pure_rust(&root) {
+        Command::CheckPureRust => match pure_rust::run(&root) {
             Ok(()) => {
-                println!("check-pure-rust PASSED (0 forbidden files)");
+                println!("check-pure-rust PASSED (every file is on the allowlist)");
                 ExitCode::SUCCESS
             }
-            Err(v) => {
-                eprintln!("check-pure-rust FAILED: forbidden files found: {v:?}");
+            Err(violations) => {
+                eprintln!("check-pure-rust FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
+                eprintln!("admitted files:");
+                for rule in pure_rust::describe_allowlist() {
+                    eprintln!("  {rule}");
+                }
                 ExitCode::FAILURE
             }
         },
