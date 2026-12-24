@@ -8,6 +8,7 @@ extern crate self as fabric_schema;
 pub mod arm64_state;
 pub mod clock;
 pub mod cose;
+pub mod extension_bag;
 pub mod guest_rpc;
 pub mod identity;
 pub mod lease;

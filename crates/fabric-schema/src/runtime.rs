@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct RuntimeId(#[n(0)] String);
+#[cbor(transparent)]
+pub struct RuntimeId(String);
 
 impl RuntimeId {
     /// Unified pure-Rust ARM64 `rust-vmm` (`kvm` + `hvf`) microVM runtime identifier.
@@ -98,7 +99,8 @@ pub enum AttestationProfile {
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct MediaType(#[n(0)] pub String);
+#[cbor(transparent)]
+pub struct MediaType(pub String);
 
 impl MediaType {
     pub const UNIKRAFT_KERNEL_ELF: &'static str = "application/vnd.unikraft.kernel+elf";
@@ -115,11 +117,11 @@ pub struct BootPayloadSpec {
     pub payload_kind: String,
     #[cbor(n(2), with = "minicbor::bytes")]
     pub kernel_digest: [u8; 32],
-    #[n(3)]
+    #[cbor(n(3), with = "minicbor::bytes")]
     pub initrd_digest: Option<[u8; 32]>,
     #[n(4)]
     pub cmdline: Vec<String>,
-    #[n(5)]
+    #[cbor(n(5), with = "crate::extension_bag")]
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 
@@ -158,7 +160,7 @@ pub struct ArtifactRoot {
     pub manifest_cbor: Vec<u8>,
     #[n(5)]
     pub boot_payload: Option<BootPayloadSpec>,
-    #[n(6)]
+    #[cbor(n(6), with = "crate::extension_bag")]
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 
@@ -217,7 +219,7 @@ pub struct RuntimeCapabilities {
     pub attestation_profile: AttestationProfile,
     #[n(6)]
     pub max_concurrent_claims: u32,
-    #[n(7)]
+    #[cbor(n(7), with = "crate::extension_bag")]
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 

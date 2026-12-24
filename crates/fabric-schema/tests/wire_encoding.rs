@@ -1,0 +1,285 @@
+//! Canonical wire form of `fabric-schema` types, asserted on raw CBOR rather than by round-trip: a round-trip passes for any self-consistent encoding, including one no other implementation reads.
+
+use std::collections::BTreeMap;
+
+use ed25519_dalek::SigningKey;
+use fabric_schema::clock::BootTime;
+use fabric_schema::cose::{
+    CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, CoseSignatureEntry, HandleRecord,
+    PeerAdvert, RevocationEntry,
+};
+use fabric_schema::identity::{EntityId, FabricId, HostId, MemberId};
+use fabric_schema::lease::{
+    Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
+    VolumeRollbackPolicy,
+};
+use fabric_schema::runtime::{
+    ArtifactRoot, AttestationProfile, BootPayloadSpec, LivenessAndIdleSource, MediaType,
+    RuntimeCapabilities, RuntimeId,
+};
+use minicbor::data::Type;
+use minicbor::{Decoder, Encode};
+
+const BAG_KEY: &str = "ext.example/key";
+const BAG_VALUE: [u8; 3] = [0xde, 0xad, 0xbf];
+
+fn cbor<T: Encode<()>>(value: &T) -> Vec<u8> {
+    minicbor::to_vec(value).expect("encode")
+}
+
+fn bstr(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    minicbor::Encoder::new(&mut out).bytes(bytes).expect("bstr");
+    out
+}
+
+fn tstr(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    minicbor::Encoder::new(&mut out).str(text).expect("tstr");
+    out
+}
+
+/// Integer keys of a CBOR map in wire order, with the raw bytes of each value.
+fn map_entries(bytes: &[u8]) -> Vec<(i64, Vec<u8>)> {
+    let mut d = Decoder::new(bytes);
+    let len = d.map().expect("map").expect("definite length");
+    let entries = (0..len)
+        .map(|_| {
+            let key = d.i64().expect("integer key");
+            let start = d.position();
+            d.skip().expect("value");
+            (key, bytes[start..d.position()].to_vec())
+        })
+        .collect();
+    assert_eq!(d.position(), bytes.len(), "trailing bytes after the map");
+    entries
+}
+
+fn map_keys(bytes: &[u8]) -> Vec<i64> {
+    map_entries(bytes).into_iter().map(|(key, _)| key).collect()
+}
+
+fn value_at(bytes: &[u8], key: i64) -> Vec<u8> {
+    map_entries(bytes)
+        .into_iter()
+        .find_map(|(k, v)| (k == key).then_some(v))
+        .expect("key present")
+}
+
+fn bag() -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([(BAG_KEY.to_string(), BAG_VALUE.to_vec())])
+}
+
+/// `{ BAG_KEY: h'deadbf' }`, built without the types under test.
+fn canonical_bag() -> Vec<u8> {
+    let mut out = vec![0xa1];
+    out.extend(tstr(BAG_KEY));
+    out.extend(bstr(&BAG_VALUE));
+    out
+}
+
+fn boot_payload() -> BootPayloadSpec {
+    BootPayloadSpec {
+        payload_kind: "linux".into(),
+        kernel_digest: [1; 32],
+        initrd_digest: Some([2; 32]),
+        cmdline: vec!["console=ttyS0".into()],
+        extra: bag(),
+    }
+}
+
+fn artifact_root() -> ArtifactRoot {
+    ArtifactRoot {
+        root_hash: [3; 32],
+        media_type: MediaType(MediaType::RAW_CAS_DIR.into()),
+        size_bytes: 1,
+        manifest_cbor: vec![],
+        boot_payload: None,
+        extra: bag(),
+    }
+}
+
+fn token() -> CapabilityToken {
+    CapabilityToken {
+        token_id: [4; 16],
+        issuer_id: HostId([5; 32]),
+        subject_id: HostId([6; 32]),
+        capabilities: vec!["cas.read".into()],
+        issued_at_ms: 1,
+        not_before_ms: 1,
+        expires_at_ms: 2,
+        hop_count: 0,
+        max_hops: 1,
+        audience: "fabric/lease-fs".into(),
+        residency_allow: vec![],
+        parent_token_digest: Some(Digest32([7; 32])),
+        charging_chain: vec![HostId([5; 32])],
+        memoize_scope: Some("hermetic".into()),
+        nonce: [8; 16],
+        extra: bag(),
+    }
+}
+
+#[test]
+fn identifiers_are_bare_scalars() {
+    assert_eq!(cbor(&FabricId([1; 5])), bstr(&[1; 5]));
+    assert_eq!(cbor(&HostId([2; 32])), bstr(&[2; 32]));
+    assert_eq!(cbor(&EntityId([3; 32])), bstr(&[3; 32]));
+    assert_eq!(cbor(&MemberId([4; 32])), bstr(&[4; 32]));
+    assert_eq!(cbor(&Digest32([5; 32])), bstr(&[5; 32]));
+    let runtime_id = RuntimeId::new(RuntimeId::CORE_VMM).expect("runtime id");
+    assert_eq!(cbor(&runtime_id), tstr(RuntimeId::CORE_VMM));
+    let media_type = MediaType(MediaType::RAW_CAS_DIR.into());
+    assert_eq!(cbor(&media_type), tstr(MediaType::RAW_CAS_DIR));
+}
+
+#[test]
+fn extension_bags_hold_byte_strings() {
+    let lease = LeaseRecord {
+        lease_id: [1; 16],
+        target_kind: TargetKind::Volume,
+        owner_host_id: HostId([2; 32]),
+        membership_epoch: 1,
+        lease_ttl_ms: 1,
+        fencing_token: FencingToken::new(1, 1),
+        issued_at_boot: BootTime::from_millis(1),
+        deadline_boot: BootTime::from_millis(2),
+        local_epoch_e_expiry_ms: 2,
+        extra: bag(),
+    };
+    let node = StackNodeSpec {
+        node_id: "db".into(),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).expect("runtime id"),
+        artifact_root: artifact_root(),
+        replicas: 1,
+        volume_rollback: VolumeRollbackPolicy::RollbackWithStack,
+        secret_policy: SecretHandlingPolicy::ForkStrip,
+        extra: bag(),
+    };
+    let caps = RuntimeCapabilities {
+        runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).expect("runtime id"),
+        supported_media_types: vec![],
+        state_presenters: vec![],
+        liveness_and_idle_source: LivenessAndIdleSource::RuntimeReported,
+        attestation_profile: AttestationProfile::SignedArtifactOnly,
+        max_concurrent_claims: 1,
+        extra: bag(),
+    };
+    for (name, encoded, key) in [
+        ("LeaseRecord", cbor(&lease), 10),
+        ("StackNodeSpec", cbor(&node), 7),
+        ("BootPayloadSpec", cbor(&boot_payload()), 5),
+        ("ArtifactRoot", cbor(&artifact_root()), 6),
+        ("RuntimeCapabilities", cbor(&caps), 7),
+        ("CapabilityToken", cbor(&token()), 16),
+    ] {
+        assert_eq!(value_at(&encoded, key), canonical_bag(), "{name}.extra");
+    }
+
+    let decoded: CapabilityToken = minicbor::decode(&cbor(&token())).expect("decode");
+    assert_eq!(decoded, token());
+}
+
+#[test]
+fn unprotected_headers_hold_byte_strings() {
+    let unprotected = BTreeMap::from([(-70_001_i64, BAG_VALUE.to_vec())]);
+    let mut expected = vec![0xa1];
+    expected.extend(cbor(&-70_001_i64));
+    expected.extend(bstr(&BAG_VALUE));
+
+    let entry = CoseSignatureEntry {
+        protected_bytes: vec![],
+        unprotected: unprotected.clone(),
+        signature: vec![],
+    };
+    let sign1 = CoseSign1Envelope {
+        protected_bytes: vec![],
+        unprotected: unprotected.clone(),
+        payload: vec![],
+        signature: vec![],
+    };
+    let sign = CoseSignEnvelope {
+        protected_bytes: vec![],
+        unprotected,
+        payload: vec![],
+        signatures: vec![],
+    };
+    for (name, encoded) in [
+        ("CoseSignatureEntry", cbor(&entry)),
+        ("CoseSign1Envelope", cbor(&sign1)),
+        ("CoseSignEnvelope", cbor(&sign)),
+    ] {
+        let mut d = Decoder::new(&encoded);
+        d.array().expect("array");
+        d.skip().expect("protected");
+        let start = d.position();
+        d.skip().expect("unprotected");
+        assert_eq!(encoded[start..d.position()], expected, "{name}");
+    }
+}
+
+#[test]
+fn initrd_digest_is_a_byte_string() {
+    assert_eq!(value_at(&cbor(&boot_payload()), 3), bstr(&[2; 32]));
+    let without = BootPayloadSpec {
+        initrd_digest: None,
+        ..boot_payload()
+    };
+    let decoded: BootPayloadSpec = minicbor::decode(&cbor(&without)).expect("decode");
+    assert_eq!(decoded, without);
+}
+
+#[test]
+fn cose_sign1_uses_the_canonical_key_map() {
+    let key = SigningKey::from_bytes(&[9; 32]);
+    let kid = HostId(key.verifying_key().to_bytes());
+    let envelope = CoseSign1Envelope::sign_ed25519(&key, kid, Some("application/x"), vec![1], b"")
+        .expect("sign");
+    // RFC 9052 Section 3.1: `crit` (label 2) holds at least one label when present, so a header with no critical label omits it.
+    assert_eq!(map_keys(&envelope.protected_bytes), [1, 3, 4]);
+    assert_eq!(value_at(&envelope.protected_bytes, 1), cbor(&-8_i64));
+    assert_eq!(value_at(&envelope.protected_bytes, 4), bstr(&kid.0));
+    envelope
+        .verify_ed25519(&key.verifying_key(), b"")
+        .expect("verify");
+
+    assert_eq!(map_keys(&cbor(&token())), (1..=16).collect::<Vec<_>>());
+    let advert = PeerAdvert {
+        host_id: kid,
+        epoch: 1,
+        underlays: vec![],
+        wg_vip: [1; 16],
+        capabilities_digest: Digest32([2; 32]),
+        published_at_ms: 1,
+        ttl_ms: 1,
+    };
+    assert_eq!(map_keys(&cbor(&advert)), (1..=7).collect::<Vec<_>>());
+    assert_eq!(value_at(&cbor(&advert), 1), bstr(&kid.0));
+    let handle = HandleRecord {
+        handle_id: [1; 16],
+        target_kind: TargetKind::Volume,
+        cas_root: Digest32([2; 32]),
+        owner_host_id: kid,
+        epoch: 1,
+        expires_at_ms: 1,
+    };
+    assert_eq!(map_keys(&cbor(&handle)), (1..=6).collect::<Vec<_>>());
+    assert_eq!(value_at(&cbor(&handle), 4), bstr(&kid.0));
+    let revocation = RevocationEntry {
+        token_id: [1; 16],
+        revoked_by: kid,
+        revoked_at_ms: 1,
+        epoch: 1,
+        reason: "rotated".into(),
+    };
+    assert_eq!(map_keys(&cbor(&revocation)), (1..=5).collect::<Vec<_>>());
+    assert_eq!(value_at(&cbor(&revocation), 2), bstr(&kid.0));
+}
+
+#[test]
+fn charging_chain_is_an_array_of_byte_strings() {
+    let chain = value_at(&cbor(&token()), 13);
+    let mut d = Decoder::new(&chain);
+    assert_eq!(d.array().expect("array"), Some(1));
+    assert_eq!(d.datatype().expect("type"), Type::Bytes);
+}
