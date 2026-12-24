@@ -1866,7 +1866,6 @@ impl FabricDaemon {
         authorized_set.extend(extra_authorized_peers);
         let machine_owners = load_machine_owners(&config.state_dir)?;
         let ledger = FabricLedger::default();
-        record_owners(&ledger, &machine_owners)?;
         let cas = Arc::new(LocalCasStore::open(
             &config.state_dir,
             LeaseTimingPolicy::default(),
