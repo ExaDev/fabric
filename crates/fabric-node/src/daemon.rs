@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use fabric_checkpoint::LocalCasStore;
+use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_ledger::FabricLedger;
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
-use fabric_schema::identity::HostId;
+use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::tree::CAS_CHUNK_BYTES;
 use fabric_traits::{FabricError, FabricResult};
@@ -506,13 +507,17 @@ pub enum DaemonControlReq {
         #[n(1)]
         offset_bytes: u64,
     },
-    /// Enroll a peer host Ed25519 public key (64 hex chars) into `<state_dir>/authorized_peers`.
+    /// Enroll a peer host Ed25519 public key (64 hex chars) into `<state_dir>/authorized_peers`, and bind its owner to it if `owner` names one.
+    ///
+    /// With `owner` and the key of the daemon's own host, only the owner is recorded: a host is not its own peer. Answered with `EnrolledPeers`, or `Error` when the host has another owner; the peer is then not enrolled either.
     #[n(30)]
     EnrollPeer {
         #[n(0)]
         host_id_hex: String,
+        #[n(1)]
+        owner: Option<PrincipalId>,
     },
-    /// Revoke an enrolled peer host Ed25519 public key and evict active peer state.
+    /// Revoke an enrolled peer host Ed25519 public key and evict active peer state. The owner of the host stays recorded.
     #[n(31)]
     RevokePeer {
         #[n(0)]
@@ -1496,15 +1501,39 @@ pub fn write_authorized_peers_file(
     state_dir: &Path,
     peers: &BTreeSet<HostId>,
 ) -> FabricResult<()> {
-    fs::create_dir_all(state_dir)
-        .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
-    let path = state_dir.join("authorized_peers");
-    let tmp = state_dir.join("authorized_peers.tmp");
     let mut body = String::new();
     for hid in peers {
         body.push_str(&hex_encode(&hid.0));
         body.push('\n');
     }
+    write_state_file(state_dir, "authorized_peers", body.as_bytes())
+}
+
+const MACHINE_OWNERS_FILE: &str = "machine_owners.cbor";
+
+/// Load the owners bound at enrolment from `<state_dir>/machine_owners.cbor`, or none when the file is absent, as it is in a state directory from before owners were recorded.
+fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistry> {
+    let path = state_dir.join(MACHINE_OWNERS_FILE);
+    if !path.exists() {
+        return Ok(MachineOwnershipRegistry::default());
+    }
+    let bytes = fs::read(&path)
+        .map_err(|e| FabricError::Transport(format!("read {MACHINE_OWNERS_FILE}: {e}")))?;
+    MachineOwnershipRegistry::from_cbor(&bytes)
+}
+
+/// Record every owner in `owners` in `ledger`.
+fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegistry) -> FabricResult<()> {
+    owners
+        .owners()
+        .try_for_each(|o| ledger.set_owner_principal(o.host_id, o.owner_principal.0.clone()))
+}
+
+/// Atomically write `<state_dir>/<name>` (`0600` on Unix).
+fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
+    fs::create_dir_all(state_dir)
+        .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
+    let tmp = state_dir.join(format!("{name}.tmp"));
     {
         use std::io::Write;
         let mut f = fs::OpenOptions::new()
@@ -1512,16 +1541,16 @@ pub fn write_authorized_peers_file(
             .truncate(true)
             .write(true)
             .open(&tmp)
-            .map_err(|e| FabricError::Transport(format!("create authorized_peers.tmp: {e}")))?;
-        f.write_all(body.as_bytes())
+            .map_err(|e| FabricError::Transport(format!("create {name}.tmp: {e}")))?;
+        f.write_all(body)
             .and_then(|()| f.sync_all())
-            .map_err(|e| FabricError::Transport(format!("write authorized_peers.tmp: {e}")))?;
+            .map_err(|e| FabricError::Transport(format!("write {name}.tmp: {e}")))?;
         #[cfg(unix)]
         fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| FabricError::Transport(format!("chmod authorized_peers.tmp: {e}")))?;
+            .map_err(|e| FabricError::Transport(format!("chmod {name}.tmp: {e}")))?;
     }
-    fs::rename(&tmp, &path)
-        .map_err(|e| FabricError::Transport(format!("rename authorized_peers: {e}")))
+    fs::rename(&tmp, state_dir.join(name))
+        .map_err(|e| FabricError::Transport(format!("rename {name}: {e}")))
 }
 
 fn parse_authorized_peers_env(raw: &str) -> FabricResult<BTreeSet<HostId>> {
@@ -1755,6 +1784,7 @@ pub struct FabricDaemon {
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
+    machine_owners: Arc<AsyncMutex<MachineOwnershipRegistry>>,
     ledger: Arc<FabricLedger>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
@@ -1834,6 +1864,9 @@ impl FabricDaemon {
             authorized_set.extend(parse_authorized_peers_env(&raw_env)?);
         }
         authorized_set.extend(extra_authorized_peers);
+        let machine_owners = load_machine_owners(&config.state_dir)?;
+        let ledger = FabricLedger::default();
+        record_owners(&ledger, &machine_owners)?;
         let cas = Arc::new(LocalCasStore::open(
             &config.state_dir,
             LeaseTimingPolicy::default(),
@@ -1922,7 +1955,8 @@ impl FabricDaemon {
             elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
-            ledger: Arc::new(FabricLedger::default()),
+            machine_owners: Arc::new(AsyncMutex::new(machine_owners)),
+            ledger: Arc::new(ledger),
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2354,7 +2388,7 @@ impl FabricDaemon {
         &self.identity
     }
 
-    /// The ledger `fabricd` plans against. It knows only the owners recorded in it, so until owners are recorded every borrow-drain plan is refused.
+    /// The ledger `fabricd` plans against. It knows the owners bound at enrolment, and a host enrolled without one neither borrows nor lends.
     pub fn ledger(&self) -> &FabricLedger {
         &self.ledger
     }
@@ -2470,6 +2504,23 @@ impl FabricDaemon {
         let mut auth = self.authorized_peers.lock().await;
         auth.insert(host_id);
         write_authorized_peers_file(&self.config.state_dir, &auth)
+    }
+
+    /// Bind `owner` to the key of `host_id`, persist `<state_dir>/machine_owners.cbor`, and enroll the host as a peer unless it is this one.
+    ///
+    /// Fails with `Denied`, and enrolls nothing, when the host has another owner. That holds for a revoked host too, because revocation ends the membership of a host and not its ownership.
+    pub async fn enroll_owned_host(&self, host_id: HostId, owner: PrincipalId) -> FabricResult<()> {
+        let mut owners = self.machine_owners.lock().await;
+        let mut bound = owners.clone();
+        bound.bind_at_enrolment(host_id, owner)?;
+        write_state_file(&self.config.state_dir, MACHINE_OWNERS_FILE, &bound.to_cbor()?)?;
+        record_owners(&self.ledger, &bound)?;
+        *owners = bound;
+        drop(owners);
+        if host_id == self.identity.host_id {
+            return Ok(());
+        }
+        self.enroll_peer(host_id).await
     }
 
     /// Revoke an enrolled peer key, persist `<state_dir>/authorized_peers`, and evict active state.
@@ -3715,20 +3766,20 @@ impl FabricDaemon {
                     },
                 }
             }
-            DaemonControlReq::EnrollPeer { host_id_hex } => {
-                match parse_host_id_hex(&host_id_hex) {
-                    Ok(hid) => match self.enroll_peer(hid).await {
-                        Ok(()) => DaemonControlResp::EnrolledPeers(
-                            self.enrolled_peers()
-                                .await
-                                .into_iter()
-                                .map(|h| hex_encode(&h.0))
-                                .collect(),
-                        ),
-                        Err(e) => DaemonControlResp::Error {
-                            message: e.to_string(),
-                        },
-                    },
+            DaemonControlReq::EnrollPeer { host_id_hex, owner } => {
+                let enrolled = match (parse_host_id_hex(&host_id_hex), owner) {
+                    (Ok(host), Some(owner)) => self.enroll_owned_host(host, owner).await,
+                    (Ok(host), None) => self.enroll_peer(host).await,
+                    (Err(e), _) => Err(e),
+                };
+                match enrolled {
+                    Ok(()) => DaemonControlResp::EnrolledPeers(
+                        self.enrolled_peers()
+                            .await
+                            .into_iter()
+                            .map(|h| hex_encode(&h.0))
+                            .collect(),
+                    ),
                     Err(e) => DaemonControlResp::Error {
                         message: e.to_string(),
                     },
@@ -8139,7 +8190,7 @@ pub fn apply_block_deltas(
     Ok(())
 }
 
-/// Fail with `Unsupported` unless the daemon at `socket_path` understands every field that `request` sets on a guest command. It would skip what it does not, and run the command as another user, in another root or among other processes.
+/// Fail with `Unsupported` unless the daemon at `socket_path` understands every field that `request` sets. It would skip what it does not: run a command as another user, in another root or among other processes, or enroll a host without its owner.
 #[cfg(unix)]
 async fn check_understood(socket_path: &Path, request: &DaemonControlReq) -> FabricResult<()> {
     let needed = crate::capabilities::needed_by(request)?;
@@ -8220,7 +8271,7 @@ pub async fn read_cbor_frame<R: AsyncReadExt + Unpin, T: for<'b> minicbor::Decod
         .map_err(|e| FabricError::InvalidState(format!("decode cbor frame: {e}")))
 }
 
-/// Send a single `DaemonControlReq` over the local `fabricd.sock` Unix domain socket. Fails with `Unsupported` if the daemon does not understand every field that a `VmExec` sets.
+/// Send a single `DaemonControlReq` over the local `fabricd.sock` Unix domain socket. Fails with `Unsupported` if the daemon does not understand every field that `req` sets.
 #[cfg(unix)]
 pub async fn send_daemon_request(
     socket_path: &Path,
@@ -9090,7 +9141,7 @@ pub(crate) mod tests {
         b2.shutdown();
     }
 
-    /// The wire format before commands carried process state, as a peer or client built then encodes it.
+    /// The wire format before commands carried process state and enrolments an owner, as a peer or client built then encodes it.
     #[derive(Debug, PartialEq, Encode, Decode)]
     enum EarlierControlReq {
         #[n(18)]
@@ -9121,10 +9172,15 @@ pub(crate) mod tests {
             #[n(5)]
             cols: Option<u16>,
         },
+        #[n(30)]
+        EnrollPeer {
+            #[n(0)]
+            host_id_hex: String,
+        },
     }
 
     #[test]
-    fn commands_without_process_state_keep_their_encoding() {
+    fn requests_without_later_fields_keep_their_encoding() {
         let exec = EarlierControlReq::VmExec {
             vm_id_hex: "vm".into(),
             argv: vec!["id".into()],
@@ -9140,7 +9196,8 @@ pub(crate) mod tests {
             rows: Some(1),
             cols: Some(2),
         };
-        for earlier in [exec, shell] {
+        let enroll = EarlierControlReq::EnrollPeer { host_id_hex: "ab".repeat(32) };
+        for earlier in [exec, shell, enroll] {
             let bytes = minicbor::to_vec(&earlier).unwrap();
             let now: DaemonControlReq = minicbor::decode(&bytes).unwrap();
             assert_eq!(minicbor::to_vec(&now).unwrap(), bytes, "{earlier:?}");
@@ -9164,7 +9221,7 @@ pub(crate) mod tests {
 
     /// Clients outside this repository encode these requests themselves, so the places of the fields are fixed.
     #[test]
-    fn process_state_and_signals_have_fixed_places_on_the_wire() {
+    fn later_fields_and_signals_have_fixed_places_on_the_wire() {
         let id = GuestExecId([7; 16]);
         let id_bytes = [vec![0x50], vec![7; 16]].concat();
         let target = GuestExecId([9; 16]);
@@ -9221,6 +9278,12 @@ pub(crate) mod tests {
         assert_eq!(wire_field(&signal, 1), (36, id_bytes));
         assert_eq!(wire_field(&signal, 2), (36, vec![15]));
         assert_eq!(wire_field(&signal, 3), (36, vec![0xf5]));
+
+        let enroll = DaemonControlReq::EnrollPeer {
+            host_id_hex: "ab".repeat(32),
+            owner: Some(PrincipalId("org".into())),
+        };
+        assert_eq!(wire_field(&enroll, 1), (30, b"\x63org".to_vec()));
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.
@@ -9234,7 +9297,7 @@ pub(crate) mod tests {
             .unwrap();
         let DaemonControlResp::Status(report) = answer else { panic!("{answer:?}") };
         let names = report.capabilities.clone().unwrap();
-        for name in ["process_state", "vm_signal", "exec_root", "pid_namespace", "join_pid_namespace"] {
+        for name in ["process_state", "vm_signal", "exec_root", "pid_namespace", "join_pid_namespace", "enroll_owner"] {
             assert!(names.iter().any(|known| known == name), "{name} is not in {names:?}");
         }
         assert_eq!(report.peers[0].capabilities.as_ref(), Some(&names), "peers are told as well");
@@ -9321,17 +9384,23 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The same for a command that is not a shell, whose environment is as old as the request.
+    /// The same for the other requests with later fields. The environment of a command that is not a shell is as old as the request, and a host enrolled without its owner would look enrolled as asked.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_command_is_not_sent_to_a_daemon_that_would_skip_a_field() {
+    async fn a_request_is_not_sent_to_a_daemon_that_would_skip_a_field() {
         let tmp = tempfile::tempdir().unwrap();
         let [daemon, _] = &enrolled_pair(tmp.path()).await;
         let mut older = daemon.status().await;
         let sock = tmp.path().join("older.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let id = Some(GuestExecId([1; 16]));
-        let mut wrong = Vec::new();
+        let mut requests = vec![(
+            "enroll_owner",
+            DaemonControlReq::EnrollPeer {
+                host_id_hex: "ab".repeat(32),
+                owner: Some(PrincipalId("alice".into())),
+            },
+        )];
         for name in ["vm_signal", "process_state", "exec_root", "pid_namespace", "join_pid_namespace"] {
             let exec = DaemonControlReq::VmExec {
                 vm_id_hex: "vm".into(),
@@ -9345,8 +9414,12 @@ pub(crate) mod tests {
                 pid_namespace: (name == "pid_namespace").then_some(true),
                 join_pid_namespace: id.filter(|_| name == "join_pid_namespace"),
             };
+            requests.push((name, exec));
+        }
+        let mut wrong = Vec::new();
+        for (name, request) in &requests {
             let mut others = crate::capabilities::names();
-            others.retain(|known| known != name);
+            others.retain(|known| known != *name);
             for capabilities in [None, Some(others)] {
                 older.capabilities = capabilities;
                 let answer = async {
@@ -9357,7 +9430,7 @@ pub(crate) mod tests {
                     write_framed_bytes(&mut stream, &minicbor::to_vec(status).unwrap()).await.unwrap();
                     request
                 };
-                let (sent, asked) = tokio::join!(send_daemon_request(&sock, &exec), answer);
+                let (sent, asked) = tokio::join!(send_daemon_request(&sock, request), answer);
                 if asked != DaemonControlReq::Status {
                     wrong.push(format!("{name}: the daemon was sent {asked:?}"));
                 }

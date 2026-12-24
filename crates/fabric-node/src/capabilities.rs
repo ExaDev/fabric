@@ -24,6 +24,8 @@ pub const PID_NAMESPACE: &str = "pid_namespace";
 pub const JOIN_PID_NAMESPACE: &str = "join_pid_namespace";
 /// `PlanBorrowDrain`.
 pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
+/// `owner` on `EnrollPeer`.
+pub const ENROLL_OWNER: &str = "enroll_owner";
 /// Process state and an id on commands that a peer runs in a warm microVM.
 pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 
@@ -31,7 +33,7 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 7] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 8] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -58,6 +60,7 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 7] = [
         &[PeerFrameOp::VmExecJoinPidNamespaceRemote, PeerFrameOp::VmShellJoinPidNamespaceRemote],
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
+    (ENROLL_OWNER, &[(30, Some(1))], &[]),
     (
         OFFLOAD_PROCESS_STATE,
         &[],
@@ -142,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn every_field_added_to_a_guest_command_has_a_name() {
+    fn every_field_added_to_a_request_has_a_name() {
         // A new field has to be set here before this compiles, and named before it passes.
         let exec = DaemonControlReq::VmExec {
             vm_id_hex: String::new(),
@@ -170,7 +173,11 @@ mod tests {
             pid_namespace: Some(true),
             join_pid_namespace: Some(fabric_schema::guest_rpc::GuestExecId([1; 16])),
         };
-        for (index, request, first_added) in [(18, exec, 5), (19, shell, 6)] {
+        let enroll = DaemonControlReq::EnrollPeer {
+            host_id_hex: String::new(),
+            owner: Some(fabric_schema::identity::PrincipalId(String::new())),
+        };
+        for (index, request, first_added) in [(18, exec, 5), (19, shell, 6), (30, enroll, 1)] {
             let count = field_count(&request);
             assert!(count > first_added, "request {index} has {count} fields");
             for field in first_added..count {

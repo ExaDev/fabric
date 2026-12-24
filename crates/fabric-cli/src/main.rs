@@ -22,7 +22,7 @@ use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::session_attach::SessionAttachController;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
-use fabric_schema::identity::{FabricId, HostId, derive_entity_id, derive_wg_vip};
+use fabric_schema::identity::{FabricId, HostId, PrincipalId, derive_entity_id, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::OtelSignalKind;
 use fabric_schema::runtime::{
@@ -168,7 +168,12 @@ enum SubCmd {
     /// Join a remote fabricd peer over TCP via local fabricd.sock.
     Join { addr: String },
     /// Enroll a peer Ed25519 host key (64 hex chars) into authorized_peers.
-    EnrollPeer { host_id_hex: String },
+    EnrollPeer {
+        host_id_hex: String,
+        /// Principal that owns the host, for example `org/lab`. With the key of this host itself, it only records this host's owner. A recorded owner never changes.
+        #[arg(long)]
+        owner: Option<String>,
+    },
     /// Revoke an enrolled peer Ed25519 host key.
     RevokePeer { host_id_hex: String },
     /// List enrolled peer Ed25519 host keys.
@@ -1118,8 +1123,9 @@ async fn dispatch_daemon_or_probe(
                 other => Err(format!("unexpected join response: {other:?}")),
             }
         }
-        SubCmd::EnrollPeer { host_id_hex } => {
-            let resp = send_daemon_request(socket_path, &DaemonControlReq::EnrollPeer { host_id_hex })
+        SubCmd::EnrollPeer { host_id_hex, owner } => {
+            let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: owner.map(PrincipalId) };
+            let resp = send_daemon_request(socket_path, &request)
                 .await
                 .map_err(|e| e.to_string())?;
             match resp {
