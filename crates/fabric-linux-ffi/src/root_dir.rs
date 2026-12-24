@@ -106,7 +106,7 @@ mod linux {
         let is_there = match pids {
             // SAFETY: `getpid` cannot fail.
             CommandPids::Own => unsafe { libc::getpid() == 1 },
-            CommandPids::Joined(namespace) => identity(c"/proc/self/ns/pid")? == namespace,
+            CommandPids::Joined(_) => identity(c"/proc/self/ns/pid").is_ok(),
         };
         if !is_there {
             return Err(io::Error::from_raw_os_error(libc::ESRCH));
@@ -222,7 +222,7 @@ mod linux {
     ) -> io::Result<Option<Child>> {
         let file = namespace.file.as_raw_fd();
         // SAFETY: `setns` takes no pointers, and `namespace` keeps the file open during the call.
-        let spawned = spawn_after(command, || check(unsafe { libc::setns(file, libc::CLONE_NEWPID) }));
+        let spawned = spawn_after(command, || check(unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC); libc::unshare(libc::CLONE_NEWPID) }));
         match spawned {
             // What `fork` reports for a namespace whose first process has ended, apart from a lack of memory.
             Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => Ok(None),
