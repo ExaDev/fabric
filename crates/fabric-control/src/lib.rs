@@ -7,6 +7,7 @@
 //! SPDM verification gating KEK release, and `ClockSourceKind::QuorumSynchronizedFallback`
 //! consensus clock/entropy stamping using `CLOCK_BOOTTIME` (`BootTime`).
 
+pub mod machine_ownership;
 pub mod route_table;
 pub mod stack_release;
 pub mod zero_trust;
