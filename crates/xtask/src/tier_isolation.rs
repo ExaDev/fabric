@@ -497,8 +497,8 @@ fn scan_dir(root: &Path, dir: &Path, errors: &mut Vec<String>) {
             let label = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
-                .display()
-                .to_string();
+                .to_string_lossy()
+                .replace('\\', "/");
             match fs::read_to_string(&path) {
                 Ok(text) => errors.extend(check_source(&label, &text)),
                 Err(e) => errors.push(format!("{label}: {e}")),
