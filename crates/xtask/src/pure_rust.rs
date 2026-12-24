@@ -18,31 +18,73 @@ pub struct AllowRule {
 
 /// The complete set of admitted files. Matching is case-sensitive.
 pub const ALLOWLIST: &[AllowRule] = &[
-    AllowRule { pattern: "**/*.rs", reason: "Rust source" },
-    AllowRule { pattern: "**/Cargo.toml", reason: "Cargo manifest" },
-    AllowRule { pattern: "**/Cargo.lock", reason: "Cargo lockfile" },
-    AllowRule { pattern: "LICENSE", reason: "licence text" },
-    AllowRule { pattern: "README.md", reason: "repository readme" },
-    AllowRule { pattern: ".gitignore", reason: "git ignore rules" },
-    AllowRule { pattern: "docs/**/*.md", reason: "design documents verified by check-docs" },
-    AllowRule { pattern: "conformance/*.json", reason: "golden vectors emitted by emit-vectors" },
-    AllowRule { pattern: ".github/workflows/*.yml", reason: "GitHub Actions workflows" },
-    AllowRule { pattern: ".github/dependabot.yml", reason: "Dependabot configuration" },
-    AllowRule { pattern: "Formula/*.rb", reason: "Homebrew formula rendered by release-render-manifests" },
-    AllowRule { pattern: "Casks/*.rb", reason: "Homebrew cask rendered by release-render-manifests" },
-    AllowRule { pattern: "bucket/*.json", reason: "Scoop manifest rendered by release-render-manifests" },
+    AllowRule {
+        pattern: "**/*.rs",
+        reason: "Rust source",
+    },
+    AllowRule {
+        pattern: "**/Cargo.toml",
+        reason: "Cargo manifest",
+    },
+    AllowRule {
+        pattern: "**/Cargo.lock",
+        reason: "Cargo lockfile",
+    },
+    AllowRule {
+        pattern: "LICENSE",
+        reason: "licence text",
+    },
+    AllowRule {
+        pattern: "README.md",
+        reason: "repository readme",
+    },
+    AllowRule {
+        pattern: ".gitignore",
+        reason: "git ignore rules",
+    },
+    AllowRule {
+        pattern: "docs/**/*.md",
+        reason: "design documents verified by check-docs",
+    },
+    AllowRule {
+        pattern: "conformance/*.json",
+        reason: "golden vectors emitted by emit-vectors",
+    },
+    AllowRule {
+        pattern: ".github/workflows/*.yml",
+        reason: "GitHub Actions workflows",
+    },
+    AllowRule {
+        pattern: ".github/dependabot.yml",
+        reason: "Dependabot configuration",
+    },
+    AllowRule {
+        pattern: "Formula/*.rb",
+        reason: "Homebrew formula rendered by release-render-manifests",
+    },
+    AllowRule {
+        pattern: "Casks/*.rb",
+        reason: "Homebrew cask rendered by release-render-manifests",
+    },
+    AllowRule {
+        pattern: "bucket/*.json",
+        reason: "Scoop manifest rendered by release-render-manifests",
+    },
 ];
 
 /// Source-language extensions that are never admissible (compared case-insensitively). Default-reject
 /// already refuses them; the list exists so the report names the language.
 pub const FORBIDDEN_EXTS: &[&str] = &[
-    "c", "h", "cc", "cpp", "cxx", "hpp", "m", "mm", "swift", "kt", "kts", "java", "go", "ts", "tsx",
-    "js", "mjs", "cjs", "py", "sh", "ps1", "proto", "udl", "cddl", "cue",
+    "c", "h", "cc", "cpp", "cxx", "hpp", "m", "mm", "swift", "kt", "kts", "java", "go", "ts",
+    "tsx", "js", "mjs", "cjs", "py", "sh", "ps1", "proto", "udl", "cddl", "cue",
 ];
 
 /// One line per allowlist entry, for the failure report.
 pub fn describe_allowlist() -> Vec<String> {
-    ALLOWLIST.iter().map(|r| format!("{} ({})", r.pattern, r.reason)).collect()
+    ALLOWLIST
+        .iter()
+        .map(|r| format!("{} ({})", r.pattern, r.reason))
+        .collect()
 }
 
 /// Directories never walked. `.git` is also skipped as a file because a linked worktree has one.
@@ -197,14 +239,22 @@ mod tests {
             let err = run(t.root()).expect_err(ext);
             assert_eq!(
                 err,
-                vec![format!("crates/a/src/seeded.{ext}: forbidden non-Rust source (.{ext})")]
+                vec![format!(
+                    "crates/a/src/seeded.{ext}: forbidden non-Rust source (.{ext})"
+                )]
             );
         }
     }
 
     #[test]
     fn objective_c_and_powershell_are_rejected_in_any_case() {
-        for rel in ["a/View.m", "a/View.mm", "scripts/install.ps1", "scripts/Install.PS1", "a/B.Java"] {
+        for rel in [
+            "a/View.m",
+            "a/View.mm",
+            "scripts/install.ps1",
+            "scripts/Install.PS1",
+            "a/B.Java",
+        ] {
             let t = correct_tree();
             t.write(rel, "x");
             let err = run(t.root()).expect_err(rel);
@@ -215,12 +265,22 @@ mod tests {
 
     #[test]
     fn unknown_files_are_rejected_by_default() {
-        for rel in ["Makefile", "build.gradle", "data.yaml", "crates/a/notes.txt", ".gitattributes", "Dockerfile"] {
+        for rel in [
+            "Makefile",
+            "build.gradle",
+            "data.yaml",
+            "crates/a/notes.txt",
+            ".gitattributes",
+            "Dockerfile",
+        ] {
             let t = correct_tree();
             t.write(rel, "x");
             let err = run(t.root()).expect_err(rel);
             assert_eq!(err.len(), 1, "{err:?}");
-            assert!(err[0].starts_with(&format!("{rel}: not on the pure-Rust allowlist")), "{err:?}");
+            assert!(
+                err[0].starts_with(&format!("{rel}: not on the pure-Rust allowlist")),
+                "{err:?}"
+            );
         }
     }
 
@@ -251,7 +311,16 @@ mod tests {
     #[test]
     fn allowlist_never_admits_a_forbidden_language() {
         for ext in FORBIDDEN_EXTS {
-            for dir in ["", "docs/", "conformance/", ".github/workflows/", "Formula/", "Casks/", "bucket/", "crates/a/src/"] {
+            for dir in [
+                "",
+                "docs/",
+                "conformance/",
+                ".github/workflows/",
+                "Formula/",
+                "Casks/",
+                "bucket/",
+                "crates/a/src/",
+            ] {
                 let rel = format!("{dir}sample.{ext}");
                 assert!(rejection(&rel).is_some(), "{rel} must never be admitted");
             }
@@ -268,6 +337,9 @@ mod tests {
         assert!(!path_matches("docs/**/*.md", "other/a.md"));
         assert!(path_matches("conformance/*.json", "conformance/a.json"));
         assert!(!path_matches("conformance/*.json", "conformance/x/a.json"));
-        assert!(path_matches(".github/dependabot.yml", ".github/dependabot.yml"));
+        assert!(path_matches(
+            ".github/dependabot.yml",
+            ".github/dependabot.yml"
+        ));
     }
 }
