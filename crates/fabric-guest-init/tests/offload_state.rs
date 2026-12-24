@@ -5,12 +5,15 @@
 //!
 //! The tests that need root are ignored by default; run them with `sudo` as the test runner.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 
+use common::copy_program;
 use fabric_guest_init::agent::{read_frame, write_frame};
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
@@ -29,7 +32,7 @@ impl Fleet {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777)).unwrap();
         };
         open(dir.path());
-        std::fs::copy(env!("CARGO_BIN_EXE_fabric-guest-init"), dir.path().join("stub")).unwrap();
+        copy_program(Path::new(env!("CARGO_BIN_EXE_fabric-guest-init")), &dir.path().join("stub"));
         let listener = UnixListener::bind(dir.path().join("fleet.sock")).unwrap();
         open(&dir.path().join("stub"));
         open(&dir.path().join("fleet.sock"));

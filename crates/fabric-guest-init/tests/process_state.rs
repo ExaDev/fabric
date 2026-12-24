@@ -5,6 +5,8 @@
 //!
 //! Every way of starting a command is covered. The tests that need root to give it up are ignored by default; run them with `sudo` as the test runner.
 
+mod common;
+
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -397,7 +399,7 @@ fn image() -> tempfile::TempDir {
     let place = |file: &str| {
         let target = image.path().join(file.trim_start_matches('/'));
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::copy(file, target).unwrap();
+        common::copy_program(Path::new(file), &target);
     };
     for program in ["/bin/sh", "/bin/cat"] {
         place(program);
