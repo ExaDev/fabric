@@ -1031,6 +1031,66 @@ mod tests {
         assert_eq!(f.ledger.verify_wal_chain().unwrap(), 3);
     }
 
+    #[test]
+    fn a_borrow_drain_borrows_from_a_lender_of_a_different_owner() {
+        let f = fixture(LedgerPolicy::default());
+        let plan = f.ledger.plan_borrow_drain(f.bob, &[f.alice], 50).unwrap();
+        assert_eq!(plan.total_borrowed, 50);
+        assert_eq!(
+            plan.allocations,
+            vec![BorrowAllocation { lender_host_id: f.alice, borrow_units: 50 }]
+        );
+    }
+
+    #[test]
+    fn a_borrow_drain_skips_a_lender_of_the_same_owner() {
+        let f = fixture(LedgerPolicy::default());
+        f.ledger.set_owner_principal(f.alice, "bob").unwrap();
+        assert!(matches!(
+            f.ledger.plan_borrow_drain(f.bob, &[f.alice], 50),
+            Err(FabricError::Denied(_))
+        ));
+        let plan = f.ledger.plan_borrow_drain(f.bob, &[f.alice, f.carol], 50).unwrap();
+        assert_eq!(
+            plan.allocations,
+            vec![BorrowAllocation { lender_host_id: f.carol, borrow_units: 50 }]
+        );
+    }
+
+    #[test]
+    fn a_borrow_drain_skips_a_lender_of_unknown_owner() {
+        let f = fixture(LedgerPolicy::default());
+        let unknown = unowned_host(&f);
+        assert!(matches!(
+            f.ledger.plan_borrow_drain(f.bob, &[unknown], 50),
+            Err(FabricError::Denied(_))
+        ));
+        let plan = f.ledger.plan_borrow_drain(f.bob, &[unknown, f.carol], 50).unwrap();
+        assert_eq!(
+            plan.allocations,
+            vec![BorrowAllocation { lender_host_id: f.carol, borrow_units: 50 }]
+        );
+    }
+
+    #[test]
+    fn a_borrow_drain_of_a_host_of_unknown_owner_borrows_from_no_one() {
+        let f = fixture(LedgerPolicy::default());
+        assert!(matches!(
+            f.ledger.plan_borrow_drain(unowned_host(&f), &[f.alice, f.carol], 50),
+            Err(FabricError::Denied(_))
+        ));
+    }
+
+    #[test]
+    fn a_borrow_drain_plans_exactly_the_lenders_that_would_mint_credit() {
+        let f = fixture(LedgerPolicy::default());
+        f.ledger.set_owner_principal(f.carol, "bob").unwrap();
+        let lenders = [f.alice, f.carol, unowned_host(&f)];
+        let plan = f.ledger.plan_borrow_drain(f.bob, &lenders, 50).unwrap();
+        let planned: Vec<HostId> = plan.allocations.iter().map(|a| a.lender_host_id).collect();
+        assert_eq!(planned, vec![f.alice]);
+    }
+
     #[tokio::test]
     async fn wal_keeps_the_signed_envelope() {
         let f = fixture(LedgerPolicy::default());
