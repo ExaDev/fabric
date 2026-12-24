@@ -62,7 +62,7 @@ impl EndpointTuple {
                 if port_a != port_b || protocol_a != protocol_b {
                     return false;
                 }
-                match (ip_a.to_canonical(), ip_b.to_canonical()) {
+                match (*ip_a, *ip_b) {
                     (IpAddr::V6(v6), IpAddr::V4(_)) => v6.is_unspecified() && !v6only_a,
                     (IpAddr::V4(_), IpAddr::V6(v6)) => v6.is_unspecified() && !v6only_b,
                     (a, b) => a == b || a.is_unspecified() || b.is_unspecified(),

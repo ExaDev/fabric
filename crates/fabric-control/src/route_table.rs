@@ -134,6 +134,14 @@ impl QuorumRouteTable {
         if let Some(list) = self.reservations.get_mut(&entity_id) {
             list.retain(|l| l.endpoint != endpoint);
         }
+        for session in self.sessions.values_mut() {
+            let rejected: Vec<_> = session
+                .records()
+                .filter(|record| record.entity_id == entity_id && record.endpoint == endpoint)
+                .map(|record| record.clone().withdrawn())
+                .collect();
+            let _ = session.join(rejected);
+        }
     }
 
     /// See [`fabric_traits::RouteTableSync::replicate_listeners`].
