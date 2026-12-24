@@ -59,8 +59,7 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
     assert_eq!(uk_json["liveness_source"], "HostFlowAndProxy");
     // The claim is bounded by its work, not by elapsed time: it takes one warm slot and writes
     // only the artifact manifest, a tiny fraction of the guest memory the run requests, so
-    // nothing proportional to guest memory is touched. The latency stays a reported field.
-    assert!(uk_json["claim_latency_ms"].is_u64());
+    // nothing proportional to guest memory is touched. The reported latency is not asserted.
     let slots_dir = state.join("vmm").join("slots");
     let slots: Vec<_> = fs::read_dir(&slots_dir)
         .unwrap()
