@@ -116,10 +116,8 @@ async fn gate_m15_loopback_route_gossip_and_strict_eaddrinuse() {
     }
 
     // Strict non-reusable loopback listener must return genuine EADDRINUSE on collision.
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = probe.local_addr().unwrap().port();
-    drop(probe);
-    let strict = bind_strict_loopback_listener(p).unwrap();
+    let strict = bind_strict_loopback_listener(0).unwrap();
+    let p = strict.local_addr().unwrap().port();
     let err = TcpListener::bind(("127.0.0.1", p)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     drop(strict);
