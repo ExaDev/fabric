@@ -18,8 +18,9 @@ pub struct BootTime(#[n(0)] u64);
 #[cfg(target_vendor = "apple")]
 pub type ClockSource = fn() -> BootTime;
 
+/// The process's clock: `Some` once a source was registered, `None` once the first reading fixed the fallback. Unset until either happens.
 #[cfg(target_vendor = "apple")]
-static CLOCK_SOURCE: std::sync::OnceLock<ClockSource> = std::sync::OnceLock::new();
+static CLOCK_SOURCE: std::sync::OnceLock<Option<ClockSource>> = std::sync::OnceLock::new();
 
 /// Make `source` the clock that every later [`BootTime::now`] in this process reads.
 ///
@@ -31,7 +32,7 @@ static CLOCK_SOURCE: std::sync::OnceLock<ClockSource> = std::sync::OnceLock::new
 #[cfg(target_vendor = "apple")]
 pub fn register_clock_source(source: ClockSource) -> Result<(), SchemaError> {
     CLOCK_SOURCE
-        .set(source)
+        .set(Some(source))
         .map_err(|_| SchemaError::ClockSourceFixed)
 }
 
@@ -39,6 +40,44 @@ pub fn register_clock_source(source: ClockSource) -> Result<(), SchemaError> {
 #[cfg(target_vendor = "apple")]
 fn slewed_monotonic() -> BootTime {
     BootTime::read(ClockId::Monotonic)
+}
+
+/// Name of the clock [`BootTime::now`] reads in this process, for diagnostics and the tests that check each binary's startup.
+///
+/// It never fixes the clock, so a binary can report it before its first reading. On Apple hosts it is `registered` only when [`register_clock_source`] succeeded; a process that registered nothing reports the slewed fallback.
+pub fn clock_source_name() -> &'static str {
+    #[cfg(target_vendor = "apple")]
+    {
+        match CLOCK_SOURCE.get() {
+            Some(Some(_)) => "registered",
+            _ => "unregistered CLOCK_MONOTONIC",
+        }
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "openbsd"
+        ))]
+        {
+            "CLOCK_BOOTTIME"
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "openbsd"
+        )))]
+        {
+            "CLOCK_MONOTONIC"
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        "system time"
+    }
 }
 
 impl BootTime {
@@ -55,7 +94,10 @@ impl BootTime {
     pub fn now() -> Self {
         #[cfg(target_vendor = "apple")]
         {
-            CLOCK_SOURCE.get_or_init(|| slewed_monotonic)()
+            match CLOCK_SOURCE.get_or_init(|| None) {
+                Some(source) => source(),
+                None => slewed_monotonic(),
+            }
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         {

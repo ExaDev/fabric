@@ -55,6 +55,10 @@ struct Args {
     /// Print a native macOS launchd property list and exit.
     #[arg(long)]
     print_launchd: bool,
+
+    /// Print the clock `BootTime::now()` reads in this process and exit. A diagnostic for the tests that check each binary's startup.
+    #[arg(long, hide = true)]
+    print_clock_source: bool,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -72,6 +76,10 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let args = Args::parse();
+    if args.print_clock_source {
+        println!("{}", fabric_schema::clock::clock_source_name());
+        return ExitCode::SUCCESS;
+    }
     let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
     let socket_path = args.socket.unwrap_or_else(|| state_dir.join("fabricd.sock"));
 

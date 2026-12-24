@@ -197,6 +197,9 @@ enum SubCmd {
     },
     /// Probe native macOS host dataplane (objc2 Virtualization, FSKit, APFS F_FULLFSYNC).
     ProbeMacos,
+    /// Print the clock `BootTime::now()` reads in this process. A diagnostic for the tests that check each binary's startup.
+    #[command(hide = true)]
+    ClockSource,
     /// Detach a roaming session offline, hydrating its files to local disk (via fabricd.sock).
     Untether {
         session_id: String,
@@ -853,6 +856,7 @@ async fn dispatch_daemon_or_probe(
     json: bool,
 ) -> Result<String, String> {
     match cmd {
+        SubCmd::ClockSource => Ok(fabric_schema::clock::clock_source_name().to_string()),
         SubCmd::ProbeMacos => {
             let report = probe_macos_dataplane(state_dir);
             if json {
@@ -2121,6 +2125,7 @@ async fn dispatch(
     if matches!(
         cmd,
         SubCmd::ProbeMacos
+            | SubCmd::ClockSource
             | SubCmd::Untether { .. }
             | SubCmd::Tether { .. }
             | SubCmd::Adopt { .. }
@@ -2773,6 +2778,7 @@ async fn dispatch(
             .await
         }
         SubCmd::ProbeMacos
+        | SubCmd::ClockSource
         | SubCmd::Untether { .. }
         | SubCmd::Tether { .. }
         | SubCmd::Adopt { .. }
