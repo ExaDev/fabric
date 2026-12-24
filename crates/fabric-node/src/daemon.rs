@@ -46,9 +46,10 @@ use fabric_sched::{
     WorkloadPlacementRequest,
 };
 use fabric_schema::cose::CoseSign1Envelope;
+use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
-    GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp,
-    GuestLoopbackRoute, GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
+    GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq,
+    GuestFleetResp, GuestLoopbackRoute, GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
 };
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
@@ -340,6 +341,12 @@ pub enum DaemonControlReq {
         env: Vec<(String, String)>,
         #[cbor(n(4), with = "minicbor::bytes")]
         stdin: Vec<u8>,
+        /// Name to signal the command by while it runs.
+        #[n(5)]
+        exec_id: Option<GuestExecId>,
+        /// User, limits and signal state; root and the guest's own when absent.
+        #[n(6)]
+        process: Option<ProcessAttributes>,
     },
     /// Upgrade control socket to a bidirectional `ShellFrame` stream against the guest `AF_VSOCK`.
     #[n(19)]
@@ -356,6 +363,14 @@ pub enum DaemonControlReq {
         rows: Option<u16>,
         #[n(5)]
         cols: Option<u16>,
+        #[n(6)]
+        env: Option<Vec<(String, String)>>,
+        /// Name to signal the command by while it runs.
+        #[n(7)]
+        exec_id: Option<GuestExecId>,
+        /// User, limits and signal state; root and the guest's own when absent.
+        #[n(8)]
+        process: Option<ProcessAttributes>,
     },
     /// Ping the guest `AF_VSOCK` agent inside a running interactive microVM.
     #[n(20)]
@@ -503,6 +518,98 @@ pub enum DaemonControlReq {
         #[n(2)]
         memory_bytes: u64,
     },
+    /// Send a signal to a command started by `VmExec` or `VmShell` with an `exec_id`. Answered with `Ack` once it is sent, or `Error` when no such command is running.
+    #[n(36)]
+    VmSignal {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        exec_id: GuestExecId,
+        /// Linux signal number, 1 to 64.
+        #[n(2)]
+        signal: u32,
+        /// Signal the whole process group of the command instead of only its first process.
+        #[n(3)]
+        all: bool,
+    },
+}
+
+/// A command to run in a guest, as `VmExec` and `VmShell` carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VmCommand {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
+    /// Name to signal the command by while it runs.
+    pub exec_id: Option<GuestExecId>,
+    /// User, limits and signal state; root and the guest's own when absent.
+    pub process: Option<ProcessAttributes>,
+}
+
+/// The terminal a streamed command is given, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VmTerminal {
+    pub tty: Option<bool>,
+    pub rows: Option<u16>,
+    pub cols: Option<u16>,
+}
+
+impl VmCommand {
+    /// Whether the command has something that a guest agent or peer older than these fields would skip, running it as root and out of reach of signals. Such a command goes in a request they refuse instead.
+    const fn needs_process_support(&self) -> bool {
+        self.exec_id.is_some() || self.process.is_some()
+    }
+
+    fn into_exec_request(self, stdin: Vec<u8>) -> GuestAgentReq {
+        if self.needs_process_support() {
+            GuestAgentReq::ExecProcess {
+                argv: self.argv,
+                cwd: self.cwd,
+                env: self.env,
+                stdin,
+                exec_id: self.exec_id,
+                process: self.process,
+            }
+        } else {
+            GuestAgentReq::Exec {
+                argv: self.argv,
+                cwd: self.cwd,
+                env: self.env,
+                stdin,
+            }
+        }
+    }
+
+    /// Whether a shell session of the command needs a request that older guest agents and peers refuse: `ShellStart` has no environment either.
+    #[cfg(unix)]
+    fn needs_process_shell(&self) -> bool {
+        self.needs_process_support() || !self.env.is_empty()
+    }
+
+    #[cfg(unix)]
+    fn into_shell_request(self, terminal: VmTerminal) -> GuestAgentReq {
+        let VmTerminal { tty, rows, cols } = terminal;
+        if self.needs_process_shell() {
+            GuestAgentReq::ShellStartProcess {
+                argv: self.argv,
+                cwd: self.cwd,
+                tty,
+                rows,
+                cols,
+                env: self.env,
+                exec_id: self.exec_id,
+                process: self.process,
+            }
+        } else {
+            GuestAgentReq::ShellStart {
+                argv: self.argv,
+                cwd: self.cwd,
+                tty,
+                rows,
+                cols,
+            }
+        }
+    }
 }
 
 /// Live or warm microVM slot tracked by `fabricd`.
@@ -839,6 +946,14 @@ pub(crate) enum PeerFrameOp {
     CoreVmmTestPaging = 55,
     #[n(56)]
     VmMigrateRemote = 56,
+    /// `VmExecRemote` for a command with an id or process state.
+    #[n(57)]
+    VmExecProcessRemote = 57,
+    /// `VmShellRemote` for a command with an environment, an id or process state.
+    #[n(58)]
+    VmShellProcessRemote = 58,
+    #[n(59)]
+    VmSignalRemote = 59,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1037,6 +1152,23 @@ struct RemoteVmExecReq {
     env: Vec<(String, String)>,
     #[cbor(n(4), with = "minicbor::bytes")]
     stdin: Vec<u8>,
+    #[n(5)]
+    exec_id: Option<GuestExecId>,
+    #[n(6)]
+    process: Option<ProcessAttributes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct RemoteVmSignalReq {
+    #[n(0)]
+    vm_id_hex: String,
+    #[n(1)]
+    exec_id: GuestExecId,
+    #[n(2)]
+    signal: u32,
+    #[n(3)]
+    all: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1054,6 +1186,12 @@ struct RemoteVmShellReq {
     rows: Option<u16>,
     #[n(5)]
     cols: Option<u16>,
+    #[n(6)]
+    env: Option<Vec<(String, String)>>,
+    #[n(7)]
+    exec_id: Option<GuestExecId>,
+    #[n(8)]
+    process: Option<ProcessAttributes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2574,7 +2712,10 @@ impl FabricDaemon {
             }
             #[cfg(unix)]
             {
-                if env.op == PeerFrameOp::VmShellRemote {
+                if matches!(
+                    env.op,
+                    PeerFrameOp::VmShellRemote | PeerFrameOp::VmShellProcessRemote
+                ) {
                     let _ = self.serve_remote_vm_shell_upgrade(stream, env).await;
                     return Ok(());
                 }
@@ -2832,15 +2973,27 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode VmPing resp: {e}")))?;
                 Ok((PeerFrameOp::VmPingRemote, bytes))
             }
-            PeerFrameOp::VmExecRemote => {
+            op @ (PeerFrameOp::VmExecRemote | PeerFrameOp::VmExecProcessRemote) => {
                 let req: RemoteVmExecReq = minicbor::decode(&env.payload)
-                    .map_err(|e| FabricError::InvalidState(format!("decode VmExecRemote: {e}")))?;
-                let res = self
-                    .vm_exec_local(&req.vm_id_hex, req.argv, req.cwd, req.env, req.stdin)
-                    .await?;
+                    .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
+                let command = VmCommand {
+                    argv: req.argv,
+                    cwd: req.cwd,
+                    env: req.env,
+                    exec_id: req.exec_id,
+                    process: req.process,
+                };
+                let res = self.vm_exec_local(&req.vm_id_hex, command, req.stdin).await?;
                 let bytes = minicbor::to_vec(&res)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmExec resp: {e}")))?;
-                Ok((PeerFrameOp::VmExecRemote, bytes))
+                Ok((op, bytes))
+            }
+            PeerFrameOp::VmSignalRemote => {
+                let req: RemoteVmSignalReq = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode VmSignalRemote: {e}")))?;
+                self.vm_signal_local(&req.vm_id_hex, req.exec_id, req.signal, req.all)
+                    .await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
             }
             PeerFrameOp::VmStopRemote => {
                 let vm_id_hex: String = minicbor::decode(&env.payload)
@@ -2936,10 +3089,20 @@ impl FabricDaemon {
                 tty,
                 rows,
                 cols,
+                env,
+                exec_id,
+                process,
             } = req
             {
+                let command = VmCommand {
+                    argv,
+                    cwd,
+                    env: env.unwrap_or_default(),
+                    exec_id,
+                    process,
+                };
                 let _ = self
-                    .serve_vm_shell_upgrade(stream, &vm_id_hex, argv, cwd, tty, rows, cols)
+                    .serve_vm_shell_upgrade(stream, &vm_id_hex, command, VmTerminal { tty, rows, cols })
                     .await;
                 return Ok(());
             }
@@ -3239,12 +3402,34 @@ impl FabricDaemon {
                 cwd,
                 env,
                 stdin,
-            } => match self.vm_exec(&vm_id_hex, argv, cwd, env, stdin).await {
-                Ok((exit_code, stdout, stderr)) => DaemonControlResp::GuestExec {
-                    exit_code,
-                    stdout,
-                    stderr,
-                },
+                exec_id,
+                process,
+            } => {
+                let command = VmCommand {
+                    argv,
+                    cwd,
+                    env,
+                    exec_id,
+                    process,
+                };
+                match self.vm_exec(&vm_id_hex, command, stdin).await {
+                    Ok((exit_code, stdout, stderr)) => DaemonControlResp::GuestExec {
+                        exit_code,
+                        stdout,
+                        stderr,
+                    },
+                    Err(e) => DaemonControlResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonControlReq::VmSignal {
+                vm_id_hex,
+                exec_id,
+                signal,
+                all,
+            } => match self.vm_signal(&vm_id_hex, exec_id, signal, all).await {
+                Ok(()) => DaemonControlResp::Ack,
                 Err(e) => DaemonControlResp::Error {
                     message: e.to_string(),
                 },
@@ -4879,24 +5064,29 @@ impl FabricDaemon {
     async fn vm_exec(
         &self,
         vm_id_hex: &str,
-        argv: Vec<String>,
-        cwd: Option<String>,
-        env: Vec<(String, String)>,
+        command: VmCommand,
         stdin: Vec<u8>,
     ) -> FabricResult<(i32, Vec<u8>, Vec<u8>)> {
         match self.resolve_vm_owner(vm_id_hex).await? {
-            VmLocation::Local(id) => self.vm_exec_local(&id, argv, cwd, env, stdin).await,
+            VmLocation::Local(id) => self.vm_exec_local(&id, command, stdin).await,
             VmLocation::Remote(route) => {
+                let op = if command.needs_process_support() {
+                    PeerFrameOp::VmExecProcessRemote
+                } else {
+                    PeerFrameOp::VmExecRemote
+                };
                 let payload = minicbor::to_vec(&RemoteVmExecReq {
                     vm_id_hex: route.info.vm_id_hex.clone(),
-                    argv,
-                    cwd,
-                    env,
+                    argv: command.argv,
+                    cwd: command.cwd,
+                    env: command.env,
                     stdin,
+                    exec_id: command.exec_id,
+                    process: command.process,
                 })
-                .map_err(|e| FabricError::InvalidState(format!("encode VmExecRemote: {e}")))?;
+                .map_err(|e| FabricError::InvalidState(format!("encode {op:?}: {e}")))?;
                 let resp = self
-                    .call_peer_addr(&route.connect_addr, PeerFrameOp::VmExecRemote, payload)
+                    .call_peer_addr(&route.connect_addr, op, payload)
                     .await?;
                 minicbor::decode(&resp.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmExec resp: {e}")))
@@ -4907,25 +5097,13 @@ impl FabricDaemon {
     async fn vm_exec_local(
         &self,
         vm_id_hex: &str,
-        argv: Vec<String>,
-        cwd: Option<String>,
-        env: Vec<(String, String)>,
+        command: VmCommand,
         stdin: Vec<u8>,
     ) -> FabricResult<(i32, Vec<u8>, Vec<u8>)> {
+        let request = command.into_exec_request(stdin);
         #[cfg(unix)]
         {
-            match self
-                .send_guest_agent_rpc(
-                    vm_id_hex,
-                    &GuestAgentReq::Exec {
-                        argv,
-                        cwd,
-                        env,
-                        stdin,
-                    },
-                )
-                .await?
-            {
+            match self.send_guest_agent_rpc(vm_id_hex, &request).await? {
                 GuestAgentResp::ExecResult {
                     exit_code,
                     stdout,
@@ -4939,8 +5117,62 @@ impl FabricDaemon {
         }
         #[cfg(not(unix))]
         {
-            let _ = (vm_id_hex, argv, cwd, env, stdin);
+            let _ = (vm_id_hex, request);
             Err(FabricError::Unsupported("vsock exec requires Unix".into()))
+        }
+    }
+
+    /// Signal the command `exec_id` in a guest, wherever it runs.
+    async fn vm_signal(
+        &self,
+        vm_id_hex: &str,
+        exec_id: GuestExecId,
+        signal: u32,
+        all: bool,
+    ) -> FabricResult<()> {
+        match self.resolve_vm_owner(vm_id_hex).await? {
+            VmLocation::Local(id) => self.vm_signal_local(&id, exec_id, signal, all).await,
+            VmLocation::Remote(route) => {
+                let payload = minicbor::to_vec(&RemoteVmSignalReq {
+                    vm_id_hex: route.info.vm_id_hex.clone(),
+                    exec_id,
+                    signal,
+                    all,
+                })
+                .map_err(|e| FabricError::InvalidState(format!("encode VmSignalRemote: {e}")))?;
+                self.call_peer_addr(&route.connect_addr, PeerFrameOp::VmSignalRemote, payload)
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn vm_signal_local(
+        &self,
+        vm_id_hex: &str,
+        exec_id: GuestExecId,
+        signal: u32,
+        all: bool,
+    ) -> FabricResult<()> {
+        let request = GuestAgentReq::Signal {
+            exec_id,
+            signal,
+            all,
+        };
+        #[cfg(unix)]
+        {
+            match self.send_guest_agent_rpc(vm_id_hex, &request).await? {
+                GuestAgentResp::Ack => Ok(()),
+                GuestAgentResp::Error { message } => Err(FabricError::Transport(message)),
+                other => Err(FabricError::Transport(format!(
+                    "unexpected guest signal resp: {other:?}"
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (vm_id_hex, request);
+            Err(FabricError::Unsupported("vsock signal requires Unix".into()))
         }
     }
 
@@ -7140,14 +7372,20 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let start_bytes = minicbor::to_vec(&GuestAgentReq::ShellStart {
+        let command = VmCommand {
             argv: req.argv,
             cwd: req.cwd,
+            env: req.env.unwrap_or_default(),
+            exec_id: req.exec_id,
+            process: req.process,
+        };
+        let terminal = VmTerminal {
             tty: req.tty,
             rows: req.rows,
             cols: req.cols,
-        })
-        .map_err(|e| FabricError::InvalidState(format!("encode ShellStart: {e}")))?;
+        };
+        let start_bytes = minicbor::to_vec(command.into_shell_request(terminal))
+            .map_err(|e| FabricError::InvalidState(format!("encode ShellStart: {e}")))?;
         write_framed_bytes(&mut guest, &start_bytes).await?;
         let resp_raw = read_framed_bytes(&mut guest).await?;
         let resp: GuestAgentResp = minicbor::decode(&resp_raw)
@@ -7182,16 +7420,12 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::too_many_arguments)]
     async fn serve_vm_shell_upgrade(
         &self,
         mut client: UnixStream,
         vm_id_hex: &str,
-        argv: Vec<String>,
-        cwd: Option<String>,
-        tty: Option<bool>,
-        rows: Option<u16>,
-        cols: Option<u16>,
+        command: VmCommand,
+        terminal: VmTerminal,
     ) -> FabricResult<()> {
         let loc = match self.resolve_vm_owner(vm_id_hex).await {
             Ok(l) => l,
@@ -7238,16 +7472,24 @@ impl FabricDaemon {
                 };
                 let _ = peer_tcp.set_nodelay(true);
                 let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                let op = if command.needs_process_shell() {
+                    PeerFrameOp::VmShellProcessRemote
+                } else {
+                    PeerFrameOp::VmShellRemote
+                };
                 let payload = minicbor::to_vec(&RemoteVmShellReq {
                     vm_id_hex: route.info.vm_id_hex.clone(),
-                    argv,
-                    cwd,
-                    tty,
-                    rows,
-                    cols,
+                    argv: command.argv,
+                    cwd: command.cwd,
+                    tty: terminal.tty,
+                    rows: terminal.rows,
+                    cols: terminal.cols,
+                    env: (!command.env.is_empty()).then_some(command.env),
+                    exec_id: command.exec_id,
+                    process: command.process,
                 })
-                .map_err(|e| FabricError::InvalidState(format!("encode VmShellRemote: {e}")))?;
-                let env = sign_peer_frame(&self.identity, req_id, PeerFrameOp::VmShellRemote, payload);
+                .map_err(|e| FabricError::InvalidState(format!("encode {op:?}: {e}")))?;
+                let env = sign_peer_frame(&self.identity, req_id, op, payload);
                 let raw = minicbor::to_vec(&env)
                     .map_err(|e| FabricError::InvalidState(format!("encode env: {e}")))?;
                 write_framed_bytes(&mut peer_tcp, &raw).await?;
@@ -7319,13 +7561,7 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let req_bytes = minicbor::to_vec(&GuestAgentReq::ShellStart {
-            argv,
-            cwd,
-            tty,
-            rows,
-            cols,
-        })
+        let req_bytes = minicbor::to_vec(command.into_shell_request(terminal))
             .map_err(|e| FabricError::InvalidState(format!("encode ShellStart: {e}")))?;
         write_framed_bytes(&mut guest, &req_bytes).await?;
         let resp_raw = read_framed_bytes(&mut guest).await?;
@@ -7849,22 +8085,22 @@ pub fn apply_block_deltas(
 pub async fn open_daemon_vm_shell(
     socket_path: &Path,
     vm_id_hex: &str,
-    argv: Vec<String>,
-    cwd: Option<String>,
-    tty: Option<bool>,
-    rows: Option<u16>,
-    cols: Option<u16>,
+    command: VmCommand,
+    terminal: VmTerminal,
 ) -> FabricResult<UnixStream> {
     let mut stream = UnixStream::connect(socket_path)
         .await
         .map_err(|e| FabricError::Transport(format!("connect {}: {e}", socket_path.display())))?;
     let req = DaemonControlReq::VmShell {
         vm_id_hex: vm_id_hex.to_string(),
-        argv,
-        cwd,
-        tty,
-        rows,
-        cols,
+        argv: command.argv,
+        cwd: command.cwd,
+        tty: terminal.tty,
+        rows: terminal.rows,
+        cols: terminal.cols,
+        env: (!command.env.is_empty()).then_some(command.env),
+        exec_id: command.exec_id,
+        process: command.process,
     };
     let bytes = minicbor::to_vec(&req)
         .map_err(|e| FabricError::InvalidState(format!("encode VmShell req: {e}")))?;
@@ -7930,6 +8166,8 @@ pub async fn send_daemon_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use fabric_schema::exec::{DroppedCapabilities, ResourceLimit, SignalState};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -8360,6 +8598,47 @@ mod tests {
                     tty: Some(false),
                     rows: None,
                     cols: None,
+                    env: None,
+                    exec_id: None,
+                    process: None,
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::VmExecProcessRemote,
+                minicbor::to_vec(RemoteVmExecReq {
+                    vm_id_hex: "missing".into(),
+                    argv: vec!["/bin/echo".into(), "refused".into()],
+                    cwd: None,
+                    env: Vec::new(),
+                    stdin: Vec::new(),
+                    exec_id: None,
+                    process: Some(ProcessAttributes::default()),
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::VmShellProcessRemote,
+                minicbor::to_vec(RemoteVmShellReq {
+                    vm_id_hex: "missing".into(),
+                    argv: vec!["/bin/sh".into()],
+                    cwd: None,
+                    tty: Some(false),
+                    rows: None,
+                    cols: None,
+                    env: None,
+                    exec_id: None,
+                    process: Some(ProcessAttributes::default()),
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::VmSignalRemote,
+                minicbor::to_vec(RemoteVmSignalReq {
+                    vm_id_hex: "missing".into(),
+                    exec_id: GuestExecId([1; 16]),
+                    signal: 15,
+                    all: false,
                 })
                 .unwrap(),
             ),
@@ -8566,5 +8845,402 @@ mod tests {
 
         a.shutdown();
         b2.shutdown();
+    }
+
+    /// The wire format before commands carried process state, as a peer or client built then encodes it.
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    enum EarlierControlReq {
+        #[n(18)]
+        VmExec {
+            #[n(0)]
+            vm_id_hex: String,
+            #[n(1)]
+            argv: Vec<String>,
+            #[n(2)]
+            cwd: Option<String>,
+            #[n(3)]
+            env: Vec<(String, String)>,
+            #[cbor(n(4), with = "minicbor::bytes")]
+            stdin: Vec<u8>,
+        },
+        #[n(19)]
+        VmShell {
+            #[n(0)]
+            vm_id_hex: String,
+            #[n(1)]
+            argv: Vec<String>,
+            #[n(2)]
+            cwd: Option<String>,
+            #[n(3)]
+            tty: Option<bool>,
+            #[n(4)]
+            rows: Option<u16>,
+            #[n(5)]
+            cols: Option<u16>,
+        },
+    }
+
+    #[test]
+    fn commands_without_process_state_keep_their_encoding() {
+        let exec = EarlierControlReq::VmExec {
+            vm_id_hex: "vm".into(),
+            argv: vec!["id".into()],
+            cwd: None,
+            env: vec![("A".into(), "1".into())],
+            stdin: b"in".to_vec(),
+        };
+        let shell = EarlierControlReq::VmShell {
+            vm_id_hex: "vm".into(),
+            argv: vec!["sh".into()],
+            cwd: Some("/".into()),
+            tty: Some(true),
+            rows: Some(1),
+            cols: Some(2),
+        };
+        for earlier in [exec, shell] {
+            let bytes = minicbor::to_vec(&earlier).unwrap();
+            let now: DaemonControlReq = minicbor::decode(&bytes).unwrap();
+            assert_eq!(minicbor::to_vec(&now).unwrap(), bytes, "{earlier:?}");
+        }
+    }
+
+    /// Request index and the encoded field at `position` of a control request.
+    fn wire_field(request: &DaemonControlReq, position: usize) -> (u32, Vec<u8>) {
+        let bytes = minicbor::to_vec(request).unwrap();
+        let mut decoder = minicbor::Decoder::new(&bytes);
+        assert_eq!(decoder.array().unwrap(), Some(2));
+        let index = decoder.u32().unwrap();
+        assert!(decoder.array().unwrap().unwrap() > position as u64);
+        for _ in 0..position {
+            decoder.skip().unwrap();
+        }
+        let start = decoder.position();
+        decoder.skip().unwrap();
+        (index, bytes[start..decoder.position()].to_vec())
+    }
+
+    /// Clients outside this repository encode these requests themselves, so the places of the fields are fixed.
+    #[test]
+    fn process_state_and_signals_have_fixed_places_on_the_wire() {
+        let id = GuestExecId([7; 16]);
+        let id_bytes = [vec![0x50], vec![7; 16]].concat();
+        let process = ProcessAttributes { uid: 1000, ..Default::default() };
+        let process_bytes = minicbor::to_vec(&process).unwrap();
+        let env = vec![("A".to_string(), "1".to_string())];
+
+        let exec = DaemonControlReq::VmExec {
+            vm_id_hex: "vm".into(),
+            argv: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            stdin: Vec::new(),
+            exec_id: Some(id),
+            process: Some(process.clone()),
+        };
+        assert_eq!(wire_field(&exec, 5), (18, id_bytes.clone()));
+        assert_eq!(wire_field(&exec, 6), (18, process_bytes.clone()));
+
+        let shell = DaemonControlReq::VmShell {
+            vm_id_hex: "vm".into(),
+            argv: Vec::new(),
+            cwd: None,
+            tty: None,
+            rows: None,
+            cols: None,
+            env: Some(env.clone()),
+            exec_id: Some(id),
+            process: Some(process),
+        };
+        assert_eq!(wire_field(&shell, 6), (19, minicbor::to_vec(&env).unwrap()));
+        assert_eq!(wire_field(&shell, 7), (19, id_bytes.clone()));
+        assert_eq!(wire_field(&shell, 8), (19, process_bytes));
+
+        let signal = DaemonControlReq::VmSignal {
+            vm_id_hex: "vm".into(),
+            exec_id: id,
+            signal: 15,
+            all: true,
+        };
+        assert_eq!(wire_field(&signal, 1), (36, id_bytes));
+        assert_eq!(wire_field(&signal, 2), (36, vec![15]));
+        assert_eq!(wire_field(&signal, 3), (36, vec![0xf5]));
+    }
+
+    /// Answer guest agent requests on `sock` as a guest would, passing each one on first. The command `wait` runs until the command `known` is signalled, and signals to any other are refused.
+    #[cfg(unix)]
+    fn serve_fake_guest(
+        sock: &Path,
+        known: GuestExecId,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<GuestAgentReq> {
+        let listener = UnixListener::bind(sock).unwrap();
+        let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        let signalled = Arc::new(Notify::new());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (seen, signalled) = (seen.clone(), Arc::clone(&signalled));
+                tokio::spawn(async move {
+                    let mut handshake = [0u8; b"CONNECT 5000\n".len()];
+                    stream.read_exact(&mut handshake).await.unwrap();
+                    assert_eq!(&handshake, b"CONNECT 5000\n");
+                    stream.write_all(b"OK 5000\n").await.unwrap();
+                    let raw = read_framed_bytes(&mut stream).await.unwrap();
+                    let request: GuestAgentReq = minicbor::decode(&raw).unwrap();
+                    let _ = seen.send(request.clone());
+                    let reply = match request {
+                        GuestAgentReq::Exec { argv, .. }
+                        | GuestAgentReq::ExecProcess { argv, .. } => {
+                            if argv == ["wait"] {
+                                signalled.notified().await;
+                            }
+                            GuestAgentResp::ExecResult {
+                                exit_code: 7,
+                                stdout: b"out".to_vec(),
+                                stderr: b"err".to_vec(),
+                            }
+                        }
+                        GuestAgentReq::ShellStart { .. }
+                        | GuestAgentReq::ShellStartProcess { .. } => GuestAgentResp::StreamReady,
+                        GuestAgentReq::Signal { exec_id, .. } if exec_id == known => {
+                            signalled.notify_one();
+                            GuestAgentResp::Ack
+                        }
+                        other => GuestAgentResp::Error { message: format!("refused {other:?}") },
+                    };
+                    write_framed_bytes(&mut stream, &minicbor::to_vec(&reply).unwrap())
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        requests
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_state_and_signals_reach_the_guest_from_this_host_and_from_a_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut daemons = Vec::new();
+        for name in ["a", "b"] {
+            let daemon = FabricDaemon::start(DaemonConfig {
+                state_dir: tmp.path().join(name),
+                node_name: name.into(),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                socket_path: tmp.path().join(format!("{name}.sock")),
+                bootstrap_peers: Vec::new(),
+            })
+            .await
+            .unwrap();
+            daemons.push(daemon);
+        }
+        let [owner, peer] = &daemons[..] else { unreachable!() };
+        owner.enroll_peer(peer.identity().host_id).await.unwrap();
+        peer.enroll_peer(owner.identity().host_id).await.unwrap();
+        peer.join_peer(&owner.listen_addr().to_string()).await.unwrap();
+
+        let id = GuestExecId([7; 16]);
+        let vsock = tmp.path().join("guest.sock");
+        let mut guest = serve_fake_guest(&vsock, id);
+        let vm_id_hex = hex_encode(&[0xcd; 16]);
+        owner.vms.lock().await.insert(
+            vm_id_hex.clone(),
+            TrackedDaemonVm {
+                vm_id: [0xcd; 16],
+                info: DaemonVmInfo {
+                    vm_id_hex: vm_id_hex.clone(),
+                    runtime_id: RuntimeId::CORE_KVM.into(),
+                    state: "Running".into(),
+                    vcpus: 1,
+                    memory_bytes: 256 << 20,
+                    started_at_boot_ms: 1,
+                    last_snapshot_root: None,
+                    owner_node: Some("a".into()),
+                    workspace_id: None,
+                    vm_name: None,
+                    rootfs_image: None,
+                    persistent: None,
+                    unmodified: None,
+                    enable_gpu: None,
+                    wg_vip: None,
+                    standby_shadow: None,
+                    durable_disk_root_hex: None,
+                    guest_ip: None,
+                },
+                live_ch: false,
+                live_core_vmm_sock: None,
+                core_vmm_net_socket: None,
+                core_vmm_cmdline: None,
+                vz_outcome: None,
+                live_vz: None,
+                vsock_socket: Some(vsock),
+                fleet_socket: None,
+                fleet_shutdown: None,
+                workspace_dir: None,
+                ephemeral_rootfs: None,
+                interactive: false,
+                last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
+                last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
+            },
+        );
+
+        let process = ProcessAttributes {
+            uid: 1000,
+            gid: 1001,
+            groups: vec![10, 20],
+            umask: 0o027,
+            signals: SignalState { blocked: 1 << 9, ignored: 1 << 63 },
+            rlimits: vec![ResourceLimit { resource: 7, soft: 256, hard: 512 }],
+            dropped_caps: DroppedCapabilities { bounding: 1, inheritable: 2, ambient: 4 },
+        };
+        let plain = VmCommand { argv: vec!["id".into()], ..Default::default() };
+        let env = vec![("A".to_string(), "1".to_string())];
+        let with_env = VmCommand { env: env.clone(), ..plain.clone() };
+        let with_state = VmCommand {
+            cwd: Some("/tmp".into()),
+            exec_id: Some(id),
+            process: Some(process.clone()),
+            ..with_env.clone()
+        };
+        let terminal = VmTerminal { tty: Some(true), rows: Some(3), cols: Some(4) };
+
+        for name in ["a", "b"] {
+            let sock = tmp.path().join(format!("{name}.sock"));
+            for command in [&with_env, &with_state] {
+                let VmCommand { argv, cwd, env, exec_id, process } = command.clone();
+                let ran = send_daemon_request(
+                    &sock,
+                    &DaemonControlReq::VmExec {
+                        vm_id_hex: vm_id_hex.clone(),
+                        argv,
+                        cwd,
+                        env,
+                        stdin: b"in".to_vec(),
+                        exec_id,
+                        process,
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(
+                        &ran,
+                        DaemonControlResp::GuestExec { exit_code: 7, stdout, stderr }
+                            if stdout == b"out" && stderr == b"err"
+                    ),
+                    "through {name}: {ran:?}"
+                );
+            }
+            // An agent that knows no process state still runs a command that asks for none.
+            assert_eq!(
+                guest.recv().await.unwrap(),
+                GuestAgentReq::Exec {
+                    argv: vec!["id".into()],
+                    cwd: None,
+                    env: env.clone(),
+                    stdin: b"in".to_vec(),
+                },
+                "through {name}"
+            );
+            assert_eq!(
+                guest.recv().await.unwrap(),
+                GuestAgentReq::ExecProcess {
+                    argv: vec!["id".into()],
+                    cwd: Some("/tmp".into()),
+                    env: env.clone(),
+                    stdin: b"in".to_vec(),
+                    exec_id: Some(id),
+                    process: Some(process.clone()),
+                },
+                "through {name}"
+            );
+
+            for command in [&plain, &with_env, &with_state] {
+                open_daemon_vm_shell(&sock, &vm_id_hex, command.clone(), terminal)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                guest.recv().await.unwrap(),
+                GuestAgentReq::ShellStart {
+                    argv: vec!["id".into()],
+                    cwd: None,
+                    tty: Some(true),
+                    rows: Some(3),
+                    cols: Some(4),
+                },
+                "through {name}"
+            );
+            for command in [&with_env, &with_state] {
+                assert_eq!(
+                    guest.recv().await.unwrap(),
+                    GuestAgentReq::ShellStartProcess {
+                        argv: vec!["id".into()],
+                        cwd: command.cwd.clone(),
+                        tty: Some(true),
+                        rows: Some(3),
+                        cols: Some(4),
+                        env: env.clone(),
+                        exec_id: command.exec_id,
+                        process: command.process.clone(),
+                    },
+                    "through {name}"
+                );
+            }
+
+            let signal = |exec_id| DaemonControlReq::VmSignal {
+                vm_id_hex: vm_id_hex.clone(),
+                exec_id,
+                signal: 15,
+                all: true,
+            };
+            // The signal overtakes the command, whose answer is still to come.
+            let running = tokio::spawn({
+                let sock = sock.clone();
+                let request = DaemonControlReq::VmExec {
+                    vm_id_hex: vm_id_hex.clone(),
+                    argv: vec!["wait".into()],
+                    cwd: None,
+                    env: Vec::new(),
+                    stdin: Vec::new(),
+                    exec_id: Some(id),
+                    process: None,
+                };
+                async move { send_daemon_request(&sock, &request).await.unwrap() }
+            });
+            let started = guest.recv().await.unwrap();
+            assert!(
+                matches!(started, GuestAgentReq::ExecProcess { exec_id, .. } if exec_id == Some(id)),
+                "through {name}: {started:?}"
+            );
+            let sent = tokio::time::timeout(
+                Duration::from_secs(30),
+                send_daemon_request(&sock, &signal(id)),
+            )
+            .await
+            .expect("the signal waits for the command")
+            .unwrap();
+            assert!(matches!(sent, DaemonControlResp::Ack), "through {name}: {sent:?}");
+            assert_eq!(
+                guest.recv().await.unwrap(),
+                GuestAgentReq::Signal { exec_id: id, signal: 15, all: true },
+                "through {name}"
+            );
+            let ended = running.await.unwrap();
+            assert!(
+                matches!(ended, DaemonControlResp::GuestExec { exit_code: 7, .. }),
+                "through {name}: {ended:?}"
+            );
+            let unknown = send_daemon_request(&sock, &signal(GuestExecId([8; 16]))).await.unwrap();
+            assert!(
+                matches!(
+                    &unknown,
+                    DaemonControlResp::Error { message } if message.contains("refused")
+                ),
+                "through {name}: {unknown:?}"
+            );
+            guest.recv().await.unwrap();
+        }
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
     }
 }

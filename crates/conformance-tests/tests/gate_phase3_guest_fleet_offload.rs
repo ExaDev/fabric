@@ -321,6 +321,8 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
         },
     )
     .await
@@ -354,6 +356,8 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
         },
     )
     .await
@@ -389,6 +393,8 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
         },
     )
     .await
@@ -429,6 +435,8 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
         },
     )
     .await
