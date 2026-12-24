@@ -894,6 +894,66 @@ mod tests {
         assert_eq!(f.ledger.audit_log().unwrap().len(), 4);
     }
 
+    fn settlement(storer: HostId, data_host: HostId) -> StorageSettlementReceipt {
+        StorageSettlementReceipt {
+            settlement_id: [5; 16],
+            storer_host_id: storer,
+            owner_host_id: data_host,
+            byte_hours: 70,
+            pos_challenge_epoch: 1,
+        }
+    }
+
+    /// A host that signs but has no owner on record.
+    fn unowned_host(f: &Fixture) -> HostId {
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let id = HostId(key.verifying_key().to_bytes());
+        f.ledger.register_host_signer(id, key).unwrap();
+        id
+    }
+
+    /// Admits `settlement` and asserts it is recorded once with `units` credited to the storer.
+    async fn assert_settles_with_credit(f: &Fixture, settlement: StorageSettlementReceipt, units: i64) {
+        let (storer, data_host) = (settlement.storer_host_id, settlement.owner_host_id);
+        f.ledger.settle_storage_byte_hours(settlement.clone()).await.unwrap();
+        assert_eq!(f.credit(storer, data_host).await, units);
+        assert_eq!(f.credit(data_host, storer).await, -units);
+        let audit = f.ledger.audit_log().unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!((audit[0].kind.as_str(), audit[0].units_delta), ("storage_settlement", units));
+        assert!(matches!(
+            f.ledger.settle_storage_byte_hours(settlement).await,
+            Err(FabricError::AlreadyExists(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn storage_settled_between_different_owners_credits_the_storer() {
+        let f = fixture(LedgerPolicy::default());
+        assert_settles_with_credit(&f, settlement(f.alice, f.bob), 70).await;
+    }
+
+    #[tokio::test]
+    async fn storage_settled_between_hosts_of_one_owner_is_recorded_without_credit() {
+        let f = fixture(LedgerPolicy::default());
+        f.ledger.set_owner_principal(f.bob, "alice").unwrap();
+        assert_settles_with_credit(&f, settlement(f.alice, f.bob), 0).await;
+    }
+
+    #[tokio::test]
+    async fn storage_settled_by_a_storer_of_unknown_owner_earns_no_credit() {
+        let f = fixture(LedgerPolicy::default());
+        let dave = unowned_host(&f);
+        assert_settles_with_credit(&f, settlement(dave, f.bob), 0).await;
+    }
+
+    #[tokio::test]
+    async fn storage_settled_for_data_of_unknown_owner_earns_no_credit() {
+        let f = fixture(LedgerPolicy::default());
+        let dave = unowned_host(&f);
+        assert_settles_with_credit(&f, settlement(f.alice, dave), 0).await;
+    }
+
     #[tokio::test]
     async fn receipt_naming_another_owner_is_refused() {
         let f = fixture(LedgerPolicy::default());
