@@ -774,10 +774,12 @@ dependencies = [
 [[package]]
 name = "fabric-stub-exec"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/remexec.git?rev=8c21ec1b6597aa07c1116319f1d1026f7f854355#8c21ec1b6597aa07c1116319f1d1026f7f854355"
+source = "git+https://github.com/ExaDev/remexec.git?rev=1dc2b56452bc264d083303603469296648612e7e#1dc2b56452bc264d083303603469296648612e7e"
 dependencies = [
  "blake3",
+ "libc",
  "minicbor",
+ "nix 0.32.0",
  "rustix",
 ]
 
@@ -835,6 +837,30 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "futures-core"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
+
+[[package]]
+name = "futures-task"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
+
+[[package]]
+name = "futures-util"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "pin-project-lite",
+ "slab",
+]
 
 [[package]]
 name = "generic-array"
@@ -1044,6 +1070,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "objc2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1181,7 +1219,7 @@ dependencies = [
 [[package]]
 name = "remexec"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/remexec.git?rev=8c21ec1b6597aa07c1116319f1d1026f7f854355#8c21ec1b6597aa07c1116319f1d1026f7f854355"
+source = "git+https://github.com/ExaDev/remexec.git?rev=1dc2b56452bc264d083303603469296648612e7e#1dc2b56452bc264d083303603469296648612e7e"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1189,6 +1227,7 @@ dependencies = [
  "fabric-schema",
  "fabric-stub-exec",
  "fabric-traits",
+ "futures-util",
  "minicbor",
  "rustix",
  "serde",
@@ -1318,6 +1357,12 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "rand_core",
 ]
+
+[[package]]
+name = "slab"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sockbridge"
@@ -1512,7 +1557,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b7d4dba01e366e2ffbdf0700b1876f747c548db72dced534de41c54945c0148"
 dependencies = [
  "libc",
- "nix",
+ "nix 0.31.4",
 ]
 
 [[package]]
