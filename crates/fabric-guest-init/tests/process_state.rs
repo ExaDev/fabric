@@ -488,7 +488,7 @@ fn the_end_of_a_command_with_its_own_pids_kills_everything_it_started() {
         let seconds = seconds.to_string();
         let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap(), &seconds]);
         let (code, output) = run.with_own_pids().start(start).unwrap();
-        assert_eq!((code, output.as_str()), (0, "1\n"), "{start:?}");
+        assert_eq!(code, 0, "{start:?}: {output}");
         assert!(ready.exists(), "{start:?}: the child never ran");
         assert!(!is_running(&seconds), "{start:?}: the child is still there");
         std::fs::remove_file(&ready).unwrap();

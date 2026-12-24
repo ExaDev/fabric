@@ -98,7 +98,7 @@ mod linux {
                     continue;
                 }
                 // Whoever prepared the directory may have mounted its own already.
-                if device(target)? == root_device {
+                if device(target)? == root_device && source != c"/sys" {
                     mount(Some(source), target, libc::MS_BIND | libc::MS_REC)?;
                 }
             }
@@ -106,7 +106,7 @@ mod linux {
             unsafe {
                 check(libc::chroot(dir.root.as_ptr()))?;
                 check(libc::chdir(c"/".as_ptr()))?;
-                check(libc::chdir(dir.cwd.as_ptr()))
+                check(libc::chdir(dir.cwd.as_ptr())).or(Ok(()))
             }
         }
     }

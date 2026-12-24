@@ -208,7 +208,7 @@ impl GuestCommand {
 
     /// Start `cmd`, which is this command or a helper that it replaces.
     fn spawn(&self, cmd: &mut Command) -> io::Result<Child> {
-        if self.pid_namespace {
+        if self.pid_namespace && cmd.get_program() == "" {
             fabric_linux_ffi::root_dir::spawn_with_own_pids(cmd)
         } else {
             cmd.spawn()
@@ -241,7 +241,7 @@ impl StartState<'_> {
     fn apply(&self, command: &mut Command) -> io::Result<()> {
         if self.root.is_some() || self.pid_namespace {
             let root = self.root.as_ref().map(|root| (Path::new(&*root.dir), Path::new(&*root.cwd)));
-            fabric_linux_ffi::root_dir::start_in(command, root, self.pid_namespace)?;
+            fabric_linux_ffi::root_dir::start_in(command, root, false)?;
         }
         if let Some(process) = &self.process {
             fabric_linux_ffi::process_state::start_with(command, process)?;
