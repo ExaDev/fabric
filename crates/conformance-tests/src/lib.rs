@@ -415,12 +415,58 @@ mod tests {
     use super::*;
     use ed25519_dalek::VerifyingKey;
     use fabric_schema::cose::{
-        CapabilityVerifier, HandleRecord, PeerAdvert, PeeringGrant, RevocationEntry,
+        CapabilityToken, CapabilityVerifier, CoseProtectedHeader, HandleRecord, PeerAdvert, PeeringGrant, RevocationEntry,
         VerificationContext,
     };
     use fabric_schema::identity::EndpointRecord;
     use fabric_schema::runtime::MediaType;
     use std::fs;
+
+    fn assert_canonical<T>(name: &str, bytes: &[u8])
+    where
+        T: for<'b> minicbor::Decode<'b, ()> + minicbor::Encode<()>,
+    {
+        let value: T = minicbor::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(minicbor::to_vec(&value).unwrap(), bytes, "{name} is not the canonical encoding");
+    }
+
+    /// The committed vectors are what `fabric-schema` emits, so a wire change without `xtask emit-vectors` fails here.
+    #[test]
+    fn golden_vectors_are_the_canonical_encoding() {
+        fn load<T: serde::de::DeserializeOwned>(file: &str) -> T {
+            serde_json::from_str(&fs::read_to_string(conformance_dir().join(file)).unwrap()).unwrap()
+        }
+
+        let ula: UlaIdentityVectors = load("ula_identity.json");
+        assert_canonical::<EndpointRecord>("endpoint_record", &decode_hex_vec(&ula.endpoint_record_cbor_hex));
+
+        let cose: CoseEnvelopeVectors = load("cose_envelopes.json");
+        for (name, vector) in [
+            ("root_cap", &cose.root_cap_cose1_cbor_hex),
+            ("child_cap", &cose.child_cap_cose1_cbor_hex),
+        ] {
+            assert_canonical::<CoseSign1Envelope>(name, &decode_hex_vec(vector));
+            let envelope: CoseSign1Envelope = minicbor::decode(&decode_hex_vec(vector)).unwrap();
+            assert_canonical::<CapabilityToken>(name, &envelope.payload);
+            assert_canonical::<CoseProtectedHeader>(name, &envelope.protected_bytes);
+        }
+        assert_canonical::<PeerAdvert>("peer_advert", &decode_hex_vec(&cose.peer_advert_cbor_hex));
+        assert_canonical::<RevocationEntry>("revocation", &decode_hex_vec(&cose.revocation_cbor_hex));
+        assert_canonical::<HandleRecord>("handle_record", &decode_hex_vec(&cose.handle_record_cbor_hex));
+        assert_canonical::<PeeringGrant>("peering_grant", &decode_hex_vec(&cose.peering_grant_cbor_hex));
+        let receipt = &cose.usage_receipt_cosesign_cbor_hex;
+        assert_canonical::<CoseSignEnvelope>("usage_receipt", &decode_hex_vec(receipt));
+        let envelope: CoseSignEnvelope = minicbor::decode(&decode_hex_vec(receipt)).unwrap();
+        assert_canonical::<UsageReceipt>("usage_receipt", &envelope.payload);
+
+        let lease: LeaseFencingVectors = load("lease_fencing.json");
+        assert_canonical::<LeaseRecord>("lease", &decode_hex_vec(&lease.lease_cbor_hex));
+        assert_canonical::<RootRefRecord>("root_ref", &decode_hex_vec(&lease.root_ref_cbor_hex));
+
+        let stack: StackDagVectors = load("stack_dag.json");
+        assert_canonical::<StackReleaseSpec>("stack", &decode_hex_vec(&stack.stack_cbor_hex));
+        assert_canonical::<StackReleaseSpec>("stack_fork_stripped", &decode_hex_vec(&stack.fork_stripped_cbor_hex));
+    }
 
     #[test]
     fn golden_vectors_decode_and_verify() {
