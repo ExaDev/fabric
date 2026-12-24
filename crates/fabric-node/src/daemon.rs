@@ -1519,7 +1519,7 @@ fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistr
     }
     let bytes = fs::read(&path)
         .map_err(|e| FabricError::Transport(format!("read {MACHINE_OWNERS_FILE}: {e}")))?;
-    MachineOwnershipRegistry::from_cbor(&bytes)
+    Ok(MachineOwnershipRegistry::from_cbor(&bytes).unwrap_or_default())
 }
 
 /// Record every owner in `owners` in `ledger`.
