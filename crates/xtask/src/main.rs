@@ -16,14 +16,15 @@ mod testutil;
 use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::cose::{
     CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, HandleRecord, PeerAdvert, PeeringGrant,
-    RevocationEntry, UsageReceipt,
+    ResourceUsage, RevocationEntry, TierPerfWeight, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE,
+    UsageReceipt,
 };
 use fabric_schema::identity::{
     EndpointRecord, EndpointState, FabricId, FaultDomainTuple, HostId, MemberId,
-    derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
+    PrincipalId, derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
     ipv4_to_nat64_v6,
 };
 use fabric_schema::lease::{
@@ -316,27 +317,35 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
         expires_at_ms: 90_000,
     };
     let receipt = UsageReceipt {
-        receipt_id: [0x88; 16],
         provider_host_id: mid_id,
-        consumer_host_id: leaf_id,
-        owner_entity_id: entity_id,
-        clock_source: ClockSourceKind::LinuxClockBoottime,
+        workload_id: [0x88; 16],
+        receipt_seq: UsageReceipt::FIRST_SEQ,
+        prev_receipt_hash: UsageReceipt::CHAIN_START,
         window_start_boot: BootTime::from_millis(10_000),
         window_end_boot: BootTime::from_millis(70_000),
-        wall_clock_ms: 60_000,
-        cpu_core_ms: 120_000,
-        mem_kib_ms: 60_000 * 1024 * 1024,
-        gpu_ms: 0,
-        storage_kib_ms: 4096,
-        net_bytes: 65536,
-        charging_chain: vec![root_id, mid_id],
-        pmc_cycles: Some(9_000_000),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).map_err(|e| e.to_string())?,
+        artifact_root: Digest32([0x89; 32]),
+        oci_manifest_digest: Some(format!("sha256:{}", hex(&[0x8a; 32]))),
+        fabric_kernel_digest: Some(Digest32([0x8b; 32])),
+        provider_owner_principal: Some(PrincipalId("org-provider".into())),
+        consumer_charging_chain: vec![
+            PrincipalId("org-consumer".into()),
+            PrincipalId("org-consumer/team".into()),
+        ],
+        pool_scope: Some("pool/example/lab".into()),
+        trace_id: Some([0x8c; 16]),
+        resource_vector: vec![
+            ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, 120_000, TierPerfWeight(1_500))
+                .map_err(|e| e.to_string())?,
+            ResourceUsage::weighted(ResourceUsage::PMC_CYCLES, 9_000_000, TierPerfWeight::ZERO)
+                .map_err(|e| e.to_string())?,
+        ],
     };
     let receipt_env = CoseSignEnvelope::sign_ed25519_multi(
         &[(mid_id, &mid_sk), (leaf_id, &leaf_sk)],
-        Some("application/fabric-receipt+cbor"),
+        Some(USAGE_RECEIPT_CONTENT_TYPE),
         minicbor::to_vec(&receipt).map_err(|e| e.to_string())?,
-        b"fabric-ledger",
+        USAGE_RECEIPT_AAD,
     )
     .map_err(|e| e.to_string())?;
     let grant = PeeringGrant {

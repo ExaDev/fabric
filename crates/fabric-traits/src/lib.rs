@@ -509,8 +509,16 @@ pub trait QuorumStore: Send + Sync {
 /// Trait #16 (Tier A `fabric-ledger` -> `fabric-sched`, `fabric-proxy`, `fabric-node`).
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
-    async fn record_window_receipt(&self, receipt: UsageReceipt) -> FabricResult<()>;
-    async fn counter_sign_receipt(&self, receipt: &UsageReceipt) -> FabricResult<CoseSignEnvelope>;
+    /// Admit a `UsageReceipt` payload signed under `USAGE_RECEIPT_AAD` by its provider host and by one counter-signer.
+    ///
+    /// The receipt must extend the chain of its `(provider_host_id, workload_id)`. Same-owner usage and usage with an unknown owner are recorded without credit. An envelope that is refused leaves balances and the chain unchanged.
+    async fn record_window_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()>;
+    /// Sign `receipt` as its provider host and as `counter_signer`, whose keys the ledger must both hold.
+    async fn counter_sign_receipt(
+        &self,
+        receipt: &UsageReceipt,
+        counter_signer: HostId,
+    ) -> FabricResult<CoseSignEnvelope>;
     async fn commit_balance_checkpoint(&self, checkpoint: BalanceCheckpoint) -> FabricResult<()>;
     async fn settle_storage_byte_hours(&self, settlement: StorageSettlementReceipt) -> FabricResult<()>;
     async fn query_balance(&self, a: HostId, b: HostId) -> FabricResult<i64>;

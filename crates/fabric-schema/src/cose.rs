@@ -2,9 +2,10 @@
 //! (RFC 9052) plus all 8 security verifier obligations and mutual-credit receipts.
 
 use crate::SchemaError;
-use crate::clock::{BootTime, ClockSourceKind};
-use crate::identity::{EntityId, FabricId, HostId};
+use crate::clock::BootTime;
+use crate::identity::{FabricId, HostId, PrincipalId};
 use crate::lease::{Digest32, TargetKind};
+use crate::runtime::RuntimeId;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -467,52 +468,198 @@ impl PeeringGrant {
     }
 }
 
-/// Bilateral & TEE/proxy co-signed compute/network usage receipt (`COSE_Sign`).
+/// External AAD every `UsageReceipt` signature covers.
+pub const USAGE_RECEIPT_AAD: &[u8] = b"fabric/ledger/usage-receipt/v1";
+
+/// Content type of a `COSE_Sign` envelope whose payload is a `UsageReceipt`.
+pub const USAGE_RECEIPT_CONTENT_TYPE: &str = "application/fabric-usage-receipt+cbor";
+
+/// Performance weight of a resource tier, in thousandths (`1000` is `1.0x`), so signed receipts carry no floating point value.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+#[cbor(transparent)]
+pub struct TierPerfWeight(pub u32);
+
+impl TierPerfWeight {
+    /// `1.0x`.
+    pub const ONE: Self = Self(1_000);
+    /// Recorded without contributing any unit, for evidence such as performance-counter readings.
+    pub const ZERO: Self = Self(0);
+
+    /// `raw_quantity x weight`, rounded down; fails when the product exceeds `u64`.
+    pub fn effective_unit(self, raw_quantity: u64) -> Result<u64, SchemaError> {
+        u64::try_from(u128::from(raw_quantity) * u128::from(self.0) / u128::from(Self::ONE.0))
+            .map_err(|_| SchemaError::InvalidUsageResource("effective_unit overflow".into()))
+    }
+}
+
+/// One metered dimension of a `UsageReceipt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct ResourceUsage {
+    /// Open Section 6.1 dimension (`core.*` or `ext.<org>/*`).
+    #[n(1)]
+    pub dimension_id: String,
+    #[n(2)]
+    pub raw_quantity: u64,
+    #[n(3)]
+    pub tier_perf_weight: TierPerfWeight,
+    #[n(4)]
+    pub effective_unit: u64,
+}
+
+impl ResourceUsage {
+    /// Processor time in core-milliseconds, bounded by the wall clock and the allocated slot cap.
+    pub const CPU_CORE_MS: &'static str = "core.compute/cpu_core_ms";
+    /// Hardware-attested active cycles, bounded by the physical frequency ceiling. Evidence only, so its weight is `TierPerfWeight::ZERO`.
+    pub const PMC_CYCLES: &'static str = "core.compute/pmc_cycles";
+
+    /// Weigh `raw_quantity` of `dimension_id`.
+    pub fn weighted(
+        dimension_id: impl Into<String>,
+        raw_quantity: u64,
+        tier_perf_weight: TierPerfWeight,
+    ) -> Result<Self, SchemaError> {
+        Ok(Self {
+            dimension_id: dimension_id.into(),
+            raw_quantity,
+            tier_perf_weight,
+            effective_unit: tier_perf_weight.effective_unit(raw_quantity)?,
+        })
+    }
+}
+
+/// Co-signed usage of one workload on one provider over one metering window, exchanged as a `COSE_Sign` envelope.
+///
+/// Receipts form a hash chain per `(provider_host_id, workload_id)`, so concurrent workloads never serialise on one writer. The consumer side is the envelope's other signer: the consumer host, its `ledger.meter` proxy, or the attested guest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct UsageReceipt {
-    #[cbor(n(1), with = "minicbor::bytes")]
-    pub receipt_id: [u8; 16],
-    #[n(2)]
+    #[n(1)]
     pub provider_host_id: HostId,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub workload_id: [u8; 16],
+    /// Position in the chain, starting at `FIRST_SEQ`.
     #[n(3)]
-    pub consumer_host_id: HostId,
+    pub receipt_seq: u64,
+    /// `chain_hash` of the receipt before this one, or `CHAIN_START` for the first.
     #[n(4)]
-    pub owner_entity_id: EntityId,
+    pub prev_receipt_hash: Digest32,
+    /// Window bounds on the provider's suspend-aware clock.
     #[n(5)]
-    pub clock_source: ClockSourceKind,
-    #[n(6)]
     pub window_start_boot: BootTime,
-    #[n(7)]
+    #[n(6)]
     pub window_end_boot: BootTime,
+    #[n(7)]
+    pub runtime_id: RuntimeId,
+    /// `ArtifactRoot::root_hash` of the artefact that ran.
     #[n(8)]
-    pub wall_clock_ms: u64,
+    pub artifact_root: Digest32,
+    /// `oci.manifest.digest`, absent for an artefact that is not an OCI image.
     #[n(9)]
-    pub cpu_core_ms: u64,
+    pub oci_manifest_digest: Option<String>,
+    /// `fabric.kernel.digest`, absent for a runtime that boots no kernel.
     #[n(10)]
-    pub mem_kib_ms: u64,
+    pub fabric_kernel_digest: Option<Digest32>,
+    /// Owner of the provider host, absent when the provider does not know it.
     #[n(11)]
-    pub gpu_ms: u64,
+    pub provider_owner_principal: Option<PrincipalId>,
+    /// Principals charged for the usage, root owner first; empty when the root owner is not known.
     #[n(12)]
-    pub storage_kib_ms: u64,
+    pub consumer_charging_chain: Vec<PrincipalId>,
     #[n(13)]
-    pub net_bytes: u64,
-    #[n(14)]
-    pub charging_chain: Vec<HostId>,
+    pub pool_scope: Option<String>,
+    #[cbor(n(14), with = "minicbor::bytes")]
+    pub trace_id: Option<[u8; 16]>,
+    /// Non-zero dimensions in strictly ascending `dimension_id` order.
     #[n(15)]
-    pub pmc_cycles: Option<u64>,
+    pub resource_vector: Vec<ResourceUsage>,
 }
 
 impl UsageReceipt {
-    /// Enforce anti-self-dealing (`provider_host_id != consumer_host_id`) and monotonic window checks.
+    pub const FIRST_SEQ: u64 = 1;
+    pub const CHAIN_START: Digest32 = Digest32([0; 32]);
+
+    /// Digest that the next receipt of the same chain carries as `prev_receipt_hash`.
+    pub fn chain_hash(&self) -> Result<Digest32, SchemaError> {
+        let bytes = minicbor::to_vec(self).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
+        Ok(Digest32(*blake3::hash(&bytes).as_bytes()))
+    }
+
+    /// Length of the metering window in milliseconds.
+    pub fn window_ms(&self) -> u64 {
+        self.window_end_boot.saturating_sub_ms(self.window_start_boot)
+    }
+
+    /// Root owner charged for the usage, when known.
+    pub fn consumer_root_owner_principal(&self) -> Option<&PrincipalId> {
+        self.consumer_charging_chain.first()
+    }
+
+    /// Metered quantity of `dimension_id`, or zero for a dimension the sparse vector leaves out.
+    pub fn raw_quantity(&self, dimension_id: &str) -> u64 {
+        self.resource_vector
+            .iter()
+            .find(|usage| usage.dimension_id == dimension_id)
+            .map_or(0, |usage| usage.raw_quantity)
+    }
+
+    /// Check the properties a receipt has on its own: a non-empty window, a well-formed chain position, and a canonical resource vector whose effective units follow from their weights.
+    ///
+    /// Same-owner usage is valid: it is recorded for showback and `mintable_units` grants it no credit. Linkage to the previous receipt needs that receipt, so the ledger checks it.
     pub fn validate_invariants(&self) -> Result<(), SchemaError> {
-        if self.provider_host_id == self.consumer_host_id {
-            return Err(SchemaError::AntiSelfDealingViolation);
-        }
-        if self.window_end_boot <= self.window_start_boot || self.wall_clock_ms == 0 {
+        if self.window_end_boot <= self.window_start_boot {
             return Err(SchemaError::InvalidUsageWindow);
         }
+        let is_first = self.receipt_seq == Self::FIRST_SEQ;
+        if self.receipt_seq < Self::FIRST_SEQ
+            || is_first != (self.prev_receipt_hash == Self::CHAIN_START)
+        {
+            return Err(SchemaError::InvalidReceiptChain { seq: self.receipt_seq });
+        }
+        if !self.resource_vector.is_sorted_by(|a, b| a.dimension_id < b.dimension_id) {
+            return Err(SchemaError::InvalidUsageResource(
+                "dimensions repeated or out of order".into(),
+            ));
+        }
+        for usage in &self.resource_vector {
+            if usage.raw_quantity == 0 {
+                return Err(SchemaError::InvalidUsageResource(format!(
+                    "dimension '{}' is zero in a sparse vector",
+                    usage.dimension_id
+                )));
+            }
+            if usage.effective_unit != usage.tier_perf_weight.effective_unit(usage.raw_quantity)? {
+                return Err(SchemaError::InvalidUsageResource(format!(
+                    "effective_unit of '{}' does not follow from its weight",
+                    usage.dimension_id
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Total effective units metered, whoever owns the two sides.
+    pub fn total_units(&self) -> Result<u64, SchemaError> {
+        self.resource_vector
+            .iter()
+            .try_fold(0_u64, |sum, usage| sum.checked_add(usage.effective_unit))
+            .ok_or_else(|| SchemaError::InvalidUsageResource("total units overflow".into()))
+    }
+
+    /// Units the provider earns as mutual credit, given the owners the caller has established for each side.
+    ///
+    /// Credit is minted only between two known, different owners: the same owner on both sides, or an unknown owner on either, earns zero.
+    pub fn mintable_units(
+        &self,
+        provider_owner: Option<&PrincipalId>,
+        consumer_root_owner: Option<&PrincipalId>,
+    ) -> Result<u64, SchemaError> {
+        match (provider_owner, consumer_root_owner) {
+            (Some(provider), Some(consumer)) if provider != consumer => self.total_units(),
+            _ => Ok(0),
+        }
     }
 }
 
