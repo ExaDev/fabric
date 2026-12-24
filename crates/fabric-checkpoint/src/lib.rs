@@ -425,6 +425,10 @@ impl CasLeaseStore for LocalCasStore {
 
     async fn snapshot_cow(&self, source_root: Digest32) -> FabricResult<Digest32> {
         let vol = self.load_extent_vol(source_root)?;
+        for ext in &vol.extents {
+            let data = LocalCasStore::get_chunk(self, ext.chunk_digest)?;
+            LocalCasStore::put_chunk(self, &data)?;
+        }
         self.store_extent_vol(&vol)
     }
 
