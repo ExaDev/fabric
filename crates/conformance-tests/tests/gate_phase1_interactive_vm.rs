@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
@@ -23,6 +23,75 @@ use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
     GuestPeerSummary, ShellFrame,
 };
+
+/// The ways that the daemon starts a command in a guest for a client.
+#[derive(Debug, Clone, Copy)]
+enum Start {
+    Exec,
+    ShellOnPipes,
+    ShellOnTerminal,
+}
+
+const EVERY_START: [Start; 3] = [Start::Exec, Start::ShellOnPipes, Start::ShellOnTerminal];
+
+/// Run `command` in the guest as `start` says, and return its exit code and its output, with `\n` for every line end.
+async fn run_in_guest(sock: &Path, vm_id_hex: &str, start: Start, command: VmCommand) -> (i32, String) {
+    let tty = match start {
+        Start::Exec => {
+            let VmCommand { argv, cwd, env, exec_id, process, root, pid_namespace } = command;
+            let request = DaemonControlReq::VmExec {
+                vm_id_hex: vm_id_hex.to_string(),
+                argv,
+                cwd,
+                env,
+                stdin: Vec::new(),
+                exec_id,
+                process,
+                root,
+                pid_namespace: pid_namespace.then_some(true),
+            };
+            return match send_daemon_request(sock, &request).await.unwrap() {
+                DaemonControlResp::GuestExec { exit_code, stdout, .. } => {
+                    (exit_code, String::from_utf8_lossy(&stdout).into_owned())
+                }
+                other => panic!("unexpected exec resp: {other:?}"),
+            };
+        }
+        Start::ShellOnPipes => false,
+        Start::ShellOnTerminal => true,
+    };
+    let terminal = VmTerminal { tty: Some(tty), rows: tty.then_some(24), cols: tty.then_some(80) };
+    let stream = open_daemon_vm_shell(sock, vm_id_hex, command, terminal)
+        .await
+        .expect("open_daemon_vm_shell");
+    let (mut reader, mut writer) = stream.into_split();
+    write_cbor_frame(&mut writer, &ShellFrame::Eof).await.unwrap();
+    let mut output = Vec::new();
+    let code = loop {
+        match read_cbor_frame::<_, ShellFrame>(&mut reader).await.unwrap() {
+            ShellFrame::Stdout(data) => output.extend_from_slice(&data),
+            ShellFrame::Exit(code) => break code,
+            ShellFrame::Stderr(_) | ShellFrame::Stdin(_) | ShellFrame::Eof | ShellFrame::Resize { .. } => {}
+        }
+    };
+    (code, String::from_utf8_lossy(&output).replace("\r\n", "\n"))
+}
+
+/// Run in a directory that holds `marker`, with the busybox of the guest and no other program. Writes what its surroundings are, and starts a child that leaves the session of the command; `$0` is the number of seconds that the child sleeps, which names it.
+const SURROUNDINGS_SCRIPT: &str = r#"
+/bin/busybox cat marker
+echo "pid $$"
+if [ -d /workspace ]; then echo outside-visible; else echo outside-hidden; fi
+/bin/busybox setsid /bin/busybox sh -c ': > ready; exec /bin/busybox sleep "$0"' "$0" < /dev/null > /dev/null 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e ready ] && break
+    /bin/busybox sleep 1
+done
+[ -e ready ] || { echo "the child never ran"; exit 3; }
+"#;
+
+/// The directory in the guest that is made the root of a command, with the busybox of the guest as its only program.
+const IMAGE: &str = "/tmp/image";
 
 #[test]
 fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
@@ -218,6 +287,7 @@ fn phase1_guest_agent_stream_ping_exec_shell_dial_shutdown() {
     t.join().unwrap().unwrap();
 }
 
+/// Boots a microVM and runs commands in it. It needs a host with KVM or Virtualization.framework, a guest kernel with `CONFIG_PID_NS` and a `busybox` with the `setsid` applet in the initrd, which `FABRIC_LIVE_PHASE1_KERNEL` and `FABRIC_LIVE_PHASE1_INITRD` name.
 #[tokio::test]
 #[ignore = "requires FABRIC_LIVE_PHASE1_KERNEL and FABRIC_LIVE_PHASE1_INITRD"]
 async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
@@ -443,6 +513,64 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     assert_eq!(shell_code, 0, "shell_out={shell_s}");
     assert!(shell_s.contains("shell-1") && shell_s.contains("hello-from-host"));
     println!("PHASE1 SHELL OK: {}", shell_s.trim().replace('\n', " | "));
+
+    // 5b. A root and a PID namespace of their own, for every way that the daemon starts a command, and without them as the control.
+    let image_setup = format!(
+        "mkdir -p {IMAGE}/bin {IMAGE}/work && cp /bin/busybox {IMAGE}/bin/busybox && echo inside > {IMAGE}/work/marker && rm -f {IMAGE}/work/ready"
+    );
+    let (code, output) = run_in_guest(
+        &sock,
+        &vm_id_hex,
+        Start::Exec,
+        VmCommand { argv: vec!["/bin/sh".into(), "-c".into(), image_setup], ..Default::default() },
+    )
+    .await;
+    assert_eq!(code, 0, "{output}");
+    let mut seconds = 3_000_200_u32;
+    for start in EVERY_START {
+        for (root, own_pids) in [(false, false), (true, false), (false, true), (true, true)] {
+            seconds += 1;
+            let label = format!("{start:?} with root {root} and own PIDs {own_pids}");
+            let command = VmCommand {
+                argv: vec![
+                    "/bin/busybox".into(),
+                    "sh".into(),
+                    "-c".into(),
+                    SURROUNDINGS_SCRIPT.into(),
+                    seconds.to_string(),
+                ],
+                cwd: Some(if root { "/work".into() } else { format!("{IMAGE}/work") }),
+                root: root.then(|| IMAGE.to_string()),
+                pid_namespace: own_pids,
+                ..Default::default()
+            };
+            let (code, output) = run_in_guest(&sock, &vm_id_hex, start, command).await;
+            assert_eq!(code, 0, "{label} (the guest busybox needs the setsid applet): {output}");
+            let lines: Vec<&str> = output.lines().collect();
+            let [marker, pid, outside] = lines[..] else { panic!("{label}: {output}") };
+            assert_eq!(marker, "inside", "{label}");
+            assert_eq!(pid == "pid 1", own_pids, "{label}: {pid}");
+            assert_eq!(outside, if root { "outside-hidden" } else { "outside-visible" }, "{label}");
+
+            // The child left the session of the command, so only the end of a PID namespace takes it along.
+            // The brackets keep the pattern from matching the command that looks for it.
+            let digits = seconds.to_string();
+            let pattern = format!("[{}]{}", &digits[..1], &digits[1..]);
+            let after = format!(
+                "n=$(/bin/busybox ps | /bin/busybox grep -c '{pattern}'); echo \"$n\"; for p in $(/bin/busybox ps | /bin/busybox grep '{pattern}' | /bin/busybox awk '{{print $1}}'); do kill \"$p\"; done; rm -f {IMAGE}/work/ready"
+            );
+            let (code, left) = run_in_guest(
+                &sock,
+                &vm_id_hex,
+                Start::Exec,
+                VmCommand { argv: vec!["/bin/sh".into(), "-c".into(), after], ..Default::default() },
+            )
+            .await;
+            assert_eq!(code, 0, "{label}: {left}");
+            assert_eq!(left.trim(), if own_pids { "0" } else { "1" }, "{label}: children left");
+        }
+    }
+    println!("PHASE1 ROOT AND PID NAMESPACE OK");
 
     // 6. Clean stop.
     assert_eq!(
