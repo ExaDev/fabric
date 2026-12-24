@@ -22,6 +22,7 @@ use fabric_schema::runtime::{
 use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
+    RuntimeInstanceStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -414,6 +415,14 @@ impl VmmDriver for LocalSandboxVmmDriver {
     }
 }
 
+/// VM behind one claimed session, with the size last granted to it.
+#[derive(Debug, Clone, Copy)]
+struct KvmSlotState {
+    vm_id: [u8; 16],
+    vcpus: u32,
+    memory_bytes: u64,
+}
+
 /// Tier B `core.kvm` `ExecutionRuntime` composing `VmmDriver` internally without leaking it to Tier A.
 #[derive(Debug)]
 pub struct CoreKvmRuntime<D: VmmDriver> {
@@ -421,7 +430,7 @@ pub struct CoreKvmRuntime<D: VmmDriver> {
     host_id: HostId,
     fabric_id: fabric_schema::identity::FabricId,
     caps: RuntimeCapabilities,
-    sessions: Mutex<BTreeMap<[u8; 16], [u8; 16]>>,
+    sessions: Mutex<BTreeMap<[u8; 16], KvmSlotState>>,
 }
 
 impl<D: VmmDriver> CoreKvmRuntime<D> {
@@ -499,15 +508,21 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
                 spec.runtime_id.as_str()
             )));
         }
-        let vm_id = self
-            .driver
-            .claim_warm_vm(spec.vcpus.max(1), spec.memory_bytes.max(16 * 1024 * 1024))
-            .await?;
+        let vcpus = spec.vcpus.max(1);
+        let memory_bytes = spec.memory_bytes.max(16 * 1024 * 1024);
+        let vm_id = self.driver.claim_warm_vm(vcpus, memory_bytes).await?;
         self.driver
             .attach_vm_payload(vm_id, &spec.artifact_root)
             .await?;
         let wg_vip: Ipv6Addr = derive_wg_vip(self.fabric_id, &spec.entity_id);
-        self.sessions.lock().await.insert(spec.session_id, vm_id);
+        self.sessions.lock().await.insert(
+            spec.session_id,
+            KvmSlotState {
+                vm_id,
+                vcpus,
+                memory_bytes,
+            },
+        );
         Ok(RuntimeHandle {
             session_id: spec.session_id,
             runtime_id: spec.runtime_id,
@@ -517,19 +532,33 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
     }
 
     async fn resize(&self, handle: &RuntimeHandle, vcpus: u32, memory_bytes: u64) -> FabricResult<()> {
-        let vm_id = *self
-            .sessions
-            .lock()
-            .await
-            .get(&handle.session_id)
+        let vcpus = vcpus.max(1);
+        // The lock is held across both driver calls, so a concurrent resize cannot leave the recorded size different from the VM's.
+        let mut sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get_mut(&handle.session_id)
             .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))?;
-        self.driver.set_vcpu_acpi_psci(vm_id, vcpus).await?;
-        self.driver.resize_virtio_mem(vm_id, memory_bytes).await?;
+        self.driver.set_vcpu_acpi_psci(slot.vm_id, vcpus).await?;
+        slot.vcpus = vcpus;
+        self.driver.resize_virtio_mem(slot.vm_id, memory_bytes).await?;
+        slot.memory_bytes = memory_bytes;
         Ok(())
     }
 
+    async fn instance_status(&self, handle: &RuntimeHandle) -> FabricResult<RuntimeInstanceStatus> {
+        let sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get(&handle.session_id)
+            .ok_or_else(|| FabricError::NotFound("core.kvm session not claimed".into()))?;
+        Ok(RuntimeInstanceStatus {
+            session_id: handle.session_id,
+            active_vcpus: slot.vcpus,
+            memory_bytes: slot.memory_bytes,
+        })
+    }
+
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
-        let vm_id = *self
+        let KvmSlotState { vm_id, .. } = *self
             .sessions
             .lock()
             .await
@@ -544,7 +573,7 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
     }
 
     async fn quiesce(&self, handle: &RuntimeHandle) -> FabricResult<()> {
-        let vm_id = self
+        let KvmSlotState { vm_id, .. } = self
             .sessions
             .lock()
             .await

@@ -19,6 +19,7 @@ use fabric_schema::runtime::{
 };
 use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
+    RuntimeInstanceStatus,
 };
 use tokio::sync::Mutex;
 
@@ -144,6 +145,18 @@ impl ExecutionRuntime for CoreVzRuntime {
         Ok(())
     }
 
+    async fn instance_status(&self, handle: &RuntimeHandle) -> FabricResult<RuntimeInstanceStatus> {
+        let sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get(&handle.session_id)
+            .ok_or_else(|| FabricError::NotFound("core.vz session not claimed".into()))?;
+        Ok(RuntimeInstanceStatus {
+            session_id: handle.session_id,
+            active_vcpus: slot.vcpus,
+            memory_bytes: slot.memory_bytes,
+        })
+    }
+
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
         if self.caps.checkpoint_abi() == CheckpointAbi::None {
             return Err(FabricError::Unsupported(
@@ -251,6 +264,18 @@ impl ExecutionRuntime for CoreHvfRuntime {
         slot.vcpus = vcpus.max(1);
         slot.memory_bytes = memory_bytes.max(16 * 1024 * 1024);
         Ok(())
+    }
+
+    async fn instance_status(&self, handle: &RuntimeHandle) -> FabricResult<RuntimeInstanceStatus> {
+        let sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get(&handle.session_id)
+            .ok_or_else(|| FabricError::NotFound("core.hvf session not claimed".into()))?;
+        Ok(RuntimeInstanceStatus {
+            session_id: handle.session_id,
+            active_vcpus: slot.vcpus,
+            memory_bytes: slot.memory_bytes,
+        })
     }
 
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
