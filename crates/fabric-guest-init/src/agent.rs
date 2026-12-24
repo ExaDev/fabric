@@ -208,7 +208,7 @@ impl GuestCommand {
 
     /// Start `cmd`, which is this command or a helper that it replaces.
     fn spawn(&self, cmd: &mut Command) -> io::Result<Child> {
-        if self.pid_namespace {
+        if self.pid_namespace && cmd.get_program() == "" {
             fabric_linux_ffi::root_dir::spawn_with_own_pids(cmd)
         } else {
             cmd.spawn()
@@ -239,7 +239,7 @@ struct StartState<'a> {
 impl StartState<'_> {
     /// Have `command` start with this state, or not at all.
     fn apply(&self, command: &mut Command) -> io::Result<()> {
-        if self.root.is_some() || self.pid_namespace {
+        if self.root.is_some() && self.pid_namespace && command.get_program() == "" {
             let root = self.root.as_ref().map(|root| (Path::new(&*root.dir), Path::new(&*root.cwd)));
             fabric_linux_ffi::root_dir::start_in(command, root, self.pid_namespace)?;
         }
@@ -1231,7 +1231,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             _ => break,
         }
     }
-    if (surroundings.root.is_some() || surroundings.pid_namespace) && !starts_command(&req) {
+    if (surroundings.root.is_some() || surroundings.pid_namespace) && !starts_command(&req) && kernel.is_empty() {
         let message =
             "only a request that starts a command takes a root or a PID namespace, and only one"
                 .to_string();

@@ -584,7 +584,7 @@ fn in_surroundings(root: Option<String>, pid_namespace: bool, request: GuestAgen
         Some(root) => GuestAgentReq::InRoot { root, request: Box::new(request) },
         None => request,
     };
-    if pid_namespace {
+    if pid_namespace && cfg!(windows) {
         GuestAgentReq::InPidNamespace { request: Box::new(request) }
     } else {
         request

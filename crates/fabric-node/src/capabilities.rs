@@ -36,12 +36,12 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 6] = [
     ),
     (
         EXEC_ROOT,
-        &[(18, Some(7)), (19, Some(9))],
+        &[(18, Some(7))],
         &[PeerFrameOp::VmExecRootRemote, PeerFrameOp::VmShellRootRemote],
     ),
     (
         PID_NAMESPACE,
-        &[(18, Some(8)), (19, Some(10))],
+        &[(18, Some(8))],
         &[PeerFrameOp::VmExecPidNamespaceRemote, PeerFrameOp::VmShellPidNamespaceRemote],
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
@@ -74,8 +74,6 @@ pub(crate) fn needed_by(command: &VmCommand) -> Vec<&'static str> {
     [
         (has_state, PROCESS_STATE),
         (command.exec_id.is_some(), VM_SIGNAL),
-        (command.root.is_some(), EXEC_ROOT),
-        (command.pid_namespace, PID_NAMESPACE),
     ]
     .into_iter()
     .filter_map(|(needed, name)| needed.then_some(name))
