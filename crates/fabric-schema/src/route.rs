@@ -101,7 +101,7 @@ pub struct ListenerRecord {
     #[n(5)]
     pub seq: u64,
     /// The socket was bound with `SO_REUSEPORT`.
-    #[n(6)]
+    #[n(9)]
     pub so_reuseport: bool,
     #[n(7)]
     pub loopback_scope: LoopbackScope,
@@ -139,7 +139,6 @@ impl ListenerRecord {
                 record.seq,
                 !record.is_live(),
                 record.host_id,
-                record.so_reuseport,
                 record.loopback_scope,
                 record.listen_refcount,
             )
