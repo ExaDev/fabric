@@ -9579,6 +9579,18 @@ pub(crate) mod tests {
         PeerFrameOp::VmShellPidNamespaceRemote,
     ];
 
+    /// The place in [`PEER_EXEC_OPS`] or [`PEER_SHELL_OPS`] of the oldest operation that has the field `name` of a command. The environment of an exec is as old as the first operation, while a shell got it with the process state.
+    #[cfg(unix)]
+    fn first_op_with(name: &str, shell: bool) -> usize {
+        match name {
+            "env" => usize::from(shell),
+            "exec_id" | "process" => 1,
+            "root" => 2,
+            "pid_namespace" => 3,
+            other => panic!("{other} is not a field of a command"),
+        }
+    }
+
     /// What a peer saw of one request to start a command.
     #[cfg(unix)]
     #[derive(Debug, PartialEq, Eq)]
@@ -9604,33 +9616,35 @@ pub(crate) mod tests {
                 let raw = read_framed_bytes(&mut stream).await.unwrap();
                 let request: PeerFrameEnvelope = minicbor::decode(&raw).unwrap();
                 let op = request.op;
-                // The fields that the request sets, with the place of the oldest operation that has each.
-                let (op_age, set) = if let Some(op_age) = PEER_EXEC_OPS.iter().position(|o| *o == op) {
+                // The fields that the request sets.
+                let (op_age, set, shell) = if let Some(op_age) = PEER_EXEC_OPS.iter().position(|o| *o == op) {
                     let req: RemoteVmExecReq = minicbor::decode(&request.payload).unwrap();
                     let set = [
-                        (req.exec_id.is_some(), "exec_id", 1),
-                        (req.process.is_some(), "process", 1),
-                        (req.root.is_some(), "root", 2),
-                        (req.pid_namespace == Some(true), "pid_namespace", 3),
+                        (req.exec_id.is_some(), "exec_id"),
+                        (req.process.is_some(), "process"),
+                        (req.root.is_some(), "root"),
+                        (req.pid_namespace == Some(true), "pid_namespace"),
                     ];
-                    (op_age, set.to_vec())
+                    (op_age, set.to_vec(), false)
                 } else if let Some(op_age) = PEER_SHELL_OPS.iter().position(|o| *o == op) {
                     let req: RemoteVmShellReq = minicbor::decode(&request.payload).unwrap();
                     let set = [
-                        (req.env.is_some(), "env", 1),
-                        (req.exec_id.is_some(), "exec_id", 1),
-                        (req.process.is_some(), "process", 1),
-                        (req.root.is_some(), "root", 2),
-                        (req.pid_namespace == Some(true), "pid_namespace", 3),
+                        (req.env.is_some(), "env"),
+                        (req.exec_id.is_some(), "exec_id"),
+                        (req.process.is_some(), "process"),
+                        (req.root.is_some(), "root"),
+                        (req.pid_namespace == Some(true), "pid_namespace"),
                     ];
-                    (op_age, set.to_vec())
+                    (op_age, set.to_vec(), true)
                 } else {
                     panic!("{op:?} does not start a command");
                 };
                 let ran = op_age <= age;
                 let dropped = set
                     .into_iter()
-                    .filter_map(|(is_set, name, first)| (ran && is_set && first > age).then_some(name))
+                    .filter_map(|(is_set, name)| {
+                        (ran && is_set && first_op_with(name, shell) > age).then_some(name)
+                    })
                     .collect();
                 seen.send(PeerSaw { op, ran, dropped }).unwrap();
                 let (reply, payload) = match (ran, PEER_EXEC_OPS.contains(&op)) {
@@ -9646,7 +9660,7 @@ pub(crate) mod tests {
         (addr, requests)
     }
 
-    /// A microVM that belongs to another node, which that node's daemon is older than some of what a command can ask for. A command goes to it in the oldest operation that carries all of it: a plain one still reaches the oldest peer, and one with a field that the peer does not know is refused, never run without it.
+    /// For a microVM that belongs to another node, a command goes to its daemon in the oldest operation that carries all of it. A plain command still reaches the oldest daemon, and one that has a field the daemon does not know is refused, never run without it. Every set of fields of a command is sent to a peer of each age, as an exec and as a shell.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_for_a_vm_of_another_node_asks_for_nothing_that_its_daemon_would_skip() {
@@ -9655,22 +9669,29 @@ pub(crate) mod tests {
         let sock = tmp.path().join("a.sock");
         let terminal = VmTerminal { tty: Some(false), ..Default::default() };
 
-        let id = GuestExecId([7; 16]);
-        let process = ProcessAttributes { uid: 1000, ..Default::default() };
-        let env = vec![("A".to_string(), "1".to_string())];
-        let plain = VmCommand { argv: vec!["id".into()], cwd: Some("/tmp".into()), ..Default::default() };
-        let rooted = VmCommand { root: Some("/srv/image".into()), ..plain.clone() };
-        // The place of the oldest operation that carries what the command has, for a shell and for an exec. Only a shell carries the environment in a request that is newer than its first form.
-        let commands = [
-            (plain.clone(), 0, 0),
-            (VmCommand { env: env.clone(), ..plain.clone() }, 1, 0),
-            (VmCommand { exec_id: Some(id), ..plain.clone() }, 1, 1),
-            (VmCommand { process: Some(process.clone()), ..plain.clone() }, 1, 1),
-            (rooted.clone(), 2, 2),
-            (VmCommand { pid_namespace: true, ..plain.clone() }, 3, 3),
-            (VmCommand { pid_namespace: true, ..rooted.clone() }, 3, 3),
-            (VmCommand { env, exec_id: Some(id), process: Some(process), pid_namespace: true, ..rooted }, 3, 3),
-        ];
+        let fields = ["env", "exec_id", "process", "root", "pid_namespace"];
+        let commands: Vec<(Vec<&str>, VmCommand)> = (0..1_u32 << fields.len())
+            .map(|set| {
+                let is_set = |bit: &usize| (set >> bit) & 1 == 1;
+                let names: Vec<&str> = fields
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(bit, _)| is_set(bit))
+                    .map(|(_, name)| name)
+                    .collect();
+                let has = |name: &str| names.contains(&name);
+                let command = VmCommand {
+                    argv: vec!["id".into()],
+                    cwd: Some("/tmp".into()),
+                    env: if has("env") { vec![("A".into(), "1".into())] } else { Vec::new() },
+                    exec_id: has("exec_id").then_some(GuestExecId([7; 16])),
+                    process: has("process").then(|| ProcessAttributes { uid: 1000, ..Default::default() }),
+                    root: has("root").then(|| "/srv/image".to_string()),
+                    pid_namespace: has("pid_namespace"),
+                };
+                (names, command)
+            })
+            .collect();
 
         let mut wrong = Vec::new();
         for age in 0..PEER_EXEC_OPS.len() {
@@ -9681,13 +9702,12 @@ pub(crate) mod tests {
                 vm_id_hex.clone(),
                 RemoteVmRoute { owner_node: owner.identity.node_name.clone(), connect_addr, info },
             );
-            for (command, shell_needs, exec_needs) in &commands {
-                for (needs, ops, kind) in [
-                    (*exec_needs, PEER_EXEC_OPS, "exec"),
-                    (*shell_needs, PEER_SHELL_OPS, "shell"),
-                ] {
-                    let label = format!("{kind} of {command:?} for a peer of age {age}");
-                    let started = if kind == "shell" {
+            for (names, command) in &commands {
+                for (ops, kind) in [(PEER_EXEC_OPS, "exec"), (PEER_SHELL_OPS, "shell")] {
+                    let shell = kind == "shell";
+                    let needs = names.iter().map(|name| first_op_with(name, shell)).max().unwrap_or(0);
+                    let label = format!("{kind} with {names:?} for a peer of age {age}");
+                    let started = if shell {
                         open_daemon_vm_shell(&sock, &vm_id_hex, command.clone(), terminal)
                             .await
                             .map(drop)
