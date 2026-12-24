@@ -93,6 +93,31 @@ fn an_update_of_another_version_is_refused() {
     assert!(minicbor::decode::<ListenerUpdate>(&unversioned).is_err());
 }
 
+/// A field that somebody adds without a new version must not get lost on the way.
+#[test]
+fn a_field_that_version_1_does_not_have_is_refused() {
+    let in_records = minicbor::decode::<ListenerUpdate>(&encoded_by_hand(1, true));
+    assert!(in_records.is_err(), "{in_records:?}");
+
+    let known = encoded_by_hand(1, false);
+    let mut in_update = known.clone();
+    assert_eq!(in_update[0], 0xa3, "a map of three fields");
+    in_update[0] = 0xa4;
+    in_update.extend([0x04, 0xf5]);
+    let refused = minicbor::decode::<ListenerUpdate>(&in_update);
+    assert!(refused.is_err(), "{refused:?}");
+
+    // The AF_UNIX endpoint ends in its name and `abstract_ns`; a third element follows.
+    let name = b"\x68app.sock\xf5";
+    let at = known.windows(name.len()).position(|part| part == name).expect("name");
+    assert_eq!(known[at - 1], 0x82, "an array of two elements");
+    let mut in_endpoint = known;
+    in_endpoint[at - 1] = 0x83;
+    in_endpoint.insert(at + name.len(), 0xf5);
+    let refused = minicbor::decode::<ListenerUpdate>(&in_endpoint);
+    assert!(refused.is_err(), "{refused:?}");
+}
+
 #[test]
 fn the_serde_form_refuses_another_version_and_unknown_fields() {
     let json = serde_json::to_value(update()).expect("encode");
