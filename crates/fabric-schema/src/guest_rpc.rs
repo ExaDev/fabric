@@ -169,6 +169,12 @@ pub enum GuestAgentReq {
         #[n(1)]
         request: Box<GuestAgentReq>,
     },
+    /// Start the command of `request` as the first process of a PID namespace, with a `/proc` that shows only that, so that the end of the command kills everything it started. `request` is as for `InRoot`, or that itself. An agent that does not know this refuses it.
+    #[n(15)]
+    InPidNamespace {
+        #[n(0)]
+        request: Box<GuestAgentReq>,
+    },
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.

@@ -325,7 +325,7 @@ fn borrow_drain_plan_is_a_key_map_that_new_fields_extend() {
     assert_eq!(decoded, plan);
 }
 
-/// A guest agent from before `InRoot`, as far as this request goes.
+/// A guest agent from before `InRoot` and `InPidNamespace`, as far as this request goes.
 #[derive(Debug, Decode)]
 enum OlderAgentReq {
     #[n(10)]
@@ -337,7 +337,7 @@ enum OlderAgentReq {
 
 /// It would skip a field and run the command in its own root.
 #[test]
-fn an_older_guest_agent_refuses_a_command_with_a_root() {
+fn an_older_guest_agent_refuses_a_command_with_surroundings() {
     let command = GuestAgentReq::ExecProcess {
         argv: vec!["id".into()],
         cwd: None,
@@ -355,4 +355,9 @@ fn an_older_guest_agent_refuses_a_command_with_a_root() {
     let [mut expected, root] = [vec![0x82, 14, 0x82], tstr("/srv/image")];
     expected.extend([root, known].concat());
     assert_eq!(cbor(&rooted), expected);
+
+    let contained = GuestAgentReq::InPidNamespace { request: Box::new(rooted) };
+    let refused = minicbor::decode::<OlderAgentReq>(&cbor(&contained)).unwrap_err();
+    assert!(refused.is_unknown_variant(), "{refused}");
+    assert_eq!(cbor(&contained), [vec![0x82, 15, 0x81], expected].concat());
 }

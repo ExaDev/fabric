@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -145,6 +145,8 @@ struct GuestCommand {
     isolated_at_epoch: Option<u64>,
     /// Directory of the guest that is the root of the command; `None` for that of the guest agent.
     root: Option<String>,
+    /// Start the command as the first process of a PID namespace.
+    pid_namespace: bool,
 }
 
 impl GuestCommand {
@@ -199,7 +201,17 @@ impl GuestCommand {
                 dir: dir.into(),
                 cwd: self.cwd.as_deref().unwrap_or("/").into(),
             }),
+            pid_namespace: self.pid_namespace,
             process: self.process.as_ref().map(Cow::Borrowed),
+        }
+    }
+
+    /// Start `cmd`, which is this command or a helper that it replaces.
+    fn spawn(&self, cmd: &mut Command) -> io::Result<Child> {
+        if self.pid_namespace {
+            fabric_linux_ffi::root_dir::spawn_with_own_pids(cmd)
+        } else {
+            cmd.spawn()
         }
     }
 
@@ -220,14 +232,16 @@ struct CommandRoot<'a> {
 #[derive(Debug, Serialize, Deserialize)]
 struct StartState<'a> {
     root: Option<CommandRoot<'a>>,
+    pid_namespace: bool,
     process: Option<Cow<'a, ProcessAttributes>>,
 }
 
 impl StartState<'_> {
     /// Have `command` start with this state, or not at all.
     fn apply(&self, command: &mut Command) -> io::Result<()> {
-        if let Some(CommandRoot { dir, cwd }) = &self.root {
-            fabric_linux_ffi::root_dir::start_in(command, Path::new(&**dir), Path::new(&**cwd))?;
+        if self.root.is_some() || self.pid_namespace {
+            let root = self.root.as_ref().map(|root| (Path::new(&*root.dir), Path::new(&*root.cwd)));
+            fabric_linux_ffi::root_dir::start_in(command, root, self.pid_namespace)?;
         }
         if let Some(process) = &self.process {
             fabric_linux_ffi::process_state::start_with(command, process)?;
@@ -319,7 +333,7 @@ fn execute_oneshot(
         .stderr(Stdio::piped());
     lead_own_group(&mut cmd, command);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match command.spawn(&mut cmd) {
         Ok(c) => {
             slot.started(&c);
             place_pid_in_workload_cgroup(c.id());
@@ -591,7 +605,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
         .stderr(Stdio::null());
     command.set_environment(&mut cmd, Some(prog));
 
-    let mut child = match cmd.spawn() {
+    let mut child = match command.spawn(&mut cmd) {
         Ok(c) => {
             place_pid_in_workload_cgroup(c.id());
             c
@@ -742,7 +756,7 @@ fn serve_shell_session<S: DuplexStream>(
 
     let mut reader = stream.try_clone_stream()?;
     let writer = Arc::new(Mutex::new(stream));
-    let mut child = match cmd_sh.spawn() {
+    let mut child = match command.spawn(&mut cmd_sh) {
         Ok(c) => {
             slot.started(&c);
             place_pid_in_workload_cgroup(c.id());
@@ -1202,16 +1216,31 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
     kernel: &str,
     shutdown_tx: Option<Sender<()>>,
 ) -> io::Result<()> {
-    let (root, req) = match read_frame(&mut stream)? {
-        GuestAgentReq::InRoot { root, request } => (Some(root), *request),
-        req => (None, req),
-    };
-    if root.is_some() && !starts_command(&req) {
-        let message = "only a request that starts a command takes a root, and only one".to_string();
+    let mut surroundings = GuestCommand::default();
+    let mut req: GuestAgentReq = read_frame(&mut stream)?;
+    loop {
+        match req {
+            GuestAgentReq::InRoot { root, request } if surroundings.root.is_none() => {
+                surroundings.root = Some(root);
+                req = *request;
+            }
+            GuestAgentReq::InPidNamespace { request } if !surroundings.pid_namespace => {
+                surroundings.pid_namespace = true;
+                req = *request;
+            }
+            _ => break,
+        }
+    }
+    if (surroundings.root.is_some() || surroundings.pid_namespace) && !starts_command(&req) {
+        let message =
+            "only a request that starts a command takes a root or a PID namespace, and only one"
+                .to_string();
         return write_frame(&mut stream, &GuestAgentResp::Error { message });
     }
     match req {
-        GuestAgentReq::InRoot { .. } => unreachable!("its request is taken out above"),
+        GuestAgentReq::InRoot { .. } | GuestAgentReq::InPidNamespace { .. } => {
+            unreachable!("their requests are taken out above")
+        }
         GuestAgentReq::Ping => {
             write_frame(
                 &mut stream,
@@ -1230,7 +1259,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             env,
             stdin,
         } => {
-            let command = GuestCommand { argv, cwd, env, root, ..Default::default() };
+            let command = GuestCommand { argv, cwd, env, ..surroundings };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecProcess {
@@ -1241,7 +1270,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             exec_id,
             process,
         } => {
-            let command = GuestCommand { argv, cwd, env, exec_id, process, root, ..Default::default() };
+            let command = GuestCommand { argv, cwd, env, exec_id, process, ..surroundings };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecIsolated {
@@ -1252,7 +1281,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             rootfs_epoch,
         } => {
             let isolated_at_epoch = Some(rootfs_epoch);
-            let command = GuestCommand { argv, cwd, env, isolated_at_epoch, root, ..Default::default() };
+            let command = GuestCommand { argv, cwd, env, isolated_at_epoch, ..surroundings };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecIsolatedProcess {
@@ -1265,7 +1294,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             process,
         } => {
             let isolated_at_epoch = Some(rootfs_epoch);
-            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated_at_epoch, root };
+            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated_at_epoch, ..surroundings };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ShellStart {
@@ -1275,7 +1304,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             rows,
             cols,
         } => {
-            let command = GuestCommand { argv, cwd, root, ..Default::default() };
+            let command = GuestCommand { argv, cwd, ..surroundings };
             serve_shell_session(stream, &command, workspace_mounted, tty, rows, cols)?;
         }
         GuestAgentReq::ShellStartProcess {
@@ -1288,7 +1317,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             exec_id,
             process,
         } => {
-            let command = GuestCommand { argv, cwd, env, exec_id, process, root, ..Default::default() };
+            let command = GuestCommand { argv, cwd, env, exec_id, process, ..surroundings };
             serve_shell_session(stream, &command, workspace_mounted, tty, rows, cols)?;
         }
         GuestAgentReq::Signal {

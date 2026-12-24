@@ -358,6 +358,9 @@ pub enum DaemonControlReq {
         /// Absolute path of the directory in the guest that is the root of the command, in which its working directory and program are looked up; the guest's own root when absent. A daemon that does not report the capability `exec_root` skips this field.
         #[n(7)]
         root: Option<String>,
+        /// Start the command as the first process of a PID namespace, with a `/proc` that shows only that, so that the end of the command kills everything it started. The kernel protects such a process from signals it does not handle, except `SIGKILL` and `SIGSTOP`. A daemon that does not report the capability `pid_namespace` skips this field.
+        #[n(8)]
+        pid_namespace: Option<bool>,
     },
     /// Upgrade control socket to a bidirectional `ShellFrame` stream against the guest `AF_VSOCK`.
     #[n(19)]
@@ -385,6 +388,9 @@ pub enum DaemonControlReq {
         /// Absolute path of the directory in the guest that is the root of the command, in which its working directory and program are looked up; the guest's own root when absent. A daemon that does not report the capability `exec_root` skips this field.
         #[n(9)]
         root: Option<String>,
+        /// Start the command as the first process of a PID namespace, with a `/proc` that shows only that, so that the end of the command kills everything it started. The kernel protects such a process from signals it does not handle, except `SIGKILL` and `SIGSTOP`. A daemon that does not report the capability `pid_namespace` skips this field.
+        #[n(10)]
+        pid_namespace: Option<bool>,
     },
     /// Ping the guest `AF_VSOCK` agent inside a running interactive microVM.
     #[n(20)]
@@ -568,13 +574,20 @@ pub struct VmCommand {
     pub process: Option<ProcessAttributes>,
     /// Absolute path of the directory in the guest that is the root of the command; the guest's own root when absent.
     pub root: Option<String>,
+    /// Start the command as the first process of a PID namespace, whose end kills everything it started.
+    pub pid_namespace: bool,
 }
 
-/// `request` as it goes to the guest agent for a command with the root `root`.
-fn in_root(root: Option<String>, request: GuestAgentReq) -> GuestAgentReq {
-    match root {
+/// `request` as it goes to the guest agent for a command with the root `root`, in a PID namespace of its own if `pid_namespace` is set.
+fn in_surroundings(root: Option<String>, pid_namespace: bool, request: GuestAgentReq) -> GuestAgentReq {
+    let request = match root {
         Some(root) => GuestAgentReq::InRoot { root, request: Box::new(request) },
         None => request,
+    };
+    if pid_namespace {
+        GuestAgentReq::InPidNamespace { request: Box::new(request) }
+    } else {
+        request
     }
 }
 
@@ -589,7 +602,7 @@ pub struct VmTerminal {
 impl VmCommand {
     /// Whether the command has something that a guest agent or peer older than these fields would skip, running it as root and out of reach of signals. Such a command goes in a request they refuse instead.
     pub(crate) const fn needs_process_support(&self) -> bool {
-        self.exec_id.is_some() || self.process.is_some() || self.root.is_some()
+        self.exec_id.is_some() || self.process.is_some() || self.root.is_some() || self.pid_namespace
     }
 
     pub(crate) fn into_exec_request(mut self, stdin: Vec<u8>) -> GuestAgentReq {
@@ -612,7 +625,7 @@ impl VmCommand {
                 stdin,
             }
         };
-        in_root(root, request)
+        in_surroundings(root, self.pid_namespace, request)
     }
 
     /// The request that runs the command in a mount namespace of its own, on the root filesystem of `rootfs_epoch`.
@@ -639,7 +652,7 @@ impl VmCommand {
                 rootfs_epoch,
             }
         };
-        in_root(root, request)
+        in_surroundings(root, self.pid_namespace, request)
     }
 
     /// Whether a shell session of the command needs a request that older guest agents and peers refuse: `ShellStart` has no environment either.
@@ -673,7 +686,7 @@ impl VmCommand {
                 cols,
             }
         };
-        in_root(root, request)
+        in_surroundings(root, self.pid_namespace, request)
     }
 }
 
@@ -1036,6 +1049,12 @@ pub(crate) enum PeerFrameOp {
     /// `VmShellRemote` for a command with a root of its own.
     #[n(64)]
     VmShellRootRemote = 64,
+    /// `VmExecRootRemote` for a command in a PID namespace of its own.
+    #[n(65)]
+    VmExecPidNamespaceRemote = 65,
+    /// `VmShellRootRemote` for a command in a PID namespace of its own.
+    #[n(66)]
+    VmShellPidNamespaceRemote = 66,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1251,6 +1270,8 @@ struct RemoteVmExecReq {
     process: Option<ProcessAttributes>,
     #[n(7)]
     root: Option<String>,
+    #[n(8)]
+    pid_namespace: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1289,6 +1310,8 @@ struct RemoteVmShellReq {
     process: Option<ProcessAttributes>,
     #[n(9)]
     root: Option<String>,
+    #[n(10)]
+    pid_namespace: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2852,6 +2875,7 @@ impl FabricDaemon {
                     PeerFrameOp::VmShellRemote
                         | PeerFrameOp::VmShellProcessRemote
                         | PeerFrameOp::VmShellRootRemote
+                        | PeerFrameOp::VmShellPidNamespaceRemote
                 ) {
                     let _ = self.serve_remote_vm_shell_upgrade(stream, env).await;
                     return Ok(());
@@ -3106,7 +3130,8 @@ impl FabricDaemon {
             }
             op @ (PeerFrameOp::VmExecRemote
             | PeerFrameOp::VmExecProcessRemote
-            | PeerFrameOp::VmExecRootRemote) => {
+            | PeerFrameOp::VmExecRootRemote
+            | PeerFrameOp::VmExecPidNamespaceRemote) => {
                 let req: RemoteVmExecReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
                 let command = VmCommand {
@@ -3116,6 +3141,7 @@ impl FabricDaemon {
                     exec_id: req.exec_id,
                     process: req.process,
                     root: req.root,
+                    pid_namespace: req.pid_namespace == Some(true),
                 };
                 let res = self.vm_exec_local(&req.vm_id_hex, command, req.stdin).await?;
                 let bytes = minicbor::to_vec(&res)
@@ -3227,6 +3253,7 @@ impl FabricDaemon {
                 exec_id,
                 process,
                 root,
+                pid_namespace,
             } = req
             {
                 let command = VmCommand {
@@ -3236,6 +3263,7 @@ impl FabricDaemon {
                     exec_id,
                     process,
                     root,
+                    pid_namespace: pid_namespace == Some(true),
                 };
                 let _ = self
                     .serve_vm_shell_upgrade(stream, &vm_id_hex, command, VmTerminal { tty, rows, cols })
@@ -3541,6 +3569,7 @@ impl FabricDaemon {
                 exec_id,
                 process,
                 root,
+                pid_namespace,
             } => {
                 let command = VmCommand {
                     argv,
@@ -3549,6 +3578,7 @@ impl FabricDaemon {
                     exec_id,
                     process,
                     root,
+                    pid_namespace: pid_namespace == Some(true),
                 };
                 match self.vm_exec(&vm_id_hex, command, stdin).await {
                     Ok((exit_code, stdout, stderr)) => DaemonControlResp::GuestExec {
@@ -5220,7 +5250,9 @@ impl FabricDaemon {
         match self.resolve_vm_owner(vm_id_hex).await? {
             VmLocation::Local(id) => self.vm_exec_local(&id, command, stdin).await,
             VmLocation::Remote(route) => {
-                let op = if command.root.is_some() {
+                let op = if command.pid_namespace {
+                    PeerFrameOp::VmExecPidNamespaceRemote
+                } else if command.root.is_some() {
                     PeerFrameOp::VmExecRootRemote
                 } else if command.needs_process_support() {
                     PeerFrameOp::VmExecProcessRemote
@@ -5236,6 +5268,7 @@ impl FabricDaemon {
                     exec_id: command.exec_id,
                     process: command.process,
                     root: command.root,
+                    pid_namespace: command.pid_namespace.then_some(true),
                 })
                 .map_err(|e| FabricError::InvalidState(format!("encode {op:?}: {e}")))?;
                 let resp = self
@@ -6853,7 +6886,7 @@ impl FabricDaemon {
                 exec_id,
                 process,
             } => {
-                let command = VmCommand { argv, cwd, env, exec_id, process, root: None };
+                let command = VmCommand { argv, cwd, env, exec_id, process, ..Default::default() };
                 let resp = self
                     .serve_fleet_exec_binary(
                         vm_id_hex,
@@ -7342,6 +7375,7 @@ impl FabricDaemon {
             exec_id: req.exec_id,
             process: req.process,
             root: req.root,
+            pid_namespace: req.pid_namespace == Some(true),
         };
         let terminal = VmTerminal {
             tty: req.tty,
@@ -7436,7 +7470,9 @@ impl FabricDaemon {
                 };
                 let _ = peer_tcp.set_nodelay(true);
                 let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-                let op = if command.root.is_some() {
+                let op = if command.pid_namespace {
+                    PeerFrameOp::VmShellPidNamespaceRemote
+                } else if command.root.is_some() {
                     PeerFrameOp::VmShellRootRemote
                 } else if command.needs_process_shell() {
                     PeerFrameOp::VmShellProcessRemote
@@ -7454,6 +7490,7 @@ impl FabricDaemon {
                     exec_id: command.exec_id,
                     process: command.process,
                     root: command.root,
+                    pid_namespace: command.pid_namespace.then_some(true),
                 })
                 .map_err(|e| FabricError::InvalidState(format!("encode {op:?}: {e}")))?;
                 let env = sign_peer_frame(&self.identity, req_id, op, payload);
@@ -8047,7 +8084,7 @@ pub fn apply_block_deltas(
     Ok(())
 }
 
-/// Fail with `Unsupported` unless the daemon at `socket_path` understands everything `command` has. It would skip what it does not, and run the command as another user or in another root.
+/// Fail with `Unsupported` unless the daemon at `socket_path` understands everything `command` has. It would skip what it does not, and run the command as another user, in another root or among other processes.
 #[cfg(unix)]
 async fn check_understood(socket_path: &Path, command: &VmCommand) -> FabricResult<()> {
     let needed = crate::capabilities::needed_by(command);
@@ -8091,6 +8128,7 @@ pub async fn open_daemon_vm_shell(
         exec_id: command.exec_id,
         process: command.process,
         root: command.root,
+        pid_namespace: command.pid_namespace.then_some(true),
     };
     let bytes = minicbor::to_vec(&req)
         .map_err(|e| FabricError::InvalidState(format!("encode VmShell req: {e}")))?;
@@ -8628,6 +8666,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: None,
                     root: None,
+                    pid_namespace: None,
                 })
                 .unwrap(),
             ),
@@ -8642,6 +8681,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: Some(ProcessAttributes::default()),
                     root: None,
+                    pid_namespace: None,
                 })
                 .unwrap(),
             ),
@@ -8658,6 +8698,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: Some(ProcessAttributes::default()),
                     root: None,
+                    pid_namespace: None,
                 })
                 .unwrap(),
             ),
@@ -8672,6 +8713,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: None,
                     root: Some("/".into()),
+                    pid_namespace: Some(true),
                 })
                 .unwrap(),
             ),
@@ -8688,6 +8730,39 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: None,
                     root: Some("/".into()),
+                    pid_namespace: Some(true),
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::VmExecPidNamespaceRemote,
+                minicbor::to_vec(RemoteVmExecReq {
+                    vm_id_hex: "missing".into(),
+                    argv: vec!["/bin/echo".into(), "refused".into()],
+                    cwd: None,
+                    env: Vec::new(),
+                    stdin: Vec::new(),
+                    exec_id: None,
+                    process: None,
+                    root: Some("/".into()),
+                    pid_namespace: Some(true),
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::VmShellPidNamespaceRemote,
+                minicbor::to_vec(RemoteVmShellReq {
+                    vm_id_hex: "missing".into(),
+                    argv: vec!["/bin/sh".into()],
+                    cwd: None,
+                    tty: Some(false),
+                    rows: None,
+                    cols: None,
+                    env: None,
+                    exec_id: None,
+                    process: None,
+                    root: Some("/".into()),
+                    pid_namespace: Some(true),
                 })
                 .unwrap(),
             ),
@@ -8999,9 +9074,11 @@ pub(crate) mod tests {
             exec_id: Some(id),
             process: Some(process.clone()),
             root: Some("/r".into()),
+            pid_namespace: Some(true),
         };
         assert_eq!(wire_field(&exec, 5), (18, id_bytes.clone()));
         assert_eq!(wire_field(&exec, 7), (18, b"\x62/r".to_vec()));
+        assert_eq!(wire_field(&exec, 8), (18, vec![0xf5]));
         assert_eq!(wire_field(&exec, 6), (18, process_bytes.clone()));
 
         let shell = DaemonControlReq::VmShell {
@@ -9015,8 +9092,10 @@ pub(crate) mod tests {
             exec_id: Some(id),
             process: Some(process),
             root: Some("/r".into()),
+            pid_namespace: Some(true),
         };
         assert_eq!(wire_field(&shell, 9), (19, b"\x62/r".to_vec()));
+        assert_eq!(wire_field(&shell, 10), (19, vec![0xf5]));
         assert_eq!(wire_field(&shell, 6), (19, minicbor::to_vec(&env).unwrap()));
         assert_eq!(wire_field(&shell, 7), (19, id_bytes.clone()));
         assert_eq!(wire_field(&shell, 8), (19, process_bytes));
@@ -9043,7 +9122,7 @@ pub(crate) mod tests {
             .unwrap();
         let DaemonControlResp::Status(report) = answer else { panic!("{answer:?}") };
         let names = report.capabilities.clone().unwrap();
-        for name in ["process_state", "vm_signal", "exec_root"] {
+        for name in ["process_state", "vm_signal", "exec_root", "pid_namespace"] {
             assert!(names.iter().any(|known| known == name), "{name} is not in {names:?}");
         }
         assert_eq!(report.peers[0].capabilities.as_ref(), Some(&names), "peers are told as well");
@@ -9078,7 +9157,13 @@ pub(crate) mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let terminal = VmTerminal::default();
         let rooted = VmCommand { root: Some("/srv/image".into()), ..Default::default() };
-        for capabilities in [None, Some(vec!["process_state".to_string()])] {
+        let own_pids = VmCommand { pid_namespace: true, ..Default::default() };
+        let process_state = || Some(vec!["process_state".to_string()]);
+        for (capabilities, command, missing) in [
+            (None, &rooted, "exec_root"),
+            (process_state(), &rooted, "exec_root"),
+            (process_state(), &own_pids, "pid_namespace"),
+        ] {
             older.capabilities = capabilities;
             let answer = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -9089,9 +9174,9 @@ pub(crate) mod tests {
                 write_framed_bytes(&mut stream, &minicbor::to_vec(status).unwrap()).await.unwrap();
             };
             let (opened, ()) =
-                tokio::join!(open_daemon_vm_shell(&sock, "vm", rooted.clone(), terminal), answer);
+                tokio::join!(open_daemon_vm_shell(&sock, "vm", command.clone(), terminal), answer);
             assert!(
-                matches!(&opened, Err(FabricError::Unsupported(why)) if why.contains("exec_root")),
+                matches!(&opened, Err(FabricError::Unsupported(why)) if why.contains(missing)),
                 "{opened:?}"
             );
         }
@@ -9118,6 +9203,10 @@ pub(crate) mod tests {
                     let request: GuestAgentReq = minicbor::decode(&raw).unwrap();
                     let _ = seen.send(request.clone());
                     let request = match request {
+                        GuestAgentReq::InPidNamespace { request } => match *request {
+                            GuestAgentReq::InRoot { request, .. } => *request,
+                            request => request,
+                        },
                         GuestAgentReq::InRoot { request, .. } => match *request {
                             GuestAgentReq::ExecProcess { argv, .. }
                                 if argv.iter().any(|argument| argument == "hang up") =>
@@ -9267,6 +9356,7 @@ pub(crate) mod tests {
             ..with_env.clone()
         };
         let with_root = VmCommand { root: Some("/srv/image".into()), ..with_state.clone() };
+        let with_pids = VmCommand { pid_namespace: true, ..with_root.clone() };
         let in_root = |request| GuestAgentReq::InRoot {
             root: "/srv/image".into(),
             request: Box::new(request),
@@ -9275,8 +9365,8 @@ pub(crate) mod tests {
 
         for name in ["a", "b"] {
             let sock = tmp.path().join(format!("{name}.sock"));
-            for command in [&with_env, &with_state, &with_root] {
-                let VmCommand { argv, cwd, env, exec_id, process, root } = command.clone();
+            for command in [&with_env, &with_state, &with_root, &with_pids] {
+                let VmCommand { argv, cwd, env, exec_id, process, root, pid_namespace } = command.clone();
                 let ran = send_daemon_request(
                     &sock,
                     &DaemonControlReq::VmExec {
@@ -9288,6 +9378,7 @@ pub(crate) mod tests {
                         exec_id,
                         process,
                         root,
+                        pid_namespace: pid_namespace.then_some(true),
                     },
                 )
                 .await
@@ -9321,7 +9412,13 @@ pub(crate) mod tests {
                 process: Some(process.clone()),
             };
             assert_eq!(guest.recv().await.unwrap(), with_process, "through {name}");
-            assert_eq!(guest.recv().await.unwrap(), in_root(with_process), "through {name}");
+            let rooted = in_root(with_process);
+            assert_eq!(guest.recv().await.unwrap(), rooted, "through {name}");
+            assert_eq!(
+                guest.recv().await.unwrap(),
+                GuestAgentReq::InPidNamespace { request: Box::new(rooted) },
+                "through {name}"
+            );
 
             // A guest agent that does not know the root is not asked again without it.
             let refused = send_daemon_request(
@@ -9335,6 +9432,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: None,
                     root: Some("/srv/image".into()),
+                    pid_namespace: None,
                 },
             )
             .await
@@ -9344,7 +9442,7 @@ pub(crate) mod tests {
             assert!(matches!(asked, GuestAgentReq::InRoot { .. }), "through {name}: {asked:?}");
             assert!(guest.try_recv().is_err(), "through {name}: asked again");
 
-            for command in [&plain, &with_env, &with_state, &with_root] {
+            for command in [&plain, &with_env, &with_state, &with_root, &with_pids] {
                 open_daemon_vm_shell(&sock, &vm_id_hex, command.clone(), terminal)
                     .await
                     .unwrap();
@@ -9360,7 +9458,7 @@ pub(crate) mod tests {
                 },
                 "through {name}"
             );
-            for command in [&with_env, &with_state, &with_root] {
+            for command in [&with_env, &with_state, &with_root, &with_pids] {
                 let request = GuestAgentReq::ShellStartProcess {
                     argv: vec!["id".into()],
                     cwd: command.cwd.clone(),
@@ -9372,6 +9470,11 @@ pub(crate) mod tests {
                     process: command.process.clone(),
                 };
                 let request = if command.root.is_some() { in_root(request) } else { request };
+                let request = if command.pid_namespace {
+                    GuestAgentReq::InPidNamespace { request: Box::new(request) }
+                } else {
+                    request
+                };
                 assert_eq!(guest.recv().await.unwrap(), request, "through {name}");
             }
 
@@ -9393,6 +9496,7 @@ pub(crate) mod tests {
                     exec_id: Some(id),
                     process: None,
                     root: None,
+                    pid_namespace: None,
                 };
                 async move { send_daemon_request(&sock, &request).await.unwrap() }
             });
