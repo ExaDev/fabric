@@ -44,8 +44,9 @@ impl Node {
         self.state_dir.path().join("fabricd.sock")
     }
 
-    fn set_owner(&self, owner: &str) {
-        self.daemon.ledger().set_owner_principal(self.host(), owner).unwrap();
+    /// Records `owner` as the owner of `host` in this daemon's own ledger, the only one it plans against.
+    fn record_owner(&self, host: &Node, owner: &str) {
+        self.daemon.ledger().set_owner_principal(host.host(), owner).unwrap();
     }
 }
 
@@ -115,19 +116,19 @@ async fn a_plan_lends_only_where_credit_would_be_minted() {
 
     expect_denied(plan(&drainer).await, "no owner is known");
 
-    drainer.set_owner("alice");
+    drainer.record_owner(&drainer, "alice");
     expect_denied(plan(&drainer).await, "the lenders' owners are unknown");
 
-    credited.set_owner("bob");
+    drainer.record_owner(&credited, "bob");
     expect_plan(plan(&drainer).await, &drainer, &credited, "a lender of another owner, beside one of unknown owner");
 
-    same_owner.set_owner("alice");
+    drainer.record_owner(&same_owner, "alice");
     expect_plan(plan(&drainer).await, &drainer, &credited, "a lender of the draining owner is skipped");
 
-    credited.set_owner("alice");
+    drainer.record_owner(&credited, "alice");
     expect_denied(plan(&drainer).await, "every lender has the draining host's owner");
 
-    credited.set_owner("bob");
+    drainer.record_owner(&credited, "bob");
     expect_plan(plan(&drainer).await, &drainer, &credited, "an owner recorded again takes effect");
 }
 
@@ -137,10 +138,10 @@ async fn a_host_of_unknown_owner_borrows_from_no_one() {
     let lender = Node::start("lender").await;
     join_all(&drainer, &[&lender]).await;
 
-    lender.set_owner("bob");
+    drainer.record_owner(&lender, "bob");
     expect_denied(plan(&drainer).await, "the draining host's owner is unknown");
 
-    drainer.set_owner("alice");
+    drainer.record_owner(&drainer, "alice");
     expect_plan(plan(&drainer).await, &drainer, &lender, "the same lender once the draining owner is known");
 }
 
@@ -173,8 +174,8 @@ async fn the_cli_prints_the_plan_of_the_daemon_and_reports_its_refusal() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("drain --borrow denied"));
 
-    drainer.set_owner("alice");
-    lender.set_owner("bob");
+    drainer.record_owner(&drainer, "alice");
+    drainer.record_owner(&lender, "bob");
     let text = run(false).await;
     assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
     let text = String::from_utf8_lossy(&text.stdout).into_owned();
