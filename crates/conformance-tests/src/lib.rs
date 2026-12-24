@@ -717,6 +717,7 @@ mod tests {
         VerificationContext,
     };
     use fabric_schema::identity::EndpointRecord;
+    use fabric_schema::resources::all_core_metric_descriptors;
     use fabric_schema::runtime::MediaType;
 
     fn assert_canonical<T>(name: &str, bytes: &[u8])
@@ -836,7 +837,29 @@ mod tests {
         // 4. Schema Metrics vector
         let sm: SchemaMetricVectors =
             serde_json::from_str(&fs::read_to_string(dir.join("schema_metrics.json")).unwrap()).unwrap();
-        assert!(sm.descriptor_count >= 14);
+        let declared = all_core_metric_descriptors();
+        assert_eq!(sm.descriptor_count, sm.descriptors.len());
+        assert_eq!(
+            sm.descriptors.len(),
+            declared.len(),
+            "schema_metrics.json is stale: regenerate it with `xtask emit-vectors`"
+        );
+        for (index, (committed, source)) in sm.descriptors.iter().zip(&declared).enumerate() {
+            let at = format!("descriptor {index} ({}) is stale: regenerate it with `xtask emit-vectors`", source.metric_name);
+            assert_eq!(committed.field_name, source.field_name, "{at}: field_name");
+            assert_eq!(committed.metric_name, source.metric_name, "{at}: metric_name");
+            assert_eq!(committed.unit, source.unit, "{at}: unit");
+            assert_eq!(committed.polarity, source.polarity, "{at}: polarity");
+            assert_eq!(committed.window_ms, source.window_ms, "{at}: window_ms");
+            assert_eq!(committed.freshness_ttl_ms, source.freshness_ttl_ms, "{at}: freshness_ttl_ms");
+            assert_eq!(committed.source_class, source.source_class, "{at}: source_class");
+            assert_eq!(committed.delta_publish, source.delta_publish, "{at}: delta_publish");
+            assert_eq!(
+                committed.exemplar_attribute.as_deref(),
+                source.exemplar_attribute,
+                "{at}: exemplar_attribute"
+            );
+        }
         assert!(sm.deadband_0_05_skip_delta_0_02);
         assert!(sm.deadband_0_05_emit_delta_0_06);
 
