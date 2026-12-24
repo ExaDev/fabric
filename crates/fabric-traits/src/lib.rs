@@ -17,7 +17,7 @@ use fabric_schema::exec::{
 use fabric_schema::identity::{EndpointRecord, EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
 use fabric_schema::otel::{OtelSignalKind, W3cTraceContext};
-use fabric_schema::resources::{DeviceMetrics, EdgeLinkMetrics};
+use fabric_schema::resources::{DeviceMetrics, EdgeLinkMetrics, PairwiseLinkTier};
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
     StatePresenterKind,
@@ -106,14 +106,69 @@ pub enum TransportEvent {
     },
 }
 
+/// Physical medium of an underlay, read from the operating system's link metadata and never guessed from an interface name or an address range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnderlayMedium {
+    Thunderbolt,
+    /// A USB-C network function (NCM) between two machines.
+    UsbNcm,
+    /// A cable straight between two Ethernet adapters.
+    DirectEthernet,
+    /// A LAN or Wi-Fi segment shared with the peer.
+    Lan,
+    /// A path that leaves the site through a router or an overlay.
+    Wan,
+}
+
+impl UnderlayMedium {
+    /// Link tier this medium ranks as. The tier depends on nothing but the medium.
+    pub const fn link_tier(self) -> PairwiseLinkTier {
+        match self {
+            Self::Thunderbolt | Self::UsbNcm => PairwiseLinkTier::ThunderboltUsb4,
+            Self::DirectEthernet | Self::Lan => PairwiseLinkTier::LanDirect,
+            Self::Wan => PairwiseLinkTier::WanDirect,
+        }
+    }
+
+    /// Whether the medium is a cable between exactly two machines.
+    pub const fn is_direct_cable(self) -> bool {
+        match self {
+            Self::Thunderbolt | Self::UsbNcm | Self::DirectEthernet => true,
+            Self::Lan | Self::Wan => false,
+        }
+    }
+}
+
+/// Host-managed `/32` route to a machine that is reached through the neighbour at the far end of a direct cable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitRoute {
+    pub destination: Ipv4Addr,
+    /// Address of the neighbour that forwards to `destination`.
+    pub via: Ipv4Addr,
+}
+
+/// One local underlay, described by its physical medium.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnderlayPath {
     pub underlay_id: String,
     pub interface_name: String,
-    pub kind: String,
+    /// `None` when the discovery backend cannot tell which medium the interface uses. A consumer must not treat such a path as a direct cable.
+    pub medium: Option<UnderlayMedium>,
     pub local_addr: IpAddr,
     pub mtu: u16,
-    pub p2p_direct: bool,
+    /// `/32` routes that leave through this interface.
+    pub transit_routes: Vec<TransitRoute>,
+}
+
+impl UnderlayPath {
+    /// Whether the path is a direct cable that addresses itself from `169.254.0.0/16` or `fe80::/10`. A link-local address on any other medium is not reachable from a peer the fabric can name, so it does not count.
+    pub fn is_link_local_cable(&self) -> bool {
+        self.medium.is_some_and(UnderlayMedium::is_direct_cable)
+            && match self.local_addr {
+                IpAddr::V4(ip) => ip.is_link_local(),
+                IpAddr::V6(ip) => ip.is_unicast_link_local(),
+            }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
