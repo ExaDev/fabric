@@ -203,10 +203,11 @@ impl FabricLedger {
             if peer == draining_host || remaining == 0 {
                 continue;
             }
-            if !mints_credit(
+            let credited = mints_credit(
                 guard.owner_principals.get(&peer),
                 guard.owner_principals.get(&draining_host),
-            ) {
+            );
+            if !credited && required_units < 0 {
                 continue;
             }
 
