@@ -45,7 +45,7 @@ async fn gate_m8_contract_initramfs_vmm_macos_runtimes_and_daemon_vm_rpc() {
     let fid = FabricId([0xaa, 0xbb, 0x01, 0x02, 0x03]);
     let hid = HostId([0x55; 32]);
     let ent = derive_entity_id(b"pk-m8", b"sess-m8").unwrap();
-    let vz = CoreVzRuntime::new(hid, fid);
+    let vz = CoreVzRuntime::for_arch(hid, fid, "aarch64");
     let h_vz = vz
         .claim(fabric_traits::RuntimeClaimSpec {
             session_id: [0x33; 16],
