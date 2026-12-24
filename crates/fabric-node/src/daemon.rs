@@ -35,6 +35,7 @@ use crate::durable_disk::DurableDiskStore;
 use crate::failover::ClusterVmLease;
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
 use crate::multipath::{MultipathRouter, UnderlayAddr, derive_vm_vip, discover_local_underlays};
+use crate::offload::OffloadTarget;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::workspace::{
@@ -571,11 +572,11 @@ pub struct VmTerminal {
 
 impl VmCommand {
     /// Whether the command has something that a guest agent or peer older than these fields would skip, running it as root and out of reach of signals. Such a command goes in a request they refuse instead.
-    const fn needs_process_support(&self) -> bool {
+    pub(crate) const fn needs_process_support(&self) -> bool {
         self.exec_id.is_some() || self.process.is_some()
     }
 
-    fn into_exec_request(self, stdin: Vec<u8>) -> GuestAgentReq {
+    pub(crate) fn into_exec_request(self, stdin: Vec<u8>) -> GuestAgentReq {
         if self.needs_process_support() {
             GuestAgentReq::ExecProcess {
                 argv: self.argv,
@@ -591,6 +592,30 @@ impl VmCommand {
                 cwd: self.cwd,
                 env: self.env,
                 stdin,
+            }
+        }
+    }
+
+    /// The request that runs the command in a mount namespace of its own, on the root filesystem of `rootfs_epoch`.
+    #[cfg(unix)]
+    pub(crate) fn into_isolated_request(self, stdin: Vec<u8>, rootfs_epoch: u64) -> GuestAgentReq {
+        if self.needs_process_support() {
+            GuestAgentReq::ExecIsolatedProcess {
+                argv: self.argv,
+                cwd: self.cwd,
+                env: self.env,
+                stdin,
+                rootfs_epoch,
+                exec_id: self.exec_id,
+                process: self.process,
+            }
+        } else {
+            GuestAgentReq::ExecIsolated {
+                argv: self.argv,
+                cwd: self.cwd,
+                env: self.env,
+                stdin,
+                rootfs_epoch,
             }
         }
     }
@@ -971,6 +996,15 @@ pub(crate) enum PeerFrameOp {
     VmShellProcessRemote = 58,
     #[n(59)]
     VmSignalRemote = 59,
+    /// `ExecRun` for a command with an id or process state.
+    #[n(60)]
+    ExecRunProcess = 60,
+    /// `ExecBinaryRemote` for a command with an id or process state.
+    #[n(61)]
+    ExecBinaryProcessRemote = 61,
+    /// Answer to the two requests above when the peer cannot apply the process state: the reason, and the command has not started.
+    #[n(62)]
+    ExecNotStarted = 62,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1010,6 +1044,17 @@ pub(crate) struct ExecBinaryPayload {
     pub(crate) stdin: Vec<u8>,
     #[n(5)]
     pub(crate) workspace_manifest: Option<WorkspaceBundleManifest>,
+    #[n(6)]
+    pub(crate) exec_id: Option<GuestExecId>,
+    #[n(7)]
+    pub(crate) process: Option<ProcessAttributes>,
+}
+
+impl ExecBinaryPayload {
+    /// As [`VmCommand::needs_process_support`].
+    pub(crate) const fn needs_process_support(&self) -> bool {
+        self.exec_id.is_some() || self.process.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1267,6 +1312,24 @@ pub(crate) struct ExecRunPayload {
     pub(crate) cwd: Option<String>,
     #[n(9)]
     pub(crate) gpu_native: Option<String>,
+    #[n(10)]
+    pub(crate) exec_id: Option<GuestExecId>,
+    #[n(11)]
+    pub(crate) process: Option<ProcessAttributes>,
+}
+
+impl ExecRunPayload {
+    /// As [`VmCommand::needs_process_support`].
+    pub(crate) const fn needs_process_support(&self) -> bool {
+        self.exec_id.is_some() || self.process.is_some()
+    }
+}
+
+/// Why `node` cannot run a command that has process state or an id.
+pub(crate) fn outside_guest(node: &str) -> FabricError {
+    FabricError::Unsupported(format!(
+        "{node} would run the command outside a microVM, where its user and process state cannot be applied"
+    ))
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -2531,6 +2594,15 @@ impl FabricDaemon {
         Err(FabricError::NotFound(format!("unknown peer target '{target}'")))
     }
 
+    /// Run a command on this host itself, as the user of the daemon. Fails with `Unsupported` if it has process state or an id, which only a guest agent applies.
+    pub(crate) async fn run_exec_on_host(&self, req: &ExecRunPayload) -> FabricResult<RemoteExecOutcome> {
+        if req.needs_process_support() {
+            return Err(outside_guest(&self.identity.node_name));
+        }
+        self.run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
+            .await
+    }
+
     pub(crate) async fn run_local_sandboxed_exec(
         &self,
         command: &[String],
@@ -2656,6 +2728,8 @@ impl FabricDaemon {
                     env: None,
                     cwd: None,
                     gpu_native: None,
+                    exec_id: None,
+                    process: None,
                 })
                 .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
                 let resp = self
@@ -2770,7 +2844,7 @@ impl FabricDaemon {
         }
     }
 
-    async fn handle_peer_envelope(
+    pub(crate) async fn handle_peer_envelope(
         &self,
         env: PeerFrameEnvelope,
     ) -> FabricResult<(PeerFrameOp, Vec<u8>)> {
@@ -2817,17 +2891,15 @@ impl FabricDaemon {
                 let data = self.cas.get_chunk(digest)?;
                 Ok((PeerFrameOp::CasGetChunk, data))
             }
-            PeerFrameOp::ExecRun => {
+            op @ (PeerFrameOp::ExecRun | PeerFrameOp::ExecRunProcess) => {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
-                    .map_err(|e| FabricError::InvalidState(format!("decode ExecRun: {e}")))?;
+                    .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
                 let outcome = if req.gpu_native.is_some() {
-                    self.execute_native_gpu_exec(&req).await?
+                    self.execute_native_gpu_exec(&req).await
                 } else {
-                    self.execute_in_rootfs_matched_warm_peer_vm(&req).await?
+                    self.execute_in_rootfs_matched_warm_peer_vm(&req).await
                 };
-                let bytes = minicbor::to_vec(&outcome)
-                    .map_err(|e| FabricError::InvalidState(format!("encode ExecResult: {e}")))?;
-                Ok((PeerFrameOp::ExecResult, bytes))
+                crate::offload::answer_to_peer(op, PeerFrameOp::ExecResult, outcome)
             }
             PeerFrameOp::WorkspaceSyncPush => {
                 let req: WorkspaceSyncPushReq = minicbor::decode(&env.payload).map_err(|e| {
@@ -2892,15 +2964,11 @@ impl FabricDaemon {
                     .await;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
-            PeerFrameOp::ExecBinaryRemote => {
-                let req: ExecBinaryPayload = minicbor::decode(&env.payload).map_err(|e| {
-                    FabricError::InvalidState(format!("decode ExecBinaryRemote: {e}"))
-                })?;
-                let outcome = self.execute_in_warm_x86_peer_vm(&req).await?;
-                let bytes = minicbor::to_vec(&outcome).map_err(|e| {
-                    FabricError::InvalidState(format!("encode ExecBinaryOutcome: {e}"))
-                })?;
-                Ok((PeerFrameOp::ExecBinaryRemote, bytes))
+            op @ (PeerFrameOp::ExecBinaryRemote | PeerFrameOp::ExecBinaryProcessRemote) => {
+                let req: ExecBinaryPayload = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
+                let outcome = self.execute_in_warm_x86_peer_vm(&req).await;
+                crate::offload::answer_to_peer(op, op, outcome)
             }
             PeerFrameOp::RootfsBlockHashes => {
                 let req: RootfsHashesReq = minicbor::decode(&env.payload).map_err(|e| {
@@ -5161,7 +5229,7 @@ impl FabricDaemon {
     }
 
     /// Signal the command `exec_id` in a guest, wherever it runs.
-    async fn vm_signal(
+    pub(crate) async fn vm_signal(
         &self,
         vm_id_hex: &str,
         exec_id: GuestExecId,
@@ -5428,7 +5496,11 @@ impl FabricDaemon {
         }
     }
 
+    /// Run a binary on this host itself, as the user of the daemon. Fails with `Unsupported` if it has process state or an id, which only a guest agent applies.
     pub(crate) async fn run_local_exec_binary(&self, req: &ExecBinaryPayload) -> FabricResult<ExecBinaryOutcome> {
+        if req.needs_process_support() {
+            return Err(outside_guest(&self.identity.node_name));
+        }
         let work_root = self.config.state_dir.join("exec-work");
         fs::create_dir_all(&work_root)
             .map_err(|e| FabricError::Transport(format!("create exec-work: {e}")))?;
@@ -6396,186 +6468,34 @@ impl FabricDaemon {
                 sync_workspace,
                 require_gpu,
             } => {
-                let source_vm_name = if let Some(vid) = vm_id_hex {
-                    self.vms
-                        .lock()
-                        .await
-                        .get(vid)
-                        .and_then(|v| v.info.vm_name.clone())
-                        .filter(|n| !n.starts_with("warm-exec-"))
-                } else {
-                    None
-                };
-                let eff_arch = arch.or_else(|| {
-                    (source_vm_name.is_some() && require_gpu.is_none())
-                        .then(|| self.local_meta().arch)
-                });
-                let target_res: FabricResult<Option<String>> = if let Some(p) = peer {
-                    Ok(Some(p))
-                } else if let Some(ref gpu_backend) = require_gpu {
-                    match self.select_best_gpu_peer(gpu_backend).await {
-                        Some(p) => Ok(Some(p.meta.node_name)),
-                        None if crate::daemon_m19::host_matches_gpu_backend(
-                            &self.host_caps.gpus,
-                            gpu_backend,
-                        ) =>
-                        {
-                            Ok(None)
-                        }
-                        None => Err(FabricError::NotFound(format!(
-                            "no fleet host found with GPU backend '{gpu_backend}'"
-                        ))),
-                    }
-                } else if let Some(a) = eff_arch {
-                    if let Some(p) = self.select_best_offload_peer(Some(&a)).await {
-                        Ok(Some(p.meta.node_name))
-                    } else if std::env::consts::ARCH == a {
-                        Ok(None)
-                    } else {
-                        Err(FabricError::NotFound(format!(
-                            "no fleet peer found for arch '{a}'"
-                        )))
-                    }
-                } else {
-                    Ok(self
-                        .select_best_offload_peer(None)
-                        .await
-                        .map(|p| p.meta.node_name))
-                };
-                let resp = match target_res {
-                    Ok(target) => {
-                        let manifest = if sync_workspace {
-                            if let Some(vid) = vm_id_hex {
-                                match self.pack_local_workspace(vid).await {
-                                    Ok(m) => Some(m),
-                                    Err(e) => {
-                                        if let Ok(b) = send_resp(GuestFleetResp::Error {
-                                            message: e.to_string(),
-                                        }) {
-                                            let _ = write_framed_bytes(&mut stream, &b).await;
-                                        }
-                                        return Ok(());
-                                    }
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        let rootfs_meta = if require_gpu.is_none() {
-                            match (vm_id_hex, source_vm_name.as_deref()) {
-                                (Some(vid), Some(name)) => {
-                                    self.flush_and_sync_parent_rootfs(vid, name).await.ok()
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let local_hex = hex_encode(&self.identity.host_id.0);
-                        let exec_res = match target {
-                            Some(ref t)
-                                if t != &self.identity.node_name && !local_hex.starts_with(t) =>
-                            {
-                                match self.resolve_target_peer(t).await {
-                                    Ok(peer_entry) => {
-                                        let _inflight =
-                                            crate::daemon_m19::InflightOffloadGuard::acquire(
-                                                Arc::clone(&self.inflight_offloads),
-                                                peer_entry.meta.host_id,
-                                            );
-                                        let payload = minicbor::to_vec(ExecRunPayload {
-                                            command: argv,
-                                            timeout_secs: if require_gpu.is_some() { 300 } else { 60 },
-                                            workspace_manifest: manifest,
-                                            source_vm_name: if require_gpu.is_some() {
-                                                None
-                                            } else {
-                                                source_vm_name.clone()
-                                            },
-                                            rootfs_digest: rootfs_meta.map(|(d, _)| d),
-                                            rootfs_epoch: rootfs_meta.map(|(_, e)| e),
-                                            env: None,
-                                            cwd: Some("/workspace".to_string()),
-                                            gpu_native: require_gpu.clone(),
-                                        });
-                                        match payload {
-                                            Ok(bytes) => {
-                                                match self
-                                                    .call_peer_addr(
-                                                        &peer_entry.connect_addr,
-                                                        PeerFrameOp::ExecRun,
-                                                        bytes,
-                                                    )
-                                                    .await
-                                                {
-                                                    Ok(reply) => {
-                                                        minicbor::decode::<RemoteExecOutcome>(
-                                                            &reply.payload,
-                                                        )
-                                                        .map_err(|e| {
-                                                            FabricError::InvalidState(format!(
-                                                                "decode ExecResult: {e}"
-                                                            ))
-                                                        })
-                                                    }
-                                                    Err(e) => Err(e),
-                                                }
-                                            }
-                                            Err(e) => Err(FabricError::InvalidState(format!(
-                                                "encode ExecRun: {e}"
-                                            ))),
-                                        }
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            _ => {
-                                if require_gpu.is_some() {
-                                    let req_payload = ExecRunPayload {
-                                        command: argv,
-                                        timeout_secs: 300,
-                                        workspace_manifest: manifest,
-                                        source_vm_name: None,
-                                        rootfs_digest: None,
-                                        rootfs_epoch: None,
-                                        env: None,
-                                        cwd: Some("/workspace".to_string()),
-                                        gpu_native: require_gpu.clone(),
-                                    };
-                                    self.execute_native_gpu_exec(&req_payload).await
-                                } else {
-                                    self.run_local_sandboxed_exec(&argv, 60, manifest.as_ref())
-                                        .await
-                                }
-                            }
-                        };
-                        match exec_res {
-                            Ok(outcome) => {
-                                if sync_workspace {
-                                    if let (Some(vid), Some(updated)) =
-                                        (vm_id_hex, outcome.updated_workspace)
-                                    {
-                                        let _ = self.hydrate_local_workspace(vid, &updated).await;
-                                    }
-                                }
-                                GuestFleetResp::ExecResult {
-                                    executed_on_node: outcome.executed_on_node,
-                                    exit_code: outcome.exit_code,
-                                    stdout: outcome.stdout,
-                                    stderr: outcome.stderr,
-                                }
-                            }
-                            Err(e) => GuestFleetResp::Error {
-                                message: e.to_string(),
-                            },
-                        }
-                    }
-                    Err(e) => GuestFleetResp::Error {
-                        message: e.to_string(),
-                    },
-                };
+                let target = OffloadTarget { peer, arch, require_gpu };
+                let command = VmCommand { argv, ..Default::default() };
+                let resp = self
+                    .serve_fleet_exec(vm_id_hex, target, command, sync_workspace)
+                    .await;
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetExecProcess {
+                peer,
+                arch,
+                argv,
+                sync_workspace,
+                exec_id,
+                process,
+            } => {
+                let target = OffloadTarget { peer, arch, require_gpu: None };
+                let command = VmCommand { argv, exec_id, process, ..Default::default() };
+                let resp = self
+                    .serve_fleet_exec(vm_id_hex, target, command, sync_workspace)
+                    .await;
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetSignal { exec_id, signal, all } => {
+                let resp = self.serve_fleet_signal(vm_id_hex, exec_id, signal, all).await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
@@ -6860,85 +6780,43 @@ impl FabricDaemon {
                 stdin,
                 sync_workspace,
             } => {
-                let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-                let target_peer = peers
-                    .iter()
-                    .find(|p| p.meta.os == "linux" && p.meta.arch == target_arch)
-                    .or_else(|| peers.iter().find(|p| p.meta.arch == target_arch))
-                    .cloned();
-                let use_local = target_peer.is_none()
-                    && std::env::consts::OS == "linux"
-                    && std::env::consts::ARCH == target_arch;
-                if target_peer.is_none() && !use_local {
-                    if let Ok(b) = send_resp(GuestFleetResp::Error {
-                        message: format!("no fleet peer found for arch '{target_arch}'"),
-                    }) {
-                        let _ = write_framed_bytes(&mut stream, &b).await;
-                    }
-                    return Ok(());
+                let command = VmCommand { argv, cwd, env, ..Default::default() };
+                let resp = self
+                    .serve_fleet_exec_binary(
+                        vm_id_hex,
+                        &target_arch,
+                        binary_bytes,
+                        command,
+                        stdin,
+                        sync_workspace,
+                    )
+                    .await;
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
                 }
-                let ws_manifest = if sync_workspace {
-                    if let Some(vid) = vm_id_hex {
-                        self.pack_local_workspace(vid).await.ok()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let req_payload = ExecBinaryPayload {
-                    binary_bytes,
-                    argv,
-                    env,
-                    cwd,
-                    stdin,
-                    workspace_manifest: ws_manifest,
-                };
-                let outcome_res = if let Some(peer) = target_peer {
-                    match minicbor::to_vec(&req_payload) {
-                        Ok(bytes) => {
-                            match self
-                                .call_peer_addr(
-                                    &peer.connect_addr,
-                                    PeerFrameOp::ExecBinaryRemote,
-                                    bytes,
-                                )
-                                .await
-                            {
-                                Ok(reply) => minicbor::decode::<ExecBinaryOutcome>(&reply.payload)
-                                    .map_err(|e| {
-                                        FabricError::InvalidState(format!(
-                                            "decode ExecBinaryOutcome: {e}"
-                                        ))
-                                    }),
-                                Err(e) => Err(e),
-                            }
-                        }
-                        Err(e) => Err(FabricError::InvalidState(format!(
-                            "encode ExecBinaryPayload: {e}"
-                        ))),
-                    }
-                } else {
-                    self.run_local_exec_binary(&req_payload).await
-                };
-                let resp = match outcome_res {
-                    Ok(out) => {
-                        if sync_workspace {
-                            if let (Some(vid), Some(updated)) = (vm_id_hex, out.updated_workspace) {
-                                let _ = self.hydrate_local_workspace(vid, &updated).await;
-                            }
-                        }
-                        GuestFleetResp::ExecResult {
-                            executed_on_node: out.executed_on_node,
-                            exit_code: out.exit_code,
-                            stdout: out.stdout,
-                            stderr: out.stderr,
-                        }
-                    }
-                    Err(e) => GuestFleetResp::Error {
-                        message: e.to_string(),
-                    },
-                };
+            }
+            GuestFleetReq::FleetExecBinaryProcess {
+                target_arch,
+                binary_bytes,
+                argv,
+                env,
+                cwd,
+                stdin,
+                sync_workspace,
+                exec_id,
+                process,
+            } => {
+                let command = VmCommand { argv, cwd, env, exec_id, process };
+                let resp = self
+                    .serve_fleet_exec_binary(
+                        vm_id_hex,
+                        &target_arch,
+                        binary_bytes,
+                        command,
+                        stdin,
+                        sync_workspace,
+                    )
+                    .await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
@@ -8202,7 +8080,7 @@ pub async fn send_daemon_request(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
     use fabric_schema::exec::{DroppedCapabilities, ResourceLimit, SignalState};
@@ -8574,6 +8452,8 @@ mod tests {
                     env: None,
                     cwd: None,
                     gpu_native: None,
+                    exec_id: None,
+                    process: None,
                 })
                 .unwrap(),
             ),
@@ -8586,6 +8466,39 @@ mod tests {
                     cwd: None,
                     stdin: Vec::new(),
                     workspace_manifest: None,
+                    exec_id: None,
+                    process: None,
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::ExecRunProcess,
+                minicbor::to_vec(ExecRunPayload {
+                    command: vec!["/bin/echo".into(), "refused".into()],
+                    timeout_secs: 5,
+                    workspace_manifest: None,
+                    source_vm_name: None,
+                    rootfs_digest: None,
+                    rootfs_epoch: None,
+                    env: None,
+                    cwd: None,
+                    gpu_native: None,
+                    exec_id: None,
+                    process: Some(ProcessAttributes::default()),
+                })
+                .unwrap(),
+            ),
+            (
+                PeerFrameOp::ExecBinaryProcessRemote,
+                minicbor::to_vec(ExecBinaryPayload {
+                    binary_bytes: b"stub".to_vec(),
+                    argv: vec!["stub".into()],
+                    env: Vec::new(),
+                    cwd: None,
+                    stdin: Vec::new(),
+                    workspace_manifest: None,
+                    exec_id: None,
+                    process: Some(ProcessAttributes::default()),
                 })
                 .unwrap(),
             ),
@@ -8784,6 +8697,8 @@ mod tests {
                     env: None,
                     cwd: None,
                     gpu_native: None,
+                    exec_id: None,
+                    process: None,
                 })
                 .unwrap(),
             ),
@@ -9041,29 +8956,9 @@ mod tests {
         assert_eq!(decoded.capabilities, None);
     }
 
-    /// The daemons `a` and `b`, enrolled with each other, whose state and control sockets are in `dir`.
+    /// Answer guest agent requests on `sock` as a guest would, passing each one on first. The command `wait` runs until the command `known` is signalled, and signals to any other are refused. A command with the argument `hang up` that is to be isolated gets no answer, as from an agent that does not know the request.
     #[cfg(unix)]
-    async fn enrolled_pair(dir: &Path) -> [FabricDaemon; 2] {
-        let start = |name: &str| {
-            FabricDaemon::start(DaemonConfig {
-                state_dir: dir.join(name),
-                node_name: name.into(),
-                listen_addr: "127.0.0.1:0".parse().unwrap(),
-                socket_path: dir.join(format!("{name}.sock")),
-                bootstrap_peers: Vec::new(),
-            })
-        };
-        let pair = [start("a").await.unwrap(), start("b").await.unwrap()];
-        let [a, b] = &pair;
-        a.enroll_peer(b.identity().host_id).await.unwrap();
-        b.enroll_peer(a.identity().host_id).await.unwrap();
-        b.join_peer(&a.listen_addr().to_string()).await.unwrap();
-        pair
-    }
-
-    /// Answer guest agent requests on `sock` as a guest would, passing each one on first. The command `wait` runs until the command `known` is signalled, and signals to any other are refused.
-    #[cfg(unix)]
-    fn serve_fake_guest(
+    pub(crate) fn serve_fake_guest(
         sock: &Path,
         known: GuestExecId,
     ) -> tokio::sync::mpsc::UnboundedReceiver<GuestAgentReq> {
@@ -9082,8 +8977,16 @@ mod tests {
                     let request: GuestAgentReq = minicbor::decode(&raw).unwrap();
                     let _ = seen.send(request.clone());
                     let reply = match request {
+                        GuestAgentReq::ExecIsolated { argv, .. }
+                        | GuestAgentReq::ExecIsolatedProcess { argv, .. }
+                            if argv.iter().any(|argument| argument == "hang up") =>
+                        {
+                            return;
+                        }
                         GuestAgentReq::Exec { argv, .. }
-                        | GuestAgentReq::ExecProcess { argv, .. } => {
+                        | GuestAgentReq::ExecProcess { argv, .. }
+                        | GuestAgentReq::ExecIsolated { argv, .. }
+                        | GuestAgentReq::ExecIsolatedProcess { argv, .. } => {
                             if argv == ["wait"] {
                                 signalled.notified().await;
                             }
@@ -9110,20 +9013,39 @@ mod tests {
         requests
     }
 
+    /// The daemons `a` and `b`, enrolled with each other, whose state and control sockets are in `dir`.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn process_state_and_signals_reach_the_guest_from_this_host_and_from_a_peer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let [owner, peer] = &enrolled_pair(tmp.path()).await;
+    pub(crate) async fn enrolled_pair(dir: &Path) -> [FabricDaemon; 2] {
+        let start = |name: &str| {
+            FabricDaemon::start(DaemonConfig {
+                state_dir: dir.join(name),
+                node_name: name.into(),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                socket_path: dir.join(format!("{name}.sock")),
+                bootstrap_peers: Vec::new(),
+            })
+        };
+        let pair = [start("a").await.unwrap(), start("b").await.unwrap()];
+        let [a, b] = &pair;
+        a.enroll_peer(b.identity().host_id).await.unwrap();
+        b.enroll_peer(a.identity().host_id).await.unwrap();
+        b.join_peer(&a.listen_addr().to_string()).await.unwrap();
+        pair
+    }
 
-        let id = GuestExecId([7; 16]);
-        let vsock = tmp.path().join("guest.sock");
-        let mut guest = serve_fake_guest(&vsock, id);
-        let vm_id_hex = hex_encode(&[0xcd; 16]);
-        owner.vms.lock().await.insert(
+    /// Have `daemon` run a microVM that is only the guest agent at `vsock`, and return its id.
+    #[cfg(unix)]
+    pub(crate) async fn track_fake_vm(
+        daemon: &FabricDaemon,
+        vm_id: [u8; 16],
+        vm_name: Option<&str>,
+        vsock: PathBuf,
+    ) -> String {
+        let vm_id_hex = hex_encode(&vm_id);
+        daemon.vms.lock().await.insert(
             vm_id_hex.clone(),
             TrackedDaemonVm {
-                vm_id: [0xcd; 16],
+                vm_id,
                 info: DaemonVmInfo {
                     vm_id_hex: vm_id_hex.clone(),
                     runtime_id: RuntimeId::CORE_KVM.into(),
@@ -9132,9 +9054,9 @@ mod tests {
                     memory_bytes: 256 << 20,
                     started_at_boot_ms: 1,
                     last_snapshot_root: None,
-                    owner_node: Some("a".into()),
+                    owner_node: Some(daemon.identity.node_name.clone()),
                     workspace_id: None,
-                    vm_name: None,
+                    vm_name: vm_name.map(ToString::to_string),
                     rootfs_image: None,
                     persistent: None,
                     unmodified: None,
@@ -9160,6 +9082,19 @@ mod tests {
                 last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
             },
         );
+        vm_id_hex
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_state_and_signals_reach_the_guest_from_this_host_and_from_a_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [owner, peer] = &enrolled_pair(tmp.path()).await;
+
+        let id = GuestExecId([7; 16]);
+        let vsock = tmp.path().join("guest.sock");
+        let mut guest = serve_fake_guest(&vsock, id);
+        let vm_id_hex = track_fake_vm(owner, [0xcd; 16], None, vsock).await;
 
         let process = ProcessAttributes {
             uid: 1000,

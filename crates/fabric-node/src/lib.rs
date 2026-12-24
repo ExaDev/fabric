@@ -21,6 +21,7 @@ pub mod l2_tcp_bridge;
 pub mod macos_pkg;
 pub mod multipath;
 pub mod net;
+mod offload;
 pub mod packaging;
 #[cfg(unix)]
 pub mod plugin_supervisor;
