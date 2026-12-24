@@ -38,21 +38,21 @@ impl Scan<'_> {
         self.whole_file_is_test || self.test_depth > 0
     }
 
-    fn scan_tokens(&mut self, tokens: TokenStream, macro_name: &str) {
-        for tt in tokens {
-            match tt {
-                TokenTree::Group(group) => self.scan_tokens(group.stream(), macro_name),
-                TokenTree::Ident(ident) => self.check_word(&ident.to_string(), ident.span().start().line, macro_name),
-                TokenTree::Literal(literal) => {
-                    self.check_word(&literal.to_string(), literal.span().start().line, macro_name);
-                }
-                TokenTree::Punct(_) => {}
-            }
-        }
+    /// The first word in `tokens` that names elapsed time, with its line.
+    fn first_time_word(tokens: TokenStream) -> Option<(String, usize)> {
+        tokens.into_iter().find_map(|tt| match tt {
+            TokenTree::Group(group) => Self::first_time_word(group.stream()),
+            TokenTree::Ident(ident) => names_time(&ident.to_string())
+                .then(|| (ident.to_string(), ident.span().start().line)),
+            TokenTree::Literal(literal) => names_time(&literal.to_string())
+                .then(|| (literal.to_string(), literal.span().start().line)),
+            TokenTree::Punct(_) => None,
+        })
     }
 
-    fn check_word(&mut self, word: &str, line: usize, macro_name: &str) {
-        if names_time(word) {
+    /// One finding per assertion, at the first word that names time.
+    fn scan_assertion(&mut self, tokens: TokenStream, macro_name: &str) {
+        if let Some((word, line)) = Self::first_time_word(tokens) {
             self.errors.push(format!(
                 "{}:{line}: '{macro_name}!' bounds elapsed time through `{word}`; assert the work done instead (bytes, counts, a status)",
                 self.file
@@ -91,7 +91,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
         if self.in_test() && ASSERT_MACROS.contains(&name.as_str()) {
-            self.scan_tokens(node.tokens.clone(), &name);
+            self.scan_assertion(node.tokens.clone(), &name);
         }
         visit::visit_macro(self, node);
     }
