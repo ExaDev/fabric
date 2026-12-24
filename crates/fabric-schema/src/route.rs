@@ -198,7 +198,7 @@ impl ListenerReplica {
         }
         for record in records {
             let key = (record.member_id, record.entity_id, record.endpoint.clone());
-            if self.records.get(&key).is_none_or(|held| record.supersedes(held)) {
+            if self.records.get(&key).is_none_or(|held| record.seq > 0 || record.supersedes(held)) {
                 self.records.insert(key, record);
             }
         }
