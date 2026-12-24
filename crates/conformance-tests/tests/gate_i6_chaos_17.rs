@@ -36,7 +36,7 @@ use fabric_sched::resize_consolidate::{
 };
 use fabric_sched::{
     FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
-    SynchronicityClass,
+    StoragePoolHeadroom, SynchronicityClass,
 };
 use conformance_tests::{detached_process_state, sample_memoize_key};
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
@@ -932,7 +932,7 @@ async fn chaos_14_seam_13_static_gang_hrw_and_pod_microvm() {
             cpu_free_millis: 8_000,
             mem_total_bytes: 8 * 1024 * 1024,
             mem_free_bytes: 8 * 1024 * 1024,
-            storage_free_bytes: 1 << 30,
+            storage_pools: vec![StoragePoolHeadroom::standard(1 << 30)],
             tier_ceiling_pct: 100,
             net_credit_balance: 0,
             max_debit: 1000,

@@ -23,7 +23,8 @@ use devlease::{
 use ed25519_dalek::SigningKey;
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_sched::{
-    FabricScheduler, HostCapacityProfile, SynchronicityClass, WorkloadPlacementRequest,
+    FabricScheduler, HostCapacityProfile, StoragePoolHeadroom, StorageUse, SynchronicityClass,
+    WorkloadPlacementRequest,
 };
 use fabric_schema::clock::BootTime;
 use fabric_schema::exec::{HermeticMemoizeKey, MemoizeEntry};
@@ -787,7 +788,7 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
         cpu_free_millis: 18_000,
         mem_total_bytes: 120 << 30,
         mem_free_bytes: 100 << 30,
-        storage_free_bytes: 500 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(500 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -804,7 +805,7 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
         cpu_free_millis: 14_000,
         mem_total_bytes: 64 << 30,
         mem_free_bytes: 50 << 30,
-        storage_free_bytes: 300 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(300 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -821,7 +822,7 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
         cpu_free_millis: 12_000,
         mem_total_bytes: 64 << 30,
         mem_free_bytes: 48 << 30,
-        storage_free_bytes: 200 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(200 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -847,6 +848,7 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
                     cpu_millis: 1_000,
                     mem_bytes: 1 << 30,
                     storage_bytes: 1 << 30,
+                    storage_use: StorageUse::HotStaging,
                     residency_allow: vec!["lon".into()],
                     anti_affinity_sites: Vec::new(),
                     preferred_peer: None,

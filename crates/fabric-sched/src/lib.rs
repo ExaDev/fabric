@@ -14,7 +14,7 @@ pub mod resize_consolidate;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
 use fabric_schema::lease::Digest32;
-use fabric_schema::resources::PairwiseLinkTier;
+use fabric_schema::resources::{EnduranceClass, PairwiseLinkTier};
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,46 @@ pub enum SynchronicityClass {
     PreemptibleScrub = 4,
 }
 
+/// Free space of one storage pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoragePoolHeadroom {
+    pub endurance_class: EnduranceClass,
+    pub free_bytes: u64,
+}
+
+impl StoragePoolHeadroom {
+    /// Pool of ordinary flash.
+    pub const fn standard(free_bytes: u64) -> Self {
+        Self {
+            endurance_class: EnduranceClass::StandardReadIntensive,
+            free_bytes,
+        }
+    }
+}
+
+/// What a workload keeps in the storage it asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageUse {
+    HotStaging,
+    WriteAheadLog,
+    StandbyShadow,
+    EphemeralSwap,
+    /// Immutable chunks that are written once and rarely read.
+    ColdChunks,
+}
+
+impl StorageUse {
+    /// Whether a pool of class `endurance_class` may hold this data.
+    pub const fn accepts(self, endurance_class: EnduranceClass) -> bool {
+        match self {
+            Self::HotStaging | Self::WriteAheadLog | Self::StandbyShadow | Self::EphemeralSwap => {
+                endurance_class.accepts_write_heavy()
+            }
+            Self::ColdChunks => true,
+        }
+    }
+}
+
 /// Host resource & topology inventory published to the Tier A scheduler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCapacityProfile {
@@ -47,7 +87,7 @@ pub struct HostCapacityProfile {
     pub cpu_free_millis: u64,
     pub mem_total_bytes: u64,
     pub mem_free_bytes: u64,
-    pub storage_free_bytes: u64,
+    pub storage_pools: Vec<StoragePoolHeadroom>,
     /// Fairness tier ceiling (`0..=100` normalized share cap per host/group).
     pub tier_ceiling_pct: u32,
     /// Current mutual-credit net debit (`< 0` owes work) vs `max_debit`.
@@ -55,6 +95,18 @@ pub struct HostCapacityProfile {
     pub max_debit: i64,
     /// Best pairwise transport tier toward remote peer hosts.
     pub peer_link_tiers: BTreeMap<HostId, PairwiseLinkTier>,
+}
+
+impl HostCapacityProfile {
+    /// Pool that takes `bytes` of `storage_use`: of those that accept the use and have the room, the one with the most free space. A request cannot span pools.
+    fn storage_pool_for(&self, storage_use: StorageUse, bytes: u64) -> Option<usize> {
+        self.storage_pools
+            .iter()
+            .enumerate()
+            .filter(|(_, pool)| storage_use.accepts(pool.endurance_class) && pool.free_bytes >= bytes)
+            .max_by_key(|(_, pool)| pool.free_bytes)
+            .map(|(index, _)| index)
+    }
 }
 
 /// Placement request submitted to [`FabricScheduler::place_workload`].
@@ -69,6 +121,7 @@ pub struct WorkloadPlacementRequest {
     pub cpu_millis: u64,
     pub mem_bytes: u64,
     pub storage_bytes: u64,
+    pub storage_use: StorageUse,
     pub residency_allow: Vec<String>,
     pub anti_affinity_sites: Vec<String>,
     pub preferred_peer: Option<HostId>,
@@ -171,9 +224,13 @@ impl FabricScheduler {
         if host.arch != req.required_arch || host.cpu_abi_profile != req.required_abi {
             return false;
         }
-        if host.cpu_free_millis < req.cpu_millis
-            || host.mem_free_bytes < req.mem_bytes
-            || host.storage_free_bytes < req.storage_bytes
+        if host.cpu_free_millis < req.cpu_millis || host.mem_free_bytes < req.mem_bytes {
+            return false;
+        }
+        if req.storage_bytes > 0
+            && host
+                .storage_pool_for(req.storage_use, req.storage_bytes)
+                .is_none()
         {
             return false;
         }
@@ -269,7 +326,9 @@ impl FabricScheduler {
         if let Some(h) = self.hosts.get_mut(&winner_host) {
             h.cpu_free_millis = h.cpu_free_millis.saturating_sub(req.cpu_millis);
             h.mem_free_bytes = h.mem_free_bytes.saturating_sub(req.mem_bytes);
-            h.storage_free_bytes = h.storage_free_bytes.saturating_sub(req.storage_bytes);
+            if let Some(index) = h.storage_pool_for(req.storage_use, req.storage_bytes) {
+                h.storage_pools[index].free_bytes -= req.storage_bytes;
+            }
         }
         self.active.push(ScheduledWorkload {
             entity_id: req.entity_id,
@@ -421,12 +480,100 @@ mod tests {
             cpu_free_millis: 12_000,
             mem_total_bytes: 64 * 1024 * 1024 * 1024,
             mem_free_bytes: 32 * 1024 * 1024 * 1024,
-            storage_free_bytes: 500 * 1024 * 1024 * 1024,
+            storage_pools: vec![StoragePoolHeadroom::standard(500 * 1024 * 1024 * 1024)],
             tier_ceiling_pct: 80,
             net_credit_balance: credit,
             max_debit: 1000,
             peer_link_tiers: BTreeMap::new(),
         }
+    }
+
+    fn storage_request(storage_use: StorageUse, storage_bytes: u64) -> WorkloadPlacementRequest {
+        WorkloadPlacementRequest {
+            entity_id: entity(1),
+            tenant_id: "t1".into(),
+            runtime_id: RuntimeId::new("core.kvm").unwrap(),
+            synchronicity: SynchronicityClass::ElasticBatch,
+            required_arch: "x86_64".into(),
+            required_abi: "x86_64-v3".into(),
+            cpu_millis: 100,
+            mem_bytes: 1_000,
+            storage_bytes,
+            storage_use,
+            residency_allow: Vec::new(),
+            anti_affinity_sites: Vec::new(),
+            preferred_peer: None,
+            queued_since_boot: BootTime::from_millis(0),
+        }
+    }
+
+    fn storage_host(b: u8, pools: &[(EnduranceClass, u64)]) -> HostCapacityProfile {
+        let kvm = RuntimeId::new("core.kvm").unwrap();
+        let mut host = profile(b, "site-a", "eu-west", vec![kvm], 0);
+        host.storage_pools = pools
+            .iter()
+            .map(|&(endurance_class, free_bytes)| StoragePoolHeadroom {
+                endurance_class,
+                free_bytes,
+            })
+            .collect();
+        host
+    }
+
+    const WRITE_HEAVY: [StorageUse; 4] = [
+        StorageUse::HotStaging,
+        StorageUse::WriteAheadLog,
+        StorageUse::StandbyShadow,
+        StorageUse::EphemeralSwap,
+    ];
+
+    #[test]
+    fn write_averse_pool_rejects_write_heavy_data_and_takes_cold_chunks() {
+        let now = BootTime::from_millis(0);
+        let place = |host: HostCapacityProfile, storage_use| {
+            let mut sched = FabricScheduler::new();
+            sched.upsert_host(host);
+            sched.place_workload(&storage_request(storage_use, 10), now)
+        };
+        for class in [
+            EnduranceClass::EnterpriseHighDwpd,
+            EnduranceClass::StandardReadIntensive,
+            EnduranceClass::VolatileRam,
+            EnduranceClass::WriteAverse,
+        ] {
+            for storage_use in WRITE_HEAVY {
+                assert_eq!(
+                    place(storage_host(1, &[(class, 1_000)]), storage_use).is_ok(),
+                    class != EnduranceClass::WriteAverse,
+                    "{storage_use:?} on {class:?}"
+                );
+            }
+            assert!(place(storage_host(1, &[(class, 1_000)]), StorageUse::ColdChunks).is_ok());
+        }
+    }
+
+    #[test]
+    fn write_heavy_data_counts_only_the_free_space_of_pools_that_accept_it() {
+        let now = BootTime::from_millis(0);
+        let mut sched = FabricScheduler::new();
+        // The write-averse pool is by far the larger one, and the two pools never add up.
+        sched.upsert_host(storage_host(
+            1,
+            &[
+                (EnduranceClass::WriteAverse, 1_000_000),
+                (EnduranceClass::StandardReadIntensive, 100),
+            ],
+        ));
+        let swap = |bytes| storage_request(StorageUse::EphemeralSwap, bytes);
+        assert!(sched.place_workload(&swap(101), now).is_err());
+        assert!(sched.place_workload(&swap(60), now).is_ok());
+        assert!(sched.place_workload(&swap(60), now).is_err(), "the first claim used the room");
+        assert!(sched.place_workload(&swap(40), now).is_ok());
+        assert!(
+            sched
+                .place_workload(&storage_request(StorageUse::ColdChunks, 500_000), now)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -462,6 +609,7 @@ mod tests {
                     cpu_millis: 2_000,
                     mem_bytes: 1_000_000,
                     storage_bytes: 10_000,
+                    storage_use: StorageUse::HotStaging,
                     residency_allow: vec!["eu-west".into()],
                     anti_affinity_sites: vec!["site-a".into()],
                     preferred_peer: Some(host(9)),

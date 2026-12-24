@@ -42,7 +42,8 @@ use crate::workspace::{
 };
 use fabric_adopt::FabricAdoptBridge;
 use fabric_sched::{
-    FabricScheduler, HostCapacityProfile, SynchronicityClass, WorkloadPlacementRequest,
+    FabricScheduler, HostCapacityProfile, StoragePoolHeadroom, StorageUse, SynchronicityClass,
+    WorkloadPlacementRequest,
 };
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::guest_rpc::{
@@ -4563,7 +4564,7 @@ impl FabricDaemon {
             cpu_free_millis: cores.saturating_mul(1_000),
             mem_total_bytes: mem,
             mem_free_bytes: mem,
-            storage_free_bytes: 100 << 30,
+            storage_pools: vec![StoragePoolHeadroom::standard(100 << 30)],
             tier_ceiling_pct: 100,
             net_credit_balance: 0,
             max_debit: 1_000,
@@ -4620,6 +4621,7 @@ impl FabricDaemon {
                 cpu_millis: u64::from(vcpus.max(1)).saturating_mul(1_000),
                 mem_bytes: memory_bytes.max(128 << 20),
                 storage_bytes: 0,
+                storage_use: StorageUse::HotStaging,
                 residency_allow: Vec::new(),
                 anti_affinity_sites: Vec::new(),
                 preferred_peer: None,
