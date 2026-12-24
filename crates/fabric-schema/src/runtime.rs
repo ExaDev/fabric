@@ -198,6 +198,77 @@ pub enum HaMode {
     ShadowLive,
 }
 
+/// How a runtime changes the number of vCPUs that run in a live VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum VcpuElasticityMode {
+    /// The boot-time vCPU count never changes.
+    #[n(0)]
+    Fixed,
+    /// Arm guests bring vCPUs up and down through PSCI `CPU_ON` and `CPU_OFF`.
+    #[n(1)]
+    PsciHotplug,
+    /// x86 guests add and remove vCPUs through ACPI.
+    #[n(2)]
+    AcpiHotplug,
+    /// The VM keeps the origin's `max_vcpus`, and the guest confines itself to a cpuset of them after it moves to different silicon.
+    #[n(3)]
+    OriginMaxVcpusCpuset,
+}
+
+/// Boundary between a workload and its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum IsolationClass {
+    /// A sandboxed process that shares the host kernel.
+    #[n(0)]
+    ProcessSandbox,
+    /// A hardware-virtualised VM whose memory the host can read.
+    #[n(1)]
+    HardwareVm,
+    /// A VM whose memory a TEE hides from the host.
+    #[n(2)]
+    ConfidentialVm,
+}
+
+/// How far the guest cooperates with the fabric, as Levels 0 to 2 of the architecture.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+#[cbor(index_only)]
+pub enum GuestIntegrationLevel {
+    /// Level 0: an unmodified guest with nothing injected.
+    #[n(0)]
+    BlackBox,
+    /// Level 1: the guest speaks the `virtio-vsock` control port.
+    #[n(1)]
+    CooperativeVsock,
+    /// Level 2: a Linux guest that runs the full guest agent.
+    #[n(2)]
+    FullAgent,
+}
+
+/// Clock and counters behind the resource usage a runtime reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum MeteringSource {
+    /// Host wall-clock time multiplied by the allocated slot cap.
+    #[n(0)]
+    WallClockSlotCap,
+    /// Hardware performance counters that the host reads.
+    #[n(1)]
+    HardwareCounter,
+    /// An attested TEE clock, such as SEV-SNP `SecureTSC`.
+    #[n(2)]
+    TeeSecureClock,
+}
+
+pub const VCPU_ELASTICITY_MODE_EXTRA_KEY: &str = "vcpu_elasticity_mode";
+pub const SAME_HOST_RESTORE_ONLY_EXTRA_KEY: &str = "same_host_restore_only";
+pub const ISOLATION_CLASS_EXTRA_KEY: &str = "isolation_class";
+pub const GUEST_INTEGRATION_LEVEL_EXTRA_KEY: &str = "guest_integration_level";
+pub const METERING_SOURCE_EXTRA_KEY: &str = "metering_source";
+pub const ATTESTATION_PROFILES_EXTRA_KEY: &str = "attestation_profiles";
 pub const MOBILITY_MODES_EXTRA_KEY: &str = "mobility_modes";
 pub const CHECKPOINT_ABI_EXTRA_KEY: &str = "checkpoint_abi";
 
@@ -222,12 +293,111 @@ pub struct RuntimeCapabilities {
 }
 
 impl RuntimeCapabilities {
-    /// Attach backward-compatible `mobility_modes` metadata inside `extra`.
-    pub fn with_mobility_modes(mut self, modes: &[MobilityMode]) -> Self {
-        if let Ok(encoded) = minicbor::to_vec(modes) {
-            self.extra.insert(MOBILITY_MODES_EXTRA_KEY.to_string(), encoded);
-        }
+    fn with_extra<T: Encode<()>>(mut self, key: &str, value: T) -> Self {
+        let encoded = minicbor::to_vec(value).expect("writing CBOR to a Vec cannot fail");
+        self.extra.insert(key.to_string(), encoded);
         self
+    }
+
+    fn typed_extra<T>(&self, key: &str) -> Result<Option<T>, SchemaError>
+    where
+        T: for<'b> Decode<'b, ()>,
+    {
+        self.extra
+            .get(key)
+            .map(|raw| {
+                minicbor::decode(raw).map_err(|err| SchemaError::CborDecode(format!("{key}: {err}")))
+            })
+            .transpose()
+    }
+
+    /// Declare how the runtime changes the number of vCPUs of a live VM.
+    pub fn with_vcpu_elasticity_mode(self, mode: VcpuElasticityMode) -> Self {
+        self.with_extra(VCPU_ELASTICITY_MODE_EXTRA_KEY, mode)
+    }
+
+    /// Declared `vcpu_elasticity_mode`, or `None` when the runtime does not state it.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaError::CborDecode`] when the entry is present but malformed.
+    pub fn vcpu_elasticity_mode(&self) -> Result<Option<VcpuElasticityMode>, SchemaError> {
+        self.typed_extra(VCPU_ELASTICITY_MODE_EXTRA_KEY)
+    }
+
+    /// Declare whether a checkpoint restores only on the host that took it.
+    pub fn with_same_host_restore_only(self, restricted: bool) -> Self {
+        self.with_extra(SAME_HOST_RESTORE_ONLY_EXTRA_KEY, restricted)
+    }
+
+    /// Declared `same_host_restore_only`, or `None` when the runtime does not state it.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaError::CborDecode`] when the entry is present but malformed.
+    pub fn same_host_restore_only(&self) -> Result<Option<bool>, SchemaError> {
+        self.typed_extra(SAME_HOST_RESTORE_ONLY_EXTRA_KEY)
+    }
+
+    /// Declare the boundary between a workload and its host.
+    pub fn with_isolation_class(self, class: IsolationClass) -> Self {
+        self.with_extra(ISOLATION_CLASS_EXTRA_KEY, class)
+    }
+
+    /// Declared `isolation_class`, or `None` when the runtime does not state it.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaError::CborDecode`] when the entry is present but malformed.
+    pub fn isolation_class(&self) -> Result<Option<IsolationClass>, SchemaError> {
+        self.typed_extra(ISOLATION_CLASS_EXTRA_KEY)
+    }
+
+    /// Declare how far the guest cooperates with the fabric.
+    pub fn with_guest_integration_level(self, level: GuestIntegrationLevel) -> Self {
+        self.with_extra(GUEST_INTEGRATION_LEVEL_EXTRA_KEY, level)
+    }
+
+    /// Declared `guest_integration_level`, or `None` when the runtime does not state it.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaError::CborDecode`] when the entry is present but malformed.
+    pub fn guest_integration_level(&self) -> Result<Option<GuestIntegrationLevel>, SchemaError> {
+        self.typed_extra(GUEST_INTEGRATION_LEVEL_EXTRA_KEY)
+    }
+
+    /// Declare what the reported resource usage is measured with.
+    pub fn with_metering_source(self, source: MeteringSource) -> Self {
+        self.with_extra(METERING_SOURCE_EXTRA_KEY, source)
+    }
+
+    /// Declared `metering_source`, or `None` when the runtime does not state it.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaError::CborDecode`] when the entry is present but malformed.
+    pub fn metering_source(&self) -> Result<Option<MeteringSource>, SchemaError> {
+        self.typed_extra(METERING_SOURCE_EXTRA_KEY)
+    }
+
+    /// Declare attestation profiles the runtime supports beside its primary `attestation_profile`.
+    pub fn with_attestation_profiles(self, profiles: &[AttestationProfile]) -> Self {
+        self.with_extra(ATTESTATION_PROFILES_EXTRA_KEY, profiles)
+    }
+
+    /// Declared `attestation_profiles`, or `None` when the runtime does not state it.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaError::CborDecode`] when the entry is present but malformed.
+    pub fn attestation_profiles(&self) -> Result<Option<Vec<AttestationProfile>>, SchemaError> {
+        self.typed_extra(ATTESTATION_PROFILES_EXTRA_KEY)
+    }
+
+    /// Attach backward-compatible `mobility_modes` metadata inside `extra`.
+    pub fn with_mobility_modes(self, modes: &[MobilityMode]) -> Self {
+        self.with_extra(MOBILITY_MODES_EXTRA_KEY, modes)
     }
 
     /// Decode `mobility_modes` metadata from `extra`, defaulting to `[ColdCheckpoint]` if absent.
@@ -239,11 +409,8 @@ impl RuntimeCapabilities {
     }
 
     /// Attach backward-compatible `checkpoint_abi` metadata inside `extra`.
-    pub fn with_checkpoint_abi(mut self, abi: CheckpointAbi) -> Self {
-        if let Ok(encoded) = minicbor::to_vec(abi) {
-            self.extra.insert(CHECKPOINT_ABI_EXTRA_KEY.to_string(), encoded);
-        }
-        self
+    pub fn with_checkpoint_abi(self, abi: CheckpointAbi) -> Self {
+        self.with_extra(CHECKPOINT_ABI_EXTRA_KEY, abi)
     }
 
     /// Decode `checkpoint_abi` metadata from `extra`, defaulting to `CheckpointAbi::None` if absent.

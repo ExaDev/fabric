@@ -15,8 +15,9 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{HostId, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
-    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
-    MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
+    ArtifactRoot, AttestationProfile, CheckpointAbi, GuestIntegrationLevel, IsolationClass,
+    LivenessAndIdleSource, MediaType, MobilityMode, RuntimeCapabilities, RuntimeId,
+    StatePresenterKind, VcpuElasticityMode,
 };
 use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{
@@ -458,7 +459,18 @@ impl<D: VmmDriver> CoreKvmRuntime<D> {
             MobilityMode::LivePreCopy,
             MobilityMode::ShadowLiveRemus,
         ])
-        .with_checkpoint_abi(CheckpointAbi::KvmDirtyRam);
+        .with_checkpoint_abi(CheckpointAbi::KvmDirtyRam)
+        .with_vcpu_elasticity_mode(if cfg!(target_arch = "aarch64") {
+            VcpuElasticityMode::PsciHotplug
+        } else {
+            VcpuElasticityMode::AcpiHotplug
+        })
+        .with_isolation_class(IsolationClass::HardwareVm)
+        .with_guest_integration_level(match level {
+            KvmLevel::Level0Unikernel => GuestIntegrationLevel::BlackBox,
+            KvmLevel::Level1Vsock => GuestIntegrationLevel::CooperativeVsock,
+            KvmLevel::Level2FullGuest => GuestIntegrationLevel::FullAgent,
+        });
         Self {
             driver,
             host_id,

@@ -13,8 +13,9 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{FabricId, HostId, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
-    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
-    MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
+    ArtifactRoot, AttestationProfile, CheckpointAbi, IsolationClass, LivenessAndIdleSource,
+    MediaType, MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
+    VcpuElasticityMode,
 };
 use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
@@ -42,6 +43,13 @@ pub struct CoreVzRuntime {
 
 impl CoreVzRuntime {
     pub fn new(host_id: HostId, fabric_id: FabricId) -> Self {
+        Self::for_arch(host_id, fabric_id, std::env::consts::ARCH)
+    }
+
+    /// Describe `core.vz` as it behaves on a host of architecture `arch`, spelt as in [`std::env::consts::ARCH`].
+    ///
+    /// Virtualization.framework saves VM state on Apple silicon only, and encrypts it with a key of that host. So `aarch64` advertises [`CheckpointAbi::OpaqueCasDag`] restricted to the same host, and every other architecture advertises [`CheckpointAbi::None`] and refuses [`ExecutionRuntime::checkpoint`].
+    pub fn for_arch(host_id: HostId, fabric_id: FabricId, arch: &str) -> Self {
         let caps = RuntimeCapabilities {
             runtime_id: RuntimeId::new(CORE_VZ_RUNTIME_ID).expect("valid core.vz"),
             supported_media_types: vec![
@@ -56,7 +64,14 @@ impl CoreVzRuntime {
             extra: BTreeMap::new(),
         }
         .with_mobility_modes(&[MobilityMode::ColdCheckpoint])
-        .with_checkpoint_abi(CheckpointAbi::OpaqueCasDag);
+        .with_vcpu_elasticity_mode(VcpuElasticityMode::Fixed)
+        .with_isolation_class(IsolationClass::HardwareVm);
+        let caps = if arch == "aarch64" {
+            caps.with_checkpoint_abi(CheckpointAbi::OpaqueCasDag)
+                .with_same_host_restore_only(true)
+        } else {
+            caps.with_checkpoint_abi(CheckpointAbi::None)
+        };
         Self {
             host_id,
             fabric_id,
@@ -130,6 +145,11 @@ impl ExecutionRuntime for CoreVzRuntime {
     }
 
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
+        if self.caps.checkpoint_abi() == CheckpointAbi::None {
+            return Err(FabricError::Unsupported(
+                "core.vz saves VM state on Apple silicon only".into(),
+            ));
+        }
         let sessions = self.sessions.lock().await;
         let slot = sessions
             .get(&handle.session_id)
@@ -177,6 +197,7 @@ impl CoreHvfRuntime {
             max_concurrent_claims: 64,
             extra: BTreeMap::new(),
         }
+        .with_isolation_class(IsolationClass::HardwareVm)
         .with_mobility_modes(&[MobilityMode::ColdCheckpoint])
         .with_checkpoint_abi(CheckpointAbi::OpaqueCasDag);
         Self {
@@ -263,34 +284,59 @@ mod tests {
     use super::*;
     use fabric_schema::identity::derive_entity_id;
 
+    fn vz_claim() -> RuntimeClaimSpec {
+        RuntimeClaimSpec {
+            session_id: [0x10; 16],
+            entity_id: derive_entity_id(b"pk", b"s1").unwrap(),
+            runtime_id: RuntimeId::new(CORE_VZ_RUNTIME_ID).unwrap(),
+            artifact_root: ArtifactRoot {
+                root_hash: [0x11; 32],
+                media_type: MediaType(MediaType::RAW_CAS_DIR.into()),
+                size_bytes: 1024,
+                manifest_cbor: vec![0xa0],
+                boot_payload: None,
+                extra: BTreeMap::new(),
+            },
+            presenter_kind: StatePresenterKind::VmAttach,
+            liveness_source: LivenessAndIdleSource::HostFlowAndProxy,
+            attestation_profile: AttestationProfile::SignedArtifactOnly,
+            vcpus: 2,
+            memory_bytes: 128 * 1024 * 1024,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn core_vz_checkpoints_only_on_apple_silicon_and_only_for_the_same_host() {
+        let fid = FabricId([1, 2, 3, 4, 5]);
+        let hid = HostId([0xaa; 32]);
+
+        let arm = CoreVzRuntime::for_arch(hid, fid, "aarch64");
+        assert_eq!(arm.capabilities().checkpoint_abi(), CheckpointAbi::OpaqueCasDag);
+        assert_eq!(arm.capabilities().same_host_restore_only(), Ok(Some(true)));
+        let handle = arm.claim(vz_claim()).await.unwrap();
+        assert!(arm.checkpoint(&handle).await.is_ok());
+
+        let intel = CoreVzRuntime::for_arch(hid, fid, "x86_64");
+        assert_eq!(intel.capabilities().checkpoint_abi(), CheckpointAbi::None);
+        assert_eq!(intel.capabilities().same_host_restore_only(), Ok(None));
+        let handle = intel.claim(vz_claim()).await.unwrap();
+        assert!(matches!(
+            intel.checkpoint(&handle).await,
+            Err(FabricError::Unsupported(_))
+        ));
+    }
+
     #[tokio::test]
     async fn core_vz_and_hvf_runtimes_implement_execution_runtime() {
         let fid = FabricId([1, 2, 3, 4, 5]);
         let hid = HostId([0xaa; 32]);
         let ent = derive_entity_id(b"pk", b"s1").unwrap();
 
-        let vz = CoreVzRuntime::new(hid, fid);
+        let vz = CoreVzRuntime::for_arch(hid, fid, "aarch64");
         assert_eq!(vz.capabilities().runtime_id.as_str(), CORE_VZ_RUNTIME_ID);
         let h_vz = vz
-            .claim(RuntimeClaimSpec {
-                session_id: [0x10; 16],
-                entity_id: ent,
-                runtime_id: RuntimeId::new(CORE_VZ_RUNTIME_ID).unwrap(),
-                artifact_root: ArtifactRoot {
-                    root_hash: [0x11; 32],
-                    media_type: MediaType(MediaType::RAW_CAS_DIR.into()),
-                    size_bytes: 1024,
-                    manifest_cbor: vec![0xa0],
-                    boot_payload: None,
-                    extra: BTreeMap::new(),
-                },
-                presenter_kind: StatePresenterKind::VmAttach,
-                liveness_source: LivenessAndIdleSource::HostFlowAndProxy,
-                attestation_profile: AttestationProfile::SignedArtifactOnly,
-                vcpus: 2,
-                memory_bytes: 128 * 1024 * 1024,
-                extra: BTreeMap::new(),
-            })
+            .claim(vz_claim())
             .await
             .unwrap();
         let ck_vz = vz.checkpoint(&h_vz).await.unwrap();

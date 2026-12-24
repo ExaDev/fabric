@@ -71,7 +71,7 @@ fn gate_m20_runtime_capabilities_extra_roundtrip_and_defaults() {
             .contains(&MobilityMode::ShadowLiveRemus)
     );
 
-    let vz = CoreVzRuntime::new(host, fid);
+    let vz = CoreVzRuntime::for_arch(host, fid, "aarch64");
     assert_eq!(vz.capabilities().checkpoint_abi(), CheckpointAbi::OpaqueCasDag);
     assert_eq!(vz.capabilities().mobility_modes(), vec![MobilityMode::ColdCheckpoint]);
 

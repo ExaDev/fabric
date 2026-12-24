@@ -15,8 +15,9 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{FabricId, HostId, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
-    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
-    MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
+    ArtifactRoot, AttestationProfile, CheckpointAbi, IsolationClass, LivenessAndIdleSource,
+    MediaType, MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
+    VcpuElasticityMode,
 };
 use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
@@ -265,7 +266,9 @@ impl CoreVmmRuntime {
             MobilityMode::LivePreCopy,
             MobilityMode::ShadowLiveRemus,
         ])
-        .with_checkpoint_abi(CheckpointAbi::UnifiedArm64Vmm);
+        .with_checkpoint_abi(CheckpointAbi::UnifiedArm64Vmm)
+        .with_vcpu_elasticity_mode(VcpuElasticityMode::PsciHotplug)
+        .with_isolation_class(IsolationClass::HardwareVm);
         Self {
             host_id,
             fabric_id,
