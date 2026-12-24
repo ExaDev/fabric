@@ -488,6 +488,9 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     }
     println!("PHASE1 SIGNAL OK");
 
+    assert_commands_join_a_pid_namespace(&sock, &vm_id_hex).await;
+    println!("PHASE1 JOINED PID NAMESPACE OK");
+
     // 5. Interactive VmShell round-trip.
     let shell_stream = open_daemon_vm_shell(
         &sock,
@@ -595,4 +598,85 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+}
+
+/// Start commands in the PID namespace of a running one, as `exec` into a container does, and check that they are among its processes and end with it. Needs a guest kernel with `CONFIG_PID_NS`.
+async fn assert_commands_join_a_pid_namespace(sock: &Path, vm_id_hex: &str) {
+    let [container, joined] = [0x51, 0x52].map(|id| GuestExecId([id; 16]));
+    let exec = |argv: &[&str], exec_id, target: Option<GuestExecId>| DaemonControlReq::VmExec {
+        vm_id_hex: vm_id_hex.to_string(),
+        argv: argv.iter().map(ToString::to_string).collect(),
+        cwd: Some("/".into()),
+        env: Vec::new(),
+        stdin: Vec::new(),
+        exec_id,
+        process: None,
+        root: None,
+        pid_namespace: target.is_none().then_some(true),
+        join_pid_namespace: target,
+    };
+    let in_background = |request: DaemonControlReq| {
+        let sock = sock.to_path_buf();
+        tokio::spawn(async move { send_daemon_request(&sock, &request).await.unwrap() })
+    };
+    let signal = |exec_id, signal| DaemonControlReq::VmSignal {
+        vm_id_hex: vm_id_hex.to_string(),
+        exec_id,
+        signal,
+        all: false,
+    };
+    // The guest refuses a signal until it has started the command; 18 is `SIGCONT`, which changes nothing.
+    let running = async |exec_id| {
+        for _ in 0..200 {
+            let answer = send_daemon_request(sock, &signal(exec_id, 18)).await.unwrap();
+            if matches!(answer, DaemonControlResp::Ack) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the command {exec_id:?} was never there");
+    };
+
+    let first = in_background(exec(&["sleep", "4000001"], Some(container), None));
+    running(container).await;
+    let list = ["sh", "-c", "cat /proc/1/cmdline; echo; echo $$"];
+    let seen = send_daemon_request(sock, &exec(&list, None, Some(container))).await.unwrap();
+    let DaemonControlResp::GuestExec { exit_code: 0, stdout, .. } = seen else { panic!("{seen:?}") };
+    let output = String::from_utf8(stdout).unwrap();
+    assert!(output.starts_with("sleep") && output.contains("4000001"), "{output}");
+    assert_ne!(output.lines().last(), Some("1"), "{output}");
+
+    let command = VmCommand {
+        argv: list.map(ToString::to_string).to_vec(),
+        cwd: Some("/".into()),
+        join_pid_namespace: Some(container),
+        ..Default::default()
+    };
+    for tty in [false, true] {
+        let terminal = VmTerminal { tty: Some(tty), ..Default::default() };
+        let mut stream =
+            open_daemon_vm_shell(sock, vm_id_hex, command.clone(), terminal).await.unwrap();
+        let mut output = Vec::new();
+        let code = loop {
+            match read_cbor_frame::<_, ShellFrame>(&mut stream).await.unwrap() {
+                ShellFrame::Stdout(data) => output.extend(data),
+                ShellFrame::Exit(code) => break code,
+                _ => {}
+            }
+        };
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(code, 0, "{output}");
+        assert!(output.starts_with("sleep") && output.contains("4000001"), "{output}");
+    }
+
+    let second = in_background(exec(&["sleep", "4000002"], Some(joined), Some(container)));
+    running(joined).await;
+    let killed = send_daemon_request(sock, &signal(container, 9)).await.unwrap();
+    assert!(matches!(killed, DaemonControlResp::Ack), "{killed:?}");
+    for ended in [first, second] {
+        let ended = ended.await.unwrap();
+        assert!(matches!(ended, DaemonControlResp::GuestExec { exit_code: 137, .. }), "{ended:?}");
+    }
+    let refused = send_daemon_request(sock, &exec(&["true"], None, Some(container))).await.unwrap();
+    assert!(matches!(refused, DaemonControlResp::Error { .. }), "{refused:?}");
 }
