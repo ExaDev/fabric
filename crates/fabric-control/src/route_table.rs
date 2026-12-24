@@ -143,6 +143,14 @@ impl QuorumRouteTable {
             session_id,
             listeners,
         } = update;
+        for listener in &listeners {
+            let taken = self.sessions.values().flat_map(ListenerReplica::records).any(|held| {
+                held.member_id != listener.member_id && held.is_live() && held.endpoint.overlaps(&listener.endpoint)
+            });
+            if taken {
+                return Err(FabricError::AddrInUse(format!("{:?}", listener.endpoint)));
+            }
+        }
         if !listeners.is_empty() {
             self.sessions
                 .entry(session_id)
