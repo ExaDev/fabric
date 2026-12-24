@@ -79,7 +79,7 @@ impl PrincipalId {
 ///
 /// Wire form: a CBOR map with integer keys; new fields take the next unused key, so a reader that predates one skips it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
+#[cbor(array)]
 pub struct MachineOwnership {
     #[n(1)]
     pub host_id: HostId,
