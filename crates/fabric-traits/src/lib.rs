@@ -12,7 +12,8 @@ use fabric_schema::cose::{
     BalanceCheckpoint, CoseSign1Envelope, CoseSignEnvelope, StorageSettlementReceipt, UsageReceipt,
 };
 use fabric_schema::exec::{
-    HermeticMemoizeKey, MemoizeEntry, MemoizeOutput, MemoizeStdin, MemoizeTarget, SelfSyscallState,
+    HermeticMemoizeKey, MemoizeEntry, MemoizeOutput, MemoizeStdin, MemoizeTarget, ProcessAttributes,
+    SelfSyscallState,
 };
 use fabric_schema::identity::{EndpointRecord, EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
@@ -241,6 +242,19 @@ pub struct ExecSpec {
 const TRACE_VARIABLES: [&str; 3] = ["TRACEPARENT", "TRACESTATE", "BAGGAGE"];
 
 impl ExecSpec {
+    /// The part of this execution a guest applies to the process before it starts. The standard streams and the foreground process group in `state` are left out: they describe the caller's terminal, and the request that starts the command decides what the guest gives it instead.
+    pub fn process_attributes(&self) -> ProcessAttributes {
+        ProcessAttributes {
+            uid: self.uid,
+            gid: self.gid,
+            groups: self.state.groups.clone(),
+            umask: self.state.umask,
+            signals: self.state.signals,
+            rlimits: self.state.rlimits.clone(),
+            dropped_caps: self.state.dropped_caps,
+        }
+    }
+
     /// Level-1 memoize key of this execution on `target`, or `None` when a standard stream rules out memoization.
     pub fn memoize_key(&self, target: MemoizeTarget) -> Option<HermeticMemoizeKey> {
         Some(HermeticMemoizeKey {
