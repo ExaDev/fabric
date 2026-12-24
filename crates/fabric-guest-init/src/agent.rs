@@ -9,10 +9,13 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
-    GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN,
-    RawBuffer, ShellFrame, StreamRelayFrame, compute_stream_resume_mac,
+    GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
+    MAX_GUEST_RPC_FRAME_LEN, RawBuffer, ShellFrame, StreamRelayFrame, compute_stream_resume_mac,
 };
+
+use crate::commands::{self, CommandSlot};
 
 pub const DEFAULT_GUEST_PATH: &str =
     "/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -127,17 +130,108 @@ fn exit_code_of(status: io::Result<ExitStatus>) -> i32 {
     }
 }
 
+/// A command to run, however it was asked for.
+#[derive(Debug, Default)]
+struct GuestCommand {
+    argv: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    exec_id: Option<GuestExecId>,
+    /// `None` starts the command as the agent itself runs.
+    process: Option<ProcessAttributes>,
+}
+
+impl GuestCommand {
+    /// Take the command's place among the running ones, or say why it cannot start.
+    fn reserve_slot(&self) -> io::Result<CommandSlot> {
+        if let Some(process) = &self.process {
+            process
+                .validate()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+        CommandSlot::reserve(self.exec_id)
+    }
+
+    fn working_directory(&self, workspace_mounted: bool) -> &str {
+        self.cwd.as_deref().unwrap_or_else(|| default_cwd(workspace_mounted))
+    }
+
+    /// Give `cmd` the environment of the guest with that of the command over it. `shell` is the program a terminal session runs.
+    fn set_environment(&self, cmd: &mut Command, shell: Option<&str>) {
+        let uid = self.process.as_ref().map_or(0, |process| process.uid);
+        let account = Account::of(uid);
+        cmd.env_clear()
+            .env("PATH", DEFAULT_GUEST_PATH)
+            .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
+            .env("HOME", account.home)
+            .env("TERM", "xterm-256color");
+        if let Some(shell) = shell {
+            cmd.env("SHELL", shell);
+            if let Some(name) = account.name {
+                cmd.env("USER", name);
+            }
+        }
+        if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
+            cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
+        }
+        cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
+    }
+
+    /// The process attributes as the argument the `__pty-exec` and `__devtrap-exec` helpers take, since those have work to do as root before the command starts.
+    fn process_argument(&self) -> io::Result<String> {
+        Ok(serde_json::to_string(&self.process)?)
+    }
+}
+
+/// Have `command` start with the process attributes in `argument`, the counterpart of [`GuestCommand::process_argument`].
+pub(crate) fn apply_process_argument(command: &mut Command, argument: &str) -> io::Result<()> {
+    match serde_json::from_str::<Option<ProcessAttributes>>(argument)? {
+        Some(process) => fabric_linux_ffi::process_state::start_with(command, &process),
+        None => Ok(()),
+    }
+}
+
+/// Name and home directory of a user of the guest.
+#[derive(Debug, PartialEq, Eq)]
+struct Account {
+    /// `None` for a user `/etc/passwd` does not list.
+    name: Option<String>,
+    home: String,
+}
+
+impl Account {
+    fn of(uid: u32) -> Self {
+        // The guest agent's own user does not depend on what the image lists.
+        if uid == 0 {
+            return Self { name: Some("root".into()), home: "/root".into() };
+        }
+        // An image need not have the file.
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        Self::listed(&passwd, uid).unwrap_or(Self { name: None, home: "/".into() })
+    }
+
+    /// The entry for `uid` in the text of an `/etc/passwd`.
+    fn listed(passwd: &str, uid: u32) -> Option<Self> {
+        passwd.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            let [name, _, id, _, _, home, ..] = fields[..] else {
+                return None;
+            };
+            (id.parse() == Ok(uid)).then(|| Self { name: Some(name.into()), home: home.into() })
+        })
+    }
+}
+
 fn execute_oneshot(
-    argv: &[String],
-    cwd: Option<&str>,
-    env: &[(String, String)],
+    command: &GuestCommand,
     stdin_bytes: Vec<u8>,
     workspace_mounted: bool,
-) -> GuestAgentResp {
-    let Some((prog, args)) = argv.split_first() else {
-        return GuestAgentResp::Error {
+) -> io::Result<GuestAgentResp> {
+    let slot = command.reserve_slot()?;
+    let Some((prog, args)) = command.argv.split_first() else {
+        return Ok(GuestAgentResp::Error {
             message: "empty argv".into(),
-        };
+        });
     };
     let use_devtrap = Path::new(crate::devtrap::DEVTRAP_SOCK_PATH).exists()
         && Path::new(crate::seams::FABRIC_STUB_EXEC_PATH).is_file()
@@ -145,40 +239,38 @@ fn execute_oneshot(
         && !prog.ends_with("/stub-exec");
     let mut cmd = if use_devtrap {
         let mut c = Command::new(crate::seams::FABRIC_STUB_EXEC_PATH);
-        c.arg("__devtrap-exec").arg(prog).args(args);
+        c.arg("__devtrap-exec")
+            .arg(command.process_argument()?)
+            .arg(prog)
+            .args(args);
         c
     } else {
         let mut c = Command::new(prog);
         c.args(args);
+        if let Some(process) = &command.process {
+            fabric_linux_ffi::process_state::start_with(&mut c, process)?;
+        }
         c
     };
-    cmd.env_clear()
-        .env("PATH", DEFAULT_GUEST_PATH)
-        .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
-        .env("HOME", "/root")
-        .env("TERM", "xterm-256color")
-        .current_dir(cwd.unwrap_or_else(|| default_cwd(workspace_mounted)))
+    command.set_environment(&mut cmd, None);
+    cmd.current_dir(command.working_directory(workspace_mounted))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
-        cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
-    }
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
+    lead_own_group(&mut cmd, command);
 
     let mut child = match cmd.spawn() {
         Ok(c) => {
+            slot.started(&c);
             place_pid_in_workload_cgroup(c.id());
             c
         }
         Err(e) => {
-            return GuestAgentResp::ExecResult {
+            return Ok(GuestAgentResp::ExecResult {
                 exit_code: 127,
                 stdout: Vec::new(),
                 stderr: format!("exec {prog}: {e}\n").into_bytes(),
-            };
+            });
         }
     };
 
@@ -208,35 +300,43 @@ fn execute_oneshot(
     if let Some(t) = stdin_writer {
         let _ = t.join();
     }
-    let exit_code = exit_code_of(child.wait());
-    let stdout = stdout_reader
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let exit_code = exit_code_of(slot.finish(child, || {
+        stdout = stdout_reader
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
+        stderr = stderr_reader
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
+    }));
 
-    GuestAgentResp::ExecResult {
+    Ok(GuestAgentResp::ExecResult {
         exit_code,
         stdout,
         stderr,
+    })
+}
+
+/// Give a command that can be signalled a process group of its own, so that a signal to the group does not reach the agent. One with a terminal leads a session already.
+fn lead_own_group(cmd: &mut Command, command: &GuestCommand) {
+    use std::os::unix::process::CommandExt;
+
+    if command.exec_id.is_some() {
+        cmd.process_group(0);
     }
 }
 
 /// Multi-call child helper: creates a new session, attaches `<slave_pts>` as controlling TTY,
-/// dup2s stdin/stdout/stderr onto it, chdirs into `<cwd>`, and execs `<prog> [args...]`.
+/// dup2s stdin/stdout/stderr onto it, chdirs into `<cwd>`, and execs `<prog> [args...]` with the
+/// attributes in `<process>`.
 #[cfg(unix)]
 pub fn run_pty_exec_helper(args: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
 
-    if args.len() < 3 {
-        eprintln!("__pty-exec: expected <slave_pts> <cwd> <prog> [args...]");
+    let [slave_path, cwd, process, prog, prog_args @ ..] = args else {
+        eprintln!("__pty-exec: expected <slave_pts> <cwd> <process> <prog> [args...]");
         return 127;
-    }
-    let slave_path = &args[0];
-    let cwd = &args[1];
-    let prog = &args[2];
-    let prog_args = &args[3..];
+    };
 
     let _ = rustix::process::setsid();
     let slave = match std::fs::OpenOptions::new()
@@ -259,7 +359,13 @@ pub fn run_pty_exec_helper(args: &[String]) -> i32 {
     }
     drop(slave);
     let _ = std::env::set_current_dir(cwd);
-    let err = Command::new(prog).args(prog_args).exec();
+    let mut command = Command::new(prog);
+    command.args(prog_args);
+    if let Err(e) = apply_process_argument(&mut command, process) {
+        eprintln!("__pty-exec {prog}: {e}");
+        return 127;
+    }
+    let err = command.exec();
     eprintln!("__pty-exec exec {prog}: {err}");
     127
 }
@@ -335,8 +441,8 @@ fn pty_helper_binary() -> std::path::PathBuf {
 #[cfg(unix)]
 fn serve_shell_session_pty<S: DuplexStream>(
     stream: S,
-    argv: &[String],
-    cwd: Option<&str>,
+    command: &GuestCommand,
+    slot: CommandSlot,
     workspace_mounted: bool,
     rows: Option<u16>,
     cols: Option<u16>,
@@ -350,15 +456,15 @@ fn serve_shell_session_pty<S: DuplexStream>(
     let writer = Arc::new(Mutex::new(stream));
 
     let fallback_argv = default_shell_argv();
-    let chosen = if argv.is_empty() {
+    let chosen = if command.argv.is_empty() {
         fallback_argv.as_slice()
     } else {
-        argv
+        command.argv.as_slice()
     };
     let (prog, args) = chosen
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
-    let eff_cwd = cwd.unwrap_or_else(|| default_cwd(workspace_mounted));
+    let process_argument = command.process_argument()?;
 
     let init_pty = (|| -> io::Result<(std::fs::File, String, std::fs::File)> {
         let master_fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
@@ -415,22 +521,14 @@ fn serve_shell_session_pty<S: DuplexStream>(
     let mut cmd = Command::new(&helper_bin);
     cmd.arg("__pty-exec")
         .arg(&slave_path)
-        .arg(eff_cwd)
+        .arg(command.working_directory(workspace_mounted))
+        .arg(process_argument)
         .arg(prog)
         .args(args)
-        .env_clear()
-        .env("PATH", DEFAULT_GUEST_PATH)
-        .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
-        .env("HOME", "/root")
-        .env("USER", "root")
-        .env("SHELL", prog)
-        .env("TERM", "xterm-256color")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
-        cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
-    }
+    command.set_environment(&mut cmd, Some(prog));
 
     let mut child = match cmd.spawn() {
         Ok(c) => {
@@ -461,6 +559,8 @@ fn serve_shell_session_pty<S: DuplexStream>(
         }
     }
     drop(slave_keepalive);
+    // Not before: until then the helper has not left the process group of the agent.
+    slot.started(&child);
 
     let mut master_reader = master_file.try_clone()?;
     let master_writer = Arc::new(Mutex::new(master_file));
@@ -521,8 +621,9 @@ fn serve_shell_session_pty<S: DuplexStream>(
         }
     });
 
-    let code = exit_code_of(child.wait());
-    let _ = stdout_thread.join();
+    let code = exit_code_of(slot.finish(child, || {
+        let _ = stdout_thread.join();
+    }));
     if let Ok(mut w) = writer.lock() {
         let _ = write_frame(&mut *w, &ShellFrame::Exit(code));
         w.shutdown_write();
@@ -532,29 +633,34 @@ fn serve_shell_session_pty<S: DuplexStream>(
     Ok(())
 }
 
+/// Answer a request that starts nothing because of `reason`.
+fn refuse<S: DuplexStream>(stream: &mut S, reason: &io::Error) -> io::Result<()> {
+    write_frame(stream, &GuestAgentResp::Error { message: reason.to_string() })
+}
+
 fn serve_shell_session<S: DuplexStream>(
-    stream: S,
-    argv: &[String],
-    cwd: Option<&str>,
+    mut stream: S,
+    command: &GuestCommand,
     workspace_mounted: bool,
     tty: Option<bool>,
     rows: Option<u16>,
     cols: Option<u16>,
 ) -> io::Result<()> {
+    let slot = match command.reserve_slot() {
+        Ok(slot) => slot,
+        Err(e) => return refuse(&mut stream, &e),
+    };
     #[cfg(unix)]
     if tty == Some(true) {
-        return serve_shell_session_pty(stream, argv, cwd, workspace_mounted, rows, cols);
+        return serve_shell_session_pty(stream, command, slot, workspace_mounted, rows, cols);
     }
     let _ = (tty, rows, cols);
 
-    let mut reader = stream.try_clone_stream()?;
-    let writer = Arc::new(Mutex::new(stream));
-
     let fallback_argv = default_shell_argv();
-    let chosen = if argv.is_empty() {
+    let chosen = if command.argv.is_empty() {
         fallback_argv.as_slice()
     } else {
-        argv
+        command.argv.as_slice()
     };
     let (prog, args) = chosen
         .split_first()
@@ -563,20 +669,23 @@ fn serve_shell_session<S: DuplexStream>(
     let mut cmd_sh = Command::new(prog);
     cmd_sh
         .args(args)
-        .env_clear()
-        .env("PATH", DEFAULT_GUEST_PATH)
-        .env("LD_LIBRARY_PATH", DEFAULT_GUEST_LD_LIBRARY_PATH)
-        .env("HOME", "/root")
-        .env("TERM", "xterm-256color")
-        .current_dir(cwd.unwrap_or_else(|| default_cwd(workspace_mounted)))
+        .current_dir(command.working_directory(workspace_mounted))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
-        cmd_sh.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
+    command.set_environment(&mut cmd_sh, None);
+    lead_own_group(&mut cmd_sh, command);
+    if let Some(process) = &command.process {
+        if let Err(e) = fabric_linux_ffi::process_state::start_with(&mut cmd_sh, process) {
+            return refuse(&mut stream, &e);
+        }
     }
+
+    let mut reader = stream.try_clone_stream()?;
+    let writer = Arc::new(Mutex::new(stream));
     let mut child = match cmd_sh.spawn() {
         Ok(c) => {
+            slot.started(&c);
             place_pid_in_workload_cgroup(c.id());
             c
         }
@@ -671,13 +780,14 @@ fn serve_shell_session<S: DuplexStream>(
         })
     });
 
-    let code = exit_code_of(child.wait());
-    if let Some(t) = stdout_thread {
-        let _ = t.join();
-    }
-    if let Some(t) = stderr_thread {
-        let _ = t.join();
-    }
+    let code = exit_code_of(slot.finish(child, || {
+        if let Some(t) = stdout_thread {
+            let _ = t.join();
+        }
+        if let Some(t) = stderr_thread {
+            let _ = t.join();
+        }
+    }));
     if let Ok(mut w) = writer.lock() {
         let _ = write_frame(&mut *w, &ShellFrame::Exit(code));
         w.shutdown_write();
@@ -1002,6 +1112,18 @@ fn serve_tcp_dial<S: DuplexStream>(mut stream: S, addr: &str) -> io::Result<()> 
     Ok(())
 }
 
+fn serve_exec<S: DuplexStream>(
+    stream: &mut S,
+    command: &GuestCommand,
+    stdin: Vec<u8>,
+    workspace_mounted: bool,
+) -> io::Result<()> {
+    match execute_oneshot(command, stdin, workspace_mounted) {
+        Ok(resp) => write_frame(stream, &resp),
+        Err(e) => refuse(stream, &e),
+    }
+}
+
 /// Serve a single host-initiated `GuestAgentReq` connection over `stream`.
 pub fn serve_guest_agent_stream<S: DuplexStream>(
     mut stream: S,
@@ -1029,8 +1151,19 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             env,
             stdin,
         } => {
-            let resp = execute_oneshot(&argv, cwd.as_deref(), &env, stdin, workspace_mounted);
-            write_frame(&mut stream, &resp)?;
+            let command = GuestCommand { argv, cwd, env, ..Default::default() };
+            serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
+        }
+        GuestAgentReq::ExecProcess {
+            argv,
+            cwd,
+            env,
+            stdin,
+            exec_id,
+            process,
+        } => {
+            let command = GuestCommand { argv, cwd, env, exec_id, process };
+            serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecIsolated {
             argv,
@@ -1050,8 +1183,13 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
                 eff_cwd.clone(),
             ];
             wrapped.extend(argv);
-            let resp = execute_oneshot(&wrapped, Some(&eff_cwd), &env, stdin, workspace_mounted);
-            write_frame(&mut stream, &resp)?;
+            let command = GuestCommand {
+                argv: wrapped,
+                cwd: Some(eff_cwd),
+                env,
+                ..Default::default()
+            };
+            serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ShellStart {
             argv,
@@ -1060,16 +1198,30 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             rows,
             cols,
         } => {
-            serve_shell_session(
-                stream,
-                &argv,
-                cwd.as_deref(),
-                workspace_mounted,
-                tty,
-                rows,
-                cols,
-            )?;
+            let command = GuestCommand { argv, cwd, ..Default::default() };
+            serve_shell_session(stream, &command, workspace_mounted, tty, rows, cols)?;
         }
+        GuestAgentReq::ShellStartProcess {
+            argv,
+            cwd,
+            tty,
+            rows,
+            cols,
+            env,
+            exec_id,
+            process,
+        } => {
+            let command = GuestCommand { argv, cwd, env, exec_id, process };
+            serve_shell_session(stream, &command, workspace_mounted, tty, rows, cols)?;
+        }
+        GuestAgentReq::Signal {
+            exec_id,
+            signal,
+            all,
+        } => match commands::signal(exec_id, signal, all) {
+            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
+            Err(e) => refuse(&mut stream, &e)?,
+        },
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;
         }
@@ -1714,4 +1866,35 @@ fn bridge_stdio_stream<S: DuplexStream>(mut stream: S) -> io::Result<()> {
     let _ = stdout.flush();
     drop(t);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\nbroken line\napp:x:1000:1000::/srv/app:/bin/sh\n";
+
+    #[test]
+    fn a_user_has_the_home_directory_the_guest_lists() {
+        assert_eq!(
+            Account::listed(PASSWD, 1000),
+            Some(Account { name: Some("app".into()), home: "/srv/app".into() })
+        );
+        assert_eq!(Account::listed(PASSWD, 1001), None);
+    }
+
+    #[test]
+    fn helpers_read_back_the_attributes_they_are_given() {
+        let none = GuestCommand::default().process_argument().unwrap();
+        apply_process_argument(&mut Command::new("true"), &none).unwrap();
+
+        // The value is refused, which shows that the helper got it.
+        let nobody = ProcessAttributes { uid: u32::MAX, ..Default::default() };
+        let command = GuestCommand { process: Some(nobody), ..Default::default() };
+        let argument = command.process_argument().unwrap();
+        let refused = apply_process_argument(&mut Command::new("true"), &argument).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+
+        assert!(apply_process_argument(&mut Command::new("true"), "{}").is_err());
+    }
 }

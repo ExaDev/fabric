@@ -4,6 +4,7 @@
 //! - Guest -> Host (`HOST_FLEET_VSOCK_PORT = 5001`): `FleetStatus`, `FleetExec`, `FleetTcpConnect`,
 //!   `WorkspaceSync`, `GpuDispatch` (used by `fabric-offload` inside the guest).
 
+use crate::exec::ProcessAttributes;
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,13 @@ pub const GUEST_AGENT_VSOCK_PORT: u32 = 5000;
 
 /// Virtio-vsock port where host `fabricd` listens for guest-initiated fleet offload RPCs.
 pub const HOST_FLEET_VSOCK_PORT: u32 = 5001;
+
+/// Name of one guest command, chosen by whoever starts it so that a signal can be sent before the command has answered. It has to differ from that of every other command running in the same guest.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+#[cbor(transparent)]
+pub struct GuestExecId(#[cbor(with = "minicbor::bytes")] pub [u8; 16]);
 
 /// Request sent from host `fabricd` to the guest `AF_VSOCK` agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
@@ -86,6 +94,54 @@ pub enum GuestAgentReq {
     },
     #[n(9)]
     Telemetry,
+    /// `Exec` with an identity and process state. A separate request, because an agent that does not know these fields would skip them and run the command as root.
+    #[n(10)]
+    ExecProcess {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        cwd: Option<String>,
+        #[n(2)]
+        env: Vec<(String, String)>,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+        #[n(4)]
+        exec_id: Option<GuestExecId>,
+        #[n(5)]
+        process: Option<ProcessAttributes>,
+    },
+    /// `ShellStart` with an environment, an identity and process state; separate for the same reason as `ExecProcess`.
+    #[n(11)]
+    ShellStartProcess {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        cwd: Option<String>,
+        #[n(2)]
+        tty: Option<bool>,
+        #[n(3)]
+        rows: Option<u16>,
+        #[n(4)]
+        cols: Option<u16>,
+        #[n(5)]
+        env: Vec<(String, String)>,
+        #[n(6)]
+        exec_id: Option<GuestExecId>,
+        #[n(7)]
+        process: Option<ProcessAttributes>,
+    },
+    /// Send a signal to a running command. Answered with `Ack` once it is sent, or `Error` when no such command is running.
+    #[n(12)]
+    Signal {
+        #[n(0)]
+        exec_id: GuestExecId,
+        /// Linux signal number, 1 to 64.
+        #[n(1)]
+        signal: u32,
+        /// Signal the whole process group of the command instead of only its first process.
+        #[n(2)]
+        all: bool,
+    },
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.

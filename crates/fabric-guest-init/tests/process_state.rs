@@ -1,0 +1,465 @@
+#![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! A command started by the guest agent has the identity, limits and signal state its request asks for, as the kernel reports them for the command itself, and can be signalled while it runs.
+//!
+//! Every way of starting a command is covered. The tests that need root to give it up are ignored by default; run them with `sudo` as the test runner.
+
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::Once;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
+use fabric_guest_init::devtrap::DEVTRAP_SOCK_PATH;
+use fabric_guest_init::seams::FABRIC_STUB_EXEC_PATH;
+use fabric_linux_ffi::seccomp::run_devtrap_supervisor;
+use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit, SignalState};
+use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, GuestExecId, ShellFrame};
+use rustix::thread::{
+    CapabilitySet, capabilities, configure_capability_in_ambient_set, set_capabilities,
+};
+
+const SIGUSR1: u32 = 10;
+const SIGTERM: u32 = 15;
+const SIGKILL: u32 = 9;
+
+/// How a request has the agent start its command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Start {
+    Exec,
+    Pipes,
+    Terminal,
+}
+
+const EVERY_START: [Start; 3] = [Start::Exec, Start::Pipes, Start::Terminal];
+
+/// A connection to an agent serving one request on a thread of its own, which has the capabilities of the calling thread.
+fn connect() -> UnixStream {
+    static HELPER: Once = Once::new();
+    HELPER.call_once(|| {
+        std::env::set_var("FABRIC_PTY_HELPER_BIN", env!("CARGO_BIN_EXE_fabric-guest-init"));
+    });
+    let (client, server) = UnixStream::pair().unwrap();
+    // A lost command fails its test instead of stalling the run.
+    client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    std::thread::spawn(move || serve_guest_agent_stream(server, false, "test", None));
+    client
+}
+
+fn call(request: &GuestAgentReq) -> GuestAgentResp {
+    let mut agent = connect();
+    write_frame(&mut agent, request).unwrap();
+    read_frame(&mut agent).unwrap()
+}
+
+#[derive(Debug, Clone, Default)]
+struct Run {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    exec_id: Option<GuestExecId>,
+    process: Option<ProcessAttributes>,
+}
+
+impl Run {
+    fn new(argv: &[&str]) -> Self {
+        Self { argv: argv.iter().map(ToString::to_string).collect(), ..Self::default() }
+    }
+
+    fn with_process(self, process: &ProcessAttributes) -> Self {
+        Self { process: Some(process.clone()), ..self }
+    }
+
+    fn named(self, id: u8) -> Self {
+        Self { exec_id: Some(GuestExecId([id; 16])), ..self }
+    }
+
+    /// Exit code and output of the command, or why the agent did not start it.
+    fn start(self, start: Start) -> Result<(i32, String), String> {
+        let Self { argv, env, exec_id, process } = self;
+        let cwd = Some("/".to_string());
+        let mut agent = connect();
+        if start == Start::Exec {
+            let stdin = Vec::new();
+            let request = GuestAgentReq::ExecProcess { argv, cwd, env, stdin, exec_id, process };
+            write_frame(&mut agent, &request).unwrap();
+            return match read_frame(&mut agent).unwrap() {
+                GuestAgentResp::ExecResult { exit_code, stdout, stderr } => {
+                    Ok((exit_code, String::from_utf8([stdout, stderr].concat()).unwrap()))
+                }
+                GuestAgentResp::Error { message } => Err(message),
+                other => panic!("unexpected response {other:?}"),
+            };
+        }
+        let request = GuestAgentReq::ShellStartProcess {
+            argv,
+            cwd,
+            tty: Some(start == Start::Terminal),
+            rows: None,
+            cols: None,
+            env,
+            exec_id,
+            process,
+        };
+        write_frame(&mut agent, &request).unwrap();
+        match read_frame(&mut agent).unwrap() {
+            GuestAgentResp::StreamReady => {}
+            GuestAgentResp::Error { message } => return Err(message),
+            other => panic!("unexpected response {other:?}"),
+        }
+        // Two threads of the agent send these, so their order is not that of the command.
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        loop {
+            match read_frame(&mut agent).unwrap() {
+                ShellFrame::Stdout(bytes) => stdout.extend(bytes),
+                ShellFrame::Stderr(bytes) => stderr.extend(bytes),
+                // A terminal ends its lines with a carriage return as well.
+                ShellFrame::Exit(code) => {
+                    let output = String::from_utf8([stdout, stderr].concat()).unwrap();
+                    return Ok((code, output.replace('\r', "")));
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    fn in_background(self, start: Start) -> JoinHandle<Result<(i32, String), String>> {
+        std::thread::spawn(move || self.start(start))
+    }
+}
+
+/// Send a signal to the command `id`, waiting for the agent to start it first.
+fn signal_running(id: u8, signal: u32, all: bool) {
+    let request = GuestAgentReq::Signal { exec_id: GuestExecId([id; 16]), signal, all };
+    for _ in 0..1000 {
+        match call(&request) {
+            GuestAgentResp::Ack => return,
+            GuestAgentResp::Error { .. } => std::thread::sleep(Duration::from_millis(10)),
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+    panic!("the command {id} was never there to be signalled");
+}
+
+fn wait_for(file: &Path) {
+    for _ in 0..1000 {
+        if file.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the command never created {}", file.display());
+}
+
+/// The words after `name` in a report of `/proc/<pid>/status` or `/proc/<pid>/limits`.
+fn field<'a>(report: &'a str, name: &str) -> Vec<&'a str> {
+    let line = report.lines().find_map(|line| line.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("no {name} in {report}")).split_whitespace().collect()
+}
+
+/// A field that holds one set of capabilities or signals.
+fn mask(report: &str, name: &str) -> u64 {
+    u64::from_str_radix(field(report, name)[0], 16).unwrap()
+}
+
+/// What the kernel says of a process started with `process`.
+fn status(start: Start, process: &ProcessAttributes) -> String {
+    let run = Run::new(&["cat", "/proc/self/status"]).with_process(process);
+    let (code, report) = run.start(start).unwrap();
+    assert_eq!(code, 0, "{start:?}: {report}");
+    report
+}
+
+/// Without root the tests below would show nothing.
+fn assert_root() {
+    let own = std::fs::read_to_string("/proc/self/status").unwrap();
+    assert_eq!(field(&own, "Uid:")[1], "0", "run this test as root");
+}
+
+#[test]
+#[ignore = "needs root to give it up"]
+fn the_command_runs_as_the_user_and_groups_asked_for() {
+    assert_root();
+    let process =
+        ProcessAttributes { uid: 1000, gid: 1001, groups: vec![10, 20], ..Default::default() };
+    for start in EVERY_START {
+        let report = status(start, &process);
+        assert_eq!(field(&report, "Uid:"), ["1000"; 4], "{start:?}");
+        assert_eq!(field(&report, "Gid:"), ["1001"; 4], "{start:?}");
+        assert_eq!(field(&report, "Groups:"), ["10", "20"], "{start:?}");
+        assert_eq!(mask(&report, "CapEff:"), 0, "{start:?}: a user has no capabilities");
+        assert_eq!(mask(&report, "CapPrm:"), 0, "{start:?}: a user has no capabilities");
+        // The groups of the agent do not carry over.
+        let alone = status(start, &ProcessAttributes { groups: Vec::new(), ..process.clone() });
+        assert!(field(&alone, "Groups:").is_empty(), "{start:?}: {alone}");
+    }
+}
+
+#[test]
+#[ignore = "needs root to give it up"]
+fn a_user_can_open_its_standard_streams_by_name() {
+    assert_root();
+    let process = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };
+    for start in EVERY_START {
+        let script = "id -u; echo out > /dev/stdout; echo err > /dev/stderr";
+        let run = Run::new(&["sh", "-c", script]);
+        let (code, output) = run.with_process(&process).start(start).unwrap();
+        assert_eq!((code, output.as_str()), (0, "1000\nout\nerr\n"), "{start:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs root to give it up"]
+fn the_command_starts_with_the_umask() {
+    assert_root();
+    for start in EVERY_START {
+        for (umask, shown) in [(0o027, "0027"), (0, "0000")] {
+            let report = status(start, &ProcessAttributes { umask, ..Default::default() });
+            assert_eq!(field(&report, "Umask:"), [shown], "{start:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs root to give it up"]
+fn the_command_starts_with_the_resource_limits() {
+    assert_root();
+    let own = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let process = ProcessAttributes {
+        // The limits hold for a user, who could not have set the second one.
+        uid: 1000,
+        gid: 1000,
+        rlimits: vec![
+            ResourceLimit { resource: 7, soft: 256, hard: 512 },
+            ResourceLimit { resource: 8, soft: u64::MAX, hard: u64::MAX },
+        ],
+        ..Default::default()
+    };
+    for start in EVERY_START {
+        let run = Run::new(&["cat", "/proc/self/limits"]).with_process(&process);
+        let (code, report) = run.start(start).unwrap();
+        assert_eq!(code, 0, "{start:?}: {report}");
+        assert_eq!(field(&report, "Max open files"), ["256", "512", "files"], "{start:?}");
+        let locked = field(&report, "Max locked memory");
+        assert_eq!(locked, ["unlimited", "unlimited", "bytes"], "{start:?}");
+        let unlisted = "Max stack size";
+        assert_eq!(field(&report, unlisted), field(&own, unlisted), "{start:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs root to give it up"]
+fn the_command_starts_without_the_dropped_capabilities() {
+    assert_root();
+    // The agent thread inherits these from this one, so that there is something to drop from every set.
+    let held = CapabilitySet::CHOWN | CapabilitySet::KILL | CapabilitySet::NET_RAW;
+    let mut sets = capabilities(None).unwrap();
+    sets.inheritable = held;
+    set_capabilities(None, sets).unwrap();
+    for capability in held {
+        configure_capability_in_ambient_set(capability, true).unwrap();
+    }
+
+    for start in EVERY_START {
+        let before = status(start, &ProcessAttributes::default());
+        assert_eq!(mask(&before, "CapInh:"), held.bits(), "{start:?}");
+        assert_eq!(mask(&before, "CapAmb:"), held.bits(), "{start:?}");
+        let bounding = mask(&before, "CapBnd:");
+
+        let sys_admin = CapabilitySet::SYS_ADMIN.bits();
+        assert_ne!(bounding & sys_admin, 0, "{start:?}: nothing to drop");
+        let dropped_caps = DroppedCapabilities {
+            bounding: sys_admin,
+            inheritable: CapabilitySet::KILL.bits(),
+            ambient: CapabilitySet::NET_RAW.bits(),
+        };
+        let after = status(start, &ProcessAttributes { dropped_caps, ..Default::default() });
+        let left = [CapabilitySet::CHOWN, CapabilitySet::NET_RAW].map(|set| set.bits());
+        assert_eq!(mask(&after, "CapBnd:"), bounding & !sys_admin, "{start:?}");
+        assert_eq!(mask(&after, "CapInh:"), left[0] | left[1], "{start:?}");
+        assert_eq!(mask(&after, "CapAmb:"), left[0], "{start:?}");
+        assert_eq!(mask(&after, "CapEff:") & sys_admin, 0, "{start:?}: root still has it");
+
+        let every = DroppedCapabilities { bounding: u64::MAX, inheritable: u64::MAX, ambient: u64::MAX };
+        let none = status(start, &ProcessAttributes { dropped_caps: every, ..Default::default() });
+        for set in ["CapBnd:", "CapInh:", "CapAmb:", "CapPrm:", "CapEff:"] {
+            assert_eq!(mask(&none, set), 0, "{start:?}: {set}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs root to give it up"]
+fn the_command_starts_with_the_signal_dispositions_and_mask() {
+    assert_root();
+    // SIGPIPE is the one the Rust runtime changes by itself, and 64 the last there is.
+    let asked = SignalState { blocked: 1 << (SIGUSR1 - 1), ignored: 1 << (13 - 1) | 1 << (64 - 1) };
+    for start in EVERY_START {
+        for signals in [asked, SignalState::default()] {
+            let report = status(start, &ProcessAttributes { signals, ..Default::default() });
+            assert_eq!(mask(&report, "SigIgn:"), signals.ignored, "{start:?}");
+            assert_eq!(mask(&report, "SigBlk:"), signals.blocked, "{start:?}");
+        }
+    }
+}
+
+/// Set for the run of a test inside a mount namespace of its own.
+const IN_NAMESPACE: &str = "FABRIC_TEST_IN_NAMESPACE";
+
+/// In a guest, `Exec` has a helper install a filter that reports the opening of files to a supervisor. The agent looks for both under `/run`, so the test runs itself again with an empty one.
+#[test]
+#[ignore = "needs root to give it up"]
+fn a_command_with_a_file_supervisor_has_its_state_and_signals() {
+    assert_root();
+    if std::env::var_os(IN_NAMESPACE).is_none() {
+        let again = std::process::Command::new("unshare")
+            .args(["--mount", "sh", "-ec", "mount -t tmpfs tmpfs /run; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg("a_command_with_a_file_supervisor_has_its_state_and_signals")
+            .env(IN_NAMESPACE, "1")
+            .status()
+            .unwrap();
+        assert!(again.success());
+        return;
+    }
+
+    let helper = Path::new(FABRIC_STUB_EXEC_PATH);
+    std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_fabric-guest-init"), helper).unwrap();
+    let supervisor = UnixListener::bind(DEVTRAP_SOCK_PATH).unwrap();
+    std::thread::spawn(move || run_devtrap_supervisor(supervisor, |_, _| {}));
+
+    let process = ProcessAttributes {
+        uid: 1000,
+        gid: 1001,
+        groups: vec![10, 20],
+        umask: 0o027,
+        signals: SignalState { blocked: 1 << (SIGUSR1 - 1), ignored: 1 << (13 - 1) },
+        rlimits: vec![ResourceLimit { resource: 7, soft: 256, hard: 512 }],
+        dropped_caps: DroppedCapabilities {
+            bounding: CapabilitySet::SYS_ADMIN.bits(),
+            ..Default::default()
+        },
+    };
+    let run = Run::new(&["cat", "/proc/self/status", "/proc/self/limits"]).with_process(&process);
+    let (code, report) = run.start(Start::Exec).unwrap();
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(field(&report, "Seccomp:"), ["2"], "the command has no filter");
+    assert_eq!(field(&report, "Uid:"), ["1000"; 4]);
+    assert_eq!(field(&report, "Gid:"), ["1001"; 4]);
+    assert_eq!(field(&report, "Groups:"), ["10", "20"]);
+    assert_eq!(field(&report, "Umask:"), ["0027"]);
+    assert_eq!(mask(&report, "SigBlk:"), process.signals.blocked);
+    assert_eq!(mask(&report, "SigIgn:"), process.signals.ignored);
+    assert_eq!(field(&report, "Max open files"), ["256", "512", "files"]);
+    assert_eq!(mask(&report, "CapBnd:") & process.dropped_caps.bounding, 0);
+
+    // The supervisor opens nothing itself, so the user gets no further than its permissions.
+    let user = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };
+    let roots = tempfile::NamedTempFile::new().unwrap();
+    let cat = Run::new(&["cat", roots.path().to_str().unwrap()]).with_process(&user);
+    let (code, output) = cat.start(Start::Exec).unwrap();
+    assert_eq!(code, 1);
+    assert!(output.contains("Permission denied"), "{output}");
+
+    let running = Run::new(&["sleep", "1000"]).named(40).in_background(Start::Exec);
+    signal_running(40, SIGTERM, false);
+    assert_eq!(running.join().unwrap(), Ok((128 + 15, String::new())));
+}
+
+#[test]
+fn a_command_whose_state_cannot_be_applied_does_not_run() {
+    let nobody = ProcessAttributes { uid: u32::MAX, ..Default::default() };
+    for start in EVERY_START {
+        let refusal = Run::new(&["echo", "ran"]).with_process(&nobody).start(start).unwrap_err();
+        assert!(refusal.contains("not a user"), "{start:?}: {refusal}");
+    }
+}
+
+#[test]
+fn the_command_has_the_environment_asked_for() {
+    for start in EVERY_START {
+        let mut run = Run::new(&["sh", "-c", "echo \"$MARK $HOME $PATH\""]);
+        run.env = [("MARK", "here"), ("HOME", "/elsewhere"), ("PATH", "/usr/bin:/bin")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .to_vec();
+        let (code, output) = run.start(start).unwrap();
+        assert_eq!((code, output.as_str()), (0, "here /elsewhere /usr/bin:/bin\n"), "{start:?}");
+    }
+}
+
+/// The program that prepares a terminal has options of its own, which are not those of the command.
+#[test]
+fn arguments_of_a_command_do_not_reach_the_helper() {
+    for start in EVERY_START {
+        let (code, output) = Run::new(&["echo", "--check-policy"]).start(start).unwrap();
+        assert_eq!((code, output.as_str()), (0, "--check-policy\n"), "{start:?}");
+    }
+}
+
+#[test]
+fn a_running_command_receives_a_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"trap 'echo caught; exit 3' USR1; : > "$1"; while :; do sleep 0.1; done"#;
+    for (id, start) in (10..).zip(EVERY_START) {
+        let ready = dir.path().join(id.to_string());
+        let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(id);
+        let running = run.in_background(start);
+        wait_for(&ready);
+        signal_running(id, SIGUSR1, false);
+        assert_eq!(running.join().unwrap(), Ok((3, "caught\n".into())), "{start:?}");
+    }
+}
+
+#[test]
+fn a_signal_to_all_reaches_what_the_command_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"sleep 1000 & : > "$1"; wait"#;
+    for (id, start) in (20..).zip(EVERY_START) {
+        let ready = dir.path().join(id.to_string());
+        let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(id);
+        let running = run.in_background(start);
+        wait_for(&ready);
+        // The end of its first process hangs up a terminal, which ends the rest by itself.
+        if start != Start::Terminal {
+            signal_running(id, SIGTERM, false);
+            // The rest holds the output open, so the command is still there to be signalled.
+            signal_running(id, SIGKILL, true);
+        } else {
+            signal_running(id, SIGTERM, true);
+        }
+        let (code, _) = running.join().unwrap().unwrap();
+        // Two signals in a row may find the first process still ending from the earlier one.
+        assert!([128 + 15, 128 + 9].contains(&code), "{start:?}: {code}");
+    }
+}
+
+#[test]
+fn a_command_is_signalled_only_by_its_own_id_while_it_runs() {
+    let signal = |id: u8, signal| {
+        call(&GuestAgentReq::Signal { exec_id: GuestExecId([id; 16]), signal, all: false })
+    };
+    let is_refused = |response| matches!(response, GuestAgentResp::Error { .. });
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
+    let script = r#": > "$1"; exec sleep 1000"#;
+    let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap()]).named(30);
+    let running = run.in_background(Start::Exec);
+    wait_for(&ready);
+
+    for start in EVERY_START {
+        let second = Run::new(&["echo", "ran"]).named(30).start(start).unwrap_err();
+        assert!(second.contains("running already"), "{start:?}: {second}");
+    }
+    assert!(is_refused(signal(31, SIGTERM)), "no such command");
+    assert!(is_refused(signal(30, 0)), "0 is not a signal");
+    assert!(is_refused(signal(30, 65)), "65 is not a signal");
+    signal_running(30, SIGTERM, false);
+    assert_eq!(running.join().unwrap(), Ok((128 + 15, String::new())));
+
+    assert!(is_refused(signal(30, SIGTERM)), "the command has ended");
+    let again = Run::new(&["echo", "ran"]).named(30).start(Start::Exec);
+    assert_eq!(again, Ok((0, "ran\n".into())), "the id is free again");
+}
