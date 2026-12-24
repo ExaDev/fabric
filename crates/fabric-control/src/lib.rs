@@ -522,11 +522,12 @@ impl RouteTableSync for ControlQuorum {
     }
 
     async fn replicate_listeners(&self, update: ListenerUpdate) -> FabricResult<ListenerUpdate> {
-        self.inner
+        let mut g = self
+            .inner
             .lock()
-            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?
-            .route_table
-            .replicate_listeners(update)
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        g.route_table.replicate_listeners(update)
     }
 }
 
