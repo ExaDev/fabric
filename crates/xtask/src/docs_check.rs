@@ -6,7 +6,8 @@
 //! `<file>:<line>: [<check>] <message>` where `<check>` is one of the `*_CHECK` names below.
 
 use crate::docs_md::{
-    anchors, classify, code_spans, heading_text, link_targets, strip_code_spans, tables, Class, Doc, Line,
+    anchors, classify, code_spans, heading_text, link_targets, strip_code_spans, tables, Class,
+    Doc, Line,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,14 +35,37 @@ const BIBLIOGRAPHY_MARKER: &str = "Bibliography";
 /// Standalone sibling libraries and their crates. The architecture may cite one as prior art
 /// (directly followed by a `[N]` bibliography reference) but never as its own mapping.
 const SIBLING_PROJECTS: &[&str] = &[
-    "wire-mesh", "wire-mesh-kernel", "wire-mesh-tokio", "overwire", "linkd", "linkd-fabric", "link-core",
-    "link-fabric", "link-linux", "link-macos", "link-windows", "cascade", "cascade-leasefs", "remexec",
-    "sockbridge", "devlease", "ocishim",
+    "wire-mesh",
+    "wire-mesh-kernel",
+    "wire-mesh-tokio",
+    "overwire",
+    "linkd",
+    "linkd-fabric",
+    "link-core",
+    "link-fabric",
+    "link-linux",
+    "link-macos",
+    "link-windows",
+    "cascade",
+    "cascade-leasefs",
+    "remexec",
+    "sockbridge",
+    "devlease",
+    "ocishim",
 ];
 
 /// Repository-relative path prefixes that must not appear in normative text.
-const REPO_PATH_PREFIXES: &[&str] =
-    &["crates/", "src/", ".github/", "conformance/", "docs/", "Formula/", "Casks/", "bucket/", "target/"];
+const REPO_PATH_PREFIXES: &[&str] = &[
+    "crates/",
+    "src/",
+    ".github/",
+    "conformance/",
+    "docs/",
+    "Formula/",
+    "Casks/",
+    "bucket/",
+    "target/",
+];
 
 /// Repository files that must not be named in normative text.
 const REPO_FILE_NAMES: &[&str] = &["Cargo.toml", "Cargo.lock"];
@@ -85,7 +109,12 @@ fn check_pin(docs: &[Scanned<'_>], out: &mut Vec<String>) {
             pins += 1;
             let pinned = rest.split('`').nth(1).unwrap_or("").trim();
             if pinned.len() != 64 || !pinned.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
-                out.push(violation(plan.doc, l.no, PIN_CHECK, "baseline sha256 pin is not a backticked 64-digit lower-case hex digest"));
+                out.push(violation(
+                    plan.doc,
+                    l.no,
+                    PIN_CHECK,
+                    "baseline sha256 pin is not a backticked 64-digit lower-case hex digest",
+                ));
             } else if pinned != actual {
                 out.push(violation(
                     plan.doc,
@@ -97,7 +126,12 @@ fn check_pin(docs: &[Scanned<'_>], out: &mut Vec<String>) {
         }
     }
     if pins == 0 {
-        out.push(violation(plan.doc, 1, PIN_CHECK, "no `baseline sha256:` pin of the architecture document"));
+        out.push(violation(
+            plan.doc,
+            1,
+            PIN_CHECK,
+            "no `baseline sha256:` pin of the architecture document",
+        ));
     }
 }
 
@@ -118,8 +152,14 @@ fn identifier_hits(text: &str, name: &str) -> Vec<(usize, usize)> {
     while let Some(p) = text[from..].find(name) {
         let start = from + p;
         let end = start + name.len();
-        let before_ok = text[..start].chars().next_back().is_none_or(|c| !is_name_char(c));
-        let after_ok = text[end..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_name_char(c));
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
         if before_ok && after_ok {
             hits.push((start, end));
         }
@@ -159,8 +199,14 @@ fn rust_file_hit(text: &str) -> bool {
     while let Some(p) = text[from..].find(".rs") {
         let start = from + p;
         let end = start + 3;
-        let after_ok = text[end..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric());
-        let stem_ok = text[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let stem_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
         if after_ok && stem_ok {
             return true;
         }
@@ -185,7 +231,10 @@ fn check_agnostic(doc: &Scanned<'_>, opts: &Options, out: &mut Vec<String>) {
         // where a bibliography citation may follow. Fenced code has no citations.
         let spans: Vec<(&str, Option<usize>)> = match &l.class {
             Class::Code { .. } => vec![(l.text, None)],
-            _ => code_spans(l.text).into_iter().map(|(s, e, after)| (&l.text[s..e], Some(after))).collect(),
+            _ => code_spans(l.text)
+                .into_iter()
+                .map(|(s, e, after)| (&l.text[s..e], Some(after)))
+                .collect(),
         };
         let code_text: Vec<&str> = spans.iter().map(|(t, _)| *t).collect();
         let prose = strip_code_spans(l.text);
@@ -193,7 +242,11 @@ fn check_agnostic(doc: &Scanned<'_>, opts: &Options, out: &mut Vec<String>) {
 
         for krate in &opts.workspace_crates {
             let forms = [krate.clone(), krate.replace('-', "_")];
-            if forms.iter().filter(|f| f.len() > 3).any(|f| !identifier_hits(whole, f).is_empty()) {
+            if forms
+                .iter()
+                .filter(|f| f.len() > 3)
+                .any(|f| !identifier_hits(whole, f).is_empty())
+            {
                 found(format!("names workspace crate `{krate}`"));
             }
         }
@@ -204,14 +257,20 @@ fn check_agnostic(doc: &Scanned<'_>, opts: &Options, out: &mut Vec<String>) {
                 })
             });
             let uncited_qualified = ["ExaDev/", "Mearman/"].iter().any(|owner| {
-                identifier_hits(whole, &format!("{owner}{name}")).iter().any(|&(_, end)| !followed_by_citation(whole, end))
+                identifier_hits(whole, &format!("{owner}{name}"))
+                    .iter()
+                    .any(|&(_, end)| !followed_by_citation(whole, end))
             });
             if uncited_in_span || uncited_qualified {
-                found(format!("names sibling project `{name}` outside a cited comparison"));
+                found(format!(
+                    "names sibling project `{name}` outside a cited comparison"
+                ));
             }
         }
         for prefix in REPO_PATH_PREFIXES {
-            if path_prefix_hits(&prose, prefix) || code_text.iter().any(|t| path_prefix_hits(t, prefix)) {
+            if path_prefix_hits(&prose, prefix)
+                || code_text.iter().any(|t| path_prefix_hits(t, prefix))
+            {
                 found(format!("names repository path `{prefix}...`"));
             }
         }
@@ -250,7 +309,9 @@ fn parse_ipv4_at(text: &str, start: usize) -> Option<(Ipv4Addr, usize)> {
             i += 1;
         }
     }
-    if bytes.get(i).is_some_and(|b| b.is_ascii_digit() || *b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+    if bytes.get(i).is_some_and(|b| {
+        b.is_ascii_digit() || *b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+    }) {
         return None;
     }
     Some((Ipv4Addr::from(octets), i))
@@ -271,7 +332,11 @@ fn is_cidr_network(text: &str, addr: Ipv4Addr, end: usize) -> bool {
         return false;
     };
     prefix <= 32 && {
-        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
         u32::from(addr) & !mask == 0
     }
 }
@@ -301,11 +366,17 @@ fn personal_path_hit(line: &str) -> bool {
         let mut from = 0;
         while let Some(p) = line[from..].find(root) {
             let start = from + p;
-            let boundary = line[..start]
+            let boundary = line[..start].chars().next_back().is_none_or(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '`' | '"' | '\'' | '(' | '[' | '=' | '<' | ',' | ';' | '|'
+                    )
+            });
+            let has_user = line[start + root.len()..]
                 .chars()
-                .next_back()
-                .is_none_or(|c| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | '[' | '=' | '<' | ',' | ';' | '|'));
-            let has_user = line[start + root.len()..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
             if boundary && has_user {
                 return true;
             }
@@ -316,20 +387,28 @@ fn personal_path_hit(line: &str) -> bool {
 }
 
 fn private_hostname_hit(line: &str) -> bool {
-    [".local", ".ts.net", ".lan", ".home.arpa"].iter().any(|suffix| {
-        let mut from = 0;
-        while let Some(p) = line[from..].find(suffix) {
-            let start = from + p;
-            let end = start + suffix.len();
-            let label = line[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
-            let after_ok = line[end..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-            if label && after_ok {
-                return true;
+    [".local", ".ts.net", ".lan", ".home.arpa"]
+        .iter()
+        .any(|suffix| {
+            let mut from = 0;
+            while let Some(p) = line[from..].find(suffix) {
+                let start = from + p;
+                let end = start + suffix.len();
+                let label = line[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                let after_ok = line[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+                if label && after_ok {
+                    return true;
+                }
+                from = end;
             }
-            from = end;
-        }
-        false
-    })
+            false
+        })
 }
 
 fn word_hit(line: &str, token: &str) -> bool {
@@ -343,14 +422,32 @@ fn check_privacy(doc: &Scanned<'_>, opts: &Options, out: &mut Vec<String>) {
             out.push(violation(doc.doc, l.no, PRIVACY_CHECK, &format!("internal-range host address {addr}; use a documentation range such as 192.0.2.0/24")));
         }
         if personal_path_hit(l.text) {
-            out.push(violation(doc.doc, l.no, PRIVACY_CHECK, "personal home-directory path"));
+            out.push(violation(
+                doc.doc,
+                l.no,
+                PRIVACY_CHECK,
+                "personal home-directory path",
+            ));
         }
         if private_hostname_hit(l.text) {
-            out.push(violation(doc.doc, l.no, PRIVACY_CHECK, "private host name (.local, .ts.net, .lan or .home.arpa)"));
+            out.push(violation(
+                doc.doc,
+                l.no,
+                PRIVACY_CHECK,
+                "private host name (.local, .ts.net, .lan or .home.arpa)",
+            ));
         }
         for (n, token) in opts.fleet_tokens.iter().enumerate() {
             if word_hit(l.text, token) {
-                out.push(violation(doc.doc, l.no, PRIVACY_CHECK, &format!("matches entry {} of the operator fleet-identifier list", n + 1)));
+                out.push(violation(
+                    doc.doc,
+                    l.no,
+                    PRIVACY_CHECK,
+                    &format!(
+                        "matches entry {} of the operator fleet-identifier list",
+                        n + 1
+                    ),
+                ));
             }
         }
     }
@@ -364,11 +461,24 @@ fn check_tables(doc: &Scanned<'_>, out: &mut Vec<String>) {
     for t in tables(&doc.lines) {
         let want = t.header.len();
         if t.delimiter.len() != want {
-            out.push(violation(doc.doc, t.header_line, TABLE_CHECK, &format!("header has {want} columns but the delimiter row has {}", t.delimiter.len())));
+            out.push(violation(
+                doc.doc,
+                t.header_line,
+                TABLE_CHECK,
+                &format!(
+                    "header has {want} columns but the delimiter row has {}",
+                    t.delimiter.len()
+                ),
+            ));
         }
         for (no, cells) in &t.rows {
             if cells.len() != want {
-                out.push(violation(doc.doc, *no, TABLE_CHECK, &format!("row has {} columns, header has {want}", cells.len())));
+                out.push(violation(
+                    doc.doc,
+                    *no,
+                    TABLE_CHECK,
+                    &format!("row has {} columns, header has {want}", cells.len()),
+                ));
             }
         }
     }
@@ -389,7 +499,10 @@ fn normalise(dir: &str, target: &str) -> String {
 }
 
 fn check_anchors(docs: &[Scanned<'_>], out: &mut Vec<String>) {
-    let table: BTreeMap<&str, BTreeSet<String>> = docs.iter().map(|d| (d.doc.rel.as_str(), anchors(&d.lines))).collect();
+    let table: BTreeMap<&str, BTreeSet<String>> = docs
+        .iter()
+        .map(|d| (d.doc.rel.as_str(), anchors(&d.lines)))
+        .collect();
     for d in docs {
         for l in d.lines.iter().filter(|l| l.class == Class::Prose) {
             for target in link_targets(l.text) {
@@ -409,12 +522,22 @@ fn check_anchors(docs: &[Scanned<'_>], out: &mut Vec<String>) {
                     continue;
                 };
                 let Some(known) = table.get(resolved.as_str()) else {
-                    out.push(violation(d.doc, l.no, ANCHOR_CHECK, &format!("link to missing document `{resolved}`")));
+                    out.push(violation(
+                        d.doc,
+                        l.no,
+                        ANCHOR_CHECK,
+                        &format!("link to missing document `{resolved}`"),
+                    ));
                     continue;
                 };
                 if let Some(f) = fragment.filter(|f| !f.is_empty()) {
                     if !known.contains(f) {
-                        out.push(violation(d.doc, l.no, ANCHOR_CHECK, &format!("broken anchor `#{f}` in `{resolved}`")));
+                        out.push(violation(
+                            d.doc,
+                            l.no,
+                            ANCHOR_CHECK,
+                            &format!("broken anchor `#{f}` in `{resolved}`"),
+                        ));
                     }
                 }
             }
@@ -427,7 +550,11 @@ fn check_anchors(docs: &[Scanned<'_>], out: &mut Vec<String>) {
 fn parens_balanced(text: &str) -> bool {
     let text = text.trim_start();
     let digits = text.chars().take_while(char::is_ascii_digit).count();
-    let text = if digits > 0 && text[digits..].starts_with(')') { &text[digits + 1..] } else { text };
+    let text = if digits > 0 && text[digits..].starts_with(')') {
+        &text[digits + 1..]
+    } else {
+        text
+    };
     let mut depth = 0i32;
     for c in text.chars() {
         match c {
@@ -450,7 +577,12 @@ fn check_mermaid_and_parens(doc: &Scanned<'_>, out: &mut Vec<String>) {
         match &l.class {
             Class::Prose => {
                 if !parens_balanced(&strip_code_spans(l.text)) {
-                    out.push(violation(doc.doc, l.no, PARENS_CHECK, "unbalanced parentheses"));
+                    out.push(violation(
+                        doc.doc,
+                        l.no,
+                        PARENS_CHECK,
+                        "unbalanced parentheses",
+                    ));
                 }
             }
             Class::Fence => {
@@ -465,7 +597,12 @@ fn check_mermaid_and_parens(doc: &Scanned<'_>, out: &mut Vec<String>) {
                     out.push(violation(doc.doc, l.no, STATE_CHECK, "`;` in a stateDiagram-v2 block (Mermaid reads it as a statement separator)"));
                 }
                 if !parens_balanced(l.text) {
-                    out.push(violation(doc.doc, l.no, PARENS_CHECK, "unbalanced parentheses in Mermaid line"));
+                    out.push(violation(
+                        doc.doc,
+                        l.no,
+                        PARENS_CHECK,
+                        "unbalanced parentheses in Mermaid line",
+                    ));
                 }
             }
             Class::Code { .. } => {}
@@ -496,7 +633,9 @@ fn ids_in_cell(cell: &str) -> Vec<String> {
             continue;
         }
         let between = parts[k - 1].trim();
-        let range_start = previous.as_ref().filter(|(pk, _)| *pk + 2 == k && matches!(between, "–" | "—" | "-"));
+        let range_start = previous
+            .as_ref()
+            .filter(|(pk, _)| *pk + 2 == k && matches!(between, "–" | "—" | "-"));
         if let Some((_, from)) = range_start {
             let (fm, fn_) = from.split_once('-').unwrap_or_default();
             let (tm, tn) = token.split_once('-').unwrap_or_default();
@@ -525,19 +664,30 @@ fn milestones(plan: &Scanned<'_>, out: &mut Vec<String>) -> BTreeMap<String, Mil
         };
         let blocks_col = header.iter().position(|h| h == "blocks");
         for (no, cells) in &t.rows {
-            let Some(id) = cells.first().and_then(|c| ids_in_cell(c).into_iter().next()) else {
+            let Some(id) = cells
+                .first()
+                .and_then(|c| ids_in_cell(c).into_iter().next())
+            else {
                 continue;
             };
-            let (Some(blocked), true) = (cells.get(blocked_col), cells.len() == header.len()) else {
+            let (Some(blocked), true) = (cells.get(blocked_col), cells.len() == header.len())
+            else {
                 continue;
             };
             let entry = Milestone {
                 line: *no,
                 blocked_by: ids_in_cell(blocked),
-                blocks: blocks_col.and_then(|c| cells.get(c)).map(|c| ids_in_cell(c)),
+                blocks: blocks_col
+                    .and_then(|c| cells.get(c))
+                    .map(|c| ids_in_cell(c)),
             };
             if map.insert(id.clone(), entry).is_some() {
-                out.push(violation(plan.doc, *no, DAG_CHECK, &format!("milestone `{id}` is defined twice")));
+                out.push(violation(
+                    plan.doc,
+                    *no,
+                    DAG_CHECK,
+                    &format!("milestone `{id}` is defined twice"),
+                ));
             }
         }
     }
@@ -545,7 +695,12 @@ fn milestones(plan: &Scanned<'_>, out: &mut Vec<String>) -> BTreeMap<String, Mil
 }
 
 fn find_cycle(graph: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
-    fn visit(node: &str, graph: &BTreeMap<String, Vec<String>>, done: &mut BTreeSet<String>, stack: &mut Vec<String>) -> Option<Vec<String>> {
+    fn visit(
+        node: &str,
+        graph: &BTreeMap<String, Vec<String>>,
+        done: &mut BTreeSet<String>,
+        stack: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
         if let Some(p) = stack.iter().position(|s| s == node) {
             let mut cycle = stack[p..].to_vec();
             cycle.push(node.to_string());
@@ -565,14 +720,21 @@ fn find_cycle(graph: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
         None
     }
     let mut done = BTreeSet::new();
-    graph.keys().find_map(|k| visit(k, graph, &mut done, &mut Vec::new()))
+    graph
+        .keys()
+        .find_map(|k| visit(k, graph, &mut done, &mut Vec::new()))
 }
 
 /// Solid Mermaid edges between milestone nodes (`M19_4 --> M20_1`), as `(from, to)` milestone ids,
 /// and the set of milestone nodes the block mentions.
 fn mermaid_milestone_graph(block: &[&str]) -> (BTreeSet<(String, String)>, BTreeSet<String>) {
     let node_id = |s: &str| -> Option<String> {
-        let ident: String = s.trim().trim_start_matches('|').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let ident: String = s
+            .trim()
+            .trim_start_matches('|')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
         let (m, n) = ident.split_once('_')?;
         let id = format!("{m}-{n}");
         is_milestone_id(&id).then_some(id)
@@ -585,9 +747,16 @@ fn mermaid_milestone_graph(block: &[&str]) -> (BTreeSet<(String, String)>, BTree
         }
         let segments: Vec<&str> = line.split("-->").collect();
         for pair in segments.windows(2) {
-            let left = pair[0].trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+            let left = pair[0]
+                .trim_end()
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
             let right = pair[1].trim_start();
-            let right = right.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(right, |(_, r)| r);
+            let right = right
+                .strip_prefix('|')
+                .and_then(|r| r.split_once('|'))
+                .map_or(right, |(_, r)| r);
             if let (Some(a), Some(b)) = (node_id(left), node_id(right)) {
                 nodes.insert(a.clone());
                 nodes.insert(b.clone());
@@ -604,19 +773,48 @@ fn check_dag(plan: &Scanned<'_>, out: &mut Vec<String>) {
     for (id, m) in &map {
         for b in &m.blocked_by {
             if b == id {
-                out.push(violation(plan.doc, m.line, DAG_CHECK, &format!("`{id}` is blocked by itself")));
+                out.push(violation(
+                    plan.doc,
+                    m.line,
+                    DAG_CHECK,
+                    &format!("`{id}` is blocked by itself"),
+                ));
             } else if !map.contains_key(b) {
-                out.push(violation(plan.doc, m.line, DAG_CHECK, &format!("`{id}` is blocked by `{b}`, which no table defines")));
+                out.push(violation(
+                    plan.doc,
+                    m.line,
+                    DAG_CHECK,
+                    &format!("`{id}` is blocked by `{b}`, which no table defines"),
+                ));
             }
-            if map.get(b).and_then(|bm| bm.blocks.as_ref()).is_some_and(|blocks| !blocks.contains(id)) {
-                out.push(violation(plan.doc, m.line, DAG_CHECK, &format!("`{id}` is blocked by `{b}`, but `{b}` does not list it under Blocks")));
+            if map
+                .get(b)
+                .and_then(|bm| bm.blocks.as_ref())
+                .is_some_and(|blocks| !blocks.contains(id))
+            {
+                out.push(violation(
+                    plan.doc,
+                    m.line,
+                    DAG_CHECK,
+                    &format!("`{id}` is blocked by `{b}`, but `{b}` does not list it under Blocks"),
+                ));
             }
         }
         for t in m.blocks.iter().flatten() {
             match map.get(t) {
-                None => out.push(violation(plan.doc, m.line, DAG_CHECK, &format!("`{id}` blocks `{t}`, which no table defines"))),
+                None => out.push(violation(
+                    plan.doc,
+                    m.line,
+                    DAG_CHECK,
+                    &format!("`{id}` blocks `{t}`, which no table defines"),
+                )),
                 Some(tm) if !tm.blocked_by.contains(id) => {
-                    out.push(violation(plan.doc, m.line, DAG_CHECK, &format!("`{id}` blocks `{t}`, but `{t}` is not Blocked By `{id}`")));
+                    out.push(violation(
+                        plan.doc,
+                        m.line,
+                        DAG_CHECK,
+                        &format!("`{id}` blocks `{t}`, but `{t}` is not Blocked By `{id}`"),
+                    ));
                 }
                 Some(_) => {}
             }
@@ -624,7 +822,12 @@ fn check_dag(plan: &Scanned<'_>, out: &mut Vec<String>) {
         graph.insert(id.clone(), m.blocked_by.clone());
     }
     if let Some(cycle) = find_cycle(&graph) {
-        out.push(violation(plan.doc, 1, DAG_CHECK, &format!("blocker cycle: {}", cycle.join(" -> "))));
+        out.push(violation(
+            plan.doc,
+            1,
+            DAG_CHECK,
+            &format!("blocker cycle: {}", cycle.join(" -> ")),
+        ));
     }
 
     let mut block: Vec<&str> = Vec::new();
@@ -652,17 +855,41 @@ fn check_dag(plan: &Scanned<'_>, out: &mut Vec<String>) {
     }
 }
 
-fn diagram_matches_table(plan: &Scanned<'_>, start: usize, block: &[&str], map: &BTreeMap<String, Milestone>, out: &mut Vec<String>) {
+fn diagram_matches_table(
+    plan: &Scanned<'_>,
+    start: usize,
+    block: &[&str],
+    map: &BTreeMap<String, Milestone>,
+    out: &mut Vec<String>,
+) {
     let (edges, nodes) = mermaid_milestone_graph(block);
     for (a, b) in &edges {
         if !map.get(b).is_some_and(|m| m.blocked_by.contains(a)) {
-            out.push(violation(plan.doc, start, DAG_CHECK, &format!("diagram edge `{a}` -> `{b}` has no matching Blocked By entry")));
+            out.push(violation(
+                plan.doc,
+                start,
+                DAG_CHECK,
+                &format!("diagram edge `{a}` -> `{b}` has no matching Blocked By entry"),
+            ));
         }
     }
     for b in &nodes {
-        for a in map.get(b).map(|m| m.blocked_by.iter()).into_iter().flatten().filter(|a| nodes.contains(*a)) {
+        for a in map
+            .get(b)
+            .map(|m| m.blocked_by.iter())
+            .into_iter()
+            .flatten()
+            .filter(|a| nodes.contains(*a))
+        {
             if !edges.contains(&(a.clone(), b.clone())) {
-                out.push(violation(plan.doc, start, DAG_CHECK, &format!("`{b}` is Blocked By `{a}` but the diagram has no edge `{a}` -> `{b}`")));
+                out.push(violation(
+                    plan.doc,
+                    start,
+                    DAG_CHECK,
+                    &format!(
+                        "`{b}` is Blocked By `{a}` but the diagram has no edge `{a}` -> `{b}`"
+                    ),
+                ));
             }
         }
     }
@@ -678,11 +905,19 @@ fn find<'a, 'b>(docs: &'b [Scanned<'a>], rel: &str) -> Option<&'b Scanned<'a>> {
 
 /// Runs every check over an in-memory corpus and returns the violations in a stable order.
 pub fn check_corpus(docs: &[Doc], opts: &Options) -> Vec<String> {
-    let scanned: Vec<Scanned<'_>> = docs.iter().map(|doc| Scanned { doc, lines: classify(&doc.text) }).collect();
+    let scanned: Vec<Scanned<'_>> = docs
+        .iter()
+        .map(|doc| Scanned {
+            doc,
+            lines: classify(&doc.text),
+        })
+        .collect();
     let mut out = Vec::new();
     for required in [ARCHITECTURE, PLAN] {
         if find(&scanned, required).is_none() {
-            out.push(format!("{required}: [{CORPUS_CHECK}] required document is missing"));
+            out.push(format!(
+                "{required}: [{CORPUS_CHECK}] required document is missing"
+            ));
         }
     }
     check_pin(&scanned, &mut out);
@@ -704,14 +939,21 @@ pub fn check_corpus(docs: &[Doc], opts: &Options) -> Vec<String> {
 }
 
 fn collect(root: &Path, dir: &Path, docs: &mut Vec<Doc>) -> Result<(), String> {
-    let mut entries: Vec<_> = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
         if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
             collect(root, &path, docs)?;
         } else if path.extension().is_some_and(|e| e == "md") {
-            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             docs.push(Doc::new(&rel, &text));
         }
@@ -739,8 +981,18 @@ fn fleet_tokens_from_env() -> Result<Vec<String>, String> {
     let Some(path) = std::env::var_os(FLEET_IDENTIFIERS_FILE_ENV) else {
         return Ok(Vec::new());
     };
-    let text = fs::read_to_string(&path).map_err(|e| format!("{FLEET_IDENTIFIERS_FILE_ENV}: {}: {e}", Path::new(&path).display()))?;
-    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect())
+    let text = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "{FLEET_IDENTIFIERS_FILE_ENV}: {}: {e}",
+            Path::new(&path).display()
+        )
+    })?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect())
 }
 
 /// Runs `check-docs` for the workspace at `root`: crate names come from Cargo metadata and the
@@ -751,9 +1003,19 @@ pub fn run_from_workspace(root: &Path) -> Result<(), Vec<String>> {
         .no_deps()
         .exec()
         .map_err(|e| vec![format!("cargo_metadata failed: {e}")])?;
-    let workspace_crates = meta.workspace_packages().iter().map(|p| p.name.to_string()).collect();
+    let workspace_crates = meta
+        .workspace_packages()
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
     let fleet_tokens = fleet_tokens_from_env().map_err(|e| vec![e])?;
-    run(root, &Options { workspace_crates, fleet_tokens })
+    run(
+        root,
+        &Options {
+            workspace_crates,
+            fleet_tokens,
+        },
+    )
 }
 
 #[cfg(test)]

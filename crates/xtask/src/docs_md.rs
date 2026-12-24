@@ -14,7 +14,10 @@ pub struct Doc {
 
 impl Doc {
     pub fn new(rel: &str, text: &str) -> Self {
-        Self { rel: rel.to_string(), text: text.to_string() }
+        Self {
+            rel: rel.to_string(),
+            text: text.to_string(),
+        }
     }
 }
 
@@ -25,7 +28,9 @@ pub enum Class {
     /// An opening or closing fence line.
     Fence,
     /// A line inside a fenced block; `lang` is the lower-cased first word of the info string.
-    Code { lang: String },
+    Code {
+        lang: String,
+    },
 }
 
 /// A physical line with its one-based number and fence classification.
@@ -64,18 +69,42 @@ pub fn classify(text: &str) -> Vec<Line<'_>> {
         let no = i + 1;
         match (open.take(), fence_of(raw)) {
             (None, Some((c, n, info))) => {
-                let lang = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                let lang = info
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 open = Some((c, n, lang));
-                out.push(Line { no, text: raw, class: Class::Fence });
+                out.push(Line {
+                    no,
+                    text: raw,
+                    class: Class::Fence,
+                });
             }
-            (Some((oc, on, _)), Some((c, n, rest))) if c == oc && n >= on && rest.trim().is_empty() => {
-                out.push(Line { no, text: raw, class: Class::Fence });
+            (Some((oc, on, _)), Some((c, n, rest)))
+                if c == oc && n >= on && rest.trim().is_empty() =>
+            {
+                out.push(Line {
+                    no,
+                    text: raw,
+                    class: Class::Fence,
+                });
             }
             (Some(block), _) => {
-                out.push(Line { no, text: raw, class: Class::Code { lang: block.2.clone() } });
+                out.push(Line {
+                    no,
+                    text: raw,
+                    class: Class::Code {
+                        lang: block.2.clone(),
+                    },
+                });
                 open = Some(block);
             }
-            (None, None) => out.push(Line { no, text: raw, class: Class::Prose }),
+            (None, None) => out.push(Line {
+                no,
+                text: raw,
+                class: Class::Prose,
+            }),
         }
     }
     out
@@ -183,7 +212,9 @@ pub fn heading_text(line: &str) -> Option<(usize, String)> {
     }
     let mut text = rest.trim();
     let without_closing = text.trim_end_matches('#');
-    if without_closing.len() != text.len() && (without_closing.is_empty() || without_closing.ends_with(' ')) {
+    if without_closing.len() != text.len()
+        && (without_closing.is_empty() || without_closing.ends_with(' '))
+    {
         text = without_closing.trim_end();
     }
     Some((level, text.to_string()))
@@ -279,7 +310,10 @@ pub fn link_targets(line: &str) -> Vec<String> {
                 target.push(c);
                 j += 1;
             }
-            let target = target.trim_start_matches('<').trim_end_matches('>').to_string();
+            let target = target
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string();
             if !target.is_empty() {
                 out.push(target);
             }
@@ -292,7 +326,11 @@ pub fn link_targets(line: &str) -> Vec<String> {
     if text.len() - t.len() <= 3 && t.starts_with('[') {
         if let Some(p) = t.find("]:") {
             if let Some(dest) = t[p + 2..].split_whitespace().next() {
-                out.push(dest.trim_start_matches('<').trim_end_matches('>').to_string());
+                out.push(
+                    dest.trim_start_matches('<')
+                        .trim_end_matches('>')
+                        .to_string(),
+                );
             }
         }
     }
@@ -357,7 +395,11 @@ pub fn tables(lines: &[Line<'_>]) -> Vec<Table> {
     let mut i = 0;
     while i + 1 < lines.len() {
         let (h, d) = (&lines[i], &lines[i + 1]);
-        if h.class == Class::Prose && d.class == Class::Prose && h.text.contains('|') && is_delimiter_row(d.text) {
+        if h.class == Class::Prose
+            && d.class == Class::Prose
+            && h.text.contains('|')
+            && is_delimiter_row(d.text)
+        {
             let mut table = Table {
                 header_line: h.no,
                 header: split_cells(h.text),
@@ -388,9 +430,18 @@ mod tests {
 
     #[test]
     fn slugs_follow_github() {
-        assert_eq!(slug("1. Executive Summary & Problem Statement"), "1-executive-summary--problem-statement");
-        assert_eq!(slug("Layer 2: `CasLeaseStore` Substrate"), "layer-2-casleasestore-substrate");
-        assert_eq!(slug("Formal 8-Axis Vector ($R_1 \\dots R_8$)"), "formal-8-axis-vector-r_1-dots-r_8");
+        assert_eq!(
+            slug("1. Executive Summary & Problem Statement"),
+            "1-executive-summary--problem-statement"
+        );
+        assert_eq!(
+            slug("Layer 2: `CasLeaseStore` Substrate"),
+            "layer-2-casleasestore-substrate"
+        );
+        assert_eq!(
+            slug("Formal 8-Axis Vector ($R_1 \\dots R_8$)"),
+            "formal-8-axis-vector-r_1-dots-r_8"
+        );
         assert_eq!(slug("A [link](https://x.org/a_(b)) here"), "a-link-here");
     }
 
@@ -409,10 +460,20 @@ mod tests {
         let classes: Vec<_> = lines.iter().map(|l| l.class.clone()).collect();
         assert_eq!(classes[0], Class::Prose);
         assert_eq!(classes[1], Class::Fence);
-        assert_eq!(classes[2], Class::Code { lang: "mermaid".into() });
+        assert_eq!(
+            classes[2],
+            Class::Code {
+                lang: "mermaid".into()
+            }
+        );
         assert_eq!(classes[3], Class::Fence);
         assert_eq!(classes[4], Class::Prose);
-        assert_eq!(classes[6], Class::Code { lang: String::new() });
+        assert_eq!(
+            classes[6],
+            Class::Code {
+                lang: String::new()
+            }
+        );
         assert_eq!(classes[8], Class::Prose);
     }
 
@@ -422,19 +483,31 @@ mod tests {
         assert_eq!(strip_code_spans("a ``x ` (`` b"), "a   b");
         assert_eq!(strip_code_spans("a ` b"), "a ` b");
         let line = "a `x` and ``y ` z`` end";
-        let contents: Vec<&str> = code_spans(line).iter().map(|&(s, e, _)| &line[s..e]).collect();
+        let contents: Vec<&str> = code_spans(line)
+            .iter()
+            .map(|&(s, e, _)| &line[s..e])
+            .collect();
         assert_eq!(contents, vec!["x", "y ` z"]);
     }
 
     #[test]
     fn link_targets_skip_code_and_balance_parens() {
-        assert_eq!(link_targets("[a](#x) `[b](#y)` [c](https://e.org/a_(b)) [d](./f.md#z \"t\")"), vec!["#x", "https://e.org/a_(b)", "./f.md#z"]);
-        assert_eq!(link_targets("[ref]: ./other.md#frag"), vec!["./other.md#frag"]);
+        assert_eq!(
+            link_targets("[a](#x) `[b](#y)` [c](https://e.org/a_(b)) [d](./f.md#z \"t\")"),
+            vec!["#x", "https://e.org/a_(b)", "./f.md#z"]
+        );
+        assert_eq!(
+            link_targets("[ref]: ./other.md#frag"),
+            vec!["./other.md#frag"]
+        );
     }
 
     #[test]
     fn cells_honour_escaped_pipes() {
-        assert_eq!(split_cells("| a | b \\| c | `d` |"), vec!["a", "b \\| c", "`d`"]);
+        assert_eq!(
+            split_cells("| a | b \\| c | `d` |"),
+            vec!["a", "b \\| c", "`d`"]
+        );
         assert_eq!(split_cells("a | b"), vec!["a", "b"]);
         assert_eq!(split_cells("| a | b \\|"), vec!["a", "b \\|"]);
     }
