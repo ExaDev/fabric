@@ -3,13 +3,17 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
+use fabric_linux_ffi::root_dir::{self, CommandPids, PidNamespace};
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
@@ -145,22 +149,67 @@ struct GuestCommand {
     isolated_at_epoch: Option<u64>,
     /// Directory of the guest that is the root of the command; `None` for that of the guest agent.
     root: Option<String>,
-    /// Start the command as the first process of a PID namespace.
-    pid_namespace: bool,
+    pids: Option<RequestedPids>,
+}
+
+/// The PID namespace that a request asks for its command to start in; without one it is that of the guest agent.
+#[derive(Debug, Clone, Copy)]
+enum RequestedPids {
+    /// One of its own, with the command as the first process.
+    Own,
+    /// That of a running command.
+    Of(GuestExecId),
+}
+
+/// That namespace, found when the command is about to start.
+#[derive(Debug)]
+enum StartPids {
+    Own,
+    Of(PidNamespace),
+}
+
+/// What a command that is about to start holds: its place among the running ones, and its PID namespace unless that is the one of the guest agent.
+struct Admission {
+    slot: CommandSlot,
+    pids: Option<StartPids>,
+}
+
+impl Admission {
+    /// Start `cmd`, which is the command or a helper that it replaces, and return how that went. Fails if the command whose PID namespace it joins has ended since it was admitted.
+    fn spawn(&self, cmd: &mut Command) -> io::Result<io::Result<Child>> {
+        Ok(match &self.pids {
+            None => cmd.spawn(),
+            Some(StartPids::Own) => root_dir::spawn_with_own_pids(cmd),
+            Some(StartPids::Of(namespace)) => {
+                root_dir::spawn_with_pids_of(cmd, namespace).transpose().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the command to join has ended, or there is no memory for another process",
+                    )
+                })?
+            }
+        })
+    }
 }
 
 impl GuestCommand {
-    /// Take the command's place among the running ones, or say why it cannot start.
-    fn reserve_slot(&self) -> io::Result<CommandSlot> {
+    /// Take the command's place among the running ones and find the PID namespace it asks for, or say why it cannot start.
+    fn admit(&self) -> io::Result<Admission> {
         if let Some(process) = &self.process {
             process
                 .validate()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         if let Some(root) = &self.root {
-            fabric_linux_ffi::root_dir::check_root(Path::new(root))?;
+            root_dir::check_root(Path::new(root))?;
         }
-        CommandSlot::reserve(self.exec_id)
+        let slot = CommandSlot::reserve(self.exec_id)?;
+        let pids = match self.pids {
+            None => None,
+            Some(RequestedPids::Own) => Some(StartPids::Own),
+            Some(RequestedPids::Of(id)) => Some(StartPids::Of(commands::pid_namespace(id)?)),
+        };
+        Ok(Admission { slot, pids })
     }
 
     /// Where in the guest to start the command, or its helper. That of a command with a root of its own is in its [`StartState`].
@@ -195,29 +244,23 @@ impl GuestCommand {
         cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
     }
 
-    fn start_state(&self) -> StartState<'_> {
+    fn start_state(&self, admission: &Admission) -> StartState<'_> {
         StartState {
             root: self.root.as_deref().map(|dir| CommandRoot {
                 dir: dir.into(),
                 cwd: self.cwd.as_deref().unwrap_or("/").into(),
             }),
-            pid_namespace: self.pid_namespace,
+            pids: admission.pids.as_ref().map(|pids| match pids {
+                StartPids::Own => CommandPids::Own,
+                StartPids::Of(namespace) => CommandPids::Joined(namespace.id()),
+            }),
             process: self.process.as_ref().map(Cow::Borrowed),
         }
     }
 
-    /// Start `cmd`, which is this command or a helper that it replaces.
-    fn spawn(&self, cmd: &mut Command) -> io::Result<Child> {
-        if self.pid_namespace {
-            fabric_linux_ffi::root_dir::spawn_with_own_pids(cmd)
-        } else {
-            cmd.spawn()
-        }
-    }
-
     /// The start state as the argument the `__pty-exec`, `__ns-exec` and `__devtrap-exec` helpers take, since those have work to do as root before the command starts.
-    fn start_argument(&self) -> io::Result<String> {
-        Ok(serde_json::to_string(&self.start_state())?)
+    fn start_argument(&self, admission: &Admission) -> io::Result<String> {
+        Ok(serde_json::to_string(&self.start_state(admission))?)
     }
 }
 
@@ -232,16 +275,16 @@ struct CommandRoot<'a> {
 #[derive(Debug, Serialize, Deserialize)]
 struct StartState<'a> {
     root: Option<CommandRoot<'a>>,
-    pid_namespace: bool,
+    pids: Option<CommandPids>,
     process: Option<Cow<'a, ProcessAttributes>>,
 }
 
 impl StartState<'_> {
     /// Have `command` start with this state, or not at all.
     fn apply(&self, command: &mut Command) -> io::Result<()> {
-        if self.root.is_some() || self.pid_namespace {
+        if self.root.is_some() || self.pids.is_some() {
             let root = self.root.as_ref().map(|root| (Path::new(&*root.dir), Path::new(&*root.cwd)));
-            fabric_linux_ffi::root_dir::start_in(command, root, self.pid_namespace)?;
+            root_dir::start_in(command, root, self.pids)?;
         }
         if let Some(process) = &self.process {
             fabric_linux_ffi::process_state::start_with(command, process)?;
@@ -292,7 +335,7 @@ fn execute_oneshot(
     stdin_bytes: Vec<u8>,
     workspace_mounted: bool,
 ) -> io::Result<GuestAgentResp> {
-    let slot = command.reserve_slot()?;
+    let admission = command.admit()?;
     let Some((prog, args)) = command.argv.split_first() else {
         return Ok(GuestAgentResp::Error {
             message: "empty argv".into(),
@@ -309,21 +352,21 @@ fn execute_oneshot(
         c.arg("__ns-exec")
             .arg(rootfs_epoch.to_string())
             .arg(cwd)
-            .arg(command.start_argument()?)
+            .arg(command.start_argument(&admission)?)
             .arg(prog)
             .args(args);
         c
     } else if use_devtrap {
         let mut c = Command::new(crate::seams::FABRIC_STUB_EXEC_PATH);
         c.arg("__devtrap-exec")
-            .arg(command.start_argument()?)
+            .arg(command.start_argument(&admission)?)
             .arg(prog)
             .args(args);
         c
     } else {
         let mut c = Command::new(prog);
         c.args(args);
-        command.start_state().apply(&mut c)?;
+        command.start_state(&admission).apply(&mut c)?;
         c
     };
     command.set_environment(&mut cmd, None);
@@ -333,9 +376,9 @@ fn execute_oneshot(
         .stderr(Stdio::piped());
     lead_own_group(&mut cmd, command);
 
-    let mut child = match command.spawn(&mut cmd) {
+    let mut child = match admission.spawn(&mut cmd)? {
         Ok(c) => {
-            slot.started(&c);
+            admission.slot.started(&c);
             place_pid_in_workload_cgroup(c.id());
             c
         }
@@ -356,33 +399,29 @@ fn execute_oneshot(
             let _ = s.flush();
         })
     });
-    let stdout_reader = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = s.read_to_end(&mut out);
-            out
+    let mut outputs = Vec::new();
+    let mut read_all = |output: Option<OwnedFd>| {
+        output.map(|output| {
+            let output = Arc::new(File::from(output));
+            outputs.push(Arc::downgrade(&output));
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let _ = (&*output).read_to_end(&mut all);
+                all
+            })
         })
-    });
-    let stderr_reader = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut err = Vec::new();
-            let _ = s.read_to_end(&mut err);
-            err
-        })
-    });
+    };
+    let stdout_reader = read_all(child.stdout.take().map(OwnedFd::from));
+    let stderr_reader = read_all(child.stderr.take().map(OwnedFd::from));
 
     if let Some(t) = stdin_writer {
         let _ = t.join();
     }
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let exit_code = exit_code_of(slot.finish(child, || {
-        stdout = stdout_reader
-            .and_then(|t| t.join().ok())
-            .unwrap_or_default();
-        stderr = stderr_reader
-            .and_then(|t| t.join().ok())
-            .unwrap_or_default();
-    }));
+    let exit_code = exit_code_of(admission.slot.finish(child, &outputs));
+    let all_read = |reader: Option<JoinHandle<Vec<u8>>>| {
+        reader.and_then(|t| t.join().ok()).unwrap_or_default()
+    };
+    let (stdout, stderr) = (all_read(stdout_reader), all_read(stderr_reader));
 
     Ok(GuestAgentResp::ExecResult {
         exit_code,
@@ -517,7 +556,7 @@ fn helper_binary() -> std::path::PathBuf {
 fn serve_shell_session_pty<S: DuplexStream>(
     stream: S,
     command: &GuestCommand,
-    slot: CommandSlot,
+    admission: Admission,
     workspace_mounted: bool,
     rows: Option<u16>,
     cols: Option<u16>,
@@ -539,7 +578,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
     let (prog, args) = chosen
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
-    let start_argument = command.start_argument()?;
+    let start_argument = command.start_argument(&admission)?;
 
     let init_pty = (|| -> io::Result<(std::fs::File, String, std::fs::File)> {
         let master_fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
@@ -592,6 +631,10 @@ fn serve_shell_session_pty<S: DuplexStream>(
         }
     };
 
+    let master_reader = Arc::new(master_file.try_clone()?);
+    let output = Arc::downgrade(&master_reader);
+    let master_writer = Arc::new(Mutex::new(master_file));
+
     let helper_bin = helper_binary();
     let mut cmd = Command::new(&helper_bin);
     cmd.arg("__pty-exec")
@@ -605,7 +648,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
         .stderr(Stdio::null());
     command.set_environment(&mut cmd, Some(prog));
 
-    let mut child = match command.spawn(&mut cmd) {
+    let mut child = match admission.spawn(&mut cmd).flatten() {
         Ok(c) => {
             place_pid_in_workload_cgroup(c.id());
             c
@@ -635,13 +678,11 @@ fn serve_shell_session_pty<S: DuplexStream>(
     }
     drop(slave_keepalive);
     // Not before: until then the helper has not left the process group of the agent.
-    slot.started(&child);
-
-    let mut master_reader = master_file.try_clone()?;
-    let master_writer = Arc::new(Mutex::new(master_file));
+    admission.slot.started(&child);
 
     if let Ok(mut w) = writer.lock() {
-        write_frame(&mut *w, &GuestAgentResp::StreamReady)?;
+        // A client that has gone away is noticed below. The command has started, so it has to be reaped.
+        let _ = write_frame(&mut *w, &GuestAgentResp::StreamReady);
     }
 
     let mw_in = Arc::clone(&master_writer);
@@ -681,7 +722,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
     let stdout_thread = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
-            match master_reader.read(&mut buf) {
+            match (&*master_reader).read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if let Ok(mut w) = out_w.lock() {
@@ -696,9 +737,8 @@ fn serve_shell_session_pty<S: DuplexStream>(
         }
     });
 
-    let code = exit_code_of(slot.finish(child, || {
-        let _ = stdout_thread.join();
-    }));
+    let code = exit_code_of(admission.slot.finish(child, &[output]));
+    let _ = stdout_thread.join();
     if let Ok(mut w) = writer.lock() {
         let _ = write_frame(&mut *w, &ShellFrame::Exit(code));
         w.shutdown_write();
@@ -721,13 +761,13 @@ fn serve_shell_session<S: DuplexStream>(
     rows: Option<u16>,
     cols: Option<u16>,
 ) -> io::Result<()> {
-    let slot = match command.reserve_slot() {
-        Ok(slot) => slot,
+    let admission = match command.admit() {
+        Ok(admission) => admission,
         Err(e) => return refuse(&mut stream, &e),
     };
     #[cfg(unix)]
     if tty == Some(true) {
-        return serve_shell_session_pty(stream, command, slot, workspace_mounted, rows, cols);
+        return serve_shell_session_pty(stream, command, admission, workspace_mounted, rows, cols);
     }
     let _ = (tty, rows, cols);
 
@@ -750,15 +790,15 @@ fn serve_shell_session<S: DuplexStream>(
         .stderr(Stdio::piped());
     command.set_environment(&mut cmd_sh, None);
     lead_own_group(&mut cmd_sh, command);
-    if let Err(e) = command.start_state().apply(&mut cmd_sh) {
+    if let Err(e) = command.start_state(&admission).apply(&mut cmd_sh) {
         return refuse(&mut stream, &e);
     }
 
     let mut reader = stream.try_clone_stream()?;
     let writer = Arc::new(Mutex::new(stream));
-    let mut child = match command.spawn(&mut cmd_sh) {
+    let mut child = match admission.spawn(&mut cmd_sh).flatten() {
         Ok(c) => {
-            slot.started(&c);
+            admission.slot.started(&c);
             place_pid_in_workload_cgroup(c.id());
             c
         }
@@ -776,7 +816,8 @@ fn serve_shell_session<S: DuplexStream>(
     };
 
     if let Ok(mut w) = writer.lock() {
-        write_frame(&mut *w, &GuestAgentResp::StreamReady)?;
+        // A client that has gone away is noticed below. The command has started, so it has to be reaped.
+        let _ = write_frame(&mut *w, &GuestAgentResp::StreamReady);
     }
 
     let child_stdin = child.stdin.take();
@@ -807,60 +848,38 @@ fn serve_shell_session<S: DuplexStream>(
         }
     });
 
-    let out_w = Arc::clone(&writer);
-    let stdout_thread = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match s.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut w) = out_w.lock() {
-                            if write_frame(&mut *w, &ShellFrame::Stdout(buf[..n].to_vec()))
-                                .is_err()
-                            {
+    let mut outputs = Vec::new();
+    let mut forward = |output: Option<OwnedFd>, frame: fn(Vec<u8>) -> ShellFrame| {
+        output.map(|output| {
+            let output = Arc::new(File::from(output));
+            outputs.push(Arc::downgrade(&output));
+            let writer = Arc::clone(&writer);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match (&*output).read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut w) = writer.lock() {
+                                if write_frame(&mut *w, &frame(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            } else {
                                 break;
                             }
-                        } else {
-                            break;
                         }
                     }
                 }
-            }
+            })
         })
-    });
+    };
+    let stdout_thread = forward(child.stdout.take().map(OwnedFd::from), ShellFrame::Stdout);
+    let stderr_thread = forward(child.stderr.take().map(OwnedFd::from), ShellFrame::Stderr);
 
-    let err_w = Arc::clone(&writer);
-    let stderr_thread = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match s.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut w) = err_w.lock() {
-                            if write_frame(&mut *w, &ShellFrame::Stderr(buf[..n].to_vec()))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-    });
-
-    let code = exit_code_of(slot.finish(child, || {
-        if let Some(t) = stdout_thread {
-            let _ = t.join();
-        }
-        if let Some(t) = stderr_thread {
-            let _ = t.join();
-        }
-    }));
+    let code = exit_code_of(admission.slot.finish(child, &outputs));
+    for thread in [stdout_thread, stderr_thread].into_iter().flatten() {
+        let _ = thread.join();
+    }
     if let Ok(mut w) = writer.lock() {
         let _ = write_frame(&mut *w, &ShellFrame::Exit(code));
         w.shutdown_write();
@@ -1224,21 +1243,27 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
                 surroundings.root = Some(root);
                 req = *request;
             }
-            GuestAgentReq::InPidNamespace { request } if !surroundings.pid_namespace => {
-                surroundings.pid_namespace = true;
+            GuestAgentReq::InPidNamespace { request } if surroundings.pids.is_none() => {
+                surroundings.pids = Some(RequestedPids::Own);
+                req = *request;
+            }
+            GuestAgentReq::JoinPidNamespace { exec_id, request } if surroundings.pids.is_none() => {
+                surroundings.pids = Some(RequestedPids::Of(exec_id));
                 req = *request;
             }
             _ => break,
         }
     }
-    if (surroundings.root.is_some() || surroundings.pid_namespace) && !starts_command(&req) {
+    if (surroundings.root.is_some() || surroundings.pids.is_some()) && !starts_command(&req) {
         let message =
-            "only a request that starts a command takes a root or a PID namespace, and only one"
+            "only a request that starts a command takes a root or a PID namespace, and only one of each"
                 .to_string();
         return write_frame(&mut stream, &GuestAgentResp::Error { message });
     }
     match req {
-        GuestAgentReq::InRoot { .. } | GuestAgentReq::InPidNamespace { .. } => {
+        GuestAgentReq::InRoot { .. }
+        | GuestAgentReq::InPidNamespace { .. }
+        | GuestAgentReq::JoinPidNamespace { .. } => {
             unreachable!("their requests are taken out above")
         }
         GuestAgentReq::Ping => {
@@ -1999,19 +2024,20 @@ mod tests {
 
     #[test]
     fn helpers_read_back_the_state_they_are_given() {
-        let none = GuestCommand::default().start_argument().unwrap();
+        let admission = Admission { slot: CommandSlot::reserve(None).unwrap(), pids: None };
+        let none = GuestCommand::default().start_argument(&admission).unwrap();
         apply_start_argument(&mut Command::new("true"), &none).unwrap();
 
         // The value is refused, which shows that the helper got it.
         let nobody = ProcessAttributes { uid: u32::MAX, ..Default::default() };
         let command = GuestCommand { process: Some(nobody), ..Default::default() };
-        let argument = command.start_argument().unwrap();
+        let argument = command.start_argument(&admission).unwrap();
         let refused = apply_start_argument(&mut Command::new("true"), &argument).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 
         // So is a root that is not there.
         let command = GuestCommand { root: Some("/missing".into()), ..Default::default() };
-        let argument = command.start_argument().unwrap();
+        let argument = command.start_argument(&admission).unwrap();
         let refused = apply_start_argument(&mut Command::new("true"), &argument).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 

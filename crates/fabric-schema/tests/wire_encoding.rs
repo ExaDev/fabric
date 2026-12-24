@@ -8,7 +8,7 @@ use fabric_schema::cose::{
     BorrowAllocation, BorrowDrainPlan, CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, CoseSignatureEntry, HandleRecord,
     PeerAdvert, RevocationEntry,
 };
-use fabric_schema::guest_rpc::{GuestAgentReq, compute_stream_resume_mac};
+use fabric_schema::guest_rpc::{GuestAgentReq, GuestExecId, compute_stream_resume_mac};
 use fabric_schema::identity::{EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
@@ -325,7 +325,7 @@ fn borrow_drain_plan_is_a_key_map_that_new_fields_extend() {
     assert_eq!(decoded, plan);
 }
 
-/// A guest agent from before `InRoot` and `InPidNamespace`, as far as this request goes.
+/// A guest agent from before `InRoot`, `InPidNamespace` and `JoinPidNamespace`, as far as this request goes.
 #[derive(Debug, Decode)]
 enum OlderAgentReq {
     #[n(10)]
@@ -356,8 +356,14 @@ fn an_older_guest_agent_refuses_a_command_with_surroundings() {
     expected.extend([root, known].concat());
     assert_eq!(cbor(&rooted), expected);
 
-    let contained = GuestAgentReq::InPidNamespace { request: Box::new(rooted) };
+    let contained = GuestAgentReq::InPidNamespace { request: Box::new(rooted.clone()) };
     let refused = minicbor::decode::<OlderAgentReq>(&cbor(&contained)).unwrap_err();
     assert!(refused.is_unknown_variant(), "{refused}");
-    assert_eq!(cbor(&contained), [vec![0x82, 15, 0x81], expected].concat());
+    assert_eq!(cbor(&contained), [vec![0x82, 15, 0x81], expected.clone()].concat());
+
+    let exec_id = GuestExecId([9; 16]);
+    let joining = GuestAgentReq::JoinPidNamespace { exec_id, request: Box::new(rooted) };
+    let refused = minicbor::decode::<OlderAgentReq>(&cbor(&joining)).unwrap_err();
+    assert!(refused.is_unknown_variant(), "{refused}");
+    assert_eq!(cbor(&joining), [vec![0x82, 16, 0x82], bstr(&exec_id.0), expected].concat());
 }

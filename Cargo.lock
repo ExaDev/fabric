@@ -633,6 +633,7 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "serde",
 ]
 
 [[package]]

@@ -23,6 +23,7 @@ use rustix::thread::{
 
 const SIGUSR1: u32 = 10;
 const SIGTERM: u32 = 15;
+const SIGCONT: u32 = 18;
 const SIGKILL: u32 = 9;
 
 /// How a request has the agent start its command.
@@ -66,6 +67,7 @@ struct Run {
     cwd: Option<String>,
     root: Option<PathBuf>,
     own_pids: bool,
+    joined: Option<GuestExecId>,
 }
 
 impl Run {
@@ -90,26 +92,47 @@ impl Run {
         Self { own_pids: true, ..self }
     }
 
+    /// The command is in the PID namespace of the running command `id`.
+    fn joining(self, id: u8) -> Self {
+        Self { joined: Some(GuestExecId([id; 16])), ..self }
+    }
+
+    /// `request` with the root and the PID namespace of the command around it.
+    fn in_surroundings(&self, request: GuestAgentReq) -> GuestAgentReq {
+        let mut request = request;
+        if let Some(root) = &self.root {
+            let root = root.to_str().unwrap().into();
+            request = GuestAgentReq::InRoot { root, request: Box::new(request) };
+        }
+        if self.own_pids {
+            request = GuestAgentReq::InPidNamespace { request: Box::new(request) };
+        }
+        if let Some(exec_id) = self.joined {
+            request = GuestAgentReq::JoinPidNamespace { exec_id, request: Box::new(request) };
+        }
+        request
+    }
+
+    /// The request for a shell session, on a terminal if `start` is that.
+    fn shell_request(&self, start: Start) -> GuestAgentReq {
+        self.in_surroundings(GuestAgentReq::ShellStartProcess {
+            argv: self.argv.clone(),
+            cwd: self.cwd.clone().or(Some("/".to_string())),
+            tty: Some(start == Start::Terminal),
+            rows: None,
+            cols: None,
+            env: self.env.clone(),
+            exec_id: self.exec_id,
+            process: self.process.clone(),
+        })
+    }
+
     /// Exit code and output of the command, or why the agent did not start it.
     fn start(self, start: Start) -> Result<(i32, String), String> {
-        let Self { argv, env, exec_id, process, cwd, root, own_pids } = self;
-        let cwd = cwd.or(Some("/".to_string()));
-        let in_surroundings = |request| {
-            let request = match &root {
-                Some(root) => GuestAgentReq::InRoot {
-                    root: root.to_str().unwrap().into(),
-                    request: Box::new(request),
-                },
-                None => request,
-            };
-            if own_pids {
-                GuestAgentReq::InPidNamespace { request: Box::new(request) }
-            } else {
-                request
-            }
-        };
         let mut agent = connect();
         if matches!(start, Start::Exec | Start::Isolated) {
+            let Self { argv, env, exec_id, process, cwd, .. } = self.clone();
+            let cwd = cwd.or(Some("/".to_string()));
             let stdin = Vec::new();
             let request = if start == Start::Exec {
                 GuestAgentReq::ExecProcess { argv, cwd, env, stdin, exec_id, process }
@@ -125,7 +148,7 @@ impl Run {
                     process,
                 }
             };
-            write_frame(&mut agent, &in_surroundings(request)).unwrap();
+            write_frame(&mut agent, &self.in_surroundings(request)).unwrap();
             return match read_frame(&mut agent).unwrap() {
                 GuestAgentResp::ExecResult { exit_code, stdout, stderr } => {
                     Ok((exit_code, String::from_utf8([stdout, stderr].concat()).unwrap()))
@@ -134,17 +157,7 @@ impl Run {
                 other => panic!("unexpected response {other:?}"),
             };
         }
-        let request = GuestAgentReq::ShellStartProcess {
-            argv,
-            cwd,
-            tty: Some(start == Start::Terminal),
-            rows: None,
-            cols: None,
-            env,
-            exec_id,
-            process,
-        };
-        write_frame(&mut agent, &in_surroundings(request)).unwrap();
+        write_frame(&mut agent, &self.shell_request(start)).unwrap();
         match read_frame(&mut agent).unwrap() {
             GuestAgentResp::StreamReady => {}
             GuestAgentResp::Error { message } => return Err(message),
@@ -463,13 +476,30 @@ fn a_command_that_cannot_enter_its_directory_does_not_run() {
     }
 }
 
+/// The `/proc` directories of the processes of the machine that have `word` among their arguments.
+fn processes(word: &str) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir("/proc").unwrap().flatten().map(|entry| entry.path());
+    let has_word = |process: &PathBuf| {
+        // A process may end in the meantime.
+        let arguments = std::fs::read(process.join("cmdline")).unwrap_or_default();
+        arguments.split(|&byte| byte == 0).any(|argument| argument == word.as_bytes())
+    };
+    entries.filter(has_word).collect()
+}
+
 /// Whether a process of the machine has `word` among its arguments.
 fn is_running(word: &str) -> bool {
-    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
-        // A process may end in the meantime.
-        let arguments = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        arguments.split(|&byte| byte == 0).any(|argument| argument == word.as_bytes())
-    })
+    !processes(word).is_empty()
+}
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("never happened: {what}");
 }
 
 #[test]
@@ -544,6 +574,246 @@ fn a_command_with_its_own_pids_receives_signals_it_handles() {
     }
 }
 
+/// A command that runs until it is killed, in a PID namespace of its own, with a child. The command has `marker` among its arguments and the child has `child`.
+struct Container {
+    id: u8,
+    marker: String,
+    child: String,
+    running: JoinHandle<Result<(i32, String), String>>,
+    /// Its PID namespace, as `/proc/<pid>/ns/pid` names it.
+    namespace: PathBuf,
+}
+
+impl Container {
+    fn start(id: u8, start: Start) -> Self {
+        let [marker, child] = [4_000_000, 5_000_000].map(|base| (base + u32::from(id)).to_string());
+        let script = r#"sleep "$1" & exec sleep "$2""#;
+        let run = Run::new(&["sh", "-c", script, "sh", &child, &marker]).with_own_pids().named(id);
+        let running = run.in_background(start);
+        let last = |word: &str| processes(word).into_iter().find(|process| {
+            // Not the shell, which has the words among its arguments as well.
+            std::fs::read(process.join("cmdline")).is_ok_and(|line| line.starts_with(b"sleep"))
+        });
+        wait_until("a container has started", || last(&marker).is_some() && last(&child).is_some());
+        // The agent may not have it under its name yet.
+        signal_running(id, SIGCONT, false);
+        let namespace = std::fs::read_link(last(&marker).unwrap().join("ns/pid")).unwrap();
+        assert_ne!(namespace, std::fs::read_link("/proc/self/ns/pid").unwrap());
+        Self { id, marker, child, running, namespace }
+    }
+
+    /// End its first process.
+    fn kill(self) {
+        signal_running(self.id, SIGKILL, false);
+        let (code, _) = self.running.join().unwrap().unwrap();
+        assert_eq!(code, 128 + 9);
+    }
+}
+
+#[test]
+#[ignore = "needs root to enter a PID namespace"]
+fn a_command_that_joins_another_is_among_its_processes_and_no_others() {
+    assert_root();
+    let image = image();
+    let other = Container::start(90, Start::Exec);
+    let user = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };
+    let list = r#"for process in /proc/[0-9]*; do cat "$process/cmdline"; echo; done"#;
+    let mut wrong = Vec::new();
+    let mut check = |holds: bool, what: String| {
+        if !holds {
+            wrong.push(what);
+        }
+    };
+    for (id, started) in (91..).zip(EVERY_START) {
+        let container = Container::start(id, started);
+        for start in EVERY_START {
+            let label = format!("{start:?} into {started:?}");
+            let script = "readlink /proc/self/ns/pid; tr '\\0' ' ' < /proc/1/cmdline; echo; echo $$";
+            let run = Run::new(&["sh", "-c", script]).joining(id);
+            let (code, output) = run.start(start).unwrap();
+            assert_eq!(code, 0, "{label}: {output}");
+            let lines: Vec<&str> = output.lines().collect();
+            let [namespace, first, own] = lines[..] else { panic!("{label}: {output}") };
+            let asked = container.namespace.to_str().unwrap();
+            check(namespace == asked, format!("{label}: in {namespace}, not {asked}"));
+            let is_first = first.trim() == format!("sleep {}", container.marker);
+            check(is_first, format!("{label}: process 1 is {first}"));
+            check(own != "1", format!("{label}: it is process 1 itself"));
+
+            let bare = Run::new(&["sh", "-c", list]);
+            let contained = Run::new(&["only-here", "-c", list]).with_process(&user);
+            for run in [bare, contained.in_root(image.path())] {
+                let label = format!("{label} with root {:?}", run.root);
+                let (code, seen) = run.joining(id).start(start).unwrap();
+                assert_eq!(code, 0, "{label}: {seen}");
+                let sees = |word: &str| seen.contains(word);
+                check(sees(&container.marker), format!("{label}: does not see the one it joined"));
+                check(sees(&container.child), format!("{label}: does not see the child of that"));
+                check(!sees(&other.marker), format!("{label}: sees a process of another namespace"));
+            }
+        }
+        container.kill();
+    }
+    other.kill();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+#[ignore = "needs root to enter a PID namespace"]
+fn commands_that_joined_a_namespace_end_with_its_first_process() {
+    assert_root();
+    for (id, start) in (100..).step_by(10).zip(EVERY_START) {
+        let container = Container::start(id, start);
+        let [left, joined, chained, signalled] =
+            [1, 2, 3, 4].map(|n: u32| (6_000_000 + u32::from(id) + n).to_string());
+        // One that ends and leaves a child behind, which left its session and holds none of its output.
+        let dir = shared_dir();
+        let ready = dir.path().join("ready");
+        let script = r#"
+            setsid sh -c ': > "$1"; exec sleep "$2"' sh "$1" "$2" < /dev/null > /dev/null 2>&1 &
+            while [ ! -e "$1" ]; do sleep 0.01; done
+        "#;
+        let run = Run::new(&["sh", "-c", script, "sh", ready.to_str().unwrap(), &left]).joining(id);
+        assert_eq!(run.start(start), Ok((0, String::new())), "{start:?}");
+
+        let sleep = |seconds: &str, name: u8, target: u8| {
+            let running = Run::new(&["sleep", seconds]).named(name).joining(target);
+            let running = running.in_background(start);
+            wait_until("a command has joined", || is_running(seconds) || running.is_finished());
+            // The name can be joined, or signalled, only now.
+            signal_running(name, SIGCONT, false);
+            running
+        };
+        let first = sleep(&joined, id + 1, id);
+        // A command that joined can be joined as well.
+        let second = sleep(&chained, id + 2, id + 1);
+        // It is not the first process of the namespace, so a signal it does not handle ends it, and it alone.
+        let third = sleep(&signalled, id + 3, id);
+        signal_running(id + 3, SIGTERM, false);
+        assert_eq!(third.join().unwrap(), Ok((128 + 15, String::new())), "{start:?}");
+        for running in [&left, &joined, &chained, &container.marker] {
+            assert!(is_running(running), "{start:?}: {running} is not there");
+        }
+
+        container.kill();
+        for ended in [first, second] {
+            assert_eq!(ended.join().unwrap(), Ok((128 + 9, String::new())), "{start:?}");
+        }
+        for ended in [&left, &joined, &chained] {
+            assert!(!is_running(ended), "{start:?}: {ended} is still there");
+        }
+    }
+}
+
+/// The kernel completes the end of the first process only once every process of the namespace is reaped, those that joined it included.
+#[test]
+#[ignore = "needs root to enter a PID namespace"]
+fn a_client_that_reads_nothing_does_not_hold_up_the_end_of_what_its_command_joined() {
+    assert_root();
+    for (id, start) in [(150, Start::Pipes), (151, Start::Terminal)] {
+        let container = Container::start(id, Start::Exec);
+        let mut client = connect();
+        let run = Run::new(&["dd", "if=/dev/zero", "bs=1024"]).joining(id);
+        write_frame(&mut client, &run.shell_request(start)).unwrap();
+        let answer: GuestAgentResp = read_frame(&mut client).unwrap();
+        assert_eq!(answer, GuestAgentResp::StreamReady);
+        // Whatever is between the command and the client fills up, and then the command completes no more of its small writes.
+        wait_until("the command has started", || is_running("if=/dev/zero"));
+        let command = processes("if=/dev/zero").remove(0);
+        let written = || {
+            let report = std::fs::read_to_string(command.join("io")).unwrap();
+            field(&report, "wchar:")[0].parse::<u64>().unwrap()
+        };
+        wait_until("the command is held up", || {
+            let before = written();
+            std::thread::sleep(Duration::from_millis(100));
+            before > 0 && written() == before
+        });
+        container.kill();
+        assert!(!is_running("if=/dev/zero"), "{start:?}: the command is still there");
+    }
+}
+
+/// A command that is not reaped keeps the first process of its namespace from ending, so one whose client has gone away before the answer has to be reaped as well.
+#[test]
+#[ignore = "needs root to enter a PID namespace"]
+fn a_client_that_leaves_at_once_does_not_hold_up_the_end_of_what_its_command_joined() {
+    assert_root();
+    for (id, start) in [(180, Start::Pipes), (181, Start::Terminal)] {
+        let container = Container::start(id, Start::Exec);
+        let seconds = (7_000_000 + u32::from(id)).to_string();
+        let mut client = connect();
+        let run = Run::new(&["sleep", &seconds]).joining(id);
+        write_frame(&mut client, &run.shell_request(start)).unwrap();
+        drop(client);
+        wait_until("the command has started", || is_running(&seconds));
+        container.kill();
+        assert!(!is_running(&seconds), "{start:?}: the command is still there");
+    }
+}
+
+#[test]
+fn a_command_does_not_join_one_that_is_not_running() {
+    let dir = shared_dir();
+    let [number, end, ran] = ["number", "end", "ran"].map(|name| dir.path().join(name));
+    // Its first process ends, and another holds its output open, so that its answer is still to come.
+    let script = r#"sleep 1000 & echo "$$" > "$1"; while [ ! -e "$2" ]; do sleep 0.01; done"#;
+    let paths = [&number, &end].map(|path| path.to_str().unwrap());
+    let run = Run::new(&["sh", "-c", script, "sh", paths[0], paths[1]]).named(160);
+    let ended = run.in_background(Start::Exec);
+    signal_running(160, SIGCONT, false);
+    let first = || std::fs::read_to_string(&number).is_ok_and(|text| text.ends_with('\n'));
+    wait_until("the command has started", first);
+    let first = std::fs::read_to_string(&number).unwrap();
+    std::fs::write(&end, "").unwrap();
+    let first = Path::new("/proc").join(first.trim()).join("status");
+    wait_until("its first process has ended", || {
+        field(&std::fs::read_to_string(&first).unwrap(), "State:")[0] == "Z"
+    });
+    let over = Run::new(&["true"]).named(161).start(Start::Exec);
+    assert_eq!(over, Ok((0, String::new())));
+
+    let mut wrong = Vec::new();
+    for start in EVERY_START {
+        let touch = Run::new(&["touch", ran.to_str().unwrap()]);
+        for (why, run) in [
+            ("no command had the id", touch.clone().joining(162)),
+            ("the command has ended", touch.clone().joining(161)),
+            ("its first process has ended", touch.clone().joining(160)),
+            ("it is the command itself", touch.clone().named(163).joining(163)),
+        ] {
+            let answer = run.start(start);
+            let refused = "no command with this id is running";
+            if !matches!(&answer, Err(refusal) if refusal.contains(refused)) {
+                wrong.push(format!("{start:?}: {why}, and the answer is {answer:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(!ran.exists(), "a refused command ran");
+    // The command with an ended first process is still there to be signalled.
+    signal_running(160, SIGKILL, true);
+    assert_eq!(ended.join().unwrap(), Ok((0, String::new())));
+}
+
+/// The agent of these tests has the privilege to enter a namespace only as root.
+#[test]
+fn a_command_that_cannot_join_another_does_not_run() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let other = Run::new(&["sleep", "1000"]).named(170).in_background(Start::Exec);
+    signal_running(170, SIGCONT, false);
+    for start in EVERY_START {
+        match Run::new(&["echo", "ran"]).joining(170).start(start) {
+            Ok((code, output)) => assert_eq!((code, output.contains("not permitted")), (127, true)),
+            Err(refusal) => assert!(refusal.contains("not permitted"), "{start:?}: {refusal}"),
+        }
+    }
+    signal_running(170, SIGKILL, false);
+    assert_eq!(other.join().unwrap(), Ok((128 + 9, String::new())));
+}
+
 /// The agent of these tests has the privilege to make a namespace only as root.
 #[test]
 fn a_command_that_cannot_have_its_own_pids_does_not_run() {
@@ -564,15 +834,29 @@ fn only_a_request_that_starts_a_command_takes_surroundings() {
         GuestAgentReq::InRoot { root: "/".into(), request: Box::new(request) }
     };
     let in_pids = |request| GuestAgentReq::InPidNamespace { request: Box::new(request) };
+    let joining = |request| {
+        let exec_id = GuestExecId([171; 16]);
+        GuestAgentReq::JoinPidNamespace { exec_id, request: Box::new(request) }
+    };
+    let command =
+        GuestAgentReq::ShellStart { argv: vec!["true".into()], cwd: None, tty: None, rows: None, cols: None };
     for request in [
         in_root(GuestAgentReq::Ping),
         in_root(in_root(GuestAgentReq::Ping)),
         in_pids(GuestAgentReq::Ping),
         in_pids(in_pids(GuestAgentReq::Ping)),
         in_pids(in_root(GuestAgentReq::Ping)),
+        joining(GuestAgentReq::Ping),
+        // A command is in one namespace: these two exclude each other.
+        joining(in_pids(command.clone())),
+        in_pids(joining(command.clone())),
+        joining(joining(command)),
     ] {
         let answer = call(&request);
-        assert!(matches!(answer, GuestAgentResp::Error { .. }), "{request:?}: {answer:?}");
+        assert!(
+            matches!(&answer, GuestAgentResp::Error { message } if message.contains("only one of each")),
+            "{request:?}: {answer:?}"
+        );
     }
 }
 
@@ -646,6 +930,16 @@ fn a_command_with_a_file_supervisor_has_its_state_and_signals() {
     let run = Run::new(&["only-here", "-c", "echo $$"]).with_process(&process);
     let run = run.in_root(image.path()).with_own_pids();
     assert_eq!(run.start(Start::Exec), Ok((0, "1\n".into())));
+
+    let container = Container::start(41, Start::Exec);
+    let script = r#"cat /proc/1/cmdline; echo; cat /proc/self/status"#;
+    let run = Run::new(&["only-here", "-c", script]).with_process(&process);
+    let (code, report) = run.in_root(image.path()).joining(41).start(Start::Exec).unwrap();
+    assert_eq!(code, 0, "{report}");
+    assert!(report.starts_with("sleep") && report.contains(&container.marker), "{report}");
+    assert_eq!(field(&report, "Seccomp:"), ["2"], "the command has no filter");
+    assert_eq!(field(&report, "Uid:"), ["1000"; 4]);
+    container.kill();
 
     // The supervisor opens nothing itself, so the user gets no further than its permissions.
     let user = ProcessAttributes { uid: 1000, gid: 1000, ..Default::default() };
