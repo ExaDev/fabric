@@ -119,21 +119,26 @@ fn guest_agent_pty_session_supports_resize_and_ctrl_c() {
         "expected resized '42 132' in PTY output:\n{out2}"
     );
 
-    // Run `sleep 30`, deliver raw Ctrl-C (0x03), and verify immediate interrupt (< 5s).
-    write_frame(&mut cli_w, &ShellFrame::Stdin(b"sleep 30\n".to_vec())).unwrap();
+    // Run `sleep 30`, deliver raw Ctrl-C (0x03), and verify the sleep was interrupted. The result
+    // is the exit status the shell reports for it, never elapsed time: 130 (128 + SIGINT) when
+    // interrupted, 0 when the sleep ran to its end. The wait below is only a hang guard and sits
+    // above the sleep, so an undelivered Ctrl-C is reported by the status rather than by a timeout.
+    const SLEEP_SECS: u64 = 30;
+    const INTERRUPTED_STATUS: &str = "130";
+    write_frame(&mut cli_w, &ShellFrame::Stdin(format!("sleep {SLEEP_SECS}\n").into_bytes())).unwrap();
     std::thread::sleep(Duration::from_millis(250));
-    let t_int = Instant::now();
     write_frame(&mut cli_w, &ShellFrame::Stdin(vec![0x03])).unwrap();
     std::thread::sleep(Duration::from_millis(120));
+    // `_END` is not in the echoed command line (there it follows a space), so only the output matches.
     write_frame(
         &mut cli_w,
-        &ShellFrame::Stdin(b"printf 'AFTER_%s\\n' CTRL_C\n".to_vec()),
+        &ShellFrame::Stdin(b"printf 'AFTER_%s_%s_%s\\n' CTRL_C \"$?\" END\n".to_vec()),
     )
     .unwrap();
-    let _out3 = wait_for("AFTER_CTRL_C", Duration::from_secs(5));
+    let out3 = wait_for("_END", Duration::from_secs(2 * SLEEP_SECS));
     assert!(
-        t_int.elapsed() < Duration::from_secs(5),
-        "Ctrl-C did not interrupt sleep promptly"
+        out3.contains(&format!("AFTER_CTRL_C_{INTERRUPTED_STATUS}_END")),
+        "Ctrl-C did not interrupt the sleep (expected status {INTERRUPTED_STATUS}):\n{out3}"
     );
 
     write_frame(&mut cli_w, &ShellFrame::Stdin(b"exit 0\n".to_vec())).unwrap();
