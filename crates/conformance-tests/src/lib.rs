@@ -8,6 +8,10 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
     CoseSign1Envelope, CoseSignEnvelope, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt,
 };
+use fabric_schema::exec::{
+    DroppedCapabilities, HermeticMemoizeKey, MemoizeOutput, MemoizeStdin, MemoizeTarget,
+    SelfSyscallState, SignalState, StdioMode,
+};
 use fabric_schema::identity::{EntityId, HostId, MemberId, PrincipalId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
 use fabric_schema::resources::{MetricPolarity, SourceClass};
@@ -110,6 +114,46 @@ pub fn decode_hex_vec(s: &str) -> Vec<u8> {
 
 pub fn decode_32(s: &str) -> [u8; 32] {
     decode_hex_vec(s).try_into().expect("32 bytes")
+}
+
+/// State of a process with every capability, no terminal and `/dev/null` on every standard stream.
+pub fn detached_process_state() -> SelfSyscallState {
+    SelfSyscallState {
+        umask: 0o022,
+        groups: Vec::new(),
+        signals: SignalState::default(),
+        rlimits: Vec::new(),
+        dropped_caps: DroppedCapabilities::default(),
+        foreground_pgid: None,
+        stdin: StdioMode::DevNull,
+        stdout: StdioMode::DevNull,
+        stderr: StdioMode::DevNull,
+    }
+}
+
+/// Memoize key of one fixed command on the given architecture and instruction set.
+pub fn sample_memoize_key(arch: &str, cpu_isa: &str) -> HermeticMemoizeKey {
+    HermeticMemoizeKey {
+        target: MemoizeTarget {
+            arch: arch.into(),
+            cpu_isa: cpu_isa.into(),
+            cpu_abi_profile: "sysv".into(),
+            guest_page_size: 4096,
+            runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).expect("core.kvm is a valid runtime id"),
+            artifact_root: Digest32([0x01; 32]),
+            binary_hash: Digest32([0x02; 32]),
+        },
+        argv: vec!["cc".into()],
+        filtered_env: Vec::new(),
+        cwd: "/".into(),
+        umask: 0o022,
+        uid: 1000,
+        gid: 1000,
+        groups: Vec::new(),
+        stdin: MemoizeStdin::DevNull,
+        stdout: MemoizeOutput::Capture,
+        stderr: MemoizeOutput::Capture,
+    }
 }
 
 // ---------------------------------------------------------------------------

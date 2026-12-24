@@ -11,6 +11,9 @@ use fabric_schema::clock::{BootTime, ClockSourceKind};
 use fabric_schema::cose::{
     BalanceCheckpoint, CoseSign1Envelope, CoseSignEnvelope, StorageSettlementReceipt, UsageReceipt,
 };
+use fabric_schema::exec::{
+    HermeticMemoizeKey, MemoizeEntry, MemoizeOutput, MemoizeStdin, MemoizeTarget, SelfSyscallState,
+};
 use fabric_schema::identity::{EndpointRecord, EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
 use fabric_schema::otel::{OtelSignalKind, W3cTraceContext};
@@ -176,6 +179,34 @@ pub struct ExecSpec {
     pub pty: bool,
     pub memoize_hermetic: bool,
     pub trace: Option<W3cTraceContext>,
+    pub state: SelfSyscallState,
+}
+
+/// Variables that carry the trace context, which is different for every invocation of the same command.
+const TRACE_VARIABLES: [&str; 3] = ["TRACEPARENT", "TRACESTATE", "BAGGAGE"];
+
+impl ExecSpec {
+    /// Level-1 memoize key of this execution on `target`, or `None` when a standard stream rules out memoization.
+    pub fn memoize_key(&self, target: MemoizeTarget) -> Option<HermeticMemoizeKey> {
+        Some(HermeticMemoizeKey {
+            stdin: MemoizeStdin::from_stdio(self.state.stdin)?,
+            stdout: MemoizeOutput::from_stdio(self.state.stdout)?,
+            stderr: MemoizeOutput::from_stdio(self.state.stderr)?,
+            target,
+            argv: self.argv.clone(),
+            filtered_env: self
+                .env
+                .iter()
+                .filter(|(name, _)| !TRACE_VARIABLES.contains(&name.as_str()))
+                .cloned()
+                .collect(),
+            cwd: self.cwd.clone(),
+            umask: self.state.umask,
+            uid: self.uid,
+            gid: self.gid,
+            groups: self.state.groups.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,7 +458,8 @@ pub trait RemoteRunner: Send + Sync {
     async fn resize_pty(&self, exec_id: [u8; 16], rows: u16, cols: u16) -> FabricResult<()>;
     async fn wait(&self, exec_id: [u8; 16]) -> FabricResult<i32>;
     async fn upgrade_pipefs_cutthrough(&self, exec_id: [u8; 16], pid: u32) -> FabricResult<bool>;
-    async fn lookup_hermetic_memoize(&self, cache_key: Digest32) -> FabricResult<Option<Digest32>>;
+    /// Clean executions recorded under `key`. The caller takes the output of one only after matching its `observed_input_root`.
+    async fn lookup_hermetic_memoize(&self, key: &HermeticMemoizeKey) -> FabricResult<Vec<MemoizeEntry>>;
 }
 
 /// Trait #7 (`fabric-control` / `overwire` -> `sockbridge`).

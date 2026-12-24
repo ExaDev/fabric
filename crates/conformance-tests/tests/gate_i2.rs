@@ -15,7 +15,9 @@ use fabric_control::ControlQuorum;
 use fabric_guest_init::{
     GuestLifecycleMachine, GuestPowerState, RestoreEntropySource, rotate_clone_identity,
 };
+use conformance_tests::{detached_process_state, sample_memoize_key};
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
+use fabric_schema::exec::MemoizeEntry;
 use fabric_schema::identity::{EntityId, FabricId, HostId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, TargetKind};
 use fabric_schema::otel::W3cTraceContext;
@@ -204,6 +206,7 @@ async fn gate_i2_kvm_wake_dax_guest_init_remote_runner_and_route_table() {
                 pty: true,
                 memoize_hermetic: true,
                 trace: Some(trace),
+                state: detached_process_state(),
             },
         )
         .await
@@ -226,12 +229,16 @@ async fn gate_i2_kvm_wake_dax_guest_init_remote_runner_and_route_table() {
     );
     assert!(runner.upgrade_pipefs_cutthrough(proc_handle.exec_id, 9001).await.unwrap());
 
-    let mkey = Digest32([0x55; 32]);
-    let mroot = Digest32([0x66; 32]);
-    assert!(!runner.record_hermetic_result("x86_64", "x86_64-v3", mkey, mroot, 1).unwrap());
-    assert!(runner.record_hermetic_result("x86_64", "x86_64-v3", mkey, mroot, 0).unwrap());
-    assert_eq!(runner.lookup_hermetic_memoize(mkey).await.unwrap(), Some(mroot));
-    assert_eq!(runner.lookup_hermetic_for_isa("aarch64", "armv8", mkey), None);
+    let mkey = sample_memoize_key("x86_64", "x86_64-v3");
+    let mentry = MemoizeEntry {
+        observed_input_root: Digest32([0x55; 32]),
+        output_root: Digest32([0x66; 32]),
+    };
+    assert!(!runner.record_hermetic_result(&mkey, mentry, 1).unwrap());
+    assert!(runner.record_hermetic_result(&mkey, mentry, 0).unwrap());
+    assert_eq!(runner.lookup_hermetic_memoize(&mkey).await.unwrap(), [mentry]);
+    let other_arch = sample_memoize_key("aarch64", "armv8");
+    assert_eq!(runner.lookup_hermetic_memoize(&other_arch).await.unwrap(), []);
 
     // 5. `ControlQuorum` (`RouteTableSync` trait): port=0, v6only=0/1 -EADDRINUSE, refcount 2->1->0, AF_UNIX (`waypipe`).
     let voters = vec![host_a, host_b, host_c];

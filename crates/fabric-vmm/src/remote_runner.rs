@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use fabric_schema::exec::{HermeticMemoizeKey, MemoizeEntry};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricError, FabricResult, RemoteRunner};
@@ -52,8 +53,8 @@ struct RunnerState {
     next_id: u64,
     procs: BTreeMap<[u8; 16], LiveExecProcess>,
     pipe_eligibility: BTreeMap<([u8; 16], u32), PipeCutthroughEligibility>,
-    /// Flat lookup index keyed by `cache_key` (populated on clean `exit_code == 0` under ISA profile).
-    hermetic_cache: BTreeMap<Digest32, (String, String, Digest32)>,
+    /// Clean executions by the digest of their Level-1 key, one for each input set observed.
+    hermetic_cache: BTreeMap<Digest32, Vec<MemoizeEntry>>,
 }
 
 /// Concrete Tier B Level-2 microVM implementation of [`RemoteRunner`].
@@ -87,43 +88,25 @@ impl Level2RemoteRunner {
         }
     }
 
-    /// Record clean-exit `memoize = hermetic` result strictly when `exit_code == 0`.
+    /// Record `entry` under `key` when `exit_code == 0`, and return whether it was recorded.
     pub fn record_hermetic_result(
         &self,
-        arch: &str,
-        cpu_isa_profile: &str,
-        cache_key: Digest32,
-        output_cas_root: Digest32,
+        key: &HermeticMemoizeKey,
+        entry: MemoizeEntry,
         exit_code: i32,
     ) -> FabricResult<bool> {
         if exit_code != 0 {
             return Ok(false);
         }
+        let digest = key.digest()?;
         let mut g = self
             .inner
             .lock()
             .map_err(|_| FabricError::InvalidState("runner lock poisoned".into()))?;
-        g.hermetic_cache.insert(
-            cache_key,
-            (arch.to_string(), cpu_isa_profile.to_string(), output_cas_root),
-        );
+        let entries = g.hermetic_cache.entry(digest).or_default();
+        entries.retain(|known| known.observed_input_root != entry.observed_input_root);
+        entries.push(entry);
         Ok(true)
-    }
-
-    /// Strict 2-level `(arch, cpu_isa_profile)` hermetic lookup blocking cross-ISA mismatches.
-    pub fn lookup_hermetic_for_isa(
-        &self,
-        arch: &str,
-        cpu_isa_profile: &str,
-        cache_key: Digest32,
-    ) -> Option<Digest32> {
-        let g = self.inner.lock().ok()?;
-        let (cached_arch, cached_isa, root) = g.hermetic_cache.get(&cache_key)?;
-        if cached_arch == arch && cached_isa == cpu_isa_profile {
-            Some(*root)
-        } else {
-            None
-        }
     }
 }
 
@@ -242,18 +225,23 @@ impl RemoteRunner for Level2RemoteRunner {
         Ok(true)
     }
 
-    async fn lookup_hermetic_memoize(&self, cache_key: Digest32) -> FabricResult<Option<Digest32>> {
+    async fn lookup_hermetic_memoize(&self, key: &HermeticMemoizeKey) -> FabricResult<Vec<MemoizeEntry>> {
+        let digest = key.digest()?;
         let g = self
             .inner
             .lock()
             .map_err(|_| FabricError::InvalidState("runner lock poisoned".into()))?;
-        Ok(g.hermetic_cache.get(&cache_key).map(|(_, _, r)| *r))
+        Ok(g.hermetic_cache.get(&digest).cloned().unwrap_or_default())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabric_schema::exec::{
+        DroppedCapabilities, MemoizeTarget, SelfSyscallState, SignalState, StdioMode,
+    };
+    use fabric_schema::runtime::RuntimeId;
 
     #[tokio::test]
     async fn level2_remote_runner_lifecycle_pipefs_and_hermetic_isa_guard() {
@@ -268,7 +256,31 @@ mod tests {
             pty: true,
             memoize_hermetic: true,
             trace: None,
+            state: SelfSyscallState {
+                umask: 0o022,
+                groups: vec![],
+                signals: SignalState::default(),
+                rlimits: vec![],
+                dropped_caps: DroppedCapabilities::default(),
+                foreground_pgid: None,
+                stdin: StdioMode::DevNull,
+                stdout: StdioMode::Tty { rows: 24, cols: 80 },
+                stderr: StdioMode::Tty { rows: 24, cols: 80 },
+            },
         };
+        let key_for = |cpu_isa: &str| {
+            let target = MemoizeTarget {
+                arch: "x86_64".into(),
+                cpu_isa: cpu_isa.into(),
+                cpu_abi_profile: "sysv".into(),
+                guest_page_size: 4096,
+                runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
+                artifact_root: Digest32([1; 32]),
+                binary_hash: Digest32([2; 32]),
+            };
+            spec.memoize_key(target).unwrap()
+        };
+        let (key, scalar_key) = (key_for("v4"), key_for("v2"));
         let handle = runner.spawn(sid, spec).await.unwrap();
         runner.resize_pty(handle.exec_id, 40, 120).await.unwrap();
         runner.signal_pgroup(handle.exec_id, 28).await.unwrap();
@@ -304,13 +316,16 @@ mod tests {
         );
         assert!(runner.upgrade_pipefs_cutthrough(handle.exec_id, 101).await.unwrap());
 
-        // Hermetic clean-exit + ISA guard.
-        let k = Digest32([0x99; 32]);
-        let r = Digest32([0x77; 32]);
-        assert!(!runner.record_hermetic_result("x86_64", "v4", k, r, 137).unwrap());
-        assert!(runner.lookup_hermetic_memoize(k).await.unwrap().is_none());
-        assert!(runner.record_hermetic_result("x86_64", "v4", k, r, 0).unwrap());
-        assert_eq!(runner.lookup_hermetic_for_isa("x86_64", "v4", k), Some(r));
-        assert_eq!(runner.lookup_hermetic_for_isa("x86_64", "v2", k), None);
+        // Only a clean exit is recorded, another ISA never sees it, and each observed input set keeps its own output.
+        let entry = |input: u8, output: u8| MemoizeEntry {
+            observed_input_root: Digest32([input; 32]),
+            output_root: Digest32([output; 32]),
+        };
+        assert!(!runner.record_hermetic_result(&key, entry(1, 7), 137).unwrap());
+        assert_eq!(runner.lookup_hermetic_memoize(&key).await.unwrap(), []);
+        assert!(runner.record_hermetic_result(&key, entry(1, 7), 0).unwrap());
+        assert!(runner.record_hermetic_result(&key, entry(2, 8), 0).unwrap());
+        assert_eq!(runner.lookup_hermetic_memoize(&key).await.unwrap(), [entry(1, 7), entry(2, 8)]);
+        assert_eq!(runner.lookup_hermetic_memoize(&scalar_key).await.unwrap(), []);
     }
 }

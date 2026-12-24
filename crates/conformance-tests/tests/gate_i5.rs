@@ -17,6 +17,7 @@ use fabric_oci::{
     BuildkitSecretMount, EmptyDirMountMode, FabricOciRuntime, OciArtifactPolicy, OciLayerBacking,
     OciRegistryEntry, OciStackBundleSpec, OciStackNodeBundle,
 };
+use conformance_tests::detached_process_state;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::lease::{SecretHandlingPolicy, VolumeRollbackPolicy};
@@ -255,6 +256,7 @@ async fn gate_i5_tier_a_stack_release_and_tier_c_oci_pods() {
                 pty: false,
                 memoize_hermetic: false,
                 trace: None,
+                state: detached_process_state(),
             },
         )
         .await
