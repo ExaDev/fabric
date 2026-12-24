@@ -57,6 +57,8 @@ pub enum SchemaError {
     InvalidReceiptChain { seq: u64 },
     #[error("invalid usage resource vector: {0}")]
     InvalidUsageResource(String),
+    #[error("invalid process attributes: {0}")]
+    InvalidProcessAttributes(String),
     #[error("invalid W3C traceparent header")]
     InvalidTraceparent,
     #[error("CBOR encode failure: {0}")]

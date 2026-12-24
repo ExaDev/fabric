@@ -1,8 +1,8 @@
 //! Level-1 memoize key derived from an `ExecSpec` (architecture Section 6.8).
 
 use fabric_schema::exec::{
-    DroppedCapabilities, HermeticMemoizeKey, MemoizeStdin, MemoizeTarget, SelfSyscallState,
-    SignalState, StdioMode,
+    DroppedCapabilities, HermeticMemoizeKey, MemoizeStdin, MemoizeTarget, ProcessAttributes,
+    ResourceLimit, SelfSyscallState, SignalState, StdioMode,
 };
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::RuntimeId;
@@ -145,4 +145,26 @@ fn streams_that_cannot_be_replayed_have_no_key() {
         assert!(!keyed(&|state| state.stderr = mode), "stderr {mode:?}");
     }
     assert_eq!(MemoizeStdin::from_stdio(file), Some(MemoizeStdin::RegularFile(Digest32([3; 32]))));
+}
+
+#[test]
+fn process_attributes_carry_the_user_and_every_applied_field_of_the_state() {
+    let mut spec = spec();
+    spec.gid = 1001;
+    spec.state.umask = 0o027;
+    spec.state.signals = SignalState { blocked: 1, ignored: 2 };
+    spec.state.rlimits = vec![ResourceLimit { resource: 7, soft: 256, hard: 512 }];
+    spec.state.dropped_caps = DroppedCapabilities { bounding: 1, inheritable: 2, ambient: 4 };
+    assert_eq!(
+        spec.process_attributes(),
+        ProcessAttributes {
+            uid: 1000,
+            gid: 1001,
+            groups: vec![10, 20],
+            umask: 0o027,
+            signals: SignalState { blocked: 1, ignored: 2 },
+            rlimits: vec![ResourceLimit { resource: 7, soft: 256, hard: 512 }],
+            dropped_caps: DroppedCapabilities { bounding: 1, inheritable: 2, ambient: 4 },
+        }
+    );
 }

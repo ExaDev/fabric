@@ -98,6 +98,84 @@ pub struct SelfSyscallState {
     pub stderr: StdioMode,
 }
 
+/// What a guest command starts with besides its arguments, environment, working directory and standard streams.
+///
+/// The default is a command of the guest agent itself: root, no supplementary groups, the usual umask, nothing limited, ignored, blocked or dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct ProcessAttributes {
+    #[n(1)]
+    pub uid: u32,
+    #[n(2)]
+    pub gid: u32,
+    /// Supplementary groups, replacing those of the guest agent.
+    #[n(3)]
+    pub groups: Vec<u32>,
+    #[n(4)]
+    pub umask: u32,
+    #[n(5)]
+    pub signals: SignalState,
+    /// Limits to change; a resource not listed keeps the limit of the guest agent.
+    #[n(6)]
+    pub rlimits: Vec<ResourceLimit>,
+    /// Capabilities to remove from what the guest agent has. A capability absent from these masks is never added, so a user other than root has none unless a program file grants them.
+    #[n(7)]
+    pub dropped_caps: DroppedCapabilities,
+}
+
+impl Default for ProcessAttributes {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            groups: Vec::new(),
+            umask: 0o022,
+            signals: SignalState::default(),
+            rlimits: Vec::new(),
+            dropped_caps: DroppedCapabilities::default(),
+        }
+    }
+}
+
+impl ProcessAttributes {
+    /// Number of `RLIMIT_*` resources Linux has.
+    const RLIMIT_COUNT: u32 = 16;
+    /// `SIGKILL` and `SIGSTOP`, which no process can block or ignore.
+    const UNSTOPPABLE_SIGNALS: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+
+    /// Check for values Linux would refuse or, worse, take for something else.
+    ///
+    /// Fails with [`SchemaError::InvalidProcessAttributes`].
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        let invalid = |reason: String| Err(SchemaError::InvalidProcessAttributes(reason));
+        // To `setresuid` and `setresgid` this value means "leave unchanged", which would leave the command with the identity of the guest agent.
+        if self.uid == u32::MAX || self.gid == u32::MAX || self.groups.contains(&u32::MAX) {
+            return invalid(format!("{} is not a user or group id", u32::MAX));
+        }
+        if self.umask > 0o777 {
+            return invalid(format!("{:#o} is not a umask", self.umask));
+        }
+        if (self.signals.blocked | self.signals.ignored) & Self::UNSTOPPABLE_SIGNALS != 0 {
+            return invalid("SIGKILL and SIGSTOP can be neither blocked nor ignored".into());
+        }
+        for (index, limit) in self.rlimits.iter().enumerate() {
+            if limit.resource >= Self::RLIMIT_COUNT {
+                return invalid(format!("{} is not a resource with a limit", limit.resource));
+            }
+            if limit.soft > limit.hard {
+                return invalid(format!(
+                    "the soft limit {} of resource {} is over its hard limit {}",
+                    limit.soft, limit.resource, limit.hard
+                ));
+            }
+            if self.rlimits[..index].iter().any(|earlier| earlier.resource == limit.resource) {
+                return invalid(format!("resource {} has two limits", limit.resource));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Standard input a memoized process may have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub enum MemoizeStdin {
