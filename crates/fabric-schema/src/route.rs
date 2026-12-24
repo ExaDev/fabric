@@ -74,11 +74,23 @@ impl EndpointTuple {
 }
 
 /// Version of the listener contract. Decoding fails on a version this build does not know, so a peer never drops a field in silence: whoever adds a field to [`ListenerUpdate`] or to anything inside it adds a version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Encode)]
 #[cbor(index_only)]
 pub enum ListenerContractVersion {
     #[n(1)]
     V1,
+}
+
+impl<'b, C> Decode<'b, C> for ListenerContractVersion {
+    fn decode(d: &mut minicbor::Decoder<'b>, _: &mut C) -> Result<Self, minicbor::decode::Error> {
+        d.u32().map(|_| Self::V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for ListenerContractVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(|_| Self::V1)
+    }
 }
 
 /// One listener as the member that holds it last described it. Only that member raises `seq`.
