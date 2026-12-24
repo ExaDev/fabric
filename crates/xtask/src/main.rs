@@ -3,7 +3,11 @@
 //! - `emit-vectors`: emits deterministic `conformance/*.json` golden vectors
 //! - `check-pure-rust`: default-reject allowlist guard over every file in the workspace
 //! - `check-tier-isolation`: verifies acyclic Cargo DAG & Tier A boundary isolation
+//! - `check-docs`: verifies `docs/**/*.md` (baseline pin, agnosticism, privacy, tables, anchors,
+//!   Mermaid, parentheses, milestone DAG)
 
+mod docs_check;
+mod docs_md;
 mod pure_rust;
 mod release;
 #[cfg(test)]
@@ -50,6 +54,8 @@ enum Command {
     EmitVectors,
     /// Fail if any file in the repository is not admitted by the pure-Rust allowlist.
     CheckPureRust,
+    /// Fail if `docs/` violates the documentation contract (pin, agnosticism, privacy, structure).
+    CheckDocs,
     /// Fail if Cargo dependencies cycle or Tier A crates couple to KVM/OCI/FUSE/OTLP-SDK.
     CheckTierIsolation,
     /// Compute next semantic version from conventional commits since the latest `v*` tag.
@@ -629,6 +635,19 @@ fn main() -> ExitCode {
                 eprintln!("admitted files:");
                 for rule in pure_rust::describe_allowlist() {
                     eprintln!("  {rule}");
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Command::CheckDocs => match docs_check::run_from_workspace(&root) {
+            Ok(()) => {
+                println!("check-docs PASSED");
+                ExitCode::SUCCESS
+            }
+            Err(violations) => {
+                eprintln!("check-docs FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
                 }
                 ExitCode::FAILURE
             }

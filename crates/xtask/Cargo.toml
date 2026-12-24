@@ -18,3 +18,4 @@ minicbor.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 cargo_metadata.workspace = true
+sha2 = "0.10"
