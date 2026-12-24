@@ -5298,9 +5298,7 @@ impl FabricDaemon {
         match self.resolve_vm_owner(vm_id_hex).await? {
             VmLocation::Local(id) => self.vm_exec_local(&id, command, stdin).await,
             VmLocation::Remote(route) => {
-                let op = if command.join_pid_namespace.is_some() {
-                    PeerFrameOp::VmExecJoinPidNamespaceRemote
-                } else if command.pid_namespace {
+                let op = if command.pid_namespace {
                     PeerFrameOp::VmExecPidNamespaceRemote
                 } else if command.root.is_some() {
                     PeerFrameOp::VmExecRootRemote
@@ -7522,9 +7520,7 @@ impl FabricDaemon {
                 };
                 let _ = peer_tcp.set_nodelay(true);
                 let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-                let op = if command.join_pid_namespace.is_some() {
-                    PeerFrameOp::VmShellJoinPidNamespaceRemote
-                } else if command.pid_namespace {
+                let op = if command.pid_namespace {
                     PeerFrameOp::VmShellPidNamespaceRemote
                 } else if command.root.is_some() {
                     PeerFrameOp::VmShellRootRemote

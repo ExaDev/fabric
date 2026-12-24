@@ -90,7 +90,7 @@ pub(crate) fn needed_by(request: &DaemonControlReq) -> FabricResult<Vec<&'static
         let request = decoder.u32()?;
         let mut set = Vec::new();
         for field in 0..decoder.array()?.unwrap_or_default() {
-            if decoder.datatype()? != Type::Null {
+            if decoder.datatype()? != Type::Null && !matches!((request, field), (18, 9) | (19, 11)) {
                 set.push((request, Some(field)));
             }
             decoder.skip()?;
