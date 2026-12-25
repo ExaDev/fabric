@@ -9,16 +9,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp};
+use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, PoolExecNodeResult, PoolNodeRefusal};
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::{
-    ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, RemoteExecOutcome, VmCommand,
-    hex_encode, outside_guest,
+    ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, PeerEntry, RemoteExecOutcome,
+    VmCommand, hex_encode, outside_guest,
 };
 use crate::daemon_m17::SWAP_EXTENT_BYTES;
-use crate::offload::{X86_WARM_KEY, warm_vm_name};
+use crate::offload::{OffloadSource, X86_WARM_KEY, warm_vm_name};
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use crate::workspace::{
     WorkspaceBundleManifest, WorkspaceFileEntry, collect_workspace_files,
@@ -330,13 +330,14 @@ impl FabricDaemon {
         &self,
         vm_id_hex: &str,
         command: VmCommand,
+        stdin: Vec<u8>,
         rootfs_epoch: u64,
     ) -> FabricResult<GuestAgentResp> {
-        let request = command.clone().into_isolated_request(Vec::new(), rootfs_epoch);
+        let request = command.clone().into_isolated_request(stdin.clone(), rootfs_epoch);
         match self.send_guest_agent_rpc(vm_id_hex, &request).await {
             // An older guest agent may have only `Exec`. It would run a command with process state as root, so that one fails instead.
             Err(_) if !command.needs_process_support() => {
-                self.send_guest_agent_rpc(vm_id_hex, &command.into_exec_request(Vec::new()))
+                self.send_guest_agent_rpc(vm_id_hex, &command.into_exec_request(stdin))
                     .await
             }
             answer => answer,
@@ -393,7 +394,8 @@ impl FabricDaemon {
                 process: req.process.clone(),
                 ..Default::default()
             };
-            self.exec_isolated(&warm.vm_id_hex, command, epoch).await?
+            let stdin = req.stdin.clone().unwrap_or_default();
+            self.exec_isolated(&warm.vm_id_hex, command, stdin, epoch).await?
         };
         #[cfg(not(unix))]
         {
@@ -1297,131 +1299,115 @@ impl FabricDaemon {
         (total_vcpus, total_mem_bytes, nodes)
     }
 
-    /// Scatter-gather concurrent command execution across selected or all pool nodes (`M22-6`).
+    /// Run `command` at the same time on every node named in `nodes`, or on all of them if it is empty or `all`.
+    ///
+    /// With process state it runs in a warm microVM with the root filesystem of `vm_id_hex`, as an offloaded command does, and not at all on a node without one. Without process state it runs on the hosts themselves.
+    ///
+    /// Fails with `Unsupported` before any node starts it if that root filesystem cannot be shared.
     pub(crate) async fn exec_pool(
         &self,
         nodes: Vec<String>,
-        argv: Vec<String>,
+        command: VmCommand,
         sync_workspace: bool,
         timeout_secs: u64,
         vm_id_hex: Option<&str>,
-    ) -> FabricResult<Vec<fabric_schema::guest_rpc::PoolExecNodeResult>> {
-        if argv.is_empty() {
+    ) -> FabricResult<PoolOutcome> {
+        if command.argv.is_empty() {
             return Err(FabricError::InvalidState(
                 "pool exec requires a non-empty command".into(),
             ));
         }
-        let manifest = if sync_workspace {
-            if let Some(vid) = vm_id_hex {
-                Some(self.pack_local_workspace(vid).await?)
-            } else {
-                None
-            }
-        } else {
-            None
+        let workspace_manifest = match vm_id_hex {
+            Some(id) if sync_workspace => Some(self.pack_local_workspace(id).await?),
+            _ => None,
         };
-        let all_peers: Vec<crate::daemon::PeerEntry> =
-            self.peers.lock().await.values().cloned().collect();
+        let source = match vm_id_hex {
+            Some(id) if command.process.is_some() => self.offload_source(id).await?,
+            _ => OffloadSource::default(),
+        };
+        let request = ExecRunPayload {
+            command: command.argv,
+            timeout_secs,
+            workspace_manifest,
+            source_vm_name: source.vm_name,
+            rootfs_digest: source.rootfs.map(|(digest, _)| digest),
+            rootfs_epoch: source.rootfs.map(|(_, epoch)| epoch),
+            env: None,
+            cwd: Some("/workspace".to_string()),
+            gpu_native: None,
+            exec_id: None,
+            process: command.process,
+            stdin: None,
+        };
+
         let select_all = nodes.is_empty() || (nodes.len() == 1 && nodes[0] == "all");
-        let want: std::collections::BTreeSet<String> = nodes.into_iter().collect();
+        let wanted = |name: &String| select_all || nodes.contains(name);
+        let mut targets: Vec<Option<PeerEntry>> = Vec::new();
+        if wanted(&self.identity.node_name) {
+            targets.push(None);
+        }
+        let peers = self.peers.lock().await;
+        targets.extend(peers.values().filter(|p| wanted(&p.meta.node_name)).cloned().map(Some));
+        drop(peers);
 
-        let mut join_set = tokio::task::JoinSet::new();
-        if select_all || want.contains(&self.identity.node_name) {
-            let d = self.clone();
-            let cmd = argv.clone();
-            let m = manifest.clone();
-            join_set.spawn(async move {
-                match d.run_local_sandboxed_exec(&cmd, timeout_secs, m.as_ref()).await {
-                    Ok(out) => fabric_schema::guest_rpc::PoolExecNodeResult {
-                        node_name: out.executed_on_node,
-                        exit_code: out.exit_code,
-                        stdout: out.stdout,
-                        stderr: out.stderr,
-                    },
-                    Err(e) => fabric_schema::guest_rpc::PoolExecNodeResult {
-                        node_name: d.identity.node_name.clone(),
-                        exit_code: -1,
-                        stdout: Vec::new(),
-                        stderr: e.to_string().into_bytes(),
-                    },
-                }
+        let mut running = tokio::task::JoinSet::new();
+        for peer in targets {
+            let daemon = self.clone();
+            let request = request.clone();
+            running.spawn(async move {
+                let outcome = daemon.run_on(peer.as_ref(), &request).await;
+                let node = peer.map_or_else(|| daemon.identity.node_name.clone(), |p| p.meta.node_name);
+                (node, outcome)
             });
         }
-        for peer in all_peers {
-            if !select_all && !want.contains(&peer.meta.node_name) {
-                continue;
-            }
-            let d = self.clone();
-            let cmd = argv.clone();
-            let m = manifest.clone();
-            join_set.spawn(async move {
-                let _inflight = InflightOffloadGuard::acquire(
-                    std::sync::Arc::clone(&d.inflight_offloads),
-                    peer.meta.host_id,
-                );
-                let payload = match minicbor::to_vec(ExecRunPayload {
-                    command: cmd,
-                    timeout_secs,
-                    workspace_manifest: m,
-                    source_vm_name: None,
-                    rootfs_digest: None,
-                    rootfs_epoch: None,
-                    env: None,
-                    cwd: Some("/workspace".to_string()),
-                    gpu_native: None,
-                    exec_id: None,
-                    process: None,
-                }) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return fabric_schema::guest_rpc::PoolExecNodeResult {
-                            node_name: peer.meta.node_name,
-                            exit_code: -1,
-                            stdout: Vec::new(),
-                            stderr: format!("encode ExecRun: {e}").into_bytes(),
-                        };
-                    }
-                };
-                match d
-                    .call_peer_addr(
-                        &peer.connect_addr,
-                        crate::daemon::PeerFrameOp::ExecRun,
-                        payload,
-                    )
-                    .await
-                {
-                    Ok(reply) => match minicbor::decode::<RemoteExecOutcome>(&reply.payload) {
-                        Ok(out) => fabric_schema::guest_rpc::PoolExecNodeResult {
-                            node_name: out.executed_on_node,
-                            exit_code: out.exit_code,
-                            stdout: out.stdout,
-                            stderr: out.stderr,
-                        },
-                        Err(e) => fabric_schema::guest_rpc::PoolExecNodeResult {
-                            node_name: peer.meta.node_name,
-                            exit_code: -1,
-                            stdout: Vec::new(),
-                            stderr: format!("decode ExecResult: {e}").into_bytes(),
-                        },
-                    },
-                    Err(e) => fabric_schema::guest_rpc::PoolExecNodeResult {
-                        node_name: peer.meta.node_name,
-                        exit_code: -1,
-                        stdout: Vec::new(),
-                        stderr: e.to_string().into_bytes(),
-                    },
+        let mut outcome = PoolOutcome::default();
+        while let Some(joined) = running.join_next().await {
+            let (node_name, ran) =
+                joined.map_err(|e| FabricError::InvalidState(format!("pool command: {e}")))?;
+            match ran {
+                Ok(ran) => outcome.results.push(PoolExecNodeResult {
+                    node_name: ran.executed_on_node,
+                    exit_code: ran.exit_code,
+                    stdout: ran.stdout,
+                    stderr: ran.stderr,
+                }),
+                Err(FabricError::Unsupported(message)) => {
+                    outcome.not_started.push(PoolNodeRefusal { node_name, message });
                 }
-            });
-        }
-
-        let mut results = Vec::new();
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok(r) = joined {
-                results.push(r);
+                Err(e) => outcome.results.push(failed_node(node_name, e.to_string())),
             }
         }
+        outcome.results.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+        outcome.not_started.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+        Ok(outcome)
+    }
+}
+
+/// What the nodes made of a pool command.
+#[derive(Debug, Default)]
+pub(crate) struct PoolOutcome {
+    pub(crate) results: Vec<PoolExecNodeResult>,
+    /// Nodes that cannot run the command as asked and did not start it.
+    pub(crate) not_started: Vec<PoolNodeRefusal>,
+}
+
+impl PoolOutcome {
+    /// One result for each node, for a caller that does not tell a refusal from a failure.
+    pub(crate) fn into_results(self) -> Vec<PoolExecNodeResult> {
+        let refused = self.not_started.into_iter().map(|node| failed_node(node.node_name, node.message));
+        let mut results = self.results;
+        results.extend(refused);
         results.sort_by(|a, b| a.node_name.cmp(&b.node_name));
-        Ok(results)
+        results
+    }
+}
+
+fn failed_node(node_name: String, message: String) -> PoolExecNodeResult {
+    PoolExecNodeResult {
+        node_name,
+        exit_code: -1,
+        stdout: Vec::new(),
+        stderr: message.into_bytes(),
     }
 }
 
@@ -1501,6 +1487,7 @@ mod tests {
             gpu_native: Some("cuda".into()),
             exec_id: None,
             process: None,
+            stdin: None,
         };
         let out = daemon.execute_native_gpu_exec(&req).await.unwrap();
         assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
@@ -1536,6 +1523,7 @@ mod tests {
             gpu_native: Some("cuda".into()),
             exec_id: None,
             process: None,
+            stdin: None,
         };
         let sub_out = daemon.execute_native_gpu_exec(&sub_req).await.unwrap();
         assert_eq!(

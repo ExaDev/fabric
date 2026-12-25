@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
+use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{GuestExecId, GuestFleetResp};
+use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::{
@@ -29,8 +31,17 @@ pub(crate) struct OffloadTarget {
     pub(crate) require_gpu: Option<String>,
 }
 
+/// The microVM whose root filesystem a command gets on a peer.
+#[derive(Debug, Default)]
+pub(crate) struct OffloadSource {
+    /// `None` if a peer does not get the root filesystem of the guest that asks.
+    pub(crate) vm_name: Option<String>,
+    /// Digest and epoch of a durable disk.
+    pub(crate) rootfs: Option<(Digest32, u64)>,
+}
+
 /// Why a command did not run. `Unsupported` is only returned before a command starts, so one with process state or an id may run elsewhere.
-fn refusal(error: FabricError, needs_process_support: bool) -> GuestFleetResp {
+pub(crate) fn refusal(error: FabricError, needs_process_support: bool) -> GuestFleetResp {
     match error {
         FabricError::Unsupported(message) if needs_process_support => {
             GuestFleetResp::NotStarted { message }
@@ -71,6 +82,98 @@ impl FabricDaemon {
         }
         minicbor::decode(&reply.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode answer to {op:?}: {e}")))
+    }
+
+    /// Root filesystem for the commands of the guest `vm_id_hex`, written to the store as it is now.
+    ///
+    /// Fails with `Unsupported` if that is not possible, because no command has started: the guest may run it itself.
+    pub(crate) async fn offload_source(&self, vm_id_hex: &str) -> FabricResult<OffloadSource> {
+        let Some(name) = self.offload_source_name(vm_id_hex).await else {
+            return Ok(OffloadSource::default());
+        };
+        let rootfs = self.flush_and_sync_parent_rootfs(vm_id_hex, &name).await.map_err(|e| {
+            FabricError::Unsupported(format!("flush the root filesystem of '{name}': {e}"))
+        })?;
+        Ok(OffloadSource { vm_name: Some(name), rootfs })
+    }
+
+    /// Run `request` on `peer`, or on this host itself for `None`. Fails with `Unsupported` if it did not start because it cannot run there as asked.
+    pub(crate) async fn run_on(
+        &self,
+        peer: Option<&PeerEntry>,
+        request: &ExecRunPayload,
+    ) -> FabricResult<RemoteExecOutcome> {
+        let Some(peer) = peer else {
+            return if request.gpu_native.is_some() {
+                self.execute_native_gpu_exec(request).await
+            } else {
+                self.run_exec_on_host(request).await
+            };
+        };
+        let _inflight = crate::daemon_m19::InflightOffloadGuard::acquire(
+            Arc::clone(&self.inflight_offloads),
+            peer.meta.host_id,
+        );
+        let op = request.op();
+        let payload = minicbor::to_vec(request)
+            .map_err(|e| FabricError::InvalidState(format!("encode {op:?}: {e}")))?;
+        self.call_peer_to_run(peer, op, payload).await
+    }
+
+    /// Run `stages` one after the other for the guest `vm_id_hex`, each with `process` and the output of the one before it as its input. The first runs on the first of `peers`, and the others on the second.
+    pub(crate) async fn serve_pipe(
+        &self,
+        vm_id_hex: Option<&str>,
+        stages: Vec<Vec<String>>,
+        peers: [Option<String>; 2],
+        process: &ProcessAttributes,
+    ) -> GuestFleetResp {
+        let source = match vm_id_hex {
+            Some(id) => self.offload_source(id).await,
+            None => Ok(OffloadSource::default()),
+        };
+        let source = match source {
+            Ok(source) => source,
+            Err(e) => return refusal(e, true),
+        };
+        let mut nodes: Vec<String> = Vec::new();
+        let (mut exit_code, mut data, mut errors) = (0, Vec::new(), Vec::new());
+        for (index, argv) in stages.into_iter().enumerate() {
+            let peer = self.pipe_stage_peer(&peers, nodes.first()).await;
+            let request = ExecRunPayload {
+                command: argv,
+                timeout_secs: 30,
+                workspace_manifest: None,
+                source_vm_name: source.vm_name.clone(),
+                rootfs_digest: source.rootfs.map(|(digest, _)| digest),
+                rootfs_epoch: source.rootfs.map(|(_, epoch)| epoch),
+                env: None,
+                cwd: Some("/workspace".to_string()),
+                gpu_native: None,
+                exec_id: None,
+                process: Some(process.clone()),
+                stdin: Some(data),
+            };
+            match self.run_on(peer.as_ref(), &request).await {
+                Ok(outcome) => {
+                    nodes.push(outcome.executed_on_node);
+                    errors.extend(outcome.stderr);
+                    data = outcome.stdout;
+                    exit_code = outcome.exit_code;
+                }
+                Err(e) if index == 0 => return refusal(e, true),
+                // The stages before it have run, so the pipe must not run again.
+                Err(e) => {
+                    return GuestFleetResp::Error { message: format!("stage {}: {e}", index + 1) };
+                }
+            }
+        }
+        GuestFleetResp::ExecResult {
+            executed_on_node: nodes.join("|"),
+            exit_code,
+            stdout: data,
+            stderr: errors,
+        }
     }
 
     /// Give the files that a command of `vm_id_hex` changed back to its workspace.
@@ -153,48 +256,32 @@ impl FabricDaemon {
             Some(id) if sync_workspace => Some(self.pack_local_workspace(id).await?),
             _ => None,
         };
-        let rootfs = match (vm_id_hex, source_vm_name.as_deref()) {
-            (Some(id), Some(name)) if require_gpu.is_none() => {
-                // `Unsupported`, because the command has not started: the guest that asked for it may run it itself.
-                self.flush_and_sync_parent_rootfs(id, name).await.map_err(|e| {
-                    FabricError::Unsupported(format!("flush the root filesystem of '{name}': {e}"))
-                })?
-            }
-            _ => None,
+        let source = match vm_id_hex {
+            Some(id) if require_gpu.is_none() => self.offload_source(id).await?,
+            _ => OffloadSource::default(),
         };
         let request = ExecRunPayload {
             command: command.argv,
             timeout_secs: if require_gpu.is_some() { 300 } else { 60 },
             workspace_manifest,
-            source_vm_name: source_vm_name.filter(|_| require_gpu.is_none()),
-            rootfs_digest: rootfs.map(|(digest, _)| digest),
-            rootfs_epoch: rootfs.map(|(_, epoch)| epoch),
+            source_vm_name: source.vm_name,
+            rootfs_digest: source.rootfs.map(|(digest, _)| digest),
+            rootfs_epoch: source.rootfs.map(|(_, epoch)| epoch),
             env: None,
             cwd: Some("/workspace".to_string()),
             gpu_native: require_gpu,
             exec_id: command.exec_id,
             process: command.process,
+            stdin: None,
         };
 
         let local_id = hex_encode(&self.identity.host_id.0);
         match target {
             Some(name) if name != self.identity.node_name && !local_id.starts_with(&name) => {
                 let peer = self.resolve_target_peer(&name).await?;
-                let _inflight = crate::daemon_m19::InflightOffloadGuard::acquire(
-                    Arc::clone(&self.inflight_offloads),
-                    peer.meta.host_id,
-                );
-                let op = if request.needs_process_support() {
-                    PeerFrameOp::ExecRunProcess
-                } else {
-                    PeerFrameOp::ExecRun
-                };
-                let payload = minicbor::to_vec(&request)
-                    .map_err(|e| FabricError::InvalidState(format!("encode {op:?}: {e}")))?;
-                self.call_peer_to_run(&peer, op, payload).await
+                self.run_on(Some(&peer), &request).await
             }
-            _ if request.gpu_native.is_some() => self.execute_native_gpu_exec(&request).await,
-            _ => self.run_exec_on_host(&request).await,
+            _ => self.run_on(None, &request).await,
         }
     }
 
@@ -377,6 +464,21 @@ mod tests {
         (daemon, warm, guest)
     }
 
+    /// Have `daemon` connect to `peer` itself, which can differ from the daemon that serves the address of that peer.
+    async fn reach(daemon: &FabricDaemon, peer: &FabricDaemon) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let served = peer.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let served = served.clone();
+                tokio::spawn(async move { served.serve_peer_stream(stream).await });
+            }
+        });
+        let mut peers = daemon.peers.lock().await;
+        peers.get_mut(&peer.identity().host_id).unwrap().connect_addr = addr;
+    }
+
     fn run(argv: &[&str], process: Option<ProcessAttributes>) -> ExecRunPayload {
         ExecRunPayload {
             command: argv.iter().map(ToString::to_string).collect(),
@@ -390,6 +492,7 @@ mod tests {
             gpu_native: None,
             exec_id: process.as_ref().map(|_| ID),
             process,
+            stdin: None,
         }
     }
 
@@ -424,6 +527,96 @@ mod tests {
         let with_state = keys(&minicbor::to_vec(run(&["id"], Some(user()))).unwrap());
         assert!(plain.iter().all(|&key| key < 10), "{plain:?}");
         assert_eq!(with_state, [plain, vec![10, 11]].concat());
+        // Input is only sent as a request of its own, which an older peer refuses.
+        let mut piped = run(&["id"], Some(user()));
+        assert_eq!(piped.op(), PeerFrameOp::ExecRunProcess);
+        piped.stdin = Some(Vec::new());
+        assert_eq!(piped.op(), PeerFrameOp::ExecRunProcessInput);
+        assert_eq!(run(&["id"], None).op(), PeerFrameOp::ExecRun);
+    }
+
+    /// The process state and input of the next command that a warm microVM is asked for.
+    async fn next_command(guest: &mut UnboundedReceiver<GuestAgentReq>) -> (Vec<String>, Vec<u8>) {
+        let asked = guest.recv().await.unwrap();
+        let GuestAgentReq::ExecIsolatedProcess { argv, stdin, process, .. } = asked else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(process, Some(user()));
+        (argv, stdin)
+    }
+
+    #[tokio::test]
+    async fn a_pool_command_runs_with_its_process_state_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (b, _, mut warm) = with_warm_vm(b, tmp.path()).await;
+        reach(a, &b).await;
+        let vsock = tmp.path().join("app.sock");
+        let _app = serve_fake_guest(&vsock, ID);
+        let app = track_fake_vm(a, [1; 16], Some("app"), vsock).await;
+        let argv = vec!["touch".to_string(), marker.to_str().unwrap().to_string()];
+
+        let request = GuestFleetReq::PoolExecProcess {
+            nodes: Vec::new(),
+            argv: argv.clone(),
+            sync_workspace: false,
+            process: user(),
+        };
+        let answer = ask(a, Some(&app), &request).await;
+        let GuestFleetResp::PoolExecProcessResult { results, not_started } = answer else {
+            panic!("{answer:?}")
+        };
+        let ran: Vec<_> = results.iter().map(|r| (r.node_name.as_str(), r.exit_code)).collect();
+        assert_eq!(ran, [("b", 7)], "{results:?} {not_started:?}");
+        let refused: Vec<_> = not_started.iter().map(|node| node.node_name.as_str()).collect();
+        assert_eq!(refused, ["a"], "{not_started:?}");
+        assert_eq!(next_command(&mut warm).await, (argv.clone(), Vec::new()));
+
+        // The control socket reports a refusal as a failure of the node. Without a microVM to take the root filesystem from, every node refuses.
+        let command = VmCommand { argv, process: Some(user()), ..Default::default() };
+        let outcome = a.exec_pool(Vec::new(), command, false, 5, None).await.unwrap();
+        let results = outcome.into_results();
+        let failed: Vec<_> = results.iter().map(|r| (r.node_name.as_str(), r.exit_code)).collect();
+        assert_eq!(failed, [("a", -1), ("b", -1)], "{results:?}");
+        assert!(!marker.exists(), "the command ran on a host");
+        assert!(warm.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn every_stage_of_a_pipe_runs_with_the_process_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (b, _, mut warm) = with_warm_vm(b, tmp.path()).await;
+        reach(a, &b).await;
+        let vsock = tmp.path().join("app.sock");
+        let _app = serve_fake_guest(&vsock, ID);
+        let app = track_fake_vm(a, [1; 16], Some("app"), vsock).await;
+        let pipe = |first: &str, second: &str| GuestFleetReq::PipeExecProcess {
+            stages: vec![vec!["first".into()], vec!["second".into()]],
+            peer_a: Some(first.into()),
+            peer_b: Some(second.into()),
+            process: user(),
+        };
+
+        let answer = ask(a, Some(&app), &pipe("b", "b")).await;
+        let GuestFleetResp::ExecResult { executed_on_node, exit_code, stdout, stderr } = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!((executed_on_node.as_str(), exit_code), ("b|b", 7));
+        assert_eq!((stdout, stderr), (b"out".to_vec(), b"errerr".to_vec()));
+        assert_eq!(next_command(&mut warm).await, (vec!["first".into()], Vec::new()));
+        assert_eq!(next_command(&mut warm).await, (vec!["second".into()], b"out".to_vec()));
+
+        // This host has no microVM for a stage. Once the first one has run, the pipe must not start again elsewhere.
+        let answer = ask(a, Some(&app), &pipe("a", "b")).await;
+        assert!(matches!(answer, GuestFleetResp::NotStarted { .. }), "{answer:?}");
+        assert!(warm.try_recv().is_err());
+        let answer = ask(a, Some(&app), &pipe("b", "a")).await;
+        assert!(
+            matches!(&answer, GuestFleetResp::Error { message } if message.starts_with("stage 2")),
+            "{answer:?}"
+        );
     }
 
     #[tokio::test]
