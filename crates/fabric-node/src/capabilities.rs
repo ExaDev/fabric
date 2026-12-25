@@ -28,12 +28,16 @@ pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
 pub const ENROLL_OWNER: &str = "enroll_owner";
 /// Process state and an id on commands that a peer runs in a warm microVM.
 pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
+/// Standard input on such a command.
+pub const OFFLOAD_INPUT: &str = "offload_input";
+/// `process` and `vm_id_hex` on `PoolExec`.
+pub const POOL_PROCESS_STATE: &str = "pool_process_state";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 8] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 10] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -70,6 +74,8 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 8] = [
             PeerFrameOp::ExecNotStarted,
         ],
     ),
+    (OFFLOAD_INPUT, &[], &[PeerFrameOp::ExecRunProcessInput]),
+    (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
 ];
 
 /// Every name, as a daemon reports them.
@@ -177,7 +183,15 @@ mod tests {
             host_id_hex: String::new(),
             owner: Some(fabric_schema::identity::PrincipalId(String::new())),
         };
-        for (index, request, first_added) in [(18, exec, 5), (19, shell, 6), (30, enroll, 1)] {
+        let pool = DaemonControlReq::PoolExec {
+            nodes: Vec::new(),
+            argv: Vec::new(),
+            timeout_secs: 1,
+            process: Some(Default::default()),
+            vm_id_hex: Some(String::new()),
+        };
+        let requests = [(18, exec, 5), (19, shell, 6), (30, enroll, 1), (34, pool, 3)];
+        for (index, request, first_added) in requests {
             let count = field_count(&request);
             assert!(count > first_added, "request {index} has {count} fields");
             for field in first_added..count {

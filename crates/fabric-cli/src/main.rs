@@ -1269,6 +1269,8 @@ async fn dispatch_daemon_or_probe(
                         nodes: target_nodes,
                         argv: command,
                         timeout_secs,
+                        process: None,
+                        vm_id_hex: None,
                     },
                 )
                 .await

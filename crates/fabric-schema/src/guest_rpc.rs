@@ -465,6 +465,16 @@ pub struct PoolExecNodeResult {
     pub stderr: Vec<u8>,
 }
 
+/// A node that did not start a command of `PoolExecProcess`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct PoolNodeRefusal {
+    #[n(0)]
+    pub node_name: String,
+    #[n(1)]
+    pub message: String,
+}
+
 /// Request sent from inside a guest VM (`fabric-offload` / in-RAM seams) to host `fabricd` port `5001`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub enum GuestFleetReq {
@@ -683,6 +693,30 @@ pub enum GuestFleetReq {
         #[n(2)]
         all: bool,
     },
+    /// `PoolExec` with process state, answered with `PoolExecProcessResult`; separate for the same reason as `FleetExecProcess`. A node runs the command in a microVM with the root filesystem of the guest that asks.
+    #[n(24)]
+    PoolExecProcess {
+        #[n(0)]
+        nodes: Vec<String>,
+        #[n(1)]
+        argv: Vec<String>,
+        #[n(2)]
+        sync_workspace: bool,
+        #[n(3)]
+        process: ProcessAttributes,
+    },
+    /// `PipeExec` with process state for every stage; separate for the same reason as `FleetExecProcess`. Answered with `NotStarted` if the first stage cannot get it, and with `Error` if a later one cannot.
+    #[n(25)]
+    PipeExecProcess {
+        #[n(0)]
+        stages: Vec<Vec<String>>,
+        #[n(1)]
+        peer_a: Option<String>,
+        #[n(2)]
+        peer_b: Option<String>,
+        #[n(3)]
+        process: ProcessAttributes,
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
@@ -803,6 +837,15 @@ pub enum GuestFleetResp {
     },
     #[n(18)]
     Ack,
+    /// Outcome of `PoolExecProcess` on each node that was asked.
+    #[n(19)]
+    PoolExecProcessResult {
+        #[n(0)]
+        results: Vec<PoolExecNodeResult>,
+        /// Nodes that cannot apply the process state, where the command has not started.
+        #[n(1)]
+        not_started: Vec<PoolNodeRefusal>,
+    },
 }
 
 /// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).
