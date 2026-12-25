@@ -584,7 +584,7 @@ impl FabricDaemon {
                 peer_b,
                 ..
             } => {
-                let resp = self.execute_pipe_cut_through(stages, peer_a, peer_b).await;
+                let resp = self.execute_pipe_cut_through(stages, [peer_a, peer_b]).await;
                 if let Ok(b) = minicbor::to_vec(&resp) {
                     let _ = write_framed_bytes(stream, &b).await;
                 }
@@ -720,35 +720,35 @@ impl FabricDaemon {
         }
     }
 
+    /// Where a stage of a pipe runs, with the first stage on the node `first`, or `None` for the first stage itself. The first of `peers` is for the first stage, and the second for the others. This host if there is no peer for it.
+    pub(crate) async fn pipe_stage_peer(
+        &self,
+        peers: &[Option<String>; 2],
+        first: Option<&String>,
+    ) -> Option<PeerEntry> {
+        let [peer_a, peer_b] = peers;
+        match (first, peer_a, peer_b) {
+            (None, Some(peer), _) | (Some(_), _, Some(peer)) => self.resolve_target_peer(peer).await.ok(),
+            (None, None, _) => self.select_best_offload_peer(None).await,
+            (Some(first), _, None) => {
+                let peers = self.peers.lock().await;
+                peers.values().find(|p| p.meta.node_name != *first).cloned()
+            }
+        }
+    }
+
     async fn execute_pipe_cut_through(
         &self,
         stages: Vec<Vec<String>>,
-        peer_a: Option<String>,
-        peer_b: Option<String>,
+        peers: [Option<String>; 2],
     ) -> GuestFleetResp {
         let mut data = Vec::new();
         let mut nodes = Vec::new();
         let mut stderr_all = Vec::new();
         let mut exit_code = 0i32;
 
-        for (idx, argv) in stages.into_iter().enumerate() {
-            let target_opt = if idx == 0 {
-                match peer_a {
-                    Some(ref p) => self.resolve_target_peer(p).await.ok(),
-                    None => self.select_best_offload_peer(None).await,
-                }
-            } else {
-                match peer_b {
-                    Some(ref p) => self.resolve_target_peer(p).await.ok(),
-                    None => {
-                        let first_name = nodes.first().cloned().unwrap_or_default();
-                        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-                        peers
-                            .into_iter()
-                            .find(|p| p.meta.node_name != first_name)
-                    }
-                }
-            };
+        for argv in stages {
+            let target_opt = self.pipe_stage_peer(&peers, nodes.first()).await;
             let req = PipeStageReq {
                 argv,
                 stdin: data,

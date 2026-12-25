@@ -23,7 +23,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use fabric_schema::exec::ProcessAttributes;
-use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
+use fabric_schema::guest_rpc::{
+    GuestExecId, GuestFleetReq, GuestFleetResp, PoolExecNodeResult, PoolNodeRefusal,
+};
 #[cfg(target_os = "linux")]
 use fabric_schema::guest_rpc::GuestLoopbackRoute;
 
@@ -518,13 +520,48 @@ const fn is_unrestricted_root(process: &ProcessAttributes) -> bool {
     process.uid == 0 && process.dropped_caps.bounding == 0
 }
 
+/// Ask the fleet for the command that `with_state` starts under an id and with the state of this process, and forward signals to it. If nobody can apply that state, `plain` asks for the command without it, unless that would give the command more than this process has.
+pub(crate) fn ask_for_command(
+    unix_override: Option<&str>,
+    with_state: impl FnOnce(GuestExecId, ProcessAttributes) -> GuestFleetReq,
+    plain: impl FnOnce() -> GuestFleetReq,
+) -> io::Result<(GuestFleetResp, SentSignals)> {
+    let process = own_process_attributes()?;
+    let exec_id = new_exec_id()?;
+    let unrestricted_root = is_unrestricted_root(&process);
+    let request = with_state(exec_id, process);
+    let connect = || connect_fleet(unix_override);
+    match ask_with_signals(connect()?, &request, exec_id, connect)? {
+        (GuestFleetResp::NotStarted { .. }, _) if unrestricted_root => {
+            send_fleet_rpc(&plain(), unix_override).map(without_signals)
+        }
+        answer => Ok(answer),
+    }
+}
+
+/// Ask the fleet for commands that have no id, as [`ask_for_command`] does for one.
+pub(crate) fn ask_with_state(
+    unix_override: Option<&str>,
+    with_state: impl FnOnce(ProcessAttributes) -> GuestFleetReq,
+    plain: impl FnOnce() -> GuestFleetReq,
+) -> io::Result<GuestFleetResp> {
+    let process = own_process_attributes()?;
+    let unrestricted_root = is_unrestricted_root(&process);
+    match send_fleet_rpc(&with_state(process), unix_override)? {
+        GuestFleetResp::NotStarted { .. } if unrestricted_root => {
+            send_fleet_rpc(&plain(), unix_override)
+        }
+        answer => Ok(answer),
+    }
+}
+
 /// The answer to a request that names no command, which therefore got no signals.
 fn without_signals(answer: GuestFleetResp) -> (GuestFleetResp, SentSignals) {
     (answer, SentSignals::default())
 }
 
 /// Print the output of a command that ran elsewhere and end the way it did.
-fn end_with(stdout: &[u8], stderr: &[u8], exit_code: i32, sent: SentSignals) -> i32 {
+pub(crate) fn end_with(stdout: &[u8], stderr: &[u8], exit_code: i32, sent: SentSignals) -> i32 {
     let _ = io::stdout().write_all(stdout);
     let _ = io::stdout().flush();
     let _ = io::stderr().write_all(stderr);
@@ -583,47 +620,30 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
     }
 
     let unix_override = std::env::var("FABRIC_STUB_EXEC_UNIX").ok();
-    let process = match own_process_attributes() {
-        Ok(process) => process,
-        Err(e) => {
-            eprintln!("stub-exec: read own process state: {e}");
-            return 126;
-        }
-    };
-    let exec_id = match new_exec_id() {
-        Ok(exec_id) => exec_id,
-        Err(e) => {
-            eprintln!("stub-exec: name the command: {e}");
-            return 126;
-        }
-    };
-    let unrestricted_root = is_unrestricted_root(&process);
-    let req = GuestFleetReq::FleetExecBinaryProcess {
-        target_arch: target_arch.to_string(),
-        binary_bytes: binary_bytes.clone(),
-        argv: argv.clone(),
-        env: env.clone(),
-        cwd: cwd.clone(),
-        stdin: stdin_bytes.clone(),
-        sync_workspace: true,
-        exec_id: Some(exec_id),
-        process: Some(process),
-    };
-    let connect = || connect_fleet(unix_override.as_deref());
-    let mut answer = connect().and_then(|fleet| ask_with_signals(fleet, &req, exec_id, connect));
-    // This guest cannot run the binary itself, so the only other place is a host without a microVM for it.
-    if unrestricted_root && matches!(answer, Ok((GuestFleetResp::NotStarted { .. }, _))) {
-        let req = GuestFleetReq::FleetExecBinary {
+    let answer = ask_for_command(
+        unix_override.as_deref(),
+        |exec_id, process| GuestFleetReq::FleetExecBinaryProcess {
             target_arch: target_arch.to_string(),
-            binary_bytes,
-            argv,
-            env,
-            cwd,
-            stdin: stdin_bytes,
+            binary_bytes: binary_bytes.clone(),
+            argv: argv.clone(),
+            env: env.clone(),
+            cwd: cwd.clone(),
+            stdin: stdin_bytes.clone(),
             sync_workspace: true,
-        };
-        answer = send_fleet_rpc(&req, unix_override.as_deref()).map(without_signals);
-    }
+            exec_id: Some(exec_id),
+            process: Some(process),
+        },
+        // This guest cannot run the binary itself, so the only other place is a host without a microVM for it.
+        || GuestFleetReq::FleetExecBinary {
+            target_arch: target_arch.to_string(),
+            binary_bytes: binary_bytes.clone(),
+            argv: argv.clone(),
+            env: env.clone(),
+            cwd: cwd.clone(),
+            stdin: stdin_bytes.clone(),
+            sync_workspace: true,
+        },
+    );
     match answer {
         Ok((GuestFleetResp::ExecResult { exit_code, stdout, stderr, .. }, sent)) => {
             end_with(&stdout, &stderr, exit_code, sent)
@@ -943,42 +963,74 @@ pub fn run_fabric_pool(args: &[String]) -> i32 {
                 eprintln!("usage: fabric-pool exec [--all|--nodes a,b] -- <cmd> [args...]");
                 return 2;
             }
-            match send_fleet_rpc(
-                &GuestFleetReq::PoolExec {
-                    nodes,
-                    argv,
-                    sync_workspace: true,
-                },
-                unix_override.as_deref(),
-            ) {
-                Ok(GuestFleetResp::PoolExecResult { results }) => {
-                    let mut rc = 0;
-                    for r in results {
-                        if r.exit_code != 0 && rc == 0 {
-                            rc = r.exit_code;
-                        }
-                        print!("[{} exit={}] ", r.node_name, r.exit_code);
-                        let _ = io::stdout().write_all(&r.stdout);
-                        if !r.stdout.ends_with(b"\n") {
-                            println!();
-                        }
-                        if !r.stderr.is_empty() {
-                            let _ = io::stderr().write_all(&r.stderr);
-                        }
-                    }
-                    rc
-                }
-                other => {
-                    eprintln!("fabric-pool exec failed: {other:?}");
-                    1
-                }
-            }
+            run_pool_command(&nodes, &argv, unix_override.as_deref())
         }
         other => {
             eprintln!("unknown fabric-pool subcommand '{other}' (expected status|exec|hostfile)");
             2
         }
     }
+}
+
+/// Run `argv` with the state of this process on `nodes`, or on every node if there are none, and print what each made of it. Returns the first exit code that is not 0.
+///
+/// A node that cannot apply the state is asked for the command without it, unless that would give the command more than this process has.
+fn run_pool_command(nodes: &[String], argv: &[String], unix_override: Option<&str>) -> i32 {
+    let plain = |nodes: &[String]| GuestFleetReq::PoolExec {
+        nodes: nodes.to_vec(),
+        argv: argv.to_vec(),
+        sync_workspace: true,
+    };
+    let mut unrestricted_root = false;
+    let answer = ask_with_state(
+        unix_override,
+        |process| {
+            unrestricted_root = is_unrestricted_root(&process);
+            GuestFleetReq::PoolExecProcess {
+                nodes: nodes.to_vec(),
+                argv: argv.to_vec(),
+                sync_workspace: true,
+                process,
+            }
+        },
+        || plain(nodes),
+    );
+    let (mut results, mut not_started) = match answer {
+        Ok(GuestFleetResp::PoolExecProcessResult { results, not_started }) => (results, not_started),
+        Ok(GuestFleetResp::PoolExecResult { results }) => (results, Vec::new()),
+        other => {
+            eprintln!("fabric-pool exec failed: {other:?}");
+            return 1;
+        }
+    };
+    if unrestricted_root && !not_started.is_empty() {
+        let refused: Vec<String> = not_started.iter().map(|node| node.node_name.clone()).collect();
+        match send_fleet_rpc(&plain(&refused), unix_override) {
+            Ok(GuestFleetResp::PoolExecResult { results: rest }) => {
+                results.extend(rest);
+                results.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+                not_started.clear();
+            }
+            other => eprintln!("fabric-pool exec without process state failed: {other:?}"),
+        }
+    }
+    print_pool_results(&results, &not_started)
+}
+
+fn print_pool_results(results: &[PoolExecNodeResult], not_started: &[PoolNodeRefusal]) -> i32 {
+    for r in results {
+        print!("[{} exit={}] ", r.node_name, r.exit_code);
+        let _ = io::stdout().write_all(&r.stdout);
+        if !r.stdout.ends_with(b"\n") {
+            println!();
+        }
+        let _ = io::stderr().write_all(&r.stderr);
+    }
+    for PoolNodeRefusal { node_name, message } in not_started {
+        eprintln!("[{node_name} not started] {message}");
+    }
+    let failed = results.iter().map(|r| r.exit_code).find(|&code| code != 0);
+    failed.unwrap_or(if not_started.is_empty() { 0 } else { 126 })
 }
 
 /// Periodically refresh `/run/fabric/cluster-headroom.json` from host `fabricd` (`M22-5`).

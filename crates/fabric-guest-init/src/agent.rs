@@ -22,6 +22,8 @@ use fabric_schema::guest_rpc::{
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{self, CommandSlot};
+use crate::offload_signals::SentSignals;
+use crate::seams::{ask_for_command, ask_with_state, end_with};
 
 pub const DEFAULT_GUEST_PATH: &str =
     "/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -1501,6 +1503,28 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
     Ok(())
 }
 
+/// Print what came of a command that ran elsewhere and end the way it did.
+fn end_command(answer: io::Result<(GuestFleetResp, SentSignals)>) -> i32 {
+    match answer {
+        Ok((GuestFleetResp::ExecResult { executed_on_node, exit_code, stdout, stderr }, sent)) => {
+            eprintln!("[fabric-offload: executed on {executed_on_node}]");
+            end_with(&stdout, &stderr, exit_code, sent)
+        }
+        Ok((GuestFleetResp::Error { message } | GuestFleetResp::NotStarted { message }, _)) => {
+            eprintln!("fabric-offload error: {message}");
+            1
+        }
+        Ok((other, _)) => {
+            eprintln!("fabric-offload unexpected response: {other:?}");
+            1
+        }
+        Err(e) => {
+            eprintln!("fabric-offload transport error: {e}");
+            1
+        }
+    }
+}
+
 /// Run the guest-side `fabric-offload` CLI (multi-call entry from `fabric-guest-init`).
 pub fn run_offload_cli(args: &[String]) -> i32 {
     let mut unix_sock: Option<String> = None;
@@ -1556,13 +1580,22 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 eprintln!("fabric-offload exec: command required");
                 return 2;
             }
-            GuestFleetReq::FleetExec {
-                peer,
-                arch,
-                argv,
+            let plain = || GuestFleetReq::FleetExec {
+                peer: peer.clone(),
+                arch: arch.clone(),
+                argv: argv.clone(),
                 sync_workspace,
                 require_gpu: None,
-            }
+            };
+            let with_state = |exec_id, process| GuestFleetReq::FleetExecProcess {
+                peer: peer.clone(),
+                arch: arch.clone(),
+                argv: argv.clone(),
+                sync_workspace,
+                exec_id: Some(exec_id),
+                process: Some(process),
+            };
+            return end_command(ask_for_command(unix_sock.as_deref(), with_state, plain));
         }
         "sync" => GuestFleetReq::WorkspaceSync {
             target_peer: tail.first().cloned(),
@@ -1621,12 +1654,20 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 eprintln!("usage: fabric-ctl pipe-exec <stage1 ...> | <stage2 ...>");
                 return 2;
             }
-            GuestFleetReq::PipeExec {
-                stages,
+            let plain = || GuestFleetReq::PipeExec {
+                stages: stages.clone(),
                 peer_a: None,
                 peer_b: None,
                 sync_workspace: false,
-            }
+            };
+            let with_state = |process| GuestFleetReq::PipeExecProcess {
+                stages: stages.clone(),
+                peer_a: None,
+                peer_b: None,
+                process,
+            };
+            let answer = ask_with_state(unix_sock.as_deref(), with_state, plain);
+            return end_command(answer.map(|answer| (answer, SentSignals::default())));
         }
         "udp-exchange" => {
             let Some((peer, rest_u)) = tail.split_first() else {
@@ -1828,17 +1869,6 @@ pub fn run_offload_cli(args: &[String]) -> i32 {
                 );
             }
             0
-        }
-        Ok(GuestFleetResp::ExecResult {
-            executed_on_node,
-            exit_code,
-            stdout,
-            stderr,
-        }) => {
-            eprintln!("[fabric-offload: executed on {executed_on_node}]");
-            let _ = io::stdout().write_all(&stdout);
-            let _ = io::stderr().write_all(&stderr);
-            exit_code
         }
         Ok(GuestFleetResp::WorkspaceSynced {
             files_synced,
