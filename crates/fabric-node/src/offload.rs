@@ -155,7 +155,10 @@ impl FabricDaemon {
         };
         let rootfs = match (vm_id_hex, source_vm_name.as_deref()) {
             (Some(id), Some(name)) if require_gpu.is_none() => {
-                self.flush_and_sync_parent_rootfs(id, name).await.ok()
+                // `Unsupported`, because the command has not started: the guest that asked for it may run it itself.
+                self.flush_and_sync_parent_rootfs(id, name).await.map_err(|e| {
+                    FabricError::Unsupported(format!("flush the root filesystem of '{name}': {e}"))
+                })?
             }
             _ => None,
         };
@@ -321,7 +324,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::daemon::sign_peer_frame;
-    use crate::daemon::tests::{enrolled_pair, serve_fake_guest, track_fake_vm};
+    use crate::daemon::tests::{enrolled_pair, serve_fake_guest, serve_fake_guest_that_exits, track_fake_vm};
     use crate::daemon::{read_framed_bytes, write_framed_bytes};
     use crate::daemon_m19::WarmPeerVm;
 
@@ -591,6 +594,67 @@ mod tests {
             matches!(&refused, Err(FabricError::Unsupported(why)) if why.contains("outside a microVM")),
             "{refused:?}"
         );
+    }
+
+    /// A command that started without the last writes of its own guest would work with old files and still look right.
+    #[tokio::test]
+    async fn a_command_does_not_leave_a_guest_whose_writes_were_not_flushed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (_, _, mut warm) = with_warm_vm(b, tmp.path()).await;
+        let disks = a.config.state_dir.join("disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        let vsock = tmp.path().join("app.sock");
+        let _app = serve_fake_guest(&vsock, ID);
+        let app = track_fake_vm(a, [1; 16], Some("app"), vsock).await;
+        let with_state = GuestFleetReq::FleetExecProcess {
+            peer: Some("b".into()),
+            arch: None,
+            argv: vec!["id".into()],
+            sync_workspace: false,
+            exec_id: None,
+            process: Some(user()),
+        };
+
+        // The guest ends `sync` with an error.
+        std::fs::write(disks.join("app.ext4"), b"disk").unwrap();
+        let answer = ask(a, Some(&app), &with_state).await;
+        assert!(
+            matches!(&answer, GuestFleetResp::NotStarted { message } if message.contains("flush")),
+            "{answer:?}"
+        );
+        let plain = GuestFleetReq::FleetExec {
+            peer: Some("b".into()),
+            arch: None,
+            argv: vec!["id".into()],
+            sync_workspace: false,
+            require_gpu: None,
+        };
+        let answer = ask(a, Some(&app), &plain).await;
+        assert!(
+            matches!(&answer, GuestFleetResp::Error { message } if message.contains("flush")),
+            "{answer:?}"
+        );
+        assert!(warm.try_recv().is_err(), "the command reached the peer");
+
+        // A guest whose `sync` succeeds has its disk in the store.
+        let vsock = tmp.path().join("clean.sock");
+        let mut clean = serve_fake_guest_that_exits(&vsock, ID, 0);
+        let clean_vm = track_fake_vm(a, [2; 16], Some("clean"), vsock).await;
+        std::fs::write(disks.join("clean.ext4"), b"disk").unwrap();
+        let flushed = a.flush_and_sync_parent_rootfs(&clean_vm, "clean").await.unwrap();
+        assert!(flushed.is_some());
+        let asked = clean.recv().await.unwrap();
+        assert!(
+            matches!(&asked, GuestAgentReq::Exec { argv, .. } if argv == &["/bin/sync"]),
+            "{asked:?}"
+        );
+
+        // Without a durable disk there is nothing to flush, and the peer decides.
+        std::fs::remove_file(disks.join("app.ext4")).unwrap();
+        let answer = ask(a, Some(&app), &with_state).await;
+        let why = format!("{answer:?}");
+        assert!(!why.contains("flush"), "{why}");
     }
 
     #[tokio::test]
