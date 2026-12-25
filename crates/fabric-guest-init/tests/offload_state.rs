@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -208,4 +209,96 @@ fn root_still_reaches_a_host_without_process_state() {
         assert_eq!(requests.len(), 2, "{args:?}: {requests:?}");
         process_of(&requests[0]);
     }
+}
+
+/// Runs `script` in a shell with the preload library, in a guest whose controller gives every command that asks the answer `decision`. The guest is this system with a `/run` of its own.
+fn run_hooked(fleet: &Fleet, decision: &'static str, env: &[(&str, &str)], script: &str) -> Output {
+    let run = fleet.dir.path().join("run");
+    let seams = run.join("fabric");
+    std::fs::create_dir_all(&seams).unwrap();
+    copy_program(&fleet.stub(), &seams.join("stub-exec"));
+    let controller = UnixListener::bind(seams.join("remexec.sock")).unwrap();
+    std::thread::spawn(move || {
+        for stream in controller.incoming() {
+            let mut stream = stream.unwrap();
+            let mut question = String::new();
+            BufReader::new(&stream).read_line(&mut question).unwrap();
+            stream.write_all(decision.as_bytes()).unwrap();
+        }
+    });
+    // Cargo builds no library for a test, only the programs of its own package, and puts both in one directory.
+    let library = Path::new(env!("CARGO_BIN_EXE_fabric-guest-init"))
+        .with_file_name("libfabric_remexec_preload.so");
+    assert!(library.is_file(), "run `cargo build -p fabric-remexec-preload` for {}", library.display());
+    Command::new("unshare")
+        .args(["--mount", "sh", "-c"])
+        .arg(r#"mount --bind "$1" /run && exec env LD_PRELOAD="$2" sh -c "$3""#)
+        .arg("sh")
+        .args([&run, &library])
+        .arg(script)
+        .env("FABRIC_STUB_EXEC_UNIX", fleet.dir.path().join("fleet.sock"))
+        .env_remove("FABRIC_REMEXEC_DEPTH")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// Prints what the commands of a hooked shell can see, and is itself one that the hook handles.
+const SHOW_DEPTH: &str = "printenv FABRIC_REMEXEC_DEPTH; exit $?";
+
+#[test]
+#[ignore = "needs root to give the preload library a /run"]
+fn the_preload_library_offloads_the_commands_that_the_controller_chooses() {
+    assert_root();
+    let fleet = Fleet::answering(|_| ran_elsewhere());
+    let output = run_hooked(&fleet, "OFFLOAD\n", &[], SHOW_DEPTH);
+    assert_eq!((output.status.code(), stdout(&output)), (Some(5), "elsewhere\n"), "{output:?}");
+    let requests = fleet.requests();
+    let [GuestFleetReq::FleetExecProcess { argv, process: Some(_), .. }] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    let [program, name] = &argv[..] else { panic!("{argv:?}") };
+    assert!(program.ends_with("/printenv"), "{argv:?}");
+    assert_eq!(name, "FABRIC_REMEXEC_DEPTH");
+
+    let fleet = Fleet::answering(|_| ran_elsewhere());
+    let output = run_hooked(&fleet, "LOCAL\n", &[], SHOW_DEPTH);
+    assert_eq!((output.status.code(), stdout(&output)), (Some(0), "1\n"), "{output:?}");
+    assert_eq!(fleet.requests().len(), 0);
+}
+
+#[test]
+#[ignore = "needs root to give the preload library a /run"]
+fn the_preload_library_sends_native_gpu_commands_to_a_gpu_host() {
+    assert_root();
+    let fleet = Fleet::answering(|_| ran_elsewhere());
+    let output = run_hooked(&fleet, "LOCAL\n", &[("FABRIC_GPU_NATIVE", "1")], SHOW_DEPTH);
+    assert_eq!((output.status.code(), stdout(&output)), (Some(5), "elsewhere\n"), "{output:?}");
+    let requests = fleet.requests();
+    let [GuestFleetReq::FleetExec { require_gpu: Some(backend), .. }] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(backend, "cuda");
+}
+
+/// The command that comes back is marked, or the hook would hand it to the fleet for ever.
+#[test]
+#[ignore = "needs root to give the preload library a /run"]
+fn a_command_of_the_preload_library_that_nobody_can_start_runs_here_once() {
+    assert_root();
+    let fleet = Fleet::answering(|_| not_started());
+    let output = run_hooked(&fleet, "OFFLOAD\n", &[], SHOW_DEPTH);
+    assert_eq!((output.status.code(), stdout(&output)), (Some(0), "1\n"), "{output:?}");
+    assert_eq!(fleet.requests().len(), 1);
+}
+
+#[test]
+#[ignore = "needs root to give the preload library a /run"]
+fn a_command_of_the_preload_library_runs_here_without_a_host() {
+    assert_root();
+    let fleet = Fleet::answering(|_| ran_elsewhere());
+    std::fs::remove_file(fleet.dir.path().join("fleet.sock")).unwrap();
+    let output = run_hooked(&fleet, "OFFLOAD\n", &[], SHOW_DEPTH);
+    assert_eq!((output.status.code(), stdout(&output)), (Some(0), "1\n"), "{output:?}");
 }
