@@ -125,7 +125,7 @@ fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
     }
 
     let fleet_req = GuestFleetReq::FleetExec {
-        peer: Some("spark".into()),
+        peer: Some("node-a".into()),
         arch: Some("aarch64".into()),
         argv: vec!["uname".into(), "-sm".into()],
         sync_workspace: true,
@@ -136,7 +136,7 @@ fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
     assert_eq!(fleet_req, dec);
 
     let fleet_resp = GuestFleetResp::Peers(vec![GuestPeerSummary {
-        node_name: "spark".into(),
+        node_name: "node-a".into(),
         os: "linux".into(),
         arch: "aarch64".into(),
         listen_addr: "100.70.112.58:17443".into(),

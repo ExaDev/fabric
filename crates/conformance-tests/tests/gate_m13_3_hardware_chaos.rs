@@ -409,7 +409,7 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
 }
 
 #[tokio::test]
-#[ignore = "requires FABRIC_LIVE_M13_PEERS=<spark_addr>,<i5_addr> live fabricd daemons"]
+#[ignore = "requires FABRIC_LIVE_M13_PEERS=<first_peer_addr>,<second_peer_addr> live fabricd daemons"]
 async fn gate_m13_3_live_fleet_3arch_lan_cluster() {
     let raw_peers = std::env::var("FABRIC_LIVE_M13_PEERS").expect("FABRIC_LIVE_M13_PEERS");
     let peer_addrs: Vec<String> = raw_peers
