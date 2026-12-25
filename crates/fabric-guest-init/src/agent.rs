@@ -289,6 +289,7 @@ impl StartState<'_> {
         if let Some(process) = &self.process {
             fabric_linux_ffi::process_state::start_with(command, process)?;
         }
+        fabric_linux_ffi::descriptors::start_with_standard_streams_only(command);
         Ok(())
     }
 }
