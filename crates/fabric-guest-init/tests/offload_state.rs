@@ -18,7 +18,9 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use common::copy_program;
 use fabric_guest_init::agent::{read_frame, write_frame};
 use fabric_schema::exec::ProcessAttributes;
-use fabric_schema::guest_rpc::{GuestExecId, GuestFleetReq, GuestFleetResp};
+use fabric_schema::guest_rpc::{
+    GuestExecId, GuestFleetReq, GuestFleetResp, PoolExecNodeResult, PoolNodeRefusal,
+};
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 use tempfile::TempDir;
 
@@ -74,6 +76,25 @@ impl Fleet {
             .unwrap()
     }
 
+    /// Run `launcher` with the stub under the name `tool`, and `args`.
+    fn run_tool(&self, launcher: &[&str], tool: &str, args: &[&str]) -> Output {
+        let link = self.dir.path().join(tool);
+        std::os::unix::fs::symlink(self.stub(), &link).unwrap();
+        let socket = self.dir.path().join("fleet.sock");
+        let (program, before) = launcher.split_first().unwrap();
+        let mut command = Command::new(program);
+        command.args(before).arg(link);
+        if tool == "fabric-offload" {
+            command.arg("--unix").arg(&socket);
+        }
+        command
+            .args(args)
+            .env("FABRIC_STUB_EXEC_UNIX", socket)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
     /// Start `launcher` with the stub and `args`, as a job of its own.
     fn start(&self, launcher: &mut Command, args: &[&str]) -> Child {
         launcher
@@ -117,7 +138,9 @@ fn stdout(output: &Output) -> &str {
 fn process_of(request: &GuestFleetReq) -> &ProcessAttributes {
     match request {
         GuestFleetReq::FleetExecProcess { process: Some(process), .. }
-        | GuestFleetReq::FleetExecBinaryProcess { process: Some(process), .. } => process,
+        | GuestFleetReq::FleetExecBinaryProcess { process: Some(process), .. }
+        | GuestFleetReq::PoolExecProcess { process, .. }
+        | GuestFleetReq::PipeExecProcess { process, .. } => process,
         other => panic!("no process state in {other:?}"),
     }
 }
@@ -165,6 +188,88 @@ fn a_command_that_may_have_run_does_not_run_again() {
         assert!(!output.status.success(), "{args:?}");
         assert_eq!(stdout(&output), "", "{args:?}");
         assert_eq!(fleet.requests().len(), 1, "{args:?}");
+    }
+}
+
+/// Each tool that a user can start commands on the fleet with.
+const EVERY_TOOL: [(&str, &[&str]); 3] = [
+    ("fabric-offload", &["exec", "--peer", "ran", "--", "id"]),
+    ("fabric-offload", &["pipe-exec", "id", "|", "cat"]),
+    ("fabric-pool", &["exec", "--all", "--", "id"]),
+];
+
+fn ran_on(node: &str) -> PoolExecNodeResult {
+    PoolExecNodeResult {
+        node_name: node.into(),
+        exit_code: 5,
+        stdout: b"elsewhere\n".to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+/// A fleet where the node `ran` can apply process state and the node `refused` cannot. Only the first gets a request with state that names no node.
+fn mixed_fleet(state_is_applied: bool) -> Fleet {
+    Fleet::answering(move |request| match request {
+        GuestFleetReq::PoolExecProcess { .. } => GuestFleetResp::PoolExecProcessResult {
+            results: vec![ran_on("ran")],
+            not_started: vec![PoolNodeRefusal { node_name: "refused".into(), message: "no".into() }],
+        },
+        GuestFleetReq::PoolExec { nodes, .. } => {
+            GuestFleetResp::PoolExecResult { results: nodes.iter().map(|name| ran_on(name)).collect() }
+        }
+        GuestFleetReq::FleetExecProcess { .. } | GuestFleetReq::PipeExecProcess { .. }
+            if !state_is_applied =>
+        {
+            not_started()
+        }
+        _ => ran_elsewhere(),
+    })
+}
+
+#[test]
+fn every_tool_asks_with_the_state_it_was_started_with() {
+    for (tool, args) in EVERY_TOOL {
+        let fleet = mixed_fleet(true);
+        let output = fleet.run_tool(&["sh", "-c", r#"umask 027; exec "$@""#, "sh"], tool, args);
+        assert_eq!(output.status.code(), Some(5), "{args:?}: {output:?}");
+        assert!(stdout(&output).contains("elsewhere\n"), "{args:?}: {output:?}");
+        let requests = fleet.requests();
+        let process = process_of(&requests[0]);
+        assert_eq!(process.uid, rustix::process::geteuid().as_raw(), "{args:?}");
+        assert_eq!(process.umask, 0o027, "{args:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs root to give it up"]
+fn no_tool_replaces_a_user_by_root() {
+    assert_root();
+    for (tool, args) in EVERY_TOOL {
+        let fleet = mixed_fleet(false);
+        let output = fleet.run_tool(AS_USER, tool, args);
+        assert!(!output.status.success(), "{args:?}");
+        let requests = fleet.requests();
+        let [request] = &requests[..] else { panic!("{args:?}: {requests:?}") };
+        assert_eq!(process_of(request).uid, 1000, "{args:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs every capability of root"]
+fn root_reaches_hosts_without_process_state_with_every_tool() {
+    assert_root();
+    for (tool, args) in EVERY_TOOL {
+        let fleet = mixed_fleet(false);
+        let output = fleet.run_tool(DIRECTLY, tool, args);
+        assert_eq!(output.status.code(), Some(5), "{args:?}: {output:?}");
+        let requests = fleet.requests();
+        let [first, second] = &requests[..] else { panic!("{args:?}: {requests:?}") };
+        process_of(first);
+        if let GuestFleetReq::PoolExec { nodes, .. } = second {
+            assert_eq!(nodes, &["refused"], "the others have run it");
+            assert!(stdout(&output).contains("[ran exit=5]"), "{output:?}");
+            assert!(stdout(&output).contains("[refused exit=5]"), "{output:?}");
+        }
     }
 }
 
