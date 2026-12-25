@@ -25,6 +25,7 @@ rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "fs"
 aya = { version = "0.16", default-features = false }
 rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty", "termios", "stdio", "net", "time", "event"] }
 vsock = "0.5"
+fabric-stub-exec = { git = "https://github.com/ExaDev/remexec.git", rev = "1dc2b56452bc264d083303603469296648612e7e" }
 
 [dev-dependencies]
 tempfile = "3"
