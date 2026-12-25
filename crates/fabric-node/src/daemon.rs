@@ -42,7 +42,8 @@ use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::workspace::{
-    LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry, collect_workspace_files,
+    LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState,
+    collect_workspace_files,
     compute_workspace_root_digest, validate_safe_rel_path,
 };
 use fabric_adopt::FabricAdoptBridge;
@@ -1242,11 +1243,11 @@ struct PeerTcpTunnelReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct WorkspaceSyncPushReq {
+pub(crate) struct WorkspaceSyncPushReq {
     #[n(0)]
-    workspace_id: Option<String>,
+    pub(crate) workspace_id: Option<String>,
     #[n(1)]
-    manifest: WorkspaceBundleManifest,
+    pub(crate) manifest: WorkspaceBundleManifest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -5553,137 +5554,6 @@ impl FabricDaemon {
         })
     }
 
-    /// Hydrate a `WorkspaceBundleManifest` into a local VM's `/workspace` directory via CAS
-    /// with loop-free digest guards (skips identical on-disk files).
-    pub(crate) async fn hydrate_local_workspace(
-        &self,
-        vm_id_hex: &str,
-        manifest: &WorkspaceBundleManifest,
-    ) -> FabricResult<u32> {
-        let (ws_dir, last_synced, last_local) = {
-            let vms = self.vms.lock().await;
-            let vm = vms
-                .get(vm_id_hex)
-                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} missing")))?;
-            (
-                vm.workspace_dir.clone().ok_or_else(|| {
-                    FabricError::NotFound(format!("vm {vm_id_hex} workspace missing"))
-                })?,
-                Arc::clone(&vm.last_synced_ws_root),
-                Arc::clone(&vm.last_local_ws_hash),
-            )
-        };
-        if *last_synced.lock().await == Some(manifest.root_digest) {
-            return Ok(0);
-        }
-        fs::create_dir_all(&ws_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir workspace: {e}")))?;
-        let mut written = 0u32;
-        for entry in &manifest.files {
-            let safe_rel = validate_safe_rel_path(&entry.rel_path)?;
-            let target = ws_dir.join(safe_rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| FabricError::Transport(format!("mkdir parent: {e}")))?;
-            }
-            let data = self.cas_get(entry.digest).await?;
-            let unchanged = fs::read(&target)
-                .ok()
-                .is_some_and(|existing| existing == data);
-            if !unchanged {
-                fs::write(&target, &data).map_err(|e| {
-                    FabricError::Transport(format!("write {}: {e}", target.display()))
-                })?;
-                written = written.saturating_add(1);
-            }
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(
-                    &target,
-                    std::fs::Permissions::from_mode(entry.mode & 0o777),
-                );
-            }
-        }
-        *last_synced.lock().await = Some(manifest.root_digest);
-        if let Ok(local_h) = compute_local_ws_hash(&ws_dir) {
-            *last_local.lock().await = Some(local_h);
-        }
-        Ok(written)
-    }
-
-    pub(crate) fn spawn_workspace_auto_sync_watcher(
-        &self,
-        vm_id_hex: String,
-        ws_dir: PathBuf,
-        ws_id: String,
-        last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
-        last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
-        shutdown: Arc<Notify>,
-    ) {
-        let daemon = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = shutdown.notified() => break,
-                    () = daemon.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_millis(400)) => {
-                        let Ok(curr_hash) = compute_local_ws_hash(&ws_dir) else {
-                            continue;
-                        };
-                        let changed = {
-                            let mut guard = last_local_ws_hash.lock().await;
-                            if *guard == Some(curr_hash) {
-                                false
-                            } else {
-                                *guard = Some(curr_hash);
-                                true
-                            }
-                        };
-                        if !changed {
-                            continue;
-                        }
-                        let Ok(manifest) = daemon.pack_local_workspace(&vm_id_hex).await else {
-                            continue;
-                        };
-                        *last_synced_ws_root.lock().await = Some(manifest.root_digest);
-                        let siblings: Vec<String> = daemon
-                            .vms
-                            .lock()
-                            .await
-                            .iter()
-                            .filter(|(id, v)| {
-                                id.as_str() != vm_id_hex
-                                    && v.workspace_dir.is_some()
-                                    && v.info.workspace_id.as_deref() == Some(ws_id.as_str())
-                            })
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        for sib in siblings {
-                            let _ = daemon.hydrate_local_workspace(&sib, &manifest).await;
-                        }
-                        let push_req = WorkspaceSyncPushReq {
-                            workspace_id: Some(ws_id.clone()),
-                            manifest,
-                        };
-                        if let Ok(payload) = minicbor::to_vec(&push_req) {
-                            let peers: Vec<PeerEntry> =
-                                daemon.peers.lock().await.values().cloned().collect();
-                            for peer in peers {
-                                let _ = daemon
-                                    .call_peer_addr(
-                                        &peer.connect_addr,
-                                        PeerFrameOp::WorkspaceSyncPush,
-                                        payload.clone(),
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-
     async fn apply_loopback_route_update(
         &self,
         owner_node: &str,
@@ -8152,17 +8022,7 @@ impl FabricDaemon {
 
 /// Compute a fast deterministic BLAKE3 hash over all regular files in a workspace directory.
 pub fn compute_local_ws_hash(ws_dir: &Path) -> FabricResult<Digest32> {
-    let files = collect_workspace_files(ws_dir)?;
-    let mut h = blake3::Hasher::new();
-    h.update(b"fabric/local-ws-hash/v1");
-    for (rel, mode, data) in files {
-        h.update(&(rel.len() as u64).to_le_bytes());
-        h.update(rel.as_bytes());
-        h.update(&mode.to_le_bytes());
-        h.update(&(data.len() as u64).to_le_bytes());
-        h.update(blake3::hash(&data).as_bytes());
-    }
-    Ok(Digest32(*h.finalize().as_bytes()))
+    Ok(WorkspaceState::read(ws_dir)?.hash())
 }
 
 /// Compute 1 MiB BLAKE3 block hashes for a persistent ext4 rootfs image.
@@ -8550,122 +8410,6 @@ pub(crate) mod tests {
             VmLocation::Remote(_) => panic!("expected local resolution on node-a"),
         }
 
-        daemon_a.shutdown();
-        daemon_b.shutdown();
-    }
-
-    #[tokio::test]
-    async fn auto_workspace_watcher_replicates_without_manual_sync() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws_a = tmp.path().join("ws-a");
-        let ws_b = tmp.path().join("ws-b");
-        fs::create_dir_all(&ws_a).unwrap();
-        fs::create_dir_all(&ws_b).unwrap();
-
-        let daemon_a = FabricDaemon::start(DaemonConfig {
-            state_dir: tmp.path().join("na"),
-            node_name: "auto-a".into(),
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            socket_path: tmp.path().join("na.sock"),
-            bootstrap_peers: Vec::new(),
-        })
-        .await
-        .unwrap();
-        let daemon_b = FabricDaemon::start(DaemonConfig {
-            state_dir: tmp.path().join("nb"),
-            node_name: "auto-b".into(),
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            socket_path: tmp.path().join("nb.sock"),
-            bootstrap_peers: Vec::new(),
-        })
-        .await
-        .unwrap();
-        daemon_a.enroll_peer(daemon_b.identity().host_id).await.unwrap();
-        daemon_b.enroll_peer(daemon_a.identity().host_id).await.unwrap();
-        daemon_b.join_peer(&daemon_a.listen_addr().to_string()).await.unwrap();
-        daemon_a.reconcile_peers_once().await;
-
-        let make_tracked = |id_byte: u8, owner: &str, ws: PathBuf| {
-            let id = [id_byte; 16];
-            let id_hex = hex_encode(&id);
-            let last_synced = Arc::new(AsyncMutex::new(None));
-            let last_local = Arc::new(AsyncMutex::new(compute_local_ws_hash(&ws).ok()));
-            let shutdown = Arc::new(Notify::new());
-            (
-                id_hex.clone(),
-                TrackedDaemonVm {
-                    vm_id: id,
-                    info: DaemonVmInfo {
-                        vm_id_hex: id_hex,
-                        runtime_id: RuntimeId::CORE_KVM.into(),
-                        state: "Running".into(),
-                        vcpus: 1,
-                        memory_bytes: 256 << 20,
-                        started_at_boot_ms: 1,
-                        last_snapshot_root: None,
-                        owner_node: Some(owner.into()),
-                        workspace_id: Some("shared-ws".into()),
-                        vm_name: None,
-                        rootfs_image: None,
-                        persistent: Some(false),
-                        unmodified: Some(false),
-                        enable_gpu: Some(false),
-                        wg_vip: None,
-                        standby_shadow: None,
-                        durable_disk_root_hex: None,
-                        guest_ip: None,
-                    },
-                    live_ch: false,
-                    live_core_vmm_sock: None,
-                    core_vmm_net_socket: None,
-                    core_vmm_cmdline: None,
-                    vz_outcome: None,
-                    live_vz: None,
-                    vsock_socket: None,
-                    fleet_socket: None,
-                    fleet_shutdown: Some(Arc::clone(&shutdown)),
-                    workspace_dir: Some(ws),
-                    ephemeral_rootfs: None,
-                    interactive: false,
-                    last_synced_ws_root: last_synced,
-                    last_local_ws_hash: last_local,
-                },
-                shutdown,
-            )
-        };
-
-        let (id_a, vm_a, shut_a) = make_tracked(0x11, "auto-a", ws_a.clone());
-        let (id_b, vm_b, shut_b) = make_tracked(0x22, "auto-b", ws_b.clone());
-        let ls_a = Arc::clone(&vm_a.last_synced_ws_root);
-        let ll_a = Arc::clone(&vm_a.last_local_ws_hash);
-        daemon_a.vms.lock().await.insert(id_a.clone(), vm_a);
-        daemon_b.vms.lock().await.insert(id_b, vm_b);
-
-        daemon_a.spawn_workspace_auto_sync_watcher(
-            id_a,
-            ws_a.clone(),
-            "shared-ws".into(),
-            ls_a,
-            ll_a,
-            Arc::clone(&shut_a),
-        );
-
-        fs::write(ws_a.join("live-auto.txt"), b"zero-cli-replication").unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-        let mut arrived = false;
-        while tokio::time::Instant::now() < deadline {
-            if fs::read_to_string(ws_b.join("live-auto.txt")).ok().as_deref()
-                == Some("zero-cli-replication")
-            {
-                arrived = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(arrived, "expected automatic replication to ws_b within 4s");
-
-        shut_a.notify_waiters();
-        shut_b.notify_waiters();
         daemon_a.shutdown();
         daemon_b.shutdown();
     }
