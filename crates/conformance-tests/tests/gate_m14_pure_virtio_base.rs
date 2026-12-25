@@ -26,6 +26,7 @@ use fabric_node::workspace::{
 };
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
 use fabric_vmm::cloud_hypervisor::LiveKvmVmSpec;
+use fabric_vmm::guest_owner::OwnerStore;
 use tokio::net::{UdpSocket, UnixListener, UnixStream};
 use tokio::sync::Notify;
 
@@ -157,9 +158,9 @@ async fn gate_m14_auto_workspace_replication_hash_and_unmodified_configs() {
     let tmp = tempfile::tempdir().unwrap();
     let ws_a = tmp.path().join("ws-a");
     fs::create_dir_all(&ws_a).unwrap();
-    let h0 = compute_local_ws_hash(&ws_a).unwrap();
+    let h0 = compute_local_ws_hash(&ws_a, OwnerStore::Recorded).unwrap();
     fs::write(ws_a.join("auto.txt"), b"auto-sync-value").unwrap();
-    let h1 = compute_local_ws_hash(&ws_a).unwrap();
+    let h1 = compute_local_ws_hash(&ws_a, OwnerStore::Recorded).unwrap();
     assert_ne!(h0, h1);
 
     // Ensure serialization compatibility for WorkspaceBundleManifest + unmodified/virtio-gpu configs.
@@ -168,11 +169,14 @@ async fn gate_m14_auto_workspace_replication_hash_and_unmodified_configs() {
         mode: 0o644,
         digest: h1,
         size_bytes: 15,
+        owner: None,
     };
     let manifest = WorkspaceBundleManifest {
         workspace_id: Some("ws-auto".into()),
         root_digest: compute_workspace_root_digest(std::slice::from_ref(&entry)),
         files: vec![entry],
+        dirs: None,
+        owner: None,
     };
     let enc = minicbor::to_vec(&manifest).unwrap();
     let dec: WorkspaceBundleManifest = minicbor::decode(&enc).unwrap();

@@ -1,13 +1,11 @@
 //! Keeps the `/workspace` directories of microVMs that share a workspace id alike, on this host and on its peers.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
@@ -17,7 +15,11 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::daemon::{FabricDaemon, PeerFrameOp, WorkspaceSyncPushReq};
-use crate::workspace::{WorkspaceBundleManifest, WorkspaceState, validate_safe_rel_path};
+use crate::workspace::{
+    FetchedWorkspace, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState, WorkspaceTree,
+    owner_store,
+};
+use fabric_vmm::guest_owner::OwnerStore;
 
 /// How often a watcher looks at its workspace.
 const WATCH_INTERVAL: Duration = Duration::from_millis(400);
@@ -37,7 +39,7 @@ impl FabricDaemon {
         vm_id_hex: &str,
         manifest: &WorkspaceBundleManifest,
     ) -> FabricResult<u32> {
-        let (ws_dir, last_synced, last_local) = {
+        let (ws_dir, owners, last_synced, last_local) = {
             let vms = self.vms.lock().await;
             let vm = vms
                 .get(vm_id_hex)
@@ -46,6 +48,7 @@ impl FabricDaemon {
                 vm.workspace_dir.clone().ok_or_else(|| {
                     FabricError::NotFound(format!("vm {vm_id_hex} workspace missing"))
                 })?,
+                owner_store(vm.live_ch),
                 Arc::clone(&vm.last_synced_ws_root),
                 Arc::clone(&vm.last_local_ws_hash),
             )
@@ -55,77 +58,81 @@ impl FabricDaemon {
         if *last_synced == Some(manifest.root_digest) {
             return Ok(0);
         }
-        // Every file is fetched before the first is written: a workspace with only some of them would look like a local change that takes the others back.
-        let mut files = Vec::with_capacity(manifest.files.len());
-        for entry in &manifest.files {
-            let rel = validate_safe_rel_path(&entry.rel_path)?;
-            files.push((entry, rel, self.cas_get(entry.digest).await?));
-        }
+        let fetched = self.fetch_workspace(manifest).await?;
 
-        fs::create_dir_all(&ws_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir workspace: {e}")))?;
-        let mut state = WorkspaceState::read(&ws_dir)?;
+        let mut state = WorkspaceState::read(&ws_dir, owners)?;
         let mut last_local = last_local.lock().await;
         let all_sent = *last_local == Some(state.hash());
-        let mut written = 0u32;
-        let mut write_all = || -> FabricResult<()> {
-            for (entry, rel, data) in &files {
-                let target = ws_dir.join(rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| FabricError::Transport(format!("mkdir parent: {e}")))?;
-                }
-                if !fs::read(&target).is_ok_and(|existing| existing == *data) {
-                    fs::write(&target, data).map_err(|e| {
-                        FabricError::Transport(format!("write {}: {e}", target.display()))
-                    })?;
-                    written = written.saturating_add(1);
-                }
-                #[cfg(unix)]
-                {
-                    let _ = fs::set_permissions(
-                        &target,
-                        fs::Permissions::from_mode(entry.mode & 0o777),
-                    );
-                }
-                state.record(rel, &target, data);
-            }
-            Ok(())
-        };
-        let outcome = write_all();
-        // From the files that were there and those of the manifest, not from the directory: a change made in the meantime must not be taken for a sent one.
+        let outcome = fetched.write(&ws_dir, owners, None, &mut state);
+        // From what was there and what the manifest has, not from the directory: a change made in the meantime must not be taken for a sent one.
         if all_sent {
             *last_local = Some(state.hash());
         }
-        outcome?;
+        let written = outcome?;
         *last_synced = Some(manifest.root_digest);
         Ok(written)
     }
 
-    /// Watch the workspace at `ws_dir` of the microVM `vm_id_hex`, and send each change to the microVMs of this host and to the peers that share `ws_id`. The task ends when `shutdown` or the daemon notifies.
-    pub(crate) fn spawn_workspace_auto_sync_watcher(
+    /// Fetch every file of `manifest`. Nothing is written before all are there: a workspace with only some of them would look like a local change that takes the others back.
+    pub(crate) async fn fetch_workspace<'a>(
         &self,
-        vm_id_hex: String,
-        ws_dir: PathBuf,
-        ws_id: String,
-        last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
-        last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
-        shutdown: Arc<Notify>,
-    ) -> JoinHandle<()> {
-        // Made once, before the task starts: `notify_waiters` wakes only those that already exist, so one made per look would miss a notification that comes during a look.
-        let vm_stopped = shutdown.notified_owned();
-        let daemon_stopped = Arc::clone(&self.shutdown_notify).notified_owned();
-        let mut watcher = WorkspaceWatcher {
-            daemon: self.clone(),
-            vm_id_hex,
-            ws_dir,
-            ws_id,
-            last_synced: last_synced_ws_root,
-            last_local: last_local_ws_hash,
-            unsent: None,
-            pushes: BTreeMap::new(),
+        manifest: &'a WorkspaceBundleManifest,
+    ) -> FabricResult<FetchedWorkspace<'a>> {
+        let mut contents = Vec::with_capacity(manifest.files.len());
+        for entry in &manifest.files {
+            contents.push(self.cas_get(entry.digest).await?);
+        }
+        Ok(FetchedWorkspace { manifest, contents })
+    }
+
+    /// Store the files of `tree` in the replicated CAS and return the manifest of it.
+    pub(crate) async fn pack_workspace(
+        &self,
+        workspace_id: Option<String>,
+        tree: WorkspaceTree,
+    ) -> FabricResult<WorkspaceBundleManifest> {
+        let mut files = Vec::with_capacity(tree.files.len());
+        for file in tree.files {
+            let (digest, _, _) = self.cas_put(&file.data).await?;
+            files.push(WorkspaceFileEntry {
+                rel_path: file.rel_path,
+                mode: file.mode,
+                digest,
+                size_bytes: file.data.len() as u64,
+                owner: file.owner,
+            });
+        }
+        Ok(WorkspaceBundleManifest::new(workspace_id, tree.owner, Some(tree.dirs), files))
+    }
+
+    /// Pack the `/workspace` of the microVM `vm_id_hex` of this host.
+    pub(crate) async fn pack_local_workspace(
+        &self,
+        vm_id_hex: &str,
+    ) -> FabricResult<WorkspaceBundleManifest> {
+        let (ws_dir, owners, ws_id) = {
+            let vms = self.vms.lock().await;
+            let vm = vms
+                .get(vm_id_hex)
+                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+            (
+                vm.workspace_dir.clone().ok_or_else(|| {
+                    FabricError::Unsupported(format!("vm {vm_id_hex} has no workspace_dir"))
+                })?,
+                owner_store(vm.live_ch),
+                vm.info.workspace_id.clone(),
+            )
         };
-        tokio::spawn(async move {
+        self.pack_workspace(ws_id, WorkspaceTree::read(&ws_dir, owners)?).await
+    }
+
+    /// Watch the workspace of the microVM `vm_id_hex` of this host, and send each change to the microVMs of this host and to the peers that share its workspace id. The task ends when the microVM or the daemon stops. `None` if the microVM is gone or shares no workspace.
+    pub(crate) async fn watch_workspace(&self, vm_id_hex: &str) -> Option<JoinHandle<()>> {
+        let (mut watcher, stopped) = WorkspaceWatcher::of(self, vm_id_hex).await?;
+        // Made once, before the task starts: `notify_waiters` wakes only those that already exist, so one made per look would miss a notification that comes during a look.
+        let vm_stopped = stopped.notified_owned();
+        let daemon_stopped = Arc::clone(&self.shutdown_notify).notified_owned();
+        Some(tokio::spawn(async move {
             tokio::pin!(vm_stopped, daemon_stopped);
             loop {
                 tokio::select! {
@@ -134,7 +141,7 @@ impl FabricDaemon {
                     () = tokio::time::sleep(WATCH_INTERVAL) => watcher.look().await,
                 }
             }
-        })
+        }))
     }
 }
 
@@ -143,6 +150,7 @@ struct WorkspaceWatcher {
     daemon: FabricDaemon,
     vm_id_hex: String,
     ws_dir: PathBuf,
+    owners: OwnerStore,
     ws_id: String,
     last_synced: Arc<AsyncMutex<Option<Digest32>>>,
     last_local: Arc<AsyncMutex<Option<Digest32>>>,
@@ -166,6 +174,24 @@ struct Attempt {
 }
 
 impl WorkspaceWatcher {
+    /// The watcher of the microVM `vm_id_hex` of `daemon`, and what notifies when that microVM stops.
+    async fn of(daemon: &FabricDaemon, vm_id_hex: &str) -> Option<(Self, Arc<Notify>)> {
+        let vms = daemon.vms.lock().await;
+        let vm = vms.get(vm_id_hex)?;
+        let watcher = Self {
+            daemon: daemon.clone(),
+            vm_id_hex: vm_id_hex.to_string(),
+            ws_dir: vm.workspace_dir.clone()?,
+            owners: owner_store(vm.live_ch),
+            ws_id: vm.info.workspace_id.clone()?,
+            last_synced: Arc::clone(&vm.last_synced_ws_root),
+            last_local: Arc::clone(&vm.last_local_ws_hash),
+            unsent: None,
+            pushes: BTreeMap::new(),
+        };
+        Some((watcher, Arc::clone(vm.fleet_shutdown.as_ref()?)))
+    }
+
     async fn look(&mut self) {
         self.take_finished_pushes().await;
         self.pack_change().await;
@@ -202,7 +228,7 @@ impl WorkspaceWatcher {
         if self.unsent.as_ref().is_some_and(|u| *last_synced != Some(u.manifest.root_digest)) {
             self.unsent = None;
         }
-        let Ok(state) = WorkspaceState::read(&self.ws_dir) else { return };
+        let Ok(state) = WorkspaceState::read(&self.ws_dir, self.owners) else { return };
         if *self.last_local.lock().await == Some(state.hash()) {
             return;
         }
@@ -301,25 +327,20 @@ mod tests {
             let vm = vms.get_mut(&id).unwrap();
             vm.workspace_dir = Some(dir.clone());
             vm.info.workspace_id = Some(SHARED.into());
-            *vm.last_local_ws_hash.lock().await = Some(compute_local_ws_hash(&dir).unwrap());
+            let stop = Arc::new(Notify::new());
+            vm.fleet_shutdown = Some(Arc::clone(&stop));
+            *vm.last_local_ws_hash.lock().await = Some(compute_local_ws_hash(&dir, OwnerStore::Recorded).unwrap());
             Self {
                 last_synced: Arc::clone(&vm.last_synced_ws_root),
                 last_local: Arc::clone(&vm.last_local_ws_hash),
-                stop: Arc::new(Notify::new()),
+                stop,
                 id,
                 dir,
             }
         }
 
-        fn watch(&self, daemon: &FabricDaemon) -> JoinHandle<()> {
-            daemon.spawn_workspace_auto_sync_watcher(
-                self.id.clone(),
-                self.dir.clone(),
-                SHARED.into(),
-                Arc::clone(&self.last_synced),
-                Arc::clone(&self.last_local),
-                Arc::clone(&self.stop),
-            )
+        async fn watch(&self, daemon: &FabricDaemon) -> JoinHandle<()> {
+            daemon.watch_workspace(&self.id).await.expect("the microVM shares its workspace")
         }
 
         fn write(&self, name: &str, text: &str) {
@@ -328,7 +349,7 @@ mod tests {
 
         /// Whether the watcher would find something to send.
         async fn has_unsent_change(&self) -> bool {
-            *self.last_local.lock().await != Some(compute_local_ws_hash(&self.dir).unwrap())
+            *self.last_local.lock().await != Some(compute_local_ws_hash(&self.dir, OwnerStore::Recorded).unwrap())
         }
     }
 
@@ -350,7 +371,7 @@ mod tests {
         let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
         let sibling = FakeVm::start(a, 0x12, tmp.path().join("ws-sibling")).await;
         let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
-        vm_a.watch(a);
+        vm_a.watch(a).await;
 
         vm_a.write("live-auto.txt", "zero-cli-replication");
         arrives(&vm_b.dir, "live-auto.txt", "zero-cli-replication").await;
@@ -364,7 +385,7 @@ mod tests {
         let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
         let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
         b.authorized_peers.lock().await.remove(&a.identity().host_id);
-        vm_a.watch(a);
+        vm_a.watch(a).await;
 
         vm_a.write("file", "one");
         let packed = async {
@@ -391,7 +412,7 @@ mod tests {
         assert!(chunks.is_dir());
         let aside = tmp.path().join("chunks");
         fs::rename(&chunks, &aside).unwrap();
-        vm_a.watch(a);
+        vm_a.watch(a).await;
 
         vm_a.write("file", "one");
         // Long enough for the look that fails, as above.
@@ -406,16 +427,7 @@ mod tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
         let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
-        let mut watcher = WorkspaceWatcher {
-            daemon: a.clone(),
-            vm_id_hex: vm_a.id.clone(),
-            ws_dir: vm_a.dir.clone(),
-            ws_id: SHARED.into(),
-            last_synced: Arc::clone(&vm_a.last_synced),
-            last_local: Arc::clone(&vm_a.last_local),
-            unsent: None,
-            pushes: BTreeMap::new(),
-        };
+        let (mut watcher, _) = WorkspaceWatcher::of(a, &vm_a.id).await.unwrap();
         vm_a.write("file", "old");
         watcher.pack_change().await;
         assert!(watcher.unsent.is_some());
@@ -467,7 +479,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let [a, _b] = &enrolled_pair(tmp.path()).await;
         let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
-        let watcher = vm_a.watch(a);
+        let watcher = vm_a.watch(a).await;
         vm_a.stop.notify_waiters();
         tokio::time::timeout(ARRIVAL_LIMIT, watcher).await.expect("the watcher ends").unwrap();
     }

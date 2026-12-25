@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, PoolExecNodeResult, PoolNodeRefusal};
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
@@ -20,10 +21,8 @@ use crate::daemon::{
 use crate::daemon_m17::SWAP_EXTENT_BYTES;
 use crate::offload::{OffloadSource, X86_WARM_KEY, warm_vm_name};
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
-use crate::workspace::{
-    WorkspaceBundleManifest, WorkspaceFileEntry, collect_workspace_files,
-    compute_workspace_root_digest, validate_safe_rel_path,
-};
+use crate::workspace::{LentWorkspace, WorkspaceBundleManifest, owner_store};
+use fabric_vmm::guest_owner::{GuestOwner, OwnerStore};
 
 /// Warm non-persistent peer microVM cloned from a source VM's durable Layer 2 rootfs.
 #[derive(Debug, Clone)]
@@ -257,71 +256,44 @@ impl FabricDaemon {
         Ok(warm)
     }
 
-    async fn hydrate_dir_recording_hashes(
+    /// Write the workspace of a command into `dir`, or note that it has none.
+    async fn lend_workspace(
         &self,
         dir: &Path,
-        manifest: &WorkspaceBundleManifest,
-    ) -> FabricResult<BTreeMap<String, (u32, [u8; 32])>> {
-        let mut orig = BTreeMap::new();
-        for entry in &manifest.files {
-            let safe_rel = validate_safe_rel_path(&entry.rel_path)?;
-            let target = dir.join(safe_rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| FabricError::Transport(format!("mkdir warm ws parent: {e}")))?;
+        owners: OwnerStore,
+        manifest: Option<&WorkspaceBundleManifest>,
+        default_owner: Option<GuestOwner>,
+    ) -> FabricResult<LentWorkspace> {
+        match manifest {
+            Some(manifest) => {
+                let fetched = self.fetch_workspace(manifest).await?;
+                LentWorkspace::write(&fetched, dir, owners, default_owner)
             }
-            let data = self.cas_get(entry.digest).await?;
-            orig.insert(
-                entry.rel_path.clone(),
-                (entry.mode & 0o777, *blake3::hash(&data).as_bytes()),
-            );
-            fs::write(&target, &data)
-                .map_err(|e| FabricError::Transport(format!("write warm ws file: {e}")))?;
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(
-                    &target,
-                    std::fs::Permissions::from_mode(entry.mode & 0o777),
-                );
-            }
+            None => LentWorkspace::none(dir, owners),
         }
-        Ok(orig)
     }
 
-    async fn diff_dir_to_manifest(
+    /// The same for a command with the state `process` in the microVM `warm`. Its user owns what has no owner in the manifest, the root of the workspace included.
+    async fn lend_workspace_to_warm_vm(
+        &self,
+        warm: &WarmPeerVm,
+        manifest: Option<&WorkspaceBundleManifest>,
+        process: Option<&ProcessAttributes>,
+    ) -> FabricResult<LentWorkspace> {
+        let live_ch = self.vms.lock().await.get(&warm.vm_id_hex).is_some_and(|vm| vm.live_ch);
+        let user = process.map_or(GuestOwner::ROOT, |p| GuestOwner { uid: p.uid, gid: p.gid });
+        self.lend_workspace(&warm.workspace_dir, owner_store(live_ch), manifest, Some(user)).await
+    }
+
+    /// The manifest of the workspace at `dir` if the command that got `lent` changed it.
+    async fn changed_workspace(
         &self,
         dir: &Path,
         workspace_id: Option<String>,
-        orig_hashes: &BTreeMap<String, (u32, [u8; 32])>,
+        lent: &LentWorkspace,
     ) -> Option<WorkspaceBundleManifest> {
-        let raw_files = collect_workspace_files(dir).ok()?;
-        let mut changed = false;
-        for (rel, mode, data) in &raw_files {
-            let h = *blake3::hash(data).as_bytes();
-            if orig_hashes.get(rel).copied() != Some((*mode & 0o777, h)) {
-                changed = true;
-                break;
-            }
-        }
-        if !changed {
-            return None;
-        }
-        let mut entries = Vec::with_capacity(raw_files.len());
-        for (rel, mode, data) in raw_files {
-            let (digest, _, _) = self.cas_put(&data).await.ok()?;
-            entries.push(WorkspaceFileEntry {
-                rel_path: rel,
-                mode,
-                digest,
-                size_bytes: data.len() as u64,
-            });
-        }
-        let root_digest = compute_workspace_root_digest(&entries);
-        Some(WorkspaceBundleManifest {
-            workspace_id,
-            root_digest,
-            files: entries,
-        })
+        let tree = lent.changed(dir).ok()??;
+        self.pack_workspace(workspace_id, tree).await.ok()
     }
 
     /// Run `command` in a mount namespace of its own in the microVM `vm_id_hex`.
@@ -374,12 +346,9 @@ impl FabricDaemon {
             .await
             .map_err(|e| FabricError::Unsupported(format!("no warm microVM: {e}")))?;
 
-        let orig_hashes = if let Some(ref manifest) = req.workspace_manifest {
-            self.hydrate_dir_recording_hashes(&warm.workspace_dir, manifest)
-                .await?
-        } else {
-            BTreeMap::new()
-        };
+        let lent = self
+            .lend_workspace_to_warm_vm(&warm, req.workspace_manifest.as_ref(), req.process.as_ref())
+            .await?;
 
         let cwd = req.cwd.clone().or_else(|| Some("/workspace".to_string()));
         let env = req.env.clone().unwrap_or_default();
@@ -425,7 +394,7 @@ impl FabricDaemon {
                     .workspace_manifest
                     .as_ref()
                     .and_then(|m| m.workspace_id.clone());
-                self.diff_dir_to_manifest(&warm.workspace_dir, ws_id, &orig_hashes)
+                self.changed_workspace(&warm.workspace_dir, ws_id, &lent)
                     .await
             } else {
                 None
@@ -492,12 +461,9 @@ impl FabricDaemon {
         req: &ExecBinaryPayload,
         warm: &WarmPeerVm,
     ) -> FabricResult<ExecBinaryOutcome> {
-        let orig_hashes = if let Some(ref manifest) = req.workspace_manifest {
-            self.hydrate_dir_recording_hashes(&warm.workspace_dir, manifest)
-                .await?
-        } else {
-            BTreeMap::new()
-        };
+        let lent = self
+            .lend_workspace_to_warm_vm(warm, req.workspace_manifest.as_ref(), req.process.as_ref())
+            .await?;
         let bin_name = ".fabric-binfmt-exec";
         let host_bin = warm.workspace_dir.join(bin_name);
         fs::write(&host_bin, &req.binary_bytes)
@@ -541,7 +507,7 @@ impl FabricDaemon {
             .as_ref()
             .and_then(|m| m.workspace_id.clone());
         let updated_workspace = self
-            .diff_dir_to_manifest(&warm.workspace_dir, ws_id, &orig_hashes)
+            .changed_workspace(&warm.workspace_dir, ws_id, &lent)
             .await;
         Ok(ExecBinaryOutcome {
             exit_code,
@@ -812,11 +778,9 @@ impl FabricDaemon {
         fs::create_dir_all(&ws_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir gpu ws: {e}")))?;
 
-        let orig_hashes = if let Some(ref manifest) = req.workspace_manifest {
-            self.hydrate_dir_recording_hashes(&ws_dir, manifest).await?
-        } else {
-            BTreeMap::new()
-        };
+        let lent = self
+            .lend_workspace(&ws_dir, OwnerStore::Fixed, req.workspace_manifest.as_ref(), None)
+            .await?;
 
         let eff_cwd = req
             .cwd
@@ -903,7 +867,7 @@ impl FabricDaemon {
                 .workspace_manifest
                 .as_ref()
                 .and_then(|m| m.workspace_id.clone());
-            self.diff_dir_to_manifest(&ws_dir, ws_id, &orig_hashes).await
+            self.changed_workspace(&ws_dir, ws_id, &lent).await
         } else {
             None
         };
@@ -1414,6 +1378,7 @@ fn failed_node(node_name: String, message: String) -> PoolExecNodeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::WorkspaceFileEntry;
     #[cfg(unix)]
     use crate::daemon::DaemonConfig;
 
@@ -1466,7 +1431,10 @@ mod tests {
                 mode: 0o644,
                 digest,
                 size_bytes: data.len() as u64,
+                owner: None,
             }],
+            dirs: None,
+            owner: None,
         };
         let req = ExecRunPayload {
             command: vec![
@@ -1505,7 +1473,10 @@ mod tests {
                 mode: 0o644,
                 digest: sub_digest,
                 size_bytes: sub_data.len() as u64,
+                owner: None,
             }],
+            dirs: None,
+            owner: None,
         };
         let sub_req = ExecRunPayload {
             command: vec![
@@ -1535,5 +1506,142 @@ mod tests {
         let sub_updated = sub_out.updated_workspace.expect("sub/sub_out.txt should sync back");
         assert!(sub_updated.files.iter().any(|f| f.rel_path == "sub/sub_out.txt"));
         daemon.shutdown();
+    }
+
+    /// Share the directory `dir` at `at` through the FUSE server of the core VMM, with the options that Linux has for every virtio-fs: the kernel checks modes against the owners that the server reports.
+    #[cfg(target_os = "linux")]
+    struct SharedDir<'a>(&'a Path);
+
+    #[cfg(target_os = "linux")]
+    impl<'a> SharedDir<'a> {
+        fn mount(dir: &Path, at: &'a Path) -> Self {
+            use rustix::mount::{MountFlags, mount};
+            use std::io::{Read, Write};
+            use std::os::fd::AsRawFd;
+
+            let mut fuse = fs::File::options().read(true).write(true).open("/dev/fuse").unwrap();
+            let options = format!(
+                "fd={},rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other",
+                fuse.as_raw_fd()
+            );
+            let options = std::ffi::CString::new(options).unwrap();
+            mount("workspace", at, "fuse", MountFlags::empty(), options.as_c_str()).unwrap();
+            let mut server = fabric_vmm::core_vmm::virtio::VirtioFsDevice::new("workspace", dir);
+            std::thread::spawn(move || {
+                // Holds the largest request, a write with its headers.
+                let mut request = vec![0u8; 1 << 20];
+                // Fails once the directory is no longer mounted.
+                while let Ok(len) = fuse.read(&mut request) {
+                    if let Some(reply) = server.handle_fuse(&request[..len]) {
+                        // Fails if the caller was interrupted meanwhile.
+                        let _ = fuse.write(&reply);
+                    }
+                }
+            });
+            Self(at)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SharedDir<'_> {
+        fn drop(&mut self) {
+            let _ = rustix::mount::unmount(self.0, rustix::mount::UnmountFlags::DETACH);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root, to mount the workspace and to run commands as other users"]
+    async fn a_user_without_privileges_reads_and_writes_the_workspace_that_a_peer_sent() {
+        use crate::daemon::tests::{enrolled_pair, track_fake_vm};
+        use std::os::unix::process::CommandExt;
+
+        const USER: GuestOwner = GuestOwner { uid: 1000, gid: 1001 };
+        const OTHER: GuestOwner = GuestOwner { uid: 2000, gid: 2001 };
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (on_a, on_b, mounted) =
+            (tmp.path().join("ws-a"), tmp.path().join("ws-b"), tmp.path().join("mounted"));
+        for dir in [&on_a, &on_b, &mounted, &on_a.join("sub")] {
+            fs::create_dir(dir).unwrap();
+        }
+        let owner_on_a = |rel: &str| OwnerStore::Recorded.get(&on_a.join(rel)).unwrap();
+        for (rel, mode, owner) in [
+            ("mine", 0o600, Some(USER)),
+            ("theirs", 0o600, Some(OTHER)),
+            ("nobodys", 0o600, None),
+            ("sub/mine", 0o400, Some(USER)),
+        ] {
+            let path = on_a.join(rel);
+            fs::write(&path, "one\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            if let Some(owner) = owner {
+                OwnerStore::Recorded.set(&path, owner).unwrap();
+            }
+        }
+        fs::set_permissions(on_a.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+        OwnerStore::Recorded.set(&on_a.join("sub"), USER).unwrap();
+        fs::set_permissions(&on_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&on_b, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut vm_ids = Vec::new();
+        for (daemon, dir) in [(a, &on_a), (b, &on_b)] {
+            let id = track_fake_vm(daemon, [7; 16], None, tmp.path().join("unused.sock")).await;
+            daemon.vms.lock().await.get_mut(&id).unwrap().workspace_dir = Some(dir.clone());
+            vm_ids.push(id);
+        }
+        let warm = WarmPeerVm {
+            vm_id_hex: vm_ids[1].clone(),
+            workspace_dir: on_b.clone(),
+            rootfs_digest: None,
+            disk_path: PathBuf::new(),
+        };
+        let sent = a.pack_local_workspace(&vm_ids[0]).await.unwrap();
+        let process = ProcessAttributes { uid: USER.uid, gid: USER.gid, ..Default::default() };
+        let lent = b.lend_workspace_to_warm_vm(&warm, Some(&sent), Some(&process)).await.unwrap();
+
+        let shared = SharedDir::mount(&on_b, &mounted);
+        let run = |user: GuestOwner, script: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-euc", script])
+                .current_dir("/")
+                .env("W", &mounted)
+                .uid(user.uid)
+                .gid(user.gid)
+                .output()
+                .unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            (out.status.success(), text(&out.stdout), text(&out.stderr))
+        };
+        let (ok, read, errors) = run(
+            USER,
+            r#"cat "$W/mine" "$W/sub/mine" "$W/nobodys"
+            echo two >> "$W/mine"
+            echo new > "$W/new"
+            echo new > "$W/sub/new"
+            mkdir "$W/made"
+            chmod 640 "$W/new""#,
+        );
+        assert!(ok, "{errors}");
+        assert_eq!(read, "one\none\none\n");
+        for denied in ["cat \"$W/theirs\"", "echo x >> \"$W/theirs\""] {
+            let (ok, read, errors) = run(USER, denied);
+            assert!(!ok && read.is_empty() && errors.contains("ermission denied"), "{denied}: {errors}");
+        }
+        for denied in ["cat \"$W/mine\"", "cat \"$W/new\"", "ls \"$W/sub\"", "echo x > \"$W/by-other\""] {
+            let (ok, read, errors) = run(OTHER, denied);
+            assert!(!ok && read.is_empty() && errors.contains("ermission denied"), "{denied}: {errors}");
+        }
+        assert_eq!(run(OTHER, "cat \"$W/theirs\"").1, "one\n");
+        drop(shared);
+
+        let changed = b.changed_workspace(&on_b, None, &lent).await.expect("a change");
+        a.hydrate_local_workspace(&vm_ids[0], &changed).await.unwrap();
+        assert_eq!(fs::read_to_string(on_a.join("mine")).unwrap(), "one\ntwo\n");
+        assert_eq!(
+            ["mine", "theirs", "new", "sub", "sub/new", "made", "nobodys", ""].map(owner_on_a),
+            [Some(USER), Some(OTHER), Some(USER), Some(USER), Some(USER), Some(USER), None, None]
+        );
     }
 }
