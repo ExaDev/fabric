@@ -8,3 +8,5 @@ pub mod ns_exec;
 pub mod process_state;
 pub mod root_dir;
 pub mod seccomp;
+#[cfg(target_os = "linux")]
+pub mod signals;

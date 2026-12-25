@@ -11,6 +11,8 @@ pub mod devtrap;
 #[cfg(unix)]
 pub mod ebpf;
 #[cfg(unix)]
+mod offload_signals;
+#[cfg(unix)]
 mod own_state;
 #[cfg(unix)]
 pub mod pid1;
