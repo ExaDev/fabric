@@ -45,7 +45,8 @@ use crate::shadow_live::{
     evaluate_shadow_live_admission,
 };
 use crate::ssh_proxy::VmTcpProxyReq;
-use crate::workspace::WorkspaceBundleManifest;
+use crate::workspace::{WorkspaceBundleManifest, WorkspaceState, owner_store};
+use fabric_vmm::guest_owner::OwnerStore;
 
 pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
@@ -977,8 +978,9 @@ impl FabricDaemon {
 
         let fleet_shutdown = Arc::new(Notify::new());
         let last_synced_ws_root = Arc::new(AsyncMutex::new(None));
+        let owners = owner_store(true);
         let last_local_ws_hash = Arc::new(AsyncMutex::new(
-            compute_local_ws_hash(&st.workspace_dir).ok(),
+            compute_local_ws_hash(&st.workspace_dir, owners).ok(),
         ));
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
         let info = DaemonVmInfo {
@@ -1034,6 +1036,7 @@ impl FabricDaemon {
             self.spawn_workspace_auto_sync_watcher(
                 st.dst_vm_id_hex.clone(),
                 st.workspace_dir,
+                owners,
                 ws_id.clone(),
                 last_synced_ws_root,
                 last_local_ws_hash,
@@ -1080,7 +1083,7 @@ impl FabricDaemon {
         write_atomic_local(&st.snap_dir.join("config.json"), &req.config_json)?;
         write_atomic_local(&st.snap_dir.join("state.json"), &req.state_json)?;
         if let Some(ref ws) = req.workspace_manifest {
-            let _ = self.hydrate_workspace_dir(&st.workspace_dir, ws).await;
+            let _ = self.hydrate_workspace_dir(&st.workspace_dir, owner_store(true), ws).await;
         }
         let (mut info, restore_ms) = self.finalize_restored_kvm_vm(st, true).await?;
         info.last_snapshot_root = Some(req.checkpoint_digest);
@@ -1093,22 +1096,15 @@ impl FabricDaemon {
         })
     }
 
+    /// Write the files of `manifest` into the workspace at `dir`, whose owners are in `owners`.
     pub(crate) async fn hydrate_workspace_dir(
         &self,
         dir: &Path,
+        owners: OwnerStore,
         manifest: &WorkspaceBundleManifest,
     ) -> FabricResult<()> {
-        fs::create_dir_all(dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir ws dir: {e}")))?;
-        for entry in &manifest.files {
-            let rel = crate::workspace::validate_safe_rel_path(&entry.rel_path)?;
-            let target = dir.join(rel);
-            if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let data = self.cas_get(entry.digest).await?;
-            let _ = fs::write(&target, &data);
-        }
+        let mut state = WorkspaceState::default();
+        self.fetch_workspace(manifest).await?.write(dir, owners, None, &mut state)?;
         Ok(())
     }
 
@@ -1469,7 +1465,7 @@ impl FabricDaemon {
             write_atomic_local(&snap_dir.join("state.json"), &stj)?;
         }
         if let Some(ref ws) = req.workspace_manifest {
-            let _ = self.hydrate_workspace_dir(&ws_dir, ws).await;
+            let _ = self.hydrate_workspace_dir(&ws_dir, owner_store(true), ws).await;
         }
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
             st.committed_epoch = req.epoch;

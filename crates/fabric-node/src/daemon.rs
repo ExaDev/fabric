@@ -44,7 +44,7 @@ use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState,
     collect_workspace_files,
-    compute_workspace_root_digest, validate_safe_rel_path,
+    owner_store, validate_safe_rel_path,
 };
 use fabric_adopt::FabricAdoptBridge;
 use fabric_sched::{
@@ -64,6 +64,7 @@ use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
 use fabric_vmm::LocalSandboxVmmDriver;
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::core_vmm::driver::CoreVmmDriver;
+use fabric_vmm::guest_owner::OwnerStore;
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -4876,8 +4877,9 @@ impl FabricDaemon {
 
         let fleet_shutdown = Arc::new(Notify::new());
         let last_synced_ws_root = Arc::new(AsyncMutex::new(None));
+        let owners = owner_store(live_ch);
         let last_local_ws_hash = Arc::new(AsyncMutex::new(
-            compute_local_ws_hash(&ws_dir).ok(),
+            compute_local_ws_hash(&ws_dir, owners).ok(),
         ));
         let (vm_vip, _nat46) = vm_name
             .as_deref()
@@ -4933,6 +4935,7 @@ impl FabricDaemon {
             self.spawn_workspace_auto_sync_watcher(
                 vm_id_hex.clone(),
                 ws_dir.clone(),
+                owners,
                 ws_id.clone(),
                 last_synced_ws_root,
                 last_local_ws_hash,
@@ -5518,42 +5521,6 @@ impl FabricDaemon {
         }
     }
 
-    /// Pack a local VM's `/workspace` files into replicated CAS and return its manifest.
-    pub(crate) async fn pack_local_workspace(
-        &self,
-        vm_id_hex: &str,
-    ) -> FabricResult<WorkspaceBundleManifest> {
-        let (ws_dir, ws_id) = {
-            let vms = self.vms.lock().await;
-            let vm = vms
-                .get(vm_id_hex)
-                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
-            (
-                vm.workspace_dir.clone().ok_or_else(|| {
-                    FabricError::Unsupported(format!("vm {vm_id_hex} has no workspace_dir"))
-                })?,
-                vm.info.workspace_id.clone(),
-            )
-        };
-        let raw_files = collect_workspace_files(&ws_dir)?;
-        let mut entries = Vec::with_capacity(raw_files.len());
-        for (rel_path, mode, data) in raw_files {
-            let (manifest_digest, _, _) = self.cas_put(&data).await?;
-            entries.push(WorkspaceFileEntry {
-                rel_path,
-                mode,
-                digest: manifest_digest,
-                size_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),
-            });
-        }
-        let root_digest = compute_workspace_root_digest(&entries);
-        Ok(WorkspaceBundleManifest {
-            workspace_id: ws_id,
-            root_digest,
-            files: entries,
-        })
-    }
-
     async fn apply_loopback_route_update(
         &self,
         owner_node: &str,
@@ -5740,18 +5707,14 @@ impl FabricDaemon {
                             mode,
                             digest: dig,
                             size_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),
+                            owner: None,
                         });
                     }
                 }
-                let root_digest = compute_workspace_root_digest(&entries);
-                Some(WorkspaceBundleManifest {
-                    workspace_id: req
-                        .workspace_manifest
-                        .as_ref()
-                        .and_then(|m| m.workspace_id.clone()),
-                    root_digest,
-                    files: entries,
-                })
+                let workspace_id =
+                    req.workspace_manifest.as_ref().and_then(|m| m.workspace_id.clone());
+                // On the host itself no file has an owner that a guest would know.
+                Some(WorkspaceBundleManifest::new(workspace_id, None, None, entries))
             } else {
                 None
             }
@@ -8021,8 +7984,8 @@ impl FabricDaemon {
 }
 
 /// Compute a fast deterministic BLAKE3 hash over all regular files in a workspace directory.
-pub fn compute_local_ws_hash(ws_dir: &Path) -> FabricResult<Digest32> {
-    Ok(WorkspaceState::read(ws_dir)?.hash())
+pub(crate) fn compute_local_ws_hash(ws_dir: &Path, owners: OwnerStore) -> FabricResult<Digest32> {
+    Ok(WorkspaceState::read(ws_dir, owners)?.hash())
 }
 
 /// Compute 1 MiB BLAKE3 block hashes for a persistent ext4 rootfs image.

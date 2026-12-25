@@ -52,7 +52,7 @@ use crate::shadow_live::{
     MAX_SHADOW_RTT_US, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
-use crate::workspace::WorkspaceBundleManifest;
+use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
 const CORE_VMM_SHADOW_T_MAX_MS: u64 = 800;
@@ -1155,8 +1155,9 @@ impl FabricDaemon {
 
         let fleet_shutdown = Arc::new(Notify::new());
         let last_synced_ws_root = Arc::new(AsyncMutex::new(None));
+        let owners = owner_store(false);
         let last_local_ws_hash = Arc::new(AsyncMutex::new(
-            compute_local_ws_hash(&st.workspace_dir).ok(),
+            compute_local_ws_hash(&st.workspace_dir, owners).ok(),
         ));
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
         let state_label = if st.unmodified {
@@ -1233,6 +1234,7 @@ impl FabricDaemon {
                 self.spawn_workspace_auto_sync_watcher(
                     st.dst_vm_id_hex.clone(),
                     st.workspace_dir,
+                    owners,
                     ws_id.clone(),
                     last_synced_ws_root,
                     last_local_ws_hash,
@@ -1502,7 +1504,7 @@ impl FabricDaemon {
         write_atomic_local(&st.snap_dir.join("core-vmm-state.cbor"), &req.state_cbor)?;
         if !st.unmodified {
             if let Some(ref ws) = req.workspace_manifest {
-                let _ = self.hydrate_workspace_dir(&st.workspace_dir, ws).await;
+                let _ = self.hydrate_workspace_dir(&st.workspace_dir, owner_store(false), ws).await;
             }
         }
         let vm_name = st.vm_name.clone();
@@ -1933,7 +1935,7 @@ impl FabricDaemon {
         }
         if !unmodified {
             if let Some(ref ws) = req.workspace_manifest {
-                let _ = self.hydrate_workspace_dir(&ws_dir, ws).await;
+                let _ = self.hydrate_workspace_dir(&ws_dir, owner_store(false), ws).await;
             }
         }
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {

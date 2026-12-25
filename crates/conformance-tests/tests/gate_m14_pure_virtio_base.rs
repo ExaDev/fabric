@@ -168,11 +168,14 @@ async fn gate_m14_auto_workspace_replication_hash_and_unmodified_configs() {
         mode: 0o644,
         digest: h1,
         size_bytes: 15,
+        owner: None,
     };
     let manifest = WorkspaceBundleManifest {
         workspace_id: Some("ws-auto".into()),
         root_digest: compute_workspace_root_digest(std::slice::from_ref(&entry)),
         files: vec![entry],
+        dirs: None,
+        owner: None,
     };
     let enc = minicbor::to_vec(&manifest).unwrap();
     let dec: WorkspaceBundleManifest = minicbor::decode(&enc).unwrap();
