@@ -37,7 +37,7 @@ fabric-remexec-preload = { path = "../fabric-remexec-preload" }
 fabric-cuda-shim = { path = "../fabric-cuda-shim" }
 tempfile = "3"
 serde_json.workspace = true
-remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "1dc2b56452bc264d083303603469296648612e7e" }
+remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 
 [target.'cfg(unix)'.dev-dependencies]
 sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "74026600a0080777afd4cbe5d2bd07d795579c4d" }
