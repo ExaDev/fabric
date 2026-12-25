@@ -9448,6 +9448,16 @@ pub(crate) mod tests {
         sock: &Path,
         known: GuestExecId,
     ) -> tokio::sync::mpsc::UnboundedReceiver<GuestAgentReq> {
+        serve_fake_guest_that_exits(sock, known, 7)
+    }
+
+    /// [`serve_fake_guest`] with an `exit_code` for its commands.
+    #[cfg(unix)]
+    pub(crate) fn serve_fake_guest_that_exits(
+        sock: &Path,
+        known: GuestExecId,
+        exit_code: i32,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<GuestAgentReq> {
         let listener = UnixListener::bind(sock).unwrap();
         let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
         let signalled = Arc::new(Notify::new());
@@ -9493,7 +9503,7 @@ pub(crate) mod tests {
                                 signalled.notified().await;
                             }
                             GuestAgentResp::ExecResult {
-                                exit_code: 7,
+                                exit_code,
                                 stdout: b"out".to_vec(),
                                 stderr: b"err".to_vec(),
                             }

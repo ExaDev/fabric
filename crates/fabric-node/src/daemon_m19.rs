@@ -94,46 +94,38 @@ impl FabricDaemon {
         }
     }
 
-    /// Flush parent VM guest caches and ensure the durable Layer 2 rootfs manifest is synced
-    /// before offloading into a rootfs-matched peer microVM.
+    /// Write everything that the guest of `vm_id_hex` has cached to its durable disk, and that disk to the store, so that a peer can open the root filesystem as it is now. Returns its digest and epoch, or `None` for a microVM without a durable disk, which has nothing to flush.
+    ///
+    /// # Errors
+    ///
+    /// The error of the first step that failed. The store may then lack writes of the guest, so a command that needs them must not start on a peer.
     pub(crate) async fn flush_and_sync_parent_rootfs(
         &self,
         vm_id_hex: &str,
         vm_name: &str,
-    ) -> FabricResult<(Digest32, u64)> {
-        #[cfg(unix)]
-        {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                self.send_guest_agent_rpc(
-                    vm_id_hex,
-                    &GuestAgentReq::Exec {
-                        argv: vec!["/bin/sync".to_string()],
-                        cwd: None,
-                        env: Vec::new(),
-                        stdin: Vec::new(),
-                    },
-                ),
-            )
-            .await;
-        }
-        #[cfg(not(unix))]
-        let _ = vm_id_hex;
-
+    ) -> FabricResult<Option<(Digest32, u64)>> {
         let disk_path = self
             .config
             .state_dir
             .join("disks")
             .join(format!("{vm_name}.ext4"));
+        if !disk_path.is_file() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        self.sync_guest_caches(vm_id_hex).await?;
+        #[cfg(not(unix))]
+        let _ = vm_id_hex;
+
         let meta = fs::metadata(&disk_path)
-            .map_err(|e| FabricError::NotFound(format!("stat {}: {e}", disk_path.display())))?;
+            .map_err(|e| FabricError::Transport(format!("stat {}: {e}", disk_path.display())))?;
         let sig_len = meta.len();
         let sig_mtime = meta.modified().ok();
         if let Some((old_len, old_mtime, digest, epoch)) =
             self.last_rootfs_sync_sig.lock().await.get(vm_name).cloned()
         {
             if old_len == sig_len && old_mtime == sig_mtime {
-                return Ok((digest, epoch));
+                return Ok(Some((digest, epoch)));
             }
         }
         let (digest, _blocks, epoch) = self.sync_durable_disk_once(vm_name).await?;
@@ -141,7 +133,28 @@ impl FabricDaemon {
             .lock()
             .await
             .insert(vm_name.to_string(), (sig_len, sig_mtime, digest, epoch));
-        Ok((digest, epoch))
+        Ok(Some((digest, epoch)))
+    }
+
+    /// Have the guest of `vm_id_hex` write its cached file data to its disks.
+    #[cfg(unix)]
+    async fn sync_guest_caches(&self, vm_id_hex: &str) -> FabricResult<()> {
+        /// Half of what an offloaded command itself may take.
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        let request = GuestAgentReq::Exec {
+            argv: vec!["/bin/sync".to_string()],
+            cwd: None,
+            env: Vec::new(),
+            stdin: Vec::new(),
+        };
+        let answer = tokio::time::timeout(LIMIT, self.send_guest_agent_rpc(vm_id_hex, &request))
+            .await
+            .map_err(|_| FabricError::Transport("sync in the guest did not finish".into()))??;
+        match answer {
+            GuestAgentResp::ExecResult { exit_code: 0, .. } => Ok(()),
+            other => Err(FabricError::Transport(format!("sync in the guest: {other:?}"))),
+        }
     }
 
     async fn ensure_warm_peer_vm(
@@ -634,7 +647,10 @@ impl FabricDaemon {
                 || old_mem != sizing.memory_bytes
                 || old_cmdline != rec.cmdline
             {
-                let _ = self.flush_and_sync_parent_rootfs(&vid, vm_name).await;
+                // The microVM starts again from the disk of this host, so only its copies on peers are behind.
+                if let Err(e) = self.flush_and_sync_parent_rootfs(&vid, vm_name).await {
+                    eprintln!("fabricd: flush '{vm_name}' before its restart: {e}");
+                }
                 let _ = self.stop_local_vm_internal(&vid, false).await;
                 let new_info = self
                     .vm_boot_interactive(
