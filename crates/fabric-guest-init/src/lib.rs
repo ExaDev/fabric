@@ -13,6 +13,8 @@ pub mod ebpf;
 #[cfg(target_os = "linux")]
 pub mod intercept;
 #[cfg(unix)]
+mod offload_signals;
+#[cfg(unix)]
 mod own_state;
 #[cfg(unix)]
 pub mod pid1;
