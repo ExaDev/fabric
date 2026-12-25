@@ -9,7 +9,7 @@ use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::{
     ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, PeerEntry, PeerFrameEnvelope,
-    PeerFrameOp, RemoteExecOutcome, VmCommand, hex_encode,
+    PeerFrameOp, RemoteExecOutcome, VmCommand,
 };
 use crate::workspace::WorkspaceBundleManifest;
 
@@ -275,14 +275,13 @@ impl FabricDaemon {
             stdin: None,
         };
 
-        let local_id = hex_encode(&self.identity.host_id.0);
-        match target {
-            Some(name) if name != self.identity.node_name && !local_id.starts_with(&name) => {
-                let peer = self.resolve_target_peer(&name).await?;
-                self.run_on(Some(&peer), &request).await
+        let peer = match target {
+            Some(name) if !self.is_this_node(&name).await => {
+                Some(self.resolve_target_peer(&name).await?)
             }
-            _ => self.run_on(None, &request).await,
-        }
+            _ => None,
+        };
+        self.run_on(peer.as_ref(), &request).await
     }
 
     /// Run `binary_bytes` for the guest `vm_id_hex` on a host of `target_arch`.

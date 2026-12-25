@@ -2769,15 +2769,27 @@ impl FabricDaemon {
         Ok(root_bytes)
     }
 
+    /// Whether `target` is the name of this node or the start of its id. A name counts before an id, because the id of any node can start with the name of another.
+    pub(crate) async fn is_this_node(&self, target: &str) -> bool {
+        target == self.identity.node_name
+            || hex_encode(&self.identity.host_id.0).starts_with(target)
+                && !self.peers.lock().await.values().any(|peer| peer.meta.node_name == target)
+    }
+
+    /// The peer whose name is `target` or whose id starts with it, with the same preference as [`Self::is_this_node`]. The name of this node is no peer.
     pub(crate) async fn resolve_target_peer(&self, target: &str) -> FabricResult<PeerEntry> {
         let peers = self.peers.lock().await;
-        for entry in peers.values() {
-            let hex_id = hex_encode(&entry.meta.host_id.0);
-            if entry.meta.node_name == target || hex_id.starts_with(target) {
-                return Ok(entry.clone());
-            }
-        }
-        Err(FabricError::NotFound(format!("unknown peer target '{target}'")))
+        let named = peers.values().find(|peer| peer.meta.node_name == target);
+        let with_id = || {
+            peers.values().find(|peer| {
+                target != self.identity.node_name
+                    && hex_encode(&peer.meta.host_id.0).starts_with(target)
+            })
+        };
+        named
+            .or_else(with_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound(format!("unknown peer target '{target}'")))
     }
 
     /// Run a command on this host itself, as the user of the daemon. Fails with `Unsupported` if it has process state or an id, which only a guest agent applies.
@@ -2882,7 +2894,6 @@ impl FabricDaemon {
         timeout_secs: u64,
         workspace_manifest: Option<WorkspaceBundleManifest>,
     ) -> FabricResult<RemoteExecOutcome> {
-        let local_hex = hex_encode(&self.identity.host_id.0);
         match target_peer {
             None => {
                 self.run_local_sandboxed_exec(
@@ -2892,9 +2903,7 @@ impl FabricDaemon {
                 )
                 .await
             }
-            Some(ref target)
-                if target == &self.identity.node_name || local_hex.starts_with(target) =>
-            {
+            Some(ref target) if self.is_this_node(target).await => {
                 self.run_local_sandboxed_exec(
                     &command,
                     timeout_secs,
@@ -5091,9 +5100,8 @@ impl FabricDaemon {
         memory_bytes: u64,
     ) -> FabricResult<Option<PeerEntry>> {
         let local_meta = self.local_meta();
-        let local_hex = hex_encode(&local_meta.host_id.0);
         if let Some(target) = target_peer {
-            if target == local_meta.node_name || local_hex.starts_with(target) {
+            if self.is_this_node(target).await {
                 return Ok(None);
             }
             return Ok(Some(self.resolve_target_peer(target).await?));
@@ -6123,8 +6131,7 @@ impl FabricDaemon {
     async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
         let src_loc = self.resolve_vm_owner(vm_id_hex).await?;
         let local_name = self.identity.node_name.clone();
-        let local_hex = hex_encode(&self.identity.host_id.0);
-        let dst_peer = if target_peer == local_name || local_hex.starts_with(target_peer) {
+        let dst_peer = if self.is_this_node(target_peer).await {
             None
         } else {
             Some(self.resolve_target_peer(target_peer).await?)
@@ -6748,11 +6755,11 @@ impl FabricDaemon {
                     }
                 };
                 let root_hex = hex_encode(&manifest.root_digest.0);
-                let local_name = self.identity.node_name.clone();
-                let local_hex = hex_encode(&self.identity.host_id.0);
-                let target_is_local = target_peer.as_deref().is_none_or(|t| {
-                    t == local_name || local_hex.starts_with(t) || t == "local" || t == "self"
-                });
+                let names_this_node = match target_peer.as_deref() {
+                    Some(t) => t == "local" || t == "self" || self.is_this_node(t).await,
+                    None => false,
+                };
+                let target_is_local = target_peer.is_none() || names_this_node;
                 let mut total_synced = 0u64;
                 if target_is_local {
                     let siblings: Vec<String> = self
@@ -6775,9 +6782,7 @@ impl FabricDaemon {
                     }
                 }
                 let push_targets: Vec<PeerEntry> = match target_peer.as_deref() {
-                    Some(t) if t == local_name || local_hex.starts_with(t) || t == "local" || t == "self" => {
-                        Vec::new()
-                    }
+                    Some(_) if names_this_node => Vec::new(),
                     Some(t) => match self.resolve_target_peer(t).await {
                         Ok(p) => vec![p],
                         Err(e) => {
@@ -6842,9 +6847,8 @@ impl FabricDaemon {
             }
             GuestFleetReq::GpuDispatch { peer, backend, op } => {
                 let local_meta = self.local_meta();
-                let local_hex = hex_encode(&local_meta.host_id.0);
                 let target_peer_opt: FabricResult<Option<PeerEntry>> = if let Some(ref p) = peer {
-                    if p == &local_meta.node_name || local_hex.starts_with(p) || p == "local" || p == "self" {
+                    if p == "local" || p == "self" || self.is_this_node(p).await {
                         Ok(None)
                     } else {
                         self.resolve_target_peer(p).await.map(Some)
@@ -7049,10 +7053,7 @@ impl FabricDaemon {
                 }
             }
             GuestFleetReq::FleetTcpConnect { peer, vm_id, addr } => {
-                let local_name = self.identity.node_name.clone();
-                let local_hex = hex_encode(&self.identity.host_id.0);
-                let is_local =
-                    peer == local_name || local_hex.starts_with(&peer) || peer == "local" || peer == "self";
+                let is_local = peer == "local" || peer == "self" || self.is_this_node(&peer).await;
                 if is_local {
                     if let Some(vid) = vm_id {
                         let sock = self
@@ -9621,6 +9622,39 @@ pub(crate) mod tests {
         b.enroll_peer(a.identity().host_id).await.unwrap();
         b.join_peer(&a.listen_addr().to_string()).await.unwrap();
         pair
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_is_found_by_its_name_before_the_id_of_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let start_of_own_id = hex_encode(&a.identity.host_id.0[..8]);
+        assert!(a.is_this_node("a").await);
+        assert!(a.is_this_node(&start_of_own_id).await);
+
+        // Entries in the order of their ids, so the one whose id has the start comes first.
+        let known = a.peers.lock().await[&b.identity.host_id].clone();
+        let others = [
+            ([0xaa; 32], "other"),
+            ([0xcc; 32], "x"),
+            ([0xdd; 32], "cc"),
+            ([0xee; 32], start_of_own_id.as_str()),
+        ];
+        for (id, name) in others {
+            let mut peer = known.clone();
+            peer.meta.host_id = HostId(id);
+            peer.meta.node_name = name.into();
+            a.peers.lock().await.insert(peer.meta.host_id, peer);
+        }
+        let id_of = async |target: &str| a.resolve_target_peer(target).await.map(|peer| peer.meta.host_id.0);
+        assert_eq!(id_of("cc").await.unwrap(), [0xdd; 32]);
+        assert_eq!(id_of("cccc").await.unwrap(), [0xcc; 32]);
+        assert_eq!(id_of(&start_of_own_id).await.unwrap(), [0xee; 32]);
+        assert!(!a.is_this_node(&start_of_own_id).await);
+        // The id of `other` starts with the name of this node.
+        assert!(id_of("a").await.is_err());
+        assert_eq!(id_of("aa").await.unwrap(), [0xaa; 32]);
     }
 
     /// What the fleet lists of a running microVM that `owner_node` holds.
