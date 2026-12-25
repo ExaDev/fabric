@@ -38,15 +38,15 @@ pub const FABRIC_RESOLV_CONF_PATH: &str = "/run/fabric/resolv.conf";
 pub const FABRIC_GPU_SYSFS_DIR: &str = "/run/fabric/sys/class/fabric-gpu";
 pub const FABRIC_DNS_SUFFIX: &str = ".fabric.internal";
 
-/// Send one `GuestFleetReq` to host `fabricd` (`AF_VSOCK` CID 2 port `5001`, or unix test override).
-pub fn send_fleet_rpc(req: &GuestFleetReq, unix_override: Option<&str>) -> io::Result<GuestFleetResp> {
+/// Connection to the host `fabricd`, which takes one request.
+trait FleetStream: Read + Write {}
+impl<T: Read + Write> FleetStream for T {}
+
+/// Connect to the host `fabricd` (`AF_VSOCK` CID 2 port `5001`, or unix test override). After an error the host knows of no request.
+fn connect_fleet(unix_override: Option<&str>) -> io::Result<Box<dyn FleetStream>> {
     if let Some(path) = unix_override {
         #[cfg(unix)]
-        {
-            let mut s = std::os::unix::net::UnixStream::connect(path)?;
-            write_frame(&mut s, req)?;
-            return read_frame(&mut s);
-        }
+        return Ok(Box::new(std::os::unix::net::UnixStream::connect(path)?));
         #[cfg(not(unix))]
         {
             let _ = path;
@@ -59,12 +59,11 @@ pub fn send_fleet_rpc(req: &GuestFleetReq, unix_override: Option<&str>) -> io::R
     #[cfg(target_os = "linux")]
     {
         use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
-        let mut s = vsock::VsockStream::connect_with_cid_port(
+        let stream = vsock::VsockStream::connect_with_cid_port(
             vsock::VMADDR_CID_HOST,
             HOST_FLEET_VSOCK_PORT,
         )?;
-        write_frame(&mut s, req)?;
-        read_frame(&mut s)
+        Ok(Box::new(stream))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -73,6 +72,16 @@ pub fn send_fleet_rpc(req: &GuestFleetReq, unix_override: Option<&str>) -> io::R
             "AF_VSOCK requires Linux guest",
         ))
     }
+}
+
+fn ask_fleet(mut fleet: impl FleetStream, req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
+    write_frame(&mut fleet, req)?;
+    read_frame(&mut fleet)
+}
+
+/// Send one `GuestFleetReq` to the host `fabricd`, or to the unix socket `unix_override`.
+pub fn send_fleet_rpc(req: &GuestFleetReq, unix_override: Option<&str>) -> io::Result<GuestFleetResp> {
+    ask_fleet(connect_fleet(unix_override)?, req)
 }
 
 /// Handle `busybox udhcpc -s /init <event>` in pure Rust (zero shell scripts in repo).
@@ -711,7 +720,15 @@ fn run_depth1_offload(args: &[String]) -> i32 {
             exec_id: None,
             process: Some(process),
         };
-        match send_fleet_rpc(&req, unix_override.as_deref()) {
+        let fleet = match connect_fleet(unix_override.as_deref()) {
+            Ok(fleet) => fleet,
+            Err(_) if runs_here => return run_here(prog, prog_args),
+            Err(e) => {
+                eprintln!("stub-exec --depth1 transport error: {e}");
+                return 1;
+            }
+        };
+        match ask_fleet(fleet, &req) {
             Ok(GuestFleetResp::NotStarted { .. }) if runs_here => return run_here(prog, prog_args),
             Ok(GuestFleetResp::NotStarted { .. }) if unrestricted_root => {
                 send_fleet_rpc(&plain, unix_override.as_deref())
