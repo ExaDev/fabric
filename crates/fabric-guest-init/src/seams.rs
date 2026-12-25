@@ -822,15 +822,11 @@ pub fn run_fabric_gpu(args: &[String]) -> i32 {
     run_depth1_offload(&fwd)
 }
 
-/// Format a distributed runtime hostfile (`mpi`, `ray`, `torch`, `dask`) from `PoolNodeInfo`.
+/// Format a distributed runtime hostfile (`mpi`, `ray`, `torch`, `dask`) from `PoolNodeInfo`. Ray and Dask take every word of the file for a host, and the launchers for MPI and Torch read the slots after it.
 pub fn format_pool_hostfile(runtime: &str, nodes: &[fabric_schema::guest_rpc::PoolNodeInfo]) -> String {
     let mut lines = Vec::new();
     match runtime {
-        "ray" | "dask" | "torch" => {
-            for n in nodes {
-                lines.push(format!("{}:{} # vcpus={} arch={} os={}", n.mesh_fqdn, n.vcpus, n.vcpus, n.arch, n.os));
-            }
-        }
+        "ray" | "dask" => lines.extend(nodes.iter().map(|n| n.mesh_fqdn.clone())),
         _ => {
             for n in nodes {
                 lines.push(format!("{} slots={}", n.mesh_fqdn, n.vcpus.max(1)));
@@ -1201,6 +1197,30 @@ mod tests {
         assert!(conflict.is_err());
         assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::AddrInUse);
         drop(strict);
+    }
+
+    #[test]
+    fn a_hostfile_has_the_format_that_its_runtime_reads() {
+        let node = |name: &str, vcpus| fabric_schema::guest_rpc::PoolNodeInfo {
+            node_name: name.into(),
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            vcpus,
+            mem_total_bytes: 0,
+            mem_free_bytes: 0,
+            gpus: Vec::new(),
+            mesh_fqdn: format!("{name}.fabric.internal"),
+        };
+        let nodes = [node("a", 8), node("b", 0)];
+        for runtime in ["ray", "dask"] {
+            let hosts = format_pool_hostfile(runtime, &nodes);
+            assert_eq!(hosts, "a.fabric.internal\nb.fabric.internal\n", "{runtime}");
+        }
+        for runtime in ["mpi", "torch"] {
+            let hosts = format_pool_hostfile(runtime, &nodes);
+            let expected = "a.fabric.internal slots=8\nb.fabric.internal slots=1\n";
+            assert_eq!(hosts, expected, "{runtime}");
+        }
     }
 
     #[test]
