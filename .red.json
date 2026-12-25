@@ -1,0 +1,1 @@
+{"leak": [["crates/fabric-guest-init/src/agent.rs", "        fabric_linux_ffi::descriptors::start_with_standard_streams_only(command);\n", ""]], "above-most": [["crates/fabric-linux-ffi/src/descriptors.rs", "const FIRST: libc::c_uint = 3;", "const FIRST: libc::c_uint = 1000;"]]}
