@@ -169,11 +169,14 @@ async fn phase3_guest_fleet_proxy_exec_tcp_tunnel_workspace_sync_and_gpu_dispatc
         mode: 0o644,
         digest: manifest_digest,
         size_bytes: marker_bytes.len() as u64,
+        owner: None,
     };
     let manifest = WorkspaceBundleManifest {
         workspace_id: Some("ws-phase3".into()),
         root_digest: compute_workspace_root_digest(std::slice::from_ref(&entry)),
         files: vec![entry],
+        dirs: None,
+        owner: None,
     };
     let out = node_a
         .exec_remote_with_workspace(

@@ -52,7 +52,7 @@ use crate::shadow_live::{
     MAX_SHADOW_RTT_US, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
-use crate::workspace::WorkspaceBundleManifest;
+use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
 const CORE_VMM_SHADOW_T_MAX_MS: u64 = 800;
@@ -1154,10 +1154,7 @@ impl FabricDaemon {
         let restore_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         let fleet_shutdown = Arc::new(Notify::new());
-        let last_synced_ws_root = Arc::new(AsyncMutex::new(None));
-        let last_local_ws_hash = Arc::new(AsyncMutex::new(
-            compute_local_ws_hash(&st.workspace_dir).ok(),
-        ));
+        let last_local_ws_hash = compute_local_ws_hash(&st.workspace_dir, owner_store(false)).ok();
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
         let state_label = if st.unmodified {
             "Running (CoreVMM-Level0)".to_string()
@@ -1215,8 +1212,8 @@ impl FabricDaemon {
                     workspace_dir: Some(st.workspace_dir.clone()),
                     ephemeral_rootfs: None,
                     interactive: !st.unmodified,
-                    last_synced_ws_root: Arc::clone(&last_synced_ws_root),
-                    last_local_ws_hash: Arc::clone(&last_local_ws_hash),
+                    last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
+                    last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
                 },
             );
         }
@@ -1229,16 +1226,7 @@ impl FabricDaemon {
             );
         }
         if !st.unmodified {
-            if let Some(ref ws_id) = st.workspace_id {
-                self.spawn_workspace_auto_sync_watcher(
-                    st.dst_vm_id_hex.clone(),
-                    st.workspace_dir,
-                    ws_id.clone(),
-                    last_synced_ws_root,
-                    last_local_ws_hash,
-                    Arc::clone(&fleet_shutdown),
-                );
-            }
+            self.watch_workspace(&st.dst_vm_id_hex).await;
         }
         self.publish_vip_and_lease(
             &st.vm_name,
@@ -1502,7 +1490,7 @@ impl FabricDaemon {
         write_atomic_local(&st.snap_dir.join("core-vmm-state.cbor"), &req.state_cbor)?;
         if !st.unmodified {
             if let Some(ref ws) = req.workspace_manifest {
-                let _ = self.hydrate_workspace_dir(&st.workspace_dir, ws).await;
+                let _ = self.hydrate_workspace_dir(&st.workspace_dir, owner_store(false), ws).await;
             }
         }
         let vm_name = st.vm_name.clone();
@@ -1933,7 +1921,7 @@ impl FabricDaemon {
         }
         if !unmodified {
             if let Some(ref ws) = req.workspace_manifest {
-                let _ = self.hydrate_workspace_dir(&ws_dir, ws).await;
+                let _ = self.hydrate_workspace_dir(&ws_dir, owner_store(false), ws).await;
             }
         }
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
