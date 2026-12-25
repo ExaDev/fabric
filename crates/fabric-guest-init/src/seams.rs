@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::net::TcpStream;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
@@ -27,6 +28,7 @@ use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
 use fabric_schema::guest_rpc::GuestLoopbackRoute;
 
 use crate::agent::{read_frame, write_frame};
+use crate::offload_signals::{SentSignals, ask_with_signals, end_like, new_exec_id};
 use crate::own_state::own_process_attributes;
 
 pub const FABRIC_RUN_DIR: &str = "/run/fabric";
@@ -39,11 +41,11 @@ pub const FABRIC_GPU_SYSFS_DIR: &str = "/run/fabric/sys/class/fabric-gpu";
 pub const FABRIC_DNS_SUFFIX: &str = ".fabric.internal";
 
 /// Connection to the host `fabricd`, which takes one request.
-trait FleetStream: Read + Write {}
-impl<T: Read + Write> FleetStream for T {}
+pub(crate) trait FleetStream: Read + Write + AsFd {}
+impl<T: Read + Write + AsFd> FleetStream for T {}
 
 /// Connect to the host `fabricd` (`AF_VSOCK` CID 2 port `5001`, or unix test override). After an error the host knows of no request.
-fn connect_fleet(unix_override: Option<&str>) -> io::Result<Box<dyn FleetStream>> {
+pub(crate) fn connect_fleet(unix_override: Option<&str>) -> io::Result<Box<dyn FleetStream>> {
     if let Some(path) = unix_override {
         #[cfg(unix)]
         return Ok(Box::new(std::os::unix::net::UnixStream::connect(path)?));
@@ -74,7 +76,7 @@ fn connect_fleet(unix_override: Option<&str>) -> io::Result<Box<dyn FleetStream>
     }
 }
 
-fn ask_fleet(mut fleet: impl FleetStream, req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
+pub(crate) fn ask_fleet(mut fleet: impl FleetStream, req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
     write_frame(&mut fleet, req)?;
     read_frame(&mut fleet)
 }
@@ -516,6 +518,20 @@ const fn is_unrestricted_root(process: &ProcessAttributes) -> bool {
     process.uid == 0 && process.dropped_caps.bounding == 0
 }
 
+/// The answer to a request that names no command, which therefore got no signals.
+fn without_signals(answer: GuestFleetResp) -> (GuestFleetResp, SentSignals) {
+    (answer, SentSignals::default())
+}
+
+/// Print the output of a command that ran elsewhere and end the way it did.
+fn end_with(stdout: &[u8], stderr: &[u8], exit_code: i32, sent: SentSignals) -> i32 {
+    let _ = io::stdout().write_all(stdout);
+    let _ = io::stdout().flush();
+    let _ = io::stderr().write_all(stderr);
+    let _ = io::stderr().flush();
+    end_like(exit_code, sent)
+}
+
 /// Multi-call `/run/fabric/stub-exec` entrypoint handling:
 /// 1. Foreign-ISA `binfmt_misc` invocation (`stub-exec <bin_path> <orig_argv0> [args...]`)
 /// 2. Depth-1 / native-GPU offload (`stub-exec [--gpu-native <backend>] --depth1 [--arch ARCH] [--peer PEER] -- <cmd> ...`)
@@ -574,6 +590,13 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
             return 126;
         }
     };
+    let exec_id = match new_exec_id() {
+        Ok(exec_id) => exec_id,
+        Err(e) => {
+            eprintln!("stub-exec: name the command: {e}");
+            return 126;
+        }
+    };
     let unrestricted_root = is_unrestricted_root(&process);
     let req = GuestFleetReq::FleetExecBinaryProcess {
         target_arch: target_arch.to_string(),
@@ -583,12 +606,13 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
         cwd: cwd.clone(),
         stdin: stdin_bytes.clone(),
         sync_workspace: true,
-        exec_id: None,
+        exec_id: Some(exec_id),
         process: Some(process),
     };
-    let mut answer = send_fleet_rpc(&req, unix_override.as_deref());
+    let connect = || connect_fleet(unix_override.as_deref());
+    let mut answer = connect().and_then(|fleet| ask_with_signals(fleet, &req, exec_id, connect));
     // This guest cannot run the binary itself, so the only other place is a host without a microVM for it.
-    if unrestricted_root && matches!(answer, Ok(GuestFleetResp::NotStarted { .. })) {
+    if unrestricted_root && matches!(answer, Ok((GuestFleetResp::NotStarted { .. }, _))) {
         let req = GuestFleetReq::FleetExecBinary {
             target_arch: target_arch.to_string(),
             binary_bytes,
@@ -598,26 +622,17 @@ pub fn run_stub_exec(args: &[String]) -> i32 {
             stdin: stdin_bytes,
             sync_workspace: true,
         };
-        answer = send_fleet_rpc(&req, unix_override.as_deref());
+        answer = send_fleet_rpc(&req, unix_override.as_deref()).map(without_signals);
     }
     match answer {
-        Ok(GuestFleetResp::ExecResult {
-            exit_code,
-            stdout,
-            stderr,
-            ..
-        }) => {
-            let _ = io::stdout().write_all(&stdout);
-            let _ = io::stdout().flush();
-            let _ = io::stderr().write_all(&stderr);
-            let _ = io::stderr().flush();
-            exit_code
+        Ok((GuestFleetResp::ExecResult { exit_code, stdout, stderr, .. }, sent)) => {
+            end_with(&stdout, &stderr, exit_code, sent)
         }
-        Ok(GuestFleetResp::Error { message } | GuestFleetResp::NotStarted { message }) => {
+        Ok((GuestFleetResp::Error { message } | GuestFleetResp::NotStarted { message }, _)) => {
             eprintln!("stub-exec error: {message}");
             126
         }
-        Ok(other) => {
+        Ok((other, _)) => {
             eprintln!("stub-exec unexpected response: {other:?}");
             126
         }
@@ -702,12 +717,19 @@ fn run_depth1_offload(args: &[String]) -> i32 {
     };
     // A native GPU command runs on the host itself, which has none of the users of this guest.
     let answer = if require_gpu.is_some() {
-        send_fleet_rpc(&plain, unix_override.as_deref())
+        send_fleet_rpc(&plain, unix_override.as_deref()).map(without_signals)
     } else {
         let process = match own_process_attributes() {
             Ok(process) => process,
             Err(e) => {
                 eprintln!("stub-exec --depth1: read own process state: {e}");
+                return 1;
+            }
+        };
+        let exec_id = match new_exec_id() {
+            Ok(exec_id) => exec_id,
+            Err(e) => {
+                eprintln!("stub-exec --depth1: name the command: {e}");
                 return 1;
             }
         };
@@ -717,10 +739,11 @@ fn run_depth1_offload(args: &[String]) -> i32 {
             arch,
             argv: cmd_argv.clone(),
             sync_workspace: true,
-            exec_id: None,
+            exec_id: Some(exec_id),
             process: Some(process),
         };
-        let fleet = match connect_fleet(unix_override.as_deref()) {
+        let connect = || connect_fleet(unix_override.as_deref());
+        let fleet = match connect() {
             Ok(fleet) => fleet,
             Err(_) if runs_here => return run_here(prog, prog_args),
             Err(e) => {
@@ -728,32 +751,25 @@ fn run_depth1_offload(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        match ask_fleet(fleet, &req) {
-            Ok(GuestFleetResp::NotStarted { .. }) if runs_here => return run_here(prog, prog_args),
-            Ok(GuestFleetResp::NotStarted { .. }) if unrestricted_root => {
-                send_fleet_rpc(&plain, unix_override.as_deref())
+        match ask_with_signals(fleet, &req, exec_id, connect) {
+            Ok((GuestFleetResp::NotStarted { .. }, _)) if runs_here => {
+                return run_here(prog, prog_args);
+            }
+            Ok((GuestFleetResp::NotStarted { .. }, _)) if unrestricted_root => {
+                send_fleet_rpc(&plain, unix_override.as_deref()).map(without_signals)
             }
             answer => answer,
         }
     };
     match answer {
-        Ok(GuestFleetResp::ExecResult {
-            exit_code,
-            stdout,
-            stderr,
-            ..
-        }) => {
-            let _ = io::stdout().write_all(&stdout);
-            let _ = io::stdout().flush();
-            let _ = io::stderr().write_all(&stderr);
-            let _ = io::stderr().flush();
-            exit_code
+        Ok((GuestFleetResp::ExecResult { exit_code, stdout, stderr, .. }, sent)) => {
+            end_with(&stdout, &stderr, exit_code, sent)
         }
-        Ok(GuestFleetResp::Error { message } | GuestFleetResp::NotStarted { message }) => {
+        Ok((GuestFleetResp::Error { message } | GuestFleetResp::NotStarted { message }, _)) => {
             eprintln!("stub-exec --depth1 error: {message}");
             1
         }
-        Ok(other) => {
+        Ok((other, _)) => {
             eprintln!("stub-exec --depth1 unexpected response: {other:?}");
             1
         }

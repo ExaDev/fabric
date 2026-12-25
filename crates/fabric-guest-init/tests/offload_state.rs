@@ -10,14 +10,16 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use common::copy_program;
 use fabric_guest_init::agent::{read_frame, write_frame};
 use fabric_schema::exec::ProcessAttributes;
-use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
+use fabric_schema::guest_rpc::{GuestExecId, GuestFleetReq, GuestFleetResp};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 use tempfile::TempDir;
 
 /// The program a guest puts in the place of commands that run elsewhere, and a fleet that gives every request the same answer. Every user can reach both.
@@ -27,7 +29,7 @@ struct Fleet {
 }
 
 impl Fleet {
-    fn answering(answer: impl Fn(&GuestFleetReq) -> GuestFleetResp + Send + 'static) -> Self {
+    fn answering(answer: impl Fn(&GuestFleetReq) -> GuestFleetResp + Send + Sync + 'static) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let open = |path: &Path| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -38,13 +40,16 @@ impl Fleet {
         open(&dir.path().join("stub"));
         open(&dir.path().join("fleet.sock"));
         let (seen, requests) = mpsc::channel();
+        let answer = Arc::new(answer);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let request = read_frame(&mut stream).unwrap();
-                let answer = answer(&request);
-                seen.send(request).unwrap();
-                write_frame(&mut stream, &answer).unwrap();
+                let (seen, answer) = (seen.clone(), Arc::clone(&answer));
+                std::thread::spawn(move || {
+                    let request: GuestFleetReq = read_frame(&mut stream).unwrap();
+                    seen.send(request.clone()).unwrap();
+                    write_frame(&mut stream, &answer(&request)).unwrap();
+                });
             }
         });
         Self { dir, requests }
@@ -66,6 +71,19 @@ impl Fleet {
             .env_remove("FABRIC_REMEXEC_DEPTH")
             .stdin(Stdio::null())
             .output()
+            .unwrap()
+    }
+
+    /// Start `launcher` with the stub and `args`, as a job of its own.
+    fn start(&self, launcher: &mut Command, args: &[&str]) -> Child {
+        launcher
+            .arg(self.stub())
+            .arg("__stub-exec")
+            .args(args)
+            .env("FABRIC_STUB_EXEC_UNIX", self.dir.path().join("fleet.sock"))
+            .env_remove("FABRIC_REMEXEC_DEPTH")
+            .stdout(Stdio::piped())
+            .spawn()
             .unwrap()
     }
 
@@ -132,10 +150,10 @@ fn a_command_is_asked_for_with_the_state_it_was_started_with() {
 #[test]
 fn a_command_that_nobody_can_start_runs_here_if_it_may() {
     let fleet = Fleet::answering(|_| not_started());
-    let script = "umask; echo depth $FABRIC_REMEXEC_DEPTH; exit 4";
+    let script = "umask; echo depth $FABRIC_REMEXEC_DEPTH; grep SigBlk /proc/self/status; exit 4";
     let launcher = ["sh", "-c", r#"umask 031; exec "$@""#, "sh"];
     let output = fleet.run(&launcher, &["--depth1", "--", "sh", "-c", script]);
-    assert_eq!((output.status.code(), stdout(&output)), (Some(4), "0031\ndepth 1\n"));
+    assert_eq!((output.status.code(), stdout(&output)), (Some(4), "0031\ndepth 1\nSigBlk:\t0000000000000000\n"));
     assert_eq!(fleet.requests().len(), 1);
 }
 
@@ -148,6 +166,144 @@ fn a_command_that_may_have_run_does_not_run_again() {
         assert_eq!(stdout(&output), "", "{args:?}");
         assert_eq!(fleet.requests().len(), 1, "{args:?}");
     }
+}
+
+/// A fleet whose command returns `exit_code` once it has got `signals` signals. It does not run yet at the first attempt to signal it.
+fn running_until(signals: usize, exit_code: i32) -> Fleet {
+    let attempts = (Mutex::new(0), Condvar::new());
+    Fleet::answering(move |request| {
+        let (attempts, changed) = &attempts;
+        let mut attempts = attempts.lock().unwrap();
+        if matches!(request, GuestFleetReq::FleetSignal { .. }) {
+            *attempts += 1;
+            changed.notify_all();
+            return match *attempts {
+                1 => GuestFleetResp::Error { message: "not yet".into() },
+                _ => GuestFleetResp::Ack,
+            };
+        }
+        let running = |attempts: &mut usize| signals > 0 && *attempts <= signals;
+        drop(changed.wait_while(attempts, running).unwrap());
+        GuestFleetResp::ExecResult {
+            executed_on_node: "peer".into(),
+            exit_code,
+            stdout: b"elsewhere\n".to_vec(),
+            stderr: Vec::new(),
+        }
+    })
+}
+
+/// The id and process state that `request` starts a command with.
+fn started(request: &GuestFleetReq) -> (GuestExecId, &ProcessAttributes) {
+    match request {
+        GuestFleetReq::FleetExecProcess { exec_id: Some(id), .. }
+        | GuestFleetReq::FleetExecBinaryProcess { exec_id: Some(id), .. } => (*id, process_of(request)),
+        other => panic!("no id in {other:?}"),
+    }
+}
+
+fn signal(child: &Child, signal: Signal) {
+    kill_process(Pid::from_child(child), signal).unwrap();
+}
+
+/// Starts the stub in a process group of its own, without input.
+fn as_job() -> Command {
+    let mut command = Command::new("env");
+    command.process_group(0).stdin(Stdio::null());
+    command
+}
+
+#[test]
+fn a_command_elsewhere_gets_the_signals_of_the_stub() {
+    for args in EVERY_WAY {
+        let fleet = running_until(1, 3);
+        let stub = fleet.start(&mut as_job(), args);
+        let start = fleet.requests.recv().unwrap();
+        let (id, process) = started(&start);
+        assert_eq!(process.signals.blocked, 0, "{args:?}");
+        signal(&stub, Signal::USR1);
+        let output = stub.wait_with_output().unwrap();
+        assert_eq!((output.status.code(), stdout(&output)), (Some(3), "elsewhere\n"), "{args:?}");
+        let sent = GuestFleetReq::FleetSignal { exec_id: id, signal: 10, all: false };
+        assert_eq!(fleet.requests(), [sent.clone(), sent], "{args:?}");
+    }
+}
+
+#[test]
+fn the_stub_ends_by_the_signal_that_ended_its_command() {
+    for args in EVERY_WAY {
+        let fleet = running_until(1, 128 + 15);
+        let stub = fleet.start(&mut as_job(), args);
+        fleet.requests.recv().unwrap();
+        signal(&stub, Signal::TERM);
+        let output = stub.wait_with_output().unwrap();
+        assert_eq!((output.status.signal(), stdout(&output)), (Some(15), "elsewhere\n"), "{args:?}");
+
+        // Without a signal it is an exit code like any other.
+        let fleet = running_until(0, 128 + 15);
+        let output = fleet.start(&mut as_job(), args).wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(128 + 15), "{args:?}");
+    }
+}
+
+#[test]
+fn a_signal_to_a_command_that_nobody_starts_acts_here() {
+    let (signalled, wait) = mpsc::channel();
+    let (signalled, wait) = (Mutex::new(signalled), Mutex::new(wait));
+    let fleet = Fleet::answering(move |request| {
+        if matches!(request, GuestFleetReq::FleetSignal { .. }) {
+            signalled.lock().unwrap().send(()).unwrap();
+            return GuestFleetResp::Error { message: "no such command".into() };
+        }
+        wait.lock().unwrap().recv().unwrap();
+        not_started()
+    });
+    let stub = fleet.start(&mut as_job(), &["--depth1", "--", "echo", "ran"]);
+    fleet.requests.recv().unwrap();
+    signal(&stub, Signal::TERM);
+    let output = stub.wait_with_output().unwrap();
+    assert_eq!((output.status.signal(), stdout(&output)), (Some(15), ""));
+}
+
+#[test]
+fn the_stub_stops_and_continues_with_its_command() {
+    let fleet = running_until(2, 3);
+    let stub = fleet.start(&mut as_job(), &["--depth1", "--", "id"]);
+    fleet.requests.recv().unwrap();
+    signal(&stub, Signal::TSTP);
+    let (_, status) = waitpid(Some(Pid::from_child(&stub)), WaitOptions::UNTRACED).unwrap().unwrap();
+    assert!(status.stopped(), "{status:?}");
+    signal(&stub, Signal::CONT);
+    assert_eq!(stub.wait_with_output().unwrap().status.code(), Some(3));
+    let signals = fleet.requests().into_iter().map(|request| match request {
+        GuestFleetReq::FleetSignal { signal, .. } => signal,
+        other => panic!("{other:?}"),
+    });
+    // The first attempt fails, and the next one is made once the stub continues.
+    assert_eq!(signals.collect::<Vec<_>>(), [20, 20, 18]);
+}
+
+/// A key of the terminal is meant for everything in the foreground.
+#[test]
+fn a_key_of_the_terminal_signals_the_whole_group_of_the_command() {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+    let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&terminal).unwrap();
+    unlockpt(&terminal).unwrap();
+    let name = ptsname(&terminal, Vec::new()).unwrap();
+    let input = rustix::fs::open(name, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap();
+
+    let fleet = running_until(1, 3);
+    let mut launcher = Command::new("setsid");
+    launcher.arg("--ctty").stdin(input);
+    let stub = fleet.start(&mut launcher, &["--depth1", "--", "id"]);
+    let start = fleet.requests.recv().unwrap();
+    std::fs::File::from(terminal.try_clone().unwrap()).write_all(b"\x03").unwrap();
+    assert_eq!(stub.wait_with_output().unwrap().status.code(), Some(3));
+    let sent = GuestFleetReq::FleetSignal { exec_id: started(&start).0, signal: 2, all: true };
+    assert_eq!(fleet.requests(), [sent.clone(), sent]);
 }
 
 /// Runs the stub as a user, with groups of its own.
