@@ -423,7 +423,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             if cfg!(target_arch = "x86_64") {
                 assert_eq!(out_s, "hello-mesh-tcp");
             } else {
-                // Existing /tmp/phase1-arm64/initrd.cpio is rebuilt on spark in Phase 4.
+                // Existing /tmp/phase1-arm64/initrd.cpio is rebuilt on an arm64 host in Phase 4.
                 assert!(
                     out_s.starts_with("hello-mesh-tcp"),
                     "unexpected dial stdout: {out_s:?}"

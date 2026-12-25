@@ -845,7 +845,7 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
         arch: "aarch64".into(),
         cpu_abi_profile: "linux-arm64".into(),
         region: "lon".into(),
-        fault_domain: sample_fault_domain("lon", "spark-cuda"),
+        fault_domain: sample_fault_domain("lon", "node-a-cuda"),
         cpu_total_millis: 20_000,
         cpu_free_millis: 18_000,
         mem_total_bytes: 120 << 30,
