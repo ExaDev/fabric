@@ -6,6 +6,7 @@
 pub mod cloud_hypervisor;
 pub mod confidential;
 pub mod core_vmm;
+pub mod guest_owner;
 pub mod initramfs;
 pub mod macos_runtimes;
 pub mod remote_runner;

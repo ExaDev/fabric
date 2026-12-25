@@ -806,6 +806,7 @@ dependencies = [
  "fabric-schema",
  "fabric-traits",
  "minicbor",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

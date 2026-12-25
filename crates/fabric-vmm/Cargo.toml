@@ -25,6 +25,7 @@ vm-fdt.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 vm-memory.workspace = true
 
 [[bin]]
