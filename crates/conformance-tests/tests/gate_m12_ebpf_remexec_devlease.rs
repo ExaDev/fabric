@@ -613,6 +613,13 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             },
             BypassReason::UnlinkedExecutable,
         ),
+        (
+            BprmExecContext {
+                inherits_descriptor: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::InheritedDescriptor,
+        ),
     ];
     for (ctx, expected_reason) in bypass_cases {
         let out = disp
