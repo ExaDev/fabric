@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -974,6 +975,20 @@ fn the_command_has_the_environment_asked_for() {
             .to_vec();
         let (code, output) = run.start(start).unwrap();
         assert_eq!((code, output.as_str()), (0, "here /elsewhere /usr/bin:/bin\n"), "{start:?}");
+    }
+}
+
+/// The exec hook of the guest kernel runs a command here if it inherits a descriptor above standard error, so one that leaks into a session keeps everything in that session here.
+#[test]
+fn a_command_inherits_no_descriptor_of_the_agent() {
+    // `dup` leaves out close-on-exec, and this process is the agent.
+    let leaked = rustix::io::dup(std::io::stderr()).unwrap();
+    assert!(!rustix::io::fcntl_getfd(&leaked).unwrap().contains(rustix::io::FdFlags::CLOEXEC));
+    // `test` and `[` are part of the shell, which opens nothing for them.
+    let script = format!("[ -e /proc/$$/fd/2 ] && [ ! -e /proc/$$/fd/{} ]", leaked.as_raw_fd());
+    for start in EVERY_START {
+        let ran = Run::new(&["/bin/sh", "-c", &script]).start(start);
+        assert_eq!(ran, Ok((0, String::new())), "{start:?}");
     }
 }
 
