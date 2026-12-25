@@ -116,6 +116,7 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
             mode,
             digest: dig,
             size_bytes: data.len() as u64,
+            owner: None,
         });
     }
     let root = compute_workspace_root_digest(&entries);
@@ -123,6 +124,8 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
         workspace_id: Some("ws-1".into()),
         root_digest: root,
         files: entries,
+        dirs: None,
+        owner: None,
     };
     let enc = minicbor::to_vec(&manifest).unwrap();
     let dec: WorkspaceBundleManifest = minicbor::decode(&enc).unwrap();
