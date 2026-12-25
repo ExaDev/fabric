@@ -439,6 +439,9 @@ enum VmSubCmd {
         /// Optional pure-Rust libcuda.so.1 shim embedded at lib/fabric/libcuda.so.1.
         #[arg(long)]
         cuda_shim: Option<PathBuf>,
+        /// The static `fabric-stub-exec` of remexec, embedded at lib/fabric/fabric-stub-exec. A guest kernel with the exec hook starts it for a command that may run elsewhere.
+        #[arg(long)]
+        exec_stub: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -1996,12 +1999,16 @@ async fn dispatch_daemon_or_probe(
                 busybox,
                 modules_dir,
                 cuda_shim,
+                exec_stub,
                 out,
             } => {
-                let extras: Vec<(&str, &Path, u32)> = cuda_shim
-                    .as_deref()
-                    .map(|p| vec![("lib/fabric/libcuda.so.1", p, 0o755)])
-                    .unwrap_or_default();
+                let extras: Vec<(&str, &Path, u32)> = [
+                    ("lib/fabric/libcuda.so.1", cuda_shim.as_deref()),
+                    ("lib/fabric/fabric-stub-exec", exec_stub.as_deref()),
+                ]
+                .into_iter()
+                .filter_map(|(dest, src)| Some((dest, src?, 0o755)))
+                .collect();
                 let bytes = build_guest_initrd_cpio_with_extras(
                     &init_bin,
                     &busybox,

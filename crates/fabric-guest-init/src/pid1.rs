@@ -565,6 +565,12 @@ fn stage_in_ram_fabric_seams() {
         let _ = fs::set_permissions(&preload_dst, fs::Permissions::from_mode(0o755));
     }
 
+    let handoff_src = Path::new("/lib/fabric/fabric-stub-exec");
+    let handoff_dst = Path::new(crate::intercept::HANDOFF_STUB_PATH);
+    if handoff_src.is_file() && fs::copy(handoff_src, handoff_dst).is_ok() {
+        let _ = fs::set_permissions(handoff_dst, fs::Permissions::from_mode(0o755));
+    }
+
     let ebpf_src = Path::new("/lib/fabric/sockbridge-ebpf.o");
     let ebpf_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("sockbridge-ebpf.o");
     if ebpf_src.is_file() {
@@ -671,6 +677,11 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
                 }
                 let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
                 configure_workload_cgroup_memory_headroom();
+            }
+            match crate::intercept::register_programs() {
+                Ok(true) => println!("FABRIC_GUEST_EXEC_HOOK ready"),
+                Ok(false) => {}
+                Err(e) => eprintln!("exec hook: {e}"),
             }
             crate::seams::register_foreign_binfmt_misc();
             crate::seams::spawn_guest_dns_proxy();

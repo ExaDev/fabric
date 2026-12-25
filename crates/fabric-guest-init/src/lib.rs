@@ -10,6 +10,8 @@ mod commands;
 pub mod devtrap;
 #[cfg(unix)]
 pub mod ebpf;
+#[cfg(target_os = "linux")]
+pub mod intercept;
 #[cfg(unix)]
 mod own_state;
 #[cfg(unix)]

@@ -478,6 +478,10 @@ pub fn run_pty_exec_helper(args: &[String]) -> i32 {
         eprintln!("__pty-exec {prog}: {e}");
         return 127;
     }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = crate::intercept::join_session() {
+        eprintln!("__pty-exec exec hook: {e}");
+    }
     let err = command.exec();
     eprintln!("__pty-exec exec {prog}: {err}");
     127
