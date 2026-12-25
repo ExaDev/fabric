@@ -37,6 +37,8 @@ use crate::failover::ClusterVmLease;
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
 use crate::multipath::{MultipathRouter, UnderlayAddr, derive_vm_vip, discover_local_underlays};
 use crate::offload::OffloadTarget;
+#[cfg(unix)]
+use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::workspace::{
@@ -538,6 +540,12 @@ pub enum DaemonControlReq {
         argv: Vec<String>,
         #[n(2)]
         timeout_secs: u64,
+        /// User, limits and signal state of the command. A node that cannot apply them does not start it, and reports why as its error output.
+        #[n(3)]
+        process: Option<ProcessAttributes>,
+        /// microVM whose root filesystem the command gets on each node, which `process` needs.
+        #[n(4)]
+        vm_id_hex: Option<String>,
     },
     /// Resize a running `core.vmm` VM's RAM (`virtio-mem`) and online vCPUs live (`M22-3`).
     #[n(35)]
@@ -1076,7 +1084,7 @@ pub(crate) enum PeerFrameOp {
     /// `ExecBinaryRemote` for a command with an id or process state.
     #[n(61)]
     ExecBinaryProcessRemote = 61,
-    /// Answer to the two requests above when the peer cannot apply the process state: the reason, and the command has not started.
+    /// Answer to `ExecRunProcess`, `ExecRunProcessInput` and `ExecBinaryProcessRemote` when the peer cannot apply the process state: the reason, and the command has not started.
     #[n(62)]
     ExecNotStarted = 62,
     /// `VmExecRemote` for a command with a root of its own.
@@ -1097,6 +1105,9 @@ pub(crate) enum PeerFrameOp {
     /// `VmShellRootRemote` for a command in the PID namespace of another.
     #[n(68)]
     VmShellJoinPidNamespaceRemote = 68,
+    /// `ExecRunProcess` for a command with standard input.
+    #[n(69)]
+    ExecRunProcessInput = 69,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1420,9 +1431,23 @@ pub(crate) struct ExecRunPayload {
     pub(crate) exec_id: Option<GuestExecId>,
     #[n(11)]
     pub(crate) process: Option<ProcessAttributes>,
+    /// Standard input, only for a command that is sent as `ExecRunProcessInput`.
+    #[cbor(n(12), with = "minicbor::bytes")]
+    pub(crate) stdin: Option<Vec<u8>>,
 }
 
 impl ExecRunPayload {
+    /// The request that a peer has to know to run this command as asked.
+    pub(crate) const fn op(&self) -> PeerFrameOp {
+        if self.stdin.is_some() {
+            PeerFrameOp::ExecRunProcessInput
+        } else if self.needs_process_support() {
+            PeerFrameOp::ExecRunProcess
+        } else {
+            PeerFrameOp::ExecRun
+        }
+    }
+
     /// As [`VmCommand::needs_process_support`].
     pub(crate) const fn needs_process_support(&self) -> bool {
         self.exec_id.is_some() || self.process.is_some()
@@ -1838,6 +1863,17 @@ impl FabricDaemon {
         advertise_addr: Option<String>,
         extra_authorized_peers: Vec<HostId>,
     ) -> FabricResult<Self> {
+        let host_caps = LocalHostCapabilities::probe();
+        Self::start_on_host(config, advertise_addr, extra_authorized_peers, host_caps).await
+    }
+
+    /// Start `FabricDaemon` on a host that has `host_caps`.
+    pub(crate) async fn start_on_host(
+        config: DaemonConfig,
+        advertise_addr: Option<String>,
+        extra_authorized_peers: Vec<HostId>,
+        host_caps: LocalHostCapabilities,
+    ) -> FabricResult<Self> {
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
@@ -1935,7 +1971,7 @@ impl FabricDaemon {
         let daemon = Self {
             config: config.clone(),
             identity,
-            host_caps: Arc::new(LocalHostCapabilities::probe()),
+            host_caps: Arc::new(host_caps),
             cas,
             disk_store,
             multipath: Arc::new(AsyncMutex::new(MultipathRouter::default())),
@@ -2880,6 +2916,7 @@ impl FabricDaemon {
                     gpu_native: None,
                     exec_id: None,
                     process: None,
+                    stdin: None,
                 })
                 .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
                 let resp = self
@@ -2921,7 +2958,7 @@ impl FabricDaemon {
         self.call_peer_addr_raw(addr, op, payload, None).await
     }
 
-    async fn serve_peer_stream(&self, mut stream: TcpStream) -> FabricResult<()> {
+    pub(crate) async fn serve_peer_stream(&self, mut stream: TcpStream) -> FabricResult<()> {
         loop {
             let raw = match tokio::time::timeout(
                 Duration::from_secs(15),
@@ -3045,7 +3082,9 @@ impl FabricDaemon {
                 let data = self.cas.get_chunk(digest)?;
                 Ok((PeerFrameOp::CasGetChunk, data))
             }
-            op @ (PeerFrameOp::ExecRun | PeerFrameOp::ExecRunProcess) => {
+            op @ (PeerFrameOp::ExecRun
+            | PeerFrameOp::ExecRunProcess
+            | PeerFrameOp::ExecRunProcessInput) => {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
                 let outcome = if req.gpu_native.is_some() {
@@ -3823,9 +3862,15 @@ impl FabricDaemon {
                 nodes,
                 argv,
                 timeout_secs,
+                process,
+                vm_id_hex,
             } => {
-                match self.exec_pool(nodes, argv, false, timeout_secs.max(1), None).await {
-                    Ok(results) => DaemonControlResp::PoolExecResult(results),
+                let command = VmCommand { argv, process, ..Default::default() };
+                match self
+                    .exec_pool(nodes, command, false, timeout_secs.max(1), vm_id_hex.as_deref())
+                    .await
+                {
+                    Ok(outcome) => DaemonControlResp::PoolExecResult(outcome.into_results()),
                     Err(e) => DaemonControlResp::Error {
                         message: e.to_string(),
                     },
@@ -7236,12 +7281,31 @@ impl FabricDaemon {
                 argv,
                 sync_workspace,
             } => {
-                let resp = match self.exec_pool(nodes, argv, sync_workspace, 120, vm_id_hex).await {
-                    Ok(results) => GuestFleetResp::PoolExecResult { results },
+                let command = VmCommand { argv, ..Default::default() };
+                let resp = match self.exec_pool(nodes, command, sync_workspace, 120, vm_id_hex).await {
+                    Ok(outcome) => GuestFleetResp::PoolExecResult { results: outcome.into_results() },
                     Err(e) => GuestFleetResp::Error {
                         message: e.to_string(),
                     },
                 };
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::PoolExecProcess { nodes, argv, sync_workspace, process } => {
+                let command = VmCommand { argv, process: Some(process), ..Default::default() };
+                let resp = match self.exec_pool(nodes, command, sync_workspace, 120, vm_id_hex).await {
+                    Ok(PoolOutcome { results, not_started }) => {
+                        GuestFleetResp::PoolExecProcessResult { results, not_started }
+                    }
+                    Err(e) => crate::offload::refusal(e, true),
+                };
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::PipeExecProcess { stages, peer_a, peer_b, process } => {
+                let resp = self.serve_pipe(vm_id_hex, stages, [peer_a, peer_b], &process).await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
@@ -8682,6 +8746,7 @@ pub(crate) mod tests {
                     gpu_native: None,
                     exec_id: None,
                     process: None,
+                    stdin: None,
                 })
                 .unwrap(),
             ),
@@ -8713,6 +8778,7 @@ pub(crate) mod tests {
                     gpu_native: None,
                     exec_id: None,
                     process: Some(ProcessAttributes::default()),
+                    stdin: None,
                 })
                 .unwrap(),
             ),
@@ -9038,6 +9104,7 @@ pub(crate) mod tests {
                     gpu_native: None,
                     exec_id: None,
                     process: None,
+                    stdin: None,
                 })
                 .unwrap(),
             ),
@@ -9528,16 +9595,27 @@ pub(crate) mod tests {
     /// The daemons `a` and `b`, enrolled with each other, whose state and control sockets are in `dir`.
     #[cfg(unix)]
     pub(crate) async fn enrolled_pair(dir: &Path) -> [FabricDaemon; 2] {
-        let start = |name: &str| {
-            FabricDaemon::start(DaemonConfig {
+        enrolled_pair_on(dir, [LocalHostCapabilities::probe(), LocalHostCapabilities::probe()]).await
+    }
+
+    /// The same as [`enrolled_pair`], on hosts that have `host_caps`.
+    #[cfg(unix)]
+    pub(crate) async fn enrolled_pair_on(
+        dir: &Path,
+        host_caps: [LocalHostCapabilities; 2],
+    ) -> [FabricDaemon; 2] {
+        let start = |name: &str, host_caps| {
+            let config = DaemonConfig {
                 state_dir: dir.join(name),
                 node_name: name.into(),
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 socket_path: dir.join(format!("{name}.sock")),
                 bootstrap_peers: Vec::new(),
-            })
+            };
+            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps)
         };
-        let pair = [start("a").await.unwrap(), start("b").await.unwrap()];
+        let [of_a, of_b] = host_caps;
+        let pair = [start("a", of_a).await.unwrap(), start("b", of_b).await.unwrap()];
         let [a, b] = &pair;
         a.enroll_peer(b.identity().host_id).await.unwrap();
         b.enroll_peer(a.identity().host_id).await.unwrap();
