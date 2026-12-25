@@ -31,6 +31,7 @@ pub mod shadow_live;
 pub mod sizing;
 pub mod ssh_proxy;
 pub mod workspace;
+mod workspace_sync;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;

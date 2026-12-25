@@ -1,6 +1,7 @@
 //! Workspace bundle packing/hydration (with traversal validation) and local host capability
 //! probing for `PeerMeta` advertisements and `FabricScheduler` placement.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -146,19 +147,65 @@ fn walk_regular_files(
                     )));
                 }
             };
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                fs::metadata(&path)
-                    .map(|m| m.permissions().mode() & 0o777)
-                    .unwrap_or(0o644)
-            };
-            #[cfg(not(unix))]
-            let mode = 0o644;
-            out.push((rel, mode, data));
+            out.push((rel, permission_bits(&path), data));
         }
     }
     Ok(())
+}
+
+/// The permission bits of the file at `path` as a manifest carries them.
+fn permission_bits(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o644)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        0o644
+    }
+}
+
+/// What a workspace directory holds, reduced to what decides whether it changed.
+pub(crate) struct WorkspaceState {
+    /// The permission bits, the size and the BLAKE3 digest of each regular file, by relative path.
+    files: BTreeMap<String, (u32, u64, [u8; 32])>,
+}
+
+impl WorkspaceState {
+    pub(crate) fn read(root: &Path) -> FabricResult<Self> {
+        let files = collect_workspace_files(root)?
+            .into_iter()
+            .map(|(rel, mode, data)| {
+                (rel, (mode, data.len() as u64, *blake3::hash(&data).as_bytes()))
+            })
+            .collect();
+        Ok(Self { files })
+    }
+
+    /// Note that the file `rel` now holds `data`. It was written to `path`, which its permission bits are read from.
+    pub(crate) fn record(&mut self, rel: &Path, path: &Path, data: &[u8]) {
+        self.files.insert(
+            rel.to_string_lossy().replace('\\', "/"),
+            (permission_bits(path), data.len() as u64, *blake3::hash(data).as_bytes()),
+        );
+    }
+
+    pub(crate) fn hash(&self) -> Digest32 {
+        let mut h = blake3::Hasher::new();
+        h.update(b"fabric/local-ws-hash/v1");
+        for (rel, (mode, size, digest)) in &self.files {
+            h.update(&(rel.len() as u64).to_le_bytes());
+            h.update(rel.as_bytes());
+            h.update(&mode.to_le_bytes());
+            h.update(&size.to_le_bytes());
+            h.update(digest);
+        }
+        Digest32(*h.finalize().as_bytes())
+    }
 }
 
 /// Compute a deterministic BLAKE3 root digest over sorted `WorkspaceFileEntry` items.
