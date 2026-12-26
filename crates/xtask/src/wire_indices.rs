@@ -33,7 +33,7 @@ const TYPES: &[(&str, &str)] = &[
 enum State {
     /// A variant or field of the source has it.
     Used,
-    /// A branch that has not landed has it.
+    /// A branch that has not landed has it, for the issue that the row names.
     Reserved,
     /// A released version used it for something that is gone.
     Retired,
@@ -45,10 +45,13 @@ impl State {
     fn read(text: &str) -> Option<Self> {
         match text {
             "used" => Some(Self::Used),
-            "reserved" => Some(Self::Reserved),
             "retired" => Some(Self::Retired),
             "free" => Some(Self::Free),
-            _ => None,
+            _ => {
+                let (repository, number) = text.strip_prefix("reserved for ")?.split_once('#')?;
+                let is_issue = repository.contains('/') && number.parse::<u32>().is_ok();
+                is_issue.then_some(Self::Reserved)
+            }
         }
     }
 }
@@ -126,7 +129,7 @@ fn sections(doc: &Doc, out: &mut Vec<String>) -> BTreeMap<String, BTreeMap<u32, 
                 continue;
             };
             let (Ok(index), Some(state)) = (index.trim().parse::<u32>(), State::read(state.trim())) else {
-                complain("a row starts with a number and ends with used, reserved, retired or free".into());
+                complain("a row starts with a number and ends with used, reserved for an issue, retired or free".into());
                 continue;
             };
             let row = Row {
