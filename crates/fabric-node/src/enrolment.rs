@@ -24,13 +24,18 @@ pub struct SignedOwnership {
     pub certificate: CoseSignEnvelope,
 }
 
-/// The control quorum of a daemon that keeps its own record of owners: the daemon is its only voter.
-pub(crate) fn quorum_of(identity: &HostIdentityAnchor) -> ControlQuorum {
-    ControlQuorum::new(
+/// The control quorum of a daemon that keeps its own record of owners: the daemon is its only voter. It trusts no host that `owners`, the stored record, holds as revoked.
+pub(crate) fn quorum_of(
+    identity: &HostIdentityAnchor,
+    owners: &MachineOwnershipRegistry,
+) -> FabricResult<ControlQuorum> {
+    let quorum = ControlQuorum::new(
         identity.host_id,
         vec![identity.host_id],
         [(identity.host_id, identity.verifying_key())].into(),
-    )
+    );
+    quorum.load_revocations(owners)?;
+    Ok(quorum)
 }
 
 impl FabricDaemon {
@@ -99,7 +104,8 @@ impl FabricDaemon {
 pub(crate) mod tests {
     use ed25519_dalek::SigningKey;
     use fabric_schema::identity::MachineOwnership;
-    use fabric_schema::ownership::{MachineOwnershipCertificate, statement_digest};
+    use fabric_schema::ownership::{MachineOwnershipCertificate, MachineRevocation, statement_digest};
+    use fabric_traits::AttestationVerifier;
 
     use super::*;
     #[cfg(unix)]
@@ -193,6 +199,35 @@ pub(crate) mod tests {
         let stored = MachineOwnershipRegistry::from_cbor(&bytes).unwrap();
         assert_eq!(stored.certificate(&host), Some(&signed.certificate), "a restart finds the certificate");
         assert_eq!(stored.principals().keysets().count(), 2, "and the keys that check a later one");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revoked_host_is_not_trusted_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [control, joining] = &enrolled_pair(tmp.path()).await;
+        let host = joining.identity().host_id;
+        let alice = key(3);
+        control.register_principal(principal("alice"), vec![id_of(&alice)]).await.unwrap();
+        let challenge = control.issue_enrolment_challenge(host).unwrap();
+        let signed = certify(joining.prove_enrolment(principal("alice"), challenge).unwrap(), &alice);
+        let revocation = MachineRevocation {
+            host_id: host,
+            follows: statement_digest(&signed.certificate.payload),
+            signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+        };
+        control.enroll_owned_host(host, principal("alice"), signed).await.unwrap();
+        control.control.issue_attestation_nonce(host).await.unwrap();
+        let revocation = revocation.sign(&[&alice]).unwrap();
+        control
+            .change_owners(|registry| control.control.revoke_machine(registry, revocation, &[], 0).map(|_| ()))
+            .await
+            .unwrap();
+        control.shutdown();
+
+        let restarted = FabricDaemon::start(control.config.clone()).await.unwrap();
+        let nonce = restarted.control.issue_attestation_nonce(host).await;
+        assert!(matches!(&nonce, Err(FabricError::Denied(_))), "{nonce:?}");
     }
 
     #[cfg(unix)]
