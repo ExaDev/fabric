@@ -571,6 +571,27 @@ mod tests {
         assert!(guest.call(0, 8192, 4096, &[]).await == (0, bytes));
     }
 
+    /// The accept loop takes a connection and the shutdown in any order when it has both, so one daemon would show a lost shutdown only at times.
+    #[tokio::test]
+    async fn a_daemon_that_stops_while_it_gets_connections_closes_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        for daemon in swap_cluster(dir.path(), 8).await {
+            let address = daemon.listen_addr();
+            let closed = tokio::task::spawn_blocking(move || {
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while std::net::TcpStream::connect(address).is_ok() {
+                    if std::time::Instant::now() > end {
+                        return false;
+                    }
+                }
+                true
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            daemon.shutdown();
+            assert!(closed.await.unwrap(), "the address stays open");
+        }
+    }
+
     #[tokio::test]
     async fn a_stream_without_a_vm_has_no_swap() {
         let dir = tempfile::tempdir().unwrap();

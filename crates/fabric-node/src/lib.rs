@@ -37,6 +37,7 @@ pub mod shadow_live;
 pub mod sizing;
 pub mod ssh_proxy;
 pub mod stack_members;
+pub mod stop_signal;
 pub mod swap_tier;
 mod usage_receipts;
 mod vips;

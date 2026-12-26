@@ -28,7 +28,6 @@ use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
 use fabric_vmm::cloud_hypervisor::LiveKvmVmSpec;
 use fabric_vmm::guest_owner::OwnerStore;
 use tokio::net::{UdpSocket, UnixListener, UnixStream};
-use tokio::sync::Notify;
 
 #[tokio::test]
 async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
@@ -70,7 +69,7 @@ async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
     assert!(node_a.resolve_fabric_dns("missing.fabric.internal").await.is_empty());
     assert_eq!(extract_fabric_node_label("Beta.Fabric.Internal"), Some("Beta"));
 
-    let shutdown = Arc::new(Notify::new());
+    let shutdown = Arc::new(fabric_node::stop_signal::StopSignal::default());
     let d_res = node_a.clone();
     let dns_addr = spawn_fabric_dns_server(
         "127.0.0.1:0".parse().unwrap(),
@@ -148,7 +147,7 @@ async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
     assert_eq!(&offer[16..20], &ack[16..20]);
     assert_eq!(&offer[16..19], &[10, 200, 0]);
 
-    shutdown.notify_waiters();
+    shutdown.stop();
     node_a.shutdown();
     node_b.shutdown();
 }
