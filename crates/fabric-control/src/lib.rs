@@ -217,6 +217,22 @@ impl ControlQuorum {
         registry.principals_mut().register(keyset)
     }
 
+    /// Replace the keyset of a principal in `registry` with the one in `keyset`, with a majority of the voters online.
+    ///
+    /// Fails with `Denied`, and changes nothing, unless the keyset is one epoch later than the present one, the principal signed it under the present one, and it fits the other principals. What the principal signed under the earlier keyset and nobody has recorded yet counts for nothing afterwards.
+    pub fn replace_principal_keyset(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        keyset: &CoseSignEnvelope,
+    ) -> FabricResult<()> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        registry.principals_mut().replace(keyset)
+    }
+
     /// Issue the challenge that the enrolment proof of `host_id` has to answer. It replaces an earlier one for that host.
     pub fn issue_enrolment_challenge(&self, host_id: HostId) -> FabricResult<[u8; 32]> {
         let mut g = self

@@ -388,6 +388,12 @@ fn machine_ownership_statements_are_key_maps() {
     let mut user = vec![0x82, 0x00, 0xa1, 0x01, 0x81];
     user.extend(bstr(&host.0));
     assert_eq!(value_at(&bytes, 3), user);
+
+    let bytes = cbor(&PrincipalAuthority::Group { threshold: 1, members: vec![owner()] });
+    // `[1, { 1: 1, 2: ["org/lab"] }]`
+    let mut group = vec![0x82, 0x01, 0xa2, 0x01, 0x01, 0x02, 0x81];
+    group.extend(tstr("org/lab"));
+    assert_eq!(bytes, group);
 }
 
 #[test]

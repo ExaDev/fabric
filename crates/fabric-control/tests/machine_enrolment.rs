@@ -123,7 +123,7 @@ fn a_challenge_enrols_one_machine_once() {
     f.refuse(&stale, sign(&stale), "answers no open challenge");
 
     // A refused attempt leaves the challenge open.
-    f.refuse(&proof, certificate("alice", &proof).sign(&[&key(BOB)]).unwrap(), "the owner did not sign");
+    f.refuse(&proof, certificate("alice", &proof).sign(&[&key(BOB)]).unwrap(), "'alice' did not sign");
     let empty = f.registry.clone();
     f.enrol(&proof, sign(&proof)).unwrap();
 
@@ -161,7 +161,7 @@ fn a_certificate_that_does_not_follow_the_proof_is_refused() {
     f.refuse(&proof, other_keyset.sign(&[&alice]).unwrap(), "under another keyset");
 
     let proof = f.proof("carol");
-    f.refuse(&proof, certificate("carol", &proof).sign(&[&alice]).unwrap(), "the owner has no keyset");
+    f.refuse(&proof, certificate("carol", &proof).sign(&[&alice]).unwrap(), "'carol' has no keyset");
 }
 
 #[test]
