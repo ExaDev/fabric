@@ -760,6 +760,16 @@ pub enum DaemonControlReq {
         #[n(0)]
         principal: PrincipalId,
     },
+    /// Take away what `VmAttachBind` mounted last at `target` with this `root`, both as they were there. Answered with `Ack` once the programs of the VM no longer find it and this host no longer shows it to the VM, or with `Error`, after which it can be asked again. A VM without a bind can leave this host again.
+    #[n(57)]
+    VmDetachBind {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        target: String,
+        #[n(2)]
+        root: Option<String>,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1984,13 +1994,30 @@ pub(crate) enum VmLocation {
     Remote(Box<RemoteVmRoute>),
 }
 
-/// How many files and directories of its host a VM was given with `VmAttachBind`.
-#[derive(Debug, Clone, Copy, Default)]
+/// The files and directories of its host that a VM was given with `VmAttachBind`.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct VmBinds {
-    /// Those that were tried. It names the next one.
+    /// How many were tried. It names the next one.
     pub(crate) tried: u32,
-    /// Those that the guest has, or is about to have.
-    pub(crate) held: u32,
+    /// Those that the guest has, or is about to have, in the order in which they were asked for.
+    pub(crate) held: Vec<HeldBind>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HeldBind {
+    /// What the VMM shows it as.
+    pub(crate) name: String,
+    pub(crate) target: String,
+    pub(crate) root: Option<String>,
+    pub(crate) state: BindState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindState {
+    Attaching,
+    Mounted,
+    /// The guest took it away, and the VMM still shows it.
+    Unmounted,
 }
 
 #[derive(Debug)]
@@ -4095,6 +4122,9 @@ impl FabricDaemon {
             DaemonControlReq::VmAttachBind { vm_id_hex, source, target, read_only, root } => {
                 let bind = BindRequest { source: source.into(), target, read_only, root };
                 acknowledge(self.vm_attach_bind(&vm_id_hex, bind).await)
+            }
+            DaemonControlReq::VmDetachBind { vm_id_hex, target, root } => {
+                acknowledge(self.vm_detach_bind(&vm_id_hex, &target, root.as_deref()).await)
             }
             DaemonControlReq::VmShell { .. } => DaemonControlResp::Error {
                 message: "VmShell must be handled as a streaming upgrade".into(),
@@ -9297,6 +9327,14 @@ pub(crate) mod tests {
         ]
         .concat();
         assert_eq!(wire_field(&ingress, 0), (41, route));
+        let unbind = DaemonControlReq::VmDetachBind {
+            vm_id_hex: "vm".into(),
+            target: "/t".into(),
+            root: Some("/r".into()),
+        };
+        for (field, bytes) in [&b"\x62vm"[..], b"\x62/t", b"\x62/r"].into_iter().enumerate() {
+            assert_eq!(wire_field(&unbind, field), (57, bytes.to_vec()));
+        }
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.
@@ -9543,6 +9581,9 @@ pub(crate) mod tests {
                         }
                         GuestAgentReq::ReplaceSecrets { .. } => GuestAgentResp::Ack,
                         GuestAgentReq::AttachBind { bind } if bind.target != "/refused" => {
+                            GuestAgentResp::Ack
+                        }
+                        GuestAgentReq::DetachBind { target, .. } if target != "/busy" => {
                             GuestAgentResp::Ack
                         }
                         other => GuestAgentResp::Error { message: format!("refused {other:?}") },

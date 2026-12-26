@@ -223,6 +223,14 @@ pub enum GuestAgentReq {
         #[n(3)]
         workload_group: Option<EntityId>,
     },
+    /// Take away what `AttachBind` mounted last at `target` with this `root`, both as they were there. Answered with `Ack` once no program finds it there; one that has a file of it open keeps that. An agent that does not know this refuses it.
+    #[n(23)]
+    DetachBind {
+        #[n(0)]
+        target: String,
+        #[n(1)]
+        root: Option<String>,
+    },
 }
 
 /// Tag of the virtio-fs device of a VM whose root has an entry for each file or directory that the host bound to it since it booted.
@@ -241,7 +249,7 @@ pub struct GuestBind {
     /// Where to mount it: an absolute path, as a process with `root` as its root directory sees it.
     #[n(2)]
     pub target: String,
-    /// Absolute path of a root file system in the guest, or `None` for the one of the guest itself.
+    /// Absolute path of a root file system in the guest, or `None` for the one of the guest itself. For as long as it has a bind, the `/dev` and `/sys` of the guest are mounted in it too, so nothing in the guest may remove it as a directory.
     #[n(3)]
     pub root: Option<String>,
     #[n(4)]

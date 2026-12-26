@@ -682,7 +682,7 @@ impl CloudHypervisorDriver {
         Ok(entry)
     }
 
-    /// Unplug what [`Self::attach_bind`] plugged in as `name`. Its server ends when the VM closes the connection.
+    /// Unplug what [`Self::attach_bind`] plugged in as `name`, which the guest no longer has mounted. Its server ends when the VM closes the connection.
     pub async fn detach_bind(&self, vm_id: [u8; 16], name: &str) -> FabricResult<()> {
         self.api_client(vm_id).await?.vm_remove_device(name).await
     }
@@ -730,6 +730,8 @@ impl CloudHypervisorDriver {
     async fn keep_helper(&self, vm_id: [u8; 16], mut child: Child) -> FabricResult<()> {
         let mut slots = self.slots.lock().await;
         if let Some(s) = slots.get_mut(&vm_id) {
+            // The servers of devices that were unplugged have ended.
+            s.helper_children.retain_mut(|helper| !matches!(helper.try_wait(), Ok(Some(_))));
             s.helper_children.push(child);
             return Ok(());
         }

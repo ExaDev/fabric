@@ -1434,6 +1434,10 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
             Err(e) => refuse(&mut stream, &e)?,
         },
+        GuestAgentReq::DetachBind { target, root } => match crate::binds::detach(&target, root.as_deref()) {
+            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
+            Err(e) => refuse(&mut stream, &e)?,
+        },
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;
         }

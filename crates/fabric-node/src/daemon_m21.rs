@@ -1286,7 +1286,7 @@ impl FabricDaemon {
             .values()
             .filter(|v| v.live_core_vmm_sock.is_some() && v.info.persistent == Some(true))
             .filter(|v| !self.usage.is_throttled(v.vm_id))
-            .filter(|v| v.binds.held == 0)
+            .filter(|v| v.binds.held.is_empty())
             .filter_map(|v| v.info.vm_name.clone().map(|n| {
                 (n, v.info.standby_shadow.clone(), v.info.vcpus, v.info.memory_bytes)
             }))
