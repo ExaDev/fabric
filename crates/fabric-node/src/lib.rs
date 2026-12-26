@@ -27,6 +27,8 @@ pub mod hw_identity;
 #[cfg(unix)]
 mod ingress;
 pub mod l2_tcp_bridge;
+#[cfg(unix)]
+mod link_cost;
 pub mod local_cas;
 pub mod macos_pkg;
 pub mod net;
@@ -55,6 +57,7 @@ pub mod stop_signal;
 pub mod swap_tier;
 #[cfg(unix)]
 mod telemetry;
+pub mod telemetry_export;
 mod tunnel;
 mod usage_receipts;
 mod vips;

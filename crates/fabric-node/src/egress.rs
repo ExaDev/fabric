@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use crate::daemon::{answer_guest, FabricDaemon};
 use crate::routes::{Direction, Route, RouteKey};
 
-/// What the gateway for the microVMs of `0` works with.
-struct HostVault(FabricDaemon);
+/// What the gateway of the host `0` works with.
+pub(crate) struct HostVault(pub(crate) FabricDaemon);
 
 #[async_trait]
 impl EgressVault for HostVault {
@@ -42,7 +42,7 @@ impl EgressVault for HostVault {
 }
 
 impl FabricDaemon {
-    /// The authorities that the operating system trusts, read when the first microVM needs them.
+    /// The authorities that the operating system trusts, read when the first request needs them.
     fn trusted_roots(&self) -> FabricResult<RootCertStore> {
         if let Some(roots) = self.egress_roots.get() {
             return Ok(roots.clone());
@@ -59,6 +59,11 @@ impl FabricDaemon {
         Ok(self.egress_roots.get_or_init(|| roots).clone())
     }
 
+    /// The egress gateway of this host.
+    pub(crate) fn host_gateway(&self, class: QosClass) -> FabricResult<EgressGateway> {
+        EgressGateway::new(Arc::new(HostVault(self.clone())), self.trusted_roots()?, class)
+    }
+
     /// Answer a guest's `EgressStream` and be its egress gateway on the connection until the guest closes it.
     pub(crate) async fn serve_guest_egress(
         &self,
@@ -70,10 +75,7 @@ impl FabricDaemon {
             vm.info.vm_name.clone().unwrap_or_else(|| vm.info.vm_id_hex.clone())
         });
         drop(vms);
-        let gateway = self
-            .trusted_roots()
-            .and_then(|roots| EgressGateway::new(Arc::new(HostVault(self.clone())), roots, QosClass::P2ForegroundStream));
-        match (vm, gateway) {
+        match (vm, self.host_gateway(QosClass::P2ForegroundStream)) {
             (Some(vm), Ok(gateway)) => {
                 answer_guest(&mut stream, &GuestFleetResp::StreamReady).await?;
                 gateway.serve_connection(&vm, stream).await

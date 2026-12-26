@@ -16,11 +16,11 @@ use crate::daemon::{
 };
 
 #[path = "../../../fabric-proxy/tests/support/server.rs"]
-mod server;
+pub(crate) mod server;
 #[path = "../../../fabric-proxy/tests/support/mod.rs"]
 pub(crate) mod support;
 
-const CREDENTIAL: &str = "made-up-credential";
+pub(crate) const CREDENTIAL: &str = "made-up-credential";
 const VM: &str = "builder";
 
 /// Start a server that answers every connection with 204 and hands over the request it got. Returns its port too.
@@ -85,7 +85,7 @@ fn reached_all() -> DaemonControlResp {
 }
 
 /// What the VM `vm_id_hex` of `daemon` gets when it asks its gateway for `/forge/a`.
-async fn ask_as(daemon: &FabricDaemon, vm_id_hex: &str) -> String {
+pub(crate) async fn ask_as(daemon: &FabricDaemon, vm_id_hex: &str) -> String {
     let (mut guest, host) = UnixStream::pair().unwrap();
     let request = minicbor::to_vec(GuestFleetReq::EgressStream).unwrap();
     let serving = daemon.serve_guest_fleet_unix_stream(Some(vm_id_hex), host);
@@ -107,7 +107,7 @@ async fn ask_as(daemon: &FabricDaemon, vm_id_hex: &str) -> String {
     answer
 }
 
-fn files_below(dir: &Path) -> Vec<Vec<u8>> {
+pub(crate) fn files_below(dir: &Path) -> Vec<Vec<u8>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

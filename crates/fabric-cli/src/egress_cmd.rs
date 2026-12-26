@@ -43,8 +43,8 @@ pub struct PutArgs {
     /// Send the credential as this header field, not as a bearer token.
     #[arg(long)]
     header: Option<String>,
-    /// Name of a microVM that may use the route.
-    #[arg(long = "vm", required = true)]
+    /// Name of a microVM that may use the route. Without any, only the gateways themselves do, as for `fabric telemetry export-to`.
+    #[arg(long = "vm")]
     vms: Vec<String>,
     /// Take the credential from this agent, which `adopt-agent` named on this host, at each request. The gateway is this host.
     #[arg(long, conflicts_with_all = ["holders", "threshold"])]

@@ -812,6 +812,25 @@ pub enum DaemonControlReq {
         #[n(1)]
         socket: Option<String>,
     },
+    /// Send the telemetry of this host to a collector, or end that. Answered with `Ack`.
+    #[n(61)]
+    ExportTelemetry {
+        /// An egress route to the collector that this host is a gateway of, or `None` to end the export.
+        #[n(0)]
+        route: Option<String>,
+        /// Whether the link of this host is billed by its traffic.
+        #[n(1)]
+        link: crate::telemetry_export::Link,
+        /// How many bytes of the quota of the uplink the export leaves alone.
+        #[n(2)]
+        quota_reserve_bytes: u64,
+    },
+    /// Show how the export of telemetry goes. Answered with `TelemetryExport`.
+    #[n(62)]
+    TelemetryExport,
+    /// Say how much the uplink of this host may still carry before its quota ends. Whoever knows it, such as the gateway of the site, says it again before the report is too old to go by. Answered with `Ack`.
+    #[n(63)]
+    ReportUplinkQuota(#[n(0)] crate::telemetry_export::UplinkQuota),
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1201,6 +1220,9 @@ pub enum DaemonControlResp {
     /// Answer to `ReadRecords`.
     #[n(41)]
     Records(#[n(0)] crate::records::Records),
+    /// Answer to the request of the same name, with `None` if the host has no collector.
+    #[n(42)]
+    TelemetryExport(#[n(0)] Option<crate::telemetry_export::ExportStatus>),
 }
 
 #[repr(u8)]
@@ -2185,6 +2207,7 @@ pub struct FabricDaemon {
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
     pub(crate) telemetry: OtelRingStore,
+    pub(crate) telemetry_export: Arc<crate::telemetry_export::TelemetryExport>,
     pub(crate) session_tenants: Arc<crate::records::SessionTenants>,
     pub(crate) routes: Arc<RouteStore>,
     #[cfg(unix)]
@@ -2428,6 +2451,7 @@ impl FabricDaemon {
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(StopSignal::default()),
             telemetry,
+            telemetry_export: Arc::default(),
             session_tenants,
             routes,
             #[cfg(unix)]
@@ -2643,6 +2667,8 @@ impl FabricDaemon {
         daemon.spawn_usage_exchange();
 
         daemon.spawn_owner_watch();
+        #[cfg(unix)]
+        daemon.spawn_telemetry_export();
 
         let auto_shadow_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -4346,6 +4372,19 @@ impl FabricDaemon {
                 answer_with(self.read_records(&host, chain, query).await, DaemonControlResp::Records)
             }
             DaemonControlReq::AdoptAgent { name, socket } => acknowledge(self.adopt_agent(name, socket)),
+            DaemonControlReq::ExportTelemetry { route: Some(route), link, quota_reserve_bytes } => {
+                acknowledge(self.export_telemetry_to(route, link, quota_reserve_bytes).await)
+            }
+            DaemonControlReq::ExportTelemetry { route: None, .. } => {
+                acknowledge(self.end_telemetry_export().await)
+            }
+            DaemonControlReq::TelemetryExport => {
+                answer_with(self.telemetry_export_status().await, DaemonControlResp::TelemetryExport)
+            }
+            DaemonControlReq::ReportUplinkQuota(quota) => {
+                self.report_uplink_quota(quota);
+                DaemonControlResp::Ack
+            }
             DaemonControlReq::RevokePeer { host_id_hex } => {
                 match parse_host_id_hex(&host_id_hex) {
                     Ok(hid) => match self.revoke_peer(hid).await {

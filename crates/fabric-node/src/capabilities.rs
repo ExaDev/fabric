@@ -66,6 +66,8 @@ pub const SESSION_VAULTS: &str = "session_vaults";
 pub const READ_RECORDS: &str = "read_records";
 /// `AdoptAgent`, and `agent` in an egress route.
 pub const AUTH_AGENT: &str = "auth_agent";
+/// `ExportTelemetry`, `TelemetryExport` and `ReportUplinkQuota`.
+pub const TELEMETRY_EXPORT: &str = "telemetry_export";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -145,6 +147,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (SESSION_VAULTS, &[], &[PeerFrameOp::SessionShare]),
     (READ_RECORDS, &[(58, None), (59, None)], &[PeerFrameOp::ReadRecords]),
     (AUTH_AGENT, &[(60, None)], &[]),
+    (TELEMETRY_EXPORT, &[(61, None), (62, None), (63, None)], &[]),
 ];
 
 /// Every name, as a daemon reports them.
