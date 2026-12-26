@@ -6,6 +6,7 @@
 
 use crate::exec::ProcessAttributes;
 use crate::identity::{EntityId, FabricId};
+use crate::lease::Digest32;
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,9 @@ pub const GUEST_AGENT_VSOCK_PORT: u32 = 5000;
 
 /// Virtio-vsock port where host `fabricd` listens for guest-initiated fleet offload RPCs.
 pub const HOST_FLEET_VSOCK_PORT: u32 = 5001;
+
+/// Longest read of a disk after `GuestFleetReq::RootfsImage`.
+pub const ROOTFS_IMAGE_READ_BYTES: u32 = 128 * 1024;
 
 /// Name of one guest command, chosen by whoever starts it so that a signal can be sent before the command has answered. It has to differ from that of every other command running in the same guest.
 #[derive(
@@ -184,6 +188,14 @@ pub enum GuestAgentReq {
         #[n(1)]
         request: Box<GuestAgentReq>,
     },
+    /// Make the snapshot `digest` with `epoch` the root file system of the isolated commands that start after the answer, which is `RootfsAdvanced`. The guest reads it with `GuestFleetReq::RootfsImage`. Commands that run already keep theirs. After an `Error` no command may start that needs this epoch.
+    #[n(21)]
+    AdvanceRootfs {
+        #[n(0)]
+        epoch: u64,
+        #[n(1)]
+        digest: Digest32,
+    },
     /// Give this microVM, a clone of another one, an identity of its own. Both sides derive it from these fields. Sent before the workload of the clone runs again; commands started after the answer `Ack` have it in their environment.
     #[n(22)]
     RotateIdentity {
@@ -253,6 +265,12 @@ pub enum GuestAgentResp {
         psi_cpu_bp: u32,
         #[n(7)]
         psi_mem_bp: u32,
+    },
+    /// The epoch that isolated commands see from now on, which is not before the one asked for.
+    #[n(8)]
+    RootfsAdvanced {
+        #[n(0)]
+        epoch: u64,
     },
 }
 
@@ -732,6 +750,12 @@ pub enum GuestFleetReq {
         peer_b: Option<String>,
         #[n(3)]
         process: ProcessAttributes,
+    },
+    /// Read the disk of the snapshot with `epoch` that the host last offered this microVM with `GuestAgentReq::AdvanceRootfs`. After `StreamReady` the connection carries reads, each an offset (`u64`) and a length (`u32`, at most `ROOTFS_IMAGE_READ_BYTES`), answered by the length of what follows (`u32`) and the bytes, which are fewer than asked for only at the end of the disk. Every number is little-endian. The host closes the connection when a read fails.
+    #[n(27)]
+    RootfsImage {
+        #[n(0)]
+        epoch: u64,
     },
 }
 

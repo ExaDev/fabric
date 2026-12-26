@@ -1874,7 +1874,10 @@ pub struct FabricDaemon {
     pub(crate) warm_pool_size: usize,
     pub(crate) warm_slots: Arc<AsyncMutex<Vec<String>>>,
     pub(crate) warm_peer_vms: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m19::WarmPeerVm>>>,
+    /// Held while a warm microVM starts or gets another root file system.
     pub(crate) warm_peer_boot_lock: Arc<AsyncMutex<()>>,
+    /// The disk that each warm microVM may read, by its id, with the epoch of the snapshot.
+    pub(crate) rootfs_images: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m19::SnapshotDisk>>>,
     pub(crate) last_rootfs_sync_sig: Arc<AsyncMutex<BTreeMap<String, RootfsSyncSig>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
@@ -2071,6 +2074,7 @@ impl FabricDaemon {
             warm_slots: Arc::new(AsyncMutex::new(Vec::new())),
             warm_peer_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             warm_peer_boot_lock: Arc::new(AsyncMutex::new(())),
+            rootfs_images: Arc::new(AsyncMutex::new(BTreeMap::new())),
             last_rootfs_sync_sig: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
@@ -6982,6 +6986,9 @@ impl FabricDaemon {
             | GuestFleetReq::MetalComputeMulti { .. }) => {
                 let _ = self.handle_m18_guest_req(other, &mut stream).await?;
             }
+            GuestFleetReq::RootfsImage { epoch } => {
+                self.serve_rootfs_image(vm_id_hex, epoch, &mut stream).await?;
+            }
             GuestFleetReq::ClusterHeadroom => {
                 let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
                 let local_meta = self.local_meta();
@@ -7596,6 +7603,7 @@ impl FabricDaemon {
             .await
             .remove(vm_id_hex)
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        self.rootfs_images.lock().await.remove(vm_id_hex);
         if let Some(ref name) = vm.info.vm_name {
             self.disarm_active_shadow_session(name, "vm-stop").await;
         }
@@ -9251,6 +9259,10 @@ pub(crate) mod tests {
                         }
                         GuestAgentReq::ShellStart { .. }
                         | GuestAgentReq::ShellStartProcess { .. } => GuestAgentResp::StreamReady,
+                        // A later epoch stands for a guest kernel that does not have the barrier.
+                        GuestAgentReq::AdvanceRootfs { epoch, .. } if epoch < 100 => {
+                            GuestAgentResp::RootfsAdvanced { epoch }
+                        }
                         GuestAgentReq::Signal { exec_id, .. } if exec_id == known => {
                             signalled.notify_one();
                             GuestAgentResp::Ack

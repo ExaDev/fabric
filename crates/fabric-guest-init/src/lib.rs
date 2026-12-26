@@ -20,6 +20,8 @@ mod own_state;
 pub mod pid1;
 #[cfg(unix)]
 pub mod remexec_ctl;
+#[cfg(target_os = "linux")]
+pub mod rootfs;
 #[cfg(unix)]
 pub mod seams;
 pub mod swap;

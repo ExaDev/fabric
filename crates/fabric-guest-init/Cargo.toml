@@ -26,6 +26,11 @@ rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty",
 vsock = "0.5"
 fabric-stub-exec.workspace = true
 sockbridge = { workspace = true, features = ["loader"] }
+fabric-traits = { path = "../fabric-traits" }
+async-trait.workspace = true
+ext4-view.workspace = true
+remexec.workspace = true
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = "3"

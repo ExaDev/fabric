@@ -7,28 +7,39 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, PoolExecNodeResult, PoolNodeRefusal};
+#[cfg(unix)]
+use fabric_schema::guest_rpc::{GuestFleetResp, ROOTFS_IMAGE_READ_BYTES};
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::daemon::{
     ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, PeerEntry, RemoteExecOutcome,
     VmCommand, hex_encode,
 };
+#[cfg(unix)]
+use crate::daemon::write_framed_bytes;
 use crate::offload::{OffloadSource, X86_WARM_KEY, warm_vm_name};
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use crate::workspace::{LentWorkspace, WorkspaceBundleManifest, owner_store};
 use fabric_vmm::guest_owner::{GuestOwner, OwnerStore};
+
+/// The epoch of a snapshot, and its disk.
+pub(crate) type SnapshotDisk = (u64, Arc<fs::File>);
 
 /// Warm non-persistent peer microVM cloned from a source VM's durable Layer 2 rootfs.
 #[derive(Debug, Clone)]
 pub(crate) struct WarmPeerVm {
     pub vm_id_hex: String,
     pub workspace_dir: PathBuf,
-    pub rootfs_digest: Option<Digest32>,
+    /// Digest and epoch of the snapshot that its commands see, or `None` for a root file system that did not come from the store.
+    pub rootfs: Option<(Digest32, u64)>,
     pub disk_path: PathBuf,
 }
 
@@ -155,19 +166,35 @@ impl FabricDaemon {
         }
     }
 
+    /// The warm microVM `key`, whose commands see at least `disk_src`, the disk of the snapshot `rootfs`. The caller holds `warm_peer_boot_lock` since before the disk had this content.
     async fn ensure_warm_peer_vm(
         &self,
         key: &str,
         disk_src: &Path,
-        rootfs_digest: Option<Digest32>,
-        _rootfs_epoch: u64,
+        rootfs: Option<(Digest32, u64)>,
     ) -> FabricResult<WarmPeerVm> {
-        let _boot_guard = self.warm_peer_boot_lock.lock().await;
-        if let Some(existing) = self.warm_peer_vms.lock().await.get(key).cloned() {
+        let existing = self.warm_peer_vms.lock().await.get(key).cloned();
+        if let Some(mut existing) = existing {
             let still_running = self.vms.lock().await.contains_key(&existing.vm_id_hex);
-            let digest_ok = existing.rootfs_digest == rootfs_digest;
-            if still_running && digest_ok {
+            if still_running && existing.rootfs == rootfs {
                 return Ok(existing);
+            }
+            let epoch_of = |rootfs: Option<(Digest32, u64)>| rootfs.map(|(_, epoch)| epoch);
+            if let Some(later) = rootfs.filter(|_| epoch_of(rootfs) > epoch_of(existing.rootfs)) {
+                if still_running {
+                    match self.advance_warm_rootfs(&existing, disk_src, later).await {
+                        Ok(()) => {
+                            existing.rootfs = Some(later);
+                            self.warm_peer_vms
+                                .lock()
+                                .await
+                                .insert(key.to_string(), existing.clone());
+                            return Ok(existing);
+                        }
+                        // The kernel of the guest may be older than the barrier. A command never runs on the earlier snapshot, so the microVM starts again on the later one.
+                        Err(e) => eprintln!("fabricd: restart the warm microVM '{key}': {e}"),
+                    }
+                }
             }
             self.warm_peer_vms.lock().await.remove(key);
             let _ = self.stop_local_vm_internal(&existing.vm_id_hex, false).await;
@@ -245,7 +272,7 @@ impl FabricDaemon {
         let warm = WarmPeerVm {
             vm_id_hex: info.vm_id_hex,
             workspace_dir: ws_dir,
-            rootfs_digest,
+            rootfs,
             disk_path: warm_disk,
         };
         self.warm_peer_vms
@@ -253,6 +280,113 @@ impl FabricDaemon {
             .await
             .insert(key.to_string(), warm.clone());
         Ok(warm)
+    }
+
+    /// Make `disk`, that of the snapshot `rootfs`, what the commands of the microVM `warm` see from now on. When this fails they may see either snapshot.
+    #[cfg(unix)]
+    async fn advance_warm_rootfs(
+        &self,
+        warm: &WarmPeerVm,
+        disk: &Path,
+        (digest, epoch): (Digest32, u64),
+    ) -> FabricResult<()> {
+        /// The guest reads the superblock and the journal, so this waits only for one that is stuck.
+        const LIMIT: Duration = Duration::from_secs(60);
+        let image = warm.disk_path.with_extension(format!("epoch-{epoch}"));
+        let disk = disk.to_path_buf();
+        let image = tokio::task::spawn_blocking(move || {
+            clone_disk_cow_or_copy(&disk, &image)?;
+            let failed = |e| FabricError::Transport(format!("open {}: {e}", image.display()));
+            let file = fs::File::open(&image).map_err(failed)?;
+            // The file lives on for as long as the microVM reads it.
+            fs::remove_file(&image).map_err(failed)?;
+            Ok::<_, FabricError>(file)
+        })
+        .await
+        .map_err(|e| FabricError::Transport(format!("clone the disk of a snapshot: {e}")))??;
+        self.rootfs_images
+            .lock()
+            .await
+            .insert(warm.vm_id_hex.clone(), (epoch, Arc::new(image)));
+        let request = GuestAgentReq::AdvanceRootfs { epoch, digest };
+        let answer = tokio::time::timeout(LIMIT, self.send_guest_agent_rpc(&warm.vm_id_hex, &request))
+            .await
+            .map_err(|_| FabricError::Transport("the guest does not finish".into()))??;
+        match answer {
+            GuestAgentResp::RootfsAdvanced { epoch: visible } if visible >= epoch => Ok(()),
+            other => Err(FabricError::Transport(format!("advance to epoch {epoch}: {other:?}"))),
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn advance_warm_rootfs(
+        &self,
+        _warm: &WarmPeerVm,
+        _disk: &Path,
+        _rootfs: (Digest32, u64),
+    ) -> FabricResult<()> {
+        Err(FabricError::Unsupported("microVMs require Unix".into()))
+    }
+
+    /// Answer the reads of a guest that asked for `GuestFleetReq::RootfsImage`. A guest gets only the disk that this host offered to that same microVM.
+    #[cfg(unix)]
+    pub(crate) async fn serve_rootfs_image(
+        &self,
+        vm_id_hex: Option<&str>,
+        epoch: u64,
+        stream: &mut tokio::net::UnixStream,
+    ) -> FabricResult<()> {
+        use std::os::unix::fs::FileExt;
+
+        let failed = |e: std::io::Error| FabricError::Transport(format!("serve a root file system: {e}"));
+        let images = self.rootfs_images.lock().await;
+        let offered = vm_id_hex.and_then(|vm| images.get(vm)).filter(|(offered, _)| *offered == epoch);
+        let image = offered.map(|(_, image)| Arc::clone(image));
+        drop(images);
+        let answer = match &image {
+            Some(_) => GuestFleetResp::StreamReady,
+            None => GuestFleetResp::Error {
+                message: format!("this microVM has no root file system of epoch {epoch} to read"),
+            },
+        };
+        let answer = minicbor::to_vec(&answer)
+            .map_err(|e| FabricError::Transport(format!("encode an answer: {e}")))?;
+        write_framed_bytes(stream, &answer).await?;
+        let Some(image) = image else {
+            return Ok(());
+        };
+        loop {
+            let offset = match stream.read_u64_le().await {
+                Ok(offset) => offset,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(failed(e)),
+            };
+            let length = stream.read_u32_le().await.map_err(failed)?;
+            if length > ROOTFS_IMAGE_READ_BYTES {
+                return Err(FabricError::Denied(format!("a read of {length} bytes is too long")));
+            }
+            let image = Arc::clone(&image);
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = vec![0; length as usize];
+                let mut filled = 0;
+                while filled < bytes.len() {
+                    match image.read_at(&mut bytes[filled..], offset.saturating_add(filled as u64)) {
+                        Ok(0) => break,
+                        Ok(read) => filled += read,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                bytes.truncate(filled);
+                Ok(bytes)
+            })
+            .await
+            .map_err(|e| FabricError::Transport(format!("read a root file system: {e}")))?
+            .map_err(failed)?;
+            stream.write_u32_le(bytes.len() as u32).await.map_err(failed)?;
+            stream.write_all(&bytes).await.map_err(failed)?;
+            stream.flush().await.map_err(failed)?;
+        }
     }
 
     /// Write the workspace of a command into `dir`, or note that it has none.
@@ -331,16 +465,29 @@ impl FabricDaemon {
             .state_dir
             .join("disks")
             .join(format!("{vm_name}.ext4"));
+        let boot = self.warm_peer_boot_lock.lock().await;
         let _ = self.reconstruct_durable_disk(vm_name).await?;
         if !local_disk.is_file() {
             return Err(refused("the store has no root filesystem of it"));
         }
-
-        let epoch = req.rootfs_epoch.unwrap_or(1);
+        let stored = match self.disk_store.get_root(vm_name)? {
+            Some(root) => Some((root.digest()?, root.epoch)),
+            None => None,
+        };
+        if let (Some(digest), Some(epoch)) = (req.rootfs_digest, req.rootfs_epoch) {
+            // The session may have written since, and a command may see that.
+            let is_there = stored.is_some_and(|there| there == (digest, epoch) || there.1 > epoch);
+            if !is_there {
+                let there = stored.map(|(_, epoch)| epoch);
+                return Err(refused(&format!("the store has epoch {there:?} of it and not {epoch}")));
+            }
+        }
         let warm = self
-            .ensure_warm_peer_vm(vm_name, &local_disk, req.rootfs_digest, epoch)
+            .ensure_warm_peer_vm(vm_name, &local_disk, stored)
             .await
             .map_err(|e| FabricError::Unsupported(format!("no warm microVM: {e}")))?;
+        drop(boot);
+        let epoch = warm.rootfs.map_or(0, |(_, epoch)| epoch);
 
         let lent = self
             .lend_workspace_to_warm_vm(&warm, req.workspace_manifest.as_ref(), req.process.as_ref())
@@ -404,7 +551,7 @@ impl FabricDaemon {
                 executed_on_node: self.identity.node_name.clone(),
                 updated_workspace,
                 executed_in_peer_vm: Some(true),
-                rootfs_digest_hex: req.rootfs_digest.map(|d| hex_encode(&d.0)),
+                rootfs_digest_hex: warm.rootfs.map(|(digest, _)| hex_encode(&digest.0)),
             })
         }
     }
@@ -431,8 +578,8 @@ impl FabricDaemon {
         let rootfs = rootfs.ok_or_else(|| {
             FabricError::NotFound("needs KVM on x86_64, a kernel, an initrd and a rootfs".into())
         })?;
-        self.ensure_warm_peer_vm(X86_WARM_KEY, Path::new(rootfs), None, 0)
-            .await
+        let _boot = self.warm_peer_boot_lock.lock().await;
+        self.ensure_warm_peer_vm(X86_WARM_KEY, Path::new(rootfs), None).await
     }
 
     #[cfg(not(unix))]
@@ -1355,7 +1502,7 @@ mod tests {
         let warm = WarmPeerVm {
             vm_id_hex: vm_ids[1].clone(),
             workspace_dir: on_b.clone(),
-            rootfs_digest: None,
+            rootfs: None,
             disk_path: PathBuf::new(),
         };
         let sent = a.pack_local_workspace(&vm_ids[0]).await.unwrap();

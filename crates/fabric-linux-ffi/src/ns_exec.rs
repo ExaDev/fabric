@@ -52,15 +52,15 @@ mod linux_ns {
         mount_call(Some("tmpfs"), "/tmp", Some("tmpfs"), 0, Some("mode=1777"))
     }
 
-    /// Replace the root of this mount namespace by an overlay over it, whose writes go to a file system in memory and end with the namespace.
-    fn enter_overlay() -> Result<(), String> {
+    /// Replace the root of this mount namespace by an overlay over the directory `system`, whose writes go to a file system in memory and end with the namespace.
+    fn enter_overlay(system: &str) -> Result<(), String> {
         fs::create_dir_all("/tmp").map_err(|e| format!("mkdir /tmp: {e}"))?;
         private_tmp()?;
         let [upper, work, merged] = ["upper", "work", "merged"].map(|name| format!("/tmp/{name}"));
         for dir in [&upper, &work, &merged] {
             fs::create_dir(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
         }
-        let options = format!("lowerdir=/,upperdir={upper},workdir={work}");
+        let options = format!("lowerdir={system},upperdir={upper},workdir={work}");
         mount_call(Some("overlay"), &merged, Some("overlay"), 0, Some(&options))?;
         for shared in SHARED {
             let source = format!("/{shared}");
@@ -82,7 +82,8 @@ mod linux_ns {
         std::env::set_current_dir("/").map_err(|e| format!("enter the new root: {e}"))
     }
 
-    pub fn enter_isolated_exec_ns() -> Result<(), String> {
+    pub fn enter_isolated_exec_ns(system: &Path) -> Result<(), String> {
+        let system = system.to_str().ok_or("the path of the root file system is not UTF-8")?;
         // SAFETY: Only the mounts that this process sees change.
         if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
             return Err(format!("unshare the mounts: {}", std::io::Error::last_os_error()));
@@ -90,7 +91,11 @@ mod linux_ns {
         mount_call(None, "/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")
             .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
-        if has_root_in_memory(&mountinfo)? { private_tmp() } else { enter_overlay() }
+        if system == "/" && has_root_in_memory(&mountinfo)? {
+            private_tmp()
+        } else {
+            enter_overlay(system)
+        }
     }
 
     #[cfg(test)]
@@ -110,18 +115,18 @@ mod linux_ns {
     }
 }
 
-/// Give the calling process, which has one thread, a mount namespace of its own. On a root file system from a disk its root becomes an overlay, so that its writes stay in memory and end with it; it shares `/proc`, `/sys`, `/dev`, `/run/fabric` and `/workspace` with the guest. In an initramfs, whose root cannot be replaced, only its `/tmp` is its own.
+/// Give the calling process, which has one thread, a mount namespace of its own. Its root becomes an overlay over the directory `system`, whose path has no `:`, `,` or `\`, so that its writes stay in memory and end with it; it shares `/proc`, `/sys`, `/dev`, `/run/fabric` and `/workspace` with the guest. With `/` for `system` in an initramfs, whose root cannot be replaced, only its `/tmp` is its own.
 ///
 /// # Errors
 ///
 /// The step that failed. The process may then see any part of the mounts of the guest, so it must not start the command.
-pub fn enter_isolated_exec_ns() -> Result<(), String> {
+pub fn enter_isolated_exec_ns(system: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        linux_ns::enter_isolated_exec_ns()
+        linux_ns::enter_isolated_exec_ns(system)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Err("a mount namespace needs Linux".into())
+        Err(format!("a mount namespace over {} needs Linux", system.display()))
     }
 }

@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 
 use fabric_linux_ffi::root_dir::{self, CommandPids, PidNamespace};
 use fabric_schema::exec::ProcessAttributes;
+use fabric_schema::lease::Digest32;
 use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
     MAX_GUEST_RPC_FRAME_LEN, RawBuffer, ShellFrame, StreamRelayFrame, compute_stream_resume_mac,
@@ -163,8 +164,8 @@ struct GuestCommand {
     exec_id: Option<GuestExecId>,
     /// `None` starts the command as the agent itself runs.
     process: Option<ProcessAttributes>,
-    /// Run the command in a mount namespace of its own.
-    isolated: bool,
+    /// Run the command in a mount namespace of its own, on the root file system of this epoch or a later one.
+    isolated_at_epoch: Option<u64>,
     /// Directory of the guest that is the root of the command; `None` for that of the guest agent.
     root: Option<String>,
     pids: Option<RequestedPids>,
@@ -238,10 +239,11 @@ impl GuestCommand {
         self.cwd.as_deref().unwrap_or_else(|| default_cwd(workspace_mounted))
     }
 
-    /// Give `cmd` the environment of the guest with that of the command over it. `shell` is the program a terminal session runs.
-    fn set_environment(&self, cmd: &mut Command, shell: Option<&str>) {
+    /// Give `cmd` the environment of the guest with that of the command over it. `shell` is the program a terminal session runs, and `system` the root file system that the root of the command is in.
+    fn set_environment(&self, cmd: &mut Command, shell: Option<&str>, system: &Path) {
         let uid = self.process.as_ref().map_or(0, |process| process.uid);
-        let account = Account::of(uid, Path::new(self.root.as_deref().unwrap_or("/")));
+        let root = self.root.as_deref().unwrap_or("/");
+        let account = Account::of(uid, &system.join(root.trim_start_matches('/')));
         cmd.env_clear()
             .env("PATH", DEFAULT_GUEST_PATH)
             .env("HOME", account.home)
@@ -368,10 +370,20 @@ fn execute_oneshot(
         && prog != crate::seams::FABRIC_STUB_EXEC_PATH
         && !prog.ends_with("/stub-exec");
     let cwd = command.working_directory(workspace_mounted);
-    let mut cmd = if command.isolated {
+    #[cfg(target_os = "linux")]
+    let snapshot = match command.isolated_at_epoch {
+        Some(epoch) => crate::rootfs::for_command(epoch)?,
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let system = snapshot.as_ref().map_or(Path::new("/"), crate::rootfs::InUse::dir);
+    #[cfg(not(target_os = "linux"))]
+    let system = Path::new("/");
+    let mut cmd = if command.isolated_at_epoch.is_some() {
         // The helper applies the process attributes itself: with them it could no longer enter the namespace.
         let mut c = Command::new(helper_binary());
         c.arg("__ns-exec")
+            .arg(system)
             .arg(cwd)
             .arg(command.start_argument(&admission)?)
             .arg(prog)
@@ -390,9 +402,9 @@ fn execute_oneshot(
         command.start_state(&admission).apply(&mut c)?;
         c
     };
-    command.set_environment(&mut cmd, None);
+    command.set_environment(&mut cmd, None, system);
     // The helper enters the directory in the namespace of the command.
-    cmd.current_dir(if command.isolated { "/" } else { cwd })
+    cmd.current_dir(if command.isolated_at_epoch.is_some() { "/" } else { cwd })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -514,16 +526,16 @@ pub fn run_pty_exec_helper(_args: &[String]) -> i32 {
     127
 }
 
-/// Multi-call child helper: enters a mount namespace of its own, chdirs into `<cwd>` there and execs `<prog> [args...]` with the root and process attributes in `<start_state>` and `FABRIC_REMEXEC_DEPTH=1`. Exits with 127 without running the program if any of it fails.
+/// Multi-call child helper: enters a mount namespace of its own whose root is an overlay over `<system>`, chdirs into `<cwd>` there and execs `<prog> [args...]` with the root and process attributes in `<start_state>` and `FABRIC_REMEXEC_DEPTH=1`. Exits with 127 without running the program if any of it fails.
 #[cfg(unix)]
 pub fn run_ns_exec_helper(args: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
 
-    let [cwd, start_state, prog, prog_args @ ..] = args else {
-        eprintln!("__ns-exec: expected <cwd> <start_state> <prog> [args...]");
+    let [system, cwd, start_state, prog, prog_args @ ..] = args else {
+        eprintln!("__ns-exec: expected <system> <cwd> <start_state> <prog> [args...]");
         return 127;
     };
-    if let Err(e) = fabric_linux_ffi::ns_exec::enter_isolated_exec_ns() {
+    if let Err(e) = fabric_linux_ffi::ns_exec::enter_isolated_exec_ns(Path::new(system)) {
         eprintln!("__ns-exec {prog} has no mount namespace of its own: {e}");
         return 127;
     }
@@ -666,7 +678,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    command.set_environment(&mut cmd, Some(prog));
+    command.set_environment(&mut cmd, Some(prog), Path::new("/"));
 
     let mut child = match admission.spawn(&mut cmd).flatten() {
         Ok(c) => {
@@ -808,7 +820,7 @@ fn serve_shell_session<S: DuplexStream>(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.set_environment(&mut cmd_sh, None);
+    command.set_environment(&mut cmd_sh, None, Path::new("/"));
     lead_own_group(&mut cmd_sh, command);
     if let Err(e) = command.start_state(&admission).apply(&mut cmd_sh) {
         return refuse(&mut stream, &e);
@@ -1236,6 +1248,16 @@ fn serve_exec<S: DuplexStream>(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn advance_rootfs(epoch: u64, digest: Digest32) -> io::Result<u64> {
+    crate::rootfs::advance(epoch, digest)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advance_rootfs(_epoch: u64, _digest: Digest32) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 const fn starts_command(request: &GuestAgentReq) -> bool {
     matches!(
         request,
@@ -1323,9 +1345,10 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             cwd,
             env,
             stdin,
-            rootfs_epoch: _,
+            rootfs_epoch,
         } => {
-            let command = GuestCommand { argv, cwd, env, isolated: true, ..surroundings };
+            let isolated_at_epoch = Some(rootfs_epoch);
+            let command = GuestCommand { argv, cwd, env, isolated_at_epoch, ..surroundings };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ExecIsolatedProcess {
@@ -1333,11 +1356,12 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             cwd,
             env,
             stdin,
-            rootfs_epoch: _,
+            rootfs_epoch,
             exec_id,
             process,
         } => {
-            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated: true, ..surroundings };
+            let isolated_at_epoch = Some(rootfs_epoch);
+            let command = GuestCommand { argv, cwd, env, exec_id, process, isolated_at_epoch, ..surroundings };
             serve_exec(&mut stream, &command, stdin, workspace_mounted)?;
         }
         GuestAgentReq::ShellStart {
@@ -1392,6 +1416,10 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
                 resume_mac,
             )?;
         }
+        GuestAgentReq::AdvanceRootfs { epoch, digest } => match advance_rootfs(epoch, digest) {
+            Ok(epoch) => write_frame(&mut stream, &GuestAgentResp::RootfsAdvanced { epoch })?,
+            Err(e) => refuse(&mut stream, &e)?,
+        },
         GuestAgentReq::FsQuiesce => {
             // Not a command: an image without `sync` would acknowledge a flush that did not happen.
             #[cfg(target_os = "linux")]

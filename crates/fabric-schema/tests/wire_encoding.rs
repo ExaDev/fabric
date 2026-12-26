@@ -8,7 +8,9 @@ use fabric_schema::cose::{
     BorrowAllocation, BorrowDrainPlan, CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, CoseSignatureEntry, HandleRecord,
     PeerAdvert, RevocationEntry,
 };
-use fabric_schema::guest_rpc::{GuestAgentReq, GuestExecId, compute_stream_resume_mac};
+use fabric_schema::guest_rpc::{
+    GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, compute_stream_resume_mac,
+};
 use fabric_schema::identity::{EntityId, FabricId, HostId, MachineOwnership, MemberId, PoolPath, PrincipalId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
@@ -510,4 +512,16 @@ fn an_older_guest_agent_refuses_a_command_with_surroundings() {
     let refused = minicbor::decode::<OlderAgentReq>(&cbor(&joining)).unwrap_err();
     assert!(refused.is_unknown_variant(), "{refused}");
     assert_eq!(cbor(&joining), [vec![0x82, 16, 0x82], bstr(&exec_id.0), expected].concat());
+}
+
+/// A guest agent without the barrier refuses to advance, so that its host does not take the root file system for a later one.
+#[test]
+fn a_snapshot_is_offered_in_requests_that_an_older_side_refuses() {
+    let digest = Digest32([3; 32]);
+    let advance = GuestAgentReq::AdvanceRootfs { epoch: 5, digest };
+    let refused = minicbor::decode::<OlderAgentReq>(&cbor(&advance)).unwrap_err();
+    assert!(refused.is_unknown_variant(), "{refused}");
+    assert_eq!(cbor(&advance), [vec![0x82, 21, 0x82, 5], cbor(&digest)].concat());
+    assert_eq!(cbor(&GuestAgentResp::RootfsAdvanced { epoch: 5 }), [0x82, 8, 0x81, 5]);
+    assert_eq!(cbor(&GuestFleetReq::RootfsImage { epoch: 5 }), [0x82, 0x18, 27, 0x81, 5]);
 }
