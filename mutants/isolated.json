@@ -14,10 +14,10 @@
   "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state whose_root_cannot -- --ignored"
  },
  {
-  "name": "a root that cannot be replaced is left as it is",
+  "name": "a command runs without the overlay that failed",
   "file": "crates/fabric-linux-ffi/src/ns_exec.rs",
-  "old": "if has_root_in_memory(&mountinfo)? {",
-  "new": "if has_root_in_memory(&mountinfo).unwrap_or(true) {",
+  "old": "else { enter_overlay() }",
+  "new": "else { enter_overlay().or(Ok(())) }",
   "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state whose_root_cannot -- --ignored"
  },
  {
