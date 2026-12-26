@@ -1242,11 +1242,8 @@ impl FabricDaemon {
             let manifest = self.pack_local_workspace(src_vm_id_hex).await.ok();
             if let Some(ref m) = manifest {
                 for entry in &m.files {
-                    if let Ok(data) = self.cas_get(entry.digest).await {
-                        let _ = self
-                            .push_chunk_to_addr(&dst_peer.connect_addr, entry.digest, data)
-                            .await;
-                    }
+                    // Only saves the peer the fetch: it asks the cluster for what it lacks.
+                    let _ = self.replicate_object_to_peer(dst_peer, entry.digest).await;
                 }
             }
             let mut ckpt_hasher = blake3::Hasher::new();
@@ -2224,11 +2221,8 @@ impl FabricDaemon {
         let manifest = self.pack_local_workspace(vm_id_hex).await.ok();
         if let Some(ref m) = manifest {
             for entry in &m.files {
-                if let Ok(data) = self.cas_get(entry.digest).await {
-                    let _ = self
-                        .push_chunk_to_addr(&shadow_peer.connect_addr, entry.digest, data)
-                        .await;
-                }
+                // Only saves the peer the fetch: it asks the cluster for what it lacks.
+                let _ = self.replicate_object_to_peer(shadow_peer, entry.digest).await;
             }
         }
 

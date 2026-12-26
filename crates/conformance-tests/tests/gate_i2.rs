@@ -213,7 +213,7 @@ async fn gate_i2_checkpoint_cow_touches_no_chunk() {
     const PAYLOAD_CHUNKS: usize = 64;
     let scratch = scratch_dir("i2-cow");
     let cas = LocalCasStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
-    let gen0 = cas.latest_fsync_epoch().await;
+    let gen0 = cas.latest_fsync_epoch().await.unwrap();
     let boot_now = BootTime::now();
     let lease = LeaseRecord {
         lease_id: [9u8; 16],
@@ -235,7 +235,7 @@ async fn gate_i2_checkpoint_cow_touches_no_chunk() {
         .commit_extents_fenced(&lease, &[(0, payload.clone())])
         .await
         .unwrap();
-    assert_eq!(cas.stored_chunk_count().unwrap(), PAYLOAD_CHUNKS);
+    assert_eq!(fs::read_dir(scratch.join("cas/chunks")).unwrap().count(), PAYLOAD_CHUNKS);
 
     let cas_dir = scratch.join("cas");
     let volumes_dir = cas_dir.join("volumes");
@@ -256,7 +256,7 @@ async fn gate_i2_checkpoint_cow_touches_no_chunk() {
     let snapshot = snapshot.expect("a copy-on-write snapshot must not need any chunk");
 
     assert!(tree_bytes(&volumes_dir) - volumes_before <= record_bytes);
-    assert_eq!(cas.stored_chunk_count().unwrap(), PAYLOAD_CHUNKS);
+    assert_eq!(fs::read_dir(scratch.join("cas/chunks")).unwrap().count(), PAYLOAD_CHUNKS);
     let readable = cas
         .fetch_range(snapshot, 0, u64::try_from(payload.len()).unwrap())
         .await

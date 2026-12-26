@@ -1721,11 +1721,8 @@ impl FabricDaemon {
             };
             if let Some(ref m) = manifest {
                 for entry in &m.files {
-                    if let Ok(data) = self.cas_get(entry.digest).await {
-                        let _ = self
-                            .push_chunk_to_addr(&dst_peer.connect_addr, entry.digest, data)
-                            .await;
-                    }
+                    // Only saves the peer the fetch: it asks the cluster for what it lacks.
+                    let _ = self.replicate_object_to_peer(dst_peer, entry.digest).await;
                 }
             }
             let checkpoint_digest = Digest32(*blake3::hash(&state_cbor).as_bytes());
@@ -2440,11 +2437,8 @@ impl FabricDaemon {
         };
         if let Some(ref m) = manifest {
             for entry in &m.files {
-                if let Ok(data) = self.cas_get(entry.digest).await {
-                    let _ = self
-                        .push_chunk_to_addr(&shadow_peer.connect_addr, entry.digest, data)
-                        .await;
-                }
+                // Only saves the peer the fetch: it asks the cluster for what it lacks.
+                let _ = self.replicate_object_to_peer(shadow_peer, entry.digest).await;
             }
         }
 

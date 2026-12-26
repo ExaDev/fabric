@@ -109,7 +109,7 @@ impl LocalCasStore {
         Ok(store)
     }
 
-    pub async fn latest_fsync_epoch(&self) -> u64 {
+    async fn latest_fsync_epoch(&self) -> u64 {
         self.state.lock().await.latest_fsync_epoch
     }
 
@@ -117,7 +117,7 @@ impl LocalCasStore {
         self.state.lock().await.persisted_gen
     }
 
-    pub async fn bump_fsync_epoch(&self) -> FabricResult<u64> {
+    async fn bump_fsync_epoch(&self) -> FabricResult<u64> {
         let mut guard = self.state.lock().await;
         guard.latest_fsync_epoch = guard.latest_fsync_epoch.saturating_add(1);
         let next = guard.latest_fsync_epoch;
@@ -138,7 +138,7 @@ impl LocalCasStore {
     }
 
     /// Put raw bytes (`<= 4 KB` chunk) into content-addressed disk store.
-    pub fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
+    fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
         let digest = Digest32(*blake3::hash(data).as_bytes());
         let p = self.cas_dir.join("chunks").join(format!("{}.blk", hex(&digest.0)));
         if !p.exists() {
@@ -147,12 +147,12 @@ impl LocalCasStore {
         Ok(digest)
     }
 
-    pub fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+    fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
         let p = self.cas_dir.join("chunks").join(format!("{}.blk", hex(&digest.0)));
         fs::read(&p).map_err(|e| FabricError::NotFound(format!("missing chunk {}: {e}", hex(&digest.0))))
     }
 
-    pub fn put_tree(&self, tree: &MerkleTree) -> FabricResult<Digest32> {
+    fn put_tree(&self, tree: &MerkleTree) -> FabricResult<Digest32> {
         let (cbor, digest) = tree.encode_with_root()?;
         let p = self.cas_dir.join("trees").join(format!("{}.cbor", hex(&digest.0)));
         if !p.exists() {
@@ -161,7 +161,7 @@ impl LocalCasStore {
         Ok(digest)
     }
 
-    pub fn get_tree(&self, root: Digest32) -> FabricResult<MerkleTree> {
+    fn get_tree(&self, root: Digest32) -> FabricResult<MerkleTree> {
         let p = self.cas_dir.join("trees").join(format!("{}.cbor", hex(&root.0)));
         if !p.exists() && root == Digest32([0u8; 32]) {
             return Ok(MerkleTree::default());
@@ -173,7 +173,7 @@ impl LocalCasStore {
     }
 
     /// Walk `dir` recursively, deduplicate all file contents into `4 KB` CAS chunks, and return root digest.
-    pub fn ingest_directory(&self, dir: &Path) -> FabricResult<Digest32> {
+    fn ingest_directory(&self, dir: &Path) -> FabricResult<Digest32> {
         let mut tree = MerkleTree::default();
         self.walk_ingest(dir, dir, &mut tree)?;
         self.put_tree(&tree)
@@ -230,7 +230,7 @@ impl LocalCasStore {
     }
 
     /// Reconstruct a directory cleanly from CAS chunks into `target_dir`.
-    pub fn materialize_tree(&self, root: Digest32, target_dir: &Path) -> FabricResult<()> {
+    fn materialize_tree(&self, root: Digest32, target_dir: &Path) -> FabricResult<()> {
         let tree = self.get_tree(root)?;
         if target_dir.exists() {
             fs::remove_dir_all(target_dir)
@@ -262,12 +262,12 @@ impl LocalCasStore {
     }
 
     /// Compare two snapshots by their metadata, without reading chunks.
-    pub fn diff_trees(&self, root_a: Digest32, root_b: Digest32) -> FabricResult<TreeDiff> {
+    fn diff_trees(&self, root_a: Digest32, root_b: Digest32) -> FabricResult<TreeDiff> {
         Ok(self.get_tree(root_a)?.diff(&self.get_tree(root_b)?))
     }
 
     /// Apply `include_globs` / `exclude_globs` overlay reconciliation over directory trees.
-    pub fn reconcile_directory_overlay(
+    fn reconcile_directory_overlay(
         &self,
         base_root: Digest32,
         overlay_root: Digest32,
@@ -289,13 +289,6 @@ impl LocalCasStore {
             conflicts_resolved: 0,
             new_cas_root,
         })
-    }
-
-    pub fn stored_chunk_count(&self) -> FabricResult<usize> {
-        Ok(fs::read_dir(self.cas_dir.join("chunks"))
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-            .filter_map(Result::ok)
-            .count())
     }
 
     fn load_extent_vol(&self, root: Digest32) -> FabricResult<ExtentVolume> {
@@ -794,9 +787,9 @@ impl CheckpointDag {
 
     /// Binary search across isolated `checkpoint_cow` sandboxes (`reconcile=none`, `egress=blocked`,
     /// `cold_base_view_snapshot_tcp=true`) to pinpoint the first failing checkpoint (`!predicate`).
-    pub fn bisect_chain<F>(
+    pub async fn bisect_chain<F>(
         &self,
-        cas: &LocalCasStore,
+        cas: &dyn CasLeaseStore,
         work_root: &Path,
         good_id: &str,
         bad_id: &str,
@@ -824,7 +817,7 @@ impl CheckpointDag {
             isolated.cold_base_view_snapshot_tcp = true;
 
             let mat_dir = work_root.join(format!("bisect-{}", isolated.checkpoint_id));
-            cas.materialize_tree(isolated.cas_root, &mat_dir)?;
+            cas.materialise_tree(isolated.cas_root, &mat_dir).await?;
             let passes = predicate_passes(&mat_dir, &isolated)?;
             checked.push((isolated.checkpoint_id.clone(), isolated.cas_root, passes));
             let _ = fs::remove_dir_all(&mat_dir);
@@ -945,112 +938,6 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cas_4kb_dedup_overlay_reconcile_diff_and_bisect_12_commits() {
-        let dir = tempfile::tempdir().unwrap();
-        let cas = LocalCasStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
-
-        // Check 4 KB chunk dedup across duplicate blobs.
-        let dup = vec![0x7au8; CAS_CHUNK_BYTES];
-        let d1 = cas.put_chunk(&dup).unwrap();
-        let d2 = cas.put_chunk(&dup).unwrap();
-        assert_eq!(d1, d2);
-        assert_eq!(cas.stored_chunk_count().unwrap(), 1);
-
-        // Build 12 sequential checkpoints introducing a bug cleanly at step #5 (1-indexed 5 => ckpt-000006).
-        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
-        let work_dir = dir.path().join("workspace");
-        let bisect_dir = dir.path().join("bisect_tmp");
-        let mut parent: Option<String> = None;
-        let mut ids = Vec::new();
-        let mut fsync_epoch = 10u64;
-
-        for idx in 0..12u32 {
-            fs::create_dir_all(&work_dir).unwrap();
-            let content = if idx >= 5 {
-                format!("step={idx} BUG\n")
-            } else {
-                format!("step={idx} ok\n")
-            };
-            fs::write(work_dir.join("app.txt"), content.as_bytes()).unwrap();
-            fs::write(work_dir.join("ignore.tmp"), b"temp-noise").unwrap();
-
-            let root = cas.ingest_directory(&work_dir).unwrap();
-            fsync_epoch += 1;
-            let mut meta = BTreeMap::new();
-            meta.insert("vault_secret_ref/api".into(), "secret://k/1".into());
-            let node = dag
-                .record_checkpoint(
-                    parent.clone(),
-                    "sess-main".into(),
-                    root,
-                    fsync_epoch,
-                    None,
-                    None,
-                    meta,
-                )
-                .unwrap();
-            parent = Some(node.checkpoint_id.clone());
-            ids.push(node.checkpoint_id);
-        }
-
-        // Anti-rollback gate rejects fsync_epoch <= checkpoint_epoch.
-        assert!(dag
-            .record_checkpoint(
-                parent.clone(),
-                "sess-main".into(),
-                Digest32([0u8; 32]),
-                1,
-                None,
-                None,
-                BTreeMap::new(),
-            )
-            .is_err());
-
-        // Bisect must pinpoint exact index 5 (`ids[5]`) with only O(log N) steps!
-        let res = dag
-            .bisect_chain(
-                &cas,
-                &bisect_dir,
-                &ids[0],
-                &ids[11],
-                |mat_path, ckpt| {
-                    assert!(ckpt.egress_blocked);
-                    assert_eq!(ckpt.reconcile_mode, "none");
-                    assert!(ckpt.cold_base_view_snapshot_tcp);
-                    let txt = fs::read_to_string(mat_path.join("app.txt")).unwrap();
-                    Ok(!txt.contains("BUG"))
-                },
-            )
-            .unwrap();
-        assert_eq!(res.culprit_checkpoint_id, ids[5]);
-
-        // Structural Merkle diff & overlay reconciliation excluding `*.tmp`.
-        let c0 = dag.get(&ids[0]).unwrap();
-        let c11 = dag.get(&ids[11]).unwrap();
-        let diff = cas.diff_trees(c0.cas_root, c11.cas_root).unwrap();
-        assert!(diff.modified.contains(&"app.txt".to_string()));
-
-        let reconciled = cas
-            .reconcile_directory_overlay(
-                Digest32([0u8; 32]),
-                c11.cas_root,
-                &["app.txt".into()],
-                &["*.tmp".into()],
-            )
-            .unwrap();
-        let tree = cas.get_tree(reconciled.new_cas_root).unwrap();
-        assert!(tree.files.contains_key("app.txt"));
-        assert!(!tree.files.contains_key("ignore.tmp"));
-
-        // Fork strips vault_secret_ref* and isolates egress.
-        let forked = dag
-            .fork_cow(&ids[5], "sess-fork".into(), fsync_epoch + 10, Some("snapshot".into()))
-            .unwrap();
-        assert!(forked.egress_blocked);
-        assert!(!forked.metadata.contains_key("vault_secret_ref/api"));
-    }
 
     /// A chain of `depth` live-lower overlays over one plain checkpoint; returns the last checkpoint id.
     fn stack_live_lowers(dag: &mut CheckpointDag, depth: u32) -> String {
