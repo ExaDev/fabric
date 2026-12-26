@@ -131,12 +131,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
                     None => return End::Connection,
                     Some(StreamRelayFrame::Data { seq, ack_seq, payload }) => {
                         self.unacknowledged.acknowledge(ack_seq);
-                        // One sent again after a reconnect may have arrived before it.
-                        if seq > self.received {
-                            self.received = seq;
-                            if self.client.write_all(&payload).await.is_err() || self.client.flush().await.is_err() {
-                                return abandon(&mut to_guest).await;
-                            }
+                        // The guest was told what had arrived when this connection was made, so none of it comes again.
+                        self.received = seq;
+                        if self.client.write_all(&payload).await.is_err() || self.client.flush().await.is_err() {
+                            return abandon(&mut to_guest).await;
                         }
                         send(&mut to_guest, &StreamRelayFrame::Ack { ack_seq: self.received }).await
                     }
@@ -191,13 +189,14 @@ mod tests {
     use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use fabric_guest_init::agent::serve_guest_agent_stream;
     use fabric_schema::guest_rpc::{compute_stream_resume_mac, GuestAgentReq, GuestAgentResp};
     use tokio::io::duplex;
     use tokio::net::{TcpListener, TcpStream, UnixStream};
-    use tokio::sync::oneshot;
+    use tokio::sync::Barrier;
     use tokio::time::timeout;
 
     const KEY: [u8; 32] = [9; 32];
@@ -286,6 +285,56 @@ mod tests {
         timeout(HANG, relayed).await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn a_program_sees_that_the_connection_of_the_client_broke() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let guest = open(&address, new_stream_id(), None).await;
+        let (mut program, _) = listener.accept().await.unwrap();
+        let client = TcpStream::connect(&address).await.unwrap();
+        let (host, _) = listener.accept().await.unwrap();
+        client.set_zero_linger().unwrap();
+        drop(client);
+        timeout(HANG, relay(host, guest, no_reconnect)).await.unwrap();
+        // The agent would keep a stream for a host that is to come back.
+        assert_eq!(timeout(HANG, program.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
+    }
+
+    /// The program does not read until the stream was resumed, so the agent still waits to give it the first bytes when more arrive over the next connection.
+    #[tokio::test]
+    async fn bytes_stay_in_order_when_a_stream_is_resumed_while_the_program_does_not_read() {
+        // More than the system takes for a program that does not read, and less than the largest frame.
+        let first = bytes(12 << 20);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stream_id = new_stream_id();
+        let data = |seq: u64, payload: &[u8]| StreamRelayFrame::Data { seq, ack_seq: 0, payload: payload.to_vec() };
+
+        let (_, mut to_guest) = open(&address, stream_id, None).await.split();
+        let (mut program, _) = listener.accept().await.unwrap();
+        send(&mut to_guest, &data(1, &first)).await.unwrap();
+        // The agent has begun to give the program the first bytes.
+        assert_eq!(timeout(HANG, program.peek(&mut [0; 1])).await.unwrap().unwrap(), 1);
+
+        // The agent counts them as received, so the next connection goes on after them.
+        let (_from_guest, mut to_guest) = open(&address, stream_id, Some(0)).await.split();
+        let mut expected = first;
+        for seq in 2..=64 {
+            send(&mut to_guest, &data(seq, b"later")).await.unwrap();
+            expected.extend(b"later");
+        }
+        // Little at a time, so both connections have bytes for the program while it reads.
+        let mut got = Vec::<u8>::with_capacity(expected.len());
+        while got.len() < expected.len() {
+            let mut part = vec![0; 64 * 1024];
+            let count = timeout(HANG, program.read(&mut part)).await.unwrap().unwrap();
+            assert_ne!(count, 0, "the stream ended early");
+            got.extend(&part[..count]);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(got == expected, "bytes were moved");
+    }
+
     /// Both sides send more than is kept for a reconnect, and neither reads before that, while the connection is lost again and again.
     #[tokio::test(flavor = "multi_thread")]
     async fn no_byte_is_lost_or_repeated_when_connections_break_under_load_both_ways() {
@@ -309,10 +358,10 @@ mod tests {
             TcpStreamOrUnix::Unix(host)
         }
 
-        let reconnects = std::sync::Arc::new(AtomicUsize::new(0));
+        let reconnects = Arc::new(AtomicUsize::new(0));
         let first = breaking(open(&address, stream_id, None).await, 300_000).await;
         let (client, host) = duplex(64 * 1024);
-        let count = std::sync::Arc::clone(&reconnects);
+        let count = Arc::clone(&reconnects);
         tokio::spawn(relay(host, first, move |received| {
             let (address, attempt) = (address.clone(), count.fetch_add(1, Ordering::SeqCst));
             async move {
@@ -322,30 +371,26 @@ mod tests {
         }));
         let (program, _) = listener.accept().await.unwrap();
 
-        /// Send [`LENGTH`] bytes, and only end that once everything arrived, since a stream with one side done is not resumed.
-        async fn exchange(stream: impl AsyncRead + AsyncWrite + Send + 'static, done: oneshot::Sender<()>, other: oneshot::Receiver<()>) {
+        /// Send [`LENGTH`] bytes, and only end that once everything arrived on both sides, since a stream with one side done is not resumed.
+        async fn exchange(stream: impl AsyncRead + AsyncWrite + Send + 'static, all_arrived: Arc<Barrier>) {
             let (mut reader, mut writer) = tokio::io::split(stream);
             let sent = bytes(LENGTH);
+            let may_end = Arc::clone(&all_arrived);
             let sending = tokio::spawn(async move {
                 writer.write_all(&sent).await.unwrap();
-                other.await.unwrap();
+                may_end.wait().await;
                 writer.shutdown().await.unwrap();
             });
             let mut got = vec![0; LENGTH];
             reader.read_exact(&mut got).await.unwrap();
             assert!(got == bytes(LENGTH), "bytes were lost, repeated or moved");
-            done.send(()).unwrap();
+            all_arrived.wait().await;
             assert_eq!(reader.read(&mut [0; 1]).await.unwrap(), 0);
             sending.await.unwrap();
         }
-        let (client_done, client_is_done) = oneshot::channel();
-        let (program_done, program_is_done) = oneshot::channel();
-        let both = async {
-            tokio::join!(
-                exchange(client, client_done, program_is_done),
-                exchange(program, program_done, client_is_done)
-            )
-        };
+        // Two that read and two that send.
+        let all_arrived = Arc::new(Barrier::new(4));
+        let both = async { tokio::join!(exchange(client, Arc::clone(&all_arrived)), exchange(program, all_arrived)) };
         timeout(HANG, both).await.expect("the two sides wait for each other");
         assert_eq!(reconnects.load(Ordering::SeqCst), 4);
     }
