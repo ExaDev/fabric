@@ -325,12 +325,12 @@ for bin in fabric fabricd fabric-vmm-worker; do
   fi
 done
 if [ "$os" = "Linux" ]; then
-  for helper in fabric-guest-init libfabric_cuda_shim.so libfabric_remexec_preload.so; do
+  for helper in fabric-guest-init libfabric_cuda_shim.so libfabric_remexec_preload.so overwire-ebpf; do
     if [ -f "$tmp/extract/$helper" ]; then
       mkdir -p "$lib_dir"
       cp -p "$tmp/extract/$helper" "$lib_dir/$helper"
       case "$helper" in
-        *.so) chmod 644 "$lib_dir/$helper" ;;
+        *.so | overwire-ebpf) chmod 644 "$lib_dir/$helper" ;;
         *) chmod 755 "$lib_dir/$helper" ;;
       esac
     fi
@@ -551,6 +551,10 @@ contents:
       mode: 0644
   - src: {stage_dir}/libfabric_remexec_preload.so
     dst: /usr/lib/fabric/libfabric_remexec_preload.so
+    file_info:
+      mode: 0644
+  - src: {stage_dir}/overwire-ebpf
+    dst: /usr/lib/fabric/overwire-ebpf
     file_info:
       mode: 0644
   - src: {stage_dir}/fabricd.service
@@ -965,6 +969,7 @@ pub fn render_homebrew_formula(version: &str, sums: &BTreeMap<String, String>) -
     (lib/"fabric").install "fabric-guest-init" if File.exist?("fabric-guest-init")
     (lib/"fabric").install "libfabric_cuda_shim.so" if File.exist?("libfabric_cuda_shim.so")
     (lib/"fabric").install "libfabric_remexec_preload.so" if File.exist?("libfabric_remexec_preload.so")
+    (lib/"fabric").install "overwire-ebpf" if File.exist?("overwire-ebpf")
   end
 
   test do
@@ -1242,6 +1247,7 @@ mod tests {
             nfpm_raw.contains("\n  - src: /tmp/stage/fabric\n    dst: /usr/bin/fabric\n    file_info:\n      mode: 0755\n"),
             "nfpm.yaml lost YAML indentation:\n{nfpm_raw}"
         );
+        assert!(nfpm_raw.contains("\n  - src: /tmp/stage/overwire-ebpf\n    dst: /usr/lib/fabric/overwire-ebpf\n"), "{nfpm_raw}");
         assert!(nfpm_raw.contains("\nrecommends:\n  - bubblewrap\ncontents:\n"), "{nfpm_raw}");
         let d = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let sums = parse_sha256sums(&format!(
@@ -1254,6 +1260,7 @@ mod tests {
         let formula = render_homebrew_formula("0.1.0", &sums).unwrap();
         assert!(formula.contains("\n  on_macos do\n"));
         assert!(formula.contains("macos-universal.tar.gz"));
+        assert!(formula.contains(".install \"overwire-ebpf\""));
         let cask = render_homebrew_cask("0.1.0", &sums).unwrap();
         assert!(cask.contains("\n  binary \"fabric\"\n"));
         assert!(cask.contains("com.apple.quarantine"));
