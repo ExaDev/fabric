@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
@@ -36,8 +37,10 @@ const FLUSH_BATCH: usize = 64;
 const FLUSH_CONCURRENCY: usize = 16;
 /// How long a peer that failed to answer, or refused a shard, is left out of new stripes.
 const SUSPECT_MS: u64 = 5_000;
-/// How long a peer must have failed to answer before its shards count as lost and are coded again.
+/// How long a peer must have failed to answer before its shards count as lost, so that they are coded again and a read that needs them fails.
 const LOST_MS: u64 = 30_000;
+/// The pause before a read asks silent holders again.
+const READ_RETRY: Duration = Duration::from_millis(250);
 /// How long a holder keeps the shards of an origin that it cannot reach.
 const ORIGIN_GRACE_MS: u64 = 600_000;
 
@@ -469,21 +472,27 @@ impl SwapTier {
 
     // What peers answered.
 
+    /// Make a peer that does not answer from now on one that has not for as long as [`LOST_MS`].
+    #[cfg(test)]
+    pub(crate) fn count_as_lost(&self, host: HostId) {
+        let now = BootTime::now();
+        let since = BootTime::from_millis(now.as_millis().saturating_sub(LOST_MS));
+        lock(&self.silent).insert(host, Silence { since, latest: now });
+    }
+
     fn heard_from(&self, host: HostId) {
         lock(&self.silent).remove(&host);
     }
 
-    /// A refusal is an answer, so only a failure to reach the peer counts.
     fn note<T>(&self, host: HostId, answer: &FabricResult<T>) {
-        match answer {
-            Ok(_) | Err(FabricError::Denied(_) | FabricError::NotFound(_)) => self.heard_from(host),
-            Err(_) => {
-                let now = BootTime::now();
-                lock(&self.silent)
-                    .entry(host)
-                    .and_modify(|silence| silence.latest = now)
-                    .or_insert(Silence { since: now, latest: now });
-            }
+        if is_silence(answer) {
+            let now = BootTime::now();
+            lock(&self.silent)
+                .entry(host)
+                .and_modify(|silence| silence.latest = now)
+                .or_insert(Silence { since: now, latest: now });
+        } else {
+            self.heard_from(host);
         }
     }
 
@@ -541,7 +550,7 @@ impl SwapTier {
             .map_err(|_| FabricError::Transport(format!("swap extent {} does not authenticate", key.1)))
     }
 
-    /// Read an extent back from its holders: the data shards first, then as many others as are missing.
+    /// Read an extent back from its holders: the data shards first, then as many others as are missing. The guest loses the memory if this fails, so a holder that does not answer is asked again until it counts as lost.
     async fn fetch<P: SwapPeers>(
         &self,
         peers: &P,
@@ -554,11 +563,20 @@ impl SwapTier {
             .map(|(index, shard)| (index, shard.holder, shard.digest))
             .collect();
         waiting.sort_by_key(|(index, host, _)| (self.is_suspect(*host), *index));
-        let mut waiting = waiting.into_iter();
+        let mut silent = Vec::new();
         let mut good: Vec<(u8, Vec<u8>)> = Vec::new();
         while good.len() < wanted {
+            if waiting.is_empty() {
+                let now = BootTime::now();
+                silent.retain(|(_, host, _)| !self.is_lost(*host, now));
+                if !silent.is_empty() {
+                    tokio::time::sleep(READ_RETRY).await;
+                    waiting.append(&mut silent);
+                }
+            }
             let mut asked = JoinSet::new();
-            for (index, host, digest) in waiting.by_ref().take(wanted - good.len()) {
+            let next = waiting.len().min(wanted - good.len());
+            for (index, host, digest) in waiting.drain(..next) {
                 let (peers, shard) = (peers.clone(), self.shard_key(key));
                 asked.spawn(async move { (index, host, digest, peers.get(host, shard).await) });
             }
@@ -573,7 +591,9 @@ impl SwapTier {
                 let (index, host, digest, answer) =
                     joined.map_err(|e| FabricError::Transport(format!("join swap read: {e}")))?;
                 self.note(host, &answer);
-                if let Ok(bytes) = answer {
+                if is_silence(&answer) {
+                    silent.push((index, host, digest));
+                } else if let Ok(bytes) = answer {
                     if *blake3::hash(&bytes).as_bytes() == digest {
                         good.push((index, bytes));
                     }
@@ -1037,6 +1057,11 @@ impl SwapTier {
     }
 }
 
+/// Whether a peer was not reached. A refusal is an answer.
+fn is_silence<T>(answer: &FabricResult<T>) -> bool {
+    !matches!(answer, Ok(_) | Err(FabricError::Denied(_) | FabricError::NotFound(_)))
+}
+
 fn too_long(len: u64) -> FabricError {
     FabricError::InvalidState(format!("swap range of {len} bytes"))
 }
@@ -1324,9 +1349,31 @@ mod tests {
             f.move_out().await;
             for lost in f.holders_of(1).await.iter().take(usize::from(parity) + 1) {
                 f.peers.change(*lost, |holder| holder.down = true).await;
+                f.tier.count_as_lost(*lost);
             }
             assert!(f.read_extent(1).await.is_err(), "{count} peers, {parity} and one more lost");
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_waits_for_a_holder_that_is_silent_for_a_while() {
+        let f = fixture(3);
+        let bytes = pattern(3, SWAP_EXTENT_BYTES);
+        f.swap.write_swap_extent(DEVICE, 0, &bytes).await.unwrap();
+        f.move_out().await;
+        for number in 1..=3 {
+            f.peers.change(host(number), |holder| holder.down = true).await;
+        }
+        let back = async {
+            while lock(&f.tier.silent).len() < 3 {
+                tokio::task::yield_now().await;
+            }
+            for number in 1..=2 {
+                f.peers.change(host(number), |holder| holder.down = false).await;
+            }
+        };
+        let (read, ()) = tokio::join!(f.read_extent(0), back);
+        assert!(read.unwrap() == bytes);
     }
 
     #[tokio::test]
