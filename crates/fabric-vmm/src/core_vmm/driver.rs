@@ -205,6 +205,39 @@ impl CoreVmmDriver {
         }
     }
 
+    /// Show the running VM the file or directory `source` of this host as the entry `name` of its virtio-fs device [`BINDS_TAG`](fabric_schema::guest_rpc::BINDS_TAG).
+    pub async fn attach_share(
+        &self,
+        api_socket: &Path,
+        name: String,
+        source: &Path,
+        read_only: bool,
+    ) -> FabricResult<()> {
+        let source = source
+            .to_str()
+            .ok_or_else(|| FabricError::InvalidState(format!("{} is not UTF-8", source.display())))?
+            .to_owned();
+        Self::tell_worker(api_socket, CoreVmmWorkerReq::AttachShare { name, source, read_only }).await
+    }
+
+    /// Take the entry `name` of that device away from the VM.
+    pub async fn detach_share(&self, api_socket: &Path, name: String) -> FabricResult<()> {
+        Self::tell_worker(api_socket, CoreVmmWorkerReq::DetachShare { name }).await
+    }
+
+    /// Send a request that the worker answers with `Ack`.
+    async fn tell_worker(api_socket: &Path, request: CoreVmmWorkerReq) -> FabricResult<()> {
+        let socket = api_socket.to_path_buf();
+        let answer = tokio::task::spawn_blocking(move || call_worker(&socket, &request))
+            .await
+            .map_err(|e| FabricError::Transport(format!("call the worker: {e}")))??;
+        match answer {
+            CoreVmmWorkerResp::Ack => Ok(()),
+            CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
+            other => Err(FabricError::InvalidState(format!("unexpected resp: {other:?}"))),
+        }
+    }
+
     pub async fn stop(&self, vm_id: &str) -> FabricResult<()> {
         if let Some((mut child, sock)) = self.children.lock().await.remove(vm_id) {
             let _ = tokio::task::spawn_blocking(move || {

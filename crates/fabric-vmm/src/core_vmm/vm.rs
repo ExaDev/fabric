@@ -29,6 +29,7 @@ use fabric_schema::arm64_state::{
     CORE_VMM_VMGENID_BASE, CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot,
     GicV3RedistSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
 };
+use fabric_schema::guest_rpc::BINDS_TAG;
 
 use crate::core_vmm::devices::{
     ArmV7TimerMem, GicSpiShadow, Pl011Uart, Pl031Rtc, VmGenIdDevice,
@@ -47,6 +48,7 @@ use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
 use crate::core_vmm::memory::InMemoryRamPager;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::protocol::CoreVmmBootSpec;
+use crate::core_vmm::shares::{HostShares, HostSharesDevice};
 use crate::core_vmm::virtio::{
     VirtioBalloonDevice, VirtioBlkDevice, VirtioFsDevice, VirtioMemDevice, VirtioMmioSlot,
     VirtioNetDevice, VirtioRngDevice, VirtioVsockDevice,
@@ -251,6 +253,7 @@ pub struct CoreVmmInstance {
     pager: Arc<dyn RemoteRamPager>,
     threads: Vec<JoinHandle<()>>,
     io_thread: Option<JoinHandle<()>>,
+    shares: HostShares,
 }
 
 #[cfg_attr(
@@ -474,6 +477,7 @@ fn build_virtio_devices(
     spec: &CoreVmmBootSpec,
     spi: &Arc<GicSpiShadow>,
     hotplug_len: u64,
+    shares: &HostShares,
 ) -> Result<Vec<VirtioMmioSlot>, String> {
     let mut slots = Vec::new();
     let mut next_slot = 0u32;
@@ -523,6 +527,12 @@ fn build_virtio_devices(
             Box::new(VirtioBalloonDevice::default()),
             Arc::clone(spi),
         ));
+        next_slot += 1;
+    }
+    // Last, so that the other devices keep the slots by which a snapshot of a VM without this one names them. Only a guest with an agent can mount what is shared.
+    if spec.enable_vsock {
+        let binds = HostSharesDevice::new(BINDS_TAG, shares.clone());
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(binds), Arc::clone(spi)));
     }
     Ok(slots)
 }
@@ -658,7 +668,8 @@ impl CoreVmmInstance {
                 effective_hotplug_len as usize,
             );
             let spi = GicSpiShadow::new(spi_sink);
-            let virtio = build_virtio_devices(spec, &spi, effective_hotplug_len)?;
+            let shares = HostShares::default();
+            let virtio = build_virtio_devices(spec, &spi, effective_hotplug_len, &shares)?;
             let slot_count = virtio.len();
 
             let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram_path)) = restore {
@@ -1098,6 +1109,7 @@ impl CoreVmmInstance {
                 pager: pager_arc,
                 threads,
                 io_thread: Some(io_thread),
+                shares,
             })
         }
     }
@@ -1121,6 +1133,11 @@ impl CoreVmmInstance {
             }
         }
         Err("virtio-mem slot not attached to VM".into())
+    }
+
+    /// The files and directories of the host that the guest finds in its virtio-fs device [`BINDS_TAG`].
+    pub fn shares(&self) -> &HostShares {
+        &self.shares
     }
 
     /// Update `virtio-balloon` inflation target in bytes.
@@ -1451,5 +1468,61 @@ impl CoreVmmInstance {
 impl Drop for CoreVmmInstance {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    use fabric_schema::arm64_state::CORE_VMM_VIRTIO_MMIO_SLOTS;
+
+    /// The tag of a virtio-fs device, as a guest reads it.
+    fn tag(slot: &VirtioMmioSlot) -> String {
+        let mut tag = [0; 36];
+        slot.backend.read_config(0, &mut tag);
+        String::from_utf8(tag.to_vec()).unwrap().trim_end_matches('\0').to_owned()
+    }
+
+    #[test]
+    fn a_vm_with_every_device_has_a_slot_for_what_is_bound_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        fs::write(&disk, [0; 512]).unwrap();
+        let text = |name: &str| Some(dir.path().join(name).display().to_string());
+        let mut spec = CoreVmmBootSpec {
+            kernel_path: String::new(),
+            initrd_path: None,
+            cmdline: String::new(),
+            vcpus: 1,
+            memory_bytes: 0,
+            disk_path: text("disk"),
+            disk_readonly: false,
+            workspace_dir: text("workspace"),
+            vsock_socket: text("vsock"),
+            net_socket: text("net"),
+            serial_log: None,
+            guest_cid: 3,
+            enable_vsock: true,
+            use_mmio_timer_24mhz: false,
+            max_vcpus: None,
+            max_memory_bytes: None,
+        };
+        let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
+        let devices = |spec: &CoreVmmBootSpec| {
+            let hotplug = CORE_VMM_VIRTIO_MEM_SECTION_BYTES;
+            build_virtio_devices(spec, &spi, hotplug, &HostShares::default()).unwrap()
+        };
+
+        let slots = devices(&spec);
+        assert_eq!(slots.len(), CORE_VMM_VIRTIO_MMIO_SLOTS);
+        for (index, slot) in slots.iter().enumerate() {
+            assert_eq!(slot.slot_index as usize, index);
+        }
+        assert_eq!(tag(slots.last().unwrap()), BINDS_TAG);
+
+        spec.enable_vsock = false;
+        let tags: Vec<_> = devices(&spec).iter().filter(|slot| slot.backend.device_id() == 26).map(tag).collect();
+        assert_eq!(tags, ["workspace"], "a guest without an agent mounts nothing");
     }
 }
