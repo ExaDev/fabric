@@ -1,7 +1,7 @@
 //! `CasLeaseStore` chunk, tree, fsync-epoch and swap contract, run through the trait object against every implementation in the workspace.
 
 use conformance_tests::InMemoryCasLeaseStore;
-use fabric_checkpoint::LocalCasStore;
+use cascade_leasefs::LocalCasLeaseStore;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, TargetKind};
@@ -19,7 +19,7 @@ const UNKNOWN: Digest32 = Digest32([0x5a; 32]);
 fn stores() -> Vec<(&'static str, Box<dyn CasLeaseStore>, TempDir)> {
     let dir = || tempfile::tempdir().unwrap();
     let local = dir();
-    let store = LocalCasStore::open(local.path(), LeaseTimingPolicy::default()).unwrap();
+    let store = LocalCasLeaseStore::open(local.path(), LeaseTimingPolicy::default()).unwrap();
     vec![
         ("in-memory", Box::new(InMemoryCasLeaseStore::default()), dir()),
         ("local", Box::new(store), local),
@@ -59,10 +59,10 @@ async fn chunks_are_addressed_by_their_blake3_digest() {
 #[tokio::test]
 async fn a_corrupted_chunk_is_never_returned() {
     let dir = tempfile::tempdir().unwrap();
-    let local = LocalCasStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+    let local = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
     let store: &dyn CasLeaseStore = &local;
     let digest = store.put_chunk(b"intact").await.unwrap();
-    let chunk = fs::read_dir(dir.path().join("cas/chunks")).unwrap().next().unwrap().unwrap();
+    let chunk = fs::read_dir(dir.path().join("chunks")).unwrap().next().unwrap().unwrap();
     fs::write(chunk.path(), b"damage").unwrap();
     assert!(store.get_chunk(digest).await.is_err());
 }
@@ -96,6 +96,37 @@ async fn trees_round_trip_and_share_one_root_across_stores() {
         roots.push(root);
     }
     assert!(roots.windows(2).all(|pair| pair[0] == pair[1]), "stores disagree on a tree root");
+}
+
+/// Globs come from the command line of `fabric run`.
+#[tokio::test]
+async fn an_overlay_brings_the_files_that_its_globs_name() {
+    let (base, overlay) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(base.path(), "kept", b"base");
+    let files = ["src/deep/a.rs", "src2/a.rs", "target/out.bin", "notes.tmp"];
+    for file in files {
+        write(overlay.path(), file, b"overlay");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+    let from = store.ingest_tree(base.path()).await.unwrap();
+    let to = store.ingest_tree(overlay.path()).await.unwrap();
+    let cases: [(&[&str], &[&str], &[&str]); 5] = [
+        (&[], &[], &files),
+        (&["**"], &["*.tmp"], &files[..3]),
+        (&["src/**"], &[], &files[..1]),
+        (&[], &["target/**", "notes.tmp"], &files[..2]),
+        (&["src*"], &[], &files[..2]),
+    ];
+    let globs = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    for (include, exclude, expected) in cases {
+        let merged = store.reconcile_merkle(from, to, &globs(include), &globs(exclude)).await.unwrap();
+        let mut added = store.diff_trees(from, merged.new_cas_root).await.unwrap().added;
+        let mut expected = globs(expected);
+        added.sort();
+        expected.sort();
+        assert_eq!(added, expected, "include {include:?}, exclude {exclude:?}");
+    }
 }
 
 #[tokio::test]
@@ -162,7 +193,7 @@ async fn fsync_epoch_only_rises_and_a_commit_raises_it() {
 #[tokio::test]
 async fn fsync_epoch_survives_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let open = || LocalCasStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+    let open = || LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
     let advanced = CasLeaseStore::advance_fsync_epoch(&open()).await.unwrap();
     assert_eq!(CasLeaseStore::latest_fsync_epoch(&open()).await.unwrap(), advanced);
 }

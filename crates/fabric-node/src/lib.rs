@@ -19,6 +19,7 @@ pub mod durable_disk;
 pub mod failover;
 pub mod hw_identity;
 pub mod l2_tcp_bridge;
+pub mod local_cas;
 pub mod macos_pkg;
 pub mod multipath;
 pub mod net;

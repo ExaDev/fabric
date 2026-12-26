@@ -5,7 +5,7 @@ mod stack_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
-use fabric_checkpoint::{CheckpointDag, LocalCasStore};
+use fabric_checkpoint::CheckpointDag;
 use fabric_control::zero_trust::ShredCoordinator;
 use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
 use fabric_ledger::{FabricLedger, LedgerPolicy};
@@ -21,7 +21,7 @@ use fabric_schema::guest_rpc::ShellFrame;
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::session_attach::SessionAttachController;
-use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
+use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{FabricId, HostId, PrincipalId, derive_entity_id, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::OtelSignalKind;
@@ -2165,7 +2165,9 @@ async fn dispatch(
     }
 
     let cas: Box<dyn CasLeaseStore> = Box::new(
-        LocalCasStore::open(state_dir, LeaseTimingPolicy::default()).map_err(|e| e.to_string())?,
+        fabric_node::local_cas::open(state_dir)
+            .await
+            .map_err(|e| e.to_string())?,
     );
     let mut dag = CheckpointDag::open(state_dir, CheckpointDag::DEFAULT_RING_CAP)
         .map_err(|e| e.to_string())?;

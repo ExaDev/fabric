@@ -1153,7 +1153,7 @@ impl<P: SwapPeers> CasLeaseStore for SwapStore<P> {
 
 #[cfg(test)]
 mod tests {
-    use fabric_checkpoint::LocalCasStore;
+    use cascade_leasefs::LocalCasLeaseStore;
     use fabric_schema::clock::LeaseTimingPolicy;
     use tokio::sync::{Notify, Semaphore};
 
@@ -1184,7 +1184,7 @@ mod tests {
     }
 
     fn store(dir: &tempfile::TempDir) -> Arc<dyn CasLeaseStore> {
-        Arc::new(LocalCasStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap())
+        Arc::new(LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap())
     }
 
     fn host(number: usize) -> HostId {
