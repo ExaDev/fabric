@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 /// Render a hardened Linux `systemd` service unit for `fabricd`.
+/// The tunnel of a daemon that was killed has no filter any more, so systemd takes it down. `$$` is how a unit writes the `$` that the shell sees.
 pub fn render_systemd_unit(
     bin_path: &Path,
     state_dir: &Path,
@@ -19,6 +20,7 @@ Wants=network-online.target\n\
 [Service]\n\
 Type=simple\n\
 ExecStart={} --state-dir {} --listen {} --socket {}\n\
+ExecStopPost=/bin/sh -c '[ -z \"$$FABRIC_TUNNEL\" ] || ip link set dev \"$$FABRIC_TUNNEL\" down'\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
 NoNewPrivileges=yes\n\

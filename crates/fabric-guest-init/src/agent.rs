@@ -1526,12 +1526,8 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             let swap_total_bytes = parse_kib("SwapTotal:");
             let swap_free_bytes = parse_kib("SwapFree:");
             let swap_used_bytes = swap_total_bytes.saturating_sub(swap_free_bytes);
-            let psi_cpu_bp = std::fs::read_to_string("/proc/pressure/cpu")
-                .map(|s| crate::remexec_ctl::parse_psi_some_avg10_bp(&s))
-                .unwrap_or(0);
-            let psi_mem_bp = std::fs::read_to_string("/proc/pressure/memory")
-                .map(|s| crate::remexec_ctl::parse_psi_some_avg10_bp(&s))
-                .unwrap_or(0);
+            let psi_cpu_bp = crate::remexec_ctl::pressure_bp("cpu");
+            let psi_mem_bp = crate::remexec_ctl::pressure_bp("memory");
             write_frame(
                 &mut stream,
                 &GuestAgentResp::Telemetry {

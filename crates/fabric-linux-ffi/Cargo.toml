@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Isolated Tier B pure-Rust Linux kernel FFI helpers (NBD ioctls, seccomp_unotify, dynamic libcuda.so.1 loader, KVM ARM64 VMM, userfaultfd)"
+description = "Isolated Tier B pure-Rust Linux kernel FFI helpers (NBD ioctls, seccomp_unotify, KVM ARM64 VMM, userfaultfd)"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -21,6 +21,8 @@ serde.workspace = true
 libc = "0.2"
 kvm-ioctls = "0.25"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
+tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

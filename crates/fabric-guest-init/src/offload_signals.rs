@@ -10,6 +10,11 @@ use crate::seams::FleetStream;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SentSignals(u64);
 
+/// Time between attempts to signal a command that is not running yet.
+#[cfg(target_os = "linux")]
+pub(crate) const SIGNAL_RETRY: rustix::event::Timespec =
+    rustix::event::Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+
 /// An id that no other command has.
 pub(crate) fn new_exec_id() -> io::Result<GuestExecId> {
     use std::io::Read;
@@ -35,7 +40,7 @@ pub(crate) fn ask_with_signals(
 
     use fabric_linux_ffi::process_state::send_signal;
     use fabric_linux_ffi::signals::{HeldSignal, HeldSignals};
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::event::{PollFd, PollFlags, poll};
     use rustix::io::retry_on_intr;
 
     use crate::agent::{read_frame, write_frame};
@@ -48,8 +53,6 @@ pub(crate) fn ask_with_signals(
     const SIGTTOU: u32 = 22;
     /// The kernel sends the first to a program that writes to a closed connection, and the second to one whose child ends. Neither is meant for the command.
     const OWN: u64 = 1 << (SIGPIPE - 1) | 1 << (SIGCHLD - 1);
-    /// Time between attempts to signal a command that is not running yet.
-    const RETRY: Timespec = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
 
     let mut held = HeldSignals::hold(!OWN)?;
     write_frame(&mut fleet, request)?;
@@ -58,7 +61,7 @@ pub(crate) fn ask_with_signals(
     let mut sent = SentSignals::default();
     let answer = loop {
         let mut ready = [PollFd::new(&fleet, PollFlags::IN), PollFd::new(&held, PollFlags::IN)];
-        let limit = (!waiting.is_empty()).then_some(&RETRY);
+        let limit = (!waiting.is_empty()).then_some(&SIGNAL_RETRY);
         retry_on_intr(|| poll(&mut ready, limit))?;
         // Also readable once the host is gone, which the read then reports.
         if !ready[0].revents().is_empty() {

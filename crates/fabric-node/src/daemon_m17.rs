@@ -1,6 +1,4 @@
 //! Milestone M17 daemon methods:
-//! - Warm peer slot pool maintenance with automatic PSI/headroom collapse
-//! - PSI-aware peer selection for transparent depth-1 `remexec` offload
 //! - Async peer-to-peer `pipefs` cut-through (`PipeExec` / `PipeCutThrough`)
 //! - Cross-host UDP exchange and `AF_UNIX` stream relay for `sockbridge`
 
@@ -13,8 +11,9 @@ use tokio::net::UdpSocket;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
-use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, write_framed_bytes};
+use crate::daemon::{FabricDaemon, PeerFrameOp, write_framed_bytes};
 use crate::host_sandbox::HostCommand;
+use crate::placement::ChosenPeer;
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
@@ -49,55 +48,7 @@ pub(crate) struct PipeStageResp {
     pub stderr: Vec<u8>,
 }
 
-/// Score a peer for transparent offloading: prefer healthy (non-stalled) peers, warm slots,
-/// lower PSI bucket, and higher free memory (`M22-5`).
-pub fn score_offload_peer(
-    warm_slots_ready: u32,
-    psi_cpu_bp: u32,
-    psi_mem_bp: u32,
-    mem_free_bytes: u64,
-) -> (u8, u8, u32, std::cmp::Reverse<u64>) {
-    let warm_rank = u8::from(warm_slots_ready == 0);
-    let psi_sum = psi_cpu_bp.saturating_add(psi_mem_bp);
-    (
-        u8::from(psi_sum >= 2_500),
-        warm_rank,
-        psi_sum / 500,
-        std::cmp::Reverse(mem_free_bytes),
-    )
-}
-
-/// Return `true` when host memory headroom / PSI requires collapsing warm peer slots.
-pub fn should_collapse_warm_pool(mem_free_bytes: u64, mem_total_bytes: u64, psi_mem_bp: u32) -> bool {
-    if psi_mem_bp >= 1_000 {
-        return true;
-    }
-    mem_total_bytes > 0
-        && mem_free_bytes < 4 * 1024 * 1024 * 1024
-        && mem_free_bytes.saturating_mul(100) / mem_total_bytes < 15
-}
-
 impl FabricDaemon {
-    /// Maintain local warm peer microVM slot reservations, collapsing automatically under pressure.
-    pub(crate) async fn maintain_warm_pool_once(&self) {
-        let mem_free = crate::workspace::probe_mem_free_bytes();
-        let psi_mem = crate::workspace::probe_psi_some_avg10_bp("/proc/pressure/memory");
-        let collapse = should_collapse_warm_pool(mem_free, self.host_caps.mem_total_bytes, psi_mem);
-        let target = if collapse { 0 } else { self.warm_pool_size };
-        let mut slots = self.warm_slots.lock().await;
-        if slots.len() > target {
-            slots.truncate(target);
-        }
-        while slots.len() < target {
-            let idx = slots.len();
-            slots.push(format!("warm-{}-{}", self.identity.node_name, idx));
-        }
-        drop(slots);
-        if collapse {
-            self.collapse_warm_peer_vms().await;
-        }
-    }
-
     pub(crate) async fn handle_m17_peer_op(
         &self,
         op: PeerFrameOp,
@@ -167,31 +118,6 @@ impl FabricDaemon {
             stdout: outcome.stdout,
             stderr: outcome.stderr,
         })
-    }
-
-    /// Choose the best peer for transparent depth-1 offload using warm slots, PSI, and free memory.
-    pub(crate) async fn select_best_offload_peer(&self, arch: Option<&str>) -> Option<PeerEntry> {
-        let inflight = self
-            .inflight_offloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let mut peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-        if let Some(a) = arch {
-            peers.retain(|p| p.meta.arch == a);
-        }
-        peers.sort_by_key(|p| {
-            let linux_rank = u8::from(p.meta.os != "linux");
-            let busy = inflight.get(&p.meta.host_id).copied().unwrap_or(0);
-            let score = score_offload_peer(
-                p.meta.warm_slots_ready.unwrap_or(0),
-                p.meta.psi_cpu_some_avg10_bp.unwrap_or(0),
-                p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
-                p.meta.mem_free_bytes.unwrap_or(0),
-            );
-            (linux_rank, busy, score)
-        });
-        peers.into_iter().next()
     }
 
     /// Handle M17 `GuestFleetReq` variants (`Swap*`, `PipeExec`, `FleetUdpExchange`, `FleetUnixConnect`).
@@ -291,14 +217,17 @@ impl FabricDaemon {
         &self,
         peers: &[Option<String>; 2],
         first: Option<&String>,
-    ) -> Option<PeerEntry> {
+    ) -> Option<ChosenPeer> {
         let [peer_a, peer_b] = peers;
         match (first, peer_a, peer_b) {
-            (None, Some(peer), _) | (Some(_), _, Some(peer)) => self.resolve_target_peer(peer).await.ok(),
-            (None, None, _) => self.select_best_offload_peer(None).await,
+            (None, Some(peer), _) | (Some(_), _, Some(peer)) => {
+                self.resolve_target_peer(peer).await.ok().map(|peer| self.choose(peer))
+            }
+            (None, None, _) => self.choose_best(std::env::consts::ARCH).await,
             (Some(first), _, None) => {
                 let peers = self.peers.lock().await;
-                peers.values().find(|p| p.meta.node_name != *first).cloned()
+                let other = peers.values().find(|p| p.meta.node_name != *first).cloned();
+                other.map(|peer| self.choose(peer))
             }
         }
     }
@@ -324,7 +253,7 @@ impl FabricDaemon {
                 Some(peer) => {
                     let enc = minicbor::to_vec(&req).unwrap_or_default();
                     match self
-                        .call_peer_entry(&peer, PeerFrameOp::PipeCutThrough, enc)
+                        .call_peer_entry(&peer.entry, PeerFrameOp::PipeCutThrough, enc)
                         .await
                     {
                         Ok(r) => minicbor::decode::<PipeStageResp>(&r.payload).map_err(|e| {

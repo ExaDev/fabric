@@ -783,6 +783,39 @@ pub enum GuestFleetReq {
         #[n(0)]
         epoch: u64,
     },
+    /// Run a command of this guest on a peer, with the root filesystem and the workspace of the guest, as if it had started here. Answered with `ExecResult`, with `NotStarted` if it certainly did not start, and otherwise with `Error`.
+    #[n(29)]
+    FleetExecInWorkspace {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        env: Vec<(String, String)>,
+        /// A directory in the workspace.
+        #[n(2)]
+        cwd: String,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+        /// Id for `FleetSignal`.
+        #[n(4)]
+        exec_id: GuestExecId,
+        #[n(5)]
+        process: ProcessAttributes,
+    },
+    /// Run a command that needs a GPU on a host that has one, or let this guest start it with a GPU of its own. Answered with `ExecResult`, `DeviceAttached` or `Error`.
+    #[n(30)]
+    FleetExecGpu {
+        /// The host that has to run it, if any. The guest then gets no GPU of its own.
+        #[n(0)]
+        peer: Option<String>,
+        /// `cuda` or `metal`.
+        #[n(1)]
+        backend: String,
+        #[n(2)]
+        argv: Vec<String>,
+        /// Whether a host that runs it gets the workspace of the guest and returns the changes.
+        #[n(3)]
+        sync_workspace: bool,
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
@@ -912,6 +945,9 @@ pub enum GuestFleetResp {
         #[n(1)]
         not_started: Vec<PoolNodeRefusal>,
     },
+    /// The guest has a GPU passed through to it and has to start the command of its `FleetExecGpu` itself. The host takes the GPU back when the guest closes the connection.
+    #[n(20)]
+    DeviceAttached,
 }
 
 /// Length-prefix maximum for guest/host `minicbor` control frames (16 MiB).

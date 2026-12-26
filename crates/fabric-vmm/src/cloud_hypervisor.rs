@@ -25,15 +25,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::node_bound::MigrationTarget;
-
 const CAS_CHUNK_SIZE: usize = 4096;
-
-/// File in the slot of a VM to which its VMM appends events.
-const EVENT_LOG: &str = "vmm.events.json";
-
-/// Time between two looks at a migration that is under way.
-const MIGRATION_POLL: Duration = Duration::from_millis(50);
 
 /// Pure-Rust HTTP/1.1 client over an `AF_UNIX` stream socket for `cloud-hypervisor --api-socket`.
 #[derive(Debug, Clone)]
@@ -168,18 +160,6 @@ impl ChApiClient {
         Ok(())
     }
 
-    /// Start to send the VM to `target`. The events of the VMM tell how the migration ends.
-    pub async fn vm_send_migration(&self, target: &MigrationTarget) -> FabricResult<()> {
-        let mut body = json!({ "destination_url": target.destination_url });
-        if let Some(tls_dir) = &target.tls_dir {
-            body["tls_dir"] = json!(tls_dir);
-        }
-        let _ = self
-            .request("PUT", "/api/v1/vm.send-migration", Some(&body))
-            .await?;
-        Ok(())
-    }
-
     /// Pass the VFIO device at `sysfs_path` through to the VM under the name `id`.
     pub async fn vm_add_device(&self, sysfs_path: &str, id: &str) -> FabricResult<()> {
         let body = json!({ "path": sysfs_path, "id": id });
@@ -204,17 +184,6 @@ impl ChApiClient {
             .as_array()
             .is_some_and(|devices| devices.iter().any(|device| device["id"] == id));
         Ok(configured || info["device_tree"].get(id).is_some())
-    }
-
-    pub async fn vm_receive_migration(&self, receiver_url: &str) -> FabricResult<()> {
-        let _ = self
-            .request(
-                "PUT",
-                "/api/v1/vm.receive-migration",
-                Some(&json!({ "receiver_url": receiver_url })),
-            )
-            .await?;
-        Ok(())
     }
 
     pub async fn vm_shutdown(&self) -> FabricResult<()> {
@@ -318,25 +287,6 @@ async fn read_http_message(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> 
     }
     stream.read_to_end(&mut raw).await?;
     Ok(raw)
-}
-
-fn event_monitor_arg(slot_dir: &Path) -> String {
-    format!("path={}", slot_dir.join(EVENT_LOG).display())
-}
-
-/// Names of the events that a VMM has written to `path`, without the one that it is still writing.
-fn read_events(path: &Path) -> FabricResult<Vec<String>> {
-    let log = fs::read(path)
-        .map_err(|e| FabricError::Transport(format!("read VMM events {}: {e}", path.display())))?;
-    let mut names = Vec::new();
-    for event in serde_json::Deserializer::from_slice(&log).into_iter::<Value>() {
-        match event {
-            Ok(event) => names.extend(event["event"].as_str().map(str::to_owned)),
-            Err(e) if e.is_eof() => break,
-            Err(e) => return Err(FabricError::InvalidState(format!("parse VMM events: {e}"))),
-        }
-    }
-    Ok(names)
 }
 
 /// Live VM launch specification for `CloudHypervisorDriver::boot_live_vm`.
@@ -464,8 +414,6 @@ impl CloudHypervisorDriver {
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("--api-socket")
             .arg(&api_sock)
-            .arg("--event-monitor")
-            .arg(event_monitor_arg(&slot_dir))
             .arg("--seccomp")
             .arg(if spec.seccomp { "true" } else { "false" })
             .stdout(Stdio::null())
@@ -862,40 +810,6 @@ impl CloudHypervisorDriver {
         snap_res
     }
 
-    /// Send the running VM to `target` by live migration, and wait until it runs there. Its VMM here exits by itself.
-    ///
-    /// # Errors
-    ///
-    /// [`FabricError::Transport`] when the migration failed. The VM then keeps running here, unless the error says that its VMM is gone.
-    pub async fn migrate(&self, vm_id: [u8; 16], target: &MigrationTarget) -> FabricResult<()> {
-        let events = self.slot_dir(vm_id).await?.join(EVENT_LOG);
-        let client = self.api_client(vm_id).await?;
-        let before = read_events(&events)?.len();
-        client.vm_send_migration(target).await?;
-        loop {
-            // Asked before the events are read: a VMM that is gone by now has written its last one.
-            let running = client.vm_info().await.is_ok();
-            for event in read_events(&events)?.split_off(before) {
-                match event.as_str() {
-                    "migration-finished" => return Ok(()),
-                    "migration-failed" | "migration-cancelled" => {
-                        return Err(FabricError::Transport(format!(
-                            "the VM was not sent to {}: {event}",
-                            target.destination_url
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-            if !running {
-                return Err(FabricError::Transport(
-                    "the VMM is gone and did not say how the migration ended".into(),
-                ));
-            }
-            tokio::time::sleep(MIGRATION_POLL).await;
-        }
-    }
-
     /// Pre-spawn an idle `cloud-hypervisor --api-socket` waiting for fast `vm.restore`.
     pub async fn spawn_waiting_ch(&self, vm_id: [u8; 16], seccomp: bool) -> FabricResult<ChApiClient> {
         let (slot_dir, api_sock, vsock_sock) = {
@@ -916,8 +830,6 @@ impl CloudHypervisorDriver {
         let mut child = Command::new(&self.binary_path)
             .arg("--api-socket")
             .arg(&api_sock)
-            .arg("--event-monitor")
-            .arg(event_monitor_arg(&slot_dir))
             .arg("--seccomp")
             .arg(if seccomp { "true" } else { "false" })
             .stdout(Stdio::null())
@@ -1141,8 +1053,7 @@ impl VmmDriver for CloudHypervisorDriver {
         vm_id[0] = 0xc4;
         let nonce = BootTime::now().as_millis();
         vm_id[1..9].copy_from_slice(&nonce.to_le_bytes());
-        let id_len = u64::try_from(self.slots.lock().await.len()).unwrap_or(0) + 1;
-        vm_id[9..16].copy_from_slice(&id_len.to_le_bytes()[0..7]);
+        vm_id[9..16].copy_from_slice(&crate::next_slot_number());
 
         let slot_dir = self.state_dir.join(format!("ch-vms/{}", crate::hex(&vm_id)));
         fs::create_dir_all(&slot_dir)

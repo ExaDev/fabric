@@ -8,6 +8,8 @@ pub mod agent;
 mod commands;
 #[cfg(unix)]
 pub mod devtrap;
+#[cfg(unix)]
+pub mod held_connection;
 #[cfg(target_os = "linux")]
 pub mod intercept;
 #[cfg(unix)]
@@ -18,6 +20,11 @@ mod offload_signals;
 mod own_state;
 #[cfg(unix)]
 pub mod pid1;
+#[cfg(target_os = "linux")]
+pub mod exec_agent;
+#[cfg(target_os = "linux")]
+#[path = "../../fabric-remexec-preload/src/local_programs.rs"]
+mod local_programs;
 #[cfg(unix)]
 pub mod remexec_ctl;
 #[cfg(target_os = "linux")]
