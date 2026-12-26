@@ -639,27 +639,9 @@ mod tests {
     use fabric_schema::identity::{FabricId, derive_entity_id};
     use fabric_schema::runtime::BootPayloadSpec;
 
-    #[tokio::test]
-    async fn level0_unikernel_claim_and_lifecycle() {
-        let dir = tempfile::tempdir().unwrap();
-        let elf_path = dir.path().join("unikraft.elf");
-        fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00unikraft-boot").unwrap();
-        let kernel_digest = LocalSandboxVmmDriver::verify_elf_file(&elf_path).unwrap();
-
-        let driver = LocalSandboxVmmDriver::open(dir.path(), 8, 4096).unwrap();
-        let runtime = CoreKvmRuntime::new(
-            driver,
-            HostId([0x11; 32]),
-            FabricId([0xfa, 0xb0, 0x01, 0x02, 0x03]),
-            KvmLevel::Level0Unikernel,
-        );
-        assert_eq!(
-            runtime.capabilities().liveness_and_idle_source,
-            LivenessAndIdleSource::HostFlowAndProxy
-        );
-
+    fn claim_spec(kernel_digest: Digest32) -> RuntimeClaimSpec {
         let ent = derive_entity_id(b"host_pk", b"unikernel-1").unwrap();
-        let spec = RuntimeClaimSpec {
+        RuntimeClaimSpec {
             session_id: [0x22; 16],
             entity_id: ent,
             runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
@@ -683,15 +665,56 @@ mod tests {
             vcpus: 1,
             memory_bytes: 64 * 1024 * 1024,
             extra: BTreeMap::new(),
-        };
+        }
+    }
 
-        let handle = runtime.claim(spec).await.unwrap();
+    #[tokio::test]
+    async fn level0_unikernel_claim_and_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let elf_path = dir.path().join("unikraft.elf");
+        fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00unikraft-boot").unwrap();
+        let kernel_digest = LocalSandboxVmmDriver::verify_elf_file(&elf_path).unwrap();
+
+        let driver = LocalSandboxVmmDriver::open(dir.path(), 8, 4096).unwrap();
+        let runtime = CoreKvmRuntime::new(
+            driver,
+            HostId([0x11; 32]),
+            FabricId([0xfa, 0xb0, 0x01, 0x02, 0x03]),
+            KvmLevel::Level0Unikernel,
+        );
+        assert_eq!(
+            runtime.capabilities().liveness_and_idle_source,
+            LivenessAndIdleSource::HostFlowAndProxy
+        );
+
+        let handle = runtime.claim(claim_spec(kernel_digest)).await.unwrap();
         assert_eq!(handle.runtime_id.as_str(), RuntimeId::CORE_KVM);
 
         runtime.resize(&handle, 2, 128 * 1024 * 1024).await.unwrap();
         let ckpt = runtime.checkpoint(&handle).await.unwrap();
         assert_ne!(ckpt.cas_root.0, [0u8; 32]);
         runtime.quiesce(&handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_payload_is_refused_ends_its_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = LocalSandboxVmmDriver::open(dir.path(), 1, 4096).unwrap();
+        let vm_id = driver.warm_pool.lock().await[0];
+        // A directory where the manifest goes makes the write fail on every platform.
+        let manifest = format!("vmm/slots/{}/artifact_root.cbor", hex(&vm_id));
+        fs::create_dir_all(dir.path().join(manifest)).unwrap();
+        let runtime = CoreKvmRuntime::new(
+            driver,
+            HostId([0x11; 32]),
+            FabricId([0xfa, 0xb0, 0x01, 0x02, 0x03]),
+            KvmLevel::Level0Unikernel,
+        );
+
+        let refused = runtime.claim(claim_spec(Digest32([0x33; 32]))).await;
+        assert!(matches!(refused, Err(FabricError::Transport(_))));
+        assert!(runtime.driver().vms.lock().await[&vm_id].quiesced);
+        assert!(runtime.sessions.lock().await.is_empty());
     }
 
     #[test]
