@@ -64,6 +64,9 @@ async fn an_egress_route_is_added_shown_and_removed() {
     assert!(added.status.success(), "{added:?}");
     assert_eq!(shown(dir.path(), "egress").await, "forge https://forge.example/team vms=builder");
     assert_eq!(shown(dir.path(), "ingress").await, "");
+    let vaults = fabric(dir.path(), &["vaults"], "").await;
+    let vaults = String::from_utf8(vaults.stdout).unwrap();
+    assert!(vaults.starts_with("egress forge sharing 1: 1 of 1 holders"), "{vaults}");
 
     let removed = fabric(dir.path(), &["egress", "remove", "forge"], "").await;
     assert!(removed.status.success(), "{removed:?}");
