@@ -16,6 +16,7 @@ use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use fabric_control::ControlQuorum;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_ledger::FabricLedger;
+use fabric_otel::OtelRingStore;
 use fabric_schema::clock::{BootTime, ClockSourceKind};
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
@@ -1936,6 +1937,7 @@ pub struct FabricDaemon {
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
+    pub(crate) telemetry: OtelRingStore,
 }
 
 impl std::fmt::Debug for FabricDaemon {
@@ -2019,6 +2021,9 @@ impl FabricDaemon {
         let store = crate::local_cas::open(&config.state_dir).await?;
         let cas_persisted_gen = store.persisted_gen()?;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
+
+        let telemetry =
+            OtelRingStore::open(&config.state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)?;
 
         let tcp_listener = TcpListener::bind(config.listen_addr)
             .await
@@ -2139,6 +2144,7 @@ impl FabricDaemon {
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(StopSignal::default()),
+            telemetry,
         };
 
         let tcp_daemon = daemon.clone();
@@ -2531,6 +2537,11 @@ impl FabricDaemon {
 
     pub fn socket_path(&self) -> &Path {
         &self.config.socket_path
+    }
+
+    /// The ring that holds the telemetry of this node and its guests.
+    pub fn telemetry(&self) -> &OtelRingStore {
+        &self.telemetry
     }
 
     pub fn identity(&self) -> &HostIdentityAnchor {
@@ -3539,7 +3550,11 @@ impl FabricDaemon {
                     .await;
                 return Ok(());
             }
+            let span = crate::telemetry::control_span(&req);
             let resp = self.handle_control_req(req).await;
+            if let Some(span) = span {
+                crate::telemetry::end_control_span(span, &resp);
+            }
             let bytes = minicbor::to_vec(&resp)
                 .map_err(|e| FabricError::InvalidState(format!("encode control resp: {e}")))?;
             write_framed_bytes(&mut stream, &bytes).await?;
@@ -6544,6 +6559,7 @@ impl FabricDaemon {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
+            GuestFleetReq::OtlpStream => return self.serve_guest_otlp(vm_id_hex, stream).await,
             GuestFleetReq::FleetSignal { exec_id, signal, all } => {
                 let resp = self.serve_fleet_signal(vm_id_hex, exec_id, signal, all).await;
                 if let Ok(b) = send_resp(resp) {

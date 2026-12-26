@@ -16,6 +16,7 @@ fabric-adopt = { path = "../fabric-adopt" }
 fabric-control = { path = "../fabric-control" }
 fabric-ledger = { path = "../fabric-ledger" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
+fabric-otel = { path = "../fabric-otel" }
 fabric-proxy = { path = "../fabric-proxy" }
 fabric-sched = { path = "../fabric-sched" }
 fabric-vmm = { path = "../fabric-vmm" }
@@ -26,6 +27,7 @@ clap.workspace = true
 ed25519-dalek.workspace = true
 linkd-fabric.workspace = true
 minicbor.workspace = true
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 overwire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
