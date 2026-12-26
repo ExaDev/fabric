@@ -237,7 +237,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .await
         .unwrap();
     }
-    let (ring_len, total_appended, dropped) = otel.ring_stats(OtelSignalKind::Metrics).await;
+    let (ring_len, total_appended, dropped) = otel.ring_stats(OtelSignalKind::Metrics).await.unwrap();
     assert_eq!(ring_len, 32);
     assert_eq!(total_appended, 1000);
     assert_eq!(dropped, 968);

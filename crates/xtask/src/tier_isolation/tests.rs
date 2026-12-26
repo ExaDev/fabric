@@ -162,7 +162,7 @@ fn the_otel_exemption_is_per_crate_and_per_dependency() {
     assert_eq!(
         check_crates(&workspace(&[(
             "fabric-otel",
-            &["opentelemetry_sdk", "opentelemetry-otlp"]
+            &["opentelemetry_sdk", "opentelemetry-otlp", "tonic", "prost"]
         )])),
         Vec::<String>::new()
     );
@@ -180,6 +180,14 @@ fn the_otel_exemption_is_per_crate_and_per_dependency() {
     one(
         check_crates(&workspace(&[("fabric-control", &["opentelemetry-otlp"])])),
         "'opentelemetry-otlp'",
+    );
+    one(
+        check_crates(&workspace(&[("fabric-proxy", &["tonic"])])),
+        "'tonic'",
+    );
+    one(
+        check_crates(&workspace(&[("fabric-schema", &["prost"])])),
+        "'prost'",
     );
 }
 
