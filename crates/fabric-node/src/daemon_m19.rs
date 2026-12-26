@@ -21,6 +21,7 @@ use remexec::pool::{NO_RESULT, PoolNode};
 use crate::daemon::{ExecRunPayload, FabricDaemon, VmCommand};
 #[cfg(unix)]
 use crate::daemon::write_framed_bytes;
+use crate::host_scheduler::{demand, larger, whole_vcpus};
 use crate::offload::OffloadSource;
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use crate::workspace::{LentWorkspace, WorkspaceBundleManifest, owner_store};
@@ -334,6 +335,14 @@ impl FabricDaemon {
         if !apply {
             return Ok(sizing);
         }
+        // Before anything changes, because the microVM may have to stop to get its new size.
+        if let Some(vm) =
+            self.vms.lock().await.values().find(|v| v.info.vm_name.as_deref() == Some(vm_name))
+        {
+            let has = demand(vm.info.vcpus, vm.info.memory_bytes);
+            vm.room.resize(larger(has, demand(sizing.vcpus, sizing.memory_bytes)))?;
+            vm.room.resize(has)?;
+        }
 
         let mut records = self.load_persistent_vm_records();
         let Some(rec_idx) = records.iter().position(|r| r.vm_name == vm_name) else {
@@ -429,12 +438,42 @@ impl FabricDaemon {
         target_vcpus: u32,
         target_memory_bytes: u64,
     ) -> FabricResult<crate::daemon::DaemonVmInfo> {
-        use fabric_vmm::core_vmm::driver::call_worker;
-        use fabric_vmm::core_vmm::protocol::{CoreVmmWorkerReq, CoreVmmWorkerResp};
-
         let target_vcpus = target_vcpus.max(1);
         let align = crate::sizing::VIRTIO_MEM_ALIGN_BYTES;
         let target_mem = ((target_memory_bytes / align) * align).max(512 * 1024 * 1024);
+
+        let (vid, before) = {
+            let guard = self.vms.lock().await;
+            let Some(v) = guard
+                .values()
+                .find(|v| v.info.vm_name.as_deref() == Some(vm_name))
+            else {
+                return Err(FabricError::NotFound(format!(
+                    "vm '{vm_name}' not running on {}",
+                    self.identity.node_name
+                )));
+            };
+            let before = demand(v.info.vcpus, v.info.memory_bytes);
+            v.room.resize(larger(before, demand(target_vcpus, target_mem)))?;
+            (v.info.vm_id_hex.clone(), before)
+        };
+        let resized = self.resize_core_vmm(vm_name, target_vcpus, target_mem).await;
+        if let Some(v) = self.vms.lock().await.get(&vid) {
+            let has = resized.as_ref().map_or(before, |info| demand(info.vcpus, info.memory_bytes));
+            v.room.resize(has)?;
+        }
+        resized
+    }
+
+    /// Give the microVM `vm_name`, which has the room for it, its new size.
+    async fn resize_core_vmm(
+        &self,
+        vm_name: &str,
+        target_vcpus: u32,
+        target_mem: u64,
+    ) -> FabricResult<crate::daemon::DaemonVmInfo> {
+        use fabric_vmm::core_vmm::driver::call_worker;
+        use fabric_vmm::core_vmm::protocol::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 
         let (vid, api_sock, unmodified) = {
             let guard = self.vms.lock().await;
@@ -587,6 +626,10 @@ impl FabricDaemon {
             if self.is_vm_migrating(&vm_name) {
                 continue;
             }
+            // The microVM may keep what it has, and take what the owner of this host leaves.
+            let left = self.local_room();
+            let local_budget_vcpus = local_budget_vcpus.min(cur_vcpus.saturating_add(whole_vcpus(left)));
+            let local_budget_mem = local_budget_mem.min(cur_mem.saturating_add(left.mem_bytes));
             #[cfg(unix)]
             let telem = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -630,6 +673,9 @@ impl FabricDaemon {
                         is_local: false,
                     };
                     let (bv, bm) = crate::sizing::compute_active_host_budget(&ps, &policy);
+                    self.check_target(&p.meta, cur_vcpus, cur_mem).ok()?;
+                    let room = self.scheduler.room_on(&p.meta).ok()?;
+                    let (bv, bm) = (bv.min(whole_vcpus(room)), bm.min(room.mem_bytes));
                     (bv > cur_vcpus || bm > cur_mem).then_some((p.clone(), bv, bm))
                 })
                 .max_by_key(|(_, bv, bm)| (*bm, *bv));

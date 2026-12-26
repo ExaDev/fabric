@@ -49,6 +49,7 @@ use crate::daemon_m20::{
 use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
 use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
+use crate::host_scheduler::GuestRoom;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
@@ -222,6 +223,7 @@ pub(crate) struct CoreVmmTestPagingResp {
 
 pub(crate) struct CoreVmmMigStaging {
     pub dst_vm_id: [u8; 16],
+    pub(crate) room: GuestRoom,
     pub dst_vm_id_hex: String,
     pub vm_name: String,
     pub vcpus: u32,
@@ -838,6 +840,9 @@ impl FabricDaemon {
                 self.cleanup_core_vmm_staging_entry(old_cst).await;
             }
         }
+        let room = self
+            .admit_guest(Some(&req.vm_name), req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024))
+            .await?;
         let dst_vm_id = *blake3::hash(
             format!("core.vmm/dst/{}/{}", req.mig_id, BootTime::now().as_millis()).as_bytes(),
         )
@@ -911,6 +916,7 @@ impl FabricDaemon {
             req.mig_id.clone(),
             CoreVmmMigStaging {
                 dst_vm_id,
+                room,
                 dst_vm_id_hex: dst_vm_id_hex.clone(),
                 vm_name: req.vm_name.clone(),
                 vcpus: req.vcpus.max(1),
@@ -1142,6 +1148,7 @@ impl FabricDaemon {
                 st.dst_vm_id_hex.clone(),
                 TrackedDaemonVm {
                     vm_id: st.dst_vm_id,
+                    room: st.room,
                     info: info.clone(),
                     live_ch: false,
                     live_core_vmm_sock: Some(st.api_socket),
@@ -1272,7 +1279,7 @@ impl FabricDaemon {
             return;
         }
         self.reap_stale_core_vmm_staging().await;
-        let candidates: Vec<(String, Option<String>)> = self
+        let candidates: Vec<(String, Option<String>, u32, u64)> = self
             .vms
             .lock()
             .await
@@ -1280,13 +1287,15 @@ impl FabricDaemon {
             .filter(|v| v.live_core_vmm_sock.is_some() && v.info.persistent == Some(true))
             .filter(|v| !self.usage.is_throttled(v.vm_id))
             .filter(|v| v.binds.held == 0)
-            .filter_map(|v| v.info.vm_name.clone().map(|n| (n, v.info.standby_shadow.clone())))
+            .filter_map(|v| v.info.vm_name.clone().map(|n| {
+                (n, v.info.standby_shadow.clone(), v.info.vcpus, v.info.memory_bytes)
+            }))
             .collect();
         if candidates.is_empty() {
             return;
         }
 
-        for (vm_name, standby_hint) in candidates {
+        for (vm_name, standby_hint, vcpus, memory_bytes) in candidates {
             if self.is_vm_migrating(&vm_name) {
                 continue;
             }
@@ -1342,7 +1351,7 @@ impl FabricDaemon {
                         .runtimes
                         .as_deref()
                         .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"));
-                if has_core_vmm {
+                if has_core_vmm && self.check_target(&p.meta, vcpus, memory_bytes).is_ok() {
                     vmm_peers.push((p.meta.node_name.clone(), link.rtt_us));
                 }
             }
@@ -1926,6 +1935,7 @@ impl FabricDaemon {
             .unwrap_or_else(|| src_vm_id_hex.clone());
         // An existing shadow stays armed when there is no link for its successor.
         let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
+        self.check_target(&shadow_peer.meta, src_info.vcpus, src_info.memory_bytes)?;
         let links = self.shadow_links(&shadow_peer).await?;
         if self.is_vm_migrating(&canonical_name) {
             return Err(FabricError::InvalidState(format!(
@@ -2964,6 +2974,7 @@ pub(crate) mod tests {
         id: &str,
         for_shadow: bool,
         created_at_boot_ms: u64,
+        room: GuestRoom,
     ) -> CoreVmmMigStaging {
         let slot_dir = state_dir.join("core-vmm").join(id);
         let snap_dir = slot_dir.join("mig-snap");
@@ -2971,6 +2982,7 @@ pub(crate) mod tests {
         fs::write(snap_dir.join("memory.raw"), b"dummy").unwrap();
         CoreVmmMigStaging {
             dst_vm_id: [1; 16],
+            room,
             dst_vm_id_hex: id.into(),
             vm_name: "default".into(),
             vcpus: 1,
@@ -3009,9 +3021,10 @@ pub(crate) mod tests {
         .unwrap();
 
         let now_ms = BootTime::now().as_millis();
-        let orphan_shadow = staged_vm(dir.path(), "aaaa1111", true, now_ms);
-        let stale_mig = staged_vm(dir.path(), "bbbb2222", false, now_ms);
-        let active_shadow = staged_vm(dir.path(), "cccc3333", true, now_ms);
+        let room = async || daemon.admit_guest(None, 1, 64 << 20).await.unwrap();
+        let orphan_shadow = staged_vm(dir.path(), "aaaa1111", true, now_ms, room().await);
+        let stale_mig = staged_vm(dir.path(), "bbbb2222", false, now_ms, room().await);
+        let active_shadow = staged_vm(dir.path(), "cccc3333", true, now_ms, room().await);
         {
             let mut map = daemon.core_vmm_mig_staging.lock().await;
             map.insert("mig-orphan-shadow".into(), orphan_shadow);

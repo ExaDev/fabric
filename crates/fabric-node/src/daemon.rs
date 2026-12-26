@@ -53,6 +53,7 @@ use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionM
 use crate::routes::{Route, RouteKey, RouteSecret, RouteStore};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
+use crate::host_scheduler::{GuestOffer, GuestRoom, HostScheduler};
 use crate::stop_signal::StopSignal;
 use crate::tunnel::{Tunnel, TunnelConfig};
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
@@ -63,10 +64,6 @@ use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
 use fabric_adopt::FabricAdoptBridge;
-use fabric_sched::{
-    FabricScheduler, HostCapacityProfile, StoragePoolHeadroom, StorageUse, SynchronicityClass,
-    WorkloadPlacementRequest,
-};
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
@@ -74,7 +71,7 @@ use fabric_schema::guest_rpc::{
     GuestFleetResp, GuestLoopbackRoute, GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
     SecretFile,
 };
-use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
+use fabric_schema::identity::FabricId;
 use fabric_schema::route::LoopbackScope;
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
 use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
@@ -149,6 +146,9 @@ pub struct PeerMeta {
     /// Names of what the daemon understands beyond the first form of its requests; absent from one older than the list.
     #[n(20)]
     pub capabilities: Option<Vec<String>>,
+    /// What the host still takes; absent from a daemon older than the field, which takes what it has.
+    #[n(21)]
+    pub guests: Option<GuestOffer>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -2006,9 +2006,11 @@ pub(crate) struct VmBinds {
     pub(crate) held: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct TrackedDaemonVm {
     pub(crate) vm_id: [u8; 16],
+    /// What the microVM takes of this host.
+    pub(crate) room: GuestRoom,
     pub(crate) info: DaemonVmInfo,
     pub(crate) live_ch: bool,
     pub(crate) live_core_vmm_sock: Option<PathBuf>,
@@ -2077,6 +2079,10 @@ pub struct FabricDaemon {
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
     pub(crate) machine_owners: Arc<AsyncMutex<MachineOwnershipRegistry>>,
+    /// Decides what runs where, by what `machine_owners` allows.
+    pub(crate) scheduler: HostScheduler,
+    /// Wakes the task that follows a change of `machine_owners`.
+    pub(crate) owners_changed: Arc<tokio::sync::Notify>,
     /// Decides on changes to `machine_owners`.
     pub(crate) control: Arc<ControlQuorum>,
     pub(crate) ledger: Arc<FabricLedger>,
@@ -2313,6 +2319,8 @@ impl FabricDaemon {
             elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
+            scheduler: HostScheduler::new(&machine_owners),
+            owners_changed: Arc::default(),
             machine_owners: Arc::new(AsyncMutex::new(machine_owners)),
             control,
             ledger: Arc::new(ledger),
@@ -2552,64 +2560,7 @@ impl FabricDaemon {
 
         daemon.spawn_usage_exchange();
 
-        let reconcile_daemon = daemon.clone();
-        tokio::spawn(async move {
-            let records = reconcile_daemon.load_persistent_vm_records();
-            if !records.is_empty() && !reconcile_daemon.config.bootstrap_peers.is_empty() {
-                for _ in 0..3 {
-                    reconcile_daemon.gossip_and_check_failover_once().await;
-                    tokio::time::sleep(Duration::from_millis(800)).await;
-                }
-            }
-            for rec in records {
-                if reconcile_daemon
-                    .startup_remote_lease_blocks_boot(&rec.vm_name)
-                    .await
-                {
-                    eprintln!(
-                        "fabricd: skipping local auto-reconcile for '{}'; active remote lease exists (anti-split-brain)",
-                        rec.vm_name
-                    );
-                    continue;
-                }
-                eprintln!(
-                    "fabricd: auto-reconciling persistent vm '{}' (rootfs={:?})",
-                    rec.vm_name, rec.rootfs_image
-                );
-                let artefact = BootArtefact {
-                    kernel: rec.kernel_path.clone(),
-                    initrd: rec.initrd_path.clone(),
-                    rootfs_image: rec.rootfs_image.clone(),
-                    persistent: true,
-                };
-                let boot = reconcile_daemon.vm_boot_interactive(
-                    rec.kernel_path,
-                    rec.initrd_path,
-                    rec.cmdline,
-                    rec.vcpus,
-                    rec.memory_bytes,
-                    None,
-                    rec.workspace_dir,
-                    rec.workspace_id,
-                    rec.enable_rosetta,
-                    Some(rec.vm_name.clone()),
-                    rec.rootfs_image,
-                    true,
-                    rec.unmodified,
-                    rec.enable_gpu,
-                );
-                let booted = match rec.consumer {
-                    Some(consumer) => reconcile_daemon.boot_metered(consumer, artefact, boot).await,
-                    None => boot.await,
-                };
-                if let Err(e) = booted {
-                    eprintln!(
-                        "fabricd: failed to auto-reconcile persistent vm '{}': {e}",
-                        rec.vm_name
-                    );
-                }
-            }
-        });
+        daemon.spawn_owner_watch();
 
         let auto_shadow_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -2785,7 +2736,7 @@ impl FabricDaemon {
     }
 
     pub fn local_meta(&self) -> PeerMeta {
-        PeerMeta {
+        let mut meta = PeerMeta {
             node_name: self.identity.node_name.clone(),
             host_id: self.identity.host_id,
             hw_pubkey: self.identity.hw_pubkey,
@@ -2814,7 +2765,10 @@ impl FabricDaemon {
             )),
             warm_slots_ready: Some(self.warm_slots_ready.load(Ordering::Relaxed)),
             capabilities: Some(crate::capabilities::names()),
-        }
+            guests: None,
+        };
+        meta.guests = Some(self.scheduler.offer(&meta));
+        meta
     }
 
     /// Wait until shutdown is triggered via control RPC or external signal.
@@ -3444,10 +3398,10 @@ impl FabricDaemon {
             | PeerFrameOp::ExecRunProcessInput) => {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
-                let outcome = if req.gpu_native.is_some() {
-                    self.run_exec_on_host(&req).await
-                } else {
-                    self.execute_in_rootfs_matched_warm_peer_vm(&req).await
+                let outcome = match self.refuse_work_if_closed() {
+                    Err(refusal) => Err(refusal),
+                    Ok(()) if req.gpu_native.is_some() => self.run_exec_on_host(&req).await,
+                    Ok(()) => self.execute_in_rootfs_matched_warm_peer_vm(&req).await,
                 };
                 crate::offload::answer_to_peer(op, PeerFrameOp::ExecResult, outcome)
             }
@@ -3477,6 +3431,7 @@ impl FabricDaemon {
                 Ok((PeerFrameOp::WorkspaceSyncPush, bytes))
             }
             PeerFrameOp::GpuDispatchRemote => {
+                self.refuse_work_if_closed()?;
                 let req: GpuDispatchReq = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode GpuDispatchRemote: {e}"))
                 })?;
@@ -3517,7 +3472,10 @@ impl FabricDaemon {
             op @ (PeerFrameOp::ExecBinaryRemote | PeerFrameOp::ExecBinaryProcessRemote) => {
                 let req: ExecBinaryPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
-                let outcome = self.execute_in_warm_x86_peer_vm(&req).await;
+                let outcome = match self.refuse_work_if_closed() {
+                    Err(refusal) => Err(refusal),
+                    Ok(()) => self.execute_in_warm_x86_peer_vm(&req).await,
+                };
                 crate::offload::answer_to_peer(op, op, outcome)
             }
             PeerFrameOp::RootfsBlockHashes => {
@@ -3714,7 +3672,10 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode hydrate count: {e}")))?;
                 Ok((PeerFrameOp::WorkspaceHydrateRemote, bytes))
             }
-            PeerFrameOp::GpuSession => self.handle_gpu_session(env.sender_host_id, &env.payload).await,
+            PeerFrameOp::GpuSession => {
+                self.refuse_work_if_closed()?;
+                self.handle_gpu_session(env.sender_host_id, &env.payload).await
+            }
             other => {
                 if let Some(res) = self
                     .handle_m16_peer_op(env.sender_host_id, other, &env.payload)
@@ -4377,7 +4338,7 @@ impl FabricDaemon {
         }
     }
 
-    async fn vm_boot(
+    pub(crate) async fn vm_boot(
         &self,
         kernel_path: String,
         initrd_path: Option<String>,
@@ -4406,6 +4367,7 @@ impl FabricDaemon {
             ));
         }
 
+        let room = self.admit_guest(None, vcpus.max(1), memory_bytes.max(16 * 1024 * 1024)).await?;
         let mut vz_outcome = None;
         let kind = SlotKind::of(&rt, use_live_vz || use_live_ch);
         let content = SlotContent::boot(&kpath, initrd_path.as_deref());
@@ -4467,6 +4429,7 @@ impl FabricDaemon {
             vm_id_hex,
             TrackedDaemonVm {
                 vm_id,
+                room,
                 info: info.clone(),
                 live_ch,
                 live_core_vmm_sock: None,
@@ -4995,6 +4958,7 @@ impl FabricDaemon {
         } else {
             memory_bytes.max(128 * 1024 * 1024)
         };
+        let room = self.admit_guest(vm_name.as_deref(), eff_vcpus, eff_mem).await?;
         let persistent_ws_dir = if persistent {
             workspace_dir.clone().or_else(|| {
                 vm_name.as_deref().map(|n| {
@@ -5375,6 +5339,7 @@ impl FabricDaemon {
             vm_id_hex.clone(),
             TrackedDaemonVm {
                 vm_id,
+                room,
                 info: info.clone(),
                 live_ch,
                 live_core_vmm_sock,
@@ -5489,142 +5454,6 @@ impl FabricDaemon {
         Err(FabricError::Transport(format!(
             "timed out waiting for guest AF_VSOCK agent on {vm_id_hex}: {last_err}; serial_tail={tail}"
         )))
-    }
-
-    fn build_host_capacity_profile(
-        meta: &PeerMeta,
-        override_arch_any: bool,
-    ) -> HostCapacityProfile {
-        let mut supported_runtimes = Vec::new();
-        if let Some(rts) = &meta.runtimes {
-            for r in rts {
-                if let Ok(id) = RuntimeId::new(r) {
-                    supported_runtimes.push(id);
-                }
-            }
-        }
-        if supported_runtimes.is_empty() {
-            let defaults: &[&str] = if meta.os == "macos" {
-                if meta.arch == "aarch64" {
-                    &["core.vmm", "core.vz"]
-                } else {
-                    &["core.vz"]
-                }
-            } else if meta.arch == "aarch64" {
-                &["core.vmm", "core.kvm"]
-            } else {
-                &["core.kvm"]
-            };
-            for r in defaults {
-                if let Ok(id) = RuntimeId::new(*r) {
-                    supported_runtimes.push(id);
-                }
-            }
-        }
-        let cores = u64::from(meta.cpu_cores.unwrap_or(2).max(1));
-        let mem = meta.mem_total_bytes.unwrap_or(8 << 30).max(512 << 20);
-        let arch = if override_arch_any {
-            "any".to_string()
-        } else {
-            meta.arch.clone()
-        };
-        HostCapacityProfile {
-            host_id: meta.host_id,
-            supported_runtimes,
-            arch: arch.clone(),
-            cpu_abi_profile: arch,
-            region: "fleet".to_string(),
-            fault_domain: FaultDomainTuple {
-                site: "fleet".to_string(),
-                host: meta.node_name.clone(),
-                rack_or_switch: None,
-                shared_domain_id: None,
-                asn: None,
-            },
-            cpu_total_millis: cores.saturating_mul(1_000),
-            cpu_free_millis: cores.saturating_mul(1_000),
-            mem_total_bytes: mem,
-            mem_free_bytes: mem,
-            storage_pools: vec![StoragePoolHeadroom::standard(100 << 30)],
-            tier_ceiling_pct: 100,
-            net_credit_balance: 0,
-            max_debit: 1_000,
-            peer_link_tiers: BTreeMap::new(),
-        }
-    }
-
-    /// Select a placement target using `FabricScheduler` (returning `None` for local host).
-    pub async fn select_placement_peer(
-        &self,
-        target_peer: Option<&str>,
-        required_arch: Option<&str>,
-        required_gpu: bool,
-        vcpus: u32,
-        memory_bytes: u64,
-    ) -> FabricResult<Option<PeerEntry>> {
-        let local_meta = self.local_meta();
-        if let Some(target) = target_peer {
-            if self.is_this_node(target).await {
-                return Ok(None);
-            }
-            return Ok(Some(self.resolve_target_peer(target).await?));
-        }
-
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-        let override_any = required_arch.is_none();
-        let req_arch = required_arch.unwrap_or("any").to_string();
-
-        let runtime_candidates: Vec<&str> = if required_gpu {
-            vec!["ext.nvidia/cuda-rpc", "ext.apple/metal-objc2"]
-        } else {
-            vec!["core.vmm", "core.kvm", "core.vz"]
-        };
-
-        let mut last_err = None;
-        let now = BootTime::now();
-        let owners = self.machine_owners.lock().await;
-        for rt_str in runtime_candidates {
-            let Ok(rt_id) = RuntimeId::new(rt_str) else {
-                continue;
-            };
-            let mut sched = FabricScheduler::new();
-            sched.upsert_host(Self::build_host_capacity_profile(&local_meta, override_any));
-            for p in &peers {
-                sched.upsert_host(Self::build_host_capacity_profile(&p.meta, override_any));
-            }
-            sched.follow_owners(&owners);
-            let req = WorkloadPlacementRequest {
-                entity_id: EntityId(local_meta.host_id.0),
-                tenant_id: "fleet-vm".to_string(),
-                runtime_id: rt_id,
-                synchronicity: SynchronicityClass::RealTimeInteractive,
-                required_arch: req_arch.clone(),
-                required_abi: req_arch.clone(),
-                cpu_millis: u64::from(vcpus.max(1)).saturating_mul(1_000),
-                mem_bytes: memory_bytes.max(128 << 20),
-                storage_bytes: 0,
-                storage_use: StorageUse::HotStaging,
-                residency_allow: Vec::new(),
-                anti_affinity_sites: Vec::new(),
-                preferred_peer: None,
-                queued_since_boot: now,
-            };
-            match sched.place_workload(&req, now) {
-                Ok(decision) => {
-                    if decision.host_id == local_meta.host_id {
-                        return Ok(None);
-                    }
-                    if let Some(peer) = peers.iter().find(|p| p.meta.host_id == decision.host_id).cloned()
-                    {
-                        return Ok(Some(peer));
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            FabricError::Denied("no fleet host matched scheduling constraints".into())
-        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6333,6 +6162,11 @@ impl FabricDaemon {
                 "vm {src_vm_id_hex} is already running on {dst_node}"
             )));
         }
+        // Before the source stops, which it does before the microVM starts at the target if the move is not live.
+        match &dst_peer {
+            Some(peer) => self.check_target(&peer.meta, src_info.vcpus, src_info.memory_bytes)?,
+            None => drop(self.admit_guest(None, src_info.vcpus, src_info.memory_bytes).await?),
+        }
 
         let _hold = match &src_loc {
             VmLocation::Local(id) => self.hold_vm_for_move(id).await?,
@@ -6556,6 +6390,7 @@ impl FabricDaemon {
         let req_backend = backend.map(|s| s.to_ascii_lowercase());
         #[cfg(target_os = "macos")]
         {
+            use fabric_schema::identity::EntityId;
             use fabric_schema::runtime::{
                 ArtifactRoot, LivenessAndIdleSource, MediaType, StatePresenterKind,
             };
@@ -8704,10 +8539,12 @@ pub(crate) mod tests {
         // Inject a named VM record on node-a and verify node-b resolves it by name "default".
         let fake_id = [0xab; 16];
         let fake_hex = hex_encode(&fake_id);
+        let room = daemon_a.admit_guest(None, 1, 256 << 20).await.unwrap();
         daemon_a.vms.lock().await.insert(
             fake_hex.clone(),
             TrackedDaemonVm {
                 vm_id: fake_id,
+                room,
                 info: DaemonVmInfo {
                     vm_id_hex: fake_hex.clone(),
                     runtime_id: RuntimeId::CORE_KVM.into(),
@@ -8818,6 +8655,7 @@ pub(crate) mod tests {
             psi_cpu_some_avg10_bp: None,
             warm_slots_ready: None,
             capabilities: None,
+            guests: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -9181,6 +9019,7 @@ pub(crate) mod tests {
             psi_cpu_some_avg10_bp: None,
             warm_slots_ready: None,
             capabilities: None,
+            guests: None,
         };
 
         let ops = vec![
@@ -9963,11 +9802,14 @@ pub(crate) mod tests {
         vsock: PathBuf,
     ) -> String {
         let vm_id_hex = hex_encode(&vm_id);
+        let info = fake_vm_info(&vm_id_hex, &daemon.identity.node_name, vm_name);
+        let room = daemon.admit_guest(vm_name, info.vcpus, info.memory_bytes).await.unwrap();
         daemon.vms.lock().await.insert(
             vm_id_hex.clone(),
             TrackedDaemonVm {
                 vm_id,
-                info: fake_vm_info(&vm_id_hex, &daemon.identity.node_name, vm_name),
+                room,
+                info,
                 live_ch: false,
                 live_core_vmm_sock: None,
                 core_vmm_net_socket: None,

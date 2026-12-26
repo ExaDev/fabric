@@ -173,6 +173,7 @@ pub(crate) mod tests {
         let dir = b.slots.cloud_hypervisor().slot_dir(vm).await.unwrap();
         let staging = LiveMigStaging {
             dst_vm_id: vm,
+            room: b.admit_guest(None, 1, 4096).await.unwrap(),
             dst_vm_id_hex: hex_encode(&vm),
             vm_name: "app".into(),
             vcpus: 1,
@@ -218,6 +219,7 @@ pub(crate) mod tests {
         let dir = tmp.path().join("slot");
         let staging = CoreVmmMigStaging {
             dst_vm_id: [5; 16],
+            room: b.admit_guest(None, 1, 4096).await.unwrap(),
             dst_vm_id_hex: hex_encode(&[5; 16]),
             vm_name: "app".into(),
             vcpus: 1,

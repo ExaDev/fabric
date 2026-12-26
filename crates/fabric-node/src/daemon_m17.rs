@@ -221,13 +221,13 @@ impl FabricDaemon {
         let [peer_a, peer_b] = peers;
         match (first, peer_a, peer_b) {
             (None, Some(peer), _) | (Some(_), _, Some(peer)) => {
-                self.resolve_target_peer(peer).await.ok().map(|peer| self.choose(peer))
+                self.resolve_target_peer(peer).await.ok().and_then(|peer| self.choose(peer).ok())
             }
             (None, None, _) => self.choose_best(std::env::consts::ARCH).await,
             (Some(first), _, None) => {
                 let peers = self.peers.lock().await;
-                let other = peers.values().find(|p| p.meta.node_name != *first).cloned();
-                other.map(|peer| self.choose(peer))
+                let other = peers.values().find(|p| p.meta.node_name != *first && !self.is_closed(&p.meta)).cloned();
+                other.and_then(|peer| self.choose(peer).ok())
             }
         }
     }
