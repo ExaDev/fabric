@@ -26,6 +26,17 @@ pub struct SignedOwnership {
     pub certificate: CoseSignEnvelope,
 }
 
+/// What the owner of a machine, or a delegate, set for it last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
+pub struct MachinePolicy {
+    /// A [`fabric_schema::ownership::MachineBudget`]. Without one, guests may take the whole machine.
+    #[n(0)]
+    pub budget: Option<CoseSignEnvelope>,
+    /// A [`fabric_schema::ownership::MachinePools`].
+    #[n(1)]
+    pub pools: Option<CoseSignEnvelope>,
+}
+
 /// The control quorum of a daemon that keeps its own record of owners: the daemon is its only voter. It trusts no host that `owners`, the stored record, holds as revoked.
 pub(crate) fn quorum_of(
     identity: &HostIdentityAnchor,
@@ -123,6 +134,57 @@ impl FabricDaemon {
             .change_owners(|registry| self.control.revoke_machine(registry, revocation, delegations, now_ms))
             .await?;
         self.revoke_peer(host).await
+    }
+
+    /// Set what guests may take from a machine, and whether its owner takes it back, to what `budget` states, and persist it.
+    ///
+    /// Fails, and changes nothing, as [`ControlQuorum::set_machine_budget`] does.
+    pub async fn set_machine_budget(
+        &self,
+        budget: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+    ) -> FabricResult<()> {
+        let now_ms = unix_ms()?;
+        self.change_owners(|registry| self.control.set_machine_budget(registry, budget, delegations, now_ms)).await
+    }
+
+    /// Enrol a machine in exactly the groups that `pools` lists, and persist it.
+    ///
+    /// Fails, and changes nothing, as [`ControlQuorum::set_machine_pools`] does.
+    pub async fn set_machine_pools(
+        &self,
+        pools: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+    ) -> FabricResult<()> {
+        let now_ms = unix_ms()?;
+        self.change_owners(|registry| self.control.set_machine_pools(registry, pools, delegations, now_ms)).await
+    }
+
+    /// Replace the keys that sign for a principal with those in `keyset`, and persist them.
+    ///
+    /// Fails, and changes nothing, as [`ControlQuorum::replace_principal_keyset`] does.
+    pub async fn replace_principal_keyset(&self, keyset: &CoseSignEnvelope) -> FabricResult<()> {
+        self.change_owners(|registry| self.control.replace_principal_keyset(registry, keyset)).await
+    }
+
+    /// What the owner of `host_id` set for it last.
+    pub async fn machine_policy(&self, host_id: HostId) -> MachinePolicy {
+        let owners = self.machine_owners.lock().await;
+        MachinePolicy {
+            budget: owners.signed_budget(&host_id).cloned(),
+            pools: owners.signed_pools(&host_id).cloned(),
+        }
+    }
+
+    /// The keys that sign for `principal`. Fails with `NotFound` for one that is not registered.
+    pub async fn principal_keyset(&self, principal: &PrincipalId) -> FabricResult<PrincipalKeyset> {
+        self.machine_owners
+            .lock()
+            .await
+            .principals()
+            .keyset(principal)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound(format!("'{}' has no registered keys", principal.0)))
     }
 
     /// The certificate that states the present owner of `host_id`. Fails with `NotFound` for a host without one.
@@ -335,11 +397,7 @@ pub(crate) mod tests {
                 signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
             };
             let signed = budget.sign(&[&device_of(owner)]).unwrap();
-            let now_ms = unix_ms().unwrap();
-            control
-                .change_owners(|registry| control.control.set_machine_budget(registry, signed, &[], now_ms))
-                .await
-                .unwrap();
+            control.set_machine_budget(signed, &[]).await.unwrap();
         };
 
         limit(control, 1, None, true).await;

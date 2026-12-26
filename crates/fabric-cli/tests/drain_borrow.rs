@@ -11,7 +11,8 @@ use fabric_node::daemon::{
     DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, send_daemon_request,
 };
 use fabric_schema::cose::{BorrowAllocation, BorrowDrainPlan};
-use fabric_schema::identity::HostId;
+use fabric_schema::identity::{HostId, PoolPath};
+use fabric_schema::ownership::{MachineBudget, MachinePools};
 
 const UNITS: i64 = 50;
 
@@ -385,6 +386,97 @@ async fn an_owner_or_a_delegate_transfers_and_revokes_a_machine() {
     assert!(!control.daemon.is_peer_enrolled(&machine.host()).await);
     let refused = control.printed(&["enroll-peer", &host_id]).await.unwrap_err();
     assert!(refused.contains("revoked"), "{refused}");
+}
+
+/// What `fabric owner` printed in hex.
+fn read<T: for<'b> minicbor::Decode<'b, ()>>(printed: &str) -> T {
+    let bytes: Vec<u8> = (0..printed.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&printed[at..at + 2], 16).unwrap())
+        .collect();
+    minicbor::decode(&bytes).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_sets_the_budget_and_the_groups_of_a_machine_one_revision_at_a_time() {
+    let control = Node::start("control").await;
+    let machine = Node::start("machine").await;
+    let host_id = hex(&machine.host());
+    control.enroll(&machine, Some("alice")).await.unwrap();
+    let mallory = control.state_dir.path().join("mallory.key");
+    control.printed(&["owner", "new-key", mallory.to_str().unwrap()]).await.unwrap();
+    let certificate = control.printed(&["owner", "certificate", &host_id]).await.unwrap();
+    let alice = control.state_dir.path().join("alice.key");
+    let sign = async |action: &str, key_file: &Path, args: &[&str]| {
+        let mut line = vec!["owner", action, &host_id, "--certificate", &certificate];
+        line.extend(["--key-file", key_file.to_str().unwrap()]);
+        line.extend(args);
+        control.printed(&line).await
+    };
+    let run = async |args: &[&str]| control.printed(&[&["owner"][..], args].concat()).await;
+
+    assert_eq!(run(&["budget", &host_id]).await.unwrap(), "", "it has no budget");
+    let limits = ["--cpu-millis", "1500", "--memory-bytes", "4096"];
+    let forged = sign("sign-budget", &mallory, &limits).await.unwrap();
+    assert!(run(&["set-budget", &forged]).await.unwrap_err().contains("'alice' did not sign"));
+    let first = sign("sign-budget", &alice, &limits).await.unwrap();
+    run(&["set-budget", &first]).await.unwrap();
+    assert_eq!(run(&["budget", &host_id]).await.unwrap(), first);
+    let taken_back = sign("sign-budget", &alice, &["--take-back", "--after", &first]).await.unwrap();
+    run(&["set-budget", &taken_back]).await.unwrap();
+    assert!(run(&["set-budget", &first]).await.is_err(), "an earlier budget is not set again");
+    let (budget, _) = MachineBudget::verify(&read(&run(&["budget", &host_id]).await.unwrap())).unwrap();
+    assert_eq!((budget.cpu_millis, budget.mem_bytes, budget.owner_preempt), (None, None, true));
+
+    assert_eq!(run(&["groups", &host_id]).await.unwrap(), "", "it is in no group");
+    let groups = ["--group", "pool/lab/gpu", "--group", "pool/night"];
+    let signed = sign("sign-groups", &alice, &groups).await.unwrap();
+    run(&["set-groups", &signed]).await.unwrap();
+    let none = sign("sign-groups", &alice, &["--after", &signed]).await.unwrap();
+    let present = run(&["groups", &host_id]).await.unwrap();
+    let (pools, _) = MachinePools::verify(&read(&present)).unwrap();
+    assert_eq!(pools.pools, ["pool/lab/gpu", "pool/night"].map(|pool| PoolPath(pool.into())));
+    run(&["set-groups", &none]).await.unwrap();
+    let (pools, _) = MachinePools::verify(&read(&run(&["groups", &host_id]).await.unwrap())).unwrap();
+    assert!(pools.pools.is_empty(), "{pools:?}");
+
+    let control = control.restart("control").await;
+    assert_eq!(control.printed(&["owner", "budget", &host_id]).await.unwrap(), taken_back);
+    assert_eq!(control.printed(&["owner", "groups", &host_id]).await.unwrap(), none);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_present_keys_of_an_owner_replace_them_and_sign() {
+    let control = Node::start("control").await;
+    let machine = Node::start("machine").await;
+    let host_id = hex(&machine.host());
+    control.enroll(&machine, Some("alice")).await.unwrap();
+    let file = |name: &str| control.state_dir.path().join(format!("{name}.key")).to_str().unwrap().to_owned();
+    let run = async |args: &[&str]| control.printed(&[&["owner"][..], args].concat()).await;
+    let new = run(&["new-key", &file("new")]).await.unwrap();
+    let present = run(&["keys", "alice"]).await.unwrap();
+    let old = present.strip_prefix("1\n").expect("the keys are of epoch 1").to_owned();
+    assert!(run(&["keys", "bob"]).await.unwrap_err().contains("no registered keys"));
+
+    let replace = async |key_file: &str, epoch: &str| {
+        let signed = run(&["sign-keys", "alice", "--epoch", epoch, "--key", &new, "--key-file", key_file]).await?;
+        run(&["replace-keys", &signed]).await
+    };
+    assert!(replace(&file("new"), "2").await.is_err(), "a key that is not one of the present ones");
+    assert!(replace(&file("alice"), "3").await.is_err(), "an epoch that is not the next one");
+    assert_eq!(run(&["keys", "alice"]).await.unwrap(), format!("1\n{old}"));
+    replace(&file("alice"), "2").await.unwrap();
+    assert_eq!(run(&["keys", "alice"]).await.unwrap(), format!("2\n{new}"));
+
+    let certificate = run(&["certificate", &host_id]).await.unwrap();
+    let set_budget = async |key: &str, epoch: &str| {
+        let key_file = file(key);
+        let args = ["sign-budget", &host_id, "--certificate", &certificate, "--key-file", &key_file, "--keyset-epoch", epoch];
+        run(&["set-budget", &run(&args).await?]).await
+    };
+    assert!(set_budget("alice", "1").await.is_err(), "the old key signs nothing any more");
+    assert!(set_budget("alice", "2").await.is_err(), "it is not one of the new keys");
+    set_budget("new", "2").await.unwrap();
 }
 
 /// A daemon from before owners wrote only `authorized_peers`, one host key a line, and skipped what followed the key.

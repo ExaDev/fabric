@@ -30,6 +30,8 @@ pub const ENROLL_OWNER: &str = "enroll_owner";
 pub const SIGNED_OWNERSHIP: &str = "signed_ownership";
 /// `TransferMachine`, `RevokeMachine` and `MachineCertificate`.
 pub const MACHINE_ADMINISTRATION: &str = "machine_administration";
+/// `SetMachineBudget`, `SetMachinePools`, `ReplacePrincipalKeyset`, `MachinePolicy` and `PrincipalKeyset`.
+pub const OWNER_POLICY: &str = "owner_policy";
 /// Process state and an id on commands that a peer runs in a warm microVM.
 pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 /// Standard input on such a command.
@@ -87,6 +89,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
         &[],
     ),
     (MACHINE_ADMINISTRATION, &[(48, None), (49, None), (50, None)], &[]),
+    (OWNER_POLICY, &[(51, None), (52, None), (53, None), (54, None), (55, None)], &[]),
     (
         OFFLOAD_PROCESS_STATE,
         &[],

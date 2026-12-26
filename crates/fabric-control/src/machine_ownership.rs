@@ -232,6 +232,16 @@ impl MachineOwnershipRegistry {
         self.budgets.values().map(|(budget, _)| budget)
     }
 
+    /// The signed budget of `host_id`, which the next one has to follow.
+    pub fn signed_budget(&self, host_id: &HostId) -> Option<&CoseSignEnvelope> {
+        self.budgets.get(host_id).map(|(_, envelope)| envelope)
+    }
+
+    /// The signed statement of the machine groups of `host_id`, which the next one has to follow.
+    pub fn signed_pools(&self, host_id: &HostId) -> Option<&CoseSignEnvelope> {
+        self.pools.get(host_id).map(|(_, envelope)| envelope)
+    }
+
     /// The machine groups of every host that a statement names any for, in host order and without the groups above them.
     pub fn pools(&self) -> impl Iterator<Item = &MachinePools> {
         self.pools.values().map(|(statement, _)| statement)
