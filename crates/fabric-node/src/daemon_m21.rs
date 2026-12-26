@@ -1151,6 +1151,7 @@ impl FabricDaemon {
                     interactive: !st.unmodified,
                     last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                     last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
+                    binds: crate::daemon::VmBinds::default(),
                 },
             );
         }
@@ -1270,6 +1271,7 @@ impl FabricDaemon {
             .values()
             .filter(|v| v.live_core_vmm_sock.is_some() && v.info.persistent == Some(true))
             .filter(|v| !self.usage.is_throttled(v.vm_id))
+            .filter(|v| v.binds.held == 0)
             .filter_map(|v| v.info.vm_name.clone().map(|n| (n, v.info.standby_shadow.clone())))
             .collect();
         if candidates.is_empty() {

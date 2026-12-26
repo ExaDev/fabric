@@ -54,17 +54,23 @@ fn check_names(secrets: &[SecretFile]) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn mount_if_absent(dir: &Path) -> io::Result<()> {
     use rustix::mount::{mount, MountFlags};
-    use std::os::unix::fs::MetadataExt;
 
     fs::create_dir_all(dir)?;
-    let parent = dir.join("..");
-    if fs::metadata(dir)?.dev() != fs::metadata(parent)?.dev() {
+    if is_mount_point(dir)? {
         return Ok(());
     }
     // The swap of a guest can be the memory of another host, which must not hold the secrets.
     let options = c"mode=0755,noswap";
     let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
     Ok(mount("tmpfs", dir, "tmpfs", flags, options)?)
+}
+
+/// Whether a file system other than that of the directory above it is mounted on `dir`.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_mount_point(dir: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(fs::metadata(dir)?.dev() != fs::metadata(dir.join(".."))?.dev())
 }
 
 #[cfg(not(target_os = "linux"))]

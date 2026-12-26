@@ -49,6 +49,7 @@ use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::stop_signal::StopSignal;
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
+use crate::vm_resources::BindRequest;
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
@@ -607,6 +608,24 @@ pub enum DaemonControlReq {
         vm_id_hex: String,
         #[n(1)]
         secrets: Vec<SecretFile>,
+    },
+    /// Mount `source`, a file or directory of this host, at `target` in a running VM of this host. Answered with `Ack` once its programs see it, or with `Error`. The VM stays on this host from then on, as the source does: it can neither move to another nor have a standby there.
+    #[n(39)]
+    VmAttachBind {
+        #[n(0)]
+        vm_id_hex: String,
+        /// Absolute path on this host.
+        #[n(1)]
+        source: String,
+        /// Absolute path in the guest, as a process with `root` as its root directory sees it. It is made if nothing is there.
+        #[n(2)]
+        target: String,
+        /// Whether the guest can only read the source. This host enforces it.
+        #[n(3)]
+        read_only: bool,
+        /// Absolute path of the root file system of a container in the guest, or `None` for the one of the guest itself.
+        #[n(4)]
+        root: Option<String>,
     },
     /// What a rollout asks of the microVM that is a member of a stack, on whichever host of the fleet it is.
     #[n(44)]
@@ -1853,6 +1872,15 @@ pub(crate) enum VmLocation {
     Remote(Box<RemoteVmRoute>),
 }
 
+/// How many files and directories of its host a VM was given with `VmAttachBind`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VmBinds {
+    /// Those that were tried. It names the next one.
+    pub(crate) tried: u32,
+    /// Those that the guest has, or is about to have.
+    pub(crate) held: u32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedDaemonVm {
     pub(crate) vm_id: [u8; 16],
@@ -1876,6 +1904,8 @@ pub(crate) struct TrackedDaemonVm {
     /// Temporary cloned ext4 rootfs image removed on stop (never set for persistent disks).
     pub(crate) ephemeral_rootfs: Option<PathBuf>,
     pub(crate) interactive: bool,
+    /// What this host bound to the guest since it booted.
+    pub(crate) binds: VmBinds,
     /// Last CAS manifest root digest pushed/hydrated for loop-free automatic `/workspace` sync.
     pub(crate) last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
     /// Last local directory content hash observed by the continuous `/workspace` watcher.
@@ -3900,6 +3930,10 @@ impl FabricDaemon {
             DaemonControlReq::VmReplaceSecrets { vm_id_hex, secrets } => {
                 acknowledge(self.vm_replace_secrets(&vm_id_hex, secrets).await)
             }
+            DaemonControlReq::VmAttachBind { vm_id_hex, source, target, read_only, root } => {
+                let bind = BindRequest { source: source.into(), target, read_only, root };
+                acknowledge(self.vm_attach_bind(&vm_id_hex, bind).await)
+            }
             DaemonControlReq::VmShell { .. } => DaemonControlResp::Error {
                 message: "VmShell must be handled as a streaming upgrade".into(),
             },
@@ -4187,6 +4221,7 @@ impl FabricDaemon {
                 workspace_dir: None,
                 ephemeral_rootfs: None,
                 interactive: false,
+                binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
             },
@@ -5089,6 +5124,7 @@ impl FabricDaemon {
                 workspace_dir: Some(ws_dir.clone()),
                 ephemeral_rootfs,
                 interactive: !unmodified,
+                binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
             },
@@ -5948,6 +5984,7 @@ impl FabricDaemon {
             .resolve_local_vm_id(vm_id_hex)
             .await
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        self.check_can_leave_this_host(&local_id).await?;
         let dst_peer = self.resolve_target_peer(target_peer).await?;
         let (src_is_core_vmm, src_is_live_ch) = self
             .vms
@@ -6030,7 +6067,8 @@ impl FabricDaemon {
                 Err(e) => return Err(e),
             }
         } else if let VmLocation::Remote(ref r) = src_loc {
-            if r.info.runtime_id == "core.vmm" || r.info.runtime_id == "core.kvm" {
+            // The owner refuses to let a VM go that has something of its host, and does not support the move of a `core.vz` one while it runs.
+            if ["core.vmm", "core.kvm", RuntimeId::CORE_VZ].contains(&r.info.runtime_id.as_str()) {
                 let req = RemoteVmMigrateReq {
                     vm_id_hex: r.info.vm_id_hex.clone(),
                     target_peer: dst_node.clone(),
@@ -7761,6 +7799,7 @@ impl FabricDaemon {
             Ok(())
         } else if let Some(vz) = vm.live_vz {
             let _ = tokio::task::spawn_blocking(move || vz.stop()).await;
+            self.remove_linked_files(vm_id_hex)?;
             let _ = self.sandbox_driver.quiesce(vm.vm_id).await;
             Ok(())
         } else if vm.live_ch {
@@ -8371,6 +8410,7 @@ pub(crate) mod tests {
                 workspace_dir: None,
                 ephemeral_rootfs: None,
                 interactive: false,
+                binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
             },
@@ -9144,6 +9184,18 @@ pub(crate) mod tests {
             wire_field(&secrets, 1),
             (38, b"\x81\xa2\x00\x61k\x01\x42\x01\x02".to_vec())
         );
+
+        let bind = DaemonControlReq::VmAttachBind {
+            vm_id_hex: "vm".into(),
+            source: "/s".into(),
+            target: "/t".into(),
+            read_only: true,
+            root: Some("/r".into()),
+        };
+        let expected = [&b"\x62vm"[..], b"\x62/s", b"\x62/t", b"\xf5", b"\x62/r"];
+        for (field, bytes) in expected.into_iter().enumerate() {
+            assert_eq!(wire_field(&bind, field), (39, bytes.to_vec()));
+        }
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.
@@ -9377,6 +9429,9 @@ pub(crate) mod tests {
                             GuestAgentResp::Ack
                         }
                         GuestAgentReq::ReplaceSecrets { .. } => GuestAgentResp::Ack,
+                        GuestAgentReq::AttachBind { bind } if bind.target != "/refused" => {
+                            GuestAgentResp::Ack
+                        }
                         other => GuestAgentResp::Error { message: format!("refused {other:?}") },
                     };
                     write_framed_bytes(&mut stream, &minicbor::to_vec(&reply).unwrap())
@@ -9514,6 +9569,7 @@ pub(crate) mod tests {
                 workspace_dir: None,
                 ephemeral_rootfs: None,
                 interactive: false,
+                binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
             },
