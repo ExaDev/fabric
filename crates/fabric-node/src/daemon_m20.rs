@@ -2586,12 +2586,7 @@ impl FabricDaemon {
                 return;
             }
         };
-        let mut resume_key = [0u8; 32];
-        let k_hash = blake3::Hasher::new_keyed(&self.identity.host_id.0)
-            .update(&stream_id)
-            .update(b"fabric/resumable-ssh-key/v1")
-            .finalize();
-        resume_key.copy_from_slice(k_hash.as_bytes());
+        let resume_key = crate::resumable::new_resume_key();
 
         // Level 0 black-box core.vmm guests speak raw Ethernet via reconnectable L2/TCP bridge.
         if self.can_bridge_core_vmm_net(vm_name_or_id).await {
