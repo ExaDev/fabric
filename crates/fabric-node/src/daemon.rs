@@ -9418,12 +9418,13 @@ pub(crate) mod tests {
         }
         let id_of = async |target: &str| a.resolve_target_peer(target).await.map(|peer| peer.meta.host_id.0);
         assert_eq!(id_of("cc").await.unwrap(), [0xdd; 32]);
-        assert_eq!(id_of("cccc").await.unwrap(), [0xcc; 32]);
+        // As many digits as rule out the random id of `b`, which is among the peers too.
+        assert_eq!(id_of(&"cc".repeat(8)).await.unwrap(), [0xcc; 32]);
         assert_eq!(id_of(&start_of_own_id).await.unwrap(), [0xee; 32]);
         assert!(!a.is_this_node(&start_of_own_id).await);
         // The id of `other` starts with the name of this node.
         assert!(id_of("a").await.is_err());
-        assert_eq!(id_of("aa").await.unwrap(), [0xaa; 32]);
+        assert_eq!(id_of(&"aa".repeat(8)).await.unwrap(), [0xaa; 32]);
     }
 
     /// What the fleet lists of a running microVM that `owner_node` holds.
