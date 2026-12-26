@@ -8,19 +8,21 @@
 //! consensus clock/entropy stamping using `CLOCK_BOOTTIME` (`BootTime`).
 
 pub mod machine_ownership;
+pub mod principals;
 pub mod route_table;
 pub mod stack_release;
 pub mod zero_trust;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use fabric_schema::clock::{BootTime, ClockSourceKind};
-use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, VerificationContext};
-use fabric_schema::identity::{EntityId, HostId, MemberId};
+use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, CoseSignEnvelope, VerificationContext};
+use fabric_schema::identity::{EntityId, HostId, MachineOwnership, MemberId};
 use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
+use fabric_schema::ownership::PrincipalKeyset;
 use fabric_schema::route::ListenerUpdate;
 use fabric_schema::runtime::AttestationProfile;
 use fabric_traits::{
@@ -28,6 +30,8 @@ use fabric_traits::{
     QuorumStore, RecoveryStatus, RouteTableSync,
 };
 use minicbor::{Decode, Encode};
+
+use crate::machine_ownership::MachineOwnershipRegistry;
 
 /// Signed CBOR payload inside a hardware/worker boot attestation quote.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -51,9 +55,11 @@ struct QuorumState {
     voter_boot_clocks: BTreeMap<HostId, BootTime>,
     trusted_keys: BTreeMap<HostId, VerifyingKey>,
     revoked_token_ids: BTreeSet<[u8; 16]>,
-    nonce_counter: u64,
     active_nonces: BTreeMap<HostId, [u8; 32]>,
+    /// The challenge that the next enrolment of each host answers. An attestation nonce is separate, so neither replaces the other.
+    enrolment_challenges: BTreeMap<HostId, [u8; 32]>,
     verified_quotes: BTreeMap<HostId, [u8; 32]>,
+    revoked_hosts: BTreeSet<HostId>,
     admitted_stacks: BTreeMap<(String, u64), Vec<String>>,
     pinned_stacks: BTreeSet<(String, u64)>,
     pinned_templates: BTreeMap<String, Digest32>,
@@ -64,6 +70,17 @@ struct QuorumState {
     clock_override_ms: Option<u64>,
     route_table: route_table::QuorumRouteTable,
     stack_rollout: stack_release::StackRolloutController,
+}
+
+impl QuorumState {
+    /// Forget everything that lets `host_id` attest or sign, and refuse it from now on.
+    fn distrust(&mut self, host_id: HostId) {
+        self.revoked_hosts.insert(host_id);
+        self.trusted_keys.remove(&host_id);
+        self.active_nonces.remove(&host_id);
+        self.enrolment_challenges.remove(&host_id);
+        self.verified_quotes.remove(&host_id);
+    }
 }
 
 /// Tier A N-node quorum consensus & attestation verifier (`QuorumStore` + `AttestationVerifier`).
@@ -92,9 +109,10 @@ impl ControlQuorum {
                 voter_boot_clocks,
                 trusted_keys,
                 revoked_token_ids: BTreeSet::new(),
-                nonce_counter: 1,
                 active_nonces: BTreeMap::new(),
+                enrolment_challenges: BTreeMap::new(),
                 verified_quotes: BTreeMap::new(),
+                revoked_hosts: BTreeSet::new(),
                 admitted_stacks: BTreeMap::new(),
                 pinned_stacks: BTreeSet::new(),
                 pinned_templates: BTreeMap::new(),
@@ -157,6 +175,16 @@ impl ControlQuorum {
         Ok(online)
     }
 
+    /// The state, once a majority of the voters is online.
+    fn lock_with_majority(&self) -> FabricResult<MutexGuard<'_, QuorumState>> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        Ok(g)
+    }
+
     /// Query the latest committed `RootRefRecord` if present.
     pub fn latest_root_ref(&self) -> Option<RootRefRecord> {
         self.inner
@@ -196,6 +224,107 @@ impl ControlQuorum {
         stack_release::StackRolloutController::fork_stack_release(spec, new_stack_id)
     }
 
+    /// Record the first keyset of a principal in `registry`, with a majority of the voters online.
+    ///
+    /// The caller vouches that the keys are those of the principal. Nothing that a peer sends reaches this unchecked.
+    pub fn register_principal(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        keyset: PrincipalKeyset,
+    ) -> FabricResult<()> {
+        let _majority = self.lock_with_majority()?;
+        registry.principals_mut().register(keyset)
+    }
+
+    /// Replace the keyset of a principal in `registry` with the one in `keyset`, with a majority of the voters online.
+    ///
+    /// Fails with `Denied`, and changes nothing, unless the keyset is one epoch later than the present one, the principal signed it under the present one, and it fits the other principals. What the principal signed under the earlier keyset and nobody has recorded yet counts for nothing afterwards.
+    pub fn replace_principal_keyset(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        keyset: &CoseSignEnvelope,
+    ) -> FabricResult<()> {
+        let _majority = self.lock_with_majority()?;
+        registry.principals_mut().replace(keyset)
+    }
+
+    /// Issue the challenge that the enrolment proof of `host_id` has to answer. It replaces an earlier one for that host.
+    pub fn issue_enrolment_challenge(&self, host_id: HostId) -> FabricResult<[u8; 32]> {
+        let mut g = self.lock_with_majority()?;
+        let challenge = fresh_challenge()?;
+        g.enrolment_challenges.insert(host_id, challenge);
+        Ok(challenge)
+    }
+
+    /// Enrol the machine that signed `proof` in `registry`, under the owner that signed `certificate`.
+    ///
+    /// Needs a majority of the voters online. The challenge is used up when the machine is enrolled, so the proof cannot enrol it again, and a refused attempt leaves the challenge for the machine to answer. Fails, and changes nothing, unless the proof answers the challenge and names the owner, the certificate follows the proof, and the present keyset of the owner signed it. A host that already has another owner or a certificate is refused with `Denied`.
+    pub fn enrol_machine(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        proof: &CoseSign1Envelope,
+        certificate: CoseSignEnvelope,
+    ) -> FabricResult<MachineOwnership> {
+        let mut g = self.lock_with_majority()?;
+        let ownership = registry.enrol(&g.enrolment_challenges, proof, certificate)?;
+        g.enrolment_challenges.remove(&ownership.host_id);
+        Ok(ownership)
+    }
+
+    /// Give a machine in `registry` the owner that `certificate` states, one `ownership_epoch` after the present one.
+    ///
+    /// Needs a majority of the voters online, and a signature of the present owner or of the last delegate in `delegations`, a `machine.admin` chain that starts with the present owner. `now_ms` is Unix time and decides which delegations have expired. The new owner has to have a keyset. Fails with `Denied`, and changes nothing, when one of these does not hold.
+    pub fn transfer_machine(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        certificate: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<MachineOwnership> {
+        let _majority = self.lock_with_majority()?;
+        registry.transfer(certificate, delegations, now_ms)
+    }
+
+    /// Enrol a machine in `registry` in exactly the machine groups that `pools` lists.
+    ///
+    /// Signed as for [`Self::transfer_machine`]. The statement has to be one revision after the last one under the present certificate. Fails with `Denied`, and changes nothing, otherwise.
+    pub fn set_machine_pools(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        pools: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<()> {
+        let _majority = self.lock_with_majority()?;
+        registry.set_pools(pools, delegations, now_ms)
+    }
+
+    /// End the ownership of a machine in `registry` for good, and stop trusting its key.
+    ///
+    /// Signed as for [`Self::transfer_machine`]. The host can never be enrolled again, gets no attestation nonce and no KEK, and its quotes and capability tokens no longer verify.
+    pub fn revoke_machine(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        revocation: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<HostId> {
+        let mut g = self.lock_with_majority()?;
+        let host_id = registry.revoke(revocation, delegations, now_ms)?;
+        g.distrust(host_id);
+        Ok(host_id)
+    }
+
+    /// Stop trusting the key of every host that `registry` holds as revoked. A quorum that starts with a stored registry calls this before it serves anything.
+    pub fn load_revocations(&self, registry: &MachineOwnershipRegistry) -> FabricResult<()> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        registry.revoked_hosts().for_each(|host_id| g.distrust(*host_id));
+        Ok(())
+    }
+
     /// Inspect latest rollout record for `stack_id`.
     pub fn query_stack_rollout(&self, stack_id: &str) -> Option<stack_release::StackRolloutRecord> {
         self.inner
@@ -203,6 +332,16 @@ impl ControlQuorum {
             .ok()
             .and_then(|g| g.stack_rollout.query(stack_id).cloned())
     }
+}
+
+/// A challenge that nobody can foresee and that no other challenge repeats, so an answer to it was signed after it was issued.
+///
+/// It comes from the operating system. A value derived from state that a restart resets would repeat, and an answer recorded earlier would then pass as a new one.
+fn fresh_challenge() -> FabricResult<[u8; 32]> {
+    let mut challenge = [0; 32];
+    getrandom::fill(&mut challenge)
+        .map_err(|e| FabricError::InvalidState(format!("no randomness for a challenge: {e}")))?;
+    Ok(challenge)
 }
 
 #[async_trait]
@@ -349,13 +488,10 @@ impl AttestationVerifier for ControlQuorum {
             .lock()
             .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
         Self::check_quorum_online(&g)?;
-        let ctr = g.nonce_counter;
-        g.nonce_counter = g.nonce_counter.saturating_add(1);
-        let mut h = blake3::Hasher::new();
-        h.update(b"fabric/attest_nonce/v1");
-        h.update(&host_id.0);
-        h.update(&ctr.to_le_bytes());
-        let nonce = *h.finalize().as_bytes();
+        if g.revoked_hosts.contains(&host_id) {
+            return Err(FabricError::Denied("the key of the host is revoked".into()));
+        }
+        let nonce = fresh_challenge()?;
         g.active_nonces.insert(host_id, nonce);
         Ok(nonce)
     }
@@ -580,6 +716,16 @@ mod tests {
             payload,
             signature: sig,
         }
+    }
+
+    /// A control plane that restarts begins from the same state, and a quote recorded before the restart must not answer a nonce issued after it.
+    #[tokio::test]
+    async fn an_attestation_nonce_does_not_repeat_after_a_restart() {
+        let (host, sk) = make_key(1);
+        let started = || ControlQuorum::new(host, vec![host], BTreeMap::from([(host, sk.verifying_key())]));
+        let before = started().issue_attestation_nonce(host).await.unwrap();
+        let after = started().issue_attestation_nonce(host).await.unwrap();
+        assert_ne!(before, after);
     }
 
     #[tokio::test]

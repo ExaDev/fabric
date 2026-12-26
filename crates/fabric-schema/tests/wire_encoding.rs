@@ -9,10 +9,14 @@ use fabric_schema::cose::{
     PeerAdvert, RevocationEntry,
 };
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestExecId, compute_stream_resume_mac};
-use fabric_schema::identity::{EntityId, FabricId, HostId, MachineOwnership, MemberId, PrincipalId};
+use fabric_schema::identity::{EntityId, FabricId, HostId, MachineOwnership, MemberId, PoolPath, PrincipalId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
     VolumeRollbackPolicy,
+};
+use fabric_schema::ownership::{
+    MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
+    MachinePools, MachineRevocation, PrincipalAuthority, PrincipalKeyset,
 };
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, LivenessAndIdleSource, MediaType,
@@ -349,6 +353,91 @@ fn machine_ownership_is_a_key_map_that_new_fields_extend() {
 }
 
 #[test]
+fn machine_ownership_statements_are_key_maps() {
+    let host = HostId([1; 32]);
+    let owner = || PrincipalId("org/lab".into());
+
+    let bytes = cbor(&MachineEnrolmentProof { host_id: host, owner_principal: owner(), challenge: [2; 32] });
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 3), bstr(&[2; 32]));
+
+    let bytes = cbor(&MachineOwnershipCertificate {
+        host_id: host,
+        owner_principal: owner(),
+        ownership_epoch: 7,
+        follows: Digest32([3; 32]),
+        signer_keyset_epoch: 8,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3, 4, 5]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 3), cbor(&7_u64));
+    assert_eq!(value_at(&bytes, 4), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 5), cbor(&8_u64));
+
+    let bytes = cbor(&MachineAdminDelegation {
+        host_id: host,
+        follows: Digest32([3; 32]),
+        delegate: owner(),
+        signer_keyset_epoch: 8,
+        expires_at_ms: 9,
+        further_hops: 2,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 3), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 4), cbor(&8_u64));
+    assert_eq!(value_at(&bytes, 5), cbor(&9_u64));
+    assert_eq!(value_at(&bytes, 6), cbor(&2_u32));
+
+    let bytes = cbor(&MachineRevocation {
+        host_id: host,
+        follows: Digest32([3; 32]),
+        signer_keyset_epoch: 8,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 3), cbor(&8_u64));
+
+    let bytes = cbor(&MachinePools {
+        host_id: host,
+        follows: Digest32([3; 32]),
+        revision: 4,
+        pools: vec![PoolPath("pool/org".into())],
+        signer_keyset_epoch: 8,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3, 4, 5]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 3), cbor(&4_u64));
+    assert_eq!(value_at(&bytes, 4), [vec![0x81], tstr("pool/org")].concat());
+    assert_eq!(value_at(&bytes, 5), cbor(&8_u64));
+
+    let bytes = cbor(&PrincipalKeyset {
+        principal: owner(),
+        keyset_epoch: 9,
+        authority: PrincipalAuthority::User { device_keys: vec![host] },
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 2), cbor(&9_u64));
+    // `[0, { 1: [host] }]`
+    let mut user = vec![0x82, 0x00, 0xa1, 0x01, 0x81];
+    user.extend(bstr(&host.0));
+    assert_eq!(value_at(&bytes, 3), user);
+
+    let bytes = cbor(&PrincipalAuthority::Group { threshold: 1, members: vec![owner()] });
+    // `[1, { 1: 1, 2: ["org/lab"] }]`
+    let mut group = vec![0x82, 0x01, 0xa2, 0x01, 0x01, 0x02, 0x81];
+    group.extend(tstr("org/lab"));
+    assert_eq!(bytes, group);
+}
+
+#[test]
 fn a_principal_has_one_accepted_spelling() {
     let check = |name: &str| PrincipalId(name.into()).validate();
     for name in ["alice", "org/dept/team", "alice@example.com", "ed25519:0a1b", "org-1/lab_2"] {
@@ -356,6 +445,27 @@ fn a_principal_has_one_accepted_spelling() {
     }
     for name in ["", " alice", "alice ", "Alice", "al ice", "alice\n", "/alice", "alice/", "org//lab", "al\u{0456}ce"] {
         assert!(check(name).is_err(), "{name:?} is accepted");
+    }
+}
+
+#[test]
+fn a_machine_group_has_one_accepted_spelling_and_contains_the_groups_below_it() {
+    let pool = |path: &str| PoolPath(path.into());
+    for path in ["pool/org", "pool/org/lab/tier-1"] {
+        assert_eq!(pool(path).validate(), Ok(()), "{path}");
+    }
+    for path in ["", "pool", "pool/", "org/lab", "pools/org", "pool//lab", "pool/org/", "pool/Org"] {
+        assert!(pool(path).validate().is_err(), "{path:?} is accepted");
+    }
+    let lab = pool("pool/org/lab");
+    for (path, contained) in [
+        ("pool/org/lab", true),
+        ("pool/org/lab/tier", true),
+        ("pool/org", false),
+        ("pool/org/lab2", false),
+        ("pool/other/lab", false),
+    ] {
+        assert_eq!(lab.contains(&pool(path)), contained, "{path}");
     }
 }
 

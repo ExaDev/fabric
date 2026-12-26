@@ -835,6 +835,7 @@ dependencies = [
  "ed25519-dalek",
  "fabric-schema",
  "fabric-traits",
+ "getrandom 0.4.4",
  "minicbor",
  "serde",
  "tokio",
