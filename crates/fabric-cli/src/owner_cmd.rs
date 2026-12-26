@@ -495,3 +495,22 @@ pub async fn run_owner_cmd(socket: &Path, cmd: OwnerSubCmd) -> Result<String, St
         other => Err(format!("unexpected answer: {other:?}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_statement_goes_on_from_one_about_the_same_host_and_certificate() {
+        let [present, other] = [Digest32([1; 32]), Digest32([2; 32])];
+        assert_eq!(next_revision(None, present), Ok(FIRST_REVISION));
+        assert_eq!(next_revision(Some((present, 4)), present), Ok(5));
+        assert!(next_revision(Some((other, 4)), present).unwrap_err().contains("another certificate"));
+        assert!(next_revision(Some((present, u64::MAX)), present).unwrap_err().contains("used up"));
+
+        let [host, stated] = [HostId([3; 32]), HostId([4; 32])];
+        about(host, host).unwrap();
+        let refused = about(host, stated).unwrap_err();
+        assert!(refused.contains(&hex(&stated.0)), "{refused}");
+    }
+}
