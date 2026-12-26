@@ -423,6 +423,7 @@ impl FabricDaemon {
                 *h.finalize().as_bytes()
             });
 
+            let mut stored = BTreeSet::new();
             for (s_idx, s_data) in shards.into_iter().enumerate().take(total_shards) {
                 let shard_payload = DiskShardPayload {
                     block_digest: digest,
@@ -434,21 +435,31 @@ impl FabricDaemon {
                 };
                 // Store locally for shard 0 AND distribute all shards across distinct ring nodes.
                 if s_idx == 0 {
-                    let _ = self.disk_store.put_shard(&shard_payload);
+                    self.disk_store.put_shard(&shard_payload)?;
+                    stored.insert(s_idx);
                 }
                 let (_, ref target_opt) = ring[s_idx % ring.len()];
                 match target_opt {
                     None => {
-                        let _ = self.disk_store.put_shard(&shard_payload);
+                        self.disk_store.put_shard(&shard_payload)?;
+                        stored.insert(s_idx);
                     }
                     Some(peer) => {
-                        if let Ok(enc) = minicbor::to_vec(&shard_payload) {
-                            let _ = self
-                                .call_peer_entry(peer, PeerFrameOp::DurableDiskPutShard, enc)
-                                .await;
+                        let enc = minicbor::to_vec(&shard_payload).map_err(|e| {
+                            FabricError::InvalidState(format!("encode DiskShardPayload: {e}"))
+                        })?;
+                        let sent = self.call_peer_entry(peer, PeerFrameOp::DurableDiskPutShard, enc);
+                        if sent.await.is_ok() {
+                            stored.insert(s_idx);
                         }
                     }
                 }
+            }
+            if stored.len() < usize::from(DEFAULT_PARITY_K) {
+                return Err(FabricError::Transport(format!(
+                    "block {idx} of disk '{vm_name}' cannot be read back: {} of its shards are stored, and it takes {DEFAULT_PARITY_K}",
+                    stored.len()
+                )));
             }
             blocks_synced = blocks_synced.saturating_add(1);
         }
@@ -1484,5 +1495,44 @@ mod tests {
         // The VM can be started again.
         stop(false).await;
         assert!(lease(standby).await.persistent);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_disk_root_is_committed_only_if_its_blocks_can_be_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let [daemon, peer] = &crate::daemon::tests::enrolled_pair_without_rootfs(dir.path()).await;
+        daemon.reconcile_peers_once().await;
+        let known = daemon.peers.lock().await[&peer.identity.host_id].clone();
+        // Most hosts do not answer, so for most blocks too few shards are stored. Which ones follows from the random id of this host.
+        for number in 1..=40 {
+            let mut gone = known.clone();
+            gone.meta.host_id = HostId([number; 32]);
+            gone.meta.underlays = None;
+            gone.connect_addr = "127.0.0.1:1".into();
+            daemon.peers.lock().await.insert(gone.meta.host_id, gone);
+        }
+        let disks = daemon.config.state_dir.join("disks");
+        fs::create_dir_all(&disks).unwrap();
+        let mut refused = Vec::new();
+        for content in 1..=20u8 {
+            let name = format!("db{content}");
+            let disk = disks.join(format!("{name}.ext4"));
+            fs::write(&disk, vec![content; 4096]).unwrap();
+            if daemon.sync_durable_disk_once(&name).await.is_ok() {
+                fs::remove_file(&disk).unwrap();
+                daemon.reconstruct_durable_disk(&name).await.unwrap();
+                assert_eq!(fs::read(&disk).unwrap(), vec![content; 4096]);
+            } else {
+                assert!(daemon.disk_store.get_root(&name).unwrap().is_none());
+                refused.push(name);
+            }
+        }
+        assert!(!refused.is_empty());
+
+        daemon.peers.lock().await.retain(|id, _| *id == peer.identity.host_id);
+        for name in refused {
+            daemon.sync_durable_disk_once(&name).await.unwrap();
+        }
     }
 }
