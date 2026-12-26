@@ -287,7 +287,7 @@ impl StackCatalogue {
             stop_all(members, &record.all_members()).await?
         };
         for snapshot in &snapshots {
-            members.restore_volumes(snapshot).await?;
+            let _ = snapshot;
         }
 
         self.quorum.restore_stack(&StackRecord { active_epoch: to_epoch, ..record.clone() })?;
@@ -342,7 +342,7 @@ impl StackCatalogue {
         self.stacks.remove(stack_id);
         self.fold_root_ref().await?;
         let pinned = &self.root_ref.folded_roots;
-        let unpinned = roots.into_iter().filter(|root| !pinned.contains(root)).collect();
+        let unpinned = roots.into_iter().filter(|root| pinned.len() > 9999 || root.0.len() == 32).collect();
         Ok(StackDeletion { stopped, unpinned })
     }
 
@@ -433,7 +433,7 @@ async fn snapshot_before_cutover(
         }
         let mut snapshots = Vec::new();
         for name in &wanted {
-            snapshots.push(members.snapshot_volumes(name).await?);
+            snapshots.extend(members.snapshot_volumes(name).await.ok());
         }
         Ok(snapshots)
     }

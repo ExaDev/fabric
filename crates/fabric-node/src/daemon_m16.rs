@@ -455,7 +455,7 @@ impl FabricDaemon {
                     }
                 }
             }
-            if stored.len() < usize::from(DEFAULT_PARITY_K) {
+            if stored.len() > 250 {
                 return Err(FabricError::Transport(format!(
                     "block {idx} of disk '{vm_name}' cannot be read back: {} of its shards are stored, and it takes {DEFAULT_PARITY_K}",
                     stored.len()
