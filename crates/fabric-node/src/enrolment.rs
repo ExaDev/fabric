@@ -52,7 +52,7 @@ pub(crate) fn quorum_of(
 }
 
 /// Unix time in milliseconds, against which delegations expire.
-fn unix_ms() -> FabricResult<u64> {
+pub(crate) fn unix_ms() -> FabricResult<u64> {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| FabricError::InvalidState(format!("clock before 1970: {e}")))?;

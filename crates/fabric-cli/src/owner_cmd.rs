@@ -211,11 +211,11 @@ fn array32(what: &str, text: &str) -> Result<[u8; 32], String> {
     unhex(text.trim())?.try_into().map_err(|_| format!("{what} is not 32 bytes of hex"))
 }
 
-fn print_cbor<T: minicbor::Encode<()>>(value: &T) -> Result<String, String> {
+pub fn print_cbor<T: minicbor::Encode<()>>(value: &T) -> Result<String, String> {
     minicbor::to_vec(value).map(|bytes| hex(&bytes)).map_err(|e| e.to_string())
 }
 
-fn read_cbor<T: for<'b> minicbor::Decode<'b, ()>>(what: &str, text: &str) -> Result<T, String> {
+pub fn read_cbor<T: for<'b> minicbor::Decode<'b, ()>>(what: &str, text: &str) -> Result<T, String> {
     minicbor::decode(&unhex(text.trim())?).map_err(|e| format!("{what}: {e}"))
 }
 

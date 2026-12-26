@@ -531,7 +531,7 @@ impl FabricDaemon {
         );
         match record.consumer {
             Some(consumer) => self.boot_metered(consumer, artefact, boot).await,
-            None => boot.await,
+            None => self.boot_for(self.identity.host_id, boot).await,
         }
     }
 

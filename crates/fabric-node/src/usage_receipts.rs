@@ -300,7 +300,7 @@ impl FabricDaemon {
         boot: impl Future<Output = FabricResult<DaemonVmInfo>>,
     ) -> FabricResult<DaemonVmInfo> {
         let consumption = self.prepare_metering(consumer, artefact).await?;
-        let info = boot.await?;
+        let info = self.boot_for(consumer, boot).await?;
         if let Some(consumption) = consumption {
             if let Err(e) = self.begin_metering(consumption, &info).await {
                 self.stop_local_vm_internal(&info.vm_id_hex, true).await?;
@@ -361,14 +361,6 @@ impl FabricDaemon {
             .get(&info.vm_id_hex)
             .map(|vm| vm.vm_id)
             .ok_or_else(|| FabricError::NotFound(format!("vm {} not found", info.vm_id_hex)))?;
-        if info.persistent == Some(true) {
-            let name = info.vm_name.as_deref().unwrap_or(&info.vm_id_hex);
-            let mut records = self.load_persistent_vm_records();
-            for record in records.iter_mut().filter(|record| record.vm_name == name) {
-                record.consumer = Some(consumer);
-            }
-            self.save_persistent_vm_records(&records)?;
-        }
         let workload = MeteredWorkload {
             workload_id: vm_id,
             provider,
