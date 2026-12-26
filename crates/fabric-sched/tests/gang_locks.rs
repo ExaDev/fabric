@@ -13,7 +13,7 @@ use fabric_sched::{
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
-use support::{HOST_CPU, SITE, at, entity, host, runtime, scheduler};
+use support::{HOST_CPU, SITE, add_hosts, at, entity, host, runtime, scheduler};
 
 const TTL_MS: u64 = 1_000;
 
@@ -228,10 +228,11 @@ fn a_gang_is_committed_once_and_with_all_of_its_members() {
 #[test]
 fn a_gang_stays_within_its_site() {
     let mut sched = scheduler([1, 2]);
-    let mut elsewhere = gang(1, 2);
-    elsewhere.site_id = "site-b".into();
+    add_hosts(&mut sched, "site-b", [3]);
     assert!(matches!(
-        reserve(&mut sched, &elsewhere, &claim(1, [1, 2]), at(0)),
+        reserve(&mut sched, &gang(1, 3), &claim(1, [1, 2]), at(0)),
         Err(FabricError::Denied(_))
     ));
+    let reservation = reserve(&mut sched, &gang(1, 2), &claim(1, [1, 2]), at(0)).unwrap();
+    assert_eq!(BTreeSet::from_iter(reservation.hosts), BTreeSet::from([host(1), host(2)]));
 }
