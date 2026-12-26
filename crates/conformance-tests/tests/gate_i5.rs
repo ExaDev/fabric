@@ -192,9 +192,10 @@ async fn gate_i5_tier_a_stack_release_and_tier_c_oci_pods() {
         .import_oci_stack_bundle("oci://ghcr.io/exadev/ai-stack:v2")
         .await
         .unwrap();
-    let rollout = quorum
-        .begin_stack_upgrade(&spec, &[h1, h2, h3], BootTime::from_millis(5_000), 25_000, false)
+    quorum
+        .begin_stack_upgrade(&spec, &[h1, h2, h3], BootTime::from_millis(5_000), 25_000)
         .unwrap();
+    let rollout = quorum.abort_stack_upgrade(&spec).unwrap();
     assert_eq!(rollout.status, RolloutStatus::RolledBack);
     assert_eq!(rollout.rolled_back_volumes, vec!["gateway".to_string()]);
     assert_eq!(rollout.retained_volumes, vec!["vec-db".to_string()]);
