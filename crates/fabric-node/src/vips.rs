@@ -455,6 +455,45 @@ mod tests {
         }
     }
 
+    /// What `daemon` hears of the owner of `vm_name`, once a peer announces one.
+    #[cfg(unix)]
+    async fn heard_of(daemon: &crate::daemon::FabricDaemon, vm_name: &str) -> VipMovedRecord {
+        for _ in 0..1_000 {
+            if let Some(heard) = daemon.vips.owner(vm_name).await {
+                return heard;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("no peer announces '{vm_name}'");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_address_of_a_microvm_without_a_lease_belongs_to_the_host_that_started_it_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = crate::daemon::tests::enrolled_pair(dir.path()).await;
+        let (a_id, b_id) = (a.identity().host_id, b.identity().host_id);
+        a.own_vip(VM).await;
+        let heard = heard_of(&b, VM).await;
+        assert_eq!((heard.owner_host_id, heard.epoch), (a_id, 1));
+        assert!(b.cluster_leases.lock().await.is_empty(), "nobody takes the microVM over when its host fails");
+        b.own_vip(VM).await;
+        assert_eq!(owner(&b.vips).await, Some((b_id, 2)));
+
+        // The address of a microVM with a lease is not taken from its host.
+        const LEASED: &str = "leased";
+        a.publish_vip_and_lease(LEASED, "00", 1, 1 << 30, None, true, false, None).await;
+        heard_of(&b, LEASED).await;
+        for _ in 0..1_000 {
+            if b.cluster_leases.lock().await.contains_key(LEASED) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        b.own_vip(LEASED).await;
+        assert_eq!(b.vips.owner(LEASED).await.unwrap().owner_host_id, a_id);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_takes_an_address_over_above_the_epoch_that_its_peer_announced() {
@@ -468,15 +507,7 @@ mod tests {
                 .await;
         };
         publish(a).await;
-        let mut heard = b.vips.owner(VM).await;
-        for _ in 0..1_000 {
-            if heard.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            heard = b.vips.owner(VM).await;
-        }
-        let heard = heard.expect("the peer announces its virtual machine");
+        let heard = heard_of(&b, VM).await;
         assert_eq!((heard.owner_host_id, heard.epoch), (a_id, 1));
         // Each of these hosts is a fabric of its own.
         assert_eq!(verdict(&b.vips, a_id, VM, "other"), None);
