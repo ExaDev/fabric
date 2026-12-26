@@ -147,6 +147,16 @@ pub(crate) mod tests {
         certify(proof.sign(&host).unwrap(), &key(3))
     }
 
+    /// Enrol `joining` with `control` as a machine of `owner`, who has one device.
+    #[cfg(unix)]
+    pub(crate) async fn enrol_for(control: &FabricDaemon, joining: &FabricDaemon, owner: &str) {
+        let (host, device) = (joining.identity().host_id, SigningKey::from_bytes(blake3::hash(owner.as_bytes()).as_bytes()));
+        control.register_principal(principal(owner), vec![id_of(&device)]).await.unwrap();
+        let challenge = control.issue_enrolment_challenge(host).unwrap();
+        let signed = certify(joining.prove_enrolment(principal(owner), challenge).unwrap(), &device);
+        control.enroll_owned_host(host, principal(owner), signed).await.unwrap();
+    }
+
     /// Whether `host` is a peer of `daemon`, and its recorded owner.
     #[cfg(unix)]
     async fn enrolled(daemon: &FabricDaemon, host: HostId) -> (bool, Option<String>) {

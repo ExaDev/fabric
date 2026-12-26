@@ -52,6 +52,7 @@ use crate::shadow_live::{
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
+use crate::usage_receipts::parse_vm_id;
 use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
@@ -1267,6 +1268,7 @@ impl FabricDaemon {
             .await
             .values()
             .filter(|v| v.live_core_vmm_sock.is_some() && v.info.persistent == Some(true))
+            .filter(|v| !self.usage.is_throttled(v.vm_id))
             .filter_map(|v| v.info.vm_name.clone().map(|n| (n, v.info.standby_shadow.clone())))
             .collect();
         if candidates.is_empty() {
@@ -1403,6 +1405,7 @@ impl FabricDaemon {
                     enable_rosetta: false,
                     unmodified: st.unmodified,
                     enable_gpu: st.enable_gpu,
+                    consumer: None,
                 }
             })
         }).flatten();
@@ -1495,7 +1498,7 @@ impl FabricDaemon {
             .vm_name
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.to_string());
-        let _mig_guard = self.begin_vm_migration_guard(&vm_name)?;
+        let _mig_guard = self.claim_processors(parse_vm_id(src_vm_id_hex)?).await?;
         self.disarm_active_shadow_session(&vm_name, "planned-migration")
             .await;
         let unmodified = src_info.unmodified.unwrap_or(false);
@@ -1918,6 +1921,7 @@ impl FabricDaemon {
                 "vm '{canonical_name}' is migrating; deferring shadow_live"
             )));
         }
+        self.usage.refuse_throttled(parse_vm_id(&src_vm_id_hex)?)?;
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
             .await;
         self.ensure_no_swap(&src_vm_id_hex).await?;
@@ -2771,6 +2775,7 @@ impl FabricDaemon {
             .get(&id)
             .and_then(|v| v.live_core_vmm_sock.clone())
             .ok_or_else(|| FabricError::Unsupported("VM is not core.vmm".into()))?;
+        let _processors = self.claim_processors(parse_vm_id(&id)?).await?;
         let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Pause)?;
         let res = call_worker(&api_sock, &CoreVmmWorkerReq::TestLevel0Paging { offset_bytes });
         let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
