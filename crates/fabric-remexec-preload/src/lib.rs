@@ -1,6 +1,9 @@
 //! Pure-Rust fail-open `LD_PRELOAD` `execve` interceptor routing 2nd+ concurrent or
 //! PSI-pressured depth-1 commands to `/run/fabric/stub-exec --depth1`.
 
+mod local_programs;
+pub use local_programs::should_skip_basename;
+
 pub const REMEXEC_CTL_SOCK: &str = "/run/fabric/remexec.sock";
 pub const STUB_EXEC_PATH: &str = "/run/fabric/stub-exec";
 
@@ -40,61 +43,6 @@ pub fn strip_fabric_lib_from_ld_path(ld_path: &str) -> String {
         .filter(|seg| !seg.is_empty() && seg.trim_end_matches('/') != "/run/fabric/lib")
         .collect::<Vec<_>>()
         .join(":")
-}
-
-/// Returns `true` for shells, system/network tools, and Fabric helpers that must always run locally.
-pub fn should_skip_basename(base: &str) -> bool {
-    matches!(
-        base,
-        "" | "sh"
-            | "bash"
-            | "dash"
-            | "ash"
-            | "zsh"
-            | "fish"
-            | "sshd"
-            | "ssh"
-            | "scp"
-            | "sftp"
-            | "sudo"
-            | "su"
-            | "login"
-            | "stub-exec"
-            | "fabric-offload"
-            | "fabric-ctl"
-            | "nvidia-smi"
-            | "busybox"
-            | "init"
-            | "mount"
-            | "umount"
-            | "ip"
-            | "ifconfig"
-            | "route"
-            | "udhcpc"
-            | "mkswap"
-            | "swapon"
-            | "swapoff"
-            | "insmod"
-            | "modprobe"
-            | "lsmod"
-            | "kill"
-            | "pkill"
-            | "pgrep"
-            | "sync"
-            | "env"
-            | "true"
-            | "false"
-            | "test"
-            | "dmesg"
-            | "chroot"
-            | "ssh-keygen"
-            | "apt-get"
-            | "apt"
-            | "dpkg"
-            | "ldconfig"
-            | "swapon.real"
-            | "mkswap.real"
-    )
 }
 
 #[cfg(target_os = "linux")]

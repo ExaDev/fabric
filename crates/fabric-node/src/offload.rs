@@ -186,10 +186,19 @@ impl FabricDaemon {
         vm_id_hex: Option<&str>,
         target: OffloadTarget,
         command: VmCommand,
+        stdin: Option<Vec<u8>>,
         sync_workspace: bool,
     ) -> GuestFleetResp {
         let needs_process_support = command.needs_process_support();
-        match self.fleet_exec(vm_id_hex, target, command, sync_workspace).await {
+        let prepared = self.prepare_fleet_exec(vm_id_hex, target, command, stdin, sync_workspace).await;
+        let outcome = match prepared {
+            Ok((peer, request)) => self.run_on(peer.as_ref(), &request).await,
+            // Nothing has started, whatever went wrong, so the guest may run a command itself that it can.
+            Err(e @ FabricError::Unsupported(_)) => Err(e),
+            Err(e) if needs_process_support => Err(FabricError::Unsupported(e.to_string())),
+            Err(e) => Err(e),
+        };
+        match outcome {
             Ok(outcome) => {
                 let workspace_of = vm_id_hex.filter(|_| sync_workspace);
                 self.return_workspace(workspace_of, outcome.updated_workspace).await;
@@ -204,13 +213,15 @@ impl FabricDaemon {
         }
     }
 
-    async fn fleet_exec(
+    /// The peer for a command, or `None` for this host, and the request to send it. A command without a directory starts in that of its workspace.
+    async fn prepare_fleet_exec(
         &self,
         vm_id_hex: Option<&str>,
         target: OffloadTarget,
         command: VmCommand,
+        stdin: Option<Vec<u8>>,
         sync_workspace: bool,
-    ) -> FabricResult<RemoteExecOutcome> {
+    ) -> FabricResult<(Option<PeerEntry>, ExecRunPayload)> {
         let OffloadTarget { peer, arch, require_gpu } = target;
         let source_vm_name = match vm_id_hex {
             Some(id) => self.offload_source_name(id).await,
@@ -260,13 +271,13 @@ impl FabricDaemon {
             source_vm_name: source.vm_name,
             rootfs_digest: source.rootfs.map(|(digest, _)| digest),
             rootfs_epoch: source.rootfs.map(|(_, epoch)| epoch),
-            env: None,
-            cwd: Some("/workspace".to_string()),
+            env: (!command.env.is_empty()).then_some(command.env),
+            cwd: Some(command.cwd.unwrap_or_else(|| "/workspace".to_string())),
             attestation: require_gpu.is_some().then_some(GUEST_ATTESTATION),
             gpu_native: require_gpu,
             exec_id: command.exec_id,
             process: command.process,
-            stdin: None,
+            stdin,
         };
 
         let peer = match target {
@@ -275,7 +286,7 @@ impl FabricDaemon {
             }
             _ => None,
         };
-        self.run_on(peer.as_ref(), &request).await
+        Ok((peer, request))
     }
 
     /// Run `binary_bytes` for the guest `vm_id_hex` on a host of `target_arch`.
@@ -906,8 +917,8 @@ pub(crate) mod tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let argv = vec!["touch".to_string(), marker.to_str().unwrap().to_string()];
 
-        // Neither has a microVM for the command: the guest that asks has no name.
-        for peer in ["a", "b"] {
+        // Neither has a microVM for the command: the guest that asks has no name. And no peer is called nobody.
+        for peer in ["a", "b", "nobody"] {
             let request = GuestFleetReq::FleetExecProcess {
                 peer: Some(peer.into()),
                 arch: None,
@@ -1054,6 +1065,47 @@ pub(crate) mod tests {
         let answer = ask(a, Some(&app), &with_state).await;
         let why = format!("{answer:?}");
         assert!(!why.contains("flush"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_command_in_the_workspace_starts_elsewhere_as_it_would_have_in_its_guest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &pair_with_bootable_peer(tmp.path()).await;
+        let (_, _, mut warm) = with_warm_vm(b, tmp.path()).await;
+        let vsock = tmp.path().join("app.sock");
+        let _app = serve_fake_guest(&vsock, ID);
+        let app = track_fake_vm(a, [1; 16], Some("app"), vsock).await;
+        let workspace = tmp.path().join("app-workspace");
+        std::fs::create_dir_all(workspace.join("inner")).unwrap();
+        let request = GuestFleetReq::FleetExecInWorkspace {
+            argv: vec!["make".into()],
+            env: vec![("A".into(), "1".into())],
+            cwd: "/workspace/inner".into(),
+            stdin: b"in".to_vec(),
+            exec_id: ID,
+            process: user(),
+        };
+
+        // The guest has no workspace yet, so nothing starts and it may run the command itself.
+        let answer = ask(a, Some(&app), &request).await;
+        assert!(matches!(answer, GuestFleetResp::NotStarted { .. }), "{answer:?}");
+        assert!(warm.try_recv().is_err());
+
+        a.vms.lock().await.get_mut(&app).unwrap().workspace_dir = Some(workspace);
+        let answer = ask(a, Some(&app), &request).await;
+        assert!(matches!(answer, GuestFleetResp::ExecResult { exit_code: 7, .. }), "{answer:?}");
+        let asked = warm.recv().await.unwrap();
+        let GuestAgentReq::ExecIsolatedProcess { argv, cwd, env, stdin, exec_id, process, .. } = asked else {
+            panic!("{asked:?}")
+        };
+        assert_eq!((argv, cwd), (vec!["make".into()], Some("/workspace/inner".into())));
+        assert_eq!((env, stdin), (vec![("A".into(), "1".into())], b"in".to_vec()));
+        assert_eq!((exec_id, process), (Some(ID), Some(user())));
+
+        let peer = b.identity().host_id;
+        a.revoke_peer(peer).await.unwrap();
+        let answer = ask(a, Some(&app), &request).await;
+        assert!(matches!(answer, GuestFleetResp::NotStarted { .. }), "{answer:?}");
     }
 
     #[tokio::test]

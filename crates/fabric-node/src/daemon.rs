@@ -6552,7 +6552,7 @@ impl FabricDaemon {
                 let target = OffloadTarget { peer, arch, require_gpu };
                 let command = VmCommand { argv, ..Default::default() };
                 let resp = self
-                    .serve_fleet_exec(vm_id_hex, target, command, sync_workspace)
+                    .serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace)
                     .await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
@@ -6569,7 +6569,7 @@ impl FabricDaemon {
                 let target = OffloadTarget { peer, arch, require_gpu: None };
                 let command = VmCommand { argv, exec_id, process, ..Default::default() };
                 let resp = self
-                    .serve_fleet_exec(vm_id_hex, target, command, sync_workspace)
+                    .serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace)
                     .await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
@@ -6868,6 +6868,24 @@ impl FabricDaemon {
                         stdin,
                         sync_workspace,
                     )
+                    .await;
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetExecInWorkspace { argv, env, cwd, stdin, exec_id, process } => {
+                let command = VmCommand {
+                    argv,
+                    env,
+                    cwd: Some(cwd),
+                    exec_id: Some(exec_id),
+                    process: Some(process),
+                    ..Default::default()
+                };
+                // A peer that knows no request with an input still runs a command without one.
+                let stdin = (!stdin.is_empty()).then_some(stdin);
+                let resp = self
+                    .serve_fleet_exec(vm_id_hex, OffloadTarget::default(), command, stdin, true)
                     .await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
