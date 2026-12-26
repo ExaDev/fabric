@@ -1,4 +1,4 @@
-//! Hosts of one site for the scheduler tests.
+//! Hosts for the scheduler tests.
 
 use std::collections::BTreeMap;
 
@@ -33,6 +33,12 @@ pub fn at(ms: u64) -> BootTime {
 /// A scheduler with `hosts` at [`SITE`].
 pub fn scheduler(hosts: impl IntoIterator<Item = u8>) -> FabricScheduler {
     let mut sched = FabricScheduler::new();
+    add_hosts(&mut sched, SITE, hosts);
+    sched
+}
+
+/// Add `hosts` at `site`.
+pub fn add_hosts(sched: &mut FabricScheduler, site: &str, hosts: impl IntoIterator<Item = u8>) {
     for byte in hosts {
         sched.upsert_host(HostCapacityProfile {
             host_id: host(byte),
@@ -41,7 +47,7 @@ pub fn scheduler(hosts: impl IntoIterator<Item = u8>) -> FabricScheduler {
             cpu_abi_profile: "x86_64-v3".into(),
             region: "region-a".into(),
             fault_domain: FaultDomainTuple {
-                site: SITE.into(),
+                site: site.into(),
                 host: format!("host-{byte}"),
                 rack_or_switch: None,
                 shared_domain_id: None,
@@ -58,5 +64,4 @@ pub fn scheduler(hosts: impl IntoIterator<Item = u8>) -> FabricScheduler {
             peer_link_tiers: BTreeMap::new(),
         });
     }
-    sched
 }
