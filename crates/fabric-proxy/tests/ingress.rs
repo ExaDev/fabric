@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use fabric_proxy::ingress::{ClientStream, IngressBackend, IngressListener, IngressRoute, IngressTls};
@@ -125,7 +126,7 @@ async fn the_name_that_a_client_asks_for_picks_the_route() {
     ];
     let listener = Arc::new(IngressListener::new(routes, Arc::clone(&fabric) as Arc<dyn IngressBackend>));
     assert_eq!(ask(&listener, &authority, "b.example", "").await.unwrap().1, "b:");
-    assert_eq!(ask(&listener, &authority, "a.example", "").await.unwrap().1, "a:");
+    assert_eq!(ask(&listener, &authority, "A.Example", "").await.unwrap().1, "a:");
     ask(&listener, &authority, "c.example", "").await.unwrap_err();
     assert_eq!(fabric.forwarded.load(Ordering::SeqCst), 2);
 
@@ -159,7 +160,8 @@ async fn a_client_that_never_finishes_its_handshake_is_dropped() {
     let listener = Arc::new(IngressListener::new(vec![route], Arc::clone(&fabric) as Arc<dyn IngressBackend>));
     let (mut client, serving) = connect(&listener);
     client.write_all(b"\x16\x03\x01").await.unwrap();
-    let ended = serving.await.unwrap().unwrap_err();
+    // The clock of this test is paused and only moves when nothing else is left to do, so this minute passes only if no timer of the listener ends the connection first.
+    let ended = tokio::time::timeout(Duration::from_secs(60), serving).await.unwrap().unwrap().unwrap_err();
     assert!(ended.to_string().contains("too long"), "{ended}");
     assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
 }
