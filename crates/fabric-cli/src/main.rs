@@ -2,10 +2,12 @@
 //! Single-node & local-first `fabric` CLI (`init`, `run`, `exec`, `fork`, `diff`, `bisect`, `explain`).
 
 mod egress_cmd;
+mod ingress_cmd;
 mod stack_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use egress_cmd::{EgressSubCmd, run_egress_cmd};
+use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
 use fabric_checkpoint::{CheckpointDag, LocalCasStore};
 use fabric_control::zero_trust::ShredCoordinator;
@@ -260,6 +262,11 @@ enum SubCmd {
     Egress {
         #[command(subcommand)]
         action: EgressSubCmd,
+    },
+    /// Manage the ports of microVMs that are reached from outside the fabric (put, remove, list).
+    Ingress {
+        #[command(subcommand)]
+        action: IngressSubCmd,
     },
 }
 
@@ -2807,6 +2814,7 @@ async fn dispatch(
             }
         }
         SubCmd::Egress { action } => run_egress_cmd(action, socket_path).await,
+        SubCmd::Ingress { action } => run_ingress_cmd(action, socket_path).await,
         SubCmd::Stack { action } => {
             let node = load_or_init_node(state_dir, None)?;
             let local_bytes: [u8; 32] = unhex(&node.host_id_hex)?

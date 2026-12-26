@@ -38,4 +38,5 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", 
 rustix = { version = "1", features = ["termios", "stdio"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
