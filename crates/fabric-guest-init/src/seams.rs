@@ -321,10 +321,10 @@ pub fn bind_strict_loopback_listener(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port))
 }
 
-/// Whether every guest has a service of its own on loopback port `port`: SSH, DNS and OTLP. Such a port is neither offered to other guests nor taken from them.
+/// Whether every guest has a service of its own on loopback port `port`: SSH, DNS, OTLP and the egress gateway. Such a port is neither offered to other guests nor taken from them.
 #[cfg(any(target_os = "linux", test))]
 fn is_own_port(port: u16) -> bool {
-    matches!(port, 0 | 22 | 53) || crate::otlp::OTLP_PORTS.contains(&port)
+    matches!(port, 0 | 22 | 53 | crate::egress::EGRESS_PORT) || crate::otlp::OTLP_PORTS.contains(&port)
 }
 
 /// Spawn the in-guest transparent `127.0.0.1:<port>` loopback mesh thread (`sockbridge`).
@@ -1268,8 +1268,8 @@ mod tests {
     }
 
     #[test]
-    fn the_otlp_endpoints_of_a_guest_are_not_shared_with_others() {
-        for port in [22, 53, 4317, 4318] {
+    fn the_own_services_of_a_guest_are_not_shared_with_others() {
+        for port in [22, 53, 4310, 4317, 4318] {
             assert!(is_own_port(port), "{port}");
         }
         assert!(!is_own_port(8080));

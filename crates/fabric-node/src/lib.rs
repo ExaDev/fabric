@@ -15,6 +15,7 @@ pub mod daemon_m19;
 pub mod daemon_m20;
 pub mod daemon_m21;
 pub mod durable_disk;
+pub mod egress;
 pub mod failover;
 pub mod hw_identity;
 pub mod l2_tcp_bridge;
