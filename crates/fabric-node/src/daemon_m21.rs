@@ -47,6 +47,7 @@ use crate::daemon_m20::{
 };
 use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
 use crate::multipath::{UnderlayTier, VipMovedRecord, derive_vm_vip};
+use crate::daemon_swap::SwapHandover;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
     MAX_SHADOW_RTT_US, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
@@ -776,6 +777,9 @@ impl FabricDaemon {
         let _ = fs::remove_file(&cst.net_socket);
         if let Some(ref fsock) = cst.fleet_socket {
             let _ = fs::remove_file(fsock);
+        }
+        if let Err(e) = self.release_swap(&cst.dst_vm_id_hex).await {
+            eprintln!("fabricd: discard swap of staged vm '{}': {e}", cst.dst_vm_id_hex);
         }
         self.remove_core_vmm_slot_dir(&cst.dst_vm_id_hex);
     }
@@ -1515,6 +1519,20 @@ impl FabricDaemon {
         src_vm_id_hex: &str,
         dst_peer: &PeerEntry,
     ) -> FabricResult<DaemonControlResp> {
+        let mut swap = SwapHandover::new(dst_peer, src_vm_id_hex);
+        let moved = self.vm_migrate_live_core_vmm_with_swap(src_vm_id_hex, dst_peer, &mut swap).await;
+        if moved.is_err() {
+            self.abort_swap_handover(swap).await;
+        }
+        moved
+    }
+
+    async fn vm_migrate_live_core_vmm_with_swap(
+        &self,
+        src_vm_id_hex: &str,
+        dst_peer: &PeerEntry,
+        swap: &mut SwapHandover,
+    ) -> FabricResult<DaemonControlResp> {
         let (api_sock, src_info, disk_path_opt, cmdline) = {
             let guard = self.vms.lock().await;
             let tracked = guard
@@ -1579,6 +1597,7 @@ impl FabricDaemon {
             .await?;
         let begin_resp: CoreVmmMigBeginResp = minicbor::decode(&begin_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode CoreVmmMigBeginResp: {e}")))?;
+        swap.staged(&mig_id, &begin_resp.dst_vm_id_hex);
 
         let slot_dir = self.config.state_dir.join("core-vmm").join(src_vm_id_hex);
         let _ = fs::create_dir_all(&slot_dir);
@@ -1671,6 +1690,8 @@ impl FabricDaemon {
             }
         }
 
+        self.precopy_swap(swap).await?;
+
         if !unmodified {
             #[cfg(unix)]
             {
@@ -1699,6 +1720,7 @@ impl FabricDaemon {
         let pause_ms = t_pause.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         let cut_res: FabricResult<(CoreVmmMigCutoverResp, Option<WorkspaceBundleManifest>)> = async {
+            self.finish_swap_handover(swap).await?;
             let dp_final = snap_dir.join("dirty-pages.bin");
             let final_pages = tokio::task::spawn_blocking(move || read_dirty_delta_file(&dp_final))
                 .await
@@ -1971,6 +1993,7 @@ impl FabricDaemon {
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
             .await;
 
+        self.ensure_no_swap(&src_vm_id_hex).await?;
         let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
         let (shadow_tier, _shadow_addr, shadow_rtt_us) = self
             .probe_best_direct_rtt_us(&shadow_peer)
@@ -2355,6 +2378,7 @@ impl FabricDaemon {
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
         }
+        let no_swap = self.ensure_no_swap(vm_id_hex).await?;
         let t0 = Instant::now();
         let snap_dir = self
             .config
@@ -2374,6 +2398,8 @@ impl FabricDaemon {
             CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
             other => return Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
         }
+
+        self.ensure_no_swap_since(vm_id_hex, no_swap)?;
 
         let ram_pages = if full_ram {
             let rp = snap_dir.join("memory.raw");
@@ -2957,7 +2983,7 @@ impl AsyncWrite for BridgeEthStream {
 fn _assert_profile_used(_p: CoreVmmHostProfile) {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Seek, Write};
 
@@ -3015,6 +3041,43 @@ mod tests {
         assert_eq!(pages[1].data[RAM_PAGE_BYTES - 1], 0xcd);
     }
 
+    /// A VM named `default` that waits in `state_dir` for a migration to end.
+    pub(crate) fn staged_vm(
+        state_dir: &Path,
+        id: &str,
+        for_shadow: bool,
+        created_at_boot_ms: u64,
+    ) -> CoreVmmMigStaging {
+        let slot_dir = state_dir.join("core-vmm").join(id);
+        let snap_dir = slot_dir.join("mig-snap");
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(snap_dir.join("memory.raw"), b"dummy").unwrap();
+        CoreVmmMigStaging {
+            dst_vm_id: [1; 16],
+            dst_vm_id_hex: id.into(),
+            vm_name: "default".into(),
+            vcpus: 1,
+            memory_bytes: 64 * 1024 * 1024,
+            disk_size: 0,
+            workspace_id: None,
+            persistent: true,
+            unmodified: false,
+            enable_gpu: false,
+            cmdline: String::new(),
+            snap_dir,
+            api_socket: slot_dir.join("api.sock"),
+            disk_path: None,
+            workspace_dir: state_dir.join("ws"),
+            vsock_socket: slot_dir.join("vsock.sock"),
+            net_socket: slot_dir.join("net.sock"),
+            fleet_socket: None,
+            fleet_listener: None,
+            serial_log: slot_dir.join("serial.log"),
+            created_at_boot_ms,
+            for_shadow,
+        }
+    }
+
     #[tokio::test]
     async fn reap_stale_staging_removes_orphan_dirs_and_preserves_active_shadow() {
         let dir = tempfile::tempdir().unwrap();
@@ -3029,40 +3092,9 @@ mod tests {
         .unwrap();
 
         let now_ms = BootTime::now().as_millis();
-        let make_staging = |id: &str, _mig_id: &str, for_shadow: bool, created_at_boot_ms: u64| {
-            let slot_dir = dir.path().join("core-vmm").join(id);
-            let snap_dir = slot_dir.join("mig-snap");
-            fs::create_dir_all(&snap_dir).unwrap();
-            fs::write(snap_dir.join("memory.raw"), b"dummy").unwrap();
-            CoreVmmMigStaging {
-                dst_vm_id: [1; 16],
-                dst_vm_id_hex: id.into(),
-                vm_name: "default".into(),
-                vcpus: 1,
-                memory_bytes: 64 * 1024 * 1024,
-                disk_size: 0,
-                workspace_id: None,
-                persistent: true,
-                unmodified: false,
-                enable_gpu: false,
-                cmdline: String::new(),
-                snap_dir,
-                api_socket: slot_dir.join("api.sock"),
-                disk_path: None,
-                workspace_dir: dir.path().join("ws"),
-                vsock_socket: slot_dir.join("vsock.sock"),
-                net_socket: slot_dir.join("net.sock"),
-                fleet_socket: None,
-                fleet_listener: None,
-                serial_log: slot_dir.join("serial.log"),
-                created_at_boot_ms,
-                for_shadow,
-            }
-        };
-
-        let orphan_shadow = make_staging("aaaa1111", "mig-orphan-shadow", true, now_ms);
-        let stale_mig = make_staging("bbbb2222", "mig-stale-nonshadow", false, now_ms);
-        let active_shadow = make_staging("cccc3333", "mig-active-shadow", true, now_ms);
+        let orphan_shadow = staged_vm(dir.path(), "aaaa1111", true, now_ms);
+        let stale_mig = staged_vm(dir.path(), "bbbb2222", false, now_ms);
+        let active_shadow = staged_vm(dir.path(), "cccc3333", true, now_ms);
         {
             let mut map = daemon.core_vmm_mig_staging.lock().await;
             map.insert("mig-orphan-shadow".into(), orphan_shadow);

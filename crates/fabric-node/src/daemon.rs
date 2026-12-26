@@ -1038,12 +1038,6 @@ pub(crate) enum PeerFrameOp {
     VmTcpProxy = 33,
     #[n(34)]
     ClusterLeaseSync = 34,
-    #[n(35)]
-    SwapPutExtent = 35,
-    #[n(36)]
-    SwapGetExtent = 36,
-    #[n(37)]
-    SwapDiscardExtent = 37,
     #[n(38)]
     PipeCutThrough = 38,
     #[n(39)]
@@ -1120,6 +1114,19 @@ pub(crate) enum PeerFrameOp {
     /// `ExecRunProcess` for a command with standard input.
     #[n(69)]
     ExecRunProcessInput = 69,
+    /// Hold a shard of an encrypted swap extent, a [`crate::swap_tier::SwapShard`]. Answers with the epoch of the holder.
+    #[n(74)]
+    SwapShardPut = 74,
+    #[n(75)]
+    SwapShardGet = 75,
+    #[n(76)]
+    SwapShardDiscard = 76,
+    /// Ask for the epoch that a host drew at its start, which is the end of every shard it held or had others hold before.
+    #[n(77)]
+    SwapEpoch = 77,
+    /// Swap of a VM that migrates to the receiver.
+    #[n(78)]
+    SwapHandover = 78,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1809,8 +1816,8 @@ pub struct FabricDaemon {
     pub(crate) multipath: Arc<AsyncMutex<MultipathRouter>>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
-    pub(crate) swap_extents: Arc<AsyncMutex<BTreeMap<u64, Vec<u8>>>>,
-    pub(crate) dirty_swap_extents: Arc<AsyncMutex<std::collections::BTreeSet<u64>>>,
+    pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
+    pub(crate) swap_shards: Arc<crate::swap_tier::SwapShardHost>,
     pub(crate) warm_pool_size: usize,
     pub(crate) warm_slots: Arc<AsyncMutex<Vec<String>>>,
     pub(crate) warm_peer_vms: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m19::WarmPeerVm>>>,
@@ -1981,6 +1988,8 @@ impl FabricDaemon {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1);
+        let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas))?);
+        let swap_shards = Arc::new(crate::swap_tier::SwapShardHost::new(Arc::clone(&cas)));
         let daemon = Self {
             config: config.clone(),
             identity,
@@ -1991,8 +2000,8 @@ impl FabricDaemon {
             multipath: Arc::new(AsyncMutex::new(MultipathRouter::default())),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            swap_extents: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            dirty_swap_extents: Arc::new(AsyncMutex::new(std::collections::BTreeSet::new())),
+            swap_tier,
+            swap_shards,
             warm_pool_size,
             warm_slots: Arc::new(AsyncMutex::new(Vec::new())),
             warm_peer_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2159,17 +2168,7 @@ impl FabricDaemon {
             }
         });
 
-        let swap_daemon = daemon.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = swap_daemon.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_millis(50)) => {
-                        swap_daemon.flush_dirty_swap_extents_once().await;
-                    }
-                }
-            }
-        });
+        daemon.spawn_swap_maintenance();
 
         let failover_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -2591,7 +2590,7 @@ impl FabricDaemon {
                 .await
                 .retain(|_, route| route.owner_node != name);
         }
-        Ok(())
+        self.swap_shards.drop_origin(host_id).await
     }
 
     pub(crate) async fn authorize_inbound_peer_frame(
@@ -3394,6 +3393,11 @@ impl FabricDaemon {
                 {
                     res
                 } else if let Some(res) = self.handle_m17_peer_op(other, &env.payload).await {
+                    res
+                } else if let Some(res) = self
+                    .handle_swap_peer_op(env.sender_host_id, other, &env.payload)
+                    .await
+                {
                     res
                 } else if let Some(res) = self.handle_m18_peer_op(other, &env.payload).await {
                     res
@@ -4558,8 +4562,7 @@ impl FabricDaemon {
                         is_local: false,
                     })
                     .collect();
-                let committed_swap_bytes = (self.swap_extents.lock().await.len() as u64)
-                    .saturating_mul(crate::daemon_m17::SWAP_EXTENT_BYTES);
+                let committed_swap_bytes = self.committed_swap_bytes();
                 let swap_ceiling = crate::sizing::compute_fleet_swap_ceiling_bytes(
                     &local_sample,
                     &peer_samples,
@@ -7103,7 +7106,7 @@ impl FabricDaemon {
             | GuestFleetReq::FleetUdpExchange { .. }
             | GuestFleetReq::FleetUnixConnect { .. }
             | GuestFleetReq::SwapStream) => {
-                let _ = self.handle_m17_guest_req(other, &mut stream).await?;
+                let _ = self.handle_m17_guest_req(vm_id_hex, other, &mut stream).await?;
             }
             other @ (GuestFleetReq::CudaRpc { .. }
             | GuestFleetReq::MetalCompute { .. }
@@ -7790,6 +7793,7 @@ impl FabricDaemon {
         } else {
             self.sandbox_driver.quiesce(vm.vm_id).await
         };
+        let swap = self.release_swap(vm_id_hex).await;
         if let Some(ref eph) = vm.ephemeral_rootfs {
             let _ = fs::remove_file(eph);
         }
@@ -7798,7 +7802,7 @@ impl FabricDaemon {
                 let _ = self.sync_durable_disk_once(vm_name).await;
             }
         }
-        res
+        res.and(swap)
     }
 
     /// Gracefully shut down all local microVMs so persistent ext4 rootfs disks flush cleanly
