@@ -47,6 +47,18 @@ Standalone binaries, `.pkg`/`.dmg`, `.deb`/`.rpm`, `.msi`, and `SHA256SUMS` are 
 
 A host runs commands of the fleet in a microVM or in a process sandbox, and refuses a command that can have neither. On macOS the sandbox is part of the system. On Linux it is [bubblewrap](https://github.com/containers/bubblewrap), which needs unprivileged user namespaces; the `.deb` and `.rpm` packages recommend it, and other installations need `/usr/bin/bwrap`.
 
+### Network between microVMs (Linux)
+
+The microVMs of one fabric that Cloud Hypervisor runs reach each other by IPv6 over WireGuard on every Linux host where `FABRIC_TUNNEL_FILTER` of `fabricd` names the packet filter, which the `.deb` and `.rpm` packages install:
+
+```ini
+# systemctl edit fabricd
+[Service]
+Environment=FABRIC_TUNNEL_FILTER=/usr/lib/fabric/overwire-ebpf
+```
+
+It needs `ip` of iproute2 and the kernel modules `wireguard` and `ip6_tunnel`. WireGuard listens on three UDP ports, which start at the number of the TCP port of `fabricd`. `fabricd` therefore has to listen on an address that the other hosts reach.
+
 ---
 
 ## Documentation

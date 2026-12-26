@@ -307,7 +307,7 @@ jobs:
           path: commits.json
 
   build:
-    needs: plan
+    needs: [plan, filter]
     if: needs.plan.outputs.released == 'true'
     strategy:
       fail-fast: false
@@ -361,6 +361,11 @@ jobs:
         if: matrix.kind == 'windows'
         shell: bash
         run: cargo build --release --locked -p fabric-cli --target "$TARGET"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.kind == 'linux'
+        with:
+          name: tunnel-filter
+          path: ${{ runner.temp }}/filter
       - name: Package Linux archives, standalone binaries, deb, and rpm
         if: matrix.kind == 'linux'
         shell: bash
@@ -378,14 +383,15 @@ jobs:
              "target/${{ matrix.musl_target }}/release/fabric-guest-init" \
              "target/$TARGET/release/libfabric_cuda_shim.so" \
              "target/$TARGET/release/libfabric_remexec_preload.so" \
+             "$RUNNER_TEMP/filter/overwire-ebpf" \
              LICENSE README.md "$STAGE/"
           chmod 755 "$STAGE/fabric" "$STAGE/fabricd" "$STAGE/fabric-vmm-worker" "$STAGE/fabric-guest-init"
-          chmod 644 "$STAGE/libfabric_cuda_shim.so" "$STAGE/libfabric_remexec_preload.so" "$STAGE/LICENSE" "$STAGE/README.md"
+          chmod 644 "$STAGE/libfabric_cuda_shim.so" "$STAGE/libfabric_remexec_preload.so" "$STAGE/overwire-ebpf" "$STAGE/LICENSE" "$STAGE/README.md"
 
           tar_name="fabric-$VERSION-$TARGET.tar.gz"
           tar -C "$STAGE" -czf "$DIST/$tar_name" \
             fabric fabricd fabric-vmm-worker fabric-guest-init \
-            libfabric_cuda_shim.so libfabric_remexec_preload.so LICENSE README.md
+            libfabric_cuda_shim.so libfabric_remexec_preload.so overwire-ebpf LICENSE README.md
           (cd "$DIST" && sha256sum "$tar_name" > "$tar_name.sha256")
 
           cp "$STAGE/fabric" "$DIST/fabric-$VERSION-linux-${{ matrix.arch }}"
@@ -722,18 +728,20 @@ jobs:
               expect fabric --version
               expect fabricd --version
               expect fabric-vmm-worker --version
-              expect /usr/lib/fabric/fabric-guest-init --version ;;
+              expect /usr/lib/fabric/fabric-guest-init --version
+              test -s /usr/lib/fabric/overwire-ebpf ;;
             linux-rpm)
               curl -fsSLO "$base/fabric-${VERSION}.x86_64.rpm"
               docker run --rm -v "$PWD:/pkg" fedora:latest sh -c \
-                "dnf install -y /pkg/fabric-${VERSION}.x86_64.rpm >/dev/null && fabric --version && fabricd --version && fabric-vmm-worker --version && /usr/lib/fabric/fabric-guest-init --version" | tee out.txt
+                "dnf install -y /pkg/fabric-${VERSION}.x86_64.rpm >/dev/null && fabric --version && fabricd --version && fabric-vmm-worker --version && /usr/lib/fabric/fabric-guest-init --version && test -s /usr/lib/fabric/overwire-ebpf" | tee out.txt
               grep -q "$VERSION" out.txt ;;
             linux-install-sh)
               curl -fsSL "$base/install.sh" | FABRIC_INSTALL_DIR="$RUNNER_TEMP/bin" FABRIC_LIB_DIR="$RUNNER_TEMP/lib" sh
               expect "$RUNNER_TEMP/bin/fabric" --version
               expect "$RUNNER_TEMP/bin/fabricd" --version
               expect "$RUNNER_TEMP/bin/fabric-vmm-worker" --version
-              expect "$RUNNER_TEMP/lib/fabric-guest-init" --version ;;
+              expect "$RUNNER_TEMP/lib/fabric-guest-init" --version
+              test -s "$RUNNER_TEMP/lib/overwire-ebpf" ;;
             linux-homebrew)
               if ! command -v brew >/dev/null; then
                 NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
