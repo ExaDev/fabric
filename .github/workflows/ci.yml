@@ -82,6 +82,50 @@ jobs:
           cargo test --locked -p fabric-vmm --lib guest_owner -- --include-ignored
           cargo test --locked -p fabric-node --lib workspace_that_a_peer_sent -- --ignored
 
+  # Builds the BPF object that overwire's own CI builds, then runs the tunnel with WireGuard and ip6tnl devices of the runner's kernel, in network namespaces.
+  tunnel:
+    runs-on: ubuntu-latest
+    env:
+      BPF_LINKER_VERSION: v0.13.0
+      BPF_LINKER_SHA256: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Copy the pinned overwire
+        run: |
+          set -euo pipefail
+          manifest=$(cargo metadata --locked --format-version 1 | jq --exit-status --raw-output '.packages[] | select(.name == "overwire") | .manifest_path')
+          cp --recursive "$(dirname "$manifest")" "$RUNNER_TEMP/overwire"
+      - name: Install the toolchain of the BPF programs
+        run: cd "$RUNNER_TEMP/overwire/overwire-ebpf" && rustup toolchain install
+      - name: Install bpf-linker
+        run: |
+          set -euo pipefail
+          asset=bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          dir="$RUNNER_TEMP/bpf-linker"
+          mkdir -p "$dir" && cd "$dir"
+          gh release download "$BPF_LINKER_VERSION" --repo aya-rs/bpf-linker --pattern "$asset"
+          echo "$BPF_LINKER_SHA256  $asset" | sha256sum --check
+          tar --extract --file "$asset"
+          echo "$dir" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the filter
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/overwire"
+          out=$(cargo build --features ebpf --message-format=json | jq --exit-status --raw-output 'select(.reason == "build-script-executed" and (.package_id | test("/overwire#"))) | .out_dir')
+          echo "FABRIC_LIVE_TUNNEL_FILTER=$out/overwire-ebpf" >> "$GITHUB_ENV"
+      - name: Locate the live test binary
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fabric-node --lib --no-run --message-format=json-render-diagnostics \
+            | jq --raw-output 'select(.executable != null and .target.name == "fabric_node") | "LIVE_TEST=" + .executable' >> "$GITHUB_ENV"
+      - name: Run the tunnel in a network namespace
+        run: |
+          set -euo pipefail
+          sudo ip netns add fabric-here
+          sudo ip netns exec fabric-here env FABRIC_LIVE_NETNS=1 FABRIC_ID=0102030405 "FABRIC_LIVE_TUNNEL_FILTER=$FABRIC_LIVE_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::a_peer_reaches_this_host_only_from_the_addresses_that_it_owns --nocapture
+
   check-os:
     strategy:
       fail-fast: false
@@ -382,7 +426,7 @@ jobs:
           path: ${{ runner.temp }}/dist/*
 
   release:
-    needs: [plan, check, check-os, build, macos-universal]
+    needs: [plan, check, check-os, tunnel, build, macos-universal]
     if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.released == 'true'
     runs-on: ubuntu-latest
     permissions:

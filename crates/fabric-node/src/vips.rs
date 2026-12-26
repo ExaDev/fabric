@@ -1,6 +1,8 @@
 //! Owners of the addresses of virtual machines, and which peers may therefore send from an address through a tunnel.
 
 use std::collections::BTreeMap;
+#[cfg(any(target_os = "linux", test))]
+use std::collections::BTreeSet;
 use std::net::Ipv6Addr;
 
 use fabric_schema::identity::{
@@ -8,7 +10,7 @@ use fabric_schema::identity::{
 };
 use fabric_traits::{FabricResult, WgVipController};
 use overwire::{OverwireController, VipMovedRecord, VipOwners, derive_vm_vip};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 /// The one place where the owner of an address changes.
 ///
@@ -18,6 +20,8 @@ pub(crate) struct VipDirectory {
     local: HostId,
     controller: OverwireController,
     state: Mutex<State>,
+    /// Told of every change of what the controller admits.
+    changed: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -27,6 +31,19 @@ struct State {
     admitted: BTreeMap<String, (HostId, u64)>,
     /// The latest epoch under which a peer said that this host owns a virtual machine that it did not claim.
     offered: BTreeMap<String, u64>,
+    /// The underlays that the controller knows of each host.
+    #[cfg(any(target_os = "linux", test))]
+    underlays: BTreeSet<(HostId, String)>,
+}
+
+/// A WireGuard interface, on which each host has one address.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct Underlay<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) iface: &'a str,
+    pub(crate) wg_mtu: u16,
+    /// MTU of the tunnel above it.
+    pub(crate) inner_mtu: u16,
 }
 
 impl VipDirectory {
@@ -36,6 +53,7 @@ impl VipDirectory {
             local,
             controller,
             state: Mutex::default(),
+            changed: watch::Sender::default(),
         }
     }
 
@@ -97,6 +115,62 @@ impl VipDirectory {
             }
             self.set(&mut state, record, owner == sender).await;
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn controller(&self) -> &OverwireController {
+        &self.controller
+    }
+
+    /// Changes whenever the controller admits other packets than before, except when a time limit ends.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// The address of `host` on an underlay, by which WireGuard authenticates it.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn underlay_ula(&self, host: HostId, underlay_id: &str) -> Ipv6Addr {
+        self.controller
+            .derive_ula_ip(self.fabric_id, host, underlay_id)
+    }
+
+    /// Lets the packets of `host` come through `underlay` too, from the addresses that it owns now and later.
+    ///
+    /// # Errors
+    ///
+    /// When the interface is not named as a WireGuard interface is, or an MTU is too small for the tunnel.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn bind_underlay(
+        &self,
+        host: HostId,
+        underlay: Underlay<'_>,
+    ) -> FabricResult<()> {
+        let mut state = self.state.lock().await;
+        let key = (host, underlay.id.to_owned());
+        if state.underlays.contains(&key) {
+            return Ok(());
+        }
+        let Underlay {
+            id,
+            iface,
+            wg_mtu,
+            inner_mtu,
+        } = underlay;
+        let bound = self
+            .controller
+            .bind_underlay_peer(host, id, iface, wg_mtu, inner_mtu)?;
+        // The controller gives an address only the underlays that the owner has at that time.
+        for (vm_name, (owner, _)) in &state.admitted {
+            if *owner == host {
+                let (wg_vip, _) = derive_vm_vip(self.fabric_id, vm_name);
+                self.controller
+                    .associate_vip(bound.peer_underlay_ula, wg_vip)?;
+            }
+        }
+        state.underlays.insert(key);
+        self.changed.send_replace(());
+        Ok(())
     }
 
     fn record(&self, vm_name: &str, owner: HostId, node: &str, epoch: u64) -> VipMovedRecord {
@@ -165,6 +239,7 @@ impl VipDirectory {
         state
             .admitted
             .insert(record.vm_name.clone(), (owner, epoch));
+        self.changed.send_replace(());
         Ok(())
     }
 }
@@ -317,9 +392,12 @@ mod tests {
         );
         assert_eq!(verdict(&here, C, "other", VM), None);
 
+        let changes = here.changed.subscribe();
         here.merge(B, vec![here.record(VM, B, "b", 7)]).await;
         here.keep(VM, "a", 8).await;
         assert_eq!(senders(&here), [A]);
+        let changed = changes.has_changed().unwrap();
+        assert!(!changed, "a late or repeated message changes nothing");
     }
 
     #[tokio::test]

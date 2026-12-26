@@ -39,6 +39,7 @@ pub mod ssh_proxy;
 pub mod stack_members;
 pub mod stop_signal;
 pub mod swap_tier;
+mod tunnel;
 mod usage_receipts;
 mod vips;
 mod vm_resources;

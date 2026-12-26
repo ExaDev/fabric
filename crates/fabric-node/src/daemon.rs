@@ -47,6 +47,7 @@ use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionM
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::stop_signal::StopSignal;
+use crate::tunnel::{Tunnel, TunnelConfig};
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
 use crate::workspace::{
@@ -1900,6 +1901,7 @@ pub struct FabricDaemon {
     pub(crate) disk_store: Arc<DurableDiskStore>,
     pub(crate) paths: PeerPaths,
     pub(crate) vips: Arc<VipDirectory>,
+    tunnel: Arc<AsyncMutex<Option<Tunnel>>>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
@@ -1999,6 +2001,7 @@ impl FabricDaemon {
         extra_authorized_peers: Vec<HostId>,
         host_caps: LocalHostCapabilities,
     ) -> FabricResult<Self> {
+        let tunnel = TunnelConfig::from_env()?;
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
@@ -2117,6 +2120,7 @@ impl FabricDaemon {
             disk_store,
             paths,
             vips: Arc::new(vips),
+            tunnel: Arc::default(),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_tier,
@@ -2421,6 +2425,11 @@ impl FabricDaemon {
         });
 
         tokio::spawn(crate::peer_paths::run_monitor(daemon.clone(), monitor));
+
+        if let Some(config) = tunnel {
+            let tunnel = Tunnel::open(config, daemon.clone()).await?;
+            *daemon.tunnel.lock().await = Some(tunnel);
+        }
 
         let elastic_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -7786,6 +7795,13 @@ impl FabricDaemon {
         let ids: Vec<String> = self.vms.lock().await.keys().cloned().collect();
         for id in ids {
             let _ = self.stop_local_vm_internal(&id, false).await;
+        }
+    }
+
+    /// Takes the tunnel between virtual machines down, if this host has one. To be called before the process ends, which would leave the tunnel up without its filter.
+    pub async fn close_tunnel(&self) {
+        if let Some(tunnel) = self.tunnel.lock().await.take() {
+            tunnel.close().await;
         }
     }
 
