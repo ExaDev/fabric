@@ -9394,6 +9394,16 @@ pub(crate) mod tests {
         enrolled_pair_on(dir, [LocalHostCapabilities::probe(), LocalHostCapabilities::probe()]).await
     }
 
+    /// The same as [`enrolled_pair`], on hosts without a default rootfs, which the first sync of a disk would read in full.
+    #[cfg(unix)]
+    pub(crate) async fn enrolled_pair_without_rootfs(dir: &Path) -> [FabricDaemon; 2] {
+        let host_caps = || LocalHostCapabilities {
+            default_rootfs: None,
+            ..LocalHostCapabilities::probe()
+        };
+        enrolled_pair_on(dir, [host_caps(), host_caps()]).await
+    }
+
     /// The same as [`enrolled_pair`], on hosts that have `host_caps`.
     #[cfg(unix)]
     pub(crate) async fn enrolled_pair_on(
