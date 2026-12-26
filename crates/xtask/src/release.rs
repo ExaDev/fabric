@@ -501,6 +501,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/fabricd --state-dir /var/lib/fabric --listen 127.0.0.1:9471 --socket /run/fabric/fabricd.sock
+ExecStopPost=/bin/sh -c '[ -z "$$FABRIC_TUNNEL" ] || ip link set dev "$$FABRIC_TUNNEL" down'
 Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=yes
