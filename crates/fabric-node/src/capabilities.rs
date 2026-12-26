@@ -36,6 +36,8 @@ pub const POOL_PROCESS_STATE: &str = "pool_process_state";
 pub const STACK_MEMBER: &str = "stack_member";
 /// Swap of a microVM, as shards in the memory of a peer or whole for the target of a migration.
 pub const PEER_SWAP: &str = "peer_swap";
+/// Counter-signs the usage receipts of the microVMs that it boots on a host of another owner.
+pub const USAGE_RECEIPTS: &str = "usage_receipts";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -92,6 +94,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
             PeerFrameOp::SwapHandover,
         ],
     ),
+    (USAGE_RECEIPTS, &[], &[PeerFrameOp::UsageReceiptCounterSign]),
 ];
 
 /// Every name, as a daemon reports them.

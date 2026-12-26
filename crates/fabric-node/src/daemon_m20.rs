@@ -1133,7 +1133,7 @@ impl FabricDaemon {
             .vm_name
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.to_string());
-        let _mig_guard = self.begin_vm_migration_guard(&vm_name)?;
+        let _mig_guard = self.claim_processors(src_vm_id).await?;
         self.disarm_active_shadow_session(&vm_name, "planned-migration")
             .await;
         let disk_size = disk_path_opt
@@ -1856,6 +1856,7 @@ impl FabricDaemon {
                 "vm '{canonical_name}' is migrating; deferring shadow_live"
             )));
         }
+        self.usage.refuse_throttled(src_vm_id)?;
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
             .await;
         self.ensure_no_swap(&src_vm_id_hex).await?;

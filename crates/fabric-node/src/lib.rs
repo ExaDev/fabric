@@ -33,6 +33,7 @@ pub mod sizing;
 pub mod ssh_proxy;
 pub mod stack_members;
 pub mod swap_tier;
+mod usage_receipts;
 pub mod workspace;
 mod workspace_sync;
 

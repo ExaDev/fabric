@@ -42,6 +42,7 @@ use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
+use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState,
     collect_workspace_files,
@@ -1137,6 +1138,9 @@ pub(crate) enum PeerFrameOp {
     /// `StackMember` for a microVM or a snapshot of the peer.
     #[n(79)]
     StackMember = 79,
+    /// A usage receipt for the consumer to counter-sign, which it answers with both signatures.
+    #[n(80)]
+    UsageReceiptCounterSign = 80,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1584,7 +1588,7 @@ fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegistry) -> Fa
 }
 
 /// Atomically write `<state_dir>/<name>` (`0600` on Unix).
-fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
+pub(crate) fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
     fs::create_dir_all(state_dir)
         .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
     let tmp = state_dir.join(format!("{name}.tmp"));
@@ -1777,6 +1781,9 @@ pub(crate) struct PersistentVmRecord {
     pub(crate) unmodified: bool,
     #[serde(default)]
     pub(crate) enable_gpu: bool,
+    /// The host of another owner that booted it here and is charged for it.
+    #[serde(default)]
+    pub(crate) consumer: Option<HostId>,
 }
 
 pub(crate) struct MigratingVmGuard {
@@ -1856,8 +1863,9 @@ pub struct FabricDaemon {
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
-    machine_owners: Arc<AsyncMutex<MachineOwnershipRegistry>>,
+    pub(crate) machine_owners: Arc<AsyncMutex<MachineOwnershipRegistry>>,
     ledger: Arc<FabricLedger>,
+    pub(crate) usage: Arc<UsageExchange>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
@@ -1950,7 +1958,9 @@ impl FabricDaemon {
         }
         authorized_set.extend(extra_authorized_peers);
         let machine_owners = load_machine_owners(&config.state_dir)?;
-        let ledger = FabricLedger::default();
+        let ledger_policy = load_ledger_policy(&config.state_dir)?;
+        let usage = UsageExchange::open(&config.state_dir, ledger_policy)?;
+        let ledger = FabricLedger::new(ledger_policy);
         record_owners(&ledger, &machine_owners)?;
         let store = LocalCasStore::open(&config.state_dir, LeaseTimingPolicy::default())?;
         let cas_persisted_gen = store.persisted_gen().await;
@@ -2044,6 +2054,7 @@ impl FabricDaemon {
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
             machine_owners: Arc::new(AsyncMutex::new(machine_owners)),
             ledger: Arc::new(ledger),
+            usage: Arc::new(usage),
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2250,6 +2261,8 @@ impl FabricDaemon {
             }
         });
 
+        daemon.spawn_usage_exchange();
+
         let reconcile_daemon = daemon.clone();
         tokio::spawn(async move {
             let records = reconcile_daemon.load_persistent_vm_records();
@@ -2274,25 +2287,33 @@ impl FabricDaemon {
                     "fabricd: auto-reconciling persistent vm '{}' (rootfs={:?})",
                     rec.vm_name, rec.rootfs_image
                 );
-                if let Err(e) = reconcile_daemon
-                    .vm_boot_interactive(
-                        rec.kernel_path,
-                        rec.initrd_path,
-                        rec.cmdline,
-                        rec.vcpus,
-                        rec.memory_bytes,
-                        None,
-                        rec.workspace_dir,
-                        rec.workspace_id,
-                        rec.enable_rosetta,
-                        Some(rec.vm_name.clone()),
-                        rec.rootfs_image,
-                        true,
-                        rec.unmodified,
-                        rec.enable_gpu,
-                    )
-                    .await
-                {
+                let artefact = BootArtefact {
+                    kernel: rec.kernel_path.clone(),
+                    initrd: rec.initrd_path.clone(),
+                    rootfs_image: rec.rootfs_image.clone(),
+                    persistent: true,
+                };
+                let boot = reconcile_daemon.vm_boot_interactive(
+                    rec.kernel_path,
+                    rec.initrd_path,
+                    rec.cmdline,
+                    rec.vcpus,
+                    rec.memory_bytes,
+                    None,
+                    rec.workspace_dir,
+                    rec.workspace_id,
+                    rec.enable_rosetta,
+                    Some(rec.vm_name.clone()),
+                    rec.rootfs_image,
+                    true,
+                    rec.unmodified,
+                    rec.enable_gpu,
+                );
+                let booted = match rec.consumer {
+                    Some(consumer) => reconcile_daemon.boot_metered(consumer, artefact, boot).await,
+                    None => boot.await,
+                };
+                if let Err(e) = booted {
                     eprintln!(
                         "fabricd: failed to auto-reconcile persistent vm '{}': {e}",
                         rec.vm_name
@@ -3128,6 +3149,21 @@ impl FabricDaemon {
         env: PeerFrameEnvelope,
     ) -> FabricResult<(PeerFrameOp, Vec<u8>)> {
         self.authorize_inbound_peer_frame(&env).await?;
+        if matches!(
+            env.op,
+            PeerFrameOp::VmBootRemote
+                | PeerFrameOp::ExecRun
+                | PeerFrameOp::ExecRunProcess
+                | PeerFrameOp::ExecRunProcessInput
+                | PeerFrameOp::ExecBinaryRemote
+                | PeerFrameOp::ExecBinaryProcessRemote
+                | PeerFrameOp::GpuDispatchRemote
+                | PeerFrameOp::GpuCudaRpc
+                | PeerFrameOp::GpuMetalCompute
+                | PeerFrameOp::GpuMetalComputeMulti
+        ) {
+            self.refuse_overdue_consumer(env.sender_host_id)?;
+        }
         match env.op {
             PeerFrameOp::PeerHello => {
                 let remote: PeerMeta = minicbor::decode(&env.payload)
@@ -3302,27 +3338,44 @@ impl FabricDaemon {
                     req.initrd_path
                         .or_else(|| self.host_caps.default_initrd.clone())
                 };
-                let info = self
-                    .vm_boot_interactive(
-                        kernel,
-                        initrd,
-                        req.cmdline,
-                        req.vcpus,
-                        req.memory_bytes,
-                        req.runtime_id,
-                        req.workspace_dir,
-                        req.workspace_id,
-                        req.enable_rosetta,
-                        req.vm_name,
-                        req.rootfs_image,
-                        req.persistent.unwrap_or(false),
-                        unmodified,
-                        req.enable_gpu.unwrap_or(false),
-                    )
-                    .await?;
+                let persistent = req.persistent.unwrap_or(false);
+                let artefact = BootArtefact {
+                    kernel: kernel.clone(),
+                    initrd: initrd.clone(),
+                    rootfs_image: req.rootfs_image.clone(),
+                    persistent,
+                };
+                let boot = self.vm_boot_interactive(
+                    kernel,
+                    initrd,
+                    req.cmdline,
+                    req.vcpus,
+                    req.memory_bytes,
+                    req.runtime_id,
+                    req.workspace_dir,
+                    req.workspace_id,
+                    req.enable_rosetta,
+                    req.vm_name,
+                    req.rootfs_image,
+                    persistent,
+                    unmodified,
+                    req.enable_gpu.unwrap_or(false),
+                );
+                self.require_counter_signer(env.sender_host_id).await?;
+                let info = self.boot_metered(env.sender_host_id, artefact, boot).await?;
                 let bytes = minicbor::to_vec(&info)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmInfo: {e}")))?;
                 Ok((PeerFrameOp::VmBootRemote, bytes))
+            }
+            PeerFrameOp::UsageReceiptCounterSign => {
+                let req = minicbor::decode(&env.payload).map_err(|e| {
+                    FabricError::InvalidState(format!("decode UsageReceiptCounterSign: {e}"))
+                })?;
+                let signed = self.counter_sign_usage(env.sender_host_id, req).await?;
+                let bytes = minicbor::to_vec(&signed).map_err(|e| {
+                    FabricError::InvalidState(format!("encode a counter-signed receipt: {e}"))
+                })?;
+                Ok((PeerFrameOp::UsageReceiptCounterSign, bytes))
             }
             PeerFrameOp::VmListRemote => {
                 let list: Vec<DaemonVmInfo> = self
@@ -4373,6 +4426,8 @@ impl FabricDaemon {
             (vm.vm_id, vm.live_ch)
         };
         let digest = if live_ch {
+            // The snapshot starts the processors again when it is taken.
+            let _processors = self.claim_processors(vm_id).await?;
             let (_dir, manifest) = self.ch_driver.snapshot_to_4kb_cas(vm_id, snap_name).await?;
             manifest.snapshot_root
         } else {
@@ -5044,6 +5099,7 @@ impl FabricDaemon {
                     enable_rosetta,
                     unmodified: true,
                     enable_gpu,
+                    consumer: None,
                 };
                 let _ = self.upsert_persistent_vm_record(rec);
             }
@@ -5070,6 +5126,7 @@ impl FabricDaemon {
                             enable_rosetta,
                             unmodified: false,
                             enable_gpu,
+                            consumer: None,
                         };
                         let _ = self.upsert_persistent_vm_record(rec);
                     }
@@ -5334,11 +5391,13 @@ impl FabricDaemon {
                 };
                 let payload = minicbor::to_vec(&req)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmBootRemote: {e}")))?;
+                let requested_at = BootTime::now();
                 let resp = self
                     .call_peer_addr(&peer.connect_addr, PeerFrameOp::VmBootRemote, payload)
                     .await?;
                 let mut info: DaemonVmInfo = minicbor::decode(&resp.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmInfo: {e}")))?;
+                self.note_borrowed_vm(resp.sender_host_id, &info, requested_at).await?;
                 info.owner_node = Some(peer.meta.node_name.clone());
                 self.remote_vms.lock().await.insert(
                     info.vm_id_hex.clone(),
@@ -8389,6 +8448,7 @@ pub(crate) mod tests {
             enable_rosetta: false,
             unmodified: false,
             enable_gpu: false,
+            consumer: None,
         };
         daemon_a.upsert_persistent_vm_record(rec.clone()).unwrap();
         assert_eq!(daemon_a.load_persistent_vm_records(), vec![rec]);
