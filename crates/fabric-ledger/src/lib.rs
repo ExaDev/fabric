@@ -2,6 +2,7 @@
 //! Tier A Mutual-Credit Ledger (`FabricLedger`) implementing [`UsageLedger`]:
 //! - Single-store append-only `COSE_Sign`/`COSE_Sign1` hash-chained `minicbor` `LedgerLogRecord` WAL
 //! - `UsageReceipt` hash chains per `(provider_host_id, workload_id)`, admitted only with both signatures
+//! - Usage between two fabrics admitted only under a `PeeringGrant` that is in force
 //! - Credit minted only when `provider_owner_principal != consumer_root_owner_principal` and both are known
 //! - Proxy wall-clock & TEE `SecureTSC`/`PMC` upper-bound validation
 //! - Bilateral `max_bilateral_credit` + `K * max_debit` anti-wash-trading caps & `BalanceCheckpoint`
@@ -15,10 +16,10 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
     BalanceCheckpoint, BorrowAllocation, BorrowDrainPlan, CoseSignEnvelope, LedgerLogRecord,
-    ResourceUsage, StorageSettlementReceipt, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE,
+    PeeringGrant, ResourceUsage, StorageSettlementReceipt, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE,
     UsageReceipt, mints_credit,
 };
-use fabric_schema::identity::{HostId, PrincipalId};
+use fabric_schema::identity::{FabricId, HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, UsageLedger};
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,10 @@ struct ChainHead {
 struct LedgerState {
     trusted_verifiers: BTreeMap<HostId, VerifyingKey>,
     signing_keys: BTreeMap<HostId, SigningKey>,
+    /// Hosts of other fabrics. Every other host with a trusted key is of the fabric of this ledger.
+    foreign_hosts: BTreeMap<HostId, FabricId>,
+    /// The other fabric of each registered `PeeringGrant`, and when the grant ends on the clock of this host.
+    peerings: BTreeMap<[u8; 16], (FabricId, BootTime)>,
     owner_principals: BTreeMap<HostId, PrincipalId>,
     receipt_chains: BTreeMap<(HostId, [u8; 16]), ChainHead>,
     seen_settlements: BTreeSet<[u8; 16]>,
@@ -106,14 +111,59 @@ impl FabricLedger {
         self.policy
     }
 
+    /// Trust `host_id` of the fabric of this ledger, and hold its key so that [`UsageLedger::counter_sign_receipt`] can sign for it. Fails as [`Self::register_host_verifier`] does.
     pub fn register_host_signer(&self, host_id: HostId, sk: SigningKey) -> FabricResult<()> {
-        let vk = sk.verifying_key();
         let mut guard = self
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
-        guard.trusted_verifiers.insert(host_id, vk);
+        trust_host(&mut guard, host_id, sk.verifying_key(), None)?;
         guard.signing_keys.insert(host_id, sk);
+        Ok(())
+    }
+
+    /// Trust receipts that `host_id` signs with the key `vk`, for a host that signs for itself.
+    ///
+    /// `foreign_fabric` is the fabric of a host that is not of the fabric of this ledger. Fails with `AlreadyExists` when the host is registered in another fabric, because a host that moved between them would leave the `PeeringGrant` check.
+    pub fn register_host_verifier(
+        &self,
+        host_id: HostId,
+        vk: VerifyingKey,
+        foreign_fabric: Option<FabricId>,
+    ) -> FabricResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
+        trust_host(&mut guard, host_id, vk, foreign_fabric)
+    }
+
+    /// Admit usage between `local_fabric`, the fabric of this ledger, and the other side of the grant until the grant expires.
+    ///
+    /// `issuer_signer` and `peer_signer` are the keys that the caller has established for the two fabrics, and `now_ms` is the present time on the clock that `expires_at_ms` of the grant is on. The rest of the lifetime is counted on the boot clock of this host, so a later change of that other clock does not extend it. Fails when [`PeeringGrant::verify`] does, and with `Denied` when the grant does not name `local_fabric`.
+    pub fn register_peering_grant(
+        &self,
+        envelope: &CoseSignEnvelope,
+        issuer_signer: (HostId, VerifyingKey),
+        peer_signer: (HostId, VerifyingKey),
+        local_fabric: FabricId,
+        now_ms: u64,
+    ) -> FabricResult<()> {
+        let registered_at = BootTime::now();
+        let grant = PeeringGrant::verify(envelope, issuer_signer, peer_signer, now_ms)?;
+        let other = if grant.issuer_fabric_id == local_fabric {
+            grant.peer_fabric_id
+        } else if grant.peer_fabric_id == local_fabric {
+            grant.issuer_fabric_id
+        } else {
+            return Err(FabricError::Denied("the PeeringGrant is between two other fabrics".into()));
+        };
+        let ends_at = registered_at.checked_add_ms(grant.expires_at_ms - now_ms)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
+        guard.peerings.insert(grant.grant_id, (other, ends_at));
         Ok(())
     }
 
@@ -279,11 +329,9 @@ impl FabricLedger {
         }
         Ok(guard.wal.len())
     }
-}
 
-#[async_trait]
-impl UsageLedger for FabricLedger {
-    async fn record_window_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()> {
+    /// Admit a receipt as [`UsageLedger::record_window_receipt`] does, with `now` as the time on the boot clock of this host.
+    fn record_window_receipt_at(&self, envelope: CoseSignEnvelope, now: BootTime) -> FabricResult<()> {
         let mut guard = self
             .state
             .lock()
@@ -304,6 +352,7 @@ impl UsageLedger for FabricLedger {
                 ));
             }
         };
+        check_peering(&guard, provider, consumer, now)?;
         receipt.validate_invariants()?;
         enforce_physical_bounds(&self.policy, &receipt)?;
 
@@ -351,6 +400,13 @@ impl UsageLedger for FabricLedger {
             signed_envelope_cbor,
         );
         Ok(())
+    }
+}
+
+#[async_trait]
+impl UsageLedger for FabricLedger {
+    async fn record_window_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()> {
+        self.record_window_receipt_at(envelope, BootTime::now())
     }
 
     async fn counter_sign_receipt(
@@ -683,10 +739,52 @@ fn append_wal_and_audit(
     });
 }
 
+/// Record the key and the fabric of a host, `None` for the fabric of this ledger.
+fn trust_host(
+    state: &mut LedgerState,
+    host_id: HostId,
+    vk: VerifyingKey,
+    foreign_fabric: Option<FabricId>,
+) -> FabricResult<()> {
+    if state.trusted_verifiers.contains_key(&host_id)
+        && state.foreign_hosts.get(&host_id).copied() != foreign_fabric
+    {
+        return Err(FabricError::AlreadyExists("the host is registered in another fabric".into()));
+    }
+    state.trusted_verifiers.insert(host_id, vk);
+    if let Some(fabric) = foreign_fabric {
+        state.foreign_hosts.insert(host_id, fabric);
+    }
+    Ok(())
+}
+
+/// Refuse usage that crosses a fabric border without a `PeeringGrant` in force at `now`.
+///
+/// One side has to be of the fabric of this ledger, because a grant covers its two fabrics alone and never a third one.
+fn check_peering(state: &LedgerState, provider: HostId, consumer: HostId, now: BootTime) -> FabricResult<()> {
+    let foreign = match (state.foreign_hosts.get(&provider), state.foreign_hosts.get(&consumer)) {
+        (None, None) => return Ok(()),
+        (Some(fabric), None) | (None, Some(fabric)) => fabric,
+        (Some(_), Some(_)) => {
+            return Err(FabricError::Denied(
+                "neither side of the UsageReceipt is a host of this fabric".into(),
+            ));
+        }
+    };
+    if state.peerings.values().any(|(fabric, ends_at)| fabric == foreign && now < *ends_at) {
+        Ok(())
+    } else {
+        Err(FabricError::Denied(format!(
+            "no PeeringGrant is in force with the fabric {}",
+            foreign.to_hex()
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabric_schema::cose::TierPerfWeight;
+    use fabric_schema::cose::{PEERING_GRANT_AAD, TierPerfWeight};
     use fabric_schema::runtime::RuntimeId;
 
     const WORKLOAD: [u8; 16] = [7; 16];
@@ -830,6 +928,157 @@ mod tests {
         let either_order = f.sign(&r, &[f.bob, f.alice], USAGE_RECEIPT_AAD);
         f.ledger.record_window_receipt(either_order).await.unwrap();
         assert_eq!(f.credit(f.alice, f.bob).await, 200);
+    }
+
+    #[tokio::test]
+    async fn a_host_known_only_by_its_public_key_counter_signs() {
+        let f = fixture(LedgerPolicy::default());
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let dave = HostId(key.verifying_key().to_bytes());
+        let signers = [(f.alice, &f.keys[&f.alice]), (dave, &key)];
+        let envelope = CoseSignEnvelope::sign_ed25519_multi(
+            &signers,
+            Some(USAGE_RECEIPT_CONTENT_TYPE),
+            minicbor::to_vec(receipt(f.alice)).unwrap(),
+            USAGE_RECEIPT_AAD,
+        )
+        .unwrap();
+        assert!(f.ledger.record_window_receipt(envelope.clone()).await.is_err());
+
+        f.ledger.register_host_verifier(dave, key.verifying_key(), None).unwrap();
+        f.ledger.record_window_receipt(envelope).await.unwrap();
+        // The ledger holds no key to sign for that host itself.
+        assert!(matches!(
+            f.ledger.counter_sign_receipt(&receipt(f.alice), dave).await,
+            Err(FabricError::NotFound(_))
+        ));
+    }
+
+    const HERE: FabricId = FabricId([1; 5]);
+    const THERE: FabricId = FabricId([2; 5]);
+    const ELSEWHERE: FabricId = FabricId([3; 5]);
+    const GRANT_TTL_MS: u64 = 60_000;
+
+    fn grant(grant_id: u8, issuer: FabricId, peer: FabricId) -> PeeringGrant {
+        PeeringGrant {
+            grant_id: [grant_id; 16],
+            peering_hop: 0,
+            issuer_fabric_id: issuer,
+            peer_fabric_id: peer,
+            residency_allow: vec![],
+            bilateral_wg_vip: [0; 16],
+            expires_at_ms: 1_000 + GRANT_TTL_MS,
+        }
+    }
+
+    /// The fixture with `bob` as a host of `THERE`. `alice` signs grants for `HERE` and `bob` for `THERE`.
+    fn peered_fixture() -> Fixture {
+        let f = fixture(LedgerPolicy::default());
+        let ledger = FabricLedger::default();
+        for (id, owner, fabric) in [(f.alice, "alice", None), (f.bob, "bob", Some(THERE)), (f.carol, "carol", Some(ELSEWHERE))] {
+            ledger.register_host_verifier(id, f.keys[&id].verifying_key(), fabric).unwrap();
+            ledger.set_owner_principal(id, owner).unwrap();
+        }
+        Fixture { ledger, ..f }
+    }
+
+    impl Fixture {
+        fn peer(&self, grant: &PeeringGrant, signers: &[HostId]) -> FabricResult<()> {
+            let signers: Vec<_> = signers.iter().map(|id| (*id, &self.keys[id])).collect();
+            let payload = minicbor::to_vec(grant).unwrap();
+            let envelope =
+                CoseSignEnvelope::sign_ed25519_multi(&signers, None, payload, PEERING_GRANT_AAD).unwrap();
+            let party = |id: HostId| (id, self.keys[&id].verifying_key());
+            self.ledger.register_peering_grant(&envelope, party(self.alice), party(self.bob), HERE, 1_000)
+        }
+
+        fn admit_at(&self, receipt: &UsageReceipt, consumer: HostId, now: BootTime) -> FabricResult<()> {
+            let envelope = self.sign(receipt, &[receipt.provider_host_id, consumer], USAGE_RECEIPT_AAD);
+            self.ledger.record_window_receipt_at(envelope, now)
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_between_two_fabrics_needs_a_grant_in_force() {
+        let f = peered_fixture();
+        let r = receipt(f.alice);
+        let refused = |result: FabricResult<()>| matches!(result, Err(FabricError::Denied(m)) if m.contains("PeeringGrant is in force"));
+        assert!(refused(f.admit_at(&r, f.bob, BootTime::now())));
+
+        f.peer(&grant(1, HERE, THERE), &[f.alice, f.bob]).unwrap();
+        let ended = BootTime::now().checked_add_ms(GRANT_TTL_MS).unwrap();
+        assert!(refused(f.admit_at(&r, f.bob, ended)));
+        assert_eq!(f.credit(f.alice, f.bob).await, 0);
+        assert!(f.ledger.audit_log().unwrap().is_empty());
+
+        f.admit_at(&r, f.bob, BootTime::now()).unwrap();
+        assert_eq!(f.credit(f.alice, f.bob).await, 200);
+    }
+
+    #[tokio::test]
+    async fn an_expired_grant_does_not_hide_its_renewal() {
+        let f = peered_fixture();
+        f.peer(&grant(1, HERE, THERE), &[f.alice, f.bob]).unwrap();
+        let ended = BootTime::now().checked_add_ms(GRANT_TTL_MS).unwrap();
+        // The other fabric issues the renewal, so the order of the two sides does not matter.
+        let renewal = PeeringGrant { expires_at_ms: 1_000 + 3 * GRANT_TTL_MS, ..grant(2, THERE, HERE) };
+        f.peer(&renewal, &[f.alice, f.bob]).unwrap();
+        f.admit_at(&receipt(f.alice), f.bob, ended).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_grant_covers_its_two_fabrics_alone() {
+        let f = peered_fixture();
+        f.peer(&grant(1, HERE, THERE), &[f.alice, f.bob]).unwrap();
+        let now = BootTime::now();
+        let to_carol = UsageReceipt {
+            consumer_charging_chain: vec![PrincipalId("carol".into())],
+            ..receipt(f.alice)
+        };
+        assert!(matches!(
+            f.admit_at(&to_carol, f.carol, now),
+            Err(FabricError::Denied(m)) if m.contains("no PeeringGrant is in force")
+        ));
+        let between_others = UsageReceipt {
+            provider_owner_principal: Some(PrincipalId("bob".into())),
+            consumer_charging_chain: vec![PrincipalId("carol".into())],
+            ..receipt(f.bob)
+        };
+        assert!(matches!(
+            f.admit_at(&between_others, f.carol, now),
+            Err(FabricError::Denied(m)) if m.contains("neither side")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_does_not_bind_both_fabrics_is_refused() {
+        let f = peered_fixture();
+        let valid = grant(1, HERE, THERE);
+        for (offered, signers, case) in [
+            (valid.clone(), vec![f.alice], "one signature"),
+            (valid.clone(), vec![f.alice, f.carol], "a signature of a third fabric"),
+            (PeeringGrant { peering_hop: 1, ..valid.clone() }, vec![f.alice, f.bob], "a second hop"),
+            (PeeringGrant { expires_at_ms: 1_000, ..valid.clone() }, vec![f.alice, f.bob], "an expired grant"),
+            (grant(1, THERE, ELSEWHERE), vec![f.alice, f.bob], "a grant between two other fabrics"),
+            (grant(1, HERE, HERE), vec![f.alice, f.bob], "a grant of a fabric to itself"),
+        ] {
+            assert!(f.peer(&offered, &signers).is_err(), "{case} is accepted");
+        }
+        assert!(f.admit_at(&receipt(f.alice), f.bob, BootTime::now()).is_err());
+    }
+
+    #[test]
+    fn a_registration_never_moves_a_host_to_another_fabric() {
+        let f = peered_fixture();
+        let key = f.keys[&f.bob].clone();
+        for fabric in [None, Some(ELSEWHERE)] {
+            assert!(matches!(
+                f.ledger.register_host_verifier(f.bob, key.verifying_key(), fabric),
+                Err(FabricError::AlreadyExists(_))
+            ));
+        }
+        assert!(f.ledger.register_host_signer(f.bob, key.clone()).is_err());
+        f.ledger.register_host_verifier(f.bob, key.verifying_key(), Some(THERE)).unwrap();
     }
 
     #[tokio::test]
