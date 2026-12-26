@@ -11,6 +11,8 @@ mod commands;
 #[cfg(unix)]
 pub mod devtrap;
 #[cfg(unix)]
+pub mod egress;
+#[cfg(unix)]
 pub mod held_connection;
 #[cfg(target_os = "linux")]
 pub mod intercept;
@@ -29,6 +31,8 @@ pub mod exec_agent;
 #[cfg(target_os = "linux")]
 #[path = "../../fabric-remexec-preload/src/local_programs.rs"]
 mod local_programs;
+#[cfg(unix)]
+pub mod relay;
 #[cfg(unix)]
 pub mod remexec_ctl;
 #[cfg(target_os = "linux")]

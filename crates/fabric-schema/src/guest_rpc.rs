@@ -815,6 +815,9 @@ pub enum GuestFleetReq {
         #[n(0)]
         epoch: u64,
     },
+    /// Open a stream for HTTP requests that need a credential. Answered with `StreamReady`, after which the host is an egress gateway on the connection, or with `Error`.
+    #[n(28)]
+    EgressStream,
     /// Run a command of this guest on a peer, with the root filesystem and the workspace of the guest, as if it had started here. Answered with `ExecResult`, with `NotStarted` if it certainly did not start, and otherwise with `Error`.
     #[n(29)]
     FleetExecInWorkspace {
