@@ -34,8 +34,8 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 pub const OFFLOAD_INPUT: &str = "offload_input";
 /// `process` and `vm_id_hex` on `PoolExec`.
 pub const POOL_PROCESS_STATE: &str = "pool_process_state";
-/// `EgressRoutePut`, `EgressRouteRemove` and `EgressRoutes`.
-pub const EGRESS_ROUTES: &str = "egress_routes";
+/// `ProxyRoutePut`, `ProxyRouteRemove` and `ProxyRoutes`.
+pub const PROXY_ROUTES: &str = "proxy_routes";
 /// `StackMember`.
 pub const STACK_MEMBER: &str = "stack_member";
 /// Swap of a microVM, as shards in the memory of a peer or whole for the target of a migration.
@@ -92,7 +92,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (OFFLOAD_INPUT, &[], &[PeerFrameOp::ExecRunProcessInput]),
     (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
     (
-        EGRESS_ROUTES,
+        PROXY_ROUTES,
         &[(41, None), (42, None), (43, None)],
         &[PeerFrameOp::VaultKey, PeerFrameOp::VaultStore, PeerFrameOp::VaultShare],
     ),
