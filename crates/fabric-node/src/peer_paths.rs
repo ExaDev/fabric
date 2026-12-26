@@ -389,12 +389,15 @@ impl FabricDaemon {
     }
 
     /// Calls `peer` at each of its addresses in turn until one answers, and records how each did. A refusal by the peer is an answer.
+    ///
+    /// Fails with `Unsupported`, and sends nothing, if the peer does not report that it understands `op`.
     pub(crate) async fn call_peer_entry(
         &self,
         peer: &PeerEntry,
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<PeerFrameEnvelope> {
+        peer.check_understands(op)?;
         let id = peer.meta.host_id;
         let mut last_error = FabricError::Transport(format!(
             "no reachable underlay for peer {}",

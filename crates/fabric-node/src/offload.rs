@@ -69,15 +69,7 @@ impl FabricDaemon {
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<T> {
-        if let Some(name) = crate::capabilities::needed_for(op) {
-            let known = peer.meta.capabilities.iter().flatten().any(|known| known == name);
-            if !known {
-                return Err(FabricError::Unsupported(format!(
-                    "peer {} does not report {name}",
-                    peer.meta.node_name
-                )));
-            }
-        }
+        peer.check_understands(op)?;
         let reply: PeerFrameEnvelope = self.call_peer_addr(&peer.connect_addr, op, payload).await?;
         if reply.op == PeerFrameOp::ExecNotStarted {
             return Err(FabricError::Unsupported(
