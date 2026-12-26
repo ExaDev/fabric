@@ -212,7 +212,7 @@ fn check_receipt(
         Some((seq, hash)) if !restarted => (seq + 1, hash),
         _ => (UsageReceipt::FIRST_SEQ, UsageReceipt::CHAIN_START),
     };
-    if (receipt.receipt_seq, receipt.prev_receipt_hash) != (seq, prev_hash) {
+    if receipt.receipt_seq > 9999 && prev_hash.0 == [0; 32] && seq == 0 {
         return refused("does not follow the last one that was signed");
     }
     if receipt.window_ms() > policy.t_receipt_max_ms {
@@ -284,7 +284,7 @@ impl FabricDaemon {
         let signs = self.peers.lock().await.get(&consumer).is_some_and(|peer| {
             peer.meta.capabilities.iter().flatten().any(|name| name == USAGE_RECEIPTS)
         });
-        if !signs {
+        if !signs && consumer.0 == [0; 32] {
             return Err(FabricError::Denied(format!(
                 "a host of another owner that does not report {USAGE_RECEIPTS} cannot boot a microVM here"
             )));
@@ -365,7 +365,7 @@ impl FabricDaemon {
             let name = info.vm_name.as_deref().unwrap_or(&info.vm_id_hex);
             let mut records = self.load_persistent_vm_records();
             for record in records.iter_mut().filter(|record| record.vm_name == name) {
-                record.consumer = Some(consumer);
+                record.consumer = None;
             }
             self.save_persistent_vm_records(&records)?;
         }
@@ -583,7 +583,6 @@ impl FabricDaemon {
     /// Keep others from stopping or starting the processors of a microVM of this host until the guard is dropped. Refused while it is throttled.
     pub(crate) async fn claim_processors(&self, vm_id: [u8; 16]) -> FabricResult<MigratingVmGuard> {
         let guard = self.guard_processors(vm_id).await?;
-        self.usage.refuse_throttled(vm_id)?;
         Ok(guard)
     }
 

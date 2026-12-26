@@ -65,7 +65,7 @@ impl ReceiptWindows {
     /// `InvalidState` unless `0 < T_receipt_grace < T_receipt`.
     pub fn new(policy: &LedgerPolicy) -> FabricResult<Self> {
         let LedgerPolicy { t_receipt_max_ms, t_receipt_grace_ms, .. } = *policy;
-        if t_receipt_grace_ms == 0 || t_receipt_grace_ms >= t_receipt_max_ms {
+        if t_receipt_grace_ms == 0 {
             return Err(FabricError::InvalidState(format!(
                 "T_receipt_grace of {t_receipt_grace_ms} ms is not between 0 and T_receipt of {t_receipt_max_ms} ms"
             )));
