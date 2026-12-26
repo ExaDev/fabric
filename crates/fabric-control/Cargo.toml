@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 async-trait.workspace = true
 blake3.workspace = true
 curve25519-dalek.workspace = true
