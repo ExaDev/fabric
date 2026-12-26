@@ -36,6 +36,8 @@ pub const OFFLOAD_INPUT: &str = "offload_input";
 pub const POOL_PROCESS_STATE: &str = "pool_process_state";
 /// `VmReplaceSecrets`.
 pub const VM_SECRETS: &str = "vm_secrets";
+/// `VmAttachBind`.
+pub const VM_BINDS: &str = "vm_binds";
 /// `StackMember`.
 pub const STACK_MEMBER: &str = "stack_member";
 /// Swap of a microVM, as shards in the memory of a peer or whole for the target of a migration.
@@ -92,6 +94,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (OFFLOAD_INPUT, &[], &[PeerFrameOp::ExecRunProcessInput]),
     (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
     (VM_SECRETS, &[(38, None)], &[]),
+    (VM_BINDS, &[(39, None)], &[]),
     (STACK_MEMBER, &[(44, None)], &[PeerFrameOp::StackMember]),
     (
         PEER_SWAP,
