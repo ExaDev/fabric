@@ -40,8 +40,8 @@ pub const POOL_PROCESS_STATE: &str = "pool_process_state";
 pub const VM_SECRETS: &str = "vm_secrets";
 /// `VmAttachBind`.
 pub const VM_BINDS: &str = "vm_binds";
-/// `EgressRoutePut`, `EgressRouteRemove` and `EgressRoutes`.
-pub const EGRESS_ROUTES: &str = "egress_routes";
+/// `ProxyRoutePut`, `ProxyRouteRemove` and `ProxyRoutes`.
+pub const PROXY_ROUTES: &str = "proxy_routes";
 /// `StackMember`.
 pub const STACK_MEMBER: &str = "stack_member";
 /// Swap of a microVM, as shards in the memory of a peer or whole for the target of a migration.
@@ -103,7 +103,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (VM_SECRETS, &[(38, None)], &[]),
     (VM_BINDS, &[(39, None)], &[]),
     (
-        EGRESS_ROUTES,
+        PROXY_ROUTES,
         &[(41, None), (42, None), (43, None)],
         &[PeerFrameOp::VaultKey, PeerFrameOp::VaultStore, PeerFrameOp::VaultShare],
     ),
