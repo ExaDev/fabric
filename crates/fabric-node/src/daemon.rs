@@ -24,6 +24,7 @@ use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use linkd_fabric::LinkdUnderlayDiscovery;
 use minicbor::{Decode, Encode};
 use overwire::{LinkdUnderlays, OverwireController, UnderlayAddr, derive_vm_vip};
+use remexec::fleet::InflightOffloads;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1916,7 +1917,8 @@ pub struct FabricDaemon {
     pub(crate) last_rootfs_sync_sig: Arc<AsyncMutex<BTreeMap<String, RootfsSyncSig>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
-    pub(crate) inflight_offloads: Arc<std::sync::Mutex<BTreeMap<HostId, u32>>>,
+    /// Commands that this host has sent to peers and that have not ended. A command counts for as long as its `ChosenPeer` lives, or `remexec` counts it.
+    pub(crate) inflight_offloads: InflightOffloads,
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
@@ -2133,7 +2135,7 @@ impl FabricDaemon {
             last_rootfs_sync_sig: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
-            inflight_offloads: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            inflight_offloads: InflightOffloads::default(),
             elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
@@ -4039,14 +4041,13 @@ impl FabricDaemon {
                     .map(|h| hex_encode(&h.0))
                     .collect(),
             ),
-            DaemonControlReq::PoolStatus => {
-                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
-                DaemonControlResp::PoolStatus {
-                    total_vcpus,
-                    total_mem_bytes,
-                    nodes,
+            DaemonControlReq::PoolStatus => match self.worker_pool().await.map(|pool| pool.status()) {
+                Ok(GuestFleetResp::PoolStatus { total_vcpus, total_mem_bytes, nodes }) => {
+                    DaemonControlResp::PoolStatus { total_vcpus, total_mem_bytes, nodes }
                 }
-            }
+                Ok(other) => DaemonControlResp::Error { message: format!("status of the worker pool: {other:?}") },
+                Err(e) => DaemonControlResp::Error { message: e.to_string() },
+            },
             DaemonControlReq::PoolExec {
                 nodes,
                 argv,
@@ -7112,36 +7113,16 @@ impl FabricDaemon {
                 self.serve_rootfs_image(vm_id_hex, epoch, &mut stream).await?;
             }
             GuestFleetReq::ClusterHeadroom => {
-                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
-                let local_meta = self.local_meta();
-                let best_peer = self.select_best_offload_peer(None).await;
-                let resp = GuestFleetResp::ClusterHeadroom {
-                    local_vcpus: local_meta.cpu_cores.unwrap_or(2),
-                    local_mem_bytes: local_meta.mem_total_bytes.unwrap_or(0),
-                    best_peer_name: best_peer.as_ref().map(|p| p.meta.node_name.clone()),
-                    best_peer_vcpus: best_peer
-                        .as_ref()
-                        .and_then(|p| p.meta.cpu_cores)
-                        .unwrap_or(0),
-                    best_peer_mem_free_bytes: best_peer
-                        .as_ref()
-                        .and_then(|p| p.meta.mem_free_bytes)
-                        .unwrap_or(0),
-                    total_cluster_vcpus: total_vcpus,
-                    total_cluster_mem_bytes: total_mem_bytes,
-                };
-                let _ = nodes;
-                if let Ok(b) = send_resp(resp) {
+                if let Ok(b) = send_resp(self.cluster_headroom().await.into()) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
             GuestFleetReq::PoolStatus => {
-                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
-                if let Ok(b) = send_resp(GuestFleetResp::PoolStatus {
-                    total_vcpus,
-                    total_mem_bytes,
-                    nodes,
-                }) {
+                let resp = match self.worker_pool().await {
+                    Ok(pool) => pool.status(),
+                    Err(e) => GuestFleetResp::Error { message: e.to_string() },
+                };
+                if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }

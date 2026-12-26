@@ -27,6 +27,7 @@ pub mod net;
 mod offload;
 pub mod packaging;
 mod peer_paths;
+mod placement;
 #[cfg(unix)]
 pub mod plugin_files;
 #[cfg(unix)]
