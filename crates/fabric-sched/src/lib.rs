@@ -6,11 +6,12 @@
 //!   -> `FaultDomainTuple` anti-affinity -> `PairwiseLinkTier` locality -> sparse H-DRF
 //!   with `wait_age_boost` & `tier_ceiling`
 //! - Owner budgets, grant ceilings and time-windowed pool policies that all bind on each host
-//! - Static-`site_id` gang HRW co-location & `4 KB` dirty-page live-migration deduplication
+//! - Static-`site_id` gang HRW co-location under `(arbiter_epoch, reservation_ttl)` locks & `4 KB` dirty-page live-migration deduplication
 
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod admission;
+pub mod gang_lock;
 pub mod resize_consolidate;
 pub mod sleep_gate;
 
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::admission::{
     CapacityGrant, Ceiling, Demand, GrantId, GrantTable, PlacementScope, PoolSchedule,
 };
+use crate::gang_lock::{GangLock, HostGangLocks, gang_arbiter};
 
 /// Five first-class workload synchronicity classes governing preemption and placement priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -208,6 +210,9 @@ struct Ask<'a> {
     /// The exercised grant and those above it.
     chain: &'a [&'a CapacityGrant],
     scope: &'a PlacementScope,
+    now: BootTime,
+    /// The gang that the placement is for. Its present lock makes way for the new one.
+    gang_id: Option<[u8; 16]>,
 }
 
 /// Tier A runtime-neutral Fabric scheduler.
@@ -223,6 +228,8 @@ pub struct FabricScheduler {
     pools: BTreeMap<HostId, BTreeSet<PoolPath>>,
     /// Schedules by the pool that they are for.
     schedules: BTreeMap<PoolPath, PoolSchedule>,
+    gang_locks: BTreeMap<HostId, HostGangLocks>,
+    placed_gangs: BTreeSet<[u8; 16]>,
 }
 
 impl FabricScheduler {
@@ -293,14 +300,24 @@ impl FabricScheduler {
     }
 
     /// Whether `host` has the room for `demand` and every limit on it allows it: the budget of the owner, the ceiling of each exercised grant, and the policy of each of its pools.
+    ///
+    /// The locks of other gangs count as used.
     fn admits(&self, host: &HostCapacityProfile, ask: &Ask<'_>) -> bool {
         let Ask {
             demand,
             class,
             chain,
             scope,
+            now,
+            gang_id,
         } = *ask;
-        let used: Vec<(Demand, SynchronicityClass, Option<GrantId>)> = self
+        let locked: Vec<&GangLock> = self
+            .gang_locks
+            .get(&host.host_id)
+            .into_iter()
+            .flat_map(|locks| locks.held(now, gang_id))
+            .collect();
+        let active = self
             .active
             .iter()
             .filter(|w| w.host_id == host.host_id)
@@ -314,7 +331,17 @@ impl FabricScheduler {
                     w.synchronicity,
                     self.exercised.get(&w.entity_id).copied(),
                 )
+            });
+        let used: Vec<(Demand, SynchronicityClass, Option<GrantId>)> = locked
+            .iter()
+            .map(|lock| {
+                (
+                    lock.demand,
+                    SynchronicityClass::GangBulkSynchronous,
+                    lock.grant,
+                )
             })
+            .chain(active)
             .collect();
         let total = |counts: &dyn Fn(SynchronicityClass, Option<GrantId>) -> bool| {
             used.iter()
@@ -362,11 +389,14 @@ impl FabricScheduler {
             .fold(Demand::default(), |sum, (of_class, guarantee)| {
                 sum.plus(guarantee.minus(total(&|c, _| c == *of_class)))
             });
+        let held = locked
+            .iter()
+            .fold(Demand::default(), |sum, lock| sum.plus(lock.demand));
         let free = Demand {
             cpu_millis: host.cpu_free_millis,
             mem_bytes: host.mem_free_bytes,
         };
-        demand.plus(kept).fits(free)
+        demand.plus(held).plus(kept).fits(free)
     }
 
     /// The smallest weight that the pools of `host_id` give to `class`.
@@ -454,6 +484,8 @@ impl FabricScheduler {
             class: req.synchronicity,
             chain: &chain,
             scope,
+            now: now_boot,
+            gang_id: None,
         };
         let mut candidates: Vec<(u8, u8, u64, HostId, PairwiseLinkTier)> = Vec::new();
         for host in self.hosts.values() {
@@ -541,12 +573,191 @@ pub struct GangPlacementSpec {
     pub residency_allow: Vec<String>,
 }
 
+/// Claim of the host that arbitrates the gangs of a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArbiterClaim {
+    pub arbiter: HostId,
+    /// Raised each time that a site gets a new arbiter.
+    pub arbiter_epoch: u64,
+    /// How long each host holds the capacity for the gang to be committed.
+    pub reservation_ttl_ms: u64,
+}
+
+/// Capacity that is locked for every member of a gang.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GangReservation {
+    pub gang_id: [u8; 16],
+    pub runtime_id: RuntimeId,
+    pub arbiter_epoch: u64,
+    /// One host for each member, the best ranked one first.
+    pub hosts: Vec<HostId>,
+}
+
 impl FabricScheduler {
-    /// Deterministically place all `gang_size` members strictly within one static `site_id` using HRW.
-    pub fn place_gang_static_site(&self, spec: &GangPlacementSpec) -> FabricResult<Vec<HostId>> {
-        if spec.gang_size == 0 {
-            return Err(FabricError::InvalidState("gang_size must be > 0".into()));
+    /// Lock capacity for all members of a gang, one on each of `gang_size` hosts within `site_id`, or for none of them.
+    ///
+    /// Rendezvous hashing ranks the hosts that qualify. A reservation of the same gang replaces the earlier one. The capacity is held until [`Self::commit_gang`], [`Self::release_gang`] or the end of `reservation_ttl_ms`.
+    ///
+    /// Fails with `StaleFence` when a host of the site follows a later arbiter, and with `Denied` when `claim` does not come from the arbiter of its epoch or fewer than `gang_size` hosts qualify. Fails with `AlreadyExists` for a gang that has been committed. A failure locks nothing, but the hosts follow a valid claim of a later epoch even then.
+    pub fn reserve_gang(
+        &mut self,
+        spec: &GangPlacementSpec,
+        claim: &ArbiterClaim,
+        scope: &PlacementScope,
+        now_boot: BootTime,
+    ) -> FabricResult<GangReservation> {
+        if spec.gang_size == 0 || claim.reservation_ttl_ms == 0 {
+            return Err(FabricError::InvalidState(
+                "a gang needs a member and a time to hold its reservation".into(),
+            ));
         }
+        if self.placed_gangs.contains(&spec.gang_id) {
+            return Err(FabricError::AlreadyExists(
+                "the gang has been committed".into(),
+            ));
+        }
+        let expires_at = now_boot.checked_add_ms(claim.reservation_ttl_ms)?;
+        let site: Vec<HostId> = self
+            .hosts
+            .values()
+            .filter(|host| host.fault_domain.site == spec.site_id)
+            .map(|host| host.host_id)
+            .collect();
+        if gang_arbiter(&spec.site_id, claim.arbiter_epoch, site.iter().copied())
+            != Some(claim.arbiter)
+        {
+            return Err(FabricError::Denied(format!(
+                "the claim does not come from the arbiter of site '{}' in epoch {}",
+                spec.site_id, claim.arbiter_epoch
+            )));
+        }
+        for host in &site {
+            self.gang_locks
+                .entry(*host)
+                .or_default()
+                .check_epoch(claim.arbiter_epoch)?;
+        }
+        for host in &site {
+            self.gang_locks
+                .entry(*host)
+                .or_default()
+                .follow(claim.arbiter_epoch, now_boot)?;
+        }
+
+        let hosts = self.rank_gang_hosts(spec, scope, now_boot)?;
+        let lock = GangLock {
+            arbiter_epoch: claim.arbiter_epoch,
+            expires_at,
+            demand: Demand {
+                cpu_millis: spec.per_member_cpu,
+                mem_bytes: spec.per_member_mem,
+            },
+            grant: scope.grant,
+        };
+        for host in &site {
+            let locks = self.gang_locks.entry(*host).or_default();
+            if hosts.contains(host) {
+                locks.lock(spec.gang_id, lock, now_boot)?;
+            } else {
+                locks.release(spec.gang_id, claim.arbiter_epoch)?;
+            }
+        }
+        Ok(GangReservation {
+            gang_id: spec.gang_id,
+            runtime_id: spec.runtime_id.clone(),
+            arbiter_epoch: claim.arbiter_epoch,
+            hosts,
+        })
+    }
+
+    /// Turn a reservation into placements of `members`, the first on the first host of the reservation and so on, and return the hosts.
+    ///
+    /// Fails, and places none of them, with `StaleFence` when a host follows a later arbiter by now, with `NotFound` when the lock of a host has expired or is gone, and with `InvalidState` when the number of members is not that of the hosts.
+    pub fn commit_gang(
+        &mut self,
+        reservation: &GangReservation,
+        tenant_id: &str,
+        members: &[EntityId],
+        now_boot: BootTime,
+    ) -> FabricResult<Vec<HostId>> {
+        if members.len() != reservation.hosts.len() {
+            return Err(FabricError::InvalidState(format!(
+                "{} members cannot take a reservation of {} hosts",
+                members.len(),
+                reservation.hosts.len()
+            )));
+        }
+        let mut locked = Vec::with_capacity(members.len());
+        for host in &reservation.hosts {
+            let locks = self
+                .gang_locks
+                .get(host)
+                .ok_or_else(|| FabricError::NotFound("the host holds no gang lock".into()))?;
+            locked.push(*locks.locked(reservation.gang_id, reservation.arbiter_epoch, now_boot)?);
+        }
+        for ((host_id, lock), entity_id) in reservation.hosts.iter().zip(locked).zip(members) {
+            if let Some(locks) = self.gang_locks.get_mut(host_id) {
+                locks.release(reservation.gang_id, reservation.arbiter_epoch)?;
+            }
+            if let Some(host) = self.hosts.get_mut(host_id) {
+                host.cpu_free_millis = host.cpu_free_millis.saturating_sub(lock.demand.cpu_millis);
+                host.mem_free_bytes = host.mem_free_bytes.saturating_sub(lock.demand.mem_bytes);
+            }
+            if let Some(grant) = lock.grant {
+                self.exercised.insert(*entity_id, grant);
+            }
+            self.active.push(ScheduledWorkload {
+                entity_id: *entity_id,
+                tenant_id: tenant_id.to_owned(),
+                host_id: *host_id,
+                runtime_id: reservation.runtime_id.clone(),
+                synchronicity: SynchronicityClass::GangBulkSynchronous,
+                cpu_millis: lock.demand.cpu_millis,
+                mem_bytes: lock.demand.mem_bytes,
+            });
+        }
+        self.placed_gangs.insert(reservation.gang_id);
+        Ok(reservation.hosts.clone())
+    }
+
+    /// Give up a reservation before it expires. Fails with `StaleFence`, and gives up nothing, when a host follows a later arbiter, which may have reserved the gang again.
+    pub fn release_gang(&mut self, reservation: &GangReservation) -> FabricResult<()> {
+        for locks in reservation
+            .hosts
+            .iter()
+            .filter_map(|host| self.gang_locks.get(host))
+        {
+            locks.check_epoch(reservation.arbiter_epoch)?;
+        }
+        for host in &reservation.hosts {
+            if let Some(locks) = self.gang_locks.get_mut(host) {
+                locks.release(reservation.gang_id, reservation.arbiter_epoch)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The `gang_size` best ranked hosts of the site that have the room for one member each.
+    fn rank_gang_hosts(
+        &self,
+        spec: &GangPlacementSpec,
+        scope: &PlacementScope,
+        now_boot: BootTime,
+    ) -> FabricResult<Vec<HostId>> {
+        let chain = scope
+            .grant
+            .map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
+        let ask = Ask {
+            demand: Demand {
+                cpu_millis: spec.per_member_cpu,
+                mem_bytes: spec.per_member_mem,
+            },
+            class: SynchronicityClass::GangBulkSynchronous,
+            chain: &chain,
+            scope,
+            now: now_boot,
+            gang_id: Some(spec.gang_id),
+        };
         let mut eligible: Vec<(u64, HostId)> = Vec::new();
         for host in self.hosts.values() {
             if host.fault_domain.site != spec.site_id {
@@ -560,9 +771,7 @@ impl FabricScheduler {
             if !host.supported_runtimes.iter().any(|r| r == &spec.runtime_id) {
                 continue;
             }
-            if host.cpu_free_millis < spec.per_member_cpu
-                || host.mem_free_bytes < spec.per_member_mem
-            {
+            if !self.admits(host, &ask) {
                 continue;
             }
             let mut hasher = blake3::Hasher::new();
@@ -800,33 +1009,6 @@ mod tests {
             .unwrap();
         assert_eq!(dec.host_id, host(2));
         assert_eq!(dec.link_tier, PairwiseLinkTier::ThunderboltUsb4);
-
-        // Static-site gang HRW co-location picks deterministically or fails closed if < gang_size.
-        assert!(
-            sched
-                .place_gang_static_site(&GangPlacementSpec {
-                    gang_id: [0xAA; 16],
-                    site_id: "site-b".into(),
-                    runtime_id: rt_kvm.clone(),
-                    per_member_cpu: 1_000,
-                    per_member_mem: 1_000,
-                    gang_size: 3,
-                    residency_allow: vec![],
-                })
-                .is_err()
-        );
-        let gang = sched
-            .place_gang_static_site(&GangPlacementSpec {
-                gang_id: [0xAA; 16],
-                site_id: "site-b".into(),
-                runtime_id: rt_kvm.clone(),
-                per_member_cpu: 1_000,
-                per_member_mem: 1_000,
-                gang_size: 2,
-                residency_allow: vec![],
-            })
-            .unwrap();
-        assert_eq!(gang.len(), 2);
 
         // Preemption chooses PreemptibleScrub before SynchronousRpc.
         sched.record_active(ScheduledWorkload {

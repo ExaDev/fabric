@@ -14,8 +14,10 @@ use fabric_checkpoint::loops::{CasRebalanceLoop, StripeHealthRecord, WorkloadFai
 use fabric_control::{BootQuotePayload, ControlQuorum};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::{CoDelVerdict, ProxyLifecycleState, SessionProxyController};
+use fabric_sched::admission::PlacementScope;
+use fabric_sched::gang_lock::gang_arbiter;
 use fabric_sched::{
-    FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
     StoragePoolHeadroom, StorageUse, SynchronicityClass, WorkloadPlacementRequest,
 };
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
@@ -277,18 +279,26 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
     assert_eq!(placement.host_id, voters[1]);
 
     // Static-site gang placement co-locates 2 workers in `site-lon-2`.
-    let gang = sched
-        .place_gang_static_site(&GangPlacementSpec {
-            gang_id: [0x55; 16],
-            site_id: "site-lon-2".into(),
-            runtime_id: rt_ext.clone(),
-            per_member_cpu: 1_000,
-            per_member_mem: 1_024,
-            gang_size: 2,
-            residency_allow: vec!["eu-west".into()],
-        })
-        .unwrap();
-    assert_eq!(gang.len(), 2);
+    let site_hosts = [voters[1], voters[2]];
+    let claim = ArbiterClaim {
+        arbiter: gang_arbiter("site-lon-2", 1, site_hosts).unwrap(),
+        arbiter_epoch: 1,
+        reservation_ttl_ms: 1_000,
+    };
+    let spec = GangPlacementSpec {
+        gang_id: [0x55; 16],
+        site_id: "site-lon-2".into(),
+        runtime_id: rt_ext.clone(),
+        per_member_cpu: 1_000,
+        per_member_mem: 1_024,
+        gang_size: 2,
+        residency_allow: vec!["eu-west".into()],
+    };
+    let now = BootTime::from_millis(11_000);
+    let gang = sched.reserve_gang(&spec, &claim, &PlacementScope::default(), now).unwrap();
+    let members = [EntityId([0x56; 32]), EntityId([0x57; 32])];
+    let placed = sched.commit_gang(&gang, "t1", &members, now).unwrap();
+    assert_eq!(BTreeSet::from_iter(placed), BTreeSet::from(site_hosts));
 
     // 4KB live migration dedup skips already-present destination blocks.
     let page_same = [0xAAu8; 4096];

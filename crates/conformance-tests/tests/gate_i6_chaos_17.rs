@@ -34,9 +34,11 @@ use fabric_sched::resize_consolidate::{
     ConsolidatableWorkload, ConsolidationPlanner, HostConsolidationSnapshot, HostPowerTelemetry,
     LiveAllocation, PowerPosture, PowerSchedulePolicy, ResizeBounds, VerticalResizeController,
 };
+use fabric_sched::admission::PlacementScope;
+use fabric_sched::gang_lock::gang_arbiter;
 use fabric_sched::sleep_gate::{AwakeRequirements, SleepGate, SleepState};
 use fabric_sched::{
-    FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
     StoragePoolHeadroom, SynchronicityClass,
 };
 use remexec::{BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision, InterceptFlags};
@@ -985,18 +987,30 @@ async fn chaos_14_seam_13_static_gang_hrw_and_pod_microvm() {
             peer_link_tiers: BTreeMap::new(),
         });
     }
-    let gang = sched
-        .place_gang_static_site(&GangPlacementSpec {
-            gang_id: [0x14; 16],
-            site_id: "clique-1".into(),
-            runtime_id: rt,
-            per_member_cpu: 1000,
-            per_member_mem: 1024 * 1024,
-            gang_size: 2,
-            residency_allow: vec![],
-        })
-        .unwrap();
-    assert_eq!(gang.len(), 2);
+    let site_hosts = [host_id(1), host_id(2)];
+    let claim = |arbiter_epoch| ArbiterClaim {
+        arbiter: gang_arbiter("clique-1", arbiter_epoch, site_hosts).unwrap(),
+        arbiter_epoch,
+        reservation_ttl_ms: 1_000,
+    };
+    let spec = GangPlacementSpec {
+        gang_id: [0x14; 16],
+        site_id: "clique-1".into(),
+        runtime_id: rt,
+        per_member_cpu: 1000,
+        per_member_mem: 1024 * 1024,
+        gang_size: 2,
+        residency_allow: vec![],
+    };
+    let (scope, now) = (PlacementScope::default(), BootTime::from_millis(1));
+    let deposed = sched.reserve_gang(&spec, &claim(1), &scope, now).unwrap();
+    let gang = sched.reserve_gang(&spec, &claim(2), &scope, now).unwrap();
+    let members = [EntityId([0x14; 32]), EntityId([0x15; 32])];
+    assert!(matches!(
+        sched.commit_gang(&deposed, "t1", &members, now),
+        Err(FabricError::StaleFence { .. })
+    ));
+    assert_eq!(sched.commit_gang(&gang, "t1", &members, now).unwrap().len(), 2);
 
     // 1 Pod = 1 microVM secrets swap & separate-sb `-EXDEV` emptyDir check
     let (h1, sk1) = keypair(1);
