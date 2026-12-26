@@ -2,14 +2,13 @@
 //!
 //! Tier A (scheduler, control plane, proxy, lineage, telemetry pipeline, ledger and the frozen
 //! contracts) holds no hypervisor, OCI, FUSE or platform FFI assumption, no closed runtime enum,
-//! and no dispatch on a literal runtime id. Three rules enforce that:
+//! and no dispatch on a literal runtime id. The standalone libraries are composed in few crates, and every other crate reaches them through `fabric-traits`. Four rules enforce that:
 //!
 //! 1. Classification: every workspace crate is listed in [`TIER_A`] or [`NOT_TIER_A`], so a new
 //!    crate cannot escape the check by being unlisted.
-//! 2. Dependencies: a Tier A crate depends on no non-Tier-A workspace crate, no sibling library
-//!    and no third-party crate in [`DENIED_EXTERNAL`] (any dependency kind). `fabric-otel` alone
-//!    may use the OpenTelemetry SDK and exporter crates ([`OTEL_SDK_EXEMPT`]).
-//! 3. Source (parsed with `syn`, so comments and string literals never match): the sources of
+//! 2. Dependencies: a Tier A crate depends on no non-Tier-A workspace crate and no third-party crate in [`DENIED_EXTERNAL`] (any dependency kind). `fabric-otel` alone may use the OpenTelemetry SDK and exporter crates ([`OTEL_SDK_EXEMPT`]).
+//! 3. Libraries: only a crate in [`LIBRARY_COMPOSERS`] depends on a standalone library, and only one of those or of [`COMPOSER_USERS`] depends on a composer (any dependency kind).
+//! 4. Source (parsed with `syn`, so comments and string literals never match): the sources of
 //!    [`SOURCE_SCANNED`] name no forbidden identifier, `std::time::Instant` or `tokio::time::Instant`,
 //!    declare no closed runtime enum and never compare or match a runtime id against a literal
 //!    (`"core.*"`, `"ext.*"`, or a `CORE_*` constant). Code under `#[cfg(test)]` and `#[test]` is
@@ -65,8 +64,14 @@ pub const SOURCE_SCANNED: &[&str] = &[
     "fabric-otel",
 ];
 
-/// Standalone sibling libraries; Tier A reaches them only through `fabric-traits`.
-pub const DENIED_SIBLINGS: &[&str] = &[
+/// Crates that take the standalone libraries as dependencies: the node injects them behind the traits of `fabric-traits`, the init process of a guest runs them in the guest, and the conformance tests hold them to those traits.
+pub const LIBRARY_COMPOSERS: &[&str] = &["fabric-node", "fabric-guest-init", "conformance-tests"];
+
+/// Crates that may use a composer, and through it whatever libraries it exposes.
+pub const COMPOSER_USERS: &[&str] = &["fabric-cli"];
+
+/// Standalone libraries by name, for one that is taken from a registry. Every git dependency counts as one too, because the workspace takes nothing else from git.
+pub const LIBRARIES: &[&str] = &[
     "wire-mesh-kernel",
     "wire-mesh-tokio",
     "overwire",
@@ -76,6 +81,7 @@ pub const DENIED_SIBLINGS: &[&str] = &[
     "sockbridge",
     "devlease",
     "ocishim",
+    "fabric-stub-exec",
 ];
 
 /// Third-party crates that carry hypervisor, FFI, platform, eBPF, FUSE, RPC or exporter
@@ -149,11 +155,23 @@ const RUNTIME_VARIANT_NAMES: &[&str] = &[
     "gvisor",
 ];
 
+pub struct Dependency {
+    /// Package name, whatever the crate renames it to.
+    pub name: String,
+    pub from_git: bool,
+}
+
+impl Dependency {
+    fn is_library(&self) -> bool {
+        self.from_git || LIBRARIES.contains(&self.name.as_str())
+    }
+}
+
 /// What the classification and dependency rules need to know about one workspace crate.
 pub struct CrateInfo {
     pub name: String,
-    /// Package names of every direct dependency of any kind.
-    pub dependencies: Vec<String>,
+    /// Every direct dependency of any kind.
+    pub dependencies: Vec<Dependency>,
     pub src_dir: PathBuf,
 }
 
@@ -181,13 +199,33 @@ pub fn check_crates(crates: &[CrateInfo]) -> Vec<String> {
             ));
         }
     }
-    for c in crates.iter().filter(|c| TIER_A.contains(&c.name.as_str())) {
+    for c in crates {
+        let composes = LIBRARY_COMPOSERS.contains(&c.name.as_str());
+        let uses_composers = composes || COMPOSER_USERS.contains(&c.name.as_str());
         for dep in &c.dependencies {
+            if dep.is_library() && !composes {
+                errors.push(format!(
+                    "crate '{}' depends on the standalone library '{}', which it may reach only through fabric-traits",
+                    c.name, dep.name
+                ));
+            }
+            // Rule 2 already covers a Tier A crate.
+            if LIBRARY_COMPOSERS.contains(&dep.name.as_str())
+                && !uses_composers
+                && !TIER_A.contains(&c.name.as_str())
+            {
+                errors.push(format!(
+                    "crate '{}' depends on '{}', through which it could reach the standalone libraries",
+                    c.name, dep.name
+                ));
+            }
+        }
+    }
+    for c in crates.iter().filter(|c| TIER_A.contains(&c.name.as_str())) {
+        for dep in c.dependencies.iter().map(|dep| &dep.name) {
             let exempt = OTEL_SDK_EXEMPT.0 == c.name && OTEL_SDK_EXEMPT.1.contains(&dep.as_str());
             let why = if NOT_TIER_A.contains(&dep.as_str()) {
                 Some("a non-Tier-A workspace crate")
-            } else if DENIED_SIBLINGS.contains(&dep.as_str()) {
-                Some("a sibling library reachable only through fabric-traits")
             } else if DENIED_EXTERNAL.contains(&dep.as_str()) && !exempt {
                 Some("a Tier B, FFI or exporter crate")
             } else {
@@ -520,7 +558,14 @@ pub fn run(root: &Path) -> Result<(), Vec<String>> {
         .iter()
         .map(|p| CrateInfo {
             name: p.name.to_string(),
-            dependencies: p.dependencies.iter().map(|d| d.name.clone()).collect(),
+            dependencies: p
+                .dependencies
+                .iter()
+                .map(|d| Dependency {
+                    name: d.name.clone(),
+                    from_git: d.source.as_ref().is_some_and(|source| source.starts_with("git+")),
+                })
+                .collect(),
             src_dir: p
                 .manifest_path
                 .as_std_path()
