@@ -30,6 +30,7 @@ use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::resources::PairwiseLinkTier;
 use fabric_schema::runtime::{AttestationProfile, LivenessAndIdleSource, RuntimeId};
+use fabric_traits::CasLeaseStore;
 use fabric_vmm::SplitDaxPinTable;
 use fabric_vmm::confidential::{
     CollateralRecord, HardwareTeeQuote, OfflinePccsCrlCache, PCCS_COLLATERAL_AAD, PCCS_CRL_AAD,
@@ -205,8 +206,8 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
     // 2. MacBook lid-sleep untether -> offline edit -> wake tether + APFS F_FULLFSYNC / fsync epoch.
     let cas_dir = tempfile::tempdir().unwrap();
     let cas = LocalCasStore::open(cas_dir.path(), LeaseTimingPolicy::default()).unwrap();
-    let _d = cas.put_chunk(b"seam17-fsync-coherent-payload").unwrap();
-    assert!(cas.bump_fsync_epoch().await.unwrap() >= 1);
+    let _d = cas.put_chunk(b"seam17-fsync-coherent-payload").await.unwrap();
+    assert!(cas.advance_fsync_epoch().await.unwrap() >= 1);
 
     let f1 = FabricId([1, 7, 1, 7, 1]);
     let f2 = FabricId([2, 7, 2, 7, 2]);
@@ -396,7 +397,7 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
     .await
     .unwrap();
     assert_eq!(n2_back.identity().host_id, n2_host_id);
-    assert_eq!(n2_back.status().await.persisted_gen, 2);
+    assert_eq!(n2_back.status().await.unwrap().persisted_gen, 2);
     assert_eq!(n2_back.cas_get(manifest_digest).await.unwrap(), payload);
 
     // N / N-1 rolling ABI upgrade guard.

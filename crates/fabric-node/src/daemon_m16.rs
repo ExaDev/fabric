@@ -174,7 +174,7 @@ impl FabricDaemon {
             for group in missing.chunks(MAX_CAS_BATCH_CHUNKS) {
                 let mut entries = Vec::with_capacity(group.len());
                 for &d in group {
-                    let data = self.cas.get_chunk(d)?;
+                    let data = self.cas.get_chunk(d).await?;
                     entries.push(CasChunkEntry { digest: d, data });
                 }
                 let count = entries.len() as u32;
@@ -189,7 +189,7 @@ impl FabricDaemon {
         }
 
         for &d in &missing {
-            let raw = self.cas.get_chunk(d)?;
+            let raw = self.cas.get_chunk(d).await?;
             self.push_chunk_to_addr(&peer.connect_addr, d, raw).await?;
         }
         Ok(missing.len() as u32)
@@ -204,13 +204,13 @@ impl FabricDaemon {
     ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
         match op {
             PeerFrameOp::CasHasChunks => Some(
-                (|| {
+                async {
                     let req: CasHasChunksReq = minicbor::decode(payload).map_err(|e| {
                         FabricError::InvalidState(format!("decode CasHasChunksReq: {e}"))
                     })?;
                     let mut present = Vec::new();
                     for d in req.digests {
-                        if self.cas.get_chunk(d).is_ok() {
+                        if self.cas.has_chunk(d).await? {
                             present.push(d);
                         }
                     }
@@ -218,7 +218,8 @@ impl FabricDaemon {
                         FabricError::InvalidState(format!("encode CasHasChunksResp: {e}"))
                     })?;
                     Ok((PeerFrameOp::CasHasChunks, out))
-                })(),
+                }
+                .await,
             ),
             PeerFrameOp::CasPutChunkBatch => {
                 let res = async {
@@ -231,22 +232,22 @@ impl FabricDaemon {
                                 "batched CAS chunk BLAKE3 mismatch".into(),
                             ));
                         }
-                        let _ = self.cas.put_chunk(&entry.data)?;
+                        self.cas.put_chunk(&entry.data).await?;
                     }
-                    let _ = self.cas.bump_fsync_epoch().await?;
+                    self.cas.advance_fsync_epoch().await?;
                     Ok((PeerFrameOp::Ack, Vec::new()))
                 }
                 .await;
                 Some(res)
             }
             PeerFrameOp::CasGetChunkBatch => Some(
-                (|| {
+                async {
                     let req: CasGetChunkBatchReq = minicbor::decode(payload).map_err(|e| {
                         FabricError::InvalidState(format!("decode CasGetChunkBatchReq: {e}"))
                     })?;
                     let mut entries = Vec::new();
                     for d in req.digests {
-                        if let Ok(data) = self.cas.get_chunk(d) {
+                        if let Ok(data) = self.cas.get_chunk(d).await {
                             entries.push(CasChunkEntry { digest: d, data });
                         }
                     }
@@ -254,7 +255,8 @@ impl FabricDaemon {
                         FabricError::InvalidState(format!("encode CasGetChunkBatchResp: {e}"))
                     })?;
                     Ok((PeerFrameOp::CasGetChunkBatch, out))
-                })(),
+                }
+                .await,
             ),
             PeerFrameOp::DurableDiskPutShard => Some(
                 (|| {

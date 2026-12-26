@@ -332,7 +332,7 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
 
     // 4. LocalCasStore + Loop 1 rebalance & C1 GC + Loop 2 host-death failover & fence rejection + OTel ring!
     let cas = LocalCasStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
-    let gen0 = cas.latest_fsync_epoch().await;
+    let gen0 = cas.latest_fsync_epoch().await.unwrap();
     let fence1 = FencingToken::new(gen0, 1);
     let cas_now_boot = BootTime::now();
     let lease1 = LeaseRecord {
