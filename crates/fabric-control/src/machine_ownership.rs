@@ -6,8 +6,9 @@ use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope};
 use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::ownership::{
-    statement_digest, MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
-    MachinePools, MachineRevocation, PrincipalKeyset,
+    statement_digest, MachineAdminDelegation, MachineBudget, MachineEnrolmentProof,
+    MachineOwnershipCertificate, MachinePools, MachineRevocation, PrincipalKeyset,
+    FIRST_REVISION,
 };
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
@@ -24,6 +25,8 @@ pub struct MachineOwnershipRegistry {
     revocations: BTreeMap<HostId, CoseSignEnvelope>,
     /// The last statement of the machine groups of each host, with the envelope it came in.
     pools: BTreeMap<HostId, (MachinePools, CoseSignEnvelope)>,
+    /// The last budget of each host, with the envelope it came in.
+    budgets: BTreeMap<HostId, (MachineBudget, CoseSignEnvelope)>,
     principals: PrincipalDirectory,
 }
 
@@ -32,6 +35,20 @@ struct Administration {
     ownership: MachineOwnership,
     certificate: Digest32,
     signer: PrincipalId,
+}
+
+impl Administration {
+    /// Check that a statement about the machine follows its present certificate and is one revision after `last`, the last one of its kind under that certificate.
+    fn check_next(&self, follows: &Digest32, revision: u64, last: Option<u64>) -> FabricResult<()> {
+        let denied = |reason: &str| Err(FabricError::Denied(format!("machine statement: {reason}")));
+        if *follows != self.certificate {
+            return denied("it does not follow the present certificate");
+        }
+        if Some(revision) != last.map_or(Some(FIRST_REVISION), |last| last.checked_add(1)) {
+            return denied("it is not the next revision");
+        }
+        Ok(())
+    }
 }
 
 /// Stored form of a [`MachineOwnershipRegistry`]: a CBOR map with integer keys, additive as for [`MachineOwnership`].
@@ -48,6 +65,8 @@ struct StoredRegistry {
     revocations: Vec<CoseSignEnvelope>,
     #[cbor(n(5), default)]
     pools: Vec<CoseSignEnvelope>,
+    #[cbor(n(6), default)]
+    budgets: Vec<CoseSignEnvelope>,
 }
 
 impl MachineOwnershipRegistry {
@@ -173,7 +192,7 @@ impl MachineOwnershipRegistry {
 
     /// Record the owner that `certificate_envelope` states, one epoch after the present one.
     ///
-    /// The certificate has to follow the present one and carry a signature of the present owner, or of the last delegate of `delegations` at `now_ms`. The new owner has to have a keyset, because a machine whose owner cannot sign could never be transferred or revoked. The machine leaves every group. Stating the present owner again ends every delegation. Fails with `Denied` otherwise, and the registry is unchanged after a failure.
+    /// The certificate has to follow the present one and carry a signature of the present owner, or of the last delegate of `delegations` at `now_ms`. The new owner has to have a keyset, because a machine whose owner cannot sign could never be transferred or revoked. The machine leaves every group and has no budget until the new owner sets one. Stating the present owner again ends every delegation. Fails with `Denied` otherwise, and the registry is unchanged after a failure.
     pub(crate) fn transfer(
         &mut self,
         certificate_envelope: CoseSignEnvelope,
@@ -194,6 +213,7 @@ impl MachineOwnershipRegistry {
             return denied(&format!("the new owner '{}' has no keyset", ownership.owner_principal.0));
         }
         self.pools.remove(&ownership.host_id);
+        self.budgets.remove(&ownership.host_id);
         self.certificates.insert(ownership.host_id, certificate_envelope);
         self.owners.insert(ownership.host_id, ownership.clone());
         Ok(ownership)
@@ -208,20 +228,39 @@ impl MachineOwnershipRegistry {
         delegations: &[CoseSignEnvelope],
         now_ms: u64,
     ) -> FabricResult<()> {
-        let denied = |reason: &str| Err(FabricError::Denied(format!("machine groups: {reason}")));
         let (statement, signers) = MachinePools::verify(&pools_envelope)?;
         let present = self.administration(&statement.host_id, delegations, now_ms)?;
-        if statement.follows != present.certificate {
-            return denied("the statement does not follow the present certificate");
-        }
         let last = self.pools.get(&statement.host_id).map(|(last, _)| last.revision);
-        let next = last.map_or(Some(MachinePools::FIRST_REVISION), |last| last.checked_add(1));
-        if Some(statement.revision) != next {
-            return denied("the statement is not the next revision");
-        }
+        present.check_next(&statement.follows, statement.revision, last)?;
         self.principals.check_signed(&present.signer, statement.signer_keyset_epoch, &signers)?;
         self.pools.insert(statement.host_id, (statement, pools_envelope));
         Ok(())
+    }
+
+    /// Record the budget of the host in `budget_envelope` in the place of its present one, under the conditions of [`Self::set_pools`].
+    pub(crate) fn set_budget(
+        &mut self,
+        budget_envelope: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<()> {
+        let (budget, signers) = MachineBudget::verify(&budget_envelope)?;
+        let present = self.administration(&budget.host_id, delegations, now_ms)?;
+        let last = self.budgets.get(&budget.host_id).map(|(last, _)| last.revision);
+        present.check_next(&budget.follows, budget.revision, last)?;
+        self.principals.check_signed(&present.signer, budget.signer_keyset_epoch, &signers)?;
+        self.budgets.insert(budget.host_id, (budget, budget_envelope));
+        Ok(())
+    }
+
+    /// The budget of every host that has one, in host order.
+    pub fn budgets(&self) -> impl Iterator<Item = &MachineBudget> {
+        self.budgets.values().map(|(budget, _)| budget)
+    }
+
+    /// The machine groups of every host that a statement names any for, in host order and without the groups above them.
+    pub fn pools(&self) -> impl Iterator<Item = &MachinePools> {
+        self.pools.values().map(|(statement, _)| statement)
     }
 
     /// The machine groups that `host_id` is enrolled in, without those above them.
@@ -256,6 +295,7 @@ impl MachineOwnershipRegistry {
         }
         self.principals.check_signed(&present.signer, revocation.signer_keyset_epoch, &signers)?;
         self.pools.remove(&host_id);
+        self.budgets.remove(&host_id);
         self.owners.remove(&host_id);
         self.certificates.remove(&host_id);
         self.revocations.insert(host_id, revocation_envelope);
@@ -292,6 +332,7 @@ impl MachineOwnershipRegistry {
             keysets: self.principals.keysets().cloned().collect(),
             revocations: self.revocations.values().cloned().collect(),
             pools: self.pools.values().map(|(_, envelope)| envelope.clone()).collect(),
+            budgets: self.budgets.values().map(|(_, envelope)| envelope.clone()).collect(),
         };
         minicbor::to_vec(&stored)
             .map_err(|e| FabricError::InvalidState(format!("encode machine owners: {e}")))
@@ -299,7 +340,7 @@ impl MachineOwnershipRegistry {
 
     /// Read what [`Self::to_cbor`] wrote.
     ///
-    /// Fails when a record names an invalid principal or an epoch before Day 0, or when a host is in more than one. Fails too for a certificate with a bad signature, one that states anything but the record of its host, a revocation with a bad signature or of a host that has an owner, machine groups with a bad signature or that do not follow the certificate of their host, and keysets that [`PrincipalDirectory`] does not hold together. The signers are not compared with the keyset of the owner, which may have changed since.
+    /// Fails when a record names an invalid principal or an epoch before Day 0, or when a host is in more than one. Fails too for a certificate with a bad signature, one that states anything but the record of its host, a revocation with a bad signature or of a host that has an owner, machine groups or a budget with a bad signature or that do not follow the certificate of their host, and keysets that [`PrincipalDirectory`] does not hold together. The signers are not compared with the keyset of the owner, which may have changed since.
     pub fn from_cbor(bytes: &[u8]) -> FabricResult<Self> {
         let invalid = |e: String| FabricError::InvalidState(format!("machine owners: {e}"));
         let stored: StoredRegistry =
@@ -346,7 +387,18 @@ impl MachineOwnershipRegistry {
                 return Err(invalid("a host has more than one statement of its groups".into()));
             }
         }
-        Ok(Self { owners, certificates, revocations, pools, principals })
+        let mut budgets = BTreeMap::new();
+        for envelope in stored.budgets {
+            let (budget, _) = MachineBudget::verify(&envelope)?;
+            let certificate = certificates.get(&budget.host_id);
+            if certificate.map(|c: &CoseSignEnvelope| statement_digest(&c.payload)) != Some(budget.follows) {
+                return Err(invalid("a budget does not follow the certificate of its host".into()));
+            }
+            if budgets.insert(budget.host_id, (budget, envelope)).is_some() {
+                return Err(invalid("a host has more than one budget".into()));
+            }
+        }
+        Ok(Self { owners, certificates, revocations, pools, budgets, principals })
     }
 }
 
@@ -375,6 +427,7 @@ mod tests {
             keysets: Vec::new(),
             revocations: Vec::new(),
             pools: Vec::new(),
+            budgets: Vec::new(),
         })
         .unwrap()
     }
@@ -447,8 +500,9 @@ mod tests {
         };
         let read = |certificates, keysets| {
             let owners = vec![ownership(HOST, "alice", 1)];
-            let (revocations, pools) = (Vec::new(), Vec::new());
-            let stored = StoredRegistry { owners, certificates, keysets, revocations, pools };
+            let (revocations, pools, budgets) = (Vec::new(), Vec::new(), Vec::new());
+            let stored =
+                StoredRegistry { owners, certificates, keysets, revocations, pools, budgets };
             MachineOwnershipRegistry::from_cbor(&minicbor::to_vec(stored).unwrap())
         };
         let alice = certificate("alice", 1);
@@ -478,8 +532,10 @@ mod tests {
         .sign(&[&SigningKey::from_bytes(&[1; 32])])
         .unwrap();
         let read = |owners, revocations| {
-            let (certificates, keysets, pools) = (Vec::new(), Vec::new(), Vec::new());
-            let stored = StoredRegistry { owners, certificates, keysets, revocations, pools };
+            let (certificates, keysets) = (Vec::new(), Vec::new());
+            let (pools, budgets) = (Vec::new(), Vec::new());
+            let stored =
+                StoredRegistry { owners, certificates, keysets, revocations, pools, budgets };
             MachineOwnershipRegistry::from_cbor(&minicbor::to_vec(stored).unwrap())
         };
         let registry =
@@ -494,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_machine_groups_follow_the_certificate_of_their_host() {
+    fn stored_groups_and_budgets_follow_the_certificate_of_their_host() {
         let device = SigningKey::from_bytes(&[1; 32]);
         let certificate = MachineOwnershipCertificate {
             host_id: HOST,
@@ -511,22 +567,45 @@ mod tests {
                 .sign(&[&device])
                 .unwrap()
         };
-        let read = |pools| {
+        let budget = |follows| {
+            MachineBudget {
+                host_id: HOST,
+                follows,
+                revision: 4,
+                cpu_millis: Some(5),
+                mem_bytes: None,
+                owner_preempt: false,
+                signer_keyset_epoch: 1,
+            }
+            .sign(&[&device])
+            .unwrap()
+        };
+        let read = |pools, budgets| {
             let stored = StoredRegistry {
                 owners: vec![ownership(HOST, "alice", 1)],
                 certificates: vec![certificate.clone()],
                 keysets: Vec::new(),
                 revocations: Vec::new(),
                 pools,
+                budgets,
             };
             MachineOwnershipRegistry::from_cbor(&minicbor::to_vec(stored).unwrap())
         };
-        let valid = groups(statement_digest(&certificate.payload));
-        let registry = read(vec![valid.clone()]).unwrap();
+        let present = statement_digest(&certificate.payload);
+        let (valid, limit) = (groups(present), budget(present));
+        let registry = read(vec![valid.clone()], vec![limit.clone()]).unwrap();
         assert_eq!(registry.pools_of(&HOST), [PoolPath("pool/org".into())]);
+        assert_eq!(registry.budgets().map(|budget| budget.cpu_millis).collect::<Vec<_>>(), [Some(5)]);
 
-        assert!(read(vec![groups(Digest32([8; 32]))]).is_err(), "groups under another certificate");
-        assert!(read(vec![valid.clone(), valid]).is_err(), "two statements of one host");
+        let other = Digest32([8; 32]);
+        for (pools, budgets, case) in [
+            (vec![groups(other)], vec![], "groups under another certificate"),
+            (vec![valid.clone(), valid], vec![], "two statements of the groups of one host"),
+            (vec![], vec![budget(other)], "a budget under another certificate"),
+            (vec![], vec![limit.clone(), limit], "two budgets of one host"),
+        ] {
+            assert!(read(pools, budgets).is_err(), "{case} is accepted");
+        }
     }
 
     #[test]

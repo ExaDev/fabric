@@ -10,7 +10,7 @@ use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::ownership::{
     statement_digest, MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
-    MachinePools, MachineRevocation, PrincipalAuthority, PrincipalKeyset,
+    MachineBudget, MachinePools, MachineRevocation, PrincipalAuthority, PrincipalKeyset,
 };
 use fabric_traits::{AttestationVerifier, FabricError};
 
@@ -140,6 +140,29 @@ impl Fixture {
     fn set_pools(&mut self, groups: &MachinePools, device: u8) -> Result<(), FabricError> {
         let signed = groups.sign(&[&key(device)]).unwrap();
         self.quorum.set_machine_pools(&mut self.registry, signed, &[], NOW_MS)
+    }
+
+    /// A budget that limits CPU alone.
+    fn budget(&self, revision: u64, cpu_millis: u64) -> MachineBudget {
+        MachineBudget {
+            host_id: id(MACHINE),
+            follows: self.present(),
+            revision,
+            cpu_millis: Some(cpu_millis),
+            mem_bytes: None,
+            owner_preempt: false,
+            signer_keyset_epoch: 1,
+        }
+    }
+
+    /// Set the budget with a statement that the device signs.
+    fn set_budget(&mut self, budget: &MachineBudget, device: u8) -> Result<(), FabricError> {
+        let signed = budget.sign(&[&key(device)]).unwrap();
+        self.quorum.set_machine_budget(&mut self.registry, signed, &[], NOW_MS)
+    }
+
+    fn budgets(&self) -> Vec<MachineBudget> {
+        self.registry.budgets().cloned().collect()
     }
 
     fn is_in(&self, path: &str) -> bool {
@@ -374,6 +397,49 @@ fn a_machine_leaves_its_groups_when_its_owner_gives_it_up() {
     assert!(!f.is_in("pool/org"));
 }
 
+#[test]
+fn a_budget_that_the_owner_did_not_set_next_changes_nothing() {
+    let mut f = Fixture::new();
+    let first = f.budget(1, 1_000);
+    f.set_budget(&first, ALICE).unwrap();
+    assert_eq!(f.budgets(), std::slice::from_ref(&first));
+    let stored = f.registry.to_cbor().unwrap();
+    assert_eq!(MachineOwnershipRegistry::from_cbor(&stored).unwrap(), f.registry);
+
+    let recorded = f.registry.clone();
+    let next = MachineBudget { owner_preempt: true, ..f.budget(2, 2_000) };
+    for (budget, device, case) in [
+        (next.clone(), BOB, "signed by another principal"),
+        (MachineBudget { revision: 1, ..next.clone() }, ALICE, "the same revision"),
+        (MachineBudget { revision: 3, ..next.clone() }, ALICE, "a revision left out"),
+        (MachineBudget { follows: Digest32([9; 32]), ..next.clone() }, ALICE, "of another certificate"),
+        (MachineBudget { signer_keyset_epoch: 2, ..next.clone() }, ALICE, "under another keyset"),
+    ] {
+        assert!(f.set_budget(&budget, device).is_err(), "{case} is accepted");
+        assert_eq!(f.registry, recorded, "{case}");
+    }
+
+    let delegation = f.delegation("bob").sign(&[&key(ALICE)]).unwrap();
+    let signed = next.sign(&[&key(BOB)]).unwrap();
+    f.quorum.set_machine_budget(&mut f.registry, signed, &[delegation], NOW_MS).unwrap();
+    assert_eq!(f.budgets(), [next]);
+    assert!(f.set_budget(&first, ALICE).is_err(), "an earlier budget again");
+}
+
+#[test]
+fn a_budget_ends_with_the_ownership_that_set_it() {
+    let mut f = Fixture::new();
+    f.set_budget(&f.budget(1, 1_000), ALICE).unwrap();
+    let old = f.budget(2, 2_000);
+    f.transfer(by(ALICE, &f.next("bob")), &[]).unwrap();
+    assert_eq!(f.budgets(), []);
+    assert!(f.set_budget(&old, ALICE).is_err(), "a budget of the owner before");
+    f.set_budget(&f.budget(1, 3_000), BOB).unwrap();
+
+    f.revoke(f.revocation().sign(&[&key(BOB)]).unwrap()).unwrap();
+    assert_eq!(f.budgets(), []);
+}
+
 fn quote(nonce: [u8; 32]) -> Vec<u8> {
     let payload = BootQuotePayload {
         host_id: id(MACHINE),
@@ -419,6 +485,8 @@ fn a_transfer_and_a_revocation_need_a_majority_of_the_voters() {
     f.quorum.set_voter_offline(id(VOTER), true);
     f.refuse(by(ALICE, &f.next("bob")), &[], "control quorum lost");
     let error = f.set_pools(&f.groups(1, &["pool/org"]), ALICE).unwrap_err();
+    assert!(error.to_string().contains("control quorum lost"));
+    let error = f.set_budget(&f.budget(1, 1_000), ALICE).unwrap_err();
     assert!(error.to_string().contains("control quorum lost"));
     let revocation = f.revocation().sign(&[&key(ALICE)]).unwrap();
     assert!(f.revoke(revocation.clone()).unwrap_err().to_string().contains("control quorum lost"));
