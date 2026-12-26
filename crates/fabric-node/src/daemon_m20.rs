@@ -726,11 +726,27 @@ impl FabricDaemon {
                 .register_vm_endpoint(vm_name, vip6, self.identity.host_id);
             (lease, vip)
         };
-        let payload = ClusterLeaseSyncPayload {
-            leases: vec![lease],
-            vips: vec![vip],
+        self.announce(&ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip] }).await;
+    }
+
+    /// Makes this host the owner of the address of `vm_name`, a microVM without a lease that starts here, and tells the peers. An address that goes with the lease of another host stays with that host.
+    pub(crate) async fn own_vip(&self, vm_name: &str) {
+        let vip = {
+            let leases = self.cluster_leases.lock().await;
+            let lease = leases.get(vm_name).map(|(lease, _)| lease);
+            if let Some(held) = lease.filter(|lease| lease.owner_host_id != self.identity.host_id && !lease.is_revoked()) {
+                eprintln!("fabricd: the address of '{vm_name}' stays with {}, which has the lease", held.owner_node);
+                return;
+            }
+            let epoch = lease.map_or(0, |lease| lease.epoch);
+            self.vips.take_over(vm_name, &self.identity.node_name, epoch).await
         };
-        if let Ok(enc) = minicbor::to_vec(&payload) {
+        self.announce(&ClusterLeaseSyncPayload { leases: Vec::new(), vips: vec![vip] }).await;
+    }
+
+    /// Sends `news` to every peer without waiting for it. One that does not get it learns it by gossip.
+    async fn announce(&self, news: &ClusterLeaseSyncPayload) {
+        if let Ok(enc) = minicbor::to_vec(news) {
             let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
             let daemon = self.clone();
             tokio::spawn(async move {

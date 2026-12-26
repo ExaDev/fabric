@@ -5593,6 +5593,10 @@ impl FabricDaemon {
             self.spawn_guest_fleet_proxy(vm_id_hex.clone(), listener, Arc::clone(&fleet_shutdown));
         }
         self.watch_workspace(&vm_id_hex).await;
+        // The address of a persistent microVM goes with its lease.
+        if let Some(name) = vm_name.as_deref().filter(|_| !persistent) {
+            self.own_vip(name).await;
+        }
 
         if unmodified {
             if persistent {
