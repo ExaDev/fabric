@@ -777,6 +777,9 @@ pub enum GuestFleetReq {
         #[n(3)]
         process: ProcessAttributes,
     },
+    /// Open a stream for OTLP. Answered with `StreamReady`, after which the host speaks OTLP/gRPC or OTLP/HTTP on the connection as the client does, or with `Error`.
+    #[n(26)]
+    OtlpStream,
     /// Read the disk of the snapshot with `epoch` that the host last offered this microVM with `GuestAgentReq::AdvanceRootfs`. After `StreamReady` the connection carries reads, each an offset (`u64`) and a length (`u32`, at most `ROOTFS_IMAGE_READ_BYTES`), answered by the length of what follows (`u32`) and the bytes, which are fewer than asked for only at the end of the disk. Every number is little-endian. The host closes the connection when a read fails.
     #[n(27)]
     RootfsImage {

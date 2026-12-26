@@ -53,9 +53,9 @@ pub struct LoopbackStatus {
     pub telemetry_error: Option<String>,
 }
 
-/// Whether listeners on `port` stay in their own guest: SSH and DNS, which every guest has for itself.
+/// Whether listeners on `port` stay in their own guest: SSH, DNS and OTLP, which every guest has for itself.
 fn stays_local(port: u16) -> bool {
-    matches!(port, 0 | 22 | 53)
+    matches!(port, 0 | 22 | 53) || crate::otlp::OTLP_PORTS.contains(&port)
 }
 
 /// The listeners of this guest that others may reach: those in `listening` that the bridge does not hold for another microVM at `routes`.
@@ -316,10 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn ssh_and_dns_are_neither_advertised_nor_routed() {
-        let listening = BTreeSet::from([22, 53, 8080]);
+    fn ssh_dns_and_otlp_are_neither_advertised_nor_routed() {
+        let listening = BTreeSet::from([22, 53, 4317, 4318, 8080]);
         assert_eq!(advertised_ports(&listening, &[]), [8080]);
-        let routes = wanted_routes([22, 53, 8080].map(route).into());
+        let routes = wanted_routes([22, 53, 4317, 4318, 8080].map(route).into());
         assert!(routes.keys().eq(&[at(8080)]));
         let peer = &routes[&at(8080)];
         assert_eq!((&*peer.owner_node, &*peer.vm_id_hex), ("node-b", "1f90"));
