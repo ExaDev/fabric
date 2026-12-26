@@ -13,7 +13,7 @@ use minicbor::{Decode, Encode};
 use crate::daemon_m20::write_atomic_local;
 
 /// `wal/fence.cbor` as a host wrote it that kept its store with `fabric-checkpoint`.
-#[derive(Encode, Decode)]
+#[derive(Decode)]
 #[cbor(map)]
 struct EarlierFences {
     #[n(1)]
@@ -30,6 +30,7 @@ struct EarlierFences {
 
 /// The same file as `cascade-leasefs` reads it.
 #[derive(Encode)]
+#[cfg_attr(test, derive(Decode))]
 #[cbor(map)]
 struct Fences {
     #[n(1)]
@@ -140,16 +141,21 @@ mod tests {
         drop(written);
         let root = dir.path().join("cas");
         fs::rename(root.join("manifests"), root.join("volumes")).unwrap();
-        let earlier = EarlierFences {
-            persisted_gen: 6,
-            fsync_epoch: 40,
-            fences: BTreeMap::from([([1; 16], FencingToken::new(5, 9))]),
-            pinned: BTreeMap::new(),
-            latest_root: volume,
-        };
-        fs::write(root.join("wal/fence.cbor"), minicbor::to_vec(&earlier).unwrap()).unwrap();
+        let pinned = BTreeMap::from([([3u8; 32], BootTime::from_millis(12_345))]);
+        // Field by field, because a file made with `EarlierFences` would agree with it whatever its numbers are.
+        let mut earlier = minicbor::Encoder::new(Vec::new());
+        earlier.map(5).unwrap();
+        earlier.u8(1).unwrap().u64(6).unwrap();
+        earlier.u8(2).unwrap().u64(40).unwrap();
+        earlier.u8(3).unwrap().encode(BTreeMap::from([([1u8; 16], FencingToken::new(5, 9))])).unwrap();
+        earlier.u8(4).unwrap().encode(&pinned).unwrap();
+        earlier.u8(5).unwrap().encode(volume).unwrap();
+        fs::write(root.join("wal/fence.cbor"), earlier.into_writer()).unwrap();
 
         let store = open(dir.path()).await.unwrap();
+        // The store has written its file again by now, with what it understood of it.
+        let kept: Fences = minicbor::decode(&fs::read(root.join("wal/fence.cbor")).unwrap()).unwrap();
+        assert_eq!(kept.pinned, pinned);
         assert_eq!(store.persisted_gen().unwrap(), 7);
         assert_eq!(store.latest_fsync_epoch().await.unwrap(), 40);
         assert_eq!(store.fetch_range(volume, 0, 4096).await.unwrap(), vec![7; 4096]);
