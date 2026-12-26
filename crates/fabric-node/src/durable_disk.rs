@@ -50,6 +50,11 @@ impl DiskRootManifest {
             .map_err(|e| FabricError::InvalidState(format!("encode DiskRootManifest: {e}")))?;
         Ok(Digest32(*blake3::hash(&raw).as_bytes()))
     }
+
+    /// Epoch and fencing token of the snapshot after this one.
+    pub(crate) fn next_version(&self) -> (u64, u64) {
+        (self.epoch.saturating_add(1), self.fencing_token.saturating_add(1))
+    }
 }
 
 /// Wire payload storing one erasure-coded shard `(block_digest, shard_idx)` on a peer.

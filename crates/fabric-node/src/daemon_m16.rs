@@ -319,8 +319,7 @@ impl FabricDaemon {
         } else {
             Vec::new()
         };
-        let prev_epoch = prev.as_ref().map_or(0, |m| m.epoch);
-        let prev_token = prev.as_ref().map_or(0, |m| m.fencing_token);
+        let (next_epoch, next_token) = prev.as_ref().map_or((1, 1), DiskRootManifest::next_version);
         let mut dirty_indices = Vec::new();
         for (idx, h) in hashes.iter().enumerate() {
             if *h == zero_full_digest {
@@ -421,8 +420,6 @@ impl FabricDaemon {
             blocks_synced = blocks_synced.saturating_add(1);
         }
 
-        let next_epoch = prev_epoch.saturating_add(1);
-        let next_token = prev_token.saturating_add(1);
         let manifest = DiskRootManifest {
             vm_name: vm_name.to_string(),
             disk_size,
@@ -457,12 +454,10 @@ impl FabricDaemon {
     /// Put the disk that `earlier` describes back to that state. This is a new root of the disk, so no host takes the contents in between for newer ones.
     pub(crate) async fn restore_durable_disk(&self, earlier: &DiskRootManifest) -> FabricResult<()> {
         let now = self.disk_store.get_root(&earlier.vm_name)?;
-        let (epoch, token) = now.map_or((earlier.epoch, earlier.fencing_token), |root| {
-            (root.epoch, root.fencing_token)
-        });
+        let (epoch, fencing_token) = now.as_ref().unwrap_or(earlier).next_version();
         let restored = DiskRootManifest {
             epoch,
-            fencing_token: token.saturating_add(1),
+            fencing_token,
             ..earlier.clone()
         };
         let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
