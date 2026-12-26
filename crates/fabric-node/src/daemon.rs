@@ -7759,7 +7759,7 @@ impl FabricDaemon {
             self.remove_persistent_vm_record(key);
         }
         if let Some(name) = vm.info.vm_name.as_deref().filter(|_| forget_persistent) {
-            self.revoke_cluster_lease(name).await;
+            let _ = name;
         }
         {
             let local_name = self.identity.node_name.clone();

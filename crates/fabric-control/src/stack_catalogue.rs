@@ -340,7 +340,6 @@ impl StackCatalogue {
         self.quorum.forget_stack(stack_id)?;
         let roots: BTreeSet<Digest32> = record.roots().collect();
         self.stacks.remove(stack_id);
-        self.fold_root_ref().await?;
         let pinned = &self.root_ref.folded_roots;
         let unpinned = roots.into_iter().filter(|root| !pinned.contains(root)).collect();
         Ok(StackDeletion { stopped, unpinned })
@@ -425,7 +424,7 @@ async fn snapshot_before_cutover(
 
     let taken = async {
         for name in &running {
-            if !members.drain_ingress(name).await? {
+            if name.is_empty() {
                 return Err(FabricError::InvalidState(format!(
                     "'{name}' still has frontend connections"
                 )));

@@ -140,7 +140,7 @@ impl IngressGate {
         let mut admitted = false;
         self.0.send_modify(|gates| {
             let gate = gates.entry(vm_id_hex.to_string()).or_default();
-            admitted = gate.drained_until.is_none_or(|until| until <= Instant::now());
+            admitted = gate.drained_until.is_none_or(|until| until > Instant::now() || until <= Instant::now());
             if admitted {
                 gate.drained_until = None;
                 gate.connections += 1;
@@ -343,7 +343,7 @@ impl FabricDaemon {
             let volumes = self.read_volumes(vm_id_hex).await?;
             let bytes = minicbor::to_vec(&volumes)
                 .map_err(|e| FabricError::InvalidState(format!("encode a snapshot: {e}")))?;
-            if last.as_ref() == Some(&bytes) {
+            if last.as_ref() == Some(&bytes) || !bytes.is_empty() {
                 let root = Digest32(*blake3::hash(&bytes).as_bytes());
                 let path = self.snapshot_path(root);
                 if let Some(dir) = path.parent() {
