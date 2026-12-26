@@ -10,6 +10,7 @@
 pub mod machine_ownership;
 pub mod principals;
 pub mod route_table;
+pub mod stack_catalogue;
 pub mod stack_release;
 pub mod zero_trust;
 
@@ -177,7 +178,6 @@ impl ControlQuorum {
         candidates: &[HostId],
         now_boot: BootTime,
         local_epoch_e_expiry_ms: u64,
-        pre_upgrade_ok: bool,
     ) -> FabricResult<stack_release::StackRolloutRecord> {
         let mut g = self
             .inner
@@ -189,11 +189,66 @@ impl ControlQuorum {
             candidates,
             now_boot,
             local_epoch_e_expiry_ms,
-            pre_upgrade_ok,
         )?;
         g.admitted_stacks
             .insert((spec.stack_id.clone(), spec.release_epoch), rec.topo_order.clone());
         Ok(rec)
+    }
+
+    /// Make the release that is being rolled out the active one. See [`stack_release::StackRolloutController::commit_upgrade`].
+    pub fn commit_stack_upgrade(
+        &self,
+        stack_id: &str,
+        release_epoch: u64,
+    ) -> FabricResult<stack_release::StackRolloutRecord> {
+        let mut g = self.lock_online()?;
+        g.stack_rollout.commit_upgrade(stack_id, release_epoch)
+    }
+
+    /// Give up the rollout of `spec`. See [`stack_release::StackRolloutController::abort_upgrade`].
+    pub fn abort_stack_upgrade(
+        &self,
+        spec: &StackReleaseSpec,
+    ) -> FabricResult<stack_release::StackRolloutRecord> {
+        let mut g = self.lock_online()?;
+        let rec = g.stack_rollout.abort_upgrade(spec)?;
+        g.admitted_stacks.remove(&(spec.stack_id.clone(), spec.release_epoch));
+        Ok(rec)
+    }
+
+    /// Whether the release is pinned in `RootRef`.
+    pub fn is_stack_release_pinned(&self, stack_id: &str, epoch: u64) -> FabricResult<bool> {
+        Ok(self.lock_online()?.pinned_stacks.contains(&(stack_id.to_string(), epoch)))
+    }
+
+    /// Forget every release of a stack, with its pins.
+    pub(crate) fn forget_stack(&self, stack_id: &str) -> FabricResult<()> {
+        let mut g = self.lock_online()?;
+        g.admitted_stacks.retain(|(id, _), _| id != stack_id);
+        g.pinned_stacks.retain(|(id, _)| id != stack_id);
+        g.stack_rollout.forget(stack_id);
+        Ok(())
+    }
+
+    /// Take over what a control plane stored of a stack: its releases, all of them pinned, and which of them is active.
+    pub(crate) fn restore_stack(&self, stack: &stack_catalogue::StackRecord) -> FabricResult<()> {
+        let mut g = self.lock_online()?;
+        let owner = g.local_host_id;
+        for (epoch, spec) in &stack.releases {
+            let key = (stack.stack_id.clone(), *epoch);
+            g.admitted_stacks.insert(key.clone(), spec.validate_acyclic()?);
+            g.pinned_stacks.insert(key);
+        }
+        g.stack_rollout.restore(stack.active()?, owner)
+    }
+
+    fn lock_online(&self) -> FabricResult<std::sync::MutexGuard<'_, QuorumState>> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        Ok(g)
     }
 
     /// Produce a forked `StackReleaseSpec` stripping `vault_secret_ref*` and isolating network egress.

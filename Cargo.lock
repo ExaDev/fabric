@@ -849,6 +849,7 @@ dependencies = [
 name = "fabric-cli"
 version = "0.2.1"
 dependencies = [
+ "async-trait",
  "blake3",
  "clap",
  "fabric-adopt",
