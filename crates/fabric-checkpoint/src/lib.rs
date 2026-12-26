@@ -640,7 +640,7 @@ impl CheckpointDag {
             return Ok(());
         }
         let below = base.map_or(0, |id| self.overlay_depth(id));
-        if below >= MAX_OVERLAY_DEPTH {
+        if below > MAX_OVERLAY_DEPTH {
             return Err(FabricError::Denied(format!(
                 "a live-lower overlay on {below} others exceeds max_overlay_depth ({MAX_OVERLAY_DEPTH}); use a snapshot overlay, which flattens the views below it"
             )));
