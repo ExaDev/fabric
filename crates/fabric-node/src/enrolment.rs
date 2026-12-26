@@ -2,6 +2,8 @@
 //!
 //! The daemon that enrols a machine issues a challenge, the machine answers it with a proof that names its owner, and the owner answers the proof with a certificate. Neither the proof nor the certificate is secret, and each is checked against what it follows, so an operator can carry them between the hosts by any means.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use fabric_control::ControlQuorum;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope};
@@ -36,6 +38,14 @@ pub(crate) fn quorum_of(
     );
     quorum.load_revocations(owners)?;
     Ok(quorum)
+}
+
+/// Unix time in milliseconds, against which delegations expire.
+fn unix_ms() -> FabricResult<u64> {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| FabricError::InvalidState(format!("clock before 1970: {e}")))?;
+    u64::try_from(since.as_millis()).map_err(|e| FabricError::InvalidState(format!("clock: {e}")))
 }
 
 impl FabricDaemon {
@@ -85,18 +95,58 @@ impl FabricDaemon {
         self.enroll_peer(host_id).await
     }
 
-    /// Apply `change` to the recorded owners, on disk first. Nothing changes when any step fails.
-    async fn change_owners(
+    /// Record the owner that `certificate` states for its machine, and persist it.
+    ///
+    /// Fails, and changes nothing, as [`ControlQuorum::transfer_machine`] does.
+    pub async fn transfer_machine(
         &self,
-        change: impl FnOnce(&mut MachineOwnershipRegistry) -> FabricResult<()>,
+        certificate: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
     ) -> FabricResult<()> {
+        let now_ms = unix_ms()?;
+        self.change_owners(|registry| {
+            self.control.transfer_machine(registry, certificate, delegations, now_ms).map(|_| ())
+        })
+        .await
+    }
+
+    /// Stop trusting the key of the machine that `revocation` names, persist it, and end its membership here. The machine can never be enrolled again.
+    ///
+    /// Fails, and changes nothing, as [`ControlQuorum::revoke_machine`] does. An error after that leaves the machine revoked, and it is no member after a restart either.
+    pub async fn revoke_machine(
+        &self,
+        revocation: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+    ) -> FabricResult<()> {
+        let now_ms = unix_ms()?;
+        let host = self
+            .change_owners(|registry| self.control.revoke_machine(registry, revocation, delegations, now_ms))
+            .await?;
+        self.revoke_peer(host).await
+    }
+
+    /// The certificate that states the present owner of `host_id`. Fails with `NotFound` for a host without one.
+    pub async fn machine_certificate(&self, host_id: HostId) -> FabricResult<CoseSignEnvelope> {
+        self.machine_owners
+            .lock()
+            .await
+            .certificate(&host_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound("the host has no ownership certificate".into()))
+    }
+
+    /// Apply `change` to the recorded owners, on disk first, and return its result. The record stays as it was when any step fails.
+    async fn change_owners<T>(
+        &self,
+        change: impl FnOnce(&mut MachineOwnershipRegistry) -> FabricResult<T>,
+    ) -> FabricResult<T> {
         let mut owners = self.machine_owners.lock().await;
         let mut changed = owners.clone();
-        change(&mut changed)?;
+        let result = change(&mut changed)?;
         write_state_file(&self.config.state_dir, MACHINE_OWNERS_FILE, &changed.to_cbor()?)?;
         record_owners(&self.ledger, &changed)?;
         *owners = changed;
-        Ok(())
+        Ok(result)
     }
 }
 
@@ -228,16 +278,29 @@ pub(crate) mod tests {
         };
         control.enroll_owned_host(host, principal("alice"), signed).await.unwrap();
         control.control.issue_attestation_nonce(host).await.unwrap();
-        let revocation = revocation.sign(&[&alice]).unwrap();
-        control
-            .change_owners(|registry| control.control.revoke_machine(registry, revocation, &[], 0).map(|_| ()))
-            .await
-            .unwrap();
+        let forged = revocation.sign(&[&key(4)]).unwrap();
+        assert!(matches!(control.revoke_machine(forged, &[]).await, Err(FabricError::Denied(_))));
+        assert_eq!(enrolled(control, host).await, (true, Some("alice".into())));
+        // Nobody lends here, so the ledger refuses either way and says whether it has an owner.
+        let refused_loan = || control.ledger.plan_borrow_drain(host, &[], 1).unwrap_err().to_string();
+        assert!(!refused_loan().contains("no owner"), "{}", refused_loan());
+        control.revoke_machine(revocation.sign(&[&alice]).unwrap(), &[]).await.unwrap();
+        assert_eq!(enrolled(control, host).await, (false, None));
+        assert!(refused_loan().contains("no owner"), "{}", refused_loan());
+        assert!(matches!(control.enroll_peer(host).await, Err(FabricError::Denied(_))));
+        // As after a daemon that stopped between the two files that a revocation changes.
+        write_state_file(
+            &control.config.state_dir,
+            "authorized_peers",
+            crate::daemon::hex_encode(&host.0).as_bytes(),
+        )
+        .unwrap();
         control.shutdown();
 
         let restarted = FabricDaemon::start(control.config.clone()).await.unwrap();
         let nonce = restarted.control.issue_attestation_nonce(host).await;
         assert!(matches!(&nonce, Err(FabricError::Denied(_))), "{nonce:?}");
+        assert_eq!(enrolled(&restarted, host).await, (false, None));
     }
 
     #[cfg(unix)]

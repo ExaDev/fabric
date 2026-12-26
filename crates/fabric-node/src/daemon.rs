@@ -641,6 +641,32 @@ pub enum DaemonControlReq {
         #[cbor(n(1), with = "minicbor::bytes")]
         challenge: [u8; 32],
     },
+    /// Give a machine the owner that `certificate` states. Answered with `Ack`.
+    #[n(48)]
+    TransferMachine {
+        /// A [`fabric_schema::ownership::MachineOwnershipCertificate`] that follows the present one.
+        #[n(0)]
+        certificate: fabric_schema::cose::CoseSignEnvelope,
+        /// The [`fabric_schema::ownership::MachineAdminDelegation`] chain from the present owner to who signed, empty when the owner did.
+        #[n(1)]
+        delegations: Vec<fabric_schema::cose::CoseSignEnvelope>,
+    },
+    /// Stop trusting the key of a machine for good, and end its ownership and its membership. Answered with `Ack`.
+    #[n(49)]
+    RevokeMachine {
+        /// A [`fabric_schema::ownership::MachineRevocation`] that follows the present certificate.
+        #[n(0)]
+        revocation: fabric_schema::cose::CoseSignEnvelope,
+        /// As for `TransferMachine`.
+        #[n(1)]
+        delegations: Vec<fabric_schema::cose::CoseSignEnvelope>,
+    },
+    /// Ask for the present ownership certificate of `host_id`, which a transfer and a revocation have to follow. Answered with `MachineCertificate`.
+    #[n(50)]
+    MachineCertificate {
+        #[n(0)]
+        host_id: HostId,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -997,6 +1023,9 @@ pub enum DaemonControlResp {
     },
     #[n(34)]
     EnrolmentProof(#[n(0)] fabric_schema::cose::CoseSign1Envelope),
+    /// Answer to the request of the same name.
+    #[n(35)]
+    MachineCertificate(#[n(0)] fabric_schema::cose::CoseSignEnvelope),
 }
 
 #[repr(u8)]
@@ -1606,11 +1635,12 @@ fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistr
     MachineOwnershipRegistry::from_cbor(&bytes)
 }
 
-/// Record every owner in `owners` in `ledger`.
+/// Record every owner in `owners` in `ledger`, and none for a host that `owners` holds as revoked.
 pub(crate) fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegistry) -> FabricResult<()> {
     owners
         .owners()
-        .try_for_each(|o| ledger.set_owner_principal(o.host_id, o.owner_principal.0.clone()))
+        .try_for_each(|o| ledger.set_owner_principal(o.host_id, o.owner_principal.0.clone()))?;
+    owners.revoked_hosts().try_for_each(|host| ledger.remove_owner_principal(*host))
 }
 
 /// Atomically write `<state_dir>/<name>` (`0600` on Unix).
@@ -2014,6 +2044,9 @@ impl FabricDaemon {
         }
         authorized_set.extend(extra_authorized_peers);
         let machine_owners = load_machine_owners(&config.state_dir)?;
+        for host in machine_owners.revoked_hosts() {
+            authorized_set.remove(host);
+        }
         let ledger_policy = load_ledger_policy(&config.state_dir)?;
         let usage = UsageExchange::open(&config.state_dir, ledger_policy)?;
         let ledger = FabricLedger::new(ledger_policy);
@@ -2657,8 +2690,13 @@ impl FabricDaemon {
         self.authorized_peers.lock().await.iter().copied().collect()
     }
 
-    /// Enroll a peer key and persist `<state_dir>/authorized_peers`.
+    /// Enroll a peer key and persist `<state_dir>/authorized_peers`. Fails with `Denied` for a host whose key is revoked.
     pub async fn enroll_peer(&self, host_id: HostId) -> FabricResult<()> {
+        // Held until the peer is recorded, so a revocation comes before or after this and not in between.
+        let owners = self.machine_owners.lock().await;
+        if owners.revoked_hosts().any(|revoked| *revoked == host_id) {
+            return Err(FabricError::Denied("the key of the host is revoked".into()));
+        }
         let mut auth = self.authorized_peers.lock().await;
         auth.insert(host_id);
         write_authorized_peers_file(&self.config.state_dir, &auth)
@@ -4000,6 +4038,22 @@ impl FabricDaemon {
             },
             DaemonControlReq::ProveEnrolment { owner, challenge } => match self.prove_enrolment(owner, challenge) {
                 Ok(proof) => DaemonControlResp::EnrolmentProof(proof),
+                Err(e) => DaemonControlResp::Error { message: e.to_string() },
+            },
+            DaemonControlReq::TransferMachine { certificate, delegations } => {
+                match self.transfer_machine(certificate, &delegations).await {
+                    Ok(()) => DaemonControlResp::Ack,
+                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
+                }
+            }
+            DaemonControlReq::RevokeMachine { revocation, delegations } => {
+                match self.revoke_machine(revocation, &delegations).await {
+                    Ok(()) => DaemonControlResp::Ack,
+                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
+                }
+            }
+            DaemonControlReq::MachineCertificate { host_id } => match self.machine_certificate(host_id).await {
+                Ok(certificate) => DaemonControlResp::MachineCertificate(certificate),
                 Err(e) => DaemonControlResp::Error { message: e.to_string() },
             },
             DaemonControlReq::RevokePeer { host_id_hex } => {
