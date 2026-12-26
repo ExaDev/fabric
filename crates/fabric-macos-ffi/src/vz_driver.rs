@@ -117,9 +117,17 @@ pub struct LiveVzVmHandle {
     #[cfg(target_os = "macos")]
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
-    stop_tx: std::sync::mpsc::Sender<()>,
+    orders: std::sync::mpsc::Sender<LiveVzOrder>,
     #[cfg(target_os = "macos")]
     vm_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// What the thread of a live guest is to do with it.
+#[cfg(target_os = "macos")]
+enum LiveVzOrder {
+    Stop,
+    /// Stop its processors, or start them again, and answer when that is done.
+    SetPaused(bool, std::sync::mpsc::SyncSender<Result<(), String>>),
 }
 
 impl std::fmt::Debug for LiveVzVmHandle {
@@ -164,10 +172,29 @@ impl LiveVzVmHandle {
         }
     }
 
+    /// Stop the processors of the guest, or start them again. Its memory and devices stay.
+    ///
+    /// # Errors
+    ///
+    /// The guest has stopped, or the framework refused.
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let (done, answer) = std::sync::mpsc::sync_channel(1);
+            let gone = || "the guest has stopped".to_string();
+            self.orders.send(LiveVzOrder::SetPaused(paused, done)).map_err(|_| gone())?;
+            answer.recv().map_err(|_| gone())?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(format!("no guest runs here to set paused to {paused}"))
+        }
+    }
+
     pub fn stop(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.stop_tx.send(());
+            let _ = self.orders.send(LiveVzOrder::Stop);
             if let Ok(mut guard) = self.vm_thread.lock() {
                 if let Some(handle) = guard.take() {
                     let _ = handle.join();
@@ -785,7 +812,7 @@ fn start_live_macos_vz(
     let running = Arc::new(AtomicBool::new(false));
     let running_thr = Arc::clone(&running);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (orders, orders_rx) = mpsc::channel::<LiveVzOrder>();
     let nested_supported = AppleVirtualizationDriver::is_nested_virtualization_supported();
 
     let vm_thread = std::thread::spawn(move || {
@@ -1042,8 +1069,20 @@ fn start_live_macos_vz(
 
                 // Proxy host->guest CONNECT <port>\n requests until stop signal or VM exit.
                 loop {
-                    if stop_rx.try_recv().is_ok() {
-                        break;
+                    match orders_rx.try_recv() {
+                        Ok(LiveVzOrder::Stop) => break,
+                        Ok(LiveVzOrder::SetPaused(paused, done)) => {
+                            let vm_set = Arc::clone(&vm);
+                            let result = run_vz_completion(&queue, move |blk| {
+                                if paused {
+                                    vm_set.0.pauseWithCompletionHandler(blk);
+                                } else {
+                                    vm_set.0.resumeWithCompletionHandler(blk);
+                                }
+                            });
+                            let _ = done.send(result);
+                        }
+                        Err(_) => {}
                     }
                     if let Some(ref sock_dev_ref) = sock_dev {
                         match host_listener.accept() {
@@ -1161,7 +1200,7 @@ fn start_live_macos_vz(
             vsock_socket: vsock_unix_socket.to_path_buf(),
             serial_buf,
             running,
-            stop_tx,
+            orders,
             vm_thread: Mutex::new(Some(vm_thread)),
         }),
         Ok(Err(e)) => Err(e),
