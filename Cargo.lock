@@ -1225,6 +1225,7 @@ dependencies = [
  "fabric-schema",
  "fabric-traits",
  "fabric-vmm",
+ "getrandom 0.4.4",
  "linkd-fabric",
  "minicbor",
  "opentelemetry",
