@@ -22,10 +22,10 @@ mod host_sandbox;
 pub mod hw_identity;
 pub mod l2_tcp_bridge;
 pub mod macos_pkg;
-pub mod multipath;
 pub mod net;
 mod offload;
 pub mod packaging;
+mod peer_paths;
 #[cfg(unix)]
 pub mod plugin_files;
 #[cfg(unix)]

@@ -1,0 +1,807 @@
+//! Paths between this host and its peers: the addresses the host advertises, the order in which the addresses of a peer are tried, and the direct links that are measured before traffic needs them. `overwire` decides all of it from the medium that linkd reports for each interface.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
+use fabric_traits::{FabricError, FabricResult, UnderlayDiscovery, UnderlayPath};
+use overwire::direct_links::UNDERLAY_REFRESH_PERIOD;
+use overwire::{
+    DIRECT_LINK_RTT, DirectLinkMonitor, DirectLinkProbe, DirectLinkProber, MultipathRouter,
+    OverwireController, PeerUnderlays, ProbeOutcome, ProbeSession, UnderlayAddr, UnderlayTier,
+    advertised_underlays, reachable_underlays,
+};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+use crate::daemon::{
+    FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp, PeerMeta, read_framed_bytes,
+    sign_peer_frame, verify_peer_frame, write_framed_bytes,
+};
+use crate::durable_disk::CasHasChunksReq;
+use crate::hw_identity::HostIdentityAnchor;
+
+/// A link to a peer that is nearer than [`DIRECT_LINK_RTT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectPath {
+    pub(crate) tier: UnderlayTier,
+    pub(crate) rtt_us: u64,
+}
+
+/// The direct links that a shadow of a microVM needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShadowLinks {
+    /// To the host of the shadow.
+    pub(crate) shadow: DirectPath,
+    /// Names of the other peers that are directly linked to this host.
+    pub(crate) witnesses: Vec<String>,
+    /// Longest round trip among all of these links.
+    pub(crate) max_rtt_us: u64,
+}
+
+/// What this host knows about the ways to its peers. Every clone has the same state.
+#[derive(Clone)]
+pub(crate) struct PeerPaths {
+    local: watch::Receiver<Vec<UnderlayPath>>,
+    peers: Arc<watch::Sender<Vec<PeerUnderlays>>>,
+    router: Arc<Mutex<MultipathRouter>>,
+    probe: Arc<dyn DirectLinkProbe>,
+}
+
+impl PeerPaths {
+    /// The monitor keeps the paths up to date while [`run_monitor`] runs it.
+    pub(crate) fn new(
+        identity: &HostIdentityAnchor,
+        controller: OverwireController,
+        discovery: Arc<dyn UnderlayDiscovery>,
+    ) -> (Self, DirectLinkMonitor) {
+        let router = Arc::default();
+        let probe: Arc<dyn DirectLinkProbe> = Arc::new(PeerFrameProbe(identity.clone()));
+        let prober = DirectLinkProber::new(Arc::clone(&router), Arc::clone(&probe));
+        let monitor = DirectLinkMonitor::new(controller, identity.host_id, discovery, prober);
+        let paths = Self {
+            local: monitor.paths(),
+            peers: Arc::default(),
+            router,
+            probe,
+        };
+        (paths, monitor)
+    }
+
+    /// The addresses for this host to advertise. `advertise_addr` is the one that its operator configured.
+    pub(crate) fn advertised(
+        &self,
+        identity: &HostIdentityAnchor,
+        listen_port: u16,
+        advertise_addr: &str,
+    ) -> Vec<UnderlayAddr> {
+        advertised_underlays(
+            &self.local.borrow(),
+            identity.fabric_id,
+            &identity.host_id,
+            listen_port,
+            advertise_addr,
+        )
+    }
+
+    /// The addresses to try for `peer`, best first.
+    pub(crate) fn candidates(&self, peer: &PeerEntry) -> Vec<String> {
+        self.router()
+            .rank_candidates(
+                peer.meta.host_id,
+                &self.reachable(&peer.meta),
+                &peer.connect_addr,
+                BootTime::now(),
+            )
+            .into_iter()
+            .map(|(_, addr)| addr)
+            .collect()
+    }
+
+    /// The address that is tried first for `peer`, with its tier and last round trip.
+    pub(crate) fn active(
+        &self,
+        peer: &PeerMeta,
+    ) -> Option<(UnderlayTier, Option<Duration>, String)> {
+        self.router().active_summary(
+            peer.host_id,
+            &self.reachable(peer),
+            &peer.listen_addr,
+            BootTime::now(),
+        )
+    }
+
+    pub(crate) fn record_success(&self, peer: HostId, addr: &str, rtt: Duration) {
+        self.router().record_success(peer, addr, rtt);
+    }
+
+    pub(crate) fn record_failure(&self, peer: HostId, addr: &str) {
+        self.router().record_failure(peer, addr, BootTime::now());
+    }
+
+    /// Tells the monitor which peers there are, which measures the direct links to them when that changed.
+    pub(crate) fn set_peers<'a>(&self, peers: impl IntoIterator<Item = &'a PeerEntry>) {
+        let peers: Vec<_> = peers
+            .into_iter()
+            .map(|peer| PeerUnderlays {
+                peer: peer.meta.host_id,
+                underlays: advertised_by(&peer.meta).to_vec(),
+            })
+            .collect();
+        self.peers.send_if_modified(|known| {
+            let changed = *known != peers;
+            *known = peers;
+            changed
+        });
+    }
+
+    pub(crate) fn forget(&self, peer: HostId) {
+        self.router().forget_peer(peer);
+    }
+
+    /// Measures every direct address of each of `peers` at the same time, and returns for each the nearest one that is closer than [`DIRECT_LINK_RTT`], in the same order.
+    ///
+    /// The medium of an address decides whether it is direct, since a tunnel to a host nearby also answers quickly. A loopback address that this host is connected at is direct as well, although no interface leads to it.
+    pub(crate) async fn measure(
+        &self,
+        peers: &[PeerEntry],
+    ) -> FabricResult<Vec<Option<DirectPath>>> {
+        let peers: Vec<_> = peers
+            .iter()
+            .map(|peer| PeerUnderlays {
+                peer: peer.meta.host_id,
+                underlays: self.measurable(peer),
+            })
+            .collect();
+        let now = BootTime::now();
+        // A router without any history has every direct address measured.
+        let outcomes = DirectLinkProber::new(Arc::default(), Arc::clone(&self.probe))
+            .run_once(&peers, now)
+            .await?;
+        let mut router = self.router();
+        for outcome in &outcomes {
+            match outcome.rtt {
+                Ok(rtt) => router.record_probe(outcome.peer, &outcome.addr, rtt, now),
+                Err(_) => router.record_failure(outcome.peer, &outcome.addr, now),
+            }
+        }
+        Ok(peers.iter().map(|peer| nearest(peer, &outcomes)).collect())
+    }
+
+    fn measurable(&self, peer: &PeerEntry) -> Vec<UnderlayAddr> {
+        let mut underlays = self.reachable(&peer.meta);
+        let used = &peer.connect_addr;
+        if used
+            .parse::<SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            underlays.retain(|known| known.addr != *used);
+            underlays.push(UnderlayAddr {
+                tier: UnderlayTier::DirectLan,
+                addr: used.clone(),
+                iface: String::new(),
+                ula_v6: String::new(),
+            });
+        }
+        underlays
+    }
+
+    fn reachable(&self, peer: &PeerMeta) -> Vec<UnderlayAddr> {
+        reachable_underlays(&self.local.borrow(), advertised_by(peer))
+    }
+
+    fn router(&self) -> MutexGuard<'_, MultipathRouter> {
+        // Each call leaves a complete router behind, so one that panicked did not leave half a change.
+        self.router.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The nearest address of `peer` in `outcomes` that is closer than [`DIRECT_LINK_RTT`].
+fn nearest(peer: &PeerUnderlays, outcomes: &[ProbeOutcome]) -> Option<DirectPath> {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.peer == peer.peer)
+        .filter_map(|outcome| {
+            let rtt = *outcome.rtt.as_ref().ok()?;
+            let known = peer
+                .underlays
+                .iter()
+                .find(|known| known.addr == outcome.addr)?;
+            (rtt < DIRECT_LINK_RTT).then(|| DirectPath {
+                tier: known.tier,
+                rtt_us: micros(rtt),
+            })
+        })
+        .min_by_key(|path| path.rtt_us)
+}
+
+fn micros(rtt: Duration) -> u64 {
+    u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// The addresses in `peer`, of which a daemon older than the field has none.
+fn advertised_by(peer: &PeerMeta) -> &[UnderlayAddr] {
+    peer.underlays.as_deref().unwrap_or_default()
+}
+
+/// Measures links with a request that a peer answers from memory, in the signed frames of every other request.
+struct PeerFrameProbe(HostIdentityAnchor);
+
+#[async_trait]
+impl DirectLinkProbe for PeerFrameProbe {
+    async fn open(&self, peer: HostId, addr: &str) -> FabricResult<Box<dyn ProbeSession>> {
+        let stream = TcpStream::connect(addr)
+            .await
+            .map_err(|error| FabricError::Transport(format!("connect {addr}: {error}")))?;
+        stream
+            .set_nodelay(true)
+            .map_err(|error| FabricError::Transport(format!("TCP_NODELAY on {addr}: {error}")))?;
+        let mut session = PeerFrameSession {
+            identity: self.0.clone(),
+            peer,
+            stream,
+            request_id: 0,
+        };
+        // The signature on the first answer proves the key of the peer.
+        session.round_trip().await?;
+        Ok(Box::new(session))
+    }
+}
+
+struct PeerFrameSession {
+    identity: HostIdentityAnchor,
+    peer: HostId,
+    stream: TcpStream,
+    request_id: u64,
+}
+
+#[async_trait]
+impl ProbeSession for PeerFrameSession {
+    async fn round_trip(&mut self) -> FabricResult<()> {
+        self.request_id += 1;
+        let nothing = CasHasChunksReq {
+            digests: Vec::new(),
+        };
+        let request = sign_peer_frame(
+            &self.identity,
+            self.request_id,
+            PeerFrameOp::CasHasChunks,
+            encode(&nothing)?,
+        );
+        write_framed_bytes(&mut self.stream, &encode(&request)?).await?;
+        let reply: PeerFrameEnvelope =
+            minicbor::decode(&read_framed_bytes(&mut self.stream).await?).map_err(|error| {
+                FabricError::InvalidState(format!("decode probe reply: {error}"))
+            })?;
+        verify_peer_frame(&reply)?;
+        if reply.sender_host_id != self.peer || reply.request_id != self.request_id {
+            return Err(FabricError::Denied(
+                "another host answered the probe".into(),
+            ));
+        }
+        if reply.op != PeerFrameOp::CasHasChunks {
+            return Err(FabricError::Denied(format!(
+                "the peer refused the probe: {}",
+                String::from_utf8_lossy(&reply.payload)
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn encode<T: minicbor::Encode<()>>(value: &T) -> FabricResult<Vec<u8>> {
+    minicbor::to_vec(value)
+        .map_err(|error| FabricError::InvalidState(format!("encode probe: {error}")))
+}
+
+/// Runs `monitor` until `daemon` shuts down, and tells every peer when the addresses of this host change.
+pub(crate) async fn run_monitor(daemon: FabricDaemon, monitor: DirectLinkMonitor) {
+    let mut local = daemon.paths.local.clone();
+    let announcer = daemon.clone();
+    let announce = async move {
+        while local.changed().await.is_ok() {
+            announcer.announce_underlays().await;
+        }
+    };
+    let watch = async {
+        loop {
+            let ended = monitor
+                .run(daemon.paths.peers.subscribe(), |outcome| {
+                    if let Err(error) = outcome.rtt {
+                        eprintln!("fabricd: no direct link at {}: {error}", outcome.addr);
+                    }
+                })
+                .await;
+            if let Err(error) = ended {
+                eprintln!("fabricd: cannot read the underlays of this host: {error}");
+            }
+            tokio::time::sleep(UNDERLAY_REFRESH_PERIOD).await;
+        }
+    };
+    tokio::select! {
+        () = daemon.shutdown_notify.notified() => {}
+        () = announce => {}
+        () = watch => {}
+    }
+}
+
+impl FabricDaemon {
+    /// Sends every peer the current metadata of this host, and takes theirs from the answer.
+    async fn announce_underlays(&self) {
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        for peer in peers {
+            if let Err(error) = self.greet_peer(&peer).await {
+                eprintln!(
+                    "fabricd: {} did not take the underlays of this host: {error}",
+                    peer.meta.node_name
+                );
+            }
+        }
+    }
+
+    async fn greet_peer(&self, peer: &PeerEntry) -> FabricResult<()> {
+        let hello = minicbor::to_vec(self.local_meta())
+            .map_err(|error| FabricError::InvalidState(format!("encode hello: {error}")))?;
+        let reply = self
+            .call_peer_entry(peer, PeerFrameOp::PeerHello, hello)
+            .await?;
+        self.take_hello_ack(&reply, &peer.connect_addr).await?;
+        Ok(())
+    }
+
+    /// Measures the links to `shadow` and to every other peer.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when there is no direct link to `shadow`.
+    pub(crate) async fn shadow_links(&self, shadow: &PeerEntry) -> FabricResult<ShadowLinks> {
+        let mut peers = vec![shadow.clone()];
+        peers.extend(
+            self.peers
+                .lock()
+                .await
+                .values()
+                .filter(|peer| peer.meta.host_id != shadow.meta.host_id)
+                .cloned(),
+        );
+        let mut found = peers.iter().zip(self.paths.measure(&peers).await?);
+        let link = found.next().and_then(|(_, link)| link).ok_or_else(|| {
+            FabricError::Denied(format!(
+                "no direct link to the shadow peer '{}' answers within {DIRECT_LINK_RTT:?}",
+                shadow.meta.node_name
+            ))
+        })?;
+        let mut links = ShadowLinks {
+            shadow: link,
+            witnesses: Vec::new(),
+            max_rtt_us: link.rtt_us,
+        };
+        for (peer, link) in found {
+            if let Some(link) = link {
+                links.max_rtt_us = links.max_rtt_us.max(link.rtt_us);
+                links.witnesses.push(peer.meta.node_name.clone());
+            }
+        }
+        Ok(links)
+    }
+
+    /// Calls `peer` at each of its addresses in turn until one answers, and records how each did. A refusal by the peer is an answer.
+    pub(crate) async fn call_peer_entry(
+        &self,
+        peer: &PeerEntry,
+        op: PeerFrameOp,
+        payload: Vec<u8>,
+    ) -> FabricResult<PeerFrameEnvelope> {
+        let id = peer.meta.host_id;
+        let mut last_error = FabricError::Transport(format!(
+            "no reachable underlay for peer {}",
+            peer.meta.node_name
+        ));
+        for addr in self.paths.candidates(peer) {
+            let sent = Instant::now();
+            match self
+                .call_peer_addr_raw(&addr, op, payload.clone(), Some(id))
+                .await
+            {
+                Ok(reply) => {
+                    self.paths.record_success(id, &addr, sent.elapsed());
+                    return Ok(reply);
+                }
+                Err(refused @ FabricError::Denied(_)) => return Err(refused),
+                Err(error) => {
+                    self.paths.record_failure(id, &addr);
+                    last_error = error;
+                }
+            }
+        }
+        Err(last_error)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use fabric_schema::resources::EdgeLinkMetrics;
+    use fabric_traits::{LinkEvent, TopologyInference, UnderlayMedium};
+    use overwire::prober::PROBE_ROUND_TRIPS;
+
+    use super::*;
+    use crate::daemon::tests::enrolled_pair;
+
+    /// A host with these underlays.
+    struct Cables(Vec<UnderlayPath>);
+
+    #[async_trait]
+    impl UnderlayDiscovery for Cables {
+        async fn discover_underlays(&self, _: HostId) -> FabricResult<Vec<UnderlayPath>> {
+            Ok(self.0.clone())
+        }
+
+        async fn measure_edge_metrics(
+            &self,
+            _: HostId,
+            _: HostId,
+        ) -> FabricResult<EdgeLinkMetrics> {
+            Err(FabricError::NotFound("no metrics".into()))
+        }
+
+        async fn subscribe_link_events(&self) -> FabricResult<Vec<LinkEvent>> {
+            Ok(Vec::new())
+        }
+
+        async fn infer_topology_domains(&self, _: HostId) -> FabricResult<TopologyInference> {
+            Err(FabricError::NotFound("no domains".into()))
+        }
+    }
+
+    fn cable(name: &str, medium: UnderlayMedium, ip: [u8; 4]) -> UnderlayPath {
+        UnderlayPath {
+            underlay_id: name.into(),
+            interface_name: name.into(),
+            medium: Some(medium),
+            local_addr: IpAddr::from(ip),
+            mtu: 1500,
+            transit_routes: Vec::new(),
+        }
+    }
+
+    /// Gives `daemon` the underlays in `cables`, which it knows once the monitor has read them.
+    async fn plug(daemon: &mut FabricDaemon, cables: Vec<UnderlayPath>) -> DirectLinkMonitor {
+        let id = &daemon.identity;
+        let controller = OverwireController::new(id.fabric_id, id.host_id, "test");
+        let (paths, monitor) = PeerPaths::new(id, controller, Arc::new(Cables(cables)));
+        daemon.paths = paths;
+        monitor
+    }
+
+    /// What `daemon` knows about its only peer, which advertises `underlays`.
+    async fn only_peer(daemon: &FabricDaemon, underlays: Vec<UnderlayAddr>) -> PeerEntry {
+        let mut peer = daemon.peers.lock().await.values().next().unwrap().clone();
+        peer.meta.underlays = Some(underlays);
+        peer
+    }
+
+    async fn measured(daemon: &FabricDaemon, peer: &PeerEntry) -> Option<DirectPath> {
+        let peers = std::slice::from_ref(peer);
+        daemon.paths.measure(peers).await.unwrap()[0]
+    }
+
+    fn advertised(tier: UnderlayTier, addr: &str) -> UnderlayAddr {
+        UnderlayAddr {
+            tier,
+            addr: addr.into(),
+            iface: "eth0".into(),
+            ula_v6: "fd00::1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_medium_of_an_interface_decides_how_its_address_is_advertised() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        // Every name and address here suggests another tier than the medium.
+        let unknown = UnderlayPath {
+            medium: None,
+            ..cable("eth9", UnderlayMedium::Lan, [198, 51, 100, 9])
+        };
+        plug(
+            &mut a,
+            vec![
+                cable("tb0", UnderlayMedium::Lan, [198, 51, 100, 7]),
+                cable("eth0", UnderlayMedium::Thunderbolt, [192, 0, 2, 1]),
+                unknown,
+            ],
+        )
+        .await
+        .refresh()
+        .await
+        .unwrap();
+        let port = a.listen_addr().port();
+        let found: Vec<_> = a
+            .local_meta()
+            .underlays
+            .unwrap()
+            .into_iter()
+            .map(|underlay| (underlay.tier, underlay.addr))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (UnderlayTier::DirectThunderbolt, format!("192.0.2.1:{port}")),
+                (UnderlayTier::DirectLan, format!("198.51.100.7:{port}")),
+                (UnderlayTier::Wan, a.local_meta().listen_addr),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_moves_on_from_a_dead_direct_address_and_leaves_it_alone_afterwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        plug(
+            &mut a,
+            vec![cable("eth0", UnderlayMedium::Lan, [192, 0, 2, 1])],
+        )
+        .await
+        .refresh()
+        .await
+        .unwrap();
+        let gone = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let peer = only_peer(&a, vec![advertised(UnderlayTier::DirectLan, &gone)]).await;
+        assert_eq!(
+            a.paths.candidates(&peer),
+            [gone.clone(), peer.connect_addr.clone()]
+        );
+        a.call_peer_entry(&peer, PeerFrameOp::PeerList, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(a.paths.candidates(&peer), [peer.connect_addr.clone(), gone]);
+        assert!(
+            a.paths
+                .router()
+                .active_summary(peer.meta.host_id, &[], &peer.connect_addr, BootTime::now(),)
+                .is_some_and(|(_, rtt, _)| rtt.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_accepts_only_the_host_it_was_opened_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = enrolled_pair(tmp.path()).await;
+        let probe = PeerFrameProbe(a.identity.clone());
+        let addr = b.listen_addr().to_string();
+        let mut session = probe.open(b.identity.host_id, &addr).await.unwrap();
+        for _ in 0..PROBE_ROUND_TRIPS {
+            session.round_trip().await.unwrap();
+        }
+        let other = probe.open(HostId([7; 32]), &addr).await;
+        assert!(matches!(other.err(), Some(FabricError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_know_this_host_is_no_direct_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = enrolled_pair(tmp.path()).await;
+        b.authorized_peers.lock().await.clear();
+        let peer = only_peer(&a, Vec::new()).await;
+        let probe = PeerFrameProbe(a.identity.clone());
+        let refused = probe.open(peer.meta.host_id, &peer.connect_addr).await;
+        assert!(matches!(refused.err(), Some(FabricError::Denied(_))));
+        assert_eq!(measured(&a, &peer).await, None);
+        assert!(matches!(
+            a.shadow_links(&peer).await,
+            Err(FabricError::Denied(_))
+        ));
+    }
+
+    /// Answers each round trip after the time in milliseconds that the port of the address names, the finest that the timers of tokio tell apart.
+    #[derive(Default)]
+    struct Distances(Arc<InFlight>);
+
+    /// How many round trips are under way, and the most there were at once.
+    #[derive(Default)]
+    struct InFlight {
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    struct Distance(Duration, Arc<InFlight>);
+
+    #[async_trait]
+    impl DirectLinkProbe for Distances {
+        async fn open(&self, _: HostId, addr: &str) -> FabricResult<Box<dyn ProbeSession>> {
+            let millis = addr
+                .rsplit(':')
+                .next()
+                .and_then(|port| port.parse().ok())
+                .ok_or_else(|| FabricError::Transport(format!("{addr} is gone")))?;
+            let distance = Duration::from_millis(millis);
+            Ok(Box::new(Distance(distance, Arc::clone(&self.0))))
+        }
+    }
+
+    #[async_trait]
+    impl ProbeSession for Distance {
+        async fn round_trip(&mut self) -> FabricResult<()> {
+            let InFlight { now, most } = &*self.1;
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep(self.0).await;
+            now.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_link_that_is_near_enough_counts_and_the_nearest_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        let cables = vec![cable("tb0", UnderlayMedium::Thunderbolt, [192, 0, 2, 1])];
+        plug(&mut a, cables).await.refresh().await.unwrap();
+        a.paths.probe = Arc::new(Distances::default());
+        let mut peer = only_peer(
+            &a,
+            vec![
+                advertised(UnderlayTier::DirectLan, "0"),
+                advertised(UnderlayTier::DirectThunderbolt, "500"),
+                advertised(UnderlayTier::DirectThunderbolt, "gone"),
+            ],
+        )
+        .await;
+        // The clock stands still between sleeps, so the measured times are those of the addresses.
+        tokio::time::pause();
+        peer.connect_addr = "127.0.0.1:600".into();
+        let near = measured(&a, &peer).await.unwrap();
+        assert_eq!(near.tier, UnderlayTier::DirectLan);
+        assert!(near.rtt_us < 2_000, "{near:?}");
+        let links = a.shadow_links(&peer).await.unwrap();
+        assert_eq!(
+            (links.shadow.tier, links.witnesses),
+            (near.tier, Vec::new())
+        );
+
+        peer.meta.underlays = Some(vec![advertised(UnderlayTier::DirectLan, "3")]);
+        assert_eq!(measured(&a, &peer).await, None);
+    }
+
+    #[test]
+    fn the_nearest_of_the_near_addresses_of_that_peer_wins() {
+        let (peer, other) = (HostId([1; 32]), HostId([2; 32]));
+        let outcome = |peer, addr: &str, micros| ProbeOutcome {
+            peer,
+            addr: addr.into(),
+            rtt: Ok(Duration::from_micros(micros)),
+        };
+        let underlays = PeerUnderlays {
+            peer,
+            underlays: vec![
+                advertised(UnderlayTier::DirectThunderbolt, "far"),
+                advertised(UnderlayTier::DirectThunderbolt, "near"),
+                advertised(UnderlayTier::DirectLan, "nearest"),
+            ],
+        };
+        let outcomes = [
+            outcome(other, "nearest", 100),
+            outcome(peer, "far", 2_000),
+            outcome(peer, "nearest", 500),
+            outcome(peer, "near", 1_500),
+        ];
+        let found = DirectPath {
+            tier: UnderlayTier::DirectLan,
+            rtt_us: 500,
+        };
+        assert_eq!(nearest(&underlays, &outcomes), Some(found));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_an_answer_so_no_other_address_is_tried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, b] = enrolled_pair(tmp.path()).await;
+        let cables = vec![cable("eth0", UnderlayMedium::Lan, [192, 0, 2, 1])];
+        plug(&mut a, cables).await.refresh().await.unwrap();
+        b.authorized_peers.lock().await.clear();
+        let live = b.listen_addr().to_string();
+        let mut peer = only_peer(&a, vec![advertised(UnderlayTier::DirectLan, &live)]).await;
+        // Nothing can be reached there, which would be the error if the call went on to it.
+        peer.connect_addr = "not an address".into();
+        let refused = a
+            .call_peer_entry(&peer, PeerFrameOp::PeerList, Vec::new())
+            .await;
+        assert!(
+            matches!(refused, Err(FabricError::Denied(_))),
+            "{refused:?}"
+        );
+        assert_eq!(a.paths.candidates(&peer), [live, peer.connect_addr]);
+    }
+
+    #[tokio::test]
+    async fn a_near_answer_through_a_tunnel_is_no_direct_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        a.paths.probe = Arc::new(Distances::default());
+        let mut peer = only_peer(&a, vec![advertised(UnderlayTier::Wan, "192.0.2.7:0")]).await;
+        tokio::time::pause();
+        peer.connect_addr = "192.0.2.7:0".into();
+        assert_eq!(measured(&a, &peer).await, None);
+        peer.meta.underlays = None;
+        assert_eq!(measured(&a, &peer).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_loopback_address_in_use_is_direct_although_it_is_advertised_as_wan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        a.paths.probe = Arc::new(Distances::default());
+        let mut peer = only_peer(&a, vec![advertised(UnderlayTier::Wan, "127.0.0.1:0")]).await;
+        tokio::time::pause();
+        peer.connect_addr = "127.0.0.1:0".into();
+        assert!(measured(&a, &peer).await.is_some());
+        peer.meta.underlays = None;
+        assert!(measured(&a, &peer).await.is_some());
+        peer.connect_addr = "127.0.0.1:3".into();
+        assert_eq!(measured(&a, &peer).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_links_to_all_peers_are_measured_at_once_and_only_near_ones_are_witnesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        let in_flight = Arc::<InFlight>::default();
+        a.paths.probe = Arc::new(Distances(Arc::clone(&in_flight)));
+        let mut shadow = only_peer(&a, Vec::new()).await;
+        shadow.connect_addr = "127.0.0.1:0".into();
+        // The timer of the slowest probe ends before the prober gives up on it.
+        let far = 200;
+        {
+            let mut peers = a.peers.lock().await;
+            for (index, millis) in [(1, 0), (2, far), (3, far)] {
+                let mut other = shadow.clone();
+                other.meta.host_id = HostId([index; 32]);
+                other.meta.node_name = format!("other-{index}");
+                other.connect_addr = format!("127.0.0.1:{millis}");
+                peers.insert(other.meta.host_id, other);
+            }
+        }
+        tokio::time::pause();
+        let links = a.shadow_links(&shadow).await.unwrap();
+        assert_eq!(links.witnesses, ["other-1"]);
+        // Both far peers are waited for at the same time.
+        assert!(in_flight.most.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_changed_underlay_reaches_the_peers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, b] = enrolled_pair(tmp.path()).await;
+        let id = a.identity.host_id;
+        let known = async |daemon: &FabricDaemon| {
+            let peers = daemon.peers.lock().await;
+            peers[&id].meta.underlays.clone().unwrap()
+        };
+        let had = known(&b).await;
+        let cables = vec![cable("tb0", UnderlayMedium::Thunderbolt, [192, 0, 2, 1])];
+        let monitor = plug(&mut a, cables).await;
+        let running = tokio::spawn(run_monitor(a.clone(), monitor));
+        let wanted = format!("192.0.2.1:{}", a.listen_addr().port());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !known(&b)
+                .await
+                .iter()
+                .any(|underlay| underlay.addr == wanted)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the peer still knows only {had:?}"));
+        running.abort();
+    }
+}

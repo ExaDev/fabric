@@ -24,7 +24,9 @@ async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+linkd-fabric.workspace = true
 minicbor.workspace = true
+overwire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "signal"] }
@@ -33,7 +35,6 @@ chacha20poly1305 = { version = "0.11", features = ["zeroize", "getrandom"] }
 
 [target.'cfg(unix)'.dependencies]
 devlease.workspace = true
-linkd-fabric.workspace = true
 rustix = { version = "1", features = ["fs", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -46,6 +47,7 @@ path = "src/bin/fabricd.rs"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1", features = ["mount"] }

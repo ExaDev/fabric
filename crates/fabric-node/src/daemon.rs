@@ -22,7 +22,9 @@ use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::tree::CAS_CHUNK_BYTES;
 use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
+use linkd_fabric::LinkdUnderlayDiscovery;
 use minicbor::{Decode, Encode};
+use overwire::{LinkdUnderlays, OverwireController, UnderlayAddr, VipOwners, derive_vm_vip};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -38,8 +40,8 @@ use crate::enrolment::SignedOwnership;
 use crate::failover::ClusterVmLease;
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
-use crate::multipath::{MultipathRouter, UnderlayAddr, derive_vm_vip, discover_local_underlays};
 use crate::offload::OffloadTarget;
+use crate::peer_paths::PeerPaths;
 #[cfg(unix)]
 use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
@@ -1847,6 +1849,9 @@ pub(crate) struct TrackedDaemonVm {
     pub(crate) last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
 }
 
+/// What `overwire` calls the way of the PSK messages: the signed peer connections, which use the underlays directly and no tunnel.
+const PEER_CHANNEL: &str = "peer-tcp";
+
 type RootfsSyncSig = (u64, Option<std::time::SystemTime>, Digest32, u64);
 
 /// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
@@ -1860,7 +1865,8 @@ pub struct FabricDaemon {
     /// The generation the store took when this daemon opened it, which grows with every restart.
     cas_persisted_gen: u64,
     pub(crate) disk_store: Arc<DurableDiskStore>,
-    pub(crate) multipath: Arc<AsyncMutex<MultipathRouter>>,
+    pub(crate) paths: PeerPaths,
+    pub(crate) vip_owners: Arc<AsyncMutex<VipOwners>>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
@@ -1872,7 +1878,6 @@ pub struct FabricDaemon {
     pub(crate) last_rootfs_sync_sig: Arc<AsyncMutex<BTreeMap<String, RootfsSyncSig>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
-    pub(crate) local_underlays: Arc<std::sync::RwLock<Vec<UnderlayAddr>>>,
     pub(crate) inflight_offloads: Arc<std::sync::Mutex<BTreeMap<HostId, u32>>>,
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
@@ -2029,12 +2034,18 @@ impl FabricDaemon {
         let eff_advertise = advertise_addr
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| bound_addr.to_string());
-        let local_underlays = discover_local_underlays(
-            identity.fabric_id,
-            &identity.host_id,
-            bound_addr.port(),
-            &eff_advertise,
+        let controller =
+            OverwireController::new(identity.fabric_id, identity.host_id, PEER_CHANNEL);
+        let underlays = LinkdUnderlays::new(
+            Arc::new(LinkdUnderlayDiscovery::new()),
+            identity.host_id,
+            identity.node_name.clone(),
         );
+        let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays));
+        // The first peers are to hear of the direct links, which the monitor would find only later.
+        if let Err(error) = monitor.refresh().await {
+            eprintln!("fabricd: cannot read the underlays of this host: {error}");
+        }
         let ssh_proxy = SshSessionProxy::new(identity.host_id);
 
         let warm_pool_size = std::env::var("FABRIC_WARM_POOL_SIZE")
@@ -2050,7 +2061,8 @@ impl FabricDaemon {
             cas,
             cas_persisted_gen,
             disk_store,
-            multipath: Arc::new(AsyncMutex::new(MultipathRouter::default())),
+            paths,
+            vip_owners: Arc::default(),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_tier,
@@ -2062,7 +2074,6 @@ impl FabricDaemon {
             last_rootfs_sync_sig: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
-            local_underlays: Arc::new(std::sync::RwLock::new(local_underlays)),
             inflight_offloads: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2343,21 +2354,7 @@ impl FabricDaemon {
             }
         });
 
-        let underlay_daemon = daemon.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = underlay_daemon.shutdown_notify.notified() => return,
-                () = tokio::time::sleep(Duration::from_secs(10)) => {}
-            }
-            loop {
-                underlay_daemon.refresh_local_underlays().await;
-                underlay_daemon.probe_stale_direct_underlays_once().await;
-                tokio::select! {
-                    () = underlay_daemon.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_secs(30)) => {}
-                }
-            }
-        });
+        tokio::spawn(crate::peer_paths::run_monitor(daemon.clone(), monitor));
 
         let elastic_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -2383,7 +2380,7 @@ impl FabricDaemon {
         let Some(label) = crate::net::extract_fabric_node_label(name) else {
             return Vec::new();
         };
-        if let Some(vip_rec) = self.multipath.lock().await.get_vip(label).cloned() {
+        if let Some(vip_rec) = self.vip_owners.lock().await.get(label).cloned() {
             if let Ok(v4) = vip_rec.nat46_v4.parse::<std::net::Ipv4Addr>() {
                 return vec![v4.octets()];
             }
@@ -2514,12 +2511,11 @@ impl FabricDaemon {
             cpu_cores: Some(self.host_caps.cpu_cores),
             mem_total_bytes: Some(self.host_caps.mem_total_bytes),
             default_rootfs: self.host_caps.default_rootfs.clone(),
-            underlays: Some(
-                self.local_underlays
-                    .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default(),
-            ),
+            underlays: Some(self.paths.advertised(
+                &self.identity,
+                self.listen_addr.port(),
+                &self.advertise_addr,
+            )),
             mem_free_bytes: Some(crate::workspace::probe_mem_free_bytes()),
             psi_mem_some_avg10_bp: Some(crate::workspace::probe_psi_some_avg10_bp(
                 "/proc/pressure/memory",
@@ -2555,20 +2551,14 @@ impl FabricDaemon {
             .values()
             .map(|p| p.meta.clone())
             .collect();
-        let active_underlays = {
-            let mp = self.multipath.lock().await;
-            let mut list = Vec::new();
-            for p in &peers {
-                let u = p.underlays.clone().unwrap_or_default();
-                if let Some((tier, rtt_us, addr)) = mp.active_summary(&u, &p.listen_addr) {
-                    let rtt_str = rtt_us
-                        .map(|r| format!("{r}us"))
-                        .unwrap_or_else(|| "probe".into());
-                    list.push(format!("{}:{}@{}({rtt_str})", p.node_name, tier.as_str(), addr));
-                }
-            }
-            list
-        };
+        let active_underlays = peers
+            .iter()
+            .filter_map(|peer| {
+                let (tier, rtt, addr) = self.paths.active(peer)?;
+                let rtt = rtt.map_or("probe".into(), |rtt| format!("{}us", rtt.as_micros()));
+                Some(format!("{}:{}@{addr}({rtt})", peer.node_name, tier.as_str()))
+            })
+            .collect();
         let ssh_proxy_addr = self.ssh_proxy_addr.lock().await.map(|a| a.to_string());
         Ok(DaemonStatusReport {
             node_name: self.identity.node_name.clone(),
@@ -2617,12 +2607,13 @@ impl FabricDaemon {
         auth.remove(&host_id);
         write_authorized_peers_file(&self.config.state_dir, &auth)?;
         drop(auth);
-        let removed_name = self
-            .peers
-            .lock()
-            .await
-            .remove(&host_id)
-            .map(|p| p.meta.node_name);
+        let removed_name = {
+            let mut peers = self.peers.lock().await;
+            let removed = peers.remove(&host_id);
+            self.paths.set_peers(peers.values());
+            removed.map(|p| p.meta.node_name)
+        };
+        self.paths.forget(host_id);
         if let Some(name) = removed_name {
             self.remote_vms
                 .lock()
@@ -2685,6 +2676,15 @@ impl FabricDaemon {
         let resp = self
             .call_peer_addr(addr, PeerFrameOp::PeerHello, hello_bytes)
             .await?;
+        self.take_hello_ack(&resp, addr).await
+    }
+
+    /// Takes the metadata in the answer to a `PeerHello` that was sent to `addr`, provided that the enrolled host it describes signed it.
+    pub(crate) async fn take_hello_ack(
+        &self,
+        resp: &PeerFrameEnvelope,
+        addr: &str,
+    ) -> FabricResult<PeerMeta> {
         let peer_meta: PeerMeta = minicbor::decode(&resp.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode hello ack: {e}")))?;
         if peer_meta.host_id != resp.sender_host_id || peer_meta.hw_pubkey != resp.sender_pubkey {
@@ -2696,14 +2696,18 @@ impl FabricDaemon {
                 hex_encode(&peer_meta.host_id.0[..8])
             )));
         }
-        self.peers.lock().await.insert(
-            peer_meta.host_id,
-            PeerEntry {
-                meta: peer_meta.clone(),
-                connect_addr: addr.to_string(),
-            },
-        );
+        self.add_peer(PeerEntry {
+            meta: peer_meta.clone(),
+            connect_addr: addr.to_string(),
+        })
+        .await;
         Ok(peer_meta)
+    }
+
+    async fn add_peer(&self, peer: PeerEntry) {
+        let mut peers = self.peers.lock().await;
+        peers.insert(peer.meta.host_id, peer);
+        self.paths.set_peers(peers.values());
     }
 
     /// Store the chunks of `data` and return them with the encoded manifest that lists them.
@@ -3087,13 +3091,11 @@ impl FabricDaemon {
                     )));
                 }
                 let connect_addr = remote.listen_addr.clone();
-                self.peers.lock().await.insert(
-                    remote.host_id,
-                    PeerEntry {
-                        meta: remote,
-                        connect_addr,
-                    },
-                );
+                self.add_peer(PeerEntry {
+                    meta: remote,
+                    connect_addr,
+                })
+                .await;
                 let ack = minicbor::to_vec(self.local_meta())
                     .map_err(|e| FabricError::InvalidState(format!("encode PeerHelloAck: {e}")))?;
                 Ok((PeerFrameOp::PeerHelloAck, ack))
@@ -5963,8 +5965,8 @@ impl FabricDaemon {
                                 );
                                 let (vip6, nat46) =
                                     derive_vm_vip(self.identity.fabric_id, &vip_name);
-                                self.multipath.lock().await.apply_vip_moved(
-                                    crate::multipath::VipMovedRecord {
+                                self.vip_owners.lock().await.apply_vip_moved(
+                                    overwire::VipMovedRecord {
                                     vm_name: vip_name,
                                     wg_vip: vip6.to_string(),
                                     nat46_v4: nat46.to_string(),

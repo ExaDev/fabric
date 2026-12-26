@@ -7,12 +7,11 @@ use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::HaMode;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
+use overwire::{DIRECT_LINK_RTT, UnderlayTier};
 use serde::{Deserialize, Serialize};
 
-use crate::multipath::UnderlayTier;
-
 /// Strict admission threshold for direct-link 1-to-1 `shadow_live` replication (`< 2 ms`).
-pub const MAX_SHADOW_RTT_US: u64 = 2_000;
+pub const MAX_SHADOW_RTT_US: u64 = DIRECT_LINK_RTT.as_micros() as u64;
 
 /// Maximum lease timeout for witness-fenced `shadow_live` failover (`< 1 s`).
 pub const MAX_SHADOW_LEASE_MS: u64 = 900;

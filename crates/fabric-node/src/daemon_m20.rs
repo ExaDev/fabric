@@ -23,6 +23,7 @@ use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
 use minicbor::{Decode, Encode};
+use overwire::{VipMovedRecord, derive_vm_vip};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -38,11 +39,10 @@ use crate::daemon::{
 };
 use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::failover::ClusterVmLease;
-use crate::multipath::{UnderlayTier, VipMovedRecord, derive_vm_vip};
 use crate::daemon_swap::SwapHandover;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
-    MAX_SHADOW_RTT_US, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use crate::ssh_proxy::VmTcpProxyReq;
@@ -718,7 +718,7 @@ impl FabricDaemon {
                 owner_node: self.identity.node_name.clone(),
                 epoch: next_ep,
             };
-            self.multipath.lock().await.apply_vip_moved(vip_rec.clone());
+            self.vip_owners.lock().await.apply_vip_moved(vip_rec.clone());
             self.ssh_proxy
                 .register_vm_endpoint(vm_name, vip6, self.identity.host_id);
             (next_ep, lease, vip_rec)
@@ -1362,7 +1362,7 @@ impl FabricDaemon {
             },
         );
         let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
-        self.multipath.lock().await.apply_vip_moved(VipMovedRecord {
+        self.vip_owners.lock().await.apply_vip_moved(VipMovedRecord {
             vm_name: vm_name.clone(),
             wg_vip: vip6.to_string(),
             nat46_v4: nat46.to_string(),
@@ -1851,6 +1851,9 @@ impl FabricDaemon {
             .vm_name
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.clone());
+        // An existing shadow stays armed when there is no link for its successor.
+        let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
+        let links = self.shadow_links(&shadow_peer).await?;
         if self.is_vm_migrating(&canonical_name) {
             return Err(FabricError::InvalidState(format!(
                 "vm '{canonical_name}' is migrating; deferring shadow_live"
@@ -1859,38 +1862,14 @@ impl FabricDaemon {
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
             .await;
         self.ensure_no_swap(&src_vm_id_hex).await?;
-        let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
-        let (shadow_tier, _shadow_addr, shadow_rtt_us) = self
-            .probe_best_direct_rtt_us(&shadow_peer)
-            .await
-            .ok_or_else(|| {
-                FabricError::Transport(format!("shadow peer '{shadow_peer_name}' unreachable"))
-            })?;
-
-        let all_peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-        let mut lan_witnesses = Vec::new();
-        let mut max_witness_rtt_us = shadow_rtt_us;
-        for p in &all_peers {
-            if p.meta.host_id == shadow_peer.meta.host_id {
-                continue;
-            }
-            if let Some((tier, _addr, rtt)) = self.probe_best_direct_rtt_us(p).await {
-                if matches!(tier, UnderlayTier::DirectLan | UnderlayTier::DirectThunderbolt)
-                    && rtt < MAX_SHADOW_RTT_US
-                {
-                    max_witness_rtt_us = max_witness_rtt_us.max(rtt);
-                    lan_witnesses.push(p.meta.node_name.clone());
-                }
-            }
-        }
-        let lan_domains = (2 + lan_witnesses.len()) as u32;
+        let lan_domains = (2 + links.witnesses.len()) as u32;
         let policy = ShadowLivePolicy {
             confidential: false,
-            underlay_tier: shadow_tier,
-            rtt_us: shadow_rtt_us,
+            underlay_tier: links.shadow.tier,
+            rtt_us: links.shadow.rtt_us,
             bmc_pdu_fence,
             lan_witness_domains: lan_domains,
-            max_witness_rtt_us,
+            max_witness_rtt_us: links.max_rtt_us,
             t_max_shadow_ms: SHADOW_T_MAX_MS.min(MAX_SHADOW_LEASE_MS),
             lan_storage_domains: lan_domains,
             writable_layer2,
@@ -1945,7 +1924,7 @@ impl FabricDaemon {
                 fencing_token: 1,
                 last_ack_boot_ms: now_ms,
                 last_primary_contact_ms: now_ms,
-                rtt_us: shadow_rtt_us,
+                rtt_us: links.shadow.rtt_us,
                 t_max_shadow_ms: policy.t_max_shadow_ms,
                 witness_quorum_ok: true,
                 lan_storage_domains: lan_domains,
@@ -1955,7 +1934,7 @@ impl FabricDaemon {
                 degraded_reason: None,
                 promoted: false,
                 rto_ms: None,
-                witness_nodes: lan_witnesses.clone(),
+                witness_nodes: links.witnesses.clone(),
                 pending_epoch: 0,
                 pending_ram_pages: Vec::new(),
                 pending_disk_blocks: Vec::new(),
@@ -1972,7 +1951,7 @@ impl FabricDaemon {
         let hb_daemon = self.clone();
         let hb_name = canonical_name.clone();
         let hb_mig_id = mig_id.clone();
-        let hb_witnesses = lan_witnesses.clone();
+        let hb_witnesses = links.witnesses.clone();
         let hb_stop = Arc::clone(&stop_notify);
         let hb_cancelled = Arc::clone(&cancelled);
         let hb_shadow = shadow_peer.clone();
@@ -2039,7 +2018,7 @@ impl FabricDaemon {
                 1,
                 1,
                 &shadow_peer,
-                &lan_witnesses,
+                &links.witnesses,
                 disk_path_opt.as_deref(),
                 &mut prev_ram_hashes,
                 &mut prev_disk_hashes,
@@ -2047,7 +2026,7 @@ impl FabricDaemon {
                 writable_layer2,
                 lan_domains,
                 policy.t_max_shadow_ms,
-                shadow_rtt_us,
+                links.shadow.rtt_us,
             )
             .await
         {
@@ -2104,7 +2083,7 @@ impl FabricDaemon {
                                 epoch,
                                 fence,
                                 &shadow_peer,
-                                &lan_witnesses,
+                                &links.witnesses,
                                 disk_path_opt.as_deref(),
                                 &mut prev_ram_hashes,
                                 &mut prev_disk_hashes,
@@ -2112,7 +2091,7 @@ impl FabricDaemon {
                                 writable_layer2,
                                 lan_domains,
                                 policy.t_max_shadow_ms,
-                                shadow_rtt_us,
+                                links.shadow.rtt_us,
                             )
                             .await
                         {
@@ -2131,7 +2110,7 @@ impl FabricDaemon {
                             eprintln!("fabricd: shadow epoch {epoch} for '{loop_name}' failed: {e}");
                             // Request witness ACK before stepping down (no unilateral degradation).
                             let mut witness_ack = bmc_pdu_fence;
-                            for wn in &lan_witnesses {
+                            for wn in &links.witnesses {
                                 if let Ok(p) = loop_daemon.resolve_target_peer(wn).await {
                                     let req = WitnessVoteReq::RequestDegrade {
                                         vm_name: loop_name.clone(),
@@ -2485,10 +2464,10 @@ impl FabricDaemon {
         }
         let target_peer = {
             let vip_owner = self
-                .multipath
+                .vip_owners
                 .lock()
                 .await
-                .get_vip(vm_name_or_id)
+                .get(vm_name_or_id)
                 .map(|v| v.owner_host_id);
             if let Some(hid) = vip_owner {
                 self.peers.lock().await.get(&hid).cloned()
@@ -2510,17 +2489,11 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
         let mut last_err = FabricError::NotFound(format!("resumable vm '{vm_name_or_id}' unreachable"));
         for peer in peers_to_try {
-            let underlays = peer.meta.underlays.clone().unwrap_or_default();
-            let cands = self
-                .multipath
-                .lock()
-                .await
-                .rank_candidates(&underlays, &peer.connect_addr);
-            for (_tier, addr) in cands {
+            for addr in self.paths.candidates(&peer) {
                 let Ok(Ok(mut s)) =
                     tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(&addr)).await
                 else {
-                    self.multipath.lock().await.record_failure(&addr);
+                    self.paths.record_failure(peer.meta.host_id, &addr);
                     continue;
                 };
                 let _ = s.set_nodelay(true);

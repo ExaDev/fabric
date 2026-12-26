@@ -506,7 +506,7 @@ dependencies = [
  "fabric-schema",
  "fabric-traits",
  "fabric-vmm",
- "linkd-fabric 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
+ "linkd-fabric",
  "minicbor",
  "overwire",
  "remexec",
@@ -983,8 +983,9 @@ dependencies = [
  "fabric-schema",
  "fabric-traits",
  "fabric-vmm",
- "linkd-fabric 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
+ "linkd-fabric",
  "minicbor",
+ "overwire",
  "rustix",
  "serde",
  "serde_json",
@@ -1396,26 +1397,11 @@ version = "0.1.0"
 source = "git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7#70ee0c93afaed90979f542fceb8ba5d18aa2bdf7"
 
 [[package]]
-name = "link-core"
-version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73#86f4215a87248f70dcca0cf25cbb2d4c878aea73"
-
-[[package]]
 name = "link-linux"
 version = "0.1.0"
 source = "git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7#70ee0c93afaed90979f542fceb8ba5d18aa2bdf7"
 dependencies = [
- "link-core 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "link-linux"
-version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73#86f4215a87248f70dcca0cf25cbb2d4c878aea73"
-dependencies = [
- "link-core 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73)",
+ "link-core",
  "serde",
  "serde_json",
 ]
@@ -1425,17 +1411,7 @@ name = "link-macos"
 version = "0.1.0"
 source = "git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7#70ee0c93afaed90979f542fceb8ba5d18aa2bdf7"
 dependencies = [
- "link-core 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "link-macos"
-version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73#86f4215a87248f70dcca0cf25cbb2d4c878aea73"
-dependencies = [
- "link-core 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73)",
+ "link-core",
  "serde",
  "serde_json",
 ]
@@ -1448,23 +1424,9 @@ dependencies = [
  "async-trait",
  "fabric-schema",
  "fabric-traits",
- "link-core 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
- "link-linux 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
- "link-macos 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
- "tokio",
-]
-
-[[package]]
-name = "linkd-fabric"
-version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73#86f4215a87248f70dcca0cf25cbb2d4c878aea73"
-dependencies = [
- "async-trait",
- "fabric-schema",
- "fabric-traits",
- "link-core 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73)",
- "link-linux 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73)",
- "link-macos 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73)",
+ "link-core",
+ "link-linux",
+ "link-macos",
  "tokio",
 ]
 
@@ -1677,7 +1639,7 @@ dependencies = [
 [[package]]
 name = "overwire"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/overwire.git?rev=25cedb2d208e0e6892e0fe2d525694d9c1c0d795#25cedb2d208e0e6892e0fe2d525694d9c1c0d795"
+source = "git+https://github.com/ExaDev/overwire.git?rev=f0bd15a36405bdfe9913b38f02878c45001a6c2e#f0bd15a36405bdfe9913b38f02878c45001a6c2e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1688,7 +1650,7 @@ dependencies = [
  "ed25519-dalek",
  "fabric-schema",
  "fabric-traits",
- "linkd-fabric 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=86f4215a87248f70dcca0cf25cbb2d4c878aea73)",
+ "linkd-fabric",
  "minicbor",
  "overwire-common",
  "rustix",
@@ -1700,7 +1662,7 @@ dependencies = [
 [[package]]
 name = "overwire-common"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/overwire.git?rev=25cedb2d208e0e6892e0fe2d525694d9c1c0d795#25cedb2d208e0e6892e0fe2d525694d9c1c0d795"
+source = "git+https://github.com/ExaDev/overwire.git?rev=f0bd15a36405bdfe9913b38f02878c45001a6c2e#f0bd15a36405bdfe9913b38f02878c45001a6c2e"
 
 [[package]]
 name = "p256"

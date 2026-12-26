@@ -2,7 +2,6 @@
 //! Milestone M16 conformance gate:
 //! - Batched & deduplicated CAS chunk replication (`CasHasChunks` + `CasPutChunkBatch`)
 //! - GF(256) Reed-Solomon `(k=2, m=2)` durable VM disk erasure coding & 2-shard-loss recovery
-//! - Multi-path underlay tier preference (`direct-thunderbolt` -> `direct-lan` -> `wan`) & failover
 //! - Layer 6 `fabric-proxy` `STREAM_RESUME` + macOS DHCP lease lookup
 //! - `ClusterVmLease` `standby_shadow`, `T_max` automatic failover, & anti-split-brain guard
 
@@ -15,12 +14,10 @@ use fabric_node::failover::{
     ClusterVmLease, elect_standby_shadow, remote_lease_blocks_local_boot,
     should_take_over_expired_lease,
 };
-use fabric_node::multipath::{
-    MultipathRouter, UnderlayAddr, UnderlayTier, VipMovedRecord, classify_ipv4_tier, derive_vm_vip,
-};
 use fabric_node::ssh_proxy::{SshSessionProxy, parse_macos_dhcpd_lease_ip};
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::lease::Digest32;
+use overwire::{VipMovedRecord, VipOwners, derive_vm_vip};
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -122,7 +119,7 @@ async fn gate_m16_batched_dedup_cas_and_rs_2_2_disk_recovery() {
 }
 
 #[test]
-fn gate_m16_multipath_vip_proxy_and_failover_invariants() {
+fn gate_m16_vip_proxy_and_failover_invariants() {
     // 1. Direct RS(2, 2) matrix recovery across all C(4,2) = 6 erasure pairs.
     let sample = b"fabric-durable-zero-spof-block-data-0123456789".repeat(64);
     let shards = rs_encode_block(&sample, 2, 2).unwrap();
@@ -136,27 +133,10 @@ fn gate_m16_multipath_vip_proxy_and_failover_invariants() {
     let store = DurableDiskStore::open(tmp.path()).unwrap();
     assert!(store.get_root("missing").unwrap().is_none());
 
-    // 2. Multi-path underlay ranking + cooldown failover + VIP-Moved monotonicity.
-    assert_eq!(classify_ipv4_tier("10.77.1.2".parse().unwrap(), "tb0"), UnderlayTier::DirectThunderbolt);
-    assert_eq!(classify_ipv4_tier("10.0.1.5".parse().unwrap(), "eth0"), UnderlayTier::DirectLan);
-    assert_eq!(classify_ipv4_tier("100.80.1.2".parse().unwrap(), "ts0"), UnderlayTier::Wan);
-    let mut mp = MultipathRouter::default();
-    let underlays = vec![
-        UnderlayAddr { tier: UnderlayTier::Wan, addr: "100.80.1.2:19471".into(), iface: "ts0".into(), ula_v6: "fd00::3".into() },
-        UnderlayAddr { tier: UnderlayTier::DirectLan, addr: "10.0.1.5:19471".into(), iface: "eth0".into(), ula_v6: "fd00::2".into() },
-        UnderlayAddr { tier: UnderlayTier::DirectThunderbolt, addr: "10.77.1.2:19471".into(), iface: "tb0".into(), ula_v6: "fd00::1".into() },
-    ];
-    let ranked = mp.rank_candidates(&underlays, "100.80.1.2:19471");
-    assert_eq!(ranked[0].0, UnderlayTier::DirectThunderbolt);
-    mp.record_failure("10.77.1.2:19471");
-    assert_eq!(mp.rank_candidates(&underlays, "100.80.1.2:19471")[0].0, UnderlayTier::DirectLan);
-    mp.record_success("10.0.1.5:19471", 2_000);
-    mp.record_failure("10.77.1.2:19471");
-    assert_eq!(mp.rank_candidates(&underlays, "100.80.1.2:19471")[0].0, UnderlayTier::DirectLan);
-    assert_eq!(mp.rank_candidates(&underlays, "100.80.1.2:19471")[2].0, UnderlayTier::DirectThunderbolt);
-
+    // 2. VIP-Moved monotonicity.
+    let mut owners = VipOwners::default();
     let (vip, nat46) = derive_vm_vip(FabricId([0xfa, 0xb0, 1, 2, 3]), "default");
-    assert!(mp.apply_vip_moved(VipMovedRecord {
+    assert!(owners.apply_vip_moved(VipMovedRecord {
         vm_name: "default".into(),
         wg_vip: vip.to_string(),
         nat46_v4: nat46.to_string(),
@@ -164,7 +144,7 @@ fn gate_m16_multipath_vip_proxy_and_failover_invariants() {
         owner_node: "node-a".into(),
         epoch: 2,
     }));
-    assert!(!mp.apply_vip_moved(VipMovedRecord {
+    assert!(!owners.apply_vip_moved(VipMovedRecord {
         vm_name: "default".into(),
         wg_vip: vip.to_string(),
         nat46_v4: nat46.to_string(),

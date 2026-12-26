@@ -15,6 +15,7 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
+use overwire::{VipMovedRecord, derive_vm_vip};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -34,7 +35,6 @@ use crate::failover::{
     ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, elect_standby_shadow,
     remote_lease_blocks_local_boot, should_take_over_expired_lease,
 };
-use crate::multipath::{VipMovedRecord, derive_vm_vip};
 use crate::ssh_proxy::{VmTcpProxyReq, derive_vm_mac};
 #[cfg(target_os = "macos")]
 use crate::ssh_proxy::{format_mac, parse_macos_dhcpd_lease_ip};
@@ -73,46 +73,6 @@ pub(crate) struct ClusterLeaseSyncPayload {
 }
 
 impl FabricDaemon {
-    /// Call a peer using `MultipathRouter` ordering (`direct-thunderbolt` -> `direct-lan` -> `wan`)
-    /// with automatic RTT measurement and instant failover onto the next healthy path.
-    pub(crate) async fn call_peer_entry(
-        &self,
-        peer: &PeerEntry,
-        op: PeerFrameOp,
-        payload: Vec<u8>,
-    ) -> FabricResult<PeerFrameEnvelope> {
-        let underlays = peer.meta.underlays.clone().unwrap_or_default();
-        let candidates = {
-            let mp = self.multipath.lock().await;
-            mp.rank_candidates(&underlays, &peer.connect_addr)
-        };
-        let mut last_err = FabricError::Transport(format!(
-            "no reachable underlay for peer {}",
-            peer.meta.node_name
-        ));
-        for (_tier, addr) in candidates {
-            let t0 = BootTime::now();
-            match self
-                .call_peer_addr_raw(&addr, op, payload.clone(), Some(peer.meta.host_id))
-                .await
-            {
-                Ok(reply) => {
-                    let rtt_us = BootTime::now().saturating_sub_ms(t0).saturating_mul(1000);
-                    self.multipath.lock().await.record_success(&addr, rtt_us);
-                    return Ok(reply);
-                }
-                Err(FabricError::Denied(msg)) => {
-                    return Err(FabricError::Denied(msg));
-                }
-                Err(e) => {
-                    self.multipath.lock().await.record_failure(&addr);
-                    last_err = e;
-                }
-            }
-        }
-        Err(last_err)
-    }
-
     /// Replicate a set of unique CAS chunks (plus manifest) to one peer using `CasHasChunks`
     /// deduplication and batched `CasPutChunkBatch` uploads (falling back cleanly to legacy
     /// single-chunk `CasPutChunk` if the peer does not support batch ops).
@@ -692,9 +652,9 @@ impl FabricDaemon {
     ) -> ClusterLeaseSyncPayload {
         let now_ms = BootTime::now().as_millis();
         {
-            let mut mp = self.multipath.lock().await;
+            let mut owners = self.vip_owners.lock().await;
             for v in incoming.vips {
-                mp.apply_vip_moved(v);
+                owners.apply_vip_moved(v);
             }
         }
         {
@@ -725,7 +685,7 @@ impl FabricDaemon {
             .values()
             .map(|(l, _)| l.clone())
             .collect();
-        let out_vips = self.multipath.lock().await.all_vips();
+        let out_vips = self.vip_owners.lock().await.iter().cloned().collect();
         ClusterLeaseSyncPayload {
             leases: out_leases,
             vips: out_vips,
@@ -844,8 +804,8 @@ impl FabricDaemon {
             let _ = token;
             self.ssh_proxy
                 .register_vm_endpoint(&vm_name, vip, self.identity.host_id);
-            let mut mp = self.multipath.lock().await;
-            mp.apply_vip_moved(VipMovedRecord {
+            let mut owners = self.vip_owners.lock().await;
+            owners.apply_vip_moved(VipMovedRecord {
                 vm_name,
                 wg_vip: vip_str,
                 nat46_v4: nat46.to_string(),
@@ -900,7 +860,7 @@ impl FabricDaemon {
                 .values()
                 .map(|(l, _)| l.clone())
                 .collect(),
-            vips: self.multipath.lock().await.all_vips(),
+            vips: self.vip_owners.lock().await.iter().cloned().collect(),
         };
         let Ok(enc) = minicbor::to_vec(&payload_obj) else {
             return;
@@ -1039,7 +999,7 @@ impl FabricDaemon {
             .lock()
             .await
             .insert(expired.vm_name.clone(), (new_lease, now_ms));
-        self.multipath.lock().await.apply_vip_moved(VipMovedRecord {
+        self.vip_owners.lock().await.apply_vip_moved(VipMovedRecord {
             vm_name: expired.vm_name.clone(),
             wg_vip: vip.to_string(),
             nat46_v4: nat46.to_string(),
@@ -1234,10 +1194,10 @@ impl FabricDaemon {
             // Resolve current owner via VIP-Moved / fleet list and dial over multi-path.
             let target_peer = {
                 let vip_owner = self
-                    .multipath
+                    .vip_owners
                     .lock()
                     .await
-                    .get_vip(vm_name_or_id)
+                    .get(vm_name_or_id)
                     .map(|v| v.owner_host_id);
                 if let Some(hid) = vip_owner {
                     self.peers.lock().await.get(&hid).cloned()
@@ -1262,19 +1222,12 @@ impl FabricDaemon {
             let req_bytes = minicbor::to_vec(&req)
                 .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
             for peer in peers_to_try {
-                let underlays = peer.meta.underlays.clone().unwrap_or_default();
-                let cands = {
-                    self.multipath
-                        .lock()
-                        .await
-                        .rank_candidates(&underlays, &peer.connect_addr)
-                };
-                for (_tier, addr) in cands {
+                for addr in self.paths.candidates(&peer) {
                     let Ok(Ok(mut s)) =
                         tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
                             .await
                     else {
-                        self.multipath.lock().await.record_failure(&addr);
+                        self.paths.record_failure(peer.meta.host_id, &addr);
                         continue;
                     };
                     let _ = s.set_nodelay(true);
