@@ -51,7 +51,7 @@ pub(crate) struct ChosenPeer {
 }
 
 impl FabricDaemon {
-    async fn peer_entries(&self) -> Vec<PeerEntry> {
+    pub(crate) async fn peer_entries(&self) -> Vec<PeerEntry> {
         self.peers.lock().await.values().cloned().collect()
     }
 
@@ -73,20 +73,6 @@ impl FabricDaemon {
         let (best, command) = self.inflight_offloads.reserve(&loads, arch)?;
         let entry = peers.get(&best.host_id)?.clone();
         Some(ChosenPeer { entry, _command: command })
-    }
-
-    /// The peer with a GPU for `backend` that has the fewest commands from here, and of those the one with the most free memory.
-    pub(crate) async fn choose_with_gpu(&self, backend: &str) -> Option<ChosenPeer> {
-        let has_gpu = |peer: &PeerEntry| {
-            let gpus = peer.meta.gpus.as_deref();
-            gpus.is_some_and(|gpus| crate::daemon_m19::host_matches_gpu_backend(gpus, backend))
-        };
-        let peers = self.peer_entries().await.into_iter().filter(has_gpu);
-        let best = peers.min_by_key(|peer| {
-            let load = peer.meta.load();
-            (self.inflight_offloads.on(load.host_id), std::cmp::Reverse(load.mem_free_bytes))
-        });
-        best.map(|entry| self.choose(entry))
     }
 
     /// What a guest of this host may count on when it decides whether a command leaves it.
@@ -169,29 +155,6 @@ mod tests {
         let third = daemon.choose_best("riscv64").await;
         assert_eq!(name(third.as_ref()), Some("peer-2"));
         assert!(daemon.choose_best("s390x").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_command_for_a_gpu_goes_to_the_least_busy_peer_that_has_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let daemon = with_peers(
-            tmp.path(),
-            &[
-                |meta| meta.gpus = Some(vec!["NVIDIA".into()]),
-                |meta| {
-                    meta.gpus = Some(vec!["NVIDIA".into()]);
-                    meta.mem_free_bytes = Some(48 << 30);
-                },
-                |meta| {
-                    meta.gpus = Some(vec!["Apple".into()]);
-                    meta.mem_free_bytes = Some(60 << 30);
-                },
-            ],
-        )
-        .await;
-        let first = daemon.choose_with_gpu("cuda").await;
-        let second = daemon.choose_with_gpu("cuda").await;
-        assert_eq!([name(first.as_ref()), name(second.as_ref())], [Some("peer-2"), Some("peer-1")]);
     }
 
     /// No other peer can take a command of a guest as it is.

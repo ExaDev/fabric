@@ -1,0 +1,259 @@
+//! Moves of `core.kvm` sessions to other hosts, and the devices that this host passes through to them (Architecture Section 6.3).
+//!
+//! A move carries every part of a session, and the session ends here only once all of them have arrived:
+//!
+//! - The VMM itself carries the state of the VM and of its devices, with its snapshot and restore. It can also send a VM by itself, but the configuration that it then sends keeps the paths of this host, which the other host does not have.
+//! - Rounds of changed pages carry the memory, while the VM runs.
+//! - `fabricd` carries the changed blocks of the disk, the files of the workspace, the memory in swap, and the address.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fabric_schema::identity::HostId;
+use fabric_traits::{FabricError, FabricResult};
+use fabric_vmm::node_bound::{KvmNodeBoundHandler, SessionMover};
+use tokio::sync::mpsc;
+
+use crate::daemon::{FabricDaemon, hex_encode};
+
+/// How long a guest has to let go of a device.
+const UNPLUG_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The size of the disk image at `path`, or 0 when there is none, as for a VM whose root is not a file of this host.
+pub(crate) fn size_of_disk(path: &Path) -> FabricResult<u64> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(FabricError::Transport(format!("size of the disk {}: {e}", path.display()))),
+    }
+}
+
+#[async_trait]
+impl SessionMover for FabricDaemon {
+    async fn move_session(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()> {
+        let vm_id = self.slots.kvm_vm(session_id).await?;
+        self.vm_migrate_local_live(&hex_encode(&vm_id), &hex_encode(&target_host.0)).await?;
+        Ok(())
+    }
+}
+
+impl FabricDaemon {
+    /// Passes devices of this host through to its `core.kvm` sessions, and moves the sessions that hold none.
+    ///
+    /// Its requests to yield a device fail, because no guest takes them.
+    pub fn node_bound(&self) -> KvmNodeBoundHandler {
+        let (yields, _) = mpsc::unbounded_channel();
+        KvmNodeBoundHandler::new(Arc::clone(self.slots.kvm()), Arc::new(self.clone()), yields, UNPLUG_TIMEOUT)
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use fabric_schema::clock::BootTime;
+    use fabric_schema::lease::Digest32;
+    use fabric_traits::NodeBoundHandler;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use super::*;
+    use crate::daemon::tests::{enrolled_pair, track_fake_vm};
+    use crate::daemon::{PeerFrameOp, RemoteVmMigrateReq, sign_peer_frame};
+    use crate::daemon_m20::{LiveMigCutoverReq, LiveMigStaging};
+    use crate::daemon_m21::{CoreVmmMigCutoverReq, CoreVmmMigStaging};
+    use crate::vm_slots::{SlotContent, SlotKind};
+    use crate::workspace::{WorkspaceBundleManifest, WorkspaceFileEntry};
+
+    const GPU: &str = "0000:41:00.0";
+
+    /// The path of the API socket has to fit in a socket address, which the default directory of macOS leaves no room for.
+    pub(crate) fn short_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+
+    /// The slot of a VM of `daemon` that no VMM runs.
+    async fn slot(daemon: &FabricDaemon) -> [u8; 16] {
+        let content = SlotContent::Received { vm_name: "app".into() };
+        daemon.slots.claim(SlotKind::CloudHypervisor, &content, 1, 1 << 30).await.unwrap()
+    }
+
+    /// The VM `app` of `daemon` and its session. Its VMM plugs in every device, and has let go of it when asked.
+    pub(crate) async fn app(daemon: &FabricDaemon) -> (String, [u8; 16]) {
+        let vm = slot(daemon).await;
+        let dir = daemon.slots.cloud_hypervisor().slot_dir(vm).await.unwrap();
+        let api = UnixListener::bind(dir.join("ch-api.sock")).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = api.accept().await.unwrap();
+                let mut request = Vec::new();
+                let is_whole = |request: &[u8]| {
+                    // A question has no body.
+                    let end: &[u8] = if request.starts_with(b"GET ") { b"\r\n\r\n" } else { b"}" };
+                    request.ends_with(end)
+                };
+                while !is_whole(&request) {
+                    stream.read_buf(&mut request).await.unwrap();
+                }
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                stream.write_all(answer).await.unwrap();
+            }
+        });
+        let id = track_fake_vm(daemon, vm, Some("app"), dir.join("vsock.sock")).await;
+        (id, daemon.slots.kvm_session(vm).await.unwrap())
+    }
+
+    async fn is_here(daemon: &FabricDaemon, vm: &str, session: [u8; 16]) -> bool {
+        daemon.vms.lock().await.contains_key(vm) && daemon.slots.kvm_vm(session).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_vm_that_holds_a_device_does_not_move() {
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (vm, session) = app(a).await;
+        let devices = a.node_bound();
+        devices.vfio_hotplug(session, GPU, true).await.unwrap();
+
+        let asked_by_peer = RemoteVmMigrateReq { vm_id_hex: vm.clone(), target_peer: "b".into() };
+        let asked_by_peer = minicbor::to_vec(asked_by_peer).unwrap();
+        let frame = sign_peer_frame(b.identity(), 1, PeerFrameOp::VmMigrateRemote, asked_by_peer);
+        for refused in [
+            a.vm_migrate(&vm, "b").await.map(drop),
+            a.handle_peer_envelope(frame).await.map(drop),
+            devices.evacuate_to_host(session, b.identity().host_id).await,
+        ] {
+            let names_device = matches!(&refused, Err(FabricError::HeldNodeBound(why)) if why.contains(GPU));
+            assert!(names_device, "{refused:?}");
+        }
+        assert!(is_here(a, &vm, session).await);
+        // Another handler of the same host knows of it too.
+        assert!(a.node_bound().block_dormant_if_held(session).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_move_stays() {
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (vm, session) = app(a).await;
+
+        // The VMM of this VM answers nothing that a live move needs, and the mover is only asked to move it live.
+        let failed = a.node_bound().evacuate_to_host(session, b.identity().host_id).await;
+        assert!(matches!(failed, Err(FabricError::Unsupported(_))), "{failed:?}");
+        let nobody = a.node_bound().evacuate_to_host(session, HostId([9; 32])).await;
+        assert!(matches!(nobody, Err(FabricError::NotFound(_))), "{nobody:?}");
+        assert!(is_here(a, &vm, session).await);
+    }
+
+    #[tokio::test]
+    async fn no_guest_takes_a_request_to_yield_a_device() {
+        let tmp = short_dir();
+        let [a, _] = &enrolled_pair(tmp.path()).await;
+        let sent = a.node_bound().emit_resource_yield("gpu/0", "idle").await;
+        assert!(matches!(sent, Err(FabricError::InvalidState(_))), "{sent:?}");
+    }
+
+    /// A workspace with one file, of which no host has the bytes.
+    fn lost_workspace() -> WorkspaceBundleManifest {
+        let file = WorkspaceFileEntry {
+            rel_path: "file".into(),
+            mode: 0o644,
+            digest: Digest32([0xab; 32]),
+            size_bytes: 4,
+            owner: None,
+        };
+        WorkspaceBundleManifest::new(None, None, Some(Vec::new()), vec![file])
+    }
+
+    #[tokio::test]
+    async fn a_vm_whose_workspace_does_not_arrive_does_not_start_here() {
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let vm = slot(b).await;
+        let dir = b.slots.cloud_hypervisor().slot_dir(vm).await.unwrap();
+        let staging = LiveMigStaging {
+            dst_vm_id: vm,
+            dst_vm_id_hex: hex_encode(&vm),
+            vm_name: "app".into(),
+            vcpus: 1,
+            memory_bytes: 4096,
+            disk_size: 0,
+            workspace_id: None,
+            persistent: false,
+            enable_gpu: false,
+            snap_dir: dir.join("snapshot"),
+            disk_path: None,
+            workspace_dir: dir.join("workspace"),
+            virtiofs_socks: Vec::new(),
+            net_taps: Vec::new(),
+            vsock_socket: dir.join("vsock.sock"),
+            fleet_socket: dir.join("fleet.sock"),
+            fleet_listener: None,
+            serial_log: dir.join("serial.log"),
+        };
+        b.live_mig_staging.lock().await.insert("move".into(), staging);
+        let cutover = LiveMigCutoverReq {
+            mig_id: "move".into(),
+            final_ram_pages: Vec::new(),
+            dirty_disk_blocks: Vec::new(),
+            config_json: b"{}".to_vec(),
+            state_json: b"{}".to_vec(),
+            workspace_manifest: Some(lost_workspace()),
+            checkpoint_digest: Digest32([0; 32]),
+        };
+        let cutover = minicbor::to_vec(cutover).unwrap();
+        let frame = sign_peer_frame(a.identity(), 1, PeerFrameOp::LiveMigCutover, cutover);
+        let refused = b.handle_peer_envelope(frame).await.map(drop).unwrap_err();
+        assert!(refused.to_string().contains(&"ab".repeat(32)), "{refused}");
+        assert!(b.vms.lock().await.is_empty());
+        // The slot has gone with it.
+        assert!(matches!(b.slots.release(vm).await, Err(FabricError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn a_core_vmm_whose_workspace_does_not_arrive_stays_with_its_source() {
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let dir = tmp.path().join("slot");
+        let staging = CoreVmmMigStaging {
+            dst_vm_id: [5; 16],
+            dst_vm_id_hex: hex_encode(&[5; 16]),
+            vm_name: "app".into(),
+            vcpus: 1,
+            memory_bytes: 4096,
+            disk_size: 0,
+            workspace_id: None,
+            persistent: false,
+            unmodified: false,
+            enable_gpu: false,
+            cmdline: String::new(),
+            snap_dir: dir.join("snapshot"),
+            api_socket: dir.join("api.sock"),
+            disk_path: None,
+            workspace_dir: dir.join("workspace"),
+            vsock_socket: dir.join("vsock.sock"),
+            net_socket: dir.join("net.sock"),
+            fleet_socket: None,
+            fleet_listener: None,
+            serial_log: dir.join("serial.log"),
+            created_at_boot_ms: BootTime::now().as_millis(),
+            for_shadow: false,
+        };
+        b.core_vmm_mig_staging.lock().await.insert("move".into(), staging);
+        let cutover = CoreVmmMigCutoverReq {
+            mig_id: "move".into(),
+            final_ram_pages: Vec::new(),
+            dirty_disk_blocks: Vec::new(),
+            state_cbor: Vec::new(),
+            workspace_manifest: Some(lost_workspace()),
+            checkpoint_digest: Digest32([0; 32]),
+        };
+        let cutover = minicbor::to_vec(cutover).unwrap();
+        let frame = sign_peer_frame(a.identity(), 1, PeerFrameOp::CoreVmmMigCutover, cutover);
+        let refused = b.handle_peer_envelope(frame).await.map(drop).unwrap_err();
+        assert!(refused.to_string().contains(&"ab".repeat(32)), "{refused}");
+        assert!(b.vms.lock().await.is_empty());
+        // It is still there for the task that removes what is left of a move.
+        assert!(b.core_vmm_mig_staging.lock().await.contains_key("move"));
+    }
+}

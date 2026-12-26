@@ -40,7 +40,9 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::durable_disk::DurableDiskStore;
 use crate::enrolment::SignedOwnership;
 use crate::failover::ClusterVmLease;
+use crate::gpu_session::{GpuCommand, GpuDevices};
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
+use crate::vm_slots::{SlotContent, SlotKind, VmSlots};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
 use crate::offload::OffloadTarget;
 use crate::peer_paths::PeerPaths;
@@ -66,12 +68,11 @@ use fabric_schema::guest_rpc::{
 };
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
-use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
-use fabric_vmm::LocalSandboxVmmDriver;
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::core_vmm::driver::CoreVmmDriver;
 use fabric_vmm::guest_owner::OwnerStore;
+use fabric_vmm::node_bound::MoveHold;
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -1153,11 +1154,11 @@ pub(crate) enum PeerFrameOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct RemoteVmMigrateReq {
+pub(crate) struct RemoteVmMigrateReq {
     #[n(0)]
-    vm_id_hex: String,
+    pub(crate) vm_id_hex: String,
     #[n(1)]
-    target_peer: String,
+    pub(crate) target_peer: String,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -1870,9 +1871,8 @@ pub struct FabricDaemon {
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
-    pub(crate) ch_driver: Arc<CloudHypervisorDriver>,
+    pub(crate) slots: Arc<VmSlots>,
     pub(crate) core_vmm_driver: Arc<CoreVmmDriver>,
-    sandbox_driver: Arc<LocalSandboxVmmDriver>,
     pub(crate) vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
     pub(crate) live_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::LiveMigStaging>>>,
     pub(crate) core_vmm_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m21::CoreVmmMigStaging>>>,
@@ -1886,6 +1886,7 @@ pub struct FabricDaemon {
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
     pub(crate) host_sandbox: Arc<HostSandbox>,
+    pub(crate) gpu_devices: Arc<GpuDevices>,
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<Notify>,
@@ -2007,9 +2008,13 @@ impl FabricDaemon {
         } else {
             PathBuf::from("cloud-hypervisor")
         };
-        let ch_driver = Arc::new(CloudHypervisorDriver::open(&config.state_dir, ch_bin)?);
+        let slots = Arc::new(VmSlots::open(
+            &config.state_dir,
+            CloudHypervisorDriver::open(&config.state_dir, ch_bin)?,
+            identity.host_id,
+            identity.fabric_id,
+        )?);
         let core_vmm_driver = Arc::new(CoreVmmDriver::new(CoreVmmDriver::find_worker_binary()));
-        let sandbox_driver = Arc::new(LocalSandboxVmmDriver::open(&config.state_dir, 4, 4096)?);
 
         let roaming = Arc::new(RoamingSessionManager::default());
         let adopt = Arc::new(FabricAdoptBridge::default());
@@ -2063,9 +2068,8 @@ impl FabricDaemon {
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            ch_driver,
+            slots,
             core_vmm_driver,
-            sandbox_driver,
             vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             live_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
             core_vmm_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2078,6 +2082,7 @@ impl FabricDaemon {
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
             host_sandbox: Arc::default(),
+            gpu_devices: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(Notify::new()),
@@ -3326,8 +3331,13 @@ impl FabricDaemon {
             PeerFrameOp::VmMigrateRemote => {
                 let req: RemoteVmMigrateReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmMigrateRemote: {e}")))?;
+                let vm_id_hex = self
+                    .resolve_local_vm_id(&req.vm_id_hex)
+                    .await
+                    .ok_or_else(|| FabricError::NotFound(format!("vm {} not found", req.vm_id_hex)))?;
+                let _hold = self.hold_vm_for_move(&vm_id_hex).await?;
                 let res = self
-                    .vm_migrate_local_live(&req.vm_id_hex, &req.target_peer)
+                    .vm_migrate_local_live(&vm_id_hex, &req.target_peer)
                     .await?;
                 let bytes = minicbor::to_vec(&res).map_err(|e| {
                     FabricError::InvalidState(format!("encode VmMigrateRemote resp: {e}"))
@@ -3338,7 +3348,7 @@ impl FabricDaemon {
                 let vm_id_hex: String = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode WorkspacePackRemote: {e}"))
                 })?;
-                let manifest = self.pack_local_workspace(&vm_id_hex).await?;
+                let manifest = self.pack_workspace_to_boot(&vm_id_hex).await?;
                 let bytes = minicbor::to_vec(&manifest).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspaceBundleManifest: {e}"))
                 })?;
@@ -3983,7 +3993,7 @@ impl FabricDaemon {
         let kpath = PathBuf::from(&kernel_path);
         let use_live_ch = rt == "core.kvm"
             && kpath.is_file()
-            && self.ch_driver.is_binary_available()
+            && self.slots.cloud_hypervisor().is_binary_available()
             && Path::new("/dev/kvm").exists();
 
         let use_live_vz = rt == RuntimeId::CORE_VZ && kpath.is_file();
@@ -3994,11 +4004,13 @@ impl FabricDaemon {
         }
 
         let mut vz_outcome = None;
+        let kind = SlotKind::of(&rt, use_live_vz || use_live_ch);
+        let content = SlotContent::boot(&kpath, initrd_path.as_deref());
+        let id = self
+            .slots
+            .claim(kind, &content, vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
+            .await?;
         let (vm_id, live_ch, state) = if use_live_vz {
-            let id = self
-                .sandbox_driver
-                .claim_warm_vm(vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
-                .await?;
             vz_outcome = Some(Self::spawn_live_vz(
                 kpath,
                 initrd_path.map(PathBuf::from),
@@ -4008,7 +4020,6 @@ impl FabricDaemon {
             ));
             (id, false, "Running (VZ)".to_string())
         } else if use_live_ch {
-            let id = self.ch_driver.claim_warm_vm(vcpus, memory_bytes).await?;
             let spec = LiveKvmVmSpec {
                 kernel_path: kpath,
                 initrd_path: initrd_path.map(PathBuf::from),
@@ -4022,13 +4033,9 @@ impl FabricDaemon {
                 virtiofs_sockets: Vec::new(),
                 net_taps: Vec::new(),
             };
-            self.ch_driver.boot_live_vm(id, &spec).await?;
+            self.slots.boot(id, &spec).await?;
             (id, true, "Running (KVM)".to_string())
         } else {
-            let id = self
-                .sandbox_driver
-                .claim_warm_vm(vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
-                .await?;
             (id, false, "Claimed (WarmSlot)".to_string())
         };
 
@@ -4141,8 +4148,8 @@ impl FabricDaemon {
         };
         let timeout = Duration::from_millis(timeout_ms);
         if live_ch {
-            let exited = self.ch_driver.wait_exit(vm_id, timeout).await?;
-            let serial = self.ch_driver.read_serial_log(vm_id).await?;
+            let exited = self.slots.cloud_hypervisor().wait_exit(vm_id, timeout).await?;
+            let serial = self.slots.cloud_hypervisor().read_serial_log(vm_id).await?;
             return Ok((exited, serial));
         }
         if let Some(handle) = live_vz {
@@ -4324,7 +4331,7 @@ impl FabricDaemon {
             (vm.vm_id, vm.live_ch)
         };
         let digest = if live_ch {
-            let (_dir, manifest) = self.ch_driver.snapshot_to_4kb_cas(vm_id, snap_name).await?;
+            let (_dir, manifest) = self.slots.cloud_hypervisor().snapshot_to_4kb_cas(vm_id, snap_name).await?;
             manifest.snapshot_root
         } else {
             let mut hasher = blake3::Hasher::new();
@@ -4657,9 +4664,10 @@ impl FabricDaemon {
                 st_label,
             )
         } else if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
+            let content = SlotContent::boot(&kpath, eff_initrd.as_deref());
             let id = self
-                .sandbox_driver
-                .claim_warm_vm(eff_vcpus, eff_mem)
+                .slots
+                .claim(SlotKind::AppleVirtualization, &content, eff_vcpus, eff_mem)
                 .await?;
             let id_hex = hex_encode(&id);
             let (attached_disk, eph_disk) = match self.prepare_rootfs_disk(
@@ -4670,7 +4678,7 @@ impl FabricDaemon {
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let _ = self.sandbox_driver.quiesce(id).await;
+                    let _ = self.slots.release(id).await;
                     return Err(e);
                 }
             };
@@ -4711,7 +4719,7 @@ impl FabricDaemon {
                         if let Some(ref p) = eph_disk {
                             let _ = fs::remove_file(p);
                         }
-                        let _ = self.sandbox_driver.quiesce(id).await;
+                        let _ = self.slots.release(id).await;
                         return Err(e);
                     }
                 }
@@ -4763,7 +4771,7 @@ impl FabricDaemon {
                     if let Some(ref p) = eph_disk {
                         let _ = fs::remove_file(p);
                     }
-                    let _ = self.sandbox_driver.quiesce(id).await;
+                    let _ = self.slots.release(id).await;
                     return Err(FabricError::Transport(e));
                 }
             };
@@ -4794,10 +4802,14 @@ impl FabricDaemon {
                 st_label,
             )
         } else if rt == RuntimeId::CORE_KVM
-            && self.ch_driver.is_binary_available()
+            && self.slots.cloud_hypervisor().is_binary_available()
             && Path::new("/dev/kvm").exists()
         {
-            let id = self.ch_driver.claim_warm_vm(eff_vcpus, eff_mem).await?;
+            let content = SlotContent::boot(&kpath, eff_initrd.as_deref());
+            let id = self
+                .slots
+                .claim(SlotKind::CloudHypervisor, &content, eff_vcpus, eff_mem)
+                .await?;
             let id_hex = hex_encode(&id);
             let (attached_disk, eph_disk) = match self.prepare_rootfs_disk(
                 &id_hex,
@@ -4807,7 +4819,7 @@ impl FabricDaemon {
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let _ = self.ch_driver.quiesce(id).await;
+                    let _ = self.slots.release(id).await;
                     return Err(e);
                 }
             };
@@ -4830,14 +4842,15 @@ impl FabricDaemon {
             let mut virtiofs_sockets = Vec::new();
             if CloudHypervisorDriver::find_virtiofsd().is_some() {
                 let fs_sock = self
-                    .ch_driver
+                    .slots
+                    .cloud_hypervisor()
                     .spawn_virtiofsd(id, "workspace", &ws_dir)
                     .await?;
                 virtiofs_sockets.push(("workspace".to_string(), fs_sock));
             }
             let bridge = std::env::var("FABRIC_NET_BRIDGE")
                 .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
-            let net_taps = match self.ch_driver.attach_bridge_tap(id, &bridge).await {
+            let net_taps = match self.slots.cloud_hypervisor().attach_bridge_tap(id, &bridge).await {
                 Ok(Some(pair)) => vec![pair],
                 Ok(None) => Vec::new(),
                 Err(e) => {
@@ -4845,7 +4858,7 @@ impl FabricDaemon {
                     Vec::new()
                 }
             };
-            let vsock_pre = self.ch_driver.vsock_socket_path(id).await?;
+            let vsock_pre = self.slots.cloud_hypervisor().vsock_socket_path(id).await?;
             #[cfg(unix)]
             let (fleet_path, fleet_listener) = if unmodified {
                 (None, None)
@@ -4856,7 +4869,7 @@ impl FabricDaemon {
                         if let Some(ref p) = eph_disk {
                             let _ = fs::remove_file(p);
                         }
-                        let _ = self.ch_driver.quiesce(id).await;
+                        let _ = self.slots.release(id).await;
                         return Err(e);
                     }
                 }
@@ -4880,7 +4893,7 @@ impl FabricDaemon {
                 virtiofs_sockets,
                 net_taps,
             };
-            if let Err(e) = self.ch_driver.boot_live_vm(id, &spec).await {
+            if let Err(e) = self.slots.boot(id, &spec).await {
                 #[cfg(unix)]
                 if let Some(ref fp) = fleet_path {
                     let _ = fs::remove_file(fp);
@@ -4888,10 +4901,9 @@ impl FabricDaemon {
                 if let Some(ref p) = eph_disk {
                     let _ = fs::remove_file(p);
                 }
-                let _ = self.ch_driver.quiesce(id).await;
                 return Err(e);
             }
-            let vsock_path = self.ch_driver.vsock_socket_path(id).await?;
+            let vsock_path = self.slots.cloud_hypervisor().vsock_socket_path(id).await?;
             let st_label = if unmodified {
                 "Running (KVM-Unmodified)".to_string()
             } else {
@@ -5034,7 +5046,8 @@ impl FabricDaemon {
         }
 
         let serial_tail = if live_ch {
-            self.ch_driver
+            self.slots
+                .cloud_hypervisor()
                 .read_serial_log(vm_id)
                 .await
                 .unwrap_or_default()
@@ -5816,7 +5829,20 @@ impl FabricDaemon {
         Ok(dirty_count)
     }
 
-    async fn vm_migrate_local_live(
+    /// Hold the local VM `vm_id_hex` for a move to another host. Fails with `HeldNodeBound` while a device is passed through to it.
+    async fn hold_vm_for_move(&self, vm_id_hex: &str) -> FabricResult<Option<MoveHold>> {
+        let vm_id = self
+            .vms
+            .lock()
+            .await
+            .get(vm_id_hex)
+            .map(|vm| vm.vm_id)
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        self.slots.hold_for_move(vm_id).await
+    }
+
+    /// Move a running local VM to `target_peer`, with its memory, disk, workspace, swap and address. The caller holds the VM for the move.
+    pub(crate) async fn vm_migrate_local_live(
         &self,
         vm_id_hex: &str,
         target_peer: &str,
@@ -5857,7 +5883,7 @@ impl FabricDaemon {
         ))
     }
 
-    async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
+    pub(crate) async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
         let src_loc = self.resolve_vm_owner(vm_id_hex).await?;
         let local_name = self.identity.node_name.clone();
         let dst_peer = if self.is_this_node(target_peer).await {
@@ -5893,6 +5919,11 @@ impl FabricDaemon {
                 "vm {src_vm_id_hex} is already running on {dst_node}"
             )));
         }
+
+        let _hold = match &src_loc {
+            VmLocation::Local(id) => self.hold_vm_for_move(id).await?,
+            VmLocation::Remote(_) => None,
+        };
 
         // Prefer live pre-copy RAM migration on unified ARM64 `core.vmm` pairs (`M21-4`)
         // or same-arch Linux `core.kvm` pairs (`M20-1`), forwarding to the owning peer
@@ -5977,7 +6008,7 @@ impl FabricDaemon {
 
         // 1. Pack source workspace into CAS.
         let manifest = match &src_loc {
-            VmLocation::Local(_) => self.pack_local_workspace(&src_vm_id_hex).await?,
+            VmLocation::Local(_) => self.pack_workspace_to_boot(&src_vm_id_hex).await?,
             VmLocation::Remote(r) => {
                 let payload = minicbor::to_vec(&src_vm_id_hex).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspacePackRemote: {e}"))
@@ -6425,12 +6456,26 @@ impl FabricDaemon {
                 sync_workspace,
                 require_gpu,
             } => {
-                let target = OffloadTarget { peer, arch, require_gpu };
-                let command = VmCommand { argv, ..Default::default() };
-                let resp = self
-                    .serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace)
-                    .await;
-                if let Ok(b) = send_resp(resp) {
+                let resp = match require_gpu {
+                    // This guest expects only an outcome, so it cannot start the command itself on a device that it gets.
+                    Some(backend) => {
+                        let command = GpuCommand { peer, backend, argv, sync_workspace };
+                        self.serve_gpu_command(vm_id_hex, command, None).await
+                    }
+                    None => {
+                        let target = OffloadTarget { peer, arch };
+                        let command = VmCommand { argv, ..Default::default() };
+                        Some(self.serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace).await)
+                    }
+                };
+                if let Some(Ok(b)) = resp.map(send_resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetExecGpu { peer, backend, argv, sync_workspace } => {
+                let command = GpuCommand { peer, backend, argv, sync_workspace };
+                let resp = self.serve_gpu_command(vm_id_hex, command, Some(&mut stream)).await;
+                if let Some(Ok(b)) = resp.map(send_resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
@@ -6442,7 +6487,7 @@ impl FabricDaemon {
                 exec_id,
                 process,
             } => {
-                let target = OffloadTarget { peer, arch, require_gpu: None };
+                let target = OffloadTarget { peer, arch };
                 let command = VmCommand { argv, exec_id, process, ..Default::default() };
                 let resp = self
                     .serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace)
@@ -7644,12 +7689,9 @@ impl FabricDaemon {
             Ok(())
         } else if let Some(vz) = vm.live_vz {
             let _ = tokio::task::spawn_blocking(move || vz.stop()).await;
-            let _ = self.sandbox_driver.quiesce(vm.vm_id).await;
-            Ok(())
-        } else if vm.live_ch {
-            self.ch_driver.quiesce(vm.vm_id).await
+            self.slots.release(vm.vm_id).await
         } else {
-            self.sandbox_driver.quiesce(vm.vm_id).await
+            self.slots.release(vm.vm_id).await
         };
         let swap = self.release_swap(vm_id_hex).await;
         if let Some(ref eph) = vm.ephemeral_rootfs {
