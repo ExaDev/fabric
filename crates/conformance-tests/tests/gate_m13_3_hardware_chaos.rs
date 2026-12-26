@@ -15,7 +15,7 @@ use devlease::{
     AppleThermalState,
 };
 use ed25519_dalek::SigningKey;
-use fabric_checkpoint::LocalCasStore;
+use cascade_leasefs::LocalCasLeaseStore;
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_node::packaging::RollingUpgradeNegotiator;
 use fabric_node::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
@@ -205,7 +205,7 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
 
     // 2. MacBook lid-sleep untether -> offline edit -> wake tether + APFS F_FULLFSYNC / fsync epoch.
     let cas_dir = tempfile::tempdir().unwrap();
-    let cas = LocalCasStore::open(cas_dir.path(), LeaseTimingPolicy::default()).unwrap();
+    let cas = LocalCasLeaseStore::open(cas_dir.path(), LeaseTimingPolicy::default()).unwrap();
     let _d = cas.put_chunk(b"seam17-fsync-coherent-payload").await.unwrap();
     assert!(cas.advance_fsync_epoch().await.unwrap() >= 1);
 

@@ -1,0 +1,167 @@
+//! The `CasLeaseStore` of a host, in the directory `cas` of its state.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use cascade_leasefs::LocalCasLeaseStore;
+use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
+use fabric_schema::lease::{Digest32, FencingToken};
+use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
+use minicbor::{Decode, Encode};
+
+use crate::daemon_m20::write_atomic_local;
+
+/// `wal/fence.cbor` as a host wrote it that kept its store with `fabric-checkpoint`.
+#[derive(Encode, Decode)]
+#[cbor(map)]
+struct EarlierFences {
+    #[n(1)]
+    persisted_gen: u64,
+    #[n(2)]
+    fsync_epoch: u64,
+    #[n(3)]
+    fences: BTreeMap<[u8; 16], FencingToken>,
+    #[n(4)]
+    pinned: BTreeMap<[u8; 32], BootTime>,
+    #[n(5)]
+    latest_root: Digest32,
+}
+
+/// The same file as `cascade-leasefs` reads it.
+#[derive(Encode)]
+#[cbor(map)]
+struct Fences {
+    #[n(1)]
+    persisted_gen: u64,
+    #[n(2)]
+    fences: BTreeMap<[u8; 16], FencingToken>,
+    #[n(3)]
+    pinned: BTreeMap<[u8; 32], BootTime>,
+    #[n(4)]
+    latest_root: Digest32,
+    #[n(5)]
+    fsync_epoch: u64,
+}
+
+/// Open the store below `state_dir`, which gives it a new `persisted_gen`.
+///
+/// A store that an earlier version left there keeps its chunks, trees and volumes, and its fences and epochs, since a fence that went back would let a stale owner write.
+pub async fn open(state_dir: &Path) -> FabricResult<LocalCasLeaseStore> {
+    let root = state_dir.join("cas");
+    carry_over(&root)?;
+    let store = LocalCasLeaseStore::open(root, LeaseTimingPolicy::default())?;
+    // The first epoch belongs to the store itself, whose generation is durable by now. A checkpoint needs an epoch above its own number, so the first one would be refused without it.
+    if store.latest_fsync_epoch().await? == 0 {
+        store.advance_fsync_epoch().await?;
+    }
+    Ok(store)
+}
+
+fn carry_over(root: &Path) -> FabricResult<()> {
+    let failed = |what: &str, e: std::io::Error| FabricError::Transport(format!("{what} of the earlier store: {e}"));
+    let path = root.join("wal/fence.cbor");
+    if !path.exists() {
+        return Ok(());
+    }
+    let bytes = fs::read(&path).map_err(|e| failed("read the fences", e))?;
+    // The epoch is a number where the other form has the fences, so a file is of one form only.
+    let Ok(earlier) = minicbor::decode::<EarlierFences>(&bytes) else {
+        return Ok(());
+    };
+    // The fences come last, because they say that the rest is done.
+    let volumes = root.join("volumes");
+    if volumes.exists() {
+        let manifests = root.join("manifests");
+        fs::create_dir_all(&manifests).map_err(|e| failed("make room for the volumes", e))?;
+        for entry in fs::read_dir(&volumes).map_err(|e| failed("list the volumes", e))? {
+            let entry = entry.map_err(|e| failed("list the volumes", e))?;
+            fs::rename(entry.path(), manifests.join(entry.file_name())).map_err(|e| failed("move a volume", e))?;
+        }
+        fs::remove_dir(&volumes).map_err(|e| failed("remove the directory", e))?;
+    }
+    let fences = Fences {
+        persisted_gen: earlier.persisted_gen,
+        fences: earlier.fences,
+        pinned: earlier.pinned,
+        latest_root: earlier.latest_root,
+        fsync_epoch: earlier.fsync_epoch,
+    };
+    let bytes = minicbor::to_vec(&fences).map_err(|e| FabricError::InvalidState(format!("encode fences: {e}")))?;
+    write_atomic_local(&path, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use fabric_schema::identity::HostId;
+    use fabric_schema::lease::{LeaseRecord, TargetKind};
+
+    use super::*;
+
+    fn lease(fence: FencingToken) -> LeaseRecord {
+        let now = BootTime::now();
+        LeaseRecord {
+            lease_id: [1; 16],
+            target_kind: TargetKind::Volume,
+            owner_host_id: HostId([2; 32]),
+            membership_epoch: 1,
+            lease_ttl_ms: 10_000,
+            fencing_token: fence,
+            issued_at_boot: now,
+            deadline_boot: now.saturating_add_ms(10_000),
+            local_epoch_e_expiry_ms: 10_000,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_store_has_an_epoch_for_its_first_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await.unwrap();
+        assert_eq!(store.persisted_gen().unwrap(), 1);
+        let first = store.advance_fsync_epoch().await.unwrap();
+        assert!(first > 1);
+        drop(store);
+        let store = open(dir.path()).await.unwrap();
+        assert_eq!(store.persisted_gen().unwrap(), 2);
+        assert_eq!(store.latest_fsync_epoch().await.unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn a_store_of_an_earlier_version_keeps_its_data_fences_and_epochs() {
+        let dir = tempfile::tempdir().unwrap();
+        // A volume of today's form without layers is a volume of the earlier one.
+        let written = open(dir.path()).await.unwrap();
+        let volume = written
+            .commit_extents_fenced(&lease(FencingToken::new(1, 1)), &[(0, vec![7; 4096])])
+            .await
+            .unwrap()
+            .new_cas_root;
+        drop(written);
+        let root = dir.path().join("cas");
+        fs::rename(root.join("manifests"), root.join("volumes")).unwrap();
+        let earlier = EarlierFences {
+            persisted_gen: 6,
+            fsync_epoch: 40,
+            fences: BTreeMap::from([([1; 16], FencingToken::new(5, 9))]),
+            pinned: BTreeMap::new(),
+            latest_root: volume,
+        };
+        fs::write(root.join("wal/fence.cbor"), minicbor::to_vec(&earlier).unwrap()).unwrap();
+
+        let store = open(dir.path()).await.unwrap();
+        assert_eq!(store.persisted_gen().unwrap(), 7);
+        assert_eq!(store.latest_fsync_epoch().await.unwrap(), 40);
+        assert_eq!(store.fetch_range(volume, 0, 4096).await.unwrap(), vec![7; 4096]);
+        let stale = store.commit_extents_fenced(&lease(FencingToken::new(5, 8)), &[(0, vec![1])]).await;
+        assert!(matches!(stale, Err(FabricError::StaleFence { .. })));
+        // What the volume held before is still below the next write.
+        let next = store
+            .commit_extents_fenced(&lease(FencingToken::new(5, 9)), &[(4096, vec![8; 4096])])
+            .await
+            .unwrap();
+        assert_eq!(store.fetch_range(next.new_cas_root, 0, 4096).await.unwrap(), vec![7; 4096]);
+        drop(store);
+        assert_eq!(open(dir.path()).await.unwrap().persisted_gen().unwrap(), 8);
+    }
+}

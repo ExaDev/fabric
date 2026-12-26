@@ -858,16 +858,13 @@ dependencies = [
 name = "fabric-checkpoint"
 version = "0.2.1"
 dependencies = [
- "async-trait",
  "blake3",
  "fabric-schema",
  "fabric-traits",
- "minicbor",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -998,13 +995,13 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "blake3",
+ "cascade-leasefs",
  "chacha20poly1305",
  "clap",
  "devlease",
  "ed25519-dalek",
  "ext4-view",
  "fabric-adopt",
- "fabric-checkpoint",
  "fabric-control",
  "fabric-guest-init",
  "fabric-ledger",
