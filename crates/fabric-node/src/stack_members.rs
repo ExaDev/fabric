@@ -668,8 +668,13 @@ mod tests {
         let [daemon, _] = &enrolled_pair(tmp.path()).await;
         let workspace = tmp.path().join("ws");
         write(workspace.join("log"), b"0");
-        let id = run_member(daemon, "shop-db-0", tmp.path().join("none.sock"), &workspace).await;
+        let sock = tmp.path().join("guest.sock");
+        let id = run_member(daemon, "shop-db-0", sock.clone(), &workspace).await;
+        daemon.vms.lock().await.get_mut(&id).unwrap().info.persistent = Some(false);
         daemon.snapshot_volumes(&id).await.unwrap_err();
+        // Nothing but the flush was missing.
+        serve_guest(&sock, |_| {});
+        daemon.snapshot_volumes(&id).await.unwrap();
     }
 
     #[tokio::test]
