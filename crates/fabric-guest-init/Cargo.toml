@@ -31,4 +31,4 @@ fabric-stub-exec.workspace = true
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["thread"] }
+rustix = { version = "1", features = ["mount", "thread"] }

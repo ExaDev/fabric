@@ -59,14 +59,14 @@ jobs:
           CI_REQUIRE_FLEET_LIST: ${{ vars.CI_REQUIRE_FLEET_LIST }}
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      # Giving a command another user, limits and capabilities takes root, which the other tests do not get.
-      - name: Test the process state of guest commands as root
+      # Giving a command another user, limits and capabilities takes root, as does mounting the secrets, which the other tests do not get.
+      - name: Test the guest agent as root
         if: ${{ !cancelled() }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
           cargo build --locked -p fabric-remexec-preload
-          cargo test --locked -p fabric-guest-init --test process_state --test offload_state -- --ignored
+          cargo test --locked -p fabric-guest-init --test process_state --test offload_state --test guest_secrets -- --ignored
       # The kernel of the runner checks the owners and modes of a workspace, as the one of a guest does.
       - name: Test the owners of a workspace as root
         if: ${{ !cancelled() }}

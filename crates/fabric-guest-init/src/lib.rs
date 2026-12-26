@@ -22,6 +22,8 @@ pub mod pid1;
 pub mod remexec_ctl;
 #[cfg(unix)]
 pub mod seams;
+#[cfg(unix)]
+pub mod secrets;
 pub mod swap;
 
 use fabric_schema::clock::BootTime;

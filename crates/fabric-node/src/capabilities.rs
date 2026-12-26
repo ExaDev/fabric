@@ -32,12 +32,14 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 pub const OFFLOAD_INPUT: &str = "offload_input";
 /// `process` and `vm_id_hex` on `PoolExec`.
 pub const POOL_PROCESS_STATE: &str = "pool_process_state";
+/// `VmReplaceSecrets`.
+pub const VM_SECRETS: &str = "vm_secrets";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 10] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 11] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -76,6 +78,7 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 10] = [
     ),
     (OFFLOAD_INPUT, &[], &[PeerFrameOp::ExecRunProcessInput]),
     (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
+    (VM_SECRETS, &[(38, None)], &[]),
 ];
 
 /// Every name, as a daemon reports them.
