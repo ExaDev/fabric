@@ -7,6 +7,7 @@
 //! appliance building with rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use fabric_node::packaging::{
@@ -14,6 +15,7 @@ use fabric_node::packaging::{
 };
 use fabric_otel::{
     AttestedOtlpExporter, AttestedOtlpMtlsClient, AttestedOtlpMtlsServer, OtelRingStore,
+    OtlpIdentity,
 };
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
@@ -339,54 +341,44 @@ async fn gate_m13_1_live_tcp_attested_otlp_mtls_export() {
 
     let collector_sk = SigningKey::from_bytes(&[0x31; 32]);
     let collector_id = HostId(collector_sk.verifying_key().to_bytes());
-    let fp = [0x44; 32];
+    let collector = OtlpIdentity::generate().unwrap();
     let att = CoseSign1Envelope::sign_ed25519(
         &collector_sk,
         collector_id,
         Some("application/fabric-collector-quote+cbor"),
-        b"attested-collector".to_vec(),
+        collector.fingerprint().to_vec(),
         AttestedOtlpExporter::AAD,
     )
     .unwrap();
 
-    let srv = AttestedOtlpMtlsServer::start(fp, Some(att)).await.unwrap();
     let client = AttestedOtlpMtlsClient {
         exporter: AttestedOtlpExporter {
             collector_vk: collector_sk.verifying_key(),
-            expected_tee_fingerprint: fp,
+            expected_tee_fingerprint: collector.fingerprint(),
             strict_cvm_mode: true,
         },
+        identity: Arc::new(OtlpIdentity::generate().unwrap()),
     };
-    let sent = client
-        .export_from_store(srv.local_addr(), &store, 10, [0x09; 32])
-        .await
-        .unwrap();
+    let clients = BTreeSet::from([client.identity.fingerprint()]);
+    let srv = AttestedOtlpMtlsServer::start(&collector, Some(att), clients.clone()).await.unwrap();
+    let sent = client.export_from_store(srv.local_addr(), &store, 10).await.unwrap();
     assert_eq!(sent, 1);
     let received = srv.received_entries().await;
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].event, "tee_quote_verified");
 
-    // Wrong fingerprint fails closed BEFORE sending telemetry.
-    let bad_fp_client = AttestedOtlpMtlsClient {
-        exporter: AttestedOtlpExporter {
-            collector_vk: collector_sk.verifying_key(),
-            expected_tee_fingerprint: [0x99; 32],
-            strict_cvm_mode: true,
-        },
-    };
+    // Another certificate than the expected one gets no telemetry.
+    let mut elsewhere = client.clone();
+    elsewhere.exporter.expected_tee_fingerprint = [0x99; 32];
     assert!(matches!(
-        bad_fp_client
-            .export_from_store(srv.local_addr(), &store, 10, [0x08; 32])
-            .await,
+        elsewhere.export_from_store(srv.local_addr(), &store, 10).await,
         Err(FabricError::Denied(_))
     ));
 
-    // Unattested collector fails closed in strict_cvm_mode.
-    let unattested = AttestedOtlpMtlsServer::start(fp, None).await.unwrap();
+    // Neither does a collector without an attestation in `strict_cvm_mode`.
+    let unattested = AttestedOtlpMtlsServer::start(&collector, None, clients).await.unwrap();
     assert!(matches!(
-        client
-            .export_from_store(unattested.local_addr(), &store, 10, [0x07; 32])
-            .await,
+        client.export_from_store(unattested.local_addr(), &store, 10).await,
         Err(FabricError::Denied(_))
     ));
 }
