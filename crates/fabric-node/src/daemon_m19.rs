@@ -1422,7 +1422,7 @@ mod tests {
         };
         let daemon = FabricDaemon::start(cfg).await.unwrap();
         let data = b"hello-gpu".to_vec();
-        let digest = daemon.cas.put_chunk(&data).unwrap();
+        let digest = daemon.cas.put_chunk(&data).await.unwrap();
         let manifest = WorkspaceBundleManifest {
             workspace_id: Some("ws-gpu".into()),
             root_digest: digest,
@@ -1464,7 +1464,7 @@ mod tests {
         assert!(updated.files.iter().any(|f| f.rel_path == "out.txt"));
 
         let sub_data = b"nested-gpu".to_vec();
-        let sub_digest = daemon.cas.put_chunk(&sub_data).unwrap();
+        let sub_digest = daemon.cas.put_chunk(&sub_data).await.unwrap();
         let sub_manifest = WorkspaceBundleManifest {
             workspace_id: Some("ws-gpu-sub".into()),
             root_digest: sub_digest,

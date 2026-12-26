@@ -2164,8 +2164,9 @@ async fn dispatch(
         return dispatch_daemon_or_probe(state_dir, socket_path, cmd, json).await;
     }
 
-    let cas = LocalCasStore::open(state_dir, LeaseTimingPolicy::default())
-        .map_err(|e| e.to_string())?;
+    let cas: Box<dyn CasLeaseStore> = Box::new(
+        LocalCasStore::open(state_dir, LeaseTimingPolicy::default()).map_err(|e| e.to_string())?,
+    );
     let mut dag = CheckpointDag::open(state_dir, CheckpointDag::DEFAULT_RING_CAP)
         .map_err(|e| e.to_string())?;
     let otel = OtelRingStore::open(state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)
@@ -2241,7 +2242,8 @@ async fn dispatch(
 
             if let Some(ref base_sess_id) = overlay_of {
                 let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
-                cas.materialize_tree(base_root, &workspace_dir)
+                cas.materialise_tree(base_root, &workspace_dir)
+                    .await
                     .map_err(|e| e.to_string())?;
             }
 
@@ -2310,7 +2312,8 @@ async fn dispatch(
 
             // Optionally apply overlay include/exclude filtering when reconciling workspace changes.
             let raw_root = cas
-                .ingest_directory(&workspace_dir)
+                .ingest_tree(&workspace_dir)
+                .await
                 .map_err(|e| e.to_string())?;
             let final_root = if let Some(ref base_sess_id) = overlay_of {
                 let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
@@ -2324,7 +2327,7 @@ async fn dispatch(
 
             let _snap_report = guest.prepare_snapshot().map_err(|e| e.to_string())?;
             let _ = guest.restore(RestoreEntropySource::HostVirtioRngAndClock, false);
-            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            let fsync_epoch = cas.advance_fsync_epoch().await.map_err(|e| e.to_string())?;
             let mut meta = BTreeMap::new();
             meta.insert("runtime_id".into(), runtime.clone());
             meta.insert("exit_code".into(), exit_code.to_string());
@@ -2402,9 +2405,10 @@ async fn dispatch(
             let mut rec = load_session(state_dir, &session_id)?;
             let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command)?;
             let new_root = cas
-                .ingest_directory(&rec.workspace_dir)
+                .ingest_tree(&rec.workspace_dir)
+                .await
                 .map_err(|e| e.to_string())?;
-            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            let fsync_epoch = cas.advance_fsync_epoch().await.map_err(|e| e.to_string())?;
             let ckpt = dag
                 .record_checkpoint(
                     rec.head_checkpoint_id.clone(),
@@ -2475,7 +2479,7 @@ async fn dispatch(
             let clone_id = rotate_clone_identity(fabric_id, &hw_pk, fork_id.as_bytes())
                 .map_err(|e| e.to_string())?;
 
-            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            let fsync_epoch = cas.advance_fsync_epoch().await.map_err(|e| e.to_string())?;
             let forked_ckpt = dag
                 .fork_cow(
                     &parent_ckpt,
@@ -2486,7 +2490,8 @@ async fn dispatch(
                 .map_err(|e| e.to_string())?;
 
             let workspace_dir = state_dir.join("sessions").join(&fork_id).join("root");
-            cas.materialize_tree(forked_ckpt.cas_root, &workspace_dir)
+            cas.materialise_tree(forked_ckpt.cas_root, &workspace_dir)
+                .await
                 .map_err(|e| e.to_string())?;
 
             let fork_rec = SessionRecord {
@@ -2536,7 +2541,7 @@ async fn dispatch(
         SubCmd::Diff { ref_a, ref_b } => {
             let root_a = resolve_cas_root(state_dir, &dag, &ref_a)?;
             let root_b = resolve_cas_root(state_dir, &dag, &ref_b)?;
-            let diff = cas.diff_trees(root_a, root_b).map_err(|e| e.to_string())?;
+            let diff = cas.diff_trees(root_a, root_b).await.map_err(|e| e.to_string())?;
             if json {
                 serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())
             } else {
@@ -2557,7 +2562,7 @@ async fn dispatch(
             fs::create_dir_all(&work_root).map_err(|e| e.to_string())?;
 
             let res = dag
-                .bisect_chain(&cas, &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
+                .bisect_chain(cas.as_ref(), &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
                     let status = Command::new(&command[0])
                         .args(&command[1..])
                         .current_dir(mat_dir)
@@ -2575,6 +2580,7 @@ async fn dispatch(
                         .map_err(|e| fabric_traits::FabricError::Transport(e.to_string()))?;
                     Ok(status.success())
                 })
+                .await
                 .map_err(|e| e.to_string())?;
             let _ = fs::remove_dir_all(&work_root);
 

@@ -69,6 +69,7 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
     let peers3: Vec<String> = n3
         .status()
         .await
+        .unwrap()
         .peers
         .into_iter()
         .map(|p| p.node_name)
