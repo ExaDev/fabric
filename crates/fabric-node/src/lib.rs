@@ -30,6 +30,7 @@ pub mod service_units;
 pub mod shadow_live;
 pub mod sizing;
 pub mod ssh_proxy;
+pub mod stack_members;
 pub mod workspace;
 mod workspace_sync;
 

@@ -476,17 +476,41 @@ impl FabricDaemon {
             parity_m: DEFAULT_PARITY_M,
             block_digests: hashes,
         };
-        let _ = self.disk_store.commit_root(&manifest)?;
-        let root_digest = manifest.digest()?;
+        self.commit_disk_root(&manifest, &peers).await?;
+        Ok((manifest.digest()?, blocks_synced, next_epoch))
+    }
 
-        if let Ok(enc) = minicbor::to_vec(&manifest) {
-            for peer in &peers {
-                let _ = self
-                    .call_peer_entry(peer, PeerFrameOp::DurableDiskCommitRoot, enc.clone())
-                    .await;
-            }
+    /// Commit `manifest` on this host, and on each of `peers` that answers.
+    async fn commit_disk_root(
+        &self,
+        manifest: &DiskRootManifest,
+        peers: &[PeerEntry],
+    ) -> FabricResult<()> {
+        self.disk_store.commit_root(manifest)?;
+        let enc = minicbor::to_vec(manifest)
+            .map_err(|e| FabricError::InvalidState(format!("encode DiskRootManifest: {e}")))?;
+        for peer in peers {
+            let _ = self
+                .call_peer_entry(peer, PeerFrameOp::DurableDiskCommitRoot, enc.clone())
+                .await;
         }
-        Ok((root_digest, blocks_synced, next_epoch))
+        Ok(())
+    }
+
+    /// Put the disk that `earlier` describes back to that state. This is a new root of the disk, so no host takes the contents in between for newer ones.
+    pub(crate) async fn restore_durable_disk(&self, earlier: &DiskRootManifest) -> FabricResult<()> {
+        let now = self.disk_store.get_root(&earlier.vm_name)?;
+        let (epoch, token) = now.map_or((earlier.epoch, earlier.fencing_token), |root| {
+            (root.epoch, root.fencing_token)
+        });
+        let restored = DiskRootManifest {
+            epoch,
+            fencing_token: token.saturating_add(1),
+            ..earlier.clone()
+        };
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        self.write_durable_disk(&restored, &peers).await?;
+        self.commit_disk_root(&restored, &peers).await
     }
 
     /// Reconstruct local `disks/<vm_name>.ext4` from the highest-fencing-token `DiskRootManifest`
@@ -513,10 +537,19 @@ impl FabricDaemon {
                 }
             }
         }
-        let Some(manifest) = best else {
-            return Ok(0);
-        };
+        match best {
+            Some(manifest) => self.write_durable_disk(&manifest, &peers).await,
+            None => Ok(0),
+        }
+    }
 
+    /// Write the local `disks/<vm_name>.ext4` that `manifest` describes. Returns the number of blocks that were different.
+    async fn write_durable_disk(
+        &self,
+        manifest: &DiskRootManifest,
+        peers: &[PeerEntry],
+    ) -> FabricResult<u64> {
+        let vm_name = &manifest.vm_name;
         let disks_dir = self.config.state_dir.join("disks");
         fs::create_dir_all(&disks_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir disks: {e}")))?;
@@ -612,7 +645,7 @@ impl FabricDaemon {
                     let Ok(req_bytes) = minicbor::to_vec(&req) else {
                         continue;
                     };
-                    for peer in &peers {
+                    for peer in peers {
                         if let Ok(resp) = self
                             .call_peer_entry(peer, PeerFrameOp::DurableDiskGetShard, req_bytes.clone())
                             .await
@@ -645,9 +678,10 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::Transport(format!("write recovered block: {e}")))?;
             repaired = repaired.saturating_add(1);
         }
-        let _ = file.sync_all();
+        file.sync_all()
+            .map_err(|e| FabricError::Transport(format!("fsync {}: {e}", dst_path.display())))?;
         let _ = fs::write(&applied_path, format!("{target_hex}\n"));
-        let _ = self.disk_store.commit_root(&manifest);
+        let _ = self.disk_store.commit_root(manifest);
         Ok(repaired)
     }
 
@@ -1133,7 +1167,11 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let target = if req.resume_key.is_some() {
+        // Held until the connection ends.
+        let admitted = self.admit_ingress(&req.vm_name_or_id, Some(req.port)).await;
+        let target = if let Err(e) = &admitted {
+            Err(FabricError::InvalidState(e.to_string()))
+        } else if req.resume_key.is_some() {
             self.open_local_vm_tcp_resumable(&req.vm_name_or_id, req.port, &req)
                 .await
         } else {

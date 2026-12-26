@@ -2556,6 +2556,14 @@ impl FabricDaemon {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // Held until the connection ends.
+        let _admitted = match self.admit_ingress(vm_name_or_id, Some(port)).await {
+            Ok(admitted) => admitted,
+            Err(e) => {
+                eprintln!("fabricd: connection to {vm_name_or_id}:{port}: {e}");
+                return;
+            }
+        };
         let mut resume_key = [0u8; 32];
         let k_hash = blake3::Hasher::new_keyed(&self.identity.host_id.0)
             .update(&stream_id)
