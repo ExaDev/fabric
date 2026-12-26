@@ -15,6 +15,7 @@ pub mod gang_lock;
 pub mod resize_consolidate;
 pub mod sleep_gate;
 
+use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, PoolPath};
 use fabric_schema::lease::Digest32;
@@ -220,7 +221,10 @@ struct Ask<'a> {
 pub struct FabricScheduler {
     hosts: BTreeMap<HostId, HostCapacityProfile>,
     active: Vec<ScheduledWorkload>,
+    /// What the owner of each host lets guests take from it, for a host with a budget.
     owner_budgets: BTreeMap<HostId, Ceiling>,
+    /// Hosts that take no guest: their owner has taken them back, or their key is revoked.
+    closed: BTreeSet<HostId>,
     grants: GrantTable,
     /// The grant that an active workload exercises, for those that exercise one.
     exercised: BTreeMap<EntityId, GrantId>,
@@ -230,6 +234,8 @@ pub struct FabricScheduler {
     schedules: BTreeMap<PoolPath, PoolSchedule>,
     gang_locks: BTreeMap<HostId, HostGangLocks>,
     placed_gangs: BTreeSet<[u8; 16]>,
+    /// The gang of each active workload that is a member of one.
+    gang_of: BTreeMap<EntityId, [u8; 16]>,
 }
 
 impl FabricScheduler {
@@ -269,19 +275,38 @@ impl FabricScheduler {
         true
     }
 
-    /// Limit what guests of every principal together take from `host_id`, as its owner decides.
-    pub fn set_owner_budget(&mut self, host_id: HostId, budget: Ceiling) {
-        self.owner_budgets.insert(host_id, budget);
+    /// Take over what `registry` records about every machine: the budget and the pools that its owner set, whether the owner has taken it back, and whether its key is revoked. It replaces all that an earlier call took over.
+    ///
+    /// Nothing else sets these. The registry records only what the owner of a machine or a `machine.admin` delegate signed, so whoever calls this cannot choose them.
+    pub fn follow_owners(&mut self, registry: &MachineOwnershipRegistry) {
+        self.owner_budgets = registry
+            .budgets()
+            .map(|budget| {
+                let ceiling = Ceiling {
+                    cpu_millis: budget.cpu_millis,
+                    mem_bytes: budget.mem_bytes,
+                };
+                (budget.host_id, ceiling)
+            })
+            .collect();
+        self.closed = registry
+            .budgets()
+            .filter(|budget| budget.owner_preempt)
+            .map(|budget| budget.host_id)
+            .chain(registry.revoked_hosts().copied())
+            .collect();
+        self.pools = registry
+            .pools()
+            .map(|statement| {
+                let pools = statement.pools.iter().cloned().collect();
+                (statement.host_id, pools)
+            })
+            .collect();
     }
 
     /// Record a grant that requests can exercise. Fails with `NotFound` when its parent is not recorded, and with `AlreadyExists` when another grant has its id.
     pub fn add_grant(&mut self, grant: CapacityGrant) -> FabricResult<()> {
         self.grants.insert(grant)
-    }
-
-    /// Enrol `host_id` in exactly `pools`.
-    pub fn set_host_pools(&mut self, host_id: HostId, pools: BTreeSet<PoolPath>) {
-        self.pools.insert(host_id, pools);
     }
 
     /// Give a pool its schedule, in place of the one that it has. Fails as [`PoolSchedule::validate`] does.
@@ -299,7 +324,7 @@ impl FabricScheduler {
         })
     }
 
-    /// Whether `host` has the room for `demand` and every limit on it allows it: the budget of the owner, the ceiling of each exercised grant, and the policy of each of its pools.
+    /// Whether `host` has the room for `demand` and every limit on it allows it: the budget of the owner, who may have taken the host back, the ceiling of each exercised grant, and the policy of each of its pools.
     ///
     /// The locks of other gangs count as used.
     fn admits(&self, host: &HostCapacityProfile, ask: &Ask<'_>) -> bool {
@@ -311,6 +336,9 @@ impl FabricScheduler {
             now,
             gang_id,
         } = *ask;
+        if self.closed.contains(&host.host_id) {
+            return false;
+        }
         let locked: Vec<&GangLock> = self
             .gang_locks
             .get(&host.host_id)
@@ -672,7 +700,7 @@ impl FabricScheduler {
 
     /// Turn a reservation into placements of `members`, the first on the first host of the reservation and so on, and return the hosts.
     ///
-    /// Fails, and places none of them, with `StaleFence` when a host follows a later arbiter by now, with `NotFound` when the lock of a host has expired or is gone, and with `InvalidState` when the number of members is not that of the hosts.
+    /// Fails, and places none of them, with `Denied` when a host takes no guests any more, with `StaleFence` when a host follows a later arbiter by now, with `NotFound` when the lock of a host has expired or is gone, and with `InvalidState` when the number of members is not that of the hosts.
     pub fn commit_gang(
         &mut self,
         reservation: &GangReservation,
@@ -689,6 +717,11 @@ impl FabricScheduler {
         }
         let mut locked = Vec::with_capacity(members.len());
         for host in &reservation.hosts {
+            if self.closed.contains(host) {
+                return Err(FabricError::Denied(
+                    "a host of the gang takes no guests any more".into(),
+                ));
+            }
             let locks = self
                 .gang_locks
                 .get(host)
@@ -706,6 +739,7 @@ impl FabricScheduler {
             if let Some(grant) = lock.grant {
                 self.exercised.insert(*entity_id, grant);
             }
+            self.gang_of.insert(*entity_id, reservation.gang_id);
             self.active.push(ScheduledWorkload {
                 entity_id: *entity_id,
                 tenant_id: tenant_id.to_owned(),
@@ -800,7 +834,38 @@ impl FabricScheduler {
             .collect())
     }
 
-    /// Select lowest-priority preemptable workloads on `host_id` to free at least `need_cpu`/`need_mem`.
+    /// The workloads that `chosen` picks and every other member of their gangs, whatever host it is on, the least important ones first.
+    ///
+    /// A gang cannot run without one of its members, so they all make way together.
+    fn with_their_gangs(&self, chosen: impl Fn(&ScheduledWorkload) -> bool) -> Vec<EntityId> {
+        let gangs: BTreeSet<&[u8; 16]> = self
+            .active
+            .iter()
+            .filter(|w| chosen(w))
+            .filter_map(|w| self.gang_of.get(&w.entity_id))
+            .collect();
+        let in_those = |w: &ScheduledWorkload| {
+            self.gang_of
+                .get(&w.entity_id)
+                .is_some_and(|gang| gangs.contains(gang))
+        };
+        let mut leaving: Vec<&ScheduledWorkload> = self
+            .active
+            .iter()
+            .filter(|w| chosen(w) || in_those(w))
+            .collect();
+        leaving.sort_by_key(|w| std::cmp::Reverse(w.synchronicity));
+        leaving.into_iter().map(|w| w.entity_id).collect()
+    }
+
+    /// Every workload that has to make way because its host takes no guest any more: the owner has taken the host back, or its key is revoked. The rest of its gang makes way with it.
+    ///
+    /// Work of the owner makes way too, because a workload does not record the principal that runs it.
+    pub fn displaced(&self) -> Vec<EntityId> {
+        self.with_their_gangs(|w| self.closed.contains(&w.host_id))
+    }
+
+    /// Select lowest-priority preemptable workloads on `host_id` to free at least `need_cpu`/`need_mem` there, with the rest of the gang of each.
     pub fn plan_preemption(
         &self,
         host_id: HostId,
@@ -818,13 +883,13 @@ impl FabricScheduler {
 
         let mut reclaimed_cpu = 0u64;
         let mut reclaimed_mem = 0u64;
-        let mut chosen = Vec::new();
+        let mut chosen = BTreeSet::new();
         for v in victims {
-            chosen.push(v.entity_id);
+            chosen.insert(v.entity_id);
             reclaimed_cpu = reclaimed_cpu.saturating_add(v.cpu_millis);
             reclaimed_mem = reclaimed_mem.saturating_add(v.mem_bytes);
             if reclaimed_cpu >= need_cpu && reclaimed_mem >= need_mem {
-                return Ok(chosen);
+                return Ok(self.with_their_gangs(|w| chosen.contains(&w.entity_id)));
             }
         }
         Err(FabricError::HeldNodeBound(

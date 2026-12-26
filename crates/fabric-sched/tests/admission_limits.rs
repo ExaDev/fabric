@@ -2,25 +2,167 @@
 
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use SynchronicityClass::{ElasticBatch, GangBulkSynchronous, RealTimeInteractive};
+use fabric_control::ControlQuorum;
+use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_sched::admission::{
     CapacityGrant, Ceiling, ClassPolicy, Demand, PlacementScope, PoolPolicy, PoolSchedule,
     PoolWindow,
 };
 use fabric_sched::gang_lock::gang_arbiter;
 use fabric_sched::{
-    ArbiterClaim, FabricScheduler, GangPlacementSpec, StorageUse, SynchronicityClass,
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, GangReservation, StorageUse, SynchronicityClass,
     WorkloadPlacementRequest,
 };
-use fabric_schema::identity::{HostId, PoolPath};
+use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
+use fabric_schema::ownership::{
+    MachineBudget, MachineEnrolmentProof, MachineOwnershipCertificate, MachinePools,
+    MachineRevocation, PrincipalAuthority, PrincipalKeyset, statement_digest,
+};
+use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
-use support::{HOST_CPU, HOST_MEM, SITE, at, entity, host, runtime, scheduler};
+use support::{HOST_CPU, HOST_MEM, SITE, at, entity, host, key, runtime, scheduler};
 
 const OUTER: [u8; 16] = [1; 16];
 const LEFT: [u8; 16] = [2; 16];
 const RIGHT: [u8; 16] = [3; 16];
+
+/// Device key of the principal that owns every host.
+const OWNER: u8 = 10;
+/// Device key of a principal that owns no host.
+const STRANGER: u8 = 20;
+
+/// The machines of one owner, as the control quorum records them.
+struct Machines {
+    quorum: ControlQuorum,
+    registry: MachineOwnershipRegistry,
+}
+
+impl Machines {
+    fn new(hosts: impl IntoIterator<Item = u8> + Clone) -> Self {
+        let trusted = hosts
+            .clone()
+            .into_iter()
+            .map(|byte| (host(byte), key(byte).verifying_key()))
+            .collect::<BTreeMap<_, _>>();
+        let mut machines = Self {
+            quorum: ControlQuorum::new(host(OWNER), vec![host(OWNER)], trusted),
+            registry: MachineOwnershipRegistry::default(),
+        };
+        for (name, device) in [("owner", OWNER), ("stranger", STRANGER)] {
+            let keyset = PrincipalKeyset {
+                principal: PrincipalId(name.into()),
+                keyset_epoch: 1,
+                authority: PrincipalAuthority::User {
+                    device_keys: vec![host(device)],
+                },
+            };
+            machines
+                .quorum
+                .register_principal(&mut machines.registry, keyset)
+                .unwrap();
+        }
+        for byte in hosts {
+            machines.enrol(byte).unwrap();
+        }
+        machines
+    }
+
+    fn enrol(&mut self, byte: u8) -> FabricResult<MachineOwnership> {
+        let owner_principal = PrincipalId("owner".into());
+        let proof = MachineEnrolmentProof {
+            host_id: host(byte),
+            owner_principal: owner_principal.clone(),
+            challenge: self.quorum.issue_enrolment_challenge(host(byte))?,
+        }
+        .sign(&key(byte))?;
+        let certificate = MachineOwnershipCertificate {
+            host_id: host(byte),
+            owner_principal,
+            ownership_epoch: MachineOwnership::DAY0_EPOCH,
+            follows: statement_digest(&proof.payload),
+            signer_keyset_epoch: 1,
+        }
+        .sign(&[&key(OWNER)])?;
+        self.quorum
+            .enrol_machine(&mut self.registry, &proof, certificate)
+    }
+
+    fn present(&self, byte: u8) -> Digest32 {
+        statement_digest(&self.registry.certificate(&host(byte)).unwrap().payload)
+    }
+
+    /// Set the budget of host `byte` with a statement that `device` signs.
+    fn set_budget(
+        &mut self,
+        byte: u8,
+        device: u8,
+        ceiling: Ceiling,
+        owner_preempt: bool,
+    ) -> FabricResult<()> {
+        let last = self
+            .registry
+            .budgets()
+            .find(|budget| budget.host_id == host(byte));
+        let budget = MachineBudget {
+            host_id: host(byte),
+            follows: self.present(byte),
+            revision: last.map_or(1, |last| last.revision + 1),
+            cpu_millis: ceiling.cpu_millis,
+            mem_bytes: ceiling.mem_bytes,
+            owner_preempt,
+            signer_keyset_epoch: 1,
+        }
+        .sign(&[&key(device)])?;
+        self.quorum
+            .set_machine_budget(&mut self.registry, budget, &[], 0)
+    }
+
+    fn enrol_in(&mut self, byte: u8, pool: &str) {
+        let pools = MachinePools {
+            host_id: host(byte),
+            follows: self.present(byte),
+            revision: 1,
+            pools: vec![PoolPath(pool.into())],
+            signer_keyset_epoch: 1,
+        }
+        .sign(&[&key(OWNER)])
+        .unwrap();
+        self.quorum
+            .set_machine_pools(&mut self.registry, pools, &[], 0)
+            .unwrap();
+    }
+
+    fn revoke(&mut self, byte: u8) {
+        let revocation = MachineRevocation {
+            host_id: host(byte),
+            follows: self.present(byte),
+            signer_keyset_epoch: 1,
+        }
+        .sign(&[&key(OWNER)])
+        .unwrap();
+        self.quorum
+            .revoke_machine(&mut self.registry, revocation, &[], 0)
+            .unwrap();
+    }
+}
+
+/// Limits nothing.
+const OPEN: Ceiling = Ceiling {
+    cpu_millis: None,
+    mem_bytes: None,
+};
+
+/// A scheduler with host 1, whose owner has set `budget`.
+fn budgeted(budget: Ceiling) -> FabricScheduler {
+    let mut machines = Machines::new([1]);
+    machines.set_budget(1, OWNER, budget, false).unwrap();
+    let mut sched = scheduler([1]);
+    sched.follow_owners(&machines.registry);
+    sched
+}
 
 fn cpu(cpu_millis: u64) -> Ceiling {
     Ceiling {
@@ -89,32 +231,34 @@ fn takes(cpu_millis: u64) -> Demand {
     }
 }
 
+/// Reserve a gang of `gang_size` members on `hosts`, which are all that the site has.
 fn reserve_gang(
     sched: &mut FabricScheduler,
+    hosts: &[u8],
+    gang_size: usize,
     member_cpu: u64,
     scope: &PlacementScope,
-) -> FabricResult<()> {
+) -> FabricResult<GangReservation> {
     let spec = GangPlacementSpec {
         gang_id: [9; 16],
         site_id: SITE.into(),
         runtime_id: runtime(),
         per_member_cpu: member_cpu,
         per_member_mem: 1,
-        gang_size: 1,
+        gang_size,
         residency_allow: vec![],
     };
     let claim = ArbiterClaim {
-        arbiter: gang_arbiter(SITE, 1, [host(1)]).unwrap(),
+        arbiter: gang_arbiter(SITE, 1, hosts.iter().map(|byte| host(*byte))).unwrap(),
         arbiter_epoch: 1,
         reservation_ttl_ms: 1_000,
     };
-    sched.reserve_gang(&spec, &claim, scope, at(0)).map(drop)
+    sched.reserve_gang(&spec, &claim, scope, at(0))
 }
 
 #[test]
 fn guests_of_every_grant_share_the_budget_of_the_owner() {
-    let mut sched = scheduler([1]);
-    sched.set_owner_budget(host(1), cpu(3_000));
+    let mut sched = budgeted(cpu(3_000));
     sched.add_grant(grant(LEFT, None, cpu(2_000))).unwrap();
     sched.add_grant(grant(RIGHT, None, cpu(2_000))).unwrap();
 
@@ -126,14 +270,10 @@ fn guests_of_every_grant_share_the_budget_of_the_owner() {
 
 #[test]
 fn an_owner_can_limit_memory_alone() {
-    let mut sched = scheduler([1]);
-    sched.set_owner_budget(
-        host(1),
-        Ceiling {
-            cpu_millis: None,
-            mem_bytes: Some(100),
-        },
-    );
+    let mut sched = budgeted(Ceiling {
+        cpu_millis: None,
+        mem_bytes: Some(100),
+    });
     let demand = |mem_bytes| Demand {
         cpu_millis: HOST_CPU,
         mem_bytes,
@@ -158,6 +298,93 @@ fn an_owner_can_limit_memory_alone() {
         )
         .is_some()
     );
+}
+
+#[test]
+fn only_a_budget_that_the_owner_signed_reaches_a_host() {
+    let mut machines = Machines::new([1]);
+    machines.set_budget(1, OWNER, cpu(1_000), false).unwrap();
+    let refused = machines.set_budget(1, STRANGER, OPEN, false);
+    assert!(matches!(refused, Err(FabricError::Denied(_))));
+
+    let mut sched = scheduler([1]);
+    sched.follow_owners(&machines.registry);
+    let any = PlacementScope::default();
+    assert!(place(&mut sched, 1, ElasticBatch, takes(1_001), &any).is_none());
+
+    // The next budget of the owner takes the place of the first.
+    machines.set_budget(1, OWNER, cpu(1_001), false).unwrap();
+    sched.follow_owners(&machines.registry);
+    assert!(place(&mut sched, 1, ElasticBatch, takes(1_001), &any).is_some());
+}
+
+#[test]
+fn a_host_that_its_owner_takes_back_is_closed_until_the_owner_opens_it() {
+    let mut machines = Machines::new([1]);
+    let mut sched = scheduler([1]);
+    let any = PlacementScope::default();
+    assert!(place(&mut sched, 1, RealTimeInteractive, takes(1), &any).is_some());
+    assert!(place(&mut sched, 2, ElasticBatch, takes(1), &any).is_some());
+    let reservation = reserve_gang(&mut sched, &[1], 1, 1, &any).unwrap();
+    assert_eq!(sched.displaced(), []);
+
+    machines.set_budget(1, OWNER, OPEN, true).unwrap();
+    sched.follow_owners(&machines.registry);
+    assert_eq!(sched.displaced(), [entity(2), entity(1)], "the least important first");
+    assert!(place(&mut sched, 3, RealTimeInteractive, takes(1), &any).is_none());
+    // A reservation from before does not get in either.
+    assert!(matches!(
+        sched.commit_gang(&reservation, "tenant", &[entity(4)], at(0)),
+        Err(FabricError::Denied(_))
+    ));
+
+    machines.set_budget(1, OWNER, OPEN, false).unwrap();
+    sched.follow_owners(&machines.registry);
+    assert_eq!(sched.displaced(), []);
+    assert!(place(&mut sched, 3, RealTimeInteractive, takes(1), &any).is_some());
+    sched
+        .commit_gang(&reservation, "tenant", &[entity(4)], at(0))
+        .unwrap();
+}
+
+#[test]
+fn a_revoked_host_takes_nothing() {
+    let mut machines = Machines::new([1]);
+    let mut sched = scheduler([1]);
+    let any = PlacementScope::default();
+    assert!(place(&mut sched, 1, ElasticBatch, takes(1), &any).is_some());
+
+    machines.revoke(1);
+    sched.follow_owners(&machines.registry);
+    assert_eq!(sched.displaced(), [entity(1)]);
+    assert!(place(&mut sched, 2, ElasticBatch, takes(1), &any).is_none());
+}
+
+#[test]
+fn a_gang_makes_way_as_a_whole() {
+    let mut machines = Machines::new([1, 2, 3]);
+    let mut sched = scheduler([1, 2, 3]);
+    let any = PlacementScope::default();
+    let reservation = reserve_gang(&mut sched, &[1, 2, 3], 2, HOST_CPU, &any).unwrap();
+    let hosts = sched
+        .commit_gang(&reservation, "tenant", &[entity(1), entity(2)], at(0))
+        .unwrap();
+    // The gang fills its two hosts, so this one goes to the third.
+    let alone = place(&mut sched, 3, ElasticBatch, takes(1), &any).unwrap();
+    assert!(!hosts.contains(&alone));
+
+    let both = [entity(1), entity(2)];
+    for member in &hosts {
+        let plan = sched.plan_preemption(*member, RealTimeInteractive, 1, 1);
+        assert_eq!(plan.unwrap(), both, "to make room on the host of one member");
+    }
+    let taken_back = [1, 2, 3]
+        .into_iter()
+        .find(|byte| host(*byte) == hosts[1])
+        .unwrap();
+    machines.set_budget(taken_back, OWNER, OPEN, true).unwrap();
+    sched.follow_owners(&machines.registry);
+    assert_eq!(sched.displaced(), both);
 }
 
 #[test]
@@ -195,10 +422,10 @@ fn a_gang_lock_counts_against_the_ceilings() {
     let mut sched = scheduler([1]);
     sched.add_grant(grant(LEFT, None, cpu(2_000))).unwrap();
     assert!(matches!(
-        reserve_gang(&mut sched, 2_001, &under(LEFT)),
+        reserve_gang(&mut sched, &[1], 1, 2_001, &under(LEFT)),
         Err(FabricError::Denied(_))
     ));
-    reserve_gang(&mut sched, 1_500, &under(LEFT)).unwrap();
+    reserve_gang(&mut sched, &[1], 1, 1_500, &under(LEFT)).unwrap();
     assert!(place(&mut sched, 1, ElasticBatch, takes(501), &under(LEFT)).is_none());
     assert!(place(&mut sched, 2, ElasticBatch, takes(500), &under(LEFT)).is_some());
 }
@@ -250,8 +477,10 @@ fn day_and_night(pool: &str) -> PoolSchedule {
 }
 
 fn enrolled(pool: &str, schedule: PoolSchedule) -> FabricScheduler {
+    let mut machines = Machines::new([1]);
+    machines.enrol_in(1, pool);
     let mut sched = scheduler([1]);
-    sched.set_host_pools(host(1), BTreeSet::from([PoolPath(pool.into())]));
+    sched.follow_owners(&machines.registry);
     sched.set_pool_schedule(schedule).unwrap();
     sched
 }
@@ -292,7 +521,7 @@ fn other_classes_leave_the_guaranteed_room_of_a_class() {
     let mut sched = enrolled("pool/org/lab", day_and_night("pool/org/lab"));
     let day = at_time(0);
     assert!(matches!(
-        reserve_gang(&mut sched, free + 1, &day),
+        reserve_gang(&mut sched, &[1], 1, free + 1, &day),
         Err(FabricError::Denied(_))
     ));
     // What the guaranteed class uses comes out of its guarantee, not on top of it.
@@ -329,7 +558,9 @@ fn a_heavier_class_prefers_the_pool_that_favours_it() {
             weight_pct: 200,
             ..ClassPolicy::default()
         };
-        sched.set_host_pools(host(favoured), BTreeSet::from([PoolPath("pool/batch".into())]));
+        let mut machines = Machines::new([1, 2]);
+        machines.enrol_in(favoured, "pool/batch");
+        sched.follow_owners(&machines.registry);
         sched
             .set_pool_schedule(PoolSchedule {
                 pool: PoolPath("pool/batch".into()),

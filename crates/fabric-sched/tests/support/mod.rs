@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use ed25519_dalek::SigningKey;
 use fabric_sched::{FabricScheduler, HostCapacityProfile, StoragePoolHeadroom};
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
@@ -14,8 +15,13 @@ pub const HOST_MEM: u64 = 8_000;
 
 pub const SITE: &str = "site-a";
 
+/// The key of a host or of the device of a principal.
+pub fn key(byte: u8) -> SigningKey {
+    SigningKey::from_bytes(&[byte; 32])
+}
+
 pub fn host(byte: u8) -> HostId {
-    HostId([byte; 32])
+    HostId(key(byte).verifying_key().to_bytes())
 }
 
 pub fn entity(byte: u8) -> EntityId {

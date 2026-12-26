@@ -1083,6 +1083,8 @@ name = "fabric-sched"
 version = "0.2.1"
 dependencies = [
  "blake3",
+ "ed25519-dalek",
+ "fabric-control",
  "fabric-schema",
  "fabric-traits",
  "serde",
