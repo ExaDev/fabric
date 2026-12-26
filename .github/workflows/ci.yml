@@ -128,6 +128,54 @@ jobs:
           sudo ip netns add fabric-here
           sudo ip netns exec fabric-here env FABRIC_LIVE_NETNS=1 FABRIC_ID=0102030405 "FABRIC_LIVE_TUNNEL_FILTER=$FABRIC_LIVE_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::a_peer_reaches_this_host_only_from_the_addresses_that_it_owns --nocapture
 
+  # Boots microVMs with the KVM of the runner, and checks in them what the host gives a guest.
+  live:
+    runs-on: ubuntu-latest
+    env:
+      CLOUD_HYPERVISOR_VERSION: v55.0
+      CLOUD_HYPERVISOR_SHA256: ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
+      KERNEL_VERSION: ch-release-v7.2.8-20261223
+      KERNEL_SHA256: e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the VMM, the kernel and what the tests run
+        run: |
+          set -euo pipefail
+          releases=https://github.com/cloud-hypervisor
+          dir="$RUNNER_TEMP/live"
+          mkdir "$dir" && cd "$dir"
+          curl --fail --silent --show-error --location --output cloud-hypervisor "$releases/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
+          curl --fail --silent --show-error --location --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
+          printf '%s  %s\n' "$CLOUD_HYPERVISOR_SHA256" cloud-hypervisor "$KERNEL_SHA256" kernel | sha256sum --check
+          sudo install --mode 755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap busybox-static musl-tools virtiofsd
+          echo "FABRIC_TEST_KERNEL=$dir/kernel" >> "$GITHUB_ENV"
+          echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build fabricd and what runs in the guest
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static -C relocation-model=static
+        run: |
+          set -euo pipefail
+          target=x86_64-unknown-linux-musl
+          rustup target add "$target"
+          cargo build --locked --bin fabricd
+          cargo build --release --locked -p fabric-guest-init -p fabric-otel --bins --example guest_probe --target "$target"
+          {
+            echo "FABRIC_TEST_FABRICD=$PWD/target/debug/fabricd"
+            echo "FABRIC_TEST_GUEST_INIT=$PWD/target/$target/release/fabric-guest-init"
+            echo "FABRIC_TEST_GUEST_PROBE=$PWD/target/$target/release/examples/guest_probe"
+          } >> "$GITHUB_ENV"
+      - name: Run the live tests
+        run: |
+          set -euo pipefail
+          live=$(cargo test --locked -p conformance-tests --test live_microvm --no-run --message-format=json-render-diagnostics \
+            | jq --exit-status --raw-output 'select(.executable != null and .target.name == "live_microvm") | .executable')
+          sudo --preserve-env=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE "$live" --ignored --test-threads=1
+
   check-os:
     strategy:
       fail-fast: false
@@ -428,7 +476,7 @@ jobs:
           path: ${{ runner.temp }}/dist/*
 
   release:
-    needs: [plan, check, check-os, tunnel, build, macos-universal]
+    needs: [plan, check, check-os, tunnel, live, build, macos-universal]
     if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.released == 'true'
     runs-on: ubuntu-latest
     permissions:
