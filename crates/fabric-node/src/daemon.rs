@@ -34,6 +34,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::durable_disk::DurableDiskStore;
 use crate::failover::ClusterVmLease;
+use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
 use crate::multipath::{MultipathRouter, UnderlayAddr, derive_vm_vip, discover_local_underlays};
 use crate::offload::OffloadTarget;
@@ -42,9 +43,7 @@ use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::workspace::{
-    LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState,
-    collect_workspace_files,
-    owner_store, validate_safe_rel_path,
+    LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
 use fabric_adopt::FabricAdoptBridge;
 use fabric_sched::{
@@ -1453,6 +1452,9 @@ pub(crate) struct ExecRunPayload {
     /// Standard input, only for a command that is sent as `ExecRunProcessInput`.
     #[cbor(n(12), with = "minicbor::bytes")]
     pub(crate) stdin: Option<Vec<u8>>,
+    /// How the session of a command with `gpu_native` is attested. A host refuses such a command without it.
+    #[n(13)]
+    pub(crate) attestation: Option<AttestationProfile>,
 }
 
 impl ExecRunPayload {
@@ -1848,6 +1850,7 @@ pub struct FabricDaemon {
     roaming: Arc<RoamingSessionManager>,
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
+    pub(crate) host_sandbox: Arc<HostSandbox>,
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<Notify>,
@@ -2032,6 +2035,7 @@ impl FabricDaemon {
             roaming,
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
+            host_sandbox: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(Notify::new()),
@@ -2842,95 +2846,43 @@ impl FabricDaemon {
             .ok_or_else(|| FabricError::NotFound(format!("unknown peer target '{target}'")))
     }
 
-    /// Run a command on this host itself, as the user of the daemon. Fails with `Unsupported` if it has process state or an id, which only a guest agent applies.
+    /// Run a command that names no microVM in the process sandbox of this host, on its GPU if it asks for one.
+    ///
+    /// Fails with `Unsupported`, and has not started it, if the command has process state or an id, which only a guest agent applies, if it belongs in the root filesystem of a microVM, which this host itself does not have, or if [`Self::run_in_sandbox`] refuses it.
     pub(crate) async fn run_exec_on_host(&self, req: &ExecRunPayload) -> FabricResult<RemoteExecOutcome> {
         if req.needs_process_support() {
             return Err(outside_guest(&self.identity.node_name));
         }
-        self.run_local_sandboxed_exec(&req.command, req.timeout_secs, req.workspace_manifest.as_ref())
-            .await
-    }
-
-    pub(crate) async fn run_local_sandboxed_exec(
-        &self,
-        command: &[String],
-        timeout_secs: u64,
-        workspace_manifest: Option<&WorkspaceBundleManifest>,
-    ) -> FabricResult<RemoteExecOutcome> {
-        if command.is_empty() {
-            return Err(FabricError::InvalidState(
-                "remote exec command must not be empty".into(),
-            ));
+        let gpu = req.gpu_native.as_deref().map(|backend| GpuRequest {
+            backend,
+            attestation: req.attestation.as_ref(),
+        });
+        if let (Some(vm_name), None) = (&req.source_vm_name, gpu) {
+            return Err(FabricError::Unsupported(format!(
+                "{} has no warm microVM with the root filesystem of '{vm_name}', and the host itself has other files",
+                self.identity.node_name
+            )));
         }
-        let work_root = self.config.state_dir.join("exec-work");
-        fs::create_dir_all(&work_root)
-            .map_err(|e| FabricError::Transport(format!("create exec-work: {e}")))?;
-
-        let temp_run_dir = if let Some(manifest) = workspace_manifest {
-            let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
-            let run_dir = work_root.join(format!("ws-{seq}"));
-            let _ = fs::remove_dir_all(&run_dir);
-            fs::create_dir_all(&run_dir)
-                .map_err(|e| FabricError::Transport(format!("create exec workspace: {e}")))?;
-            for entry in &manifest.files {
-                let safe_rel = validate_safe_rel_path(&entry.rel_path)?;
-                let target = run_dir.join(safe_rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        FabricError::Transport(format!("mkdir exec parent: {e}"))
-                    })?;
-                }
-                let data = self.cas_get(entry.digest).await?;
-                fs::write(&target, &data).map_err(|e| {
-                    FabricError::Transport(format!("write {}: {e}", target.display()))
-                })?;
-                #[cfg(unix)]
-                {
-                    let _ = fs::set_permissions(
-                        &target,
-                        std::fs::Permissions::from_mode(entry.mode & 0o777),
-                    );
-                }
-            }
-            Some(run_dir)
-        } else {
-            None
-        };
-
-        let work_dir = temp_run_dir.as_deref().unwrap_or(&work_root);
-        let eff_prog = if command[0].starts_with('/') && !Path::new(&command[0]).exists() {
-            command[0].rsplit('/').next().unwrap_or(&command[0])
-        } else {
-            command[0].as_str()
-        };
-        let mut cmd = tokio::process::Command::new(eff_prog);
-        cmd.args(&command[1..]);
-        cmd.current_dir(work_dir);
-        cmd.env_clear();
-        cmd.env(
-            "PATH",
-            std::env::var_os("PATH")
-                .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
-        );
-        cmd.env("HOME", &self.config.state_dir);
-        cmd.env("TMPDIR", std::env::temp_dir());
-
-        let dur = Duration::from_secs(timeout_secs.clamp(1, 300));
-        let res = tokio::time::timeout(dur, cmd.output()).await;
-        if let Some(ref run_dir) = temp_run_dir {
-            let _ = fs::remove_dir_all(run_dir);
-        }
-        let output = res
-            .map_err(|_| FabricError::Transport("sandboxed remote exec timed out".into()))?
-            .map_err(|e| FabricError::Transport(format!("spawn '{}': {e}", command[0])))?;
-
+        let asked = Duration::from_secs(req.timeout_secs.max(1));
+        let outcome = self
+            .run_in_sandbox(HostCommand {
+                argv: &req.command,
+                env: req.env.as_deref().unwrap_or_default(),
+                cwd: req.cwd.as_deref(),
+                stdin: req.stdin.as_deref().unwrap_or_default(),
+                timeout: if gpu.is_some() { asked } else { asked.min(MAX_COMMAND_TIME) },
+                workspace: req.workspace_manifest.as_ref(),
+                binary: None,
+                gpu,
+            })
+            .await?;
         Ok(RemoteExecOutcome {
-            exit_code: output.status.code().unwrap_or(1),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
             executed_on_host_id: self.identity.host_id,
             executed_on_node: self.identity.node_name.clone(),
-            updated_workspace: None,
+            updated_workspace: outcome.updated_workspace,
             executed_in_peer_vm: Some(false),
             rootfs_digest_hex: None,
         })
@@ -2944,47 +2896,34 @@ impl FabricDaemon {
         timeout_secs: u64,
         workspace_manifest: Option<WorkspaceBundleManifest>,
     ) -> FabricResult<RemoteExecOutcome> {
-        match target_peer {
-            None => {
-                self.run_local_sandboxed_exec(
-                    &command,
-                    timeout_secs,
-                    workspace_manifest.as_ref(),
-                )
-                .await
+        let request = ExecRunPayload {
+            command,
+            timeout_secs,
+            workspace_manifest,
+            source_vm_name: None,
+            rootfs_digest: None,
+            rootfs_epoch: None,
+            env: None,
+            cwd: None,
+            gpu_native: None,
+            exec_id: None,
+            process: None,
+            stdin: None,
+            attestation: None,
+        };
+        let peer = match target_peer {
+            Some(target) if !self.is_this_node(&target).await => {
+                self.resolve_target_peer(&target).await?
             }
-            Some(ref target) if self.is_this_node(target).await => {
-                self.run_local_sandboxed_exec(
-                    &command,
-                    timeout_secs,
-                    workspace_manifest.as_ref(),
-                )
-                .await
-            }
-            Some(target) => {
-                let peer = self.resolve_target_peer(&target).await?;
-                let payload = minicbor::to_vec(ExecRunPayload {
-                    command,
-                    timeout_secs,
-                    workspace_manifest,
-                    source_vm_name: None,
-                    rootfs_digest: None,
-                    rootfs_epoch: None,
-                    env: None,
-                    cwd: None,
-                    gpu_native: None,
-                    exec_id: None,
-                    process: None,
-                    stdin: None,
-                })
-                .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
-                let resp = self
-                    .call_peer_addr(&peer.connect_addr, PeerFrameOp::ExecRun, payload)
-                    .await?;
-                minicbor::decode(&resp.payload)
-                    .map_err(|e| FabricError::InvalidState(format!("decode ExecResult: {e}")))
-            }
-        }
+            _ => return self.run_exec_on_host(&request).await,
+        };
+        let payload = minicbor::to_vec(&request)
+            .map_err(|e| FabricError::InvalidState(format!("encode ExecRun: {e}")))?;
+        let resp = self
+            .call_peer_addr(&peer.connect_addr, PeerFrameOp::ExecRun, payload)
+            .await?;
+        minicbor::decode(&resp.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode ExecResult: {e}")))
     }
 
     /// Execute a command locally or forward over authenticated TCP RPC to a target peer.
@@ -3147,7 +3086,7 @@ impl FabricDaemon {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
                 let outcome = if req.gpu_native.is_some() {
-                    self.execute_native_gpu_exec(&req).await
+                    self.run_exec_on_host(&req).await
                 } else {
                     self.execute_in_rootfs_matched_warm_peer_vm(&req).await
                 };
@@ -5611,170 +5550,29 @@ impl FabricDaemon {
         }
     }
 
-    /// Run a binary on this host itself, as the user of the daemon. Fails with `Unsupported` if it has process state or an id, which only a guest agent applies.
+    /// Run a binary in the process sandbox of this host. Fails with `Unsupported`, and has not started it, if it has process state or an id, which only a guest agent applies, or if [`Self::run_in_sandbox`] refuses it.
     pub(crate) async fn run_local_exec_binary(&self, req: &ExecBinaryPayload) -> FabricResult<ExecBinaryOutcome> {
         if req.needs_process_support() {
             return Err(outside_guest(&self.identity.node_name));
         }
-        let work_root = self.config.state_dir.join("exec-work");
-        fs::create_dir_all(&work_root)
-            .map_err(|e| FabricError::Transport(format!("create exec-work: {e}")))?;
-        let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
-        let run_dir = work_root.join(format!("binfmt-{seq}"));
-        let _ = fs::remove_dir_all(&run_dir);
-        fs::create_dir_all(&run_dir)
-            .map_err(|e| FabricError::Transport(format!("create binfmt workdir: {e}")))?;
-
-        let mut orig_hashes: BTreeMap<String, (u32, [u8; 32])> = BTreeMap::new();
-        if let Some(ref manifest) = req.workspace_manifest {
-            for entry in &manifest.files {
-                let safe_rel = validate_safe_rel_path(&entry.rel_path)?;
-                let target = run_dir.join(safe_rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| FabricError::Transport(format!("mkdir parent: {e}")))?;
-                }
-                let data = self.cas_get(entry.digest).await?;
-                orig_hashes.insert(
-                    entry.rel_path.clone(),
-                    (entry.mode & 0o777, *blake3::hash(&data).as_bytes()),
-                );
-                fs::write(&target, &data).map_err(|e| {
-                    FabricError::Transport(format!("write {}: {e}", target.display()))
-                })?;
-                #[cfg(unix)]
-                {
-                    let _ = fs::set_permissions(
-                        &target,
-                        std::fs::Permissions::from_mode(entry.mode & 0o777),
-                    );
-                }
-            }
-        }
-
-        let bin_path = run_dir.join(".fabric-binfmt-exec");
-        fs::write(&bin_path, &req.binary_bytes)
-            .map_err(|e| FabricError::Transport(format!("write binfmt binary: {e}")))?;
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755));
-        }
-
-        let eff_cwd = if let Some(ref c) = req.cwd {
-            if let Some(sub) = c.strip_prefix("/workspace/") {
-                if validate_safe_rel_path(sub).is_ok() && run_dir.join(sub).is_dir() {
-                    run_dir.join(sub)
-                } else {
-                    run_dir.clone()
-                }
-            } else {
-                run_dir.clone()
-            }
-        } else {
-            run_dir.clone()
-        };
-
-        let mut cmd = tokio::process::Command::new(&bin_path);
-        if req.argv.len() > 1 {
-            cmd.args(&req.argv[1..]);
-        }
-        cmd.current_dir(&eff_cwd)
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
-            )
-            .env("HOME", &self.config.state_dir)
-            .env("TMPDIR", std::env::temp_dir())
-            .env("FABRIC_REMEXEC_DEPTH", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        for (k, v) in &req.env {
-            if !matches!(k.as_str(), "PATH" | "HOME" | "TMPDIR" | "LD_LIBRARY_PATH" | "LD_PRELOAD") {
-                cmd.env(k, v);
-            }
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&run_dir);
-                return Err(FabricError::Transport(format!("spawn foreign binary: {e}")));
-            }
-        };
-        if let Some(mut stdin_pipe) = child.stdin.take() {
-            let input = req.stdin.clone();
-            tokio::spawn(async move {
-                if !input.is_empty() {
-                    let _ = stdin_pipe.write_all(&input).await;
-                }
-                let _ = stdin_pipe.shutdown().await;
-            });
-        }
-        let out_res = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
-        let _ = fs::remove_file(&bin_path);
-
-        let updated_workspace = if let Ok(raw_files) = collect_workspace_files(&run_dir) {
-            let mut changed = false;
-            for (rel, mode, data) in &raw_files {
-                let h = *blake3::hash(data).as_bytes();
-                if orig_hashes.get(rel).copied() != Some((*mode & 0o777, h)) {
-                    changed = true;
-                    break;
-                }
-            }
-            if changed {
-                let prev_entries: BTreeMap<String, WorkspaceFileEntry> = req
-                    .workspace_manifest
-                    .as_ref()
-                    .map(|m| {
-                        m.files
-                            .iter()
-                            .map(|e| (e.rel_path.clone(), e.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut entries = Vec::with_capacity(raw_files.len());
-                for (rel_path, mode, data) in raw_files {
-                    let h = *blake3::hash(&data).as_bytes();
-                    if orig_hashes.get(&rel_path).copied() == Some((mode & 0o777, h)) {
-                        if let Some(prev) = prev_entries.get(&rel_path) {
-                            entries.push(prev.clone());
-                            continue;
-                        }
-                    }
-                    if let Ok((dig, _, _)) = self.cas_put(&data).await {
-                        entries.push(WorkspaceFileEntry {
-                            rel_path,
-                            mode,
-                            digest: dig,
-                            size_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),
-                            owner: None,
-                        });
-                    }
-                }
-                let workspace_id =
-                    req.workspace_manifest.as_ref().and_then(|m| m.workspace_id.clone());
-                // On the host itself no file has an owner that a guest would know.
-                Some(WorkspaceBundleManifest::new(workspace_id, None, None, entries))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let _ = fs::remove_dir_all(&run_dir);
-        let output = out_res
-            .map_err(|_| FabricError::Transport("foreign binary execution timed out".into()))?
-            .map_err(|e| FabricError::Transport(format!("wait foreign binary: {e}")))?;
+        let outcome = self
+            .run_in_sandbox(HostCommand {
+                argv: &req.argv,
+                env: &req.env,
+                cwd: req.cwd.as_deref(),
+                stdin: &req.stdin,
+                timeout: Duration::from_secs(60),
+                workspace: req.workspace_manifest.as_ref(),
+                binary: Some(&req.binary_bytes),
+                gpu: None,
+            })
+            .await?;
         Ok(ExecBinaryOutcome {
             executed_on_node: self.identity.node_name.clone(),
-            exit_code: output.status.code().unwrap_or(1),
-            stdout: output.stdout,
-            stderr: output.stderr,
-            updated_workspace,
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            updated_workspace: outcome.updated_workspace,
         })
     }
 
@@ -8493,6 +8291,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: None,
                     stdin: None,
+                    attestation: None,
                 })
                 .unwrap(),
             ),
@@ -8525,6 +8324,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: Some(ProcessAttributes::default()),
                     stdin: None,
+                    attestation: None,
                 })
                 .unwrap(),
             ),
@@ -8851,6 +8651,7 @@ pub(crate) mod tests {
                     exec_id: None,
                     process: None,
                     stdin: None,
+                    attestation: None,
                 })
                 .unwrap(),
             ),
@@ -8916,10 +8717,15 @@ pub(crate) mod tests {
                 vec!["/bin/echo".into(), "ok".into()],
                 10,
             )
-            .await
-            .unwrap();
-        assert_eq!(out.exit_code, 0);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+            .await;
+        if cfg!(unix) {
+            let out = out.unwrap();
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+        } else {
+            let refused = matches!(&out, Err(e) if e.to_string().contains("no process sandbox"));
+            assert!(refused, "{out:?}");
+        }
 
         // Revocation takes effect immediately on active peer state and incoming frames.
         a.revoke_peer(b.identity().host_id).await.unwrap();

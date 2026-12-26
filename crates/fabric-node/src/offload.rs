@@ -5,6 +5,7 @@ use std::sync::Arc;
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{GuestExecId, GuestFleetResp};
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::AttestationProfile;
 use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::{
@@ -15,6 +16,9 @@ use crate::workspace::WorkspaceBundleManifest;
 
 /// Key of the warm microVM that runs binaries for `x86_64`.
 pub(crate) const X86_WARM_KEY: &str = "x86_64";
+
+/// How the guests of this daemon are attested. It starts none that keeps its memory from the host, so only the signature of what it started vouches for one.
+const GUEST_ATTESTATION: AttestationProfile = AttestationProfile::SignedArtifactOnly;
 
 const WARM_VM_PREFIX: &str = "warm-exec-";
 
@@ -97,18 +101,14 @@ impl FabricDaemon {
         Ok(OffloadSource { vm_name: Some(name), rootfs })
     }
 
-    /// Run `request` on `peer`, or on this host itself for `None`. Fails with `Unsupported` if it did not start because it cannot run there as asked.
+    /// Run `request` on `peer`, or in the process sandbox of this host for `None`. Fails with `Unsupported` if it did not start because it cannot run there as asked.
     pub(crate) async fn run_on(
         &self,
         peer: Option<&PeerEntry>,
         request: &ExecRunPayload,
     ) -> FabricResult<RemoteExecOutcome> {
         let Some(peer) = peer else {
-            return if request.gpu_native.is_some() {
-                self.execute_native_gpu_exec(request).await
-            } else {
-                self.run_exec_on_host(request).await
-            };
+            return self.run_exec_on_host(request).await;
         };
         let _inflight = crate::daemon_m19::InflightOffloadGuard::acquire(
             Arc::clone(&self.inflight_offloads),
@@ -153,6 +153,7 @@ impl FabricDaemon {
                 exec_id: None,
                 process: Some(process.clone()),
                 stdin: Some(data),
+                attestation: None,
             };
             match self.run_on(peer.as_ref(), &request).await {
                 Ok(outcome) => {
@@ -269,6 +270,7 @@ impl FabricDaemon {
             rootfs_epoch: source.rootfs.map(|(_, epoch)| epoch),
             env: None,
             cwd: Some("/workspace".to_string()),
+            attestation: require_gpu.is_some().then_some(GUEST_ATTESTATION),
             gpu_native: require_gpu,
             exec_id: command.exec_id,
             process: command.process,
@@ -400,7 +402,7 @@ pub(crate) fn answer_to_peer<T: minicbor::Encode<()>>(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
 
@@ -422,7 +424,7 @@ mod tests {
     }
 
     /// What `daemon` answers the guest `vm_id_hex`.
-    async fn ask(
+    pub(crate) async fn ask(
         daemon: &FabricDaemon,
         vm_id_hex: Option<&str>,
         request: &GuestFleetReq,
@@ -470,13 +472,18 @@ mod tests {
         (daemon, warm, guest)
     }
 
-    /// The daemons `a` and `b`, of which only `b` has what a microVM boots from.
-    async fn pair_with_bootable_peer(dir: &Path) -> [FabricDaemon; 2] {
-        let bare = LocalHostCapabilities {
+    /// This host, without what a microVM boots from.
+    fn without_boot_files() -> LocalHostCapabilities {
+        LocalHostCapabilities {
             default_kernel: None,
             default_initrd: None,
             ..LocalHostCapabilities::probe()
-        };
+        }
+    }
+
+    /// The daemons `a` and `b`, of which only `b` has what a microVM boots from.
+    async fn pair_with_bootable_peer(dir: &Path) -> [FabricDaemon; 2] {
+        let bare = without_boot_files();
         let bootable = bootable(&bare);
         enrolled_pair_on(dir, [bare, bootable]).await
     }
@@ -495,6 +502,7 @@ mod tests {
             exec_id: process.as_ref().map(|_| ID),
             process,
             stdin: None,
+            attestation: None,
         }
     }
 
@@ -750,7 +758,7 @@ mod tests {
         assert_eq!(op, PeerFrameOp::ExecNotStarted);
         assert!(!marker.exists(), "the command ran for the GPU");
 
-        // The same command without process state runs on the host, as it always has.
+        // The same command without process state runs in the sandbox of the host, which has not the directory of the marker.
         let request = GuestFleetReq::FleetExec {
             peer: Some("b".into()),
             arch: None,
@@ -760,10 +768,35 @@ mod tests {
         };
         let answer = ask(a, None, &request).await;
         assert!(
-            matches!(&answer, GuestFleetResp::ExecResult { exit_code: 0, .. }),
+            matches!(&answer, GuestFleetResp::ExecResult { exit_code, .. } if *exit_code != 0),
             "{answer:?}"
         );
-        assert!(marker.exists());
+        assert!(!marker.exists(), "the command ran outside the sandbox");
+    }
+
+    /// The files of a host look like those of the guest, so a command that ran with them would look right and be wrong.
+    #[tokio::test]
+    async fn a_command_for_the_root_filesystem_of_a_vm_does_not_run_with_that_of_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair_on(tmp.path(), [without_boot_files(), without_boot_files()]).await;
+        let [_, bootable] = &pair_with_bootable_peer(&tmp.path().join("bootable")).await;
+        let request = run(&["true"], None);
+
+        let unsupported = |refused: FabricResult<RemoteExecOutcome>, on: &str| {
+            assert!(matches!(refused, Err(FabricError::Unsupported(_))), "{on}: {refused:?}");
+        };
+        unsupported(a.run_on(None, &request).await, "the asking host");
+        unsupported(b.execute_in_rootfs_matched_warm_peer_vm(&request).await, "a host without a kernel");
+        unsupported(
+            bootable.execute_in_rootfs_matched_warm_peer_vm(&request).await,
+            "a host without the root filesystem",
+        );
+        let peer = a.peers.lock().await.values().next().unwrap().clone();
+        let refused = a.run_on(Some(&peer), &request).await;
+        assert!(
+            matches!(&refused, Err(e) if e.to_string().contains("no warm microVM for 'app'")),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
@@ -784,7 +817,7 @@ mod tests {
         // The other one is asked, and says why it cannot.
         let refused = a.call_peer_to_run::<RemoteExecOutcome>(&known, op, payload).await;
         assert!(
-            matches!(&refused, Err(FabricError::Unsupported(why)) if why.contains("outside a microVM")),
+            matches!(&refused, Err(FabricError::Unsupported(why)) if why.contains("b has no warm microVM for")),
             "{refused:?}"
         );
     }

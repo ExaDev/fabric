@@ -58,6 +58,12 @@ jobs:
         env:
           CI_REQUIRE_FLEET_LIST: ${{ vars.CI_REQUIRE_FLEET_LIST }}
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # A host runs commands of the fleet only in the bubblewrap sandbox, which needs a user namespace.
+      - name: Let the tests use the process sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked --workspace
       # Giving a command another user, limits and capabilities takes root, which the other tests do not get.
       - name: Test the process state of guest commands as root

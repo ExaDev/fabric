@@ -17,6 +17,7 @@ pub mod daemon_m21;
 pub mod daemon_swap;
 pub mod durable_disk;
 pub mod failover;
+mod host_sandbox;
 pub mod hw_identity;
 pub mod l2_tcp_bridge;
 pub mod macos_pkg;

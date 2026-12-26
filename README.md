@@ -45,6 +45,8 @@ scoop install fabric
 
 Standalone binaries, `.pkg`/`.dmg`, `.deb`/`.rpm`, `.msi`, and `SHA256SUMS` are available on the [Releases page](https://github.com/ExaDev/fabric/releases). macOS binaries are ad-hoc signed (not Apple-notarized); if downloaded via a browser, clear quarantine with `xattr -dr com.apple.quarantine <path>`.
 
+A host runs commands of the fleet in a microVM or in a process sandbox, and refuses a command that can have neither. On macOS the sandbox is part of the system. On Linux it is [bubblewrap](https://github.com/containers/bubblewrap), which needs unprivileged user namespaces; the `.deb` and `.rpm` packages recommend it, and other installations need `/usr/bin/bwrap`.
+
 ---
 
 ## Documentation

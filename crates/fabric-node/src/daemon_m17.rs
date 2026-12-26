@@ -14,6 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::net::UnixStream;
 
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, write_framed_bytes};
+use crate::host_sandbox::HostCommand;
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
@@ -146,35 +147,25 @@ impl FabricDaemon {
         }
     }
 
+    /// Run a stage of a pipe in the process sandbox of this host.
     async fn run_local_pipe_stage(&self, req: &PipeStageReq) -> FabricResult<PipeStageResp> {
-        use tokio::io::AsyncWriteExt;
-        use tokio::process::Command;
-
-        let Some((prog, args)) = req.argv.split_first() else {
-            return Err(FabricError::InvalidState("empty pipe stage argv".into()));
-        };
-        let mut child = Command::new(prog)
-            .args(args)
-            .env("FABRIC_REMEXEC_DEPTH", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| FabricError::Transport(format!("spawn pipe stage {prog}: {e}")))?;
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(&req.stdin).await;
-            let _ = sin.shutdown().await;
-        }
-        let timeout = Duration::from_secs(req.timeout_secs.clamp(1, 60));
-        let output = tokio::time::timeout(timeout, child.wait_with_output())
-            .await
-            .map_err(|_| FabricError::Transport("pipe stage timed out".into()))?
-            .map_err(|e| FabricError::Transport(format!("pipe stage wait: {e}")))?;
+        let outcome = self
+            .run_in_sandbox(HostCommand {
+                argv: &req.argv,
+                env: &[],
+                cwd: None,
+                stdin: &req.stdin,
+                timeout: Duration::from_secs(req.timeout_secs.clamp(1, 60)),
+                workspace: None,
+                binary: None,
+                gpu: None,
+            })
+            .await?;
         Ok(PipeStageResp {
             executed_on_node: self.identity.node_name.clone(),
-            exit_code: output.status.code().unwrap_or(1),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
         })
     }
 
