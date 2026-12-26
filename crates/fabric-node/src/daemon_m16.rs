@@ -643,12 +643,7 @@ impl FabricDaemon {
         incoming: ClusterLeaseSyncPayload,
     ) -> ClusterLeaseSyncPayload {
         let now_ms = BootTime::now().as_millis();
-        {
-            let mut owners = self.vip_owners.lock().await;
-            for v in incoming.vips {
-                owners.apply_vip_moved(v);
-            }
-        }
+        self.vips.merge(sender_host_id, incoming.vips).await;
         {
             let mut leases = self.cluster_leases.lock().await;
             for cand in incoming.leases {
@@ -677,10 +672,9 @@ impl FabricDaemon {
             .values()
             .map(|(l, _)| l.clone())
             .collect();
-        let out_vips = self.vip_owners.lock().await.iter().cloned().collect();
         ClusterLeaseSyncPayload {
             leases: out_leases,
-            vips: out_vips,
+            vips: self.vips.records().await,
         }
     }
 
@@ -734,7 +728,7 @@ impl FabricDaemon {
             workspace_id: ws_id,
         } in locals
         {
-            let (vip, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
+            let (vip, _) = derive_vm_vip(self.identity.fabric_id, &vm_name);
             let vip_str = vip.to_string();
             let ws_bytes = self
                 .pack_local_workspace(&vm_id_hex)
@@ -749,7 +743,7 @@ impl FabricDaemon {
                 .flatten()
                 .and_then(|m| m.digest().ok());
 
-            let (epoch, token) = {
+            {
                 let mut leases = self.cluster_leases.lock().await;
                 // A stop takes the VM out of the table before it revokes the lease, which has to stay revoked.
                 if !self.vms.lock().await.contains_key(&vm_id_hex) {
@@ -758,10 +752,17 @@ impl FabricDaemon {
                 let prev = leases.get(&vm_name).map(|(l, _)| l.clone());
                 let (ep, tok) = match prev {
                     Some(p) if p.owner_host_id == self.identity.host_id => {
+                        self.vips.keep(&vm_name, &self.identity.node_name, p.epoch).await;
                         (p.epoch, p.fencing_token.saturating_add(1))
                     }
-                    Some(p) => (p.epoch.saturating_add(1), 1),
-                    None => (1, 1),
+                    other => {
+                        let known = other.map_or(0, |p| p.epoch);
+                        let vip = self
+                            .vips
+                            .take_over(&vm_name, &self.identity.node_name, known)
+                            .await;
+                        (vip.epoch, 1)
+                    }
                 };
                 let shadow = elect_standby_shadow(
                     &vip_str,
@@ -791,20 +792,9 @@ impl FabricDaemon {
                     workspace_manifest_cbor: ws_bytes,
                 };
                 leases.insert(vm_name.clone(), (lease, now_ms));
-                (ep, tok)
-            };
-            let _ = token;
+            }
             self.ssh_proxy
                 .register_vm_endpoint(&vm_name, vip, self.identity.host_id);
-            let mut owners = self.vip_owners.lock().await;
-            owners.apply_vip_moved(VipMovedRecord {
-                vm_name,
-                wg_vip: vip_str,
-                nat46_v4: nat46.to_string(),
-                owner_host_id: self.identity.host_id,
-                owner_node: self.identity.node_name.clone(),
-                epoch,
-            });
         }
     }
 
@@ -852,7 +842,7 @@ impl FabricDaemon {
                 .values()
                 .map(|(l, _)| l.clone())
                 .collect(),
-            vips: self.vip_owners.lock().await.iter().cloned().collect(),
+            vips: self.vips.records().await,
         };
         let Ok(enc) = minicbor::to_vec(&payload_obj) else {
             return;
@@ -975,14 +965,16 @@ impl FabricDaemon {
             }
         }
 
-        let next_epoch = expired.epoch.saturating_add(1);
         let now_ms = BootTime::now().as_millis();
-        let (vip, nat46) = derive_vm_vip(self.identity.fabric_id, &expired.vm_name);
+        let vip = self
+            .vips
+            .take_over(&expired.vm_name, &self.identity.node_name, expired.epoch)
+            .await;
         let new_lease = ClusterVmLease {
             owner_host_id: self.identity.host_id,
             owner_node: self.identity.node_name.clone(),
             owner_arch: std::env::consts::ARCH.to_string(),
-            epoch: next_epoch,
+            epoch: vip.epoch,
             fencing_token: 1,
             active_vm_id_hex: Some(info.vm_id_hex.clone()),
             ..expired.clone()
@@ -991,14 +983,6 @@ impl FabricDaemon {
             .lock()
             .await
             .insert(expired.vm_name.clone(), (new_lease, now_ms));
-        self.vip_owners.lock().await.apply_vip_moved(VipMovedRecord {
-            vm_name: expired.vm_name.clone(),
-            wg_vip: vip.to_string(),
-            nat46_v4: nat46.to_string(),
-            owner_host_id: self.identity.host_id,
-            owner_node: self.identity.node_name.clone(),
-            epoch: next_epoch,
-        });
         Ok(())
     }
 
@@ -1186,10 +1170,9 @@ impl FabricDaemon {
             // Resolve current owner via VIP-Moved / fleet list and dial over multi-path.
             let target_peer = {
                 let vip_owner = self
-                    .vip_owners
-                    .lock()
+                    .vips
+                    .owner(vm_name_or_id)
                     .await
-                    .get(vm_name_or_id)
                     .map(|v| v.owner_host_id);
                 if let Some(hid) = vip_owner {
                     self.peers.lock().await.get(&hid).cloned()

@@ -23,7 +23,7 @@ use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::core_vmm::driver::call_worker;
 use fabric_vmm::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
 use minicbor::{Decode, Encode};
-use overwire::{VipMovedRecord, derive_vm_vip};
+use overwire::derive_vm_vip;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -1763,15 +1763,9 @@ impl FabricDaemon {
                 info: moved_info,
             },
         );
-        let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
-        self.vip_owners.lock().await.apply_vip_moved(VipMovedRecord {
-            vm_name: vm_name.clone(),
-            wg_vip: vip6.to_string(),
-            nat46_v4: nat46.to_string(),
-            owner_host_id: dst_peer.meta.host_id,
-            owner_node: dst_peer.meta.node_name.clone(),
-            epoch: BootTime::now().as_millis(),
-        });
+        self.vips
+            .moved(&vm_name, dst_peer.meta.host_id, &dst_peer.meta.node_name)
+            .await;
         if moved_persistent {
             self.remove_persistent_vm_record(&vm_name);
         }
@@ -2571,10 +2565,9 @@ impl FabricDaemon {
             return Some(crate::daemon_m16::TcpStreamOrUnix::Unix(u));
         }
         let vip_owner = self
-            .vip_owners
-            .lock()
+            .vips
+            .owner(vm_name_or_id)
             .await
-            .get(vm_name_or_id)
             .map(|v| v.owner_host_id);
         let mut peers = Vec::new();
         if let Some(hid) = vip_owner {

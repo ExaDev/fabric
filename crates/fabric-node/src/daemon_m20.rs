@@ -23,7 +23,7 @@ use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
 use minicbor::{Decode, Encode};
-use overwire::{VipMovedRecord, derive_vm_vip};
+use overwire::derive_vm_vip;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -682,19 +682,19 @@ impl FabricDaemon {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn publish_vip_and_lease(&self, vm_name: &str, vm_id_hex: &str, vcpus: u32, memory_bytes: u64, workspace_id: Option<String>, persistent: bool, enable_gpu: bool, shadow_node: Option<String>) {
-        let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, vm_name);
-        let next_epoch = {
+        let (vip6, _) = derive_vm_vip(self.identity.fabric_id, vm_name);
+        let (lease, vip) = {
             let mut leases = self.cluster_leases.lock().await;
             let prev_ep = leases.get(vm_name).map_or(0, |(l, _)| l.epoch);
             let prev_tok = leases.get(vm_name).map_or(0, |(l, _)| l.fencing_token);
-            let next_ep = prev_ep.saturating_add(1);
+            let vip = self.vips.take_over(vm_name, &self.identity.node_name, prev_ep).await;
             let lease = ClusterVmLease {
                 vm_name: vm_name.to_string(),
-                wg_vip: vip6.to_string(),
+                wg_vip: vip.wg_vip.clone(),
                 owner_host_id: self.identity.host_id,
                 owner_node: self.identity.node_name.clone(),
                 owner_arch: std::env::consts::ARCH.to_string(),
-                epoch: next_ep,
+                epoch: vip.epoch,
                 fencing_token: prev_tok.saturating_add(1),
                 lease_ttl_ms: 15_000,
                 standby_shadow_node: shadow_node,
@@ -710,22 +710,13 @@ impl FabricDaemon {
             };
             let now_ms = BootTime::now().as_millis();
             leases.insert(vm_name.to_string(), (lease.clone(), now_ms));
-            let vip_rec = VipMovedRecord {
-                vm_name: vm_name.to_string(),
-                wg_vip: vip6.to_string(),
-                nat46_v4: nat46.to_string(),
-                owner_host_id: self.identity.host_id,
-                owner_node: self.identity.node_name.clone(),
-                epoch: next_ep,
-            };
-            self.vip_owners.lock().await.apply_vip_moved(vip_rec.clone());
             self.ssh_proxy
                 .register_vm_endpoint(vm_name, vip6, self.identity.host_id);
-            (next_ep, lease, vip_rec)
+            (lease, vip)
         };
         let payload = ClusterLeaseSyncPayload {
-            leases: vec![next_epoch.1],
-            vips: vec![next_epoch.2],
+            leases: vec![lease],
+            vips: vec![vip],
         };
         if let Ok(enc) = minicbor::to_vec(&payload) {
             let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
@@ -1361,15 +1352,9 @@ impl FabricDaemon {
                 info: moved_info,
             },
         );
-        let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
-        self.vip_owners.lock().await.apply_vip_moved(VipMovedRecord {
-            vm_name: vm_name.clone(),
-            wg_vip: vip6.to_string(),
-            nat46_v4: nat46.to_string(),
-            owner_host_id: dst_peer.meta.host_id,
-            owner_node: dst_peer.meta.node_name.clone(),
-            epoch: BootTime::now().as_millis(),
-        });
+        self.vips
+            .moved(&vm_name, dst_peer.meta.host_id, &dst_peer.meta.node_name)
+            .await;
         if moved_persistent {
             self.remove_persistent_vm_record(&vm_name);
         }
@@ -2464,10 +2449,9 @@ impl FabricDaemon {
         }
         let target_peer = {
             let vip_owner = self
-                .vip_owners
-                .lock()
+                .vips
+                .owner(vm_name_or_id)
                 .await
-                .get(vm_name_or_id)
                 .map(|v| v.owner_host_id);
             if let Some(hid) = vip_owner {
                 self.peers.lock().await.get(&hid).cloned()
