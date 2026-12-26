@@ -14,10 +14,12 @@ fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
 async-trait.workspace = true
 blake3.workspace = true
+curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 minicbor.workspace = true
 serde.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

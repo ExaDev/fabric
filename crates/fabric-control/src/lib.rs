@@ -12,6 +12,7 @@ pub mod principals;
 pub mod route_table;
 pub mod stack_catalogue;
 pub mod stack_release;
+pub mod vault;
 pub mod zero_trust;
 
 use std::collections::{BTreeMap, BTreeSet};

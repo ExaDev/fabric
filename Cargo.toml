@@ -33,6 +33,7 @@ repository = "https://github.com/ExaDev/fabric"
 [workspace.dependencies]
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 blake3 = "1.5"
+curve25519-dalek = { version = "4", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "zeroize"] }
 rustix = { version = "1", features = ["time"] }
 serde = { version = "1", features = ["derive"] }

@@ -903,6 +903,7 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "blake3",
+ "curve25519-dalek",
  "ed25519-dalek",
  "fabric-schema",
  "fabric-traits",
@@ -910,6 +911,7 @@ dependencies = [
  "minicbor",
  "serde",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
