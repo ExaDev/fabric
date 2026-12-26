@@ -20,6 +20,7 @@ fabric-otel = { path = "../fabric-otel" }
 fabric-proxy = { path = "../fabric-proxy" }
 fabric-sched = { path = "../fabric-sched" }
 fabric-vmm = { path = "../fabric-vmm" }
+aes-gcm = "0.10.3"
 async-trait.workspace = true
 blake3.workspace = true
 cascade-leasefs.workspace = true
@@ -27,6 +28,7 @@ clap.workspace = true
 ed25519-dalek.workspace = true
 linkd-fabric.workspace = true
 minicbor.workspace = true
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 overwire.workspace = true
 serde.workspace = true
@@ -36,6 +38,7 @@ zeroize.workspace = true
 chacha20poly1305 = { version = "0.11", features = ["zeroize", "getrandom"] }
 
 [target.'cfg(unix)'.dependencies]
+rustls-native-certs = "0.8.5"
 devlease.workspace = true
 rustix = { version = "1", features = ["fs", "net"] }
 
@@ -48,8 +51,10 @@ name = "fabricd"
 path = "src/bin/fabricd.rs"
 
 [dev-dependencies]
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ext4-view.workspace = true

@@ -786,6 +786,9 @@ pub enum GuestFleetReq {
         #[n(0)]
         epoch: u64,
     },
+    /// Open a stream for HTTP requests that need a credential. Answered with `StreamReady`, after which the host is an egress gateway on the connection, or with `Error`.
+    #[n(28)]
+    EgressStream,
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.

@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 
-use fabric_guest_init::otlp;
+use fabric_guest_init::relay;
 use fabric_guest_init::seams::send_fleet_rpc;
 use fabric_node::daemon::{
     send_daemon_request, DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon,
@@ -77,7 +77,7 @@ async fn every_guest_endpoint_reaches_the_ring_of_the_host() {
     serve_fleet(&daemon, &fleet, Some(VM));
     let socket = dir.path().join("otel.sock");
     let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let bound = otlp::start(&[any_port; 2], &socket, fleet.to_str()).unwrap();
+    let bound = relay::listen(&[any_port; 2], &socket, &GuestFleetReq::OtlpStream, fleet.to_str()).unwrap();
     let [first, second] = bound[..] else {
         panic!("expected two addresses: {bound:?}")
     };
@@ -134,7 +134,7 @@ async fn telemetry_without_a_vm_is_refused_and_the_guest_connection_closed() {
     assert!(matches!(answer, GuestFleetResp::Error { .. }), "{answer:?}");
 
     let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let bound = otlp::start(&[any_port], &dir.path().join("otel.sock"), fleet.to_str()).unwrap();
+    let bound = relay::listen(&[any_port], &dir.path().join("otel.sock"), &GuestFleetReq::OtlpStream, fleet.to_str()).unwrap();
     let address = bound[0];
     let read = tokio::task::spawn_blocking(move || {
         TcpStream::connect(address).unwrap().read(&mut [0; 1]).unwrap()

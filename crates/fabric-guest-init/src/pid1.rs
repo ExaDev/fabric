@@ -667,9 +667,10 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     };
 
     if flags.daemon_mode && (is_pid1 || force_pid1) {
-        // Before sshd starts, which hands the endpoint to its sessions. The host must not read the telemetry of a confidential guest.
+        // Before sshd starts, which hands the OTLP endpoint to its sessions. The host must not read the telemetry or the requests of a confidential guest.
         if !flags.cvm {
             crate::otlp::start_in_guest();
+            crate::egress::start_in_guest();
         }
         if let Some(ref dev) = flags.rootfs_dev {
             switch_to_persistent_rootfs(dev, workspace_mounted)?;

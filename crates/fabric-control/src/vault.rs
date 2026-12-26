@@ -13,6 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
@@ -49,6 +51,15 @@ fn invalid(reason: impl fmt::Display) -> FabricError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
 #[cbor(transparent)]
 pub struct VaultId(#[cbor(with = "minicbor::bytes")] pub [u8; 16]);
+
+impl VaultId {
+    /// An id that no other vault has.
+    pub fn random() -> FabricResult<Self> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|e| invalid(format!("no randomness for an id: {e}")))?;
+        Ok(Self(bytes))
+    }
+}
 
 /// A point that commits to one coefficient of a polynomial, in its compressed form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -193,6 +204,17 @@ impl VaultSharing {
     /// How many holders recover the secret together.
     pub fn threshold(&self) -> usize {
         self.commitments.len()
+    }
+
+    /// Fail with `Denied` unless `share` is of this sharing and lies on the committed polynomial.
+    pub fn check(&self, share: &VaultShare) -> FabricResult<()> {
+        if (share.vault_id, share.epoch) != (self.vault_id, self.epoch) {
+            return denied("a share is of another sharing");
+        }
+        if share.value.commitment() != committed_at(&self.commitments, &share.holder)? {
+            return denied("a share does not match the commitments of its sharing");
+        }
+        Ok(())
     }
 }
 
@@ -387,12 +409,7 @@ impl VaultKey {
     pub fn recover(sharing: &VaultSharing, shares: &[VaultShare]) -> FabricResult<Self> {
         let mut values = BTreeMap::new();
         for share in shares {
-            if (share.vault_id, share.epoch) != (sharing.vault_id, sharing.epoch) {
-                return denied("a share is of another sharing");
-            }
-            if share.value.commitment() != committed_at(&sharing.commitments, &share.holder)? {
-                return denied("a share does not match the commitments of its sharing");
-            }
+            sharing.check(share)?;
             values.insert(share.holder, &share.value);
         }
         if values.len() < sharing.threshold() {
@@ -404,12 +421,48 @@ impl VaultKey {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Encrypt `secret` so that only this key opens it, and only for `purpose`, which is what the secret may be used for. The purpose is not stored, so a host cannot use the secret for something else by editing its record.
+    pub fn seal(&self, secret: &[u8], purpose: &[u8]) -> FabricResult<SealedSecret> {
+        let mut nonce = [0; 12];
+        getrandom::fill(&mut nonce).map_err(|e| invalid(format!("no randomness for a nonce: {e}")))?;
+        let ciphertext = self
+            .cipher()
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: secret, aad: purpose })
+            .map_err(|_| invalid("a secret is too large to seal"))?;
+        Ok(SealedSecret { nonce, ciphertext })
+    }
+
+    /// Decrypt what [`Self::seal`] made. Fails with `Denied` when this is another key, or `sealed` or `purpose` is not the same.
+    pub fn open(&self, sealed: &SealedSecret, purpose: &[u8]) -> FabricResult<Zeroizing<Vec<u8>>> {
+        self.cipher()
+            .decrypt(
+                Nonce::from_slice(&sealed.nonce),
+                Payload { msg: &sealed.ciphertext, aad: purpose },
+            )
+            .map(Zeroizing::new)
+            .or_else(|_| denied("a sealed secret does not open"))
+    }
+
+    fn cipher(&self) -> Aes256Gcm {
+        Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*self.0))
+    }
 }
 
 impl fmt::Debug for VaultKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("VaultKey")
     }
+}
+
+/// Bytes that a [`VaultKey`] encrypted.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct SealedSecret {
+    #[cbor(n(1), with = "minicbor::bytes")]
+    nonce: [u8; 12],
+    #[cbor(n(2), with = "minicbor::bytes")]
+    ciphertext: Vec<u8>,
 }
 
 /// The value at zero of the polynomial through `values`, which lie at the points of the hosts.
