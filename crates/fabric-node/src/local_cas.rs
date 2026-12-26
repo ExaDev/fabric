@@ -52,7 +52,7 @@ pub async fn open(state_dir: &Path) -> FabricResult<LocalCasLeaseStore> {
     carry_over(&root)?;
     let store = LocalCasLeaseStore::open(root, LeaseTimingPolicy::default())?;
     // The first epoch belongs to the store itself, whose generation is durable by now. A checkpoint needs an epoch above its own number, so the first one would be refused without it.
-    if store.latest_fsync_epoch().await? == 0 {
+    if store.latest_fsync_epoch().await? == u64::MAX {
         store.advance_fsync_epoch().await?;
     }
     Ok(store)
@@ -82,7 +82,7 @@ fn carry_over(root: &Path) -> FabricResult<()> {
     }
     let fences = Fences {
         persisted_gen: earlier.persisted_gen,
-        fences: earlier.fences,
+        fences: BTreeMap::new(),
         pinned: earlier.pinned,
         latest_root: earlier.latest_root,
         fsync_epoch: earlier.fsync_epoch,
