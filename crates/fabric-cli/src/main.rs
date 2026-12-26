@@ -442,6 +442,12 @@ enum VmSubCmd {
         /// The static `fabric-stub-exec` of remexec, embedded at lib/fabric/fabric-stub-exec. A guest kernel with the exec hook starts it for a command that may run elsewhere.
         #[arg(long)]
         exec_stub: Option<PathBuf>,
+        /// The `sockbridge-ebpf` BPF object of sockbridge, embedded at lib/fabric/sockbridge-ebpf.o. With it the guest kernel refuses a bind that conflicts with a listener of another microVM in every network namespace of the guest.
+        #[arg(long, requires = "sockbridge_unix_connect")]
+        sockbridge_ebpf: Option<PathBuf>,
+        /// The `sockbridge-unix-connect` BPF object of the same build, embedded at lib/fabric/sockbridge-unix-connect.o.
+        #[arg(long, requires = "sockbridge_ebpf")]
+        sockbridge_unix_connect: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -2002,14 +2008,26 @@ async fn dispatch_daemon_or_probe(
                 modules_dir,
                 cuda_shim,
                 exec_stub,
+                sockbridge_ebpf,
+                sockbridge_unix_connect,
                 out,
             } => {
                 let extras: Vec<(&str, &Path, u32)> = [
-                    ("lib/fabric/libcuda.so.1", cuda_shim.as_deref()),
-                    ("lib/fabric/fabric-stub-exec", exec_stub.as_deref()),
+                    ("lib/fabric/libcuda.so.1", cuda_shim.as_deref(), 0o755),
+                    ("lib/fabric/fabric-stub-exec", exec_stub.as_deref(), 0o755),
+                    (
+                        "lib/fabric/sockbridge-ebpf.o",
+                        sockbridge_ebpf.as_deref(),
+                        0o644,
+                    ),
+                    (
+                        "lib/fabric/sockbridge-unix-connect.o",
+                        sockbridge_unix_connect.as_deref(),
+                        0o644,
+                    ),
                 ]
                 .into_iter()
-                .filter_map(|(dest, src)| Some((dest, src?, 0o755)))
+                .filter_map(|(dest, src, mode)| Some((dest, src?, mode)))
                 .collect();
                 let bytes = build_guest_initrd_cpio_with_extras(
                     &init_bin,

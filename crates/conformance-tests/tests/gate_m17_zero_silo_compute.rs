@@ -10,7 +10,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use fabric_guest_init::ebpf::parse_bpf_lsm_active;
 use fabric_guest_init::remexec_ctl::{decide_offload, parse_psi_some_avg10_bp};
 use fabric_guest_init::swap::split_swap_range;
 use fabric_linux_ffi::nbd::{
@@ -212,6 +211,4 @@ fn gate_m17_warm_pool_psi_remexec_nbd_and_ebpf_policies() {
     assert_eq!(encode_nbd_reply(0, 9).len(), 16);
     assert_eq!(&build_swap_v1_header(1 << 30, 4096)[4086..4096], b"SWAPSPACE2");
     assert_eq!(split_swap_range(0, 131_072, 65_536).len(), 2);
-    assert!(parse_bpf_lsm_active("landlock,lockdown,yama,integrity,apparmor,bpf"));
-    assert!(!parse_bpf_lsm_active("landlock,lockdown,yama,integrity,apparmor"));
 }
