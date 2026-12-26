@@ -10,6 +10,7 @@
 pub mod machine_ownership;
 pub mod principals;
 pub mod route_table;
+pub mod sealed;
 pub mod stack_catalogue;
 pub mod stack_release;
 pub mod vault;
@@ -34,6 +35,7 @@ use fabric_traits::{
 use minicbor::{Decode, Encode};
 
 use crate::machine_ownership::MachineOwnershipRegistry;
+use crate::sealed::{Between, EncryptedMessage};
 
 /// Signed CBOR payload inside a hardware/worker boot attestation quote.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -47,6 +49,9 @@ pub struct BootQuotePayload {
     pub profile_kind: String,
     #[n(4)]
     pub measurements_digest: Digest32,
+    /// Public half of a [`sealed::MessageKey`] that the guest made for this quote, which a released key is encrypted to.
+    #[cbor(n(5), with = "minicbor::bytes")]
+    pub ephemeral_public_key: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -82,6 +87,28 @@ impl QuorumState {
         self.active_nonces.remove(&host_id);
         self.enrolment_challenges.remove(&host_id);
         self.verified_quotes.remove(&host_id);
+    }
+
+    /// Check a boot quote, which answers the challenge `nonce` that its host was issued last.
+    fn accept_boot_quote(&mut self, quote_cbor: &[u8], nonce: &[u8; 32]) -> FabricResult<BootQuotePayload> {
+        let env: CoseSign1Envelope = minicbor::decode(quote_cbor)
+            .map_err(|e| FabricError::Denied(format!("decode quote COSE_Sign1: {e}")))?;
+        let payload: BootQuotePayload = minicbor::decode(&env.payload)
+            .map_err(|e| FabricError::Denied(format!("decode BootQuotePayload: {e}")))?;
+        let vk = self
+            .trusted_keys
+            .get(&payload.host_id)
+            .ok_or_else(|| FabricError::Denied("untrusted host signing key on quote".into()))?;
+        env.verify_ed25519(vk, b"fabric-boot-quote")?;
+
+        if payload.nonce != *nonce {
+            return Err(FabricError::Denied("boot quote nonce mismatch".into()));
+        }
+        if self.active_nonces.get(&payload.host_id) != Some(nonce) {
+            return Err(FabricError::Denied("boot quote nonce stale or never issued".into()));
+        }
+        self.verified_quotes.insert(payload.host_id, *nonce);
+        Ok(payload)
     }
 }
 
@@ -571,26 +598,7 @@ impl AttestationVerifier for ControlQuorum {
             .inner
             .lock()
             .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
-        let env: CoseSign1Envelope = minicbor::decode(quote_cbor)
-            .map_err(|e| FabricError::Denied(format!("decode quote COSE_Sign1: {e}")))?;
-        let payload: BootQuotePayload = minicbor::decode(&env.payload)
-            .map_err(|e| FabricError::Denied(format!("decode BootQuotePayload: {e}")))?;
-        let vk = g
-            .trusted_keys
-            .get(&payload.host_id)
-            .ok_or_else(|| FabricError::Denied("untrusted host signing key on quote".into()))?;
-        env.verify_ed25519(vk, b"fabric-boot-quote")?;
-
-        if payload.nonce != *nonce {
-            return Err(FabricError::Denied("boot quote nonce mismatch".into()));
-        }
-        let expected_active = g.active_nonces.get(&payload.host_id).copied();
-        if expected_active != Some(*nonce) {
-            return Err(FabricError::Denied(
-                "boot quote nonce stale or never issued".into(),
-            ));
-        }
-        g.verified_quotes.insert(payload.host_id, *nonce);
+        g.accept_boot_quote(quote_cbor, nonce)?;
         Ok(true)
     }
 
@@ -615,31 +623,18 @@ impl AttestationVerifier for ControlQuorum {
         Ok(!env.payload.is_empty())
     }
 
-    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8]) -> FabricResult<Vec<u8>> {
-        let expected_nonce = {
-            let g = self
-                .inner
-                .lock()
-                .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
-            Self::check_quorum_online(&g)?;
-            g.active_nonces.get(&host_id).copied().ok_or_else(|| {
-                FabricError::Denied("no active attestation nonce issued for KEK release".into())
-            })?
-        };
-
-        self.verify_boot_quote(quote_cbor, &expected_nonce).await?;
-
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
-        // Single-use nonce invalidation after KEK release prevents replay!
+    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8], kek: &[u8; 32]) -> FabricResult<Vec<u8>> {
+        let mut g = self.lock_with_majority()?;
+        let nonce = g.active_nonces.get(&host_id).copied().ok_or_else(|| {
+            FabricError::Denied("no active attestation nonce issued for KEK release".into())
+        })?;
+        let quote = g.accept_boot_quote(quote_cbor, &nonce)?;
+        let between = Between { from: g.local_host_id, to: host_id };
+        let released = EncryptedMessage::new(&quote.ephemeral_public_key, between, kek)?;
+        // One quote releases one key.
         g.active_nonces.remove(&host_id);
-        let mut h = blake3::Hasher::new();
-        h.update(b"fabric/cvm_kek_release/v1");
-        h.update(&host_id.0);
-        h.update(&expected_nonce);
-        Ok(h.finalize().as_bytes().to_vec())
+        minicbor::to_vec(&released)
+            .map_err(|e| FabricError::InvalidState(format!("encode a released KEK: {e}")))
     }
 
     async fn issue_quorum_clock_and_entropy(&self) -> FabricResult<QuorumClockStamp> {
@@ -901,11 +896,13 @@ mod tests {
 
         // 4. AttestationVerifier nonces + boot quote + KEK release + replay block.
         let nonce = quorum.issue_attestation_nonce(voters[1]).await.unwrap();
+        let guest_key = sealed::MessageKey::new().unwrap();
         let quote = BootQuotePayload {
             host_id: voters[1],
             nonce,
             profile_kind: "sev-snp".into(),
             measurements_digest: Digest32([0x44; 32]),
+            ephemeral_public_key: guest_key.public_key().to_vec(),
         };
         let quote_cbor = minicbor::to_vec(sign_payload(
             &sks[1].1,
@@ -914,9 +911,13 @@ mod tests {
             b"fabric-boot-quote",
         ))
         .unwrap();
-        let kek = quorum.release_kek(voters[1], &quote_cbor).await.unwrap();
-        assert_eq!(kek.len(), 32);
+        let kek = [0x5a; 32];
+        let released = quorum.release_kek(voters[1], &quote_cbor, &kek).await.unwrap();
+        assert!(!released.windows(kek.len()).any(|part| part == kek));
+        let released: EncryptedMessage = minicbor::decode(&released).unwrap();
+        let between = Between { from: voters[0], to: voters[1] };
+        assert_eq!(guest_key.open(&released, between).unwrap().as_slice(), kek);
         // Replay with same quote fails closed!
-        assert!(quorum.release_kek(voters[1], &quote_cbor).await.is_err());
+        assert!(quorum.release_kek(voters[1], &quote_cbor, &kek).await.is_err());
     }
 }

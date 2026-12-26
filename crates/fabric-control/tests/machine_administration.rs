@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use ed25519_dalek::SigningKey;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
+use fabric_control::sealed::MessageKey;
 use fabric_control::{BootQuotePayload, ControlQuorum};
 use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope};
 use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
@@ -439,12 +440,15 @@ fn a_budget_ends_with_the_ownership_that_set_it() {
     assert_eq!(f.budgets(), []);
 }
 
+const KEK: [u8; 32] = [0x5a; 32];
+
 fn quote(nonce: [u8; 32]) -> Vec<u8> {
     let payload = BootQuotePayload {
         host_id: id(MACHINE),
         nonce,
         profile_kind: "signed-worker-quote".into(),
         measurements_digest: Digest32([5; 32]),
+        ephemeral_public_key: MessageKey::new().unwrap().public_key().to_vec(),
     };
     let envelope = CoseSign1Envelope::sign_ed25519(
         &key(MACHINE),
@@ -461,12 +465,12 @@ fn quote(nonce: [u8; 32]) -> Vec<u8> {
 async fn a_revoked_machine_gets_no_kek() {
     let mut f = Fixture::new();
     let nonce = f.quorum.issue_attestation_nonce(id(MACHINE)).await.unwrap();
-    f.quorum.release_kek(id(MACHINE), &quote(nonce)).await.unwrap();
+    f.quorum.release_kek(id(MACHINE), &quote(nonce), &KEK).await.unwrap();
 
     // A nonce from before the revocation is worth nothing after it.
     let nonce = f.quorum.issue_attestation_nonce(id(MACHINE)).await.unwrap();
     f.revoke(f.revocation().sign(&[&key(ALICE)]).unwrap()).unwrap();
-    assert!(f.quorum.release_kek(id(MACHINE), &quote(nonce)).await.is_err());
+    assert!(f.quorum.release_kek(id(MACHINE), &quote(nonce), &KEK).await.is_err());
     assert!(f.quorum.verify_boot_quote(&quote(nonce), &nonce).await.is_err());
     assert!(f.quorum.issue_attestation_nonce(id(MACHINE)).await.is_err());
 
@@ -474,7 +478,7 @@ async fn a_revoked_machine_gets_no_kek() {
     let restarted = Fixture::new().quorum;
     let nonce = restarted.issue_attestation_nonce(id(MACHINE)).await.unwrap();
     restarted.load_revocations(&f.registry).unwrap();
-    assert!(restarted.release_kek(id(MACHINE), &quote(nonce)).await.is_err());
+    assert!(restarted.release_kek(id(MACHINE), &quote(nonce), &KEK).await.is_err());
     assert!(restarted.issue_attestation_nonce(id(MACHINE)).await.is_err());
 }
 

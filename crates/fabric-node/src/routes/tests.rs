@@ -167,11 +167,10 @@ async fn a_share_is_given_only_to_a_gateway_of_the_route_as_it_is_now() {
     assert_eq!(control(gateway, &put(route(1, gateway), pair)).await, reached_all());
 
     let ask = |daemon: &FabricDaemon, from: &FabricDaemon, record: Digest32| {
-        let exchange = X25519MLKEM768.start().unwrap();
         let request = ShareRequest {
             key: forge(),
             record,
-            public_key: exchange.pub_key().to_vec(),
+            public_key: MessageKey::new().unwrap().public_key().to_vec(),
         };
         daemon.give_share(from.identity().host_id, &encode(&request).unwrap())
     };
@@ -276,19 +275,6 @@ async fn an_older_peer_is_not_given_a_share() {
         "{answer:?}"
     );
     assert!(b.routes.load(&forge()).unwrap().is_none());
-}
-
-#[test]
-fn a_message_opens_only_between_the_hosts_it_was_made_for() {
-    let [from, to] = [HostId([1; 32]), HostId([2; 32])];
-    let open = |between| {
-        let exchange = X25519MLKEM768.start().unwrap();
-        let message = EncryptedMessage::new(exchange.pub_key(), Between { from, to }, b"share").unwrap();
-        assert!(!message.ciphertext.windows(5).any(|part| part == b"share"));
-        message.open(exchange, between)
-    };
-    assert_eq!(open(Between { from, to }).unwrap().as_slice(), b"share");
-    assert!(open(Between { from: to, to: from }).is_err());
 }
 
 #[test]

@@ -653,7 +653,10 @@ pub trait AttestationVerifier: Send + Sync {
     async fn issue_attestation_nonce(&self, host_id: HostId) -> FabricResult<[u8; 32]>;
     async fn verify_boot_quote(&self, quote_cbor: &[u8], nonce: &[u8; 32]) -> FabricResult<bool>;
     async fn verify_device_spdm(&self, spdm_transcript: &[u8]) -> FabricResult<bool>;
-    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8]) -> FabricResult<Vec<u8>>;
+    /// Release `kek`, a key that the caller has from its vault, to the guest of `host_id` that made the quote. Returns it encrypted to the ephemeral public key in the quote, so the host does not see it.
+    ///
+    /// Fails with `Denied` unless the quote answers the challenge that the host was issued last. It releases one key.
+    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8], kek: &[u8; 32]) -> FabricResult<Vec<u8>>;
     async fn issue_quorum_clock_and_entropy(&self) -> FabricResult<QuorumClockStamp>;
 }
 
