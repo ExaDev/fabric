@@ -778,6 +778,30 @@ pub enum DaemonControlReq {
     /// Ask how the secrets of the routes that were put on this host are shared. Answered with `VaultStates`.
     #[n(56)]
     VaultStates,
+    /// Allow a host to read records. Answered with `ReadGrant`.
+    #[n(58)]
+    GrantRead {
+        /// The name or the id of the host that may read.
+        #[n(0)]
+        reader: String,
+        #[n(1)]
+        grant: crate::records::ReadGrant,
+        /// The chain to pass on, which `ReadGrant` had for this host. When it is empty, the grant is about the records of the microVMs that this host had booted, here or on a peer.
+        #[n(2)]
+        held: Vec<fabric_schema::cose::CoseSign1Envelope>,
+    },
+    /// Read telemetry or audit records of a host. Answered with `Records`.
+    #[n(59)]
+    ReadRecords {
+        /// The name or the start of the id of the host that has the records.
+        #[n(0)]
+        host: String,
+        /// The chain that `ReadGrant` had for this host. Without one, the query is about the microVMs that this host had booted.
+        #[n(1)]
+        chain: Vec<fabric_schema::cose::CoseSign1Envelope>,
+        #[n(2)]
+        query: crate::records::RecordQuery,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1161,6 +1185,12 @@ pub enum DaemonControlResp {
     PrincipalKeyset(#[n(0)] fabric_schema::ownership::PrincipalKeyset),
     #[n(38)]
     VaultStates(#[n(0)] Vec<VaultState>),
+    /// Answer to `GrantRead`: the chain of tokens that the reader presents.
+    #[n(40)]
+    ReadGrant(#[n(0)] Vec<fabric_schema::cose::CoseSign1Envelope>),
+    /// Answer to `ReadRecords`.
+    #[n(41)]
+    Records(#[n(0)] crate::records::Records),
 }
 
 #[repr(u8)]
@@ -1344,6 +1374,9 @@ pub(crate) enum PeerFrameOp {
     /// Keep, give back or drop a share of the key of a session of the sender, a [`crate::session_vault::ShareCall`]. Answered in kind.
     #[n(85)]
     SessionShare = 85,
+    /// Ask for telemetry or audit records with a chain of capability tokens for the sender. Answered in kind.
+    #[n(86)]
+    ReadRecords = 86,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1987,7 +2020,7 @@ pub(crate) struct PersistentVmRecord {
     pub(crate) unmodified: bool,
     #[serde(default)]
     pub(crate) enable_gpu: bool,
-    /// The host of another owner that booted it here and is charged for it.
+    /// The host that had it booted here. It is charged for it when its owner is another than that of this host.
     #[serde(default)]
     pub(crate) consumer: Option<HostId>,
 }
@@ -2142,6 +2175,7 @@ pub struct FabricDaemon {
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
     pub(crate) telemetry: OtelRingStore,
+    pub(crate) session_tenants: Arc<crate::records::SessionTenants>,
     pub(crate) routes: Arc<RouteStore>,
     #[cfg(unix)]
     pub(crate) egress_roots: Arc<std::sync::OnceLock<rustls::RootCertStore>>,
@@ -2259,6 +2293,7 @@ impl FabricDaemon {
         let routes = Arc::new(RouteStore::open(&config.state_dir)?);
         let telemetry =
             OtelRingStore::open(&config.state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)?;
+        let session_tenants = Arc::new(crate::records::SessionTenants::open(&config.state_dir)?);
 
         let tcp_listener = TcpListener::bind(config.listen_addr)
             .await
@@ -2383,6 +2418,7 @@ impl FabricDaemon {
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(StopSignal::default()),
             telemetry,
+            session_tenants,
             routes,
             #[cfg(unix)]
             egress_roots: Arc::default(),
@@ -3713,6 +3749,14 @@ impl FabricDaemon {
                 self.refuse_work_if_closed()?;
                 self.handle_gpu_session(env.sender_host_id, &env.payload).await
             }
+            PeerFrameOp::ReadRecords => {
+                let req = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode ReadRecords: {e}")))?;
+                let records = self.records_for(env.sender_host_id, req).await?;
+                let bytes = minicbor::to_vec(&records)
+                    .map_err(|e| FabricError::InvalidState(format!("encode records: {e}")))?;
+                Ok((PeerFrameOp::ReadRecords, bytes))
+            }
             other => {
                 if let Some(res) = self
                     .handle_m16_peer_op(env.sender_host_id, other, &env.payload)
@@ -3934,8 +3978,8 @@ impl FabricDaemon {
                 unmodified,
                 enable_gpu,
                 network_namespace,
-            } => match self
-                .vm_boot_interactive(
+            } => {
+                let boot = self.vm_boot_interactive(
                     kernel_path,
                     initrd_path,
                     cmdline,
@@ -3951,14 +3995,9 @@ impl FabricDaemon {
                     unmodified.unwrap_or(false),
                     enable_gpu.unwrap_or(false),
                     network_namespace.map(PathBuf::from),
-                )
-                .await
-            {
-                Ok(info) => DaemonControlResp::VmInfo(info),
-                Err(e) => DaemonControlResp::Error {
-                    message: e.to_string(),
-                },
-            },
+                );
+                answer_with(self.boot_for(self.identity.host_id, boot).await, DaemonControlResp::VmInfo)
+            }
             DaemonControlReq::VmBootFleet {
                 target_peer,
                 required_arch,
@@ -4290,6 +4329,12 @@ impl FabricDaemon {
                 Ok(keyset) => DaemonControlResp::PrincipalKeyset(keyset),
                 Err(e) => DaemonControlResp::Error { message: e.to_string() },
             },
+            DaemonControlReq::GrantRead { reader, grant, held } => {
+                answer_with(self.grant_read(&reader, grant, held).await, DaemonControlResp::ReadGrant)
+            }
+            DaemonControlReq::ReadRecords { host, chain, query } => {
+                answer_with(self.read_records(&host, chain, query).await, DaemonControlResp::Records)
+            }
             DaemonControlReq::RevokePeer { host_id_hex } => {
                 match parse_host_id_hex(&host_id_hex) {
                     Ok(hid) => match self.revoke_peer(hid).await {
@@ -5584,7 +5629,7 @@ impl FabricDaemon {
                 } else {
                     initrd_path.or_else(|| self.host_caps.default_initrd.clone())
                 };
-                self.vm_boot_interactive(
+                let boot = self.vm_boot_interactive(
                     kpath,
                     ipath,
                     cmdline,
@@ -5600,8 +5645,8 @@ impl FabricDaemon {
                     unmodified,
                     enable_gpu,
                     None,
-                )
-                .await
+                );
+                self.boot_for(self.identity.host_id, boot).await
             }
             Some(peer) => {
                 let req = RemoteVmBootReq {

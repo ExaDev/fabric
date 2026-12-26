@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use fabric_schema::clock::{BootTime, ClockSourceKind};
-use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, CoseSignEnvelope, VerificationContext};
+use fabric_schema::cose::{CapabilityToken, CapabilityVerifier, CoseSign1Envelope, CoseSignEnvelope, VerificationContext};
 use fabric_schema::identity::{EntityId, HostId, MachineOwnership, MemberId};
 use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
 use fabric_schema::ownership::PrincipalKeyset;
@@ -36,6 +36,16 @@ use minicbor::{Decode, Encode};
 
 use crate::machine_ownership::MachineOwnershipRegistry;
 use crate::sealed::{Between, EncryptedMessage};
+
+/// What the signature of a capability token is bound to besides the token.
+const CAPABILITY_AAD: &[u8] = b"fabric-cap";
+
+/// Sign `token` with `key`, which is the one of its issuer.
+pub fn sign_capability(key: &SigningKey, token: &CapabilityToken) -> FabricResult<CoseSign1Envelope> {
+    let payload = minicbor::to_vec(token)
+        .map_err(|e| FabricError::InvalidState(format!("encode a capability token: {e}")))?;
+    Ok(CoseSign1Envelope::sign_ed25519(key, token.issuer_id, None, payload, CAPABILITY_AAD)?)
+}
 
 /// Signed CBOR payload inside a hardware/worker boot attestation quote.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -181,7 +191,35 @@ impl ControlQuorum {
         }
     }
 
-    /// Revoke a token ID immediately across subsequent `verify_0rtt_proof` calls.
+    /// Verify `chain`, from the root to the token that `presenter` holds, for `audience` at the Unix time `now_ms`, and return that last token. Any issuer in the chain has to be in `trusted_keys`.
+    ///
+    /// Fails with `Denied` for a chain that breaks an obligation or has a revoked token.
+    pub fn verify_capability(
+        &self,
+        chain: &[CoseSign1Envelope],
+        audience: &str,
+        presenter: HostId,
+        trusted_keys: &BTreeMap<HostId, VerifyingKey>,
+        now_ms: u64,
+    ) -> FabricResult<CapabilityToken> {
+        let g = self.lock_with_majority()?;
+        let ctx = VerificationContext {
+            now_ms,
+            max_clock_skew_ms: g.max_clock_skew_ms,
+            expected_audience: audience,
+            presenter_id: presenter,
+            target_region: None,
+            trusted_keys,
+            revoked_token_ids: &g.revoked_token_ids,
+            external_aad: CAPABILITY_AAD,
+        };
+        let chain: Vec<&CoseSign1Envelope> = chain.iter().collect();
+        CapabilityVerifier::new()
+            .verify_chain(&chain, &ctx)
+            .map_err(|e| FabricError::Denied(format!("capability token: {e}")))
+    }
+
+    /// Revoke a token ID immediately across subsequent `verify_0rtt_proof` and [`Self::verify_capability`] calls.
     pub fn revoke_token(&self, token_id: [u8; 16]) {
         if let Ok(mut g) = self.inner.lock() {
             g.revoked_token_ids.insert(token_id);
@@ -538,7 +576,7 @@ impl QuorumStore for ControlQuorum {
             target_region: None,
             trusted_keys: &g.trusted_keys,
             revoked_token_ids: &g.revoked_token_ids,
-            external_aad: b"fabric-cap",
+            external_aad: CAPABILITY_AAD,
         };
         let refs: Vec<&CoseSign1Envelope> = cap_chain.iter().collect();
         let mut verifier = CapabilityVerifier::new();
@@ -731,7 +769,7 @@ impl RouteTableSync for ControlQuorum {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use fabric_schema::cose::{CoseAlgorithm, CoseProtectedHeader, CapabilityToken};
+    use fabric_schema::cose::{CoseAlgorithm, CoseProtectedHeader};
     use fabric_schema::lease::{
         SecretHandlingPolicy, StackEdgeSpec, StackNodeSpec, VolumeRollbackPolicy,
     };

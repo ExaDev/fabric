@@ -75,8 +75,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 55 | `PrincipalKeyset` | used |
 | 56 | `VaultStates` | used |
 | 57 | `VmDetachBind` | used |
-| 58 | `GrantRead` | reserved for ExaDev/fabric#312 |
-| 59 | `ReadRecords` | reserved for ExaDev/fabric#312 |
+| 58 | `GrantRead` | used |
+| 59 | `ReadRecords` | used |
 | 60 | `AdoptAgent` | reserved for ExaDev/fabric#308 |
 | 61 | `ExportTelemetry` | reserved for ExaDev/fabric#309 |
 | 62 | `TelemetryExport` | reserved for ExaDev/fabric#309 |
@@ -128,8 +128,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 37 | `PrincipalKeyset` | used |
 | 38 | `VaultStates` | used |
 | 39 | | free |
-| 40 | `ReadGrant` | reserved for ExaDev/fabric#312 |
-| 41 | `Records` | reserved for ExaDev/fabric#312 |
+| 40 | `ReadGrant` | used |
+| 41 | `Records` | used |
 | 42 | `TelemetryExport` | reserved for ExaDev/fabric#309 |
 
 ## `PeerFrameOp`
@@ -223,7 +223,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 83 | `TunnelKeyWanted` | reserved for ExaDev/fabric#271 |
 | 84 | `TunnelKey` | reserved for ExaDev/fabric#271 |
 | 85 | `SessionShare` | used |
-| 86 | `ReadRecords` | reserved for ExaDev/fabric#312 |
+| 86 | `ReadRecords` | used |
 
 ## `PeerMeta`
 

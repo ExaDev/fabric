@@ -25,6 +25,7 @@ use fabric_schema::cose::{
 use fabric_schema::identity::{FabricId, HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, UsageLedger};
+use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
 /// Quantitative bounds enforced on every metered window receipt and bilateral balance.
@@ -56,14 +57,22 @@ impl Default for LedgerPolicy {
 }
 
 /// Structured audit entry stored alongside WAL records for `fabric audit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
 pub struct LedgerAuditEntry {
+    #[n(0)]
     pub seq: u64,
+    #[n(1)]
     pub kind: String,
+    #[n(2)]
     pub actor_a: HostId,
+    #[n(3)]
     pub actor_b: HostId,
+    #[n(4)]
     pub units_delta: i64,
+    #[n(5)]
     pub requeue_waive: bool,
+    #[n(6)]
     pub recorded_at_boot: BootTime,
 }
 
