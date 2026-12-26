@@ -754,6 +754,10 @@ impl FabricDaemon {
 
             let (epoch, token) = {
                 let mut leases = self.cluster_leases.lock().await;
+                // A stop takes the VM out of the table before it revokes the lease, which has to stay revoked.
+                if !self.vms.lock().await.contains_key(&vm_id_hex) {
+                    continue;
+                }
                 let prev = leases.get(&vm_name).map(|(l, _)| l.clone());
                 let (ep, tok) = match prev {
                     Some(p) if p.owner_host_id == self.identity.host_id => {
@@ -804,6 +808,40 @@ impl FabricDaemon {
                 owner_node: self.identity.node_name.clone(),
                 epoch,
             });
+        }
+    }
+
+    /// Revoke the lease that this host has on a VM, here and on every peer that answers. The others learn it by gossip.
+    pub(crate) async fn revoke_cluster_lease(&self, vm_name: &str) {
+        let revoked = {
+            let mut leases = self.cluster_leases.lock().await;
+            let Some((lease, last_seen_ms)) = leases.get_mut(vm_name) else {
+                return;
+            };
+            if lease.owner_host_id != self.identity.host_id || lease.is_revoked() {
+                return;
+            }
+            *lease = lease.clone().revoked();
+            *last_seen_ms = BootTime::now().as_millis();
+            lease.clone()
+        };
+        let payload = ClusterLeaseSyncPayload { leases: vec![revoked], vips: Vec::new() };
+        let bytes = match minicbor::to_vec(&payload) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("fabricd: encode the revoked lease of '{vm_name}': {e}");
+                return;
+            }
+        };
+        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        for peer in peers {
+            let sent = self.call_peer_entry(&peer, PeerFrameOp::ClusterLeaseSync, bytes.clone());
+            if let Err(e) = sent.await {
+                eprintln!(
+                    "fabricd: {} learns by gossip that the lease of '{vm_name}' is revoked: {e}",
+                    peer.meta.node_name
+                );
+            }
         }
     }
 
@@ -1407,5 +1445,44 @@ mod tests {
             .1;
         assert!(ts_after_owner > ts_initial);
         daemon.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_vm_that_is_stopped_for_good_is_not_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let [owner, standby] = &crate::daemon::tests::enrolled_pair(dir.path()).await;
+        let stop = async |forget: bool| {
+            let sock = dir.path().join("no-agent.sock");
+            let id = crate::daemon::tests::track_fake_vm(owner, [7; 16], Some("db"), sock).await;
+            owner.vms.lock().await.get_mut(&id).unwrap().info.persistent = Some(true);
+            owner.gossip_and_check_failover_once().await;
+            // No driver knows the VM, so the stop reports an error after it did the rest.
+            drop(owner.stop_local_vm_internal(&id, forget).await);
+        };
+        let lease = async |daemon: &FabricDaemon| daemon.cluster_leases.lock().await["db"].0.clone();
+        let owner_id = owner.identity.host_id;
+
+        // A restart of the daemon stops its VMs too, and they come back.
+        stop(false).await;
+        for daemon in [owner, standby] {
+            assert!(lease(daemon).await.persistent);
+        }
+        assert!(remote_lease_blocks_local_boot(standby.identity.host_id, 1, &lease(standby).await));
+
+        stop(true).await;
+        for daemon in [owner, standby] {
+            assert!(lease(daemon).await.is_revoked());
+        }
+        owner.gossip_and_check_failover_once().await;
+        let revoked = lease(standby).await;
+        assert!(revoked.is_revoked() && revoked.owner_host_id == owner_id);
+        let (id, arch) = (standby.identity.host_id, std::env::consts::ARCH);
+        assert!(!should_take_over_expired_lease(&revoked, id, "b", arch, &[], u64::MAX));
+        assert!(!remote_lease_blocks_local_boot(id, 1, &revoked));
+
+        // The VM can be started again.
+        stop(false).await;
+        assert!(lease(standby).await.persistent);
     }
 }
