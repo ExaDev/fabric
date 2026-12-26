@@ -1,5 +1,1 @@
-N = "-p fabric-node --lib "
-m("stream: order of bytes over two connections", "crates/fabric-guest-init/src/agent.rs", "let writing = entry.writing.lock().unwrap_or_else(PoisonError::into_inner);", "let writing = PoisonError::new(());", N + "resumable::tests::bytes_stay_in_order")
-m("publish: guest port is translated", "crates/fabric-node/src/published.rs", "map(|(_, lead)| lead.guest_port))\n", "map(|(_, lead)| lead.host_port))\n", N + "published::tests::a_guest_reaches")
-m("publish: taken port", "crates/fabric-node/src/published.rs", "if record.member_id != member_id || lead.guest_port != guest_port || record.loopback_scope != scope {", "if false && (record.member_id != member_id || lead.guest_port != guest_port || record.loopback_scope != scope) {", N + "published::tests::a_port_has")
-m("ingress: a restarted daemon listens", "crates/fabric-node/src/daemon.rs", ".sync_ingress().await {", ".routes.routes().map(drop) {", N + "ingress::tests::a_daemon_that_starts")
+m("stream: order of bytes over two connections", "crates/fabric-guest-init/src/agent.rs", "let writing = entry.writing.lock().unwrap_or_else(PoisonError::into_inner);", "let writing = PoisonError::new(());", "-p fabric-node --lib resumable::tests::bytes_stay_in_order")

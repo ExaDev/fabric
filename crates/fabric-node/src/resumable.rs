@@ -316,21 +316,23 @@ mod tests {
         // The agent has begun to give the program the first bytes.
         assert_eq!(timeout(HANG, program.peek(&mut [0; 1])).await.unwrap().unwrap(), 1);
 
-        // Nothing says that they arrived, so they are sent again.
+        // The agent counts them as received, so the next connection goes on after them.
         let (_from_guest, mut to_guest) = open(&address, stream_id, Some(0)).await.split();
-        let mut expected = first.clone();
-        let again = tokio::spawn(async move {
-            send(&mut to_guest, &data(1, &first)).await.unwrap();
-            for seq in 2..=64 {
-                send(&mut to_guest, &data(seq, b"later")).await.unwrap();
-            }
-            to_guest
-        });
-        expected.extend(b"later".repeat(63));
-        let mut got = vec![0; expected.len()];
-        timeout(HANG, program.read_exact(&mut got)).await.unwrap().unwrap();
+        let mut expected = first;
+        for seq in 2..=64 {
+            send(&mut to_guest, &data(seq, b"later")).await.unwrap();
+            expected.extend(b"later");
+        }
+        // Little at a time, so both connections have bytes for the program while it reads.
+        let mut got = Vec::with_capacity(expected.len());
+        while got.len() < expected.len() {
+            let mut part = vec![0; 64 * 1024];
+            let count = timeout(HANG, program.read(&mut part)).await.unwrap().unwrap();
+            assert_ne!(count, 0, "the stream ended early");
+            got.extend(&part[..count]);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert!(got == expected, "bytes were moved");
-        drop(again.await.unwrap());
     }
 
     /// Both sides send more than is kept for a reconnect, and neither reads before that, while the connection is lost again and again.
