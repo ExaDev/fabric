@@ -354,6 +354,20 @@ impl ControlQuorum {
         registry.set_pools(pools, delegations, now_ms)
     }
 
+    /// Set what guests may take from a machine in `registry`, and whether its owner takes it back, to what `budget` states.
+    ///
+    /// Signed as for [`Self::transfer_machine`]. The budget has to be one revision after the last one under the present certificate. Fails with `Denied`, and changes nothing, otherwise.
+    pub fn set_machine_budget(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        budget: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<()> {
+        let _majority = self.lock_with_majority()?;
+        registry.set_budget(budget, delegations, now_ms)
+    }
+
     /// End the ownership of a machine in `registry` for good, and stop trusting its key.
     ///
     /// Signed as for [`Self::transfer_machine`]. The host can never be enrolled again, gets no attestation nonce and no KEK, and its quotes and capability tokens no longer verify.

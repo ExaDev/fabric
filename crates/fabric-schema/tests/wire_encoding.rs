@@ -18,7 +18,7 @@ use fabric_schema::lease::{
 };
 use fabric_schema::ownership::{
     MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
-    MachinePools, MachineRevocation, PrincipalAuthority, PrincipalKeyset,
+    MachineBudget, MachinePools, MachineRevocation, PrincipalAuthority, PrincipalKeyset,
 };
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, LivenessAndIdleSource, MediaType,
@@ -418,6 +418,27 @@ fn machine_ownership_statements_are_key_maps() {
     assert_eq!(value_at(&bytes, 3), cbor(&4_u64));
     assert_eq!(value_at(&bytes, 4), [vec![0x81], tstr("pool/org")].concat());
     assert_eq!(value_at(&bytes, 5), cbor(&8_u64));
+
+    let budget = |cpu_millis| MachineBudget {
+        host_id: host,
+        follows: Digest32([3; 32]),
+        revision: 4,
+        cpu_millis,
+        mem_bytes: Some(6),
+        owner_preempt: true,
+        signer_keyset_epoch: 8,
+    };
+    let bytes = cbor(&budget(Some(5)));
+    assert_eq!(map_keys(&bytes), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 3), cbor(&4_u64));
+    assert_eq!(value_at(&bytes, 4), cbor(&5_u64));
+    assert_eq!(value_at(&bytes, 5), cbor(&6_u64));
+    assert_eq!(value_at(&bytes, 6), cbor(&true));
+    assert_eq!(value_at(&bytes, 7), cbor(&8_u64));
+    // A dimension without a limit has no entry.
+    assert_eq!(map_keys(&cbor(&budget(None))), [1, 2, 3, 5, 6, 7]);
 
     let bytes = cbor(&PrincipalKeyset {
         principal: owner(),

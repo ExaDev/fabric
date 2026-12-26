@@ -40,6 +40,15 @@ pub const MACHINE_POOLS_AAD: &[u8] = b"fabric/machine/pools/v1";
 /// Content type of an envelope whose payload is a [`MachinePools`].
 pub const MACHINE_POOLS_CONTENT_TYPE: &str = "application/fabric-machine-pools+cbor";
 
+/// `revision` of the first [`MachinePools`] and of the first [`MachineBudget`] under a certificate.
+pub const FIRST_REVISION: u64 = 1;
+
+/// External AAD that every signature of a [`MachineBudget`] covers.
+pub const MACHINE_BUDGET_AAD: &[u8] = b"fabric/machine/budget/v1";
+
+/// Content type of an envelope whose payload is a [`MachineBudget`].
+pub const MACHINE_BUDGET_CONTENT_TYPE: &str = "application/fabric-machine-budget+cbor";
+
 /// External AAD that every signature of a [`PrincipalKeyset`] covers.
 pub const PRINCIPAL_KEYSET_AAD: &[u8] = b"fabric/principal/keyset/v1";
 
@@ -304,7 +313,7 @@ pub struct MachinePools {
     /// [`statement_digest`] of the present certificate of the machine. A transfer thus takes the machine out of every group.
     #[n(2)]
     pub follows: Digest32,
-    /// 1 for the first statement under a certificate, and one more for each later one, so that an earlier one cannot be recorded again.
+    /// [`FIRST_REVISION`] for the first statement under a certificate, and one more for each later one, so that an earlier one cannot be recorded again.
     #[n(3)]
     pub revision: u64,
     /// The groups, each once. The machine is also in every group above one of these.
@@ -316,8 +325,6 @@ pub struct MachinePools {
 }
 
 impl MachinePools {
-    pub const FIRST_REVISION: u64 = 1;
-
     /// Sign this statement with one or more device keys of the principal that enrols the machine.
     pub fn sign(&self, device_keys: &[&SigningKey]) -> Result<CoseSignEnvelope, SchemaError> {
         sign_statement(self, device_keys, MACHINE_POOLS_CONTENT_TYPE, MACHINE_POOLS_AAD)
@@ -332,10 +339,54 @@ impl MachinePools {
         if statement.pools.iter().collect::<BTreeSet<_>>().len() != statement.pools.len() {
             return Err(SchemaError::InvalidOwnership("a machine group is listed twice".into()));
         }
-        if statement.revision < Self::FIRST_REVISION {
+        if statement.revision < FIRST_REVISION {
             return Err(SchemaError::InvalidOwnership("the revision is before the first one".into()));
         }
         Ok((statement, signers))
+    }
+}
+
+/// What the owner of a machine lets guests take from it, exchanged as a `COSE_Sign` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct MachineBudget {
+    #[n(1)]
+    pub host_id: HostId,
+    /// [`statement_digest`] of the present certificate of the machine. A transfer thus ends the budget.
+    #[n(2)]
+    pub follows: Digest32,
+    /// [`FIRST_REVISION`] for the first budget under a certificate, and one more for each later one, so that an earlier one cannot be recorded again.
+    #[n(3)]
+    pub revision: u64,
+    /// CPU that all guests together may take, in thousandths of a core. Without a value it is not limited.
+    #[n(4)]
+    pub cpu_millis: Option<u64>,
+    /// Memory that all guests together may take. Without a value it is not limited.
+    #[n(5)]
+    pub mem_bytes: Option<u64>,
+    /// Whether the owner takes the whole machine back for now (`owner_preempt = immediate`). It then takes no guest, and those that it has make way. A later budget opens the machine again.
+    #[n(6)]
+    pub owner_preempt: bool,
+    /// [`PrincipalKeyset::keyset_epoch`] of the principal that signs, when it signed.
+    #[n(7)]
+    pub signer_keyset_epoch: u64,
+}
+
+impl MachineBudget {
+    /// Sign this budget with one or more device keys of the principal that sets it.
+    pub fn sign(&self, device_keys: &[&SigningKey]) -> Result<CoseSignEnvelope, SchemaError> {
+        sign_statement(self, device_keys, MACHINE_BUDGET_CONTENT_TYPE, MACHINE_BUDGET_AAD)
+    }
+
+    /// The budget in `envelope` and the device keys that signed it, each once.
+    ///
+    /// Every signature has to verify. The caller checks that the signers speak for the owner.
+    pub fn verify(envelope: &CoseSignEnvelope) -> Result<(Self, BTreeSet<HostId>), SchemaError> {
+        let (budget, signers): (Self, _) = verify_statement(envelope, MACHINE_BUDGET_AAD)?;
+        if budget.revision < FIRST_REVISION {
+            return Err(SchemaError::InvalidOwnership("the revision is before the first one".into()));
+        }
+        Ok((budget, signers))
     }
 }
 
