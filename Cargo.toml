@@ -49,6 +49,17 @@ clap = { version = "4", features = ["derive"] }
 vm-fdt = "0.3"
 vm-memory = "0.18"
 
+# The standalone libraries. Each repository is pinned to one revision here and nowhere else, because Cargo builds two revisions of one repository as two crates with different types.
+cascade-leasefs = { git = "https://github.com/ExaDev/cascade.git", rev = "8510c21519e5ed14c05a1458241adb9fb47deb5b" }
+devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "79492eb97a6af8353861a62f9b37835fb54a62de" }
+fabric-stub-exec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
+linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "70ee0c93afaed90979f542fceb8ba5d18aa2bdf7" }
+overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "25cedb2d208e0e6892e0fe2d525694d9c1c0d795" }
+remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
+sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "2be88f5da518c367d4f8ce0a4a5022b0fae3d2ed" }
+wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "34638963a80ab087517350ed05a572f5bb383277" }
+wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "34638963a80ab087517350ed05a572f5bb383277" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

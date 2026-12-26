@@ -31,8 +31,8 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", 
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }
-linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "d67a6028499273d810ea3f4959252e41bb4f6a13" }
+devlease.workspace = true
+linkd-fabric.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
