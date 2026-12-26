@@ -344,7 +344,7 @@ async fn a_yield_reaches_its_receiver_or_fails() {
     let Rig { handler, mut yields, _state_dir, .. } = rig(PATIENT).await;
     handler.emit_resource_yield("gpu-0", "detach_and_rebind").await.unwrap();
     let request = ResourceYield { device_id: "gpu-0".into(), target_state: "detach_and_rebind".into() };
-    assert_eq!(yields.recv().await, Some(request));
+    assert_eq!(yields.try_recv(), Ok(request));
     drop(yields);
     assert!(matches!(
         handler.emit_resource_yield("gpu-0", "detach_and_rebind").await,
