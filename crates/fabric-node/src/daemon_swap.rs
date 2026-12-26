@@ -430,6 +430,7 @@ mod tests {
     use crate::daemon::DaemonConfig;
     use crate::daemon::tests::track_fake_vm;
     use crate::daemon_m21::tests::staged_vm;
+    use crate::warm_vms::WithHostKernel;
     use crate::workspace::LocalHostCapabilities;
 
     const EXTENT: usize = SWAP_EXTENT_BYTES as usize;
@@ -449,7 +450,7 @@ mod tests {
             // A host of unknown size is never short of memory by its free bytes, so the maintenance leaves alone what a test sets.
             let mut host_caps = LocalHostCapabilities::probe();
             host_caps.mem_total_bytes = 0;
-            let daemon = FabricDaemon::start_on_host(config, None, Vec::new(), host_caps).await.unwrap();
+            let daemon = FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, Arc::new(WithHostKernel)).await.unwrap();
             if let Some(first) = cluster.first() {
                 first.enroll_peer(daemon.identity.host_id).await.unwrap();
                 daemon.enroll_peer(first.identity.host_id).await.unwrap();

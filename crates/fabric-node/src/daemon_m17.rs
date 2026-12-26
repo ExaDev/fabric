@@ -1,6 +1,4 @@
 //! Milestone M17 daemon methods:
-//! - Warm peer slot pool maintenance with automatic PSI/headroom collapse
-//! - PSI-aware peer selection for transparent depth-1 `remexec` offload
 //! - Async peer-to-peer `pipefs` cut-through (`PipeExec` / `PipeCutThrough`)
 //! - Cross-host UDP exchange and `AF_UNIX` stream relay for `sockbridge`
 
@@ -51,24 +49,6 @@ pub(crate) struct PipeStageResp {
 }
 
 impl FabricDaemon {
-    /// Maintain local warm peer microVM slot reservations, collapsing automatically under pressure.
-    pub(crate) async fn maintain_warm_pool_once(&self) {
-        let collapse = remexec::warm::needs_memory(&self.local_meta().load());
-        let target = if collapse { 0 } else { self.warm_pool_size };
-        let mut slots = self.warm_slots.lock().await;
-        if slots.len() > target {
-            slots.truncate(target);
-        }
-        while slots.len() < target {
-            let idx = slots.len();
-            slots.push(format!("warm-{}-{}", self.identity.node_name, idx));
-        }
-        drop(slots);
-        if collapse {
-            self.collapse_warm_peer_vms().await;
-        }
-    }
-
     pub(crate) async fn handle_m17_peer_op(
         &self,
         op: PeerFrameOp,

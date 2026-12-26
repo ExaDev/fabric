@@ -9,6 +9,7 @@ use fabric_traits::{FabricError, FabricResult};
 use super::HostSandbox;
 use crate::daemon::{DaemonConfig, ExecBinaryPayload, ExecRunPayload, FabricDaemon};
 use crate::offload::tests::ask;
+use crate::warm_vms::WithHostKernel;
 use crate::workspace::{LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry};
 
 /// A daemon on a host with an NVIDIA GPU.
@@ -26,7 +27,8 @@ async fn daemon(dir: &Path) -> FabricDaemon {
         default_initrd: None,
         ..LocalHostCapabilities::probe()
     };
-    FabricDaemon::start_on_host(config, None, Vec::new(), host_caps).await.unwrap()
+    let warm_vms = Arc::new(WithHostKernel);
+    FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, warm_vms).await.unwrap()
 }
 
 fn sh(script: &str) -> Vec<String> {
