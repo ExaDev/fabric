@@ -229,7 +229,8 @@ impl GuestCommand {
         cmd.env_clear()
             .env("PATH", DEFAULT_GUEST_PATH)
             .env("HOME", account.home)
-            .env("TERM", "xterm-256color");
+            .env("TERM", "xterm-256color")
+            .envs(crate::otlp::endpoint_variable());
         if let Some(shell) = shell {
             cmd.env("SHELL", shell);
             if let Some(name) = account.name {

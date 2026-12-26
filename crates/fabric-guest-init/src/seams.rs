@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::net::TcpStream;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
@@ -321,6 +321,12 @@ pub fn bind_strict_loopback_listener(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port))
 }
 
+/// Whether every guest has a service of its own on loopback port `port`: SSH, DNS and OTLP. Such a port is neither offered to other guests nor taken from them.
+#[cfg(any(target_os = "linux", test))]
+fn is_own_port(port: u16) -> bool {
+    matches!(port, 0 | 22 | 53) || crate::otlp::OTLP_PORTS.contains(&port)
+}
+
 /// Spawn the in-guest transparent `127.0.0.1:<port>` loopback mesh thread (`sockbridge`).
 pub fn spawn_loopback_mesh_thread() {
     #[cfg(target_os = "linux")]
@@ -338,14 +344,14 @@ pub fn spawn_loopback_mesh_thread() {
             }
             let advertised: Vec<u16> = local_ports
                 .into_iter()
-                .filter(|&p| !matches!(p, 0 | 22 | 53))
+                .filter(|&p| !is_own_port(p))
                 .collect();
             if let Ok(GuestFleetResp::LoopbackRoutes(routes)) =
                 send_fleet_rpc(&GuestFleetReq::LoopbackSync { local_ports: advertised }, None)
             {
                 let mut wanted: BTreeMap<u16, GuestLoopbackRoute> = BTreeMap::new();
                 for r in routes {
-                    if !matches!(r.port, 0 | 22 | 53) {
+                    if !is_own_port(r.port) {
                         wanted.insert(r.port, r);
                     }
                 }
@@ -405,36 +411,46 @@ pub fn spawn_loopback_mesh_thread() {
 }
 
 #[cfg(target_os = "linux")]
-fn proxy_loopback_to_fleet(mut client: TcpStream, owner_node: String, vm_id_hex: String, port: u16) {
-    use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
-
-    let Ok(mut vs) = vsock::VsockStream::connect_with_cid_port(
-        vsock::VMADDR_CID_HOST,
-        HOST_FLEET_VSOCK_PORT,
-    ) else {
-        return;
-    };
+fn proxy_loopback_to_fleet(client: TcpStream, owner_node: String, vm_id_hex: String, port: u16) {
     let req = GuestFleetReq::FleetTcpConnect {
         peer: owner_node,
         vm_id: Some(vm_id_hex),
         addr: format!("127.0.0.1:{port}"),
     };
-    if write_frame(&mut vs, &req).is_err() {
-        return;
+    // The client sees its connection close.
+    let _ = relay_to_fleet(client.as_fd(), &req, None);
+}
+
+/// Ask the host `fabricd`, or the unix socket `unix_override`, for the stream that `req` names, and copy bytes between it and the socket `client` until both have been closed.
+pub(crate) fn relay_to_fleet(
+    client: BorrowedFd<'_>,
+    req: &GuestFleetReq,
+    unix_override: Option<&str>,
+) -> io::Result<()> {
+    let mut fleet = connect_fleet(unix_override)?;
+    write_frame(&mut fleet, req)?;
+    match read_frame(&mut fleet)? {
+        GuestFleetResp::StreamReady => {}
+        other => return Err(io::Error::other(format!("host refused a stream: {other:?}"))),
     }
-    let Ok(GuestFleetResp::StreamReady) = read_frame(&mut vs) else {
-        return;
-    };
-    let (Ok(mut cr), Ok(mut vw)) = (client.try_clone(), vs.try_clone()) else {
-        return;
-    };
-    let t = std::thread::spawn(move || {
-        let _ = io::copy(&mut cr, &mut vw);
-        let _ = vw.shutdown(std::net::Shutdown::Write);
-    });
-    let _ = io::copy(&mut vs, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
-    let _ = t.join();
+    let client = fs::File::from(client.try_clone_to_owned()?);
+    let fleet = fs::File::from(fleet.as_fd().try_clone_to_owned()?);
+    std::thread::scope(|scope| {
+        let to_fleet = scope.spawn(|| copy_until_closed(&client, &fleet));
+        let to_client = copy_until_closed(&fleet, &client);
+        to_fleet
+            .join()
+            .map_err(|_| io::Error::other("relay thread panicked"))?
+            .and(to_client)
+    })
+}
+
+/// Copy from the socket `from` to the socket `to` until `from` is closed for reading, and close `to` for writing.
+fn copy_until_closed(mut from: &fs::File, mut to: &fs::File) -> io::Result<()> {
+    let copied = io::copy(&mut from, &mut to);
+    // The peer may have closed it already.
+    let _ = rustix::net::shutdown(to, rustix::net::Shutdown::Write);
+    copied.map(drop)
 }
 
 /// Inspect a raw ELF header and return the foreign architecture name if supported.
@@ -1249,6 +1265,14 @@ mod tests {
         assert!(conflict.is_err());
         assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::AddrInUse);
         drop(strict);
+    }
+
+    #[test]
+    fn the_otlp_endpoints_of_a_guest_are_not_shared_with_others() {
+        for port in [22, 53, 4317, 4318] {
+            assert!(is_own_port(port), "{port}");
+        }
+        assert!(!is_own_port(8080));
     }
 
     #[test]

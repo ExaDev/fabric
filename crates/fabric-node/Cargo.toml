@@ -17,6 +17,7 @@ fabric-checkpoint = { path = "../fabric-checkpoint" }
 fabric-control = { path = "../fabric-control" }
 fabric-ledger = { path = "../fabric-ledger" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
+fabric-otel = { path = "../fabric-otel" }
 fabric-proxy = { path = "../fabric-proxy" }
 fabric-sched = { path = "../fabric-sched" }
 fabric-vmm = { path = "../fabric-vmm" }
@@ -25,6 +26,7 @@ blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 minicbor.workspace = true
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "signal"] }
