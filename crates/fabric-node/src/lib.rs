@@ -44,6 +44,7 @@ mod tunnel;
 mod usage_receipts;
 mod vips;
 mod vm_resources;
+mod vm_slots;
 mod warm_vms;
 pub mod workspace;
 mod workspace_sync;

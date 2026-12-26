@@ -1141,8 +1141,7 @@ impl VmmDriver for CloudHypervisorDriver {
         vm_id[0] = 0xc4;
         let nonce = BootTime::now().as_millis();
         vm_id[1..9].copy_from_slice(&nonce.to_le_bytes());
-        let id_len = u64::try_from(self.slots.lock().await.len()).unwrap_or(0) + 1;
-        vm_id[9..16].copy_from_slice(&id_len.to_le_bytes()[0..7]);
+        vm_id[9..16].copy_from_slice(&crate::next_slot_number());
 
         let slot_dir = self.state_dir.join(format!("ch-vms/{}", crate::hex(&vm_id)));
         fs::create_dir_all(&slot_dir)

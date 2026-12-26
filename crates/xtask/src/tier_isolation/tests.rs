@@ -100,7 +100,10 @@ fn only_a_composer_depends_on_a_library() {
             if LIBRARY_COMPOSERS.contains(name) {
                 assert_eq!(errors, Vec::<String>::new(), "{name} -> {library}");
             } else {
-                one(errors, &format!("'{name}' depends on the standalone library '{library}'"));
+                one(
+                    errors,
+                    &format!("'{name}' depends on the standalone library '{library}'"),
+                );
             }
         }
     }
@@ -114,13 +117,20 @@ fn a_git_dependency_is_a_library_whatever_its_name() {
         name: "a-new-library".into(),
         from_git: true,
     });
-    one(check_crates(&crates), "the standalone library 'a-new-library'");
+    one(
+        check_crates(&crates),
+        "the standalone library 'a-new-library'",
+    );
 }
 
 #[test]
 fn a_composer_is_used_only_from_the_top() {
     for composer in LIBRARY_COMPOSERS {
-        for name in TIER_A.iter().chain(NOT_TIER_A).filter(|name| *name != composer) {
+        for name in TIER_A
+            .iter()
+            .chain(NOT_TIER_A)
+            .filter(|name| *name != composer)
+        {
             let errors = check_crates(&workspace(&[(name, &[composer])]));
             if LIBRARY_COMPOSERS.contains(name) || COMPOSER_USERS.contains(name) {
                 assert_eq!(errors, Vec::<String>::new(), "{name} -> {composer}");
@@ -374,10 +384,32 @@ fn scan_dir_reports_every_nested_source_with_a_slash_separated_label() {
         "fn g(id: &str) -> bool { id == \"core.kvm\" }",
     );
     let mut errors = Vec::new();
-    scan_dir(t.root(), &t.root().join("src"), &mut errors);
+    scan_dir(t.root(), &t.root().join("src"), check_source, &mut errors);
     assert_eq!(errors.len(), 2, "{errors:#?}");
     assert!(
         errors[0].starts_with("src/lib.rs:1:") && errors[1].starts_with("src/nested/m.rs:1:"),
         "{errors:#?}"
     );
+}
+
+// ---- VMM drivers ----
+
+#[test]
+fn the_driver_trait_is_found_as_an_import_and_as_a_path() {
+    let import = "use fabric_traits::kvm_internal::VmmDriver;";
+    assert_eq!(check_driver_names("a.rs", import).len(), 2);
+    one(
+        check_driver_names("a.rs", "\nfn f(d: &impl t::VmmDriver) {}"),
+        "a.rs:2: 'VmmDriver'",
+    );
+    one(
+        check_driver_names("a.rs", "use fabric_traits::kvm_internal as k;"),
+        "'kvm_internal'",
+    );
+}
+
+#[test]
+fn a_concrete_driver_and_a_comment_are_no_use_of_the_trait() {
+    let text = "// VmmDriver\nuse fabric_vmm::{CoreKvmRuntime, LocalSandboxVmmDriver};\nfn f() -> &'static str { \"kvm_internal\" }";
+    assert_eq!(check_driver_names("a.rs", text), Vec::<String>::new());
 }
