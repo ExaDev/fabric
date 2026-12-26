@@ -1,0 +1,49 @@
+R="crates/fabric-node/src/resumable.rs"; A="crates/fabric-guest-init/src/agent.rs"; P="crates/fabric-proxy/src/ingress.rs"
+I="crates/fabric-node/src/ingress.rs"; U="crates/fabric-node/src/published.rs"; D="crates/fabric-node/src/daemon.rs"; O="crates/fabric-node/src/routes.rs"
+res="-p fabric-node --lib resumable::tests::"
+ing="-p fabric-node --lib ingress::tests::"
+pub="-p fabric-node --lib published::tests::"
+px="-p fabric-proxy --test ingress "
+pl="-p fabric-proxy --lib ingress::tests::"
+load=res+"no_byte_is_lost"
+m("stream: the answer after a half-close", R, "if self.is_client_done || self.client.shutdown().await.is_err() {", "if true {", res+"a_client_can_go_on")
+m("stream: a done client still reads", R, "                        if self.is_guest_done {\n                            return End::Stream;\n                        }\n                        sent", "                        let _ = sent;\n                        return End::Stream;", res+"an_answer_arrives")
+m("stream: nothing sent again after a reconnect", R, "for (seq, payload) in &self.unacknowledged.frames {", "for (seq, payload) in self.unacknowledged.frames.iter().take(0) {", load)
+m("stream: bytes that came twice", R, "if seq > self.received {", "if seq > 0 {", load)
+m("stream: a client that is gone", R, "    let _ = send(to_guest, &StreamRelayFrame::Fin).await;\n    End::Stream", "    let _ = to_guest;\n    End::Stream", res+"a_program_sees")
+m("guest: bytes dropped when the buffer is full", A, "entry.changed.wait_while(g, |g| g.tx_buf_bytes >= RESUMABLE_TX_BUF_MAX_BYTES && !g.closed)", "entry.changed.wait_while(g, |g| { while g.tx_buf_bytes >= RESUMABLE_TX_BUF_MAX_BYTES { if let Some((_, p)) = g.tx_buf.pop_front() { g.tx_buf_bytes -= p.len(); } } false })", load)
+m("guest: the end is told on a resume", A, "if g.is_program_done && g.send_fin() {", "if false {", res+"a_program_that_ends")
+m("guest: the program can answer after the host is done", A, "                let _ = tcp_w.shutdown(std::net::Shutdown::Write);", "                let _ = tcp_w.shutdown(std::net::Shutdown::Both);", res+"an_answer_arrives")
+
+m("ingress: name picks the route", P, "tls.server_names.contains(&name).then_some((served, tls))", "(!name.is_empty()).then_some((served, tls))", px+"the_name_that")
+m("ingress: name in any case", P, ".server_name().map(str::to_ascii_lowercase)", ".server_name().map(str::to_owned)", px+"the_name_that")
+m("ingress: protocols", P, "config.alpn_protocols = self.protocols.iter().map(|name| name.clone().into_bytes()).collect();", "", px)
+m("ingress: handshake limit", P, "const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);", "const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(100_000);", px+"a_client_that_never")
+m("ingress: plain bytes", P, "if let Some(plain) = self.routes().find(|route| route.tls.is_none()) {", "if let Some(plain) = self.routes().find(|route| route.tls.is_none() && route.port == 0) {", px+"the_bytes_of")
+m("ingress: conflict by name", P, "(Some(tls), Some(other)) => !tls.server_names.is_disjoint(&other.server_names),", "(Some(_), Some(_)) => false,", pl)
+m("ingress: conflict of plain routes", P, "            _ => true,\n        };\n        same_address && same_name", "            _ => false,\n        };\n        same_address && same_name", pl)
+m("ingress: port 0", P, "if self.port == 0 || self", "if self", pl)
+m("ingress: the key is checked at once", O, "        route.check_secret(secret.as_ref().map(|secret| secret.value.0.as_slice()))?;\n", "", ing+"a_client_reaches")
+m("ingress: addresses are closed", I, "opened.accepting.abort();\n                // The", "std::mem::forget(opened);\n                continue;\n                #[allow(unreachable_code)]\n                // The", ing+"a_host_listens_only")
+m("ingress: a restarted daemon listens", I, "if let Some(address) = route.listeners.get(&self.identity.host_id) {", "if let Some(address) = route.listeners.get(&self.identity.host_id).filter(|_| self.routes.changing.try_lock().is_err()) {", ing+"a_daemon_that_starts")
+
+m("publish: isolated is not offered elsewhere", U, "record.loopback_scope == LoopbackScope::MeshShared || record.host_id == host)", "record.is_live() || record.host_id == host)", pub+"an_isolated_port")
+m("publish: shared is offered elsewhere", U, "record.loopback_scope == LoopbackScope::MeshShared || record.host_id == host)", "record.host_id == host)", pub+"a_shared_port")
+m("publish: peers are told", U, "                peer.check_understands(PeerFrameOp::ListenerSync)?;\n", "                return Ok::<(), FabricError>(());\n                #[allow(unreachable_code)]\n                peer.check_understands(PeerFrameOp::ListenerSync)?;\n", pub+"a_shared_port")
+m("publish: the port ends with the VM", D, "        if graceful_guest_and_sync {\n            let name = vm.info", "        if false {\n            let name = vm.info", pub+"a_shared_port")
+m("publish: the port outlasts a move", D, "        if graceful_guest_and_sync {\n            let name = vm.info", "        if true {\n            let name = vm.info", pub+"a_port_ends")
+m("publish: the port ends where the VM was stopped", U, "|lead| lead.vm == vm)).await? {", "|lead| lead.vm == vm) && false).await? {", pub+"a_port_ends")
+m("publish: taken port", U, "return Err(in_use(format!(\"published for", "let _ = (format!(\"published for", pub+"a_port_has")
+m("publish: a failed listener is withdrawn", U, "        if let Some(why) = failed.get(&SocketAddr::new(Ipv4Addr::LOCALHOST.into(), host_port)) {", "        if let Some(why) = failed.get(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), host_port)) {", pub+"a_port_has")
+m("publish: a restarted host withdraws", U, "                stale.push(record.withdrawn());", "                stale.push(record);", pub+"a_host_that_joins")
+m("publish: a newer lead wins", U, "is_none_or(|held| held.seq < lead.seq)", "is_none_or(|_| false)", pub+"a_port_ends")
+m("publish: another peer changes a listener", U, "                || !(is_own(record) || connected.contains(&record.host_id))", "                || !is_own(record) || !connected.is_empty()", pub+"a_peer_does_not")
+m("publish: a revoked host", D, "        self.unpublish_ports_from(host_id).await\n", "        Ok(())\n", pub+"a_port_ends")
+m("publish: guests see shared ports", D, "let mut remote_routes = self.published_for_guest(caller_vm).await?;", "let mut remote_routes: Vec<GuestLoopbackRoute> = Vec::new();", pub+"a_guest_reaches")
+m("publish: guests do not see isolated ports", D, "local_ports.into_iter().filter(|port| !isolated.contains(port)).collect();", "local_ports.into_iter().filter(|_| isolated.len() < 99).collect();", pub+"a_guest_reaches")
+m("publish: a VM does not see its own", U, "&& caller.as_ref() != Some(&lead.vm)", "&& caller.as_ref() != Some(&String::new())", pub+"a_guest_reaches")
+m("publish: guest port is translated", U, "map(|(_, lead)| lead.guest_port))\n", "map(|(_, lead)| lead.host_port))\n", pub+"a_guest_reaches")
+m("publish: one winner", U, "            .routed\n            .into_iter()\n", "            .routed\n            .into_iter()\n            .chain(replica.routes().conflicts.into_iter().map(|conflict| conflict.loser))\n", pub+"of_two")
+m("otlp: torn append is dropped", "crates/fabric-otel/src/store.rs", "        if !rest.is_empty() {", "        if false {", "-p fabric-otel --test ring_store an_append_that_a_crash")
+m("egress: per-connection fields of a request", "crates/fabric-proxy/src/egress.rs", "        remove_per_connection(&mut parts.headers);\n", "", "-p fabric-proxy --test egress_gateway fields_for")
+m("egress: per-connection fields of an answer", "crates/fabric-proxy/src/egress.rs", "        remove_per_connection(headers);\n", "", "-p fabric-proxy --test egress_gateway fields_for")
