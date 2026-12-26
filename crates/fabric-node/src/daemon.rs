@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
@@ -26,6 +26,7 @@ use linkd_fabric::LinkdUnderlayDiscovery;
 use minicbor::{Decode, Encode};
 use overwire::{LinkdUnderlays, OverwireController, UnderlayAddr, VipOwners, derive_vm_vip};
 use remexec::fleet::InflightOffloads;
+use remexec::warm::WarmPool;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -48,6 +49,7 @@ use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
+use crate::warm_vms::{StartWarmVm, WarmVms, WithHostKernel};
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
@@ -713,33 +715,6 @@ impl VmCommand {
                 cwd: self.cwd,
                 env: self.env,
                 stdin,
-            }
-        };
-        surroundings.around(request)
-    }
-
-    /// The request that runs the command in a mount namespace of its own, on the root filesystem of `rootfs_epoch`.
-    #[cfg(unix)]
-    pub(crate) fn into_isolated_request(mut self, stdin: Vec<u8>, rootfs_epoch: u64) -> GuestAgentReq {
-        let needs_process_support = self.needs_process_support();
-        let surroundings = self.take_surroundings();
-        let request = if needs_process_support {
-            GuestAgentReq::ExecIsolatedProcess {
-                argv: self.argv,
-                cwd: self.cwd,
-                env: self.env,
-                stdin,
-                rootfs_epoch,
-                exec_id: self.exec_id,
-                process: self.process,
-            }
-        } else {
-            GuestAgentReq::ExecIsolated {
-                argv: self.argv,
-                cwd: self.cwd,
-                env: self.env,
-                stdin,
-                rootfs_epoch,
             }
         };
         surroundings.around(request)
@@ -1872,9 +1847,10 @@ pub struct FabricDaemon {
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
     pub(crate) swap_shards: Arc<crate::swap_tier::SwapShardHost>,
-    pub(crate) warm_pool_size: usize,
-    pub(crate) warm_slots: Arc<AsyncMutex<Vec<String>>>,
-    pub(crate) warm_peer_vms: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m19::WarmPeerVm>>>,
+    /// The warm microVMs for the commands of peers. The task that maintains them owns the pool, which has a clone of this daemon.
+    pub(crate) warm_pool: Weak<WarmPool<WarmVms>>,
+    /// Warm microVMs that waited for a command when the pool was last looked at.
+    pub(crate) warm_slots_ready: Arc<AtomicU32>,
     /// Held while a warm microVM starts or gets another root file system.
     pub(crate) warm_peer_boot_lock: Arc<AsyncMutex<()>>,
     /// The disk that each warm microVM may read, by its id, with the epoch of the snapshot.
@@ -1947,15 +1923,17 @@ impl FabricDaemon {
         extra_authorized_peers: Vec<HostId>,
     ) -> FabricResult<Self> {
         let host_caps = LocalHostCapabilities::probe();
-        Self::start_on_host(config, advertise_addr, extra_authorized_peers, host_caps).await
+        let warm_vms = Arc::new(WithHostKernel);
+        Self::start_on_host(config, advertise_addr, extra_authorized_peers, host_caps, warm_vms).await
     }
 
-    /// Start `FabricDaemon` on a host that has `host_caps`.
+    /// Start `FabricDaemon` on a host that has `host_caps`, and on which `warm_vms` starts the warm microVMs.
     pub(crate) async fn start_on_host(
         config: DaemonConfig,
         advertise_addr: Option<String>,
         extra_authorized_peers: Vec<HostId>,
         host_caps: LocalHostCapabilities,
+        warm_vms: Arc<dyn StartWarmVm>,
     ) -> FabricResult<Self> {
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
@@ -2053,13 +2031,9 @@ impl FabricDaemon {
         }
         let ssh_proxy = SshSessionProxy::new(identity.host_id);
 
-        let warm_pool_size = std::env::var("FABRIC_WARM_POOL_SIZE")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
         let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas))?);
         let swap_shards = Arc::new(crate::swap_tier::SwapShardHost::new(Arc::clone(&cas)));
-        let daemon = Self {
+        let mut daemon = Self {
             config: config.clone(),
             identity,
             host_caps: Arc::new(host_caps),
@@ -2072,9 +2046,8 @@ impl FabricDaemon {
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_tier,
             swap_shards,
-            warm_pool_size,
-            warm_slots: Arc::new(AsyncMutex::new(Vec::new())),
-            warm_peer_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            warm_pool: Weak::new(),
+            warm_slots_ready: Arc::default(),
             warm_peer_boot_lock: Arc::new(AsyncMutex::new(())),
             rootfs_images: Arc::new(AsyncMutex::new(BTreeMap::new())),
             last_rootfs_sync_sig: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2109,6 +2082,10 @@ impl FabricDaemon {
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(Notify::new()),
         };
+        let warm_pool = Arc::new_cyclic(|warm_pool| {
+            daemon.warm_pool = warm_pool.clone();
+            WarmPool::new(WarmVms::new(daemon.clone(), warm_vms))
+        });
 
         let tcp_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -2229,13 +2206,15 @@ impl FabricDaemon {
 
         // Background ClusterVmLease gossip, standby_shadow P3 warm sync, and T_max failover watchdog.
         let warm_daemon = daemon.clone();
-        warm_daemon.maintain_warm_pool_once().await;
+        let host = warm_daemon.local_meta().load();
+        warm_daemon.maintain_warm_vms_once(&warm_pool, &host).await;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = warm_daemon.shutdown_notify.notified() => break,
                     () = tokio::time::sleep(Duration::from_secs(10)) => {
-                        warm_daemon.maintain_warm_pool_once().await;
+                        let host = warm_daemon.local_meta().load();
+                        warm_daemon.maintain_warm_vms_once(&warm_pool, &host).await;
                     }
                 }
             }
@@ -2529,7 +2508,7 @@ impl FabricDaemon {
             psi_cpu_some_avg10_bp: Some(crate::workspace::probe_psi_some_avg10_bp(
                 "/proc/pressure/cpu",
             )),
-            warm_slots_ready: self.warm_slots.try_lock().ok().map(|g| g.len() as u32),
+            warm_slots_ready: Some(self.warm_slots_ready.load(Ordering::Relaxed)),
             capabilities: Some(crate::capabilities::names()),
         }
     }
@@ -9206,8 +9185,20 @@ pub(crate) mod tests {
         known: GuestExecId,
         exit_code: i32,
     ) -> tokio::sync::mpsc::UnboundedReceiver<GuestAgentReq> {
-        let listener = UnixListener::bind(sock).unwrap();
         let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        serve_fake_guest_to(sock, known, exit_code, seen);
+        requests
+    }
+
+    /// [`serve_fake_guest_that_exits`], which passes the requests on to `seen`.
+    #[cfg(unix)]
+    pub(crate) fn serve_fake_guest_to(
+        sock: &Path,
+        known: GuestExecId,
+        exit_code: i32,
+        seen: tokio::sync::mpsc::UnboundedSender<GuestAgentReq>,
+    ) {
+        let listener = UnixListener::bind(sock).unwrap();
         let signalled = Arc::new(Notify::new());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -9274,7 +9265,6 @@ pub(crate) mod tests {
                 });
             }
         });
-        requests
     }
 
     /// The daemons `a` and `b`, enrolled with each other, whose state and control sockets are in `dir`.
@@ -9299,7 +9289,17 @@ pub(crate) mod tests {
         dir: &Path,
         host_caps: [LocalHostCapabilities; 2],
     ) -> [FabricDaemon; 2] {
-        let start = |name: &str, host_caps| {
+        enrolled_pair_with(dir, host_caps, Arc::new(WithHostKernel)).await
+    }
+
+    /// The same as [`enrolled_pair_on`], with `on_b` to start the warm microVMs of `b`.
+    #[cfg(unix)]
+    pub(crate) async fn enrolled_pair_with(
+        dir: &Path,
+        host_caps: [LocalHostCapabilities; 2],
+        on_b: Arc<dyn StartWarmVm>,
+    ) -> [FabricDaemon; 2] {
+        let start = |name: &str, host_caps, warm_vms| {
             let config = DaemonConfig {
                 state_dir: dir.join(name),
                 node_name: name.into(),
@@ -9307,10 +9307,11 @@ pub(crate) mod tests {
                 socket_path: dir.join(format!("{name}.sock")),
                 bootstrap_peers: Vec::new(),
             };
-            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps)
+            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, warm_vms)
         };
         let [of_a, of_b] = host_caps;
-        let pair = [start("a", of_a).await.unwrap(), start("b", of_b).await.unwrap()];
+        let a = start("a", of_a, Arc::new(WithHostKernel)).await.unwrap();
+        let pair = [a, start("b", of_b, on_b).await.unwrap()];
         let [a, b] = &pair;
         a.enroll_peer(b.identity().host_id).await.unwrap();
         b.enroll_peer(a.identity().host_id).await.unwrap();
