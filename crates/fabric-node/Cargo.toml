@@ -65,4 +65,4 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ext4-view.workspace = true
-rustix = { version = "1", features = ["mount"] }
+rustix = { version = "1", features = ["mount", "thread"] }

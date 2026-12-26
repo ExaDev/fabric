@@ -70,6 +70,8 @@ pub const READ_RECORDS: &str = "read_records";
 pub const AUTH_AGENT: &str = "auth_agent";
 /// `ExportTelemetry`, `TelemetryExport` and `ReportUplinkQuota`.
 pub const TELEMETRY_EXPORT: &str = "telemetry_export";
+/// Preshared keys for the tunnel between two hosts.
+pub const TUNNEL_KEYS: &str = "tunnel_keys";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -151,6 +153,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (READ_RECORDS, &[(58, None), (59, None)], &[PeerFrameOp::ReadRecords]),
     (AUTH_AGENT, &[(60, None)], &[]),
     (TELEMETRY_EXPORT, &[(61, None), (62, None), (63, None)], &[]),
+    (TUNNEL_KEYS, &[], &[PeerFrameOp::TunnelKey, PeerFrameOp::TunnelKeyWanted]),
 ];
 
 /// Every name, as a daemon reports them.

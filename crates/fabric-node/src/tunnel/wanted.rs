@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv6Addr, SocketAddr};
 
+use fabric_control::key_agreement::AgreedKey;
 use fabric_schema::identity::HostId;
 use overwire::UnderlayTier;
 use overwire::linux_netlink::{WgAllowedIp, WgPeerGenlConfig};
@@ -22,10 +23,11 @@ const KEEPALIVE_SECS: u16 = 25;
 pub(super) type WireGuardPeers = BTreeMap<[u8; 32], WgPeerGenlConfig>;
 
 /// A peer of the same fabric that has a tunnel.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct TunnelPeer {
     pub(super) host: HostId,
     pub(super) offer: TunnelOffer,
+    pub(super) key: AgreedKey,
     /// Where the peer is on the underlays on which this host may reach it.
     pub(super) addresses: BTreeMap<UnderlayTier, SocketAddr>,
 }
@@ -61,9 +63,9 @@ pub(super) fn sharing_a_key(peers: &[TunnelPeer]) -> BTreeSet<HostId> {
     by_key.into_values().filter(|hosts| hosts.len() > 1).flatten().collect()
 }
 
-/// The peers of the interface for `tier`. Each may only send from its one address there, which `address` gives.
+/// The peers of the interface for an underlay. Each may only send from its one address there, which `address` gives, and has a preshared key for this underlay alone.
 pub(super) fn wireguard_peers(
-    tier: UnderlayTier,
+    (tier, underlay_id): (UnderlayTier, &str),
     peers: &[TunnelPeer],
     address: impl Fn(HostId) -> Ipv6Addr,
 ) -> WireGuardPeers {
@@ -71,7 +73,7 @@ pub(super) fn wireguard_peers(
         let endpoint = peer.endpoint(tier);
         WgPeerGenlConfig {
             public_key: peer.offer.public_key,
-            preshared_key: None,
+            preshared_key: Some(*blake3::keyed_hash(&peer.key, underlay_id.as_bytes()).as_bytes()),
             endpoint,
             persistent_keepalive_secs: if endpoint.is_some() { KEEPALIVE_SECS } else { 0 },
             allowed_ips: vec![WgAllowedIp::host_ula_128(address(peer.host))],
@@ -88,13 +90,18 @@ pub(super) struct PeerChange {
     pub(super) peers: Vec<WgPeerGenlConfig>,
 }
 
-/// What makes `applied` into `wanted`, and `None` when nothing has to. A peer that stays as it is is left out, because WireGuard may have learnt a newer address of it than this host knows.
+/// What makes `applied` into `wanted`, and `None` when nothing has to. A peer that stays as it is is left out, and so is the endpoint of one that stays where it is, because WireGuard may have learnt a newer address of it than this host knows.
 pub(super) fn change(applied: &WireGuardPeers, wanted: &WireGuardPeers) -> Option<PeerChange> {
     let replace = applied.keys().any(|key| !wanted.contains_key(key));
     let peers: Vec<_> = wanted
         .iter()
-        .filter(|(key, peer)| replace || applied.get(*key) != Some(peer))
-        .map(|(_, peer)| peer.clone())
+        .filter_map(|(key, peer)| match applied.get(key) {
+            Some(applied) if !replace && applied == peer => None,
+            Some(applied) if !replace && applied.endpoint == peer.endpoint => {
+                Some(WgPeerGenlConfig { endpoint: None, ..peer.clone() })
+            }
+            _ => Some(peer.clone()),
+        })
         .collect();
     (replace || !peers.is_empty()).then_some(PeerChange { replace, peers })
 }
@@ -107,6 +114,7 @@ mod tests {
         TunnelPeer {
             host: HostId([id; 32]),
             offer: TunnelOffer { public_key: [id; 32], port: 9471 },
+            key: AgreedKey::new([id; 32]),
             addresses: addresses.iter().map(|(tier, addr)| (*tier, addr.parse().unwrap())).collect(),
         }
     }
@@ -127,7 +135,7 @@ mod tests {
     fn a_peer_is_on_every_interface_with_the_address_it_has_there() {
         let peers = [peer(1, &[(UnderlayTier::DirectLan, "192.0.2.1:9471")])];
         let endpoint = |tier| {
-            let peers = wireguard_peers(tier, &peers, address);
+            let peers = wireguard_peers((tier, "lan"), &peers, address);
             let peer = &peers[&[1; 32]];
             assert_eq!(peer.allowed_ips, [WgAllowedIp::host_ula_128(address(HostId([1; 32])))]);
             assert_eq!(peer.persistent_keepalive_secs > 0, peer.endpoint.is_some());
@@ -138,8 +146,17 @@ mod tests {
     }
 
     #[test]
+    fn each_underlay_has_a_key_of_its_own() {
+        let key = |id| {
+            wireguard_peers((UnderlayTier::DirectLan, id), &[peer(1, &[])], address)[&[1; 32]].preshared_key.unwrap()
+        };
+        assert_eq!(key("lan"), key("lan"));
+        assert_ne!(key("lan"), key("wan"));
+    }
+
+    #[test]
     fn only_what_differs_is_changed() {
-        let of = |peers: &[TunnelPeer]| wireguard_peers(UnderlayTier::DirectLan, peers, address);
+        let of = |peers: &[TunnelPeer]| wireguard_peers((UnderlayTier::DirectLan, "lan"), peers, address);
         let at = |id, addr| peer(id, &[(UnderlayTier::DirectLan, addr)]);
         let [one, two] = [at(1, "192.0.2.1:1"), at(2, "192.0.2.2:1")];
         let both = of(&[one.clone(), two.clone()]);
@@ -148,6 +165,16 @@ mod tests {
         let moved = of(&[one.clone(), at(2, "192.0.2.3:1")]);
         let peers = vec![moved[&[2; 32]].clone()];
         assert_eq!(change(&both, &moved), Some(PeerChange { replace: false, peers }));
+
+        // A new key leaves the endpoint alone.
+        let mut rekeyed = two.clone();
+        rekeyed.key[0] ^= 1;
+        let mut wanted = of(&[one.clone(), rekeyed]);
+        let peer = WgPeerGenlConfig { endpoint: None, ..wanted[&[2; 32]].clone() };
+        assert_ne!(peer.preshared_key, both[&[2; 32]].preshared_key);
+        assert_eq!(change(&both, &wanted), Some(PeerChange { replace: false, peers: vec![peer] }));
+        wanted.remove(&[1; 32]);
+        assert!(change(&both, &wanted).unwrap().peers[0].endpoint.is_some(), "it is added again");
 
         // The other peer has to be named again, or it would go too.
         let peers = vec![both[&[1; 32]].clone()];

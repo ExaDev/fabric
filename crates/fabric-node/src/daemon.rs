@@ -58,7 +58,7 @@ use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::host_scheduler::{GuestOffer, GuestRoom, HostScheduler};
 use crate::stop_signal::StopSignal;
-use crate::tunnel::{Tunnel, TunnelConfig, TunnelOffer};
+use crate::tunnel::{Tunnel, TunnelConfig, TunnelKeys, TunnelOffer};
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
 use crate::vm_resources::BindRequest;
@@ -1420,6 +1420,12 @@ pub(crate) enum PeerFrameOp {
     /// A step of a new sharing of the secret of a route, which the host that the route was put on asks for. Answered in kind.
     #[n(82)]
     VaultReshare = 82,
+    /// Have the receiver send `TunnelKey`.
+    #[n(83)]
+    TunnelKeyWanted = 83,
+    /// Propose a new preshared key for the tunnel. Answered in kind.
+    #[n(84)]
+    TunnelKey = 84,
     /// Keep, give back or drop a share of the key of a session of the sender, a [`crate::session_vault::ShareCall`]. Answered in kind.
     #[n(85)]
     SessionShare = 85,
@@ -2172,6 +2178,7 @@ pub struct FabricDaemon {
     pub(crate) tunnel: Arc<AsyncMutex<Option<Tunnel>>>,
     /// What the peers of this host need for a tunnel to it.
     tunnel_offer: Option<TunnelOffer>,
+    pub(crate) tunnel_keys: Arc<TunnelKeys>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
@@ -2424,6 +2431,7 @@ impl FabricDaemon {
             vips: Arc::new(vips),
             tunnel: Arc::default(),
             tunnel_offer: tunnel.as_ref().map(TunnelConfig::offer),
+            tunnel_keys: Arc::new(TunnelKeys::new()),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_tier,
@@ -2852,6 +2860,10 @@ impl FabricDaemon {
     /// The ring that holds the telemetry of this node and its guests.
     pub fn telemetry(&self) -> &OtelRingStore {
         &self.telemetry
+    }
+
+    pub(crate) fn has_tunnel(&self) -> bool {
+        self.tunnel_offer.is_some()
     }
 
     pub fn identity(&self) -> &HostIdentityAnchor {
@@ -3531,6 +3543,13 @@ impl FabricDaemon {
             }
             PeerFrameOp::SessionShare => {
                 Ok((PeerFrameOp::SessionShare, self.serve_session_share(env.sender_host_id, &env.payload)?))
+            }
+            PeerFrameOp::TunnelKey => {
+                Ok((PeerFrameOp::TunnelKey, self.take_tunnel_key(env.sender_host_id, &env.payload).await?))
+            }
+            PeerFrameOp::TunnelKeyWanted => {
+                self.renew_tunnel_key(env.sender_host_id).await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
             }
             PeerFrameOp::ListenerSync => {
                 Ok((PeerFrameOp::ListenerSync, self.sync_listeners(env.sender_host_id, &env.payload).await?))

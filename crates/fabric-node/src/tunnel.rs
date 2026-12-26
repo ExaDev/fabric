@@ -17,7 +17,9 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::daemon::{FabricDaemon, write_state_file};
+pub(crate) use keys::TunnelKeys;
 
+mod keys;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
@@ -100,8 +102,8 @@ fn load_or_create_key(state_dir: &Path) -> FabricResult<Zeroizing<[u8; 32]>> {
 pub(crate) struct Tunnel {
     stop: oneshot::Sender<()>,
     thread: JoinHandle<()>,
-    /// Brings the microVMs of this host into the tunnel.
-    adopter: tokio::task::JoinHandle<()>,
+    /// What the tunnel needs done in the namespace of the host, until it is closed: its keys agreed, and the microVMs of this host brought into it.
+    helpers: tokio::task::JoinSet<()>,
     /// The thread that keeps the tunnel, which alone is in its network namespace.
     pub(crate) thread_id: i32,
 }
@@ -114,22 +116,20 @@ impl Tunnel {
     /// When any of it fails, and on a host that does not run Linux. There is no tunnel then.
     pub(crate) async fn open(config: TunnelConfig, daemon: FabricDaemon) -> FabricResult<Self> {
         #[cfg(target_os = "linux")]
-        {
-            linux::start(config, daemon).await
-        }
+        let started = linux::start(config, daemon.clone()).await;
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = daemon;
-            Err(FabricError::Unsupported(format!(
-                "a tunnel with the filter {} needs Linux",
-                config.filter.display()
-            )))
-        }
+        let started = Err(FabricError::Unsupported(format!(
+            "a tunnel with the filter {} needs Linux",
+            config.filter.display()
+        )));
+        let mut tunnel: Self = started?;
+        tunnel.helpers.spawn(keys::agree_keys(daemon));
+        Ok(tunnel)
     }
 
     /// Takes the tunnel down.
-    pub(crate) async fn close(self) {
-        self.adopter.abort();
+    pub(crate) async fn close(mut self) {
+        self.helpers.shutdown().await;
         // The thread ends by itself only after an error that it reported, and then nobody listens.
         let _ = self.stop.send(());
         let thread = self.thread;
