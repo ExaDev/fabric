@@ -1976,7 +1976,7 @@ impl FabricDaemon {
         let machine_owners = load_machine_owners(&config.state_dir)?;
         let ledger = FabricLedger::default();
         record_owners(&ledger, &machine_owners)?;
-        let control = crate::enrolment::quorum_of(&identity);
+        let control = crate::enrolment::quorum_of(&identity, &machine_owners)?;
         let store = LocalCasStore::open(&config.state_dir, LeaseTimingPolicy::default())?;
         let cas_persisted_gen = store.persisted_gen().await;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
