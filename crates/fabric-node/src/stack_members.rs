@@ -499,6 +499,7 @@ fn failed(what: &str, path: &Path, e: &std::io::Error) -> FabricError {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use fabric_schema::guest_rpc::StreamRelayFrame;
     use tokio::net::UnixListener;
 
     use super::*;
@@ -550,7 +551,13 @@ mod tests {
                     other => panic!("{other:?}"),
                 };
                 write_framed_bytes(&mut stream, &minicbor::to_vec(&answer).unwrap()).await.unwrap();
-                tokio::spawn(async move { tokio::io::copy(&mut stream, &mut tokio::io::sink()).await });
+                tokio::spawn(async move {
+                    while let Ok(raw) = read_framed_bytes(&mut stream).await {
+                        if matches!(minicbor::decode(&raw), Ok(StreamRelayFrame::Fin)) {
+                            write_framed_bytes(&mut stream, &raw).await.unwrap();
+                        }
+                    }
+                });
             }
         });
     }
