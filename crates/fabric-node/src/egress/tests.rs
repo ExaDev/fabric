@@ -13,6 +13,8 @@ use crate::daemon::{
     read_framed_bytes, send_daemon_request, write_framed_bytes, DaemonControlReq, DaemonControlResp,
 };
 
+#[path = "../../../fabric-proxy/tests/support/server.rs"]
+mod server;
 #[path = "../../../fabric-proxy/tests/support/mod.rs"]
 mod support;
 
@@ -23,7 +25,7 @@ const VM: &str = "builder";
 async fn serve(authority: &support::Authority) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let mut config = (*authority.server_config("localhost")).clone();
+    let mut config = (*server::server_config(authority, "localhost")).clone();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tls = TlsAcceptor::from(Arc::new(config));
     let (sender, received) = tokio::sync::mpsc::unbounded_channel();
