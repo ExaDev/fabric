@@ -10,7 +10,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use fabric_guest_init::remexec_ctl::{decide_offload, parse_psi_some_avg10_bp};
+use fabric_guest_init::remexec_ctl::Controller;
 use fabric_guest_init::swap::split_swap_range;
 use fabric_linux_ffi::nbd::{
     NBD_CMD_READ, NBD_REQUEST_MAGIC, build_swap_v1_header, encode_nbd_reply, parse_nbd_request,
@@ -21,6 +21,7 @@ use fabric_node::swap_tier::rank_swap_holders;
 use fabric_remexec_preload::should_skip_basename;
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN};
 use fabric_schema::identity::HostId;
+use remexec::placement::{ClusterHeadroom, PeerHeadroom, parse_pressure_bp};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -189,12 +190,20 @@ fn gate_m17_warm_pool_psi_remexec_nbd_and_ebpf_policies() {
 
     // 4. Depth-1 remexec PSI + concurrency policy + preload skip filter.
     assert_eq!(
-        parse_psi_some_avg10_bp("some avg10=14.25 avg60=1.00 avg300=0.00 total=1\n"),
-        1425
+        parse_pressure_bp("some avg10=14.25 avg60=1.00 avg300=0.00 total=1\n"),
+        Some(1425)
     );
-    assert!(!decide_offload(0, 100, 0, false));
-    assert!(decide_offload(1, 0, 0, false));
-    assert!(decide_offload(0, 1000, 0, false));
+    let controller = Controller::default();
+    controller.set_headroom(ClusterHeadroom {
+        local_vcpus: 4,
+        local_mem_bytes: 1 << 33,
+        best_peer: Some(PeerHeadroom { node_name: "peer".into(), vcpus: 4, mem_free_bytes: 1 << 33 }),
+        total_vcpus: 8,
+        total_mem_bytes: 1 << 34,
+    });
+    let this = std::process::id();
+    assert!(!controller.offload_under([100, 0], this, "ls", false));
+    assert!(controller.offload_under([1000, 0], this, "ls", false));
     assert!(should_skip_basename("sshd"));
     assert!(should_skip_basename("bash"));
     assert!(!should_skip_basename("python3"));
