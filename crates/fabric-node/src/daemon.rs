@@ -1153,11 +1153,11 @@ pub(crate) enum PeerFrameOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct RemoteVmMigrateReq {
+pub(crate) struct RemoteVmMigrateReq {
     #[n(0)]
-    vm_id_hex: String,
+    pub(crate) vm_id_hex: String,
     #[n(1)]
-    target_peer: String,
+    pub(crate) target_peer: String,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -3345,7 +3345,7 @@ impl FabricDaemon {
                 let vm_id_hex: String = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode WorkspacePackRemote: {e}"))
                 })?;
-                let manifest = self.pack_local_workspace(&vm_id_hex).await?;
+                let manifest = self.pack_workspace_to_boot(&vm_id_hex).await?;
                 let bytes = minicbor::to_vec(&manifest).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspaceBundleManifest: {e}"))
                 })?;
@@ -5880,7 +5880,7 @@ impl FabricDaemon {
         ))
     }
 
-    async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
+    pub(crate) async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
         let src_loc = self.resolve_vm_owner(vm_id_hex).await?;
         let local_name = self.identity.node_name.clone();
         let dst_peer = if self.is_this_node(target_peer).await {
@@ -6005,7 +6005,7 @@ impl FabricDaemon {
 
         // 1. Pack source workspace into CAS.
         let manifest = match &src_loc {
-            VmLocation::Local(_) => self.pack_local_workspace(&src_vm_id_hex).await?,
+            VmLocation::Local(_) => self.pack_workspace_to_boot(&src_vm_id_hex).await?,
             VmLocation::Remote(r) => {
                 let payload = minicbor::to_vec(&src_vm_id_hex).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspacePackRemote: {e}"))
