@@ -1197,9 +1197,8 @@ fn chaos_16_seam_15_stack_release_dag_rollback_and_bisect() {
 
     let mut acyclic = cyclic;
     acyclic.edges.pop();
-    let rollout = q
-        .begin_stack_upgrade(&acyclic, &[h1], BootTime::from_millis(100), 1000, false)
-        .unwrap();
+    q.begin_stack_upgrade(&acyclic, &[h1], BootTime::from_millis(100), 1000).unwrap();
+    let rollout = q.abort_stack_upgrade(&acyclic).unwrap();
     assert_eq!(rollout.status, RolloutStatus::RolledBack);
 
     let forked = ControlQuorum::fork_stack_release(&acyclic, "cyc-fork");
