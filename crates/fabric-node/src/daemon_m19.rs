@@ -400,25 +400,7 @@ impl FabricDaemon {
                     eprintln!("fabricd: flush '{vm_name}' before its restart: {e}");
                 }
                 let _ = self.stop_local_vm_internal(&vid, false).await;
-                let new_info = self
-                    .vm_boot_interactive(
-                        rec.kernel_path,
-                        rec.initrd_path,
-                        rec.cmdline,
-                        rec.vcpus,
-                        rec.memory_bytes,
-                        None,
-                        rec.workspace_dir,
-                        rec.workspace_id,
-                        rec.enable_rosetta,
-                        Some(rec.vm_name),
-                        rec.rootfs_image,
-                        true,
-                        rec.unmodified,
-                        rec.enable_gpu,
-                        None,
-                    )
-                    .await?;
+                let new_info = self.start_persistent_vm(rec).await?;
                 for _ in 0..80 {
                     if self.vm_ping_local(&new_info.vm_id_hex).await.is_ok() {
                         break;

@@ -505,7 +505,7 @@ impl FabricDaemon {
         }
     }
 
-    async fn start_persistent_vm(&self, record: PersistentVmRecord) -> FabricResult<DaemonVmInfo> {
+    pub(crate) async fn start_persistent_vm(&self, record: PersistentVmRecord) -> FabricResult<DaemonVmInfo> {
         let artefact = BootArtefact {
             kernel: record.kernel_path.clone(),
             initrd: record.initrd_path.clone(),
