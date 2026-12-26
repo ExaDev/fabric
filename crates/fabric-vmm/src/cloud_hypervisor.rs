@@ -217,6 +217,14 @@ impl ChApiClient {
         Ok(())
     }
 
+    /// Plug a virtio-fs device with the id `id` into the running VM. Its server listens on `socket`.
+    pub async fn vm_add_fs(&self, id: &str, tag: &str, socket: &Path) -> FabricResult<()> {
+        let mut device = fs_device(tag, socket);
+        device["id"] = json!(id);
+        self.request("PUT", "/api/v1/vm.add-fs", Some(&device)).await?;
+        Ok(())
+    }
+
     pub async fn vm_shutdown(&self) -> FabricResult<()> {
         let _ = self.request("PUT", "/api/v1/vm.shutdown", None).await?;
         Ok(())
@@ -337,6 +345,33 @@ fn read_events(path: &Path) -> FabricResult<Vec<String>> {
         }
     }
     Ok(names)
+}
+
+/// Configuration of a virtio-fs device whose server listens on `socket`.
+fn fs_device(tag: &str, socket: &Path) -> Value {
+    json!({
+        "tag": tag,
+        "socket": socket.display().to_string(),
+        "num_queues": 1,
+        "queue_size": 1024,
+    })
+}
+
+/// A command that runs `virtiofsd` with only the bind of `source` on `mount_point` in its mount namespace, read-only if `read_only`. The bind is gone when the process ends, and nothing outside it, such as the removal of the directory of the VM, can reach `source` through it.
+fn virtiofsd_with_bind(source: &Path, mount_point: &Path, read_only: bool) -> Command {
+    const BIND_AND_RUN: &str = r#"
+        mount --bind "$1" "$2"
+        if [ "$3" = ro ]; then mount -o remount,bind,ro "$2"; fi
+        shift 3
+        exec "$@"
+    "#;
+    let mut command = Command::new("unshare");
+    command
+        .args(["--mount", "--propagation", "private", "sh", "-ec", BIND_AND_RUN, "sh"])
+        .arg(source)
+        .arg(mount_point)
+        .arg(if read_only { "ro" } else { "rw" });
+    command
 }
 
 /// Live VM launch specification for `CloudHypervisorDriver::boot_live_vm`.
@@ -549,14 +584,7 @@ impl CloudHypervisorDriver {
                 let fs_list: Vec<Value> = spec
                     .virtiofs_sockets
                     .iter()
-                    .map(|(tag, sock)| {
-                        json!({
-                            "tag": tag,
-                            "socket": sock.display().to_string(),
-                            "num_queues": 1,
-                            "queue_size": 1024,
-                        })
-                    })
+                    .map(|(tag, sock)| fs_device(tag, sock))
                     .collect();
                 obj.insert("fs".into(), Value::Array(fs_list));
             }
@@ -655,13 +683,77 @@ impl CloudHypervisorDriver {
             .ok_or_else(|| FabricError::Unsupported("virtiofsd not found on host".into()))?;
         fs::create_dir_all(shared_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir shared_dir: {e}")))?;
+        let (sock_path, child) = self.start_virtiofsd(vm_id, tag, shared_dir, Command::new(&bin)).await?;
+        self.keep_helper(vm_id, child).await?;
+        Ok(sock_path)
+    }
+
+    /// Plug a virtio-fs device into the running VM that has `source`, a file or a directory of this host. `name` is its tag, and its id. Returns the path of `source` in it, which is empty for a directory.
+    ///
+    /// What is mounted below a read-only `source` is not in the device.
+    pub async fn attach_bind(
+        &self,
+        vm_id: [u8; 16],
+        name: &str,
+        source: &Path,
+        read_only: bool,
+    ) -> FabricResult<&'static str> {
+        const FILE: &str = "file";
+        let failed = |what: &str, e: std::io::Error| FabricError::Transport(format!("{what}: {e}"));
+        let bin = Self::find_virtiofsd()
+            .ok_or_else(|| FabricError::Unsupported("virtiofsd not found on host".into()))?;
+        let is_directory = fs::metadata(source)
+            .map_err(|e| failed(&source.display().to_string(), e))?
+            .is_dir();
+        let stage = self.slot_dir(vm_id).await?.join(format!("bind-{name}"));
+        fs::create_dir(&stage).map_err(|e| failed("make a directory for the bind", e))?;
+        // `virtiofsd` serves directories only, and not every version of it can refuse changes.
+        let (shared, entry, command) = if !is_directory {
+            let file = stage.join(FILE);
+            fs::File::create(&file).map_err(|e| failed("make a mount point for the bind", e))?;
+            let mut command = virtiofsd_with_bind(source, &file, read_only);
+            command.arg(&bin);
+            (stage.as_path(), FILE, command)
+        } else if read_only {
+            let mut command = virtiofsd_with_bind(source, &stage, read_only);
+            command.arg(&bin);
+            (stage.as_path(), "", command)
+        } else {
+            (source, "", Command::new(&bin))
+        };
+        let (socket, mut child) = self.start_virtiofsd(vm_id, name, shared, command).await?;
+        let plugged = match self.api_client(vm_id).await {
+            Ok(client) => client.vm_add_fs(name, name, &socket).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = plugged {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        self.keep_helper(vm_id, child).await?;
+        Ok(entry)
+    }
+
+    /// Unplug what [`Self::attach_bind`] plugged in as `name`. Its server ends when the VM closes the connection.
+    pub async fn detach_bind(&self, vm_id: [u8; 16], name: &str) -> FabricResult<()> {
+        self.api_client(vm_id).await?.vm_remove_device(name).await
+    }
+
+    /// Run `command`, which is `virtiofsd` without its arguments, to serve `shared_dir` as `tag`. Returns its socket once it listens on it.
+    async fn start_virtiofsd(
+        &self,
+        vm_id: [u8; 16],
+        tag: &str,
+        shared_dir: &Path,
+        mut command: Command,
+    ) -> FabricResult<(PathBuf, Child)> {
         let slot_dir = self.slot_dir(vm_id).await?;
         let sock_path = slot_dir.join(format!("virtiofs-{tag}.sock"));
         let _ = fs::remove_file(&sock_path);
         let log_path = slot_dir.join(format!("virtiofs-{tag}.log"));
         let log_file = fs::File::create(&log_path)
             .map_err(|e| FabricError::Transport(format!("create virtiofs log: {e}")))?;
-        let mut child = Command::new(&bin)
+        let mut child = command
             .arg("--socket-path")
             .arg(&sock_path)
             .arg("--shared-dir")
@@ -683,15 +775,19 @@ impl CloudHypervisorDriver {
             )));
         }
 
+        Ok((sock_path, child))
+    }
+
+    /// End `child` with the VM.
+    async fn keep_helper(&self, vm_id: [u8; 16], mut child: Child) -> FabricResult<()> {
         let mut slots = self.slots.lock().await;
         if let Some(s) = slots.get_mut(&vm_id) {
             s.helper_children.push(child);
-        } else {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(FabricError::NotFound("vm_id removed while spawning virtiofsd".into()));
+            return Ok(());
         }
-        Ok(sock_path)
+        drop(slots);
+        let _ = child.kill().await;
+        Err(FabricError::NotFound("vm_id removed while spawning virtiofsd".into()))
     }
 
     /// Create and attach a persistent-bridge TAP interface for `vm_id` if `bridge_name` exists.
@@ -1475,5 +1571,58 @@ mod tests {
         drv.resize_virtio_mem(vm_id, 256 * 1024 * 1024).await.unwrap();
         drv.multifd_precopy(vm_id, HostId([9; 32])).await.unwrap();
         drv.quiesce(vm_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_virtio_fs_device_is_plugged_into_a_running_vm_and_out_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mock-ch.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for answer in ["200 OK\r\nContent-Length: 2\r\n\r\n{}", "204 No Content\r\n\r\n"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = String::from_utf8(read_http_message(&mut stream).await.unwrap()).unwrap();
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                let body: Value = serde_json::from_str(body).unwrap();
+                seen.push((head.lines().next().unwrap().to_owned(), body));
+                stream.write_all(format!("HTTP/1.1 {answer}").as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let client = ChApiClient::new(&sock);
+        client.vm_add_fs("bind0", "bind0", Path::new("/run/fs.sock")).await.unwrap();
+        client.vm_remove_device("bind0").await.unwrap();
+
+        let device = json!({
+            "id": "bind0", "tag": "bind0", "socket": "/run/fs.sock", "num_queues": 1, "queue_size": 1024,
+        });
+        let expected = [
+            ("PUT /api/v1/vm.add-fs HTTP/1.1".to_owned(), device),
+            ("PUT /api/v1/vm.remove-device HTTP/1.1".to_owned(), json!({ "id": "bind0" })),
+        ];
+        assert_eq!(server.await.unwrap(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root"]
+    async fn a_bind_for_virtiofsd_is_read_only_if_asked_and_in_no_other_mount_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, mount_point) = (dir.path().join("source"), dir.path().join("stage"));
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&mount_point).unwrap();
+        fs::write(source.join("file"), "x").unwrap();
+        for (read_only, name) in [(true, "refused"), (false, "made")] {
+            // In place of `virtiofsd`.
+            let mut command = virtiofsd_with_bind(&source, &mount_point, read_only);
+            command.args(["sh", "-c", "cat \"$1/file\"; touch \"$1/$2\"", "sh"]).arg(&mount_point).arg(name);
+            let output = command.output().await.unwrap();
+            let shown = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.stdout, b"x", "{shown}");
+            assert_eq!(source.join(name).exists(), !read_only, "{shown}");
+            assert_eq!(fs::read_dir(&mount_point).unwrap().count(), 0, "the bind is in this namespace too");
+        }
     }
 }

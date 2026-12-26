@@ -1399,28 +1399,41 @@ impl VirtioDeviceBackend for VirtioVsockDevice {
 // virtio-fs (`device_id = 26`, minimal pure-Rust FUSE 7.31 server over MMIO)
 // ============================================================================
 
-const FUSE_LOOKUP: u32 = 1;
-const FUSE_FORGET: u32 = 2;
-const FUSE_GETATTR: u32 = 3;
+pub(super) const FUSE_LOOKUP: u32 = 1;
+pub(super) const FUSE_FORGET: u32 = 2;
+pub(super) const FUSE_GETATTR: u32 = 3;
 const FUSE_SETATTR: u32 = 4;
+pub(super) const FUSE_READLINK: u32 = 5;
 const FUSE_MKDIR: u32 = 9;
 const FUSE_UNLINK: u32 = 10;
 const FUSE_RMDIR: u32 = 11;
-const FUSE_RENAME: u32 = 12;
-const FUSE_OPEN: u32 = 14;
-const FUSE_READ: u32 = 15;
-const FUSE_WRITE: u32 = 16;
-const FUSE_STATFS: u32 = 17;
+pub(super) const FUSE_RENAME: u32 = 12;
+pub(super) const FUSE_OPEN: u32 = 14;
+pub(super) const FUSE_READ: u32 = 15;
+pub(super) const FUSE_WRITE: u32 = 16;
+pub(super) const FUSE_STATFS: u32 = 17;
 const FUSE_RELEASE: u32 = 18;
 const FUSE_FSYNC: u32 = 20;
 const FUSE_FLUSH: u32 = 25;
-const FUSE_INIT: u32 = 26;
-const FUSE_OPENDIR: u32 = 27;
-const FUSE_READDIR: u32 = 28;
-const FUSE_RELEASEDIR: u32 = 29;
-const FUSE_FSYNCDIR: u32 = 30;
-const FUSE_ACCESS: u32 = 34;
-const FUSE_CREATE: u32 = 35;
+pub(super) const FUSE_INIT: u32 = 26;
+pub(super) const FUSE_OPENDIR: u32 = 27;
+pub(super) const FUSE_READDIR: u32 = 28;
+pub(super) const FUSE_RELEASEDIR: u32 = 29;
+pub(super) const FUSE_FSYNCDIR: u32 = 30;
+pub(super) const FUSE_ACCESS: u32 = 34;
+pub(super) const FUSE_CREATE: u32 = 35;
+
+/// Error numbers of Linux, as a FUSE reply carries them.
+pub(super) const ENOENT: i32 = -2;
+pub(super) const EXDEV: i32 = -18;
+pub(super) const EINVAL: i32 = -22;
+pub(super) const EROFS: i32 = -30;
+const ELOOP: i32 = -40;
+
+/// Type of a directory entry in the reply to `FUSE_READDIR`.
+pub(super) const DT_DIR: u32 = 4;
+pub(super) const DT_REG: u32 = 8;
+const DT_LNK: u32 = 10;
 
 /// Bits of `fuse_setattr_in.valid`.
 const FATTR_UID: u32 = 1 << 1;
@@ -1459,6 +1472,16 @@ pub struct VirtioFsDevice {
     ino_to_path: BTreeMap<u64, PathBuf>,
     path_to_ino: BTreeMap<PathBuf, u64>,
     handles: BTreeMap<u64, File>,
+    /// Set if this serves one share of a device with several.
+    share: Option<ShareOf>,
+}
+
+/// Node ids of a share have its number in the bits from here on, so that they differ from those of the other shares of its device.
+pub(super) const SHARE_SHIFT: u32 = 48;
+
+struct ShareOf {
+    number: u16,
+    read_only: bool,
 }
 
 impl VirtioFsDevice {
@@ -1468,24 +1491,60 @@ impl VirtioFsDevice {
         let n = b.len().min(36);
         tag[..n].copy_from_slice(&b[..n]);
         let _ = fs::create_dir_all(root);
-        let root_buf = root.to_path_buf();
-        let mut ino_to_path = BTreeMap::new();
-        let mut path_to_ino = BTreeMap::new();
-        ino_to_path.insert(1, root_buf.clone());
-        path_to_ino.insert(root_buf.clone(), 1);
-        Self {
+        Self::serving(tag, root, None)
+    }
+
+    /// Serve the file or directory `source` of the host as the share `number` of a device with several.
+    pub(super) fn share(number: u16, source: &Path, read_only: bool) -> Self {
+        Self::serving([0; 36], source, Some(ShareOf { number, read_only }))
+    }
+
+    fn serving(tag: [u8; 36], root: &Path, share: Option<ShareOf>) -> Self {
+        let mut device = Self {
             tag,
-            root: root_buf,
+            root: root.to_path_buf(),
             next_fh: 1,
-            ino_to_path,
-            path_to_ino,
+            ino_to_path: BTreeMap::new(),
+            path_to_ino: BTreeMap::new(),
             handles: BTreeMap::new(),
+            share,
+        };
+        device.register_path(root.to_path_buf());
+        device
+    }
+
+    /// The node id that `id` is as one of this file system.
+    fn own_node(&self, id: u64) -> u64 {
+        match &self.share {
+            Some(share) => u64::from(share.number) << SHARE_SHIFT | id & ((1 << SHARE_SHIFT) - 1),
+            None => id,
+        }
+    }
+
+    /// The reply to a lookup of the root of this file system in the directory above it.
+    pub(super) fn root_entry(&self) -> Result<Vec<u8>, i32> {
+        Ok(Self::encode_entry(self.own_node(1), &self.stat(&self.root)?))
+    }
+
+    pub(super) fn serves_directory(&self) -> bool {
+        self.root.is_dir()
+    }
+
+    /// Whether the request changes the file system or opens a file for that.
+    fn would_change(opcode: u32, payload: &[u8]) -> bool {
+        const O_ACCMODE: u8 = 3;
+        match opcode {
+            FUSE_OPEN => payload.first().is_some_and(|flags| flags & O_ACCMODE != 0),
+            _ => matches!(
+                opcode,
+                FUSE_SETATTR | FUSE_CREATE | FUSE_MKDIR | FUSE_UNLINK | FUSE_RMDIR | FUSE_RENAME | FUSE_WRITE
+            ),
         }
     }
 
     pub fn deterministic_inode_for(&self, path: &Path) -> u64 {
         if path == self.root {
-            return 1;
+            return self.own_node(1);
         }
         let rel = path
             .strip_prefix(&self.root)
@@ -1493,7 +1552,7 @@ impl VirtioFsDevice {
             .to_string_lossy();
         let digest = blake3::hash(rel.as_bytes());
         let h = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap_or([2; 8]));
-        h.max(2)
+        self.own_node(h).max(self.own_node(2))
     }
 
     fn scan_and_register(&mut self, dir: &Path, depth: usize, visited: &mut usize) {
@@ -1529,6 +1588,10 @@ impl VirtioFsDevice {
             return None;
         }
         let parent = self.resolve_inode(parent_ino)?;
+        // The host would follow it, out of the root as well. A guest follows its links itself.
+        if parent.is_symlink() {
+            return None;
+        }
         let candidate = parent.join(name);
         if candidate.starts_with(&self.root) {
             Some(candidate)
@@ -1548,24 +1611,40 @@ impl VirtioFsDevice {
     }
 
     /// What the guest is told about the file at `path`, or the error number for it.
-    fn stat(path: &Path) -> Result<(fs::Metadata, GuestOwner), i32> {
+    fn stat(&self, path: &Path) -> Result<(fs::Metadata, GuestOwner), i32> {
         let meta = fs::symlink_metadata(path).map_err(|e| errno(&e))?;
         let owner = OwnerStore::Recorded.get(path).map_err(|e| errno(&e))?;
-        Ok((meta, owner.unwrap_or(GuestOwner::ROOT)))
+        let owner = owner.unwrap_or_else(|| self.unrecorded_owner(&meta));
+        Ok((meta, owner))
+    }
+
+    /// The owner of a file that no guest gave one. A workspace is made for the guest, whose root owns it. A share has files of the host, and which user may read them is for the host to say.
+    #[cfg(unix)]
+    fn unrecorded_owner(&self, meta: &fs::Metadata) -> GuestOwner {
+        match self.share {
+            Some(_) => GuestOwner { uid: meta.uid(), gid: meta.gid() },
+            None => GuestOwner::ROOT,
+        }
+    }
+
+    /// Without users no file has another owner.
+    #[cfg(not(unix))]
+    fn unrecorded_owner(&self, _meta: &fs::Metadata) -> GuestOwner {
+        GuestOwner::ROOT
     }
 
     /// Give the new file or directory at `path` to the user of the request `req`, and to the group of that user or of the directory it is in.
-    fn own_new(req: &[u8], path: &Path) -> Result<(), i32> {
+    fn own_new(&self, req: &[u8], path: &Path) -> Result<(), i32> {
         let id = |at: usize| u32::from_le_bytes(req[at..at + 4].try_into().unwrap_or([0; 4]));
-        let gid = Self::group_of_parent(path)?.unwrap_or_else(|| id(28));
+        let gid = self.group_of_parent(path)?.unwrap_or_else(|| id(28));
         OwnerStore::Recorded.set(path, GuestOwner { uid: id(24), gid }).map_err(|e| errno(&e))
     }
 
     /// The group that the new file or directory at `path` gets from the directory it is in, if that has the set-group-ID bit. Gives a directory the bit too.
     #[cfg(unix)]
-    fn group_of_parent(path: &Path) -> Result<Option<u32>, i32> {
+    fn group_of_parent(&self, path: &Path) -> Result<Option<u32>, i32> {
         let Some(parent) = path.parent() else { return Ok(None) };
-        let (meta, of_parent) = Self::stat(parent)?;
+        let (meta, of_parent) = self.stat(parent)?;
         if meta.mode() & 0o2000 == 0 {
             return Ok(None);
         }
@@ -1579,7 +1658,7 @@ impl VirtioFsDevice {
 
     /// Without modes no directory has the bit.
     #[cfg(not(unix))]
-    fn group_of_parent(_path: &Path) -> Result<Option<u32>, i32> {
+    fn group_of_parent(&self, _path: &Path) -> Result<Option<u32>, i32> {
         Ok(None)
     }
 
@@ -1623,7 +1702,7 @@ impl VirtioFsDevice {
         out
     }
 
-    fn reply(unique: u64, err: i32, body: &[u8]) -> Vec<u8> {
+    pub(super) fn reply(unique: u64, err: i32, body: &[u8]) -> Vec<u8> {
         let total = (16 + body.len()) as u32;
         let mut out = Vec::with_capacity(total as usize);
         out.extend_from_slice(&total.to_le_bytes());
@@ -1643,6 +1722,9 @@ impl VirtioFsDevice {
         let nodeid = u64::from_le_bytes(req[16..24].try_into().ok()?);
         let payload = &req[40..];
 
+        if self.share.as_ref().is_some_and(|share| share.read_only) && Self::would_change(opcode, payload) {
+            return Some(Self::reply(unique, EROFS, &[]));
+        }
         match opcode {
             FUSE_FORGET => None,
             FUSE_INIT => {
@@ -1659,10 +1741,19 @@ impl VirtioFsDevice {
                 let Some(path) = self.safe_child(nodeid, &name) else {
                     return Some(Self::reply(unique, -2, &[])); // ENOENT
                 };
-                match Self::stat(&path) {
+                match self.stat(&path) {
                     Ok(stat) => {
                         let ino = self.register_path(path);
                         Some(Self::reply(unique, 0, &Self::encode_entry(ino, &stat)))
+                    }
+                    Err(e) => Some(Self::reply(unique, e, &[])),
+                }
+            }
+            FUSE_READLINK => {
+                let target = self.resolve_inode(nodeid).ok_or(ENOENT);
+                match target.and_then(|path| fs::read_link(path).map_err(|e| errno(&e))) {
+                    Ok(target) => {
+                        Some(Self::reply(unique, 0, target.as_os_str().as_encoded_bytes()))
                     }
                     Err(e) => Some(Self::reply(unique, e, &[])),
                 }
@@ -1671,7 +1762,7 @@ impl VirtioFsDevice {
                 let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
-                match Self::stat(&path) {
+                match self.stat(&path) {
                     Ok(stat) => {
                         let mut body = Vec::with_capacity(104);
                         body.extend_from_slice(&0u64.to_le_bytes()); // attr_valid = 0
@@ -1687,6 +1778,9 @@ impl VirtioFsDevice {
                 let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
+                if path.is_symlink() {
+                    return Some(Self::reply(unique, ELOOP, &[]));
+                }
                 if payload.len() >= 24 {
                     let valid = u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
                     if (valid & (1 << 3)) != 0 {
@@ -1702,7 +1796,7 @@ impl VirtioFsDevice {
                         let id = |at: usize| {
                             u32::from_le_bytes(payload[at..at + 4].try_into().unwrap_or([0; 4]))
                         };
-                        let changed = Self::stat(&path).and_then(|(_, mut owner)| {
+                        let changed = self.stat(&path).and_then(|(_, mut owner)| {
                             if (valid & FATTR_UID) != 0 {
                                 owner.uid = id(76);
                             }
@@ -1726,7 +1820,7 @@ impl VirtioFsDevice {
                         );
                     }
                 }
-                match Self::stat(&path) {
+                match self.stat(&path) {
                     Ok(stat) => {
                         let mut body = Vec::with_capacity(104);
                         body.extend_from_slice(&0u64.to_le_bytes()); // attr_valid = 0
@@ -1742,6 +1836,9 @@ impl VirtioFsDevice {
                 let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
+                if path.is_symlink() {
+                    return Some(Self::reply(unique, ELOOP, &[]));
+                }
                 let fh = self.next_fh;
                 self.next_fh += 1;
                 if opcode == FUSE_OPEN {
@@ -1778,6 +1875,9 @@ impl VirtioFsDevice {
                 let Some(path) = self.safe_child(nodeid, &name) else {
                     return Some(Self::reply(unique, -22, &[]));
                 };
+                if path.is_symlink() {
+                    return Some(Self::reply(unique, ELOOP, &[]));
+                }
                 let is_new = fs::symlink_metadata(&path).is_err();
                 let Ok(f) = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else {
                     return Some(Self::reply(unique, -5, &[]));
@@ -1791,8 +1891,8 @@ impl VirtioFsDevice {
                 }
                 #[cfg(not(unix))]
                 let _ = (mode, umask);
-                let owned = if is_new { Self::own_new(req, &path) } else { Ok(()) };
-                let stat = match owned.and_then(|()| Self::stat(&path)) {
+                let owned = if is_new { self.own_new(req, &path) } else { Ok(()) };
+                let stat = match owned.and_then(|()| self.stat(&path)) {
                     Ok(stat) => stat,
                     Err(e) => {
                         if is_new {
@@ -1855,32 +1955,21 @@ impl VirtioFsDevice {
                 let Some(dir) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
-                let mut items: Vec<(u64, u32, String)> = vec![(nodeid, 4, ".".into()), (1, 4, "..".into())];
+                let mut items: Vec<(u64, u32, String)> = vec![(nodeid, DT_DIR, ".".into()), (1, DT_DIR, "..".into())];
                 if let Ok(rd) = fs::read_dir(&dir) {
                     for ent in rd.flatten() {
                         let p = ent.path();
                         let name = ent.file_name().to_string_lossy().into_owned();
-                        let dtype = ent.file_type().map(|t| if t.is_dir() { 4 } else { 8 }).unwrap_or(8);
+                        let dtype = match ent.file_type() {
+                            Ok(t) if t.is_dir() => DT_DIR,
+                            Ok(t) if t.is_symlink() => DT_LNK,
+                            _ => DT_REG,
+                        };
                         let ino = self.register_path(p);
                         items.push((ino, dtype, name));
                     }
                 }
-                let mut body = Vec::new();
-                for (idx, (ino, dtype, name)) in items.into_iter().enumerate().skip(off) {
-                    let nb = name.as_bytes();
-                    let rec_len = (24 + nb.len() + 7) & !7;
-                    if body.len() + rec_len > size {
-                        break;
-                    }
-                    let start = body.len();
-                    body.extend_from_slice(&ino.to_le_bytes());
-                    body.extend_from_slice(&((idx + 1) as u64).to_le_bytes());
-                    body.extend_from_slice(&(nb.len() as u32).to_le_bytes());
-                    body.extend_from_slice(&dtype.to_le_bytes());
-                    body.extend_from_slice(nb);
-                    body.resize(start + rec_len, 0);
-                }
-                Some(Self::reply(unique, 0, &body))
+                Some(Self::reply(unique, 0, &encode_dir(&items, off, size)))
             }
             FUSE_MKDIR => {
                 if payload.len() < 8 {
@@ -1906,7 +1995,7 @@ impl VirtioFsDevice {
                 }
                 #[cfg(not(unix))]
                 let _ = (mode, umask);
-                let stat = match Self::own_new(req, &path).and_then(|()| Self::stat(&path)) {
+                let stat = match self.own_new(req, &path).and_then(|()| self.stat(&path)) {
                     Ok(stat) => stat,
                     Err(e) => {
                         let _ = fs::remove_dir(&path);
@@ -1995,12 +2084,7 @@ impl VirtioDeviceBackend for VirtioFsDevice {
     }
 
     fn read_config(&self, off: u64, out: &mut [u8]) {
-        let mut cfg = [0u8; 40];
-        cfg[..36].copy_from_slice(&self.tag);
-        cfg[36..40].copy_from_slice(&1u32.to_le_bytes());
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
-        }
+        read_fs_config(&self.tag, off, out);
     }
 
     fn handle_queue_notify(
@@ -2009,23 +2093,62 @@ impl VirtioDeviceBackend for VirtioFsDevice {
         queues: &mut [VirtQueue],
         mem: &CoreVmmMemory,
     ) -> bool {
-        let Some(q) = queues.get_mut(queue_idx) else {
-            return false;
-        };
-        let mut used = false;
-        while let Some((head, chain)) = q.pop_chain(mem) {
-            let written = if let Ok(raw) = read_chain_readable(mem, &chain) {
-                self.handle_fuse(&raw)
-                    .and_then(|resp| write_chain_writable(mem, &chain, &resp).ok())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            q.push_used(mem, head, written);
-            used = true;
-        }
-        used
+        serve_fuse_queue(queues.get_mut(queue_idx), mem, |raw| self.handle_fuse(raw))
     }
+}
+
+/// Read the configuration of a virtio-fs device that has the tag `tag` and one request queue.
+pub(super) fn read_fs_config(tag: &[u8; 36], off: u64, out: &mut [u8]) {
+    let mut cfg = [0u8; 40];
+    cfg[..36].copy_from_slice(tag);
+    cfg[36..40].copy_from_slice(&1u32.to_le_bytes());
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
+    }
+}
+
+/// Answer every request in `queue` with what `answer` gives for it. Returns whether there was one.
+pub(super) fn serve_fuse_queue(
+    queue: Option<&mut VirtQueue>,
+    mem: &CoreVmmMemory,
+    mut answer: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+) -> bool {
+    let Some(q) = queue else {
+        return false;
+    };
+    let mut used = false;
+    while let Some((head, chain)) = q.pop_chain(mem) {
+        let written = if let Ok(raw) = read_chain_readable(mem, &chain) {
+            answer(&raw)
+                .and_then(|resp| write_chain_writable(mem, &chain, &resp).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        q.push_used(mem, head, written);
+        used = true;
+    }
+    used
+}
+
+/// The entries of a directory, each a node id, a type and a name, from the one at `off` on and as many as fit in `size` bytes.
+pub(super) fn encode_dir(items: &[(u64, u32, String)], off: usize, size: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (idx, (ino, dtype, name)) in items.iter().enumerate().skip(off) {
+        let nb = name.as_bytes();
+        let rec_len = (24 + nb.len() + 7) & !7;
+        if body.len() + rec_len > size {
+            break;
+        }
+        let start = body.len();
+        body.extend_from_slice(&ino.to_le_bytes());
+        body.extend_from_slice(&((idx + 1) as u64).to_le_bytes());
+        body.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        body.extend_from_slice(&dtype.to_le_bytes());
+        body.extend_from_slice(nb);
+        body.resize(start + rec_len, 0);
+    }
+    body
 }
 
 // ============================================================================

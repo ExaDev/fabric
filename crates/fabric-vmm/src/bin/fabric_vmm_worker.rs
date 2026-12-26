@@ -196,6 +196,20 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
+        CoreVmmWorkerReq::AttachShare { name, source, read_only } => match inst {
+            Some(vm) => match vm.shares().attach(&name, Path::new(&source), read_only) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::DetachShare { name } => match inst {
+            Some(vm) => match vm.shares().detach(&name) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
     }
 }
 

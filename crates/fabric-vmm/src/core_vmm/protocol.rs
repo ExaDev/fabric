@@ -124,6 +124,22 @@ pub enum CoreVmmWorkerReq {
     },
     #[n(17)]
     MemoryStatus,
+    /// Give the running VM the host file or directory `source` as the entry `name` of its virtio-fs device `BINDS_TAG`.
+    #[n(18)]
+    AttachShare {
+        #[n(0)]
+        name: String,
+        #[n(1)]
+        source: String,
+        #[n(2)]
+        read_only: bool,
+    },
+    /// Take the entry `name` of that device away from the VM.
+    #[n(19)]
+    DetachShare {
+        #[n(0)]
+        name: String,
+    },
 }
 
 /// Control response returned by `fabric-vmm-worker`.
