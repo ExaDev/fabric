@@ -525,6 +525,9 @@ maintainer: ExaDev <ops@exadev.io>
 description: Decentralized three-tier execution fabric for heterogeneous microVM clusters.
 homepage: https://github.com/{REPO}
 license: Apache-2.0
+# Without it fabricd refuses the commands of the fleet that name no microVM.
+recommends:
+  - bubblewrap
 contents:
   - src: {stage_dir}/fabric
     dst: /usr/bin/fabric
@@ -1239,6 +1242,7 @@ mod tests {
             nfpm_raw.contains("\n  - src: /tmp/stage/fabric\n    dst: /usr/bin/fabric\n    file_info:\n      mode: 0755\n"),
             "nfpm.yaml lost YAML indentation:\n{nfpm_raw}"
         );
+        assert!(nfpm_raw.contains("\nrecommends:\n  - bubblewrap\ncontents:\n"), "{nfpm_raw}");
         let d = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let sums = parse_sha256sums(&format!(
             "{d}  fabric-0.1.0-macos-universal.tar.gz\n\

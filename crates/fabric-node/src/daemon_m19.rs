@@ -16,7 +16,7 @@ use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::{
     ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, PeerEntry, RemoteExecOutcome,
-    VmCommand, hex_encode, outside_guest,
+    VmCommand, hex_encode,
 };
 use crate::offload::{OffloadSource, X86_WARM_KEY, warm_vm_name};
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
@@ -256,7 +256,7 @@ impl FabricDaemon {
     }
 
     /// Write the workspace of a command into `dir`, or note that it has none.
-    async fn lend_workspace(
+    pub(crate) async fn lend_workspace(
         &self,
         dir: &Path,
         owners: OwnerStore,
@@ -285,7 +285,7 @@ impl FabricDaemon {
     }
 
     /// The manifest of the workspace at `dir` if the command that got `lent` changed it.
-    async fn changed_workspace(
+    pub(crate) async fn changed_workspace(
         &self,
         dir: &Path,
         workspace_id: Option<String>,
@@ -325,8 +325,12 @@ impl FabricDaemon {
         let Some(ref vm_name) = req.source_vm_name else {
             return self.run_exec_on_host(req).await;
         };
+        let refused = |why: &str| {
+            let node = &self.identity.node_name;
+            FabricError::Unsupported(format!("{node} has no warm microVM for '{vm_name}': {why}"))
+        };
         if self.host_caps.default_kernel.is_none() || self.host_caps.default_initrd.is_none() {
-            return self.run_exec_on_host(req).await;
+            return Err(refused("it has no kernel or no initrd"));
         }
 
         let local_disk = self
@@ -336,7 +340,7 @@ impl FabricDaemon {
             .join(format!("{vm_name}.ext4"));
         let _ = self.reconstruct_durable_disk(vm_name).await?;
         if !local_disk.is_file() {
-            return self.run_exec_on_host(req).await;
+            return Err(refused("the store has no root filesystem of it"));
         }
 
         let epoch = req.rootfs_epoch.unwrap_or(1);
@@ -368,7 +372,7 @@ impl FabricDaemon {
         #[cfg(not(unix))]
         {
             let _ = (warm, cwd, env);
-            self.run_exec_on_host(req).await
+            Err(refused("commands in a microVM require Unix"))
         }
         #[cfg(unix)]
         {
@@ -412,19 +416,16 @@ impl FabricDaemon {
         }
     }
 
-    /// Execute a foreign-ISA `x86_64` ELF inside a warm Linux KVM microVM when available,
-    /// falling back to `run_local_exec_binary` unless the command has process state or an id.
+    /// Run a binary for `x86_64` in the warm Linux microVM for it, or in the process sandbox of a host that has no such microVM. A binary with process state or an id runs only in the microVM.
     pub(crate) async fn execute_in_warm_x86_peer_vm(
         &self,
         req: &ExecBinaryPayload,
     ) -> FabricResult<ExecBinaryOutcome> {
-        let ran = match self.warm_x86_peer_vm().await {
+        match self.warm_x86_peer_vm().await {
+            // The binary may have started there, so no error of it may start it again.
             Ok(warm) => self.run_binary_in_warm_vm(req, &warm).await,
-            Err(e) => Err(FabricError::Unsupported(format!("no warm x86_64 microVM: {e}"))),
-        };
-        match ran {
             Err(_) if !req.needs_process_support() => self.run_local_exec_binary(req).await,
-            ran => ran,
+            Err(e) => Err(FabricError::Unsupported(format!("no warm x86_64 microVM: {e}"))),
         }
     }
 
@@ -747,168 +748,6 @@ impl FabricDaemon {
         }
         Ok(updated)
     }
-
-    /// Execute a command natively against the host GPU stack (CUDA/cuDNN/cuBLAS/NCCL/Metal),
-    /// sandboxing inside `bwrap` on Linux when present and stripping `/run/fabric/lib` + `LD_PRELOAD`
-    /// so guest shims never recurse (`M22-4`). Fails with `Unsupported` if the command has process
-    /// state or an id, which only a guest agent applies.
-    pub(crate) async fn execute_native_gpu_exec(
-        &self,
-        req: &ExecRunPayload,
-    ) -> FabricResult<RemoteExecOutcome> {
-        if req.needs_process_support() {
-            return Err(outside_guest(&self.identity.node_name));
-        }
-        if req.command.is_empty() {
-            return Err(FabricError::InvalidState(
-                "native GPU exec requires a non-empty command".into(),
-            ));
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let ws_dir = self
-            .config
-            .state_dir
-            .join("exec-work")
-            .join(format!("gpu-{stamp}"));
-        fs::create_dir_all(&ws_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir gpu ws: {e}")))?;
-
-        let lent = self
-            .lend_workspace(&ws_dir, OwnerStore::Fixed, req.workspace_manifest.as_ref(), None)
-            .await?;
-
-        let eff_cwd = req
-            .cwd
-            .as_deref()
-            .filter(|c| !c.is_empty())
-            .unwrap_or("/workspace");
-
-        let mut filtered_env: BTreeMap<String, String> = std::env::vars().collect();
-        if let Some(ref extra) = req.env {
-            for (k, v) in extra {
-                filtered_env.insert(k.clone(), v.clone());
-            }
-        }
-        filtered_env.remove("LD_PRELOAD");
-        filtered_env.remove("FABRIC_GPU_NATIVE");
-        if let Some(ld) = filtered_env.get("LD_LIBRARY_PATH").cloned() {
-            let cleaned = strip_fabric_lib_from_ld_path(&ld);
-            if cleaned.is_empty() {
-                filtered_env.remove("LD_LIBRARY_PATH");
-            } else {
-                filtered_env.insert("LD_LIBRARY_PATH".to_string(), cleaned);
-            }
-        }
-
-        let use_bwrap = bwrap_usable();
-        let mut cmd = if use_bwrap {
-            let mut c = tokio::process::Command::new("/usr/bin/bwrap");
-            c.args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev-bind",
-                "/dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--tmpfs",
-                "/tmp",
-                "--bind",
-            ]);
-            c.arg(&ws_dir);
-            c.args(["/workspace", "--chdir", eff_cwd, "--"]);
-            c.args(&req.command);
-            c
-        } else {
-            let mut c = tokio::process::Command::new(&req.command[0]);
-            if req.command.len() > 1 {
-                c.args(&req.command[1..]);
-            }
-            let eff_dir = eff_cwd
-                .strip_prefix("/workspace")
-                .map(|r| r.trim_start_matches('/'))
-                .filter(|r| !r.is_empty() && !r.contains(".."))
-                .map(|r| ws_dir.join(r))
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| ws_dir.clone());
-            c.current_dir(eff_dir);
-            c
-        };
-        cmd.env_clear();
-        for (k, v) in filtered_env {
-            cmd.env(k, v);
-        }
-
-        let timeout_dur = Duration::from_secs(req.timeout_secs.max(1));
-        let out_res = tokio::time::timeout(timeout_dur, cmd.output()).await;
-        let output = match out_res {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                let _ = fs::remove_dir_all(&ws_dir);
-                return Err(FabricError::Transport(format!("native GPU exec failed: {e}")));
-            }
-            Err(_) => {
-                let _ = fs::remove_dir_all(&ws_dir);
-                return Err(FabricError::Transport(format!(
-                    "native GPU exec timed out after {}s",
-                    timeout_dur.as_secs()
-                )));
-            }
-        };
-
-        let updated_workspace = if req.workspace_manifest.is_some() {
-            let ws_id = req
-                .workspace_manifest
-                .as_ref()
-                .and_then(|m| m.workspace_id.clone());
-            self.changed_workspace(&ws_dir, ws_id, &lent).await
-        } else {
-            None
-        };
-        let _ = fs::remove_dir_all(&ws_dir);
-
-        Ok(RemoteExecOutcome {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: output.stdout,
-            stderr: output.stderr,
-            executed_on_host_id: self.identity.host_id,
-            executed_on_node: self.identity.node_name.clone(),
-            updated_workspace,
-            executed_in_peer_vm: Some(false),
-            rootfs_digest_hex: None,
-        })
-    }
-}
-
-fn bwrap_usable() -> bool {
-    if !cfg!(target_os = "linux")
-        || !Path::new("/usr/bin/bwrap").is_file()
-        || !Path::new("/workspace").is_dir()
-    {
-        return false;
-    }
-    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USABLE.get_or_init(|| {
-        std::process::Command::new("/usr/bin/bwrap")
-            .args(["--ro-bind", "/", "/", "/bin/true"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
-}
-
-/// Remove any `/run/fabric/lib` entries from `LD_LIBRARY_PATH` so native GPU execution uses
-/// real host driver/runtime libraries instead of guest forwarding shims.
-pub fn strip_fabric_lib_from_ld_path(raw: &str) -> String {
-    raw.split(':')
-        .filter(|entry| !entry.is_empty() && !entry.contains("/run/fabric/lib"))
-        .collect::<Vec<_>>()
-        .join(":")
 }
 
 /// RAII counter tracking concurrent outbound `PeerFrameOp::ExecRun` offloads per peer.
@@ -1263,7 +1102,7 @@ impl FabricDaemon {
 
     /// Run `command` at the same time on every node named in `nodes`, or on all of them if it is empty or `all`.
     ///
-    /// With process state it runs in a warm microVM with the root filesystem of `vm_id_hex`, as an offloaded command does, and not at all on a node without one. Without process state it runs on the hosts themselves.
+    /// With process state it runs in a warm microVM with the root filesystem of `vm_id_hex`, as an offloaded command does, and not at all on a node without one. Without process state it runs in the process sandbox of each host.
     ///
     /// Fails with `Unsupported` before any node starts it if that root filesystem cannot be shared.
     pub(crate) async fn exec_pool(
@@ -1300,6 +1139,7 @@ impl FabricDaemon {
             exec_id: None,
             process: command.process,
             stdin: None,
+            attestation: None,
         };
 
         let select_all = nodes.is_empty() || (nodes.len() == 1 && nodes[0] == "all");
@@ -1379,6 +1219,10 @@ mod tests {
     use crate::workspace::WorkspaceFileEntry;
     #[cfg(unix)]
     use crate::daemon::DaemonConfig;
+    #[cfg(unix)]
+    use crate::workspace::LocalHostCapabilities;
+    #[cfg(unix)]
+    use fabric_schema::runtime::AttestationProfile;
 
     #[test]
     fn set_cmdline_swap_mb_allows_128_gib() {
@@ -1387,15 +1231,6 @@ mod tests {
         assert!(!out.contains("fabric.swap_mb=2048"));
         let clamped = set_cmdline_swap_mb("quiet", 512 * 1024 * 1024 * 1024);
         assert!(clamped.contains("fabric.swap_mb=131072"), "got {clamped}");
-    }
-
-    #[test]
-    fn strip_fabric_lib_preserves_host_cuda_paths() {
-        assert_eq!(
-            strip_fabric_lib_from_ld_path("/run/fabric/lib:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu:/run/fabric/lib/extra"),
-            "/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu"
-        );
-        assert_eq!(strip_fabric_lib_from_ld_path("/run/fabric/lib"), "");
     }
 
     #[test]
@@ -1409,7 +1244,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn execute_native_gpu_exec_strips_shims_and_syncs_workspace() {
+    async fn a_native_gpu_command_has_no_shims_and_its_workspace_is_synced() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = DaemonConfig {
             node_name: "gpu-test".into(),
@@ -1418,7 +1253,11 @@ mod tests {
             socket_path: tmp.path().join("fabricd.sock"),
             bootstrap_peers: Vec::new(),
         };
-        let daemon = FabricDaemon::start(cfg).await.unwrap();
+        let host_caps = LocalHostCapabilities {
+            gpus: vec!["NVIDIA".into()],
+            ..LocalHostCapabilities::probe()
+        };
+        let daemon = FabricDaemon::start_on_host(cfg, None, Vec::new(), host_caps).await.unwrap();
         let data = b"hello-gpu".to_vec();
         let digest = daemon.cas.put_chunk(&data).await.unwrap();
         let manifest = WorkspaceBundleManifest {
@@ -1454,8 +1293,9 @@ mod tests {
             exec_id: None,
             process: None,
             stdin: None,
+            attestation: Some(AttestationProfile::SignedArtifactOnly),
         };
-        let out = daemon.execute_native_gpu_exec(&req).await.unwrap();
+        let out = daemon.run_exec_on_host(&req).await.unwrap();
         assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "unset|/opt/cuda/lib64");
         let updated = out.updated_workspace.expect("out.txt should sync back");
@@ -1493,8 +1333,9 @@ mod tests {
             exec_id: None,
             process: None,
             stdin: None,
+            attestation: Some(AttestationProfile::SignedArtifactOnly),
         };
-        let sub_out = daemon.execute_native_gpu_exec(&sub_req).await.unwrap();
+        let sub_out = daemon.run_exec_on_host(&sub_req).await.unwrap();
         assert_eq!(
             sub_out.exit_code,
             0,
