@@ -11,7 +11,7 @@ use fabric_schema::guest_rpc::{GuestBind, SecretFile, BINDS_TAG};
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp};
 use fabric_traits::{FabricError, FabricResult};
 
-use crate::daemon::{FabricDaemon, VmLocation};
+use crate::daemon::{BindState, FabricDaemon, HeldBind, TrackedDaemonVm, VmLocation};
 
 /// The fields of `VmAttachBind`, except for the VM.
 pub(crate) struct BindRequest {
@@ -26,6 +26,20 @@ enum VmmHandle {
     CoreVmm(PathBuf),
     CloudHypervisor([u8; 16]),
     Vz(Arc<LiveVzVmHandle>),
+}
+
+impl VmmHandle {
+    fn of(vm: &TrackedDaemonVm) -> FabricResult<Self> {
+        if let Some(socket) = &vm.live_core_vmm_sock {
+            Ok(Self::CoreVmm(socket.clone()))
+        } else if let Some(handle) = &vm.live_vz {
+            Ok(Self::Vz(Arc::clone(handle)))
+        } else if vm.live_ch {
+            Ok(Self::CloudHypervisor(vm.vm_id))
+        } else {
+            Err(FabricError::Unsupported(format!("vm {} does not run a guest", vm.info.vm_id_hex)))
+        }
+    }
 }
 
 /// Name of a file in the directory that stands for it where only a directory can be shown.
@@ -62,63 +76,101 @@ impl FabricDaemon {
 
     /// Mount what `bind` names in the VM `vm_id_hex` of this host.
     pub(crate) async fn vm_attach_bind(&self, vm_id_hex: &str, bind: BindRequest) -> FabricResult<()> {
-        let vm_id_hex = match self.resolve_vm_owner(vm_id_hex).await? {
-            VmLocation::Local(id) => id,
-            VmLocation::Remote(route) => {
-                return Err(FabricError::Unsupported(format!(
-                    "vm {} runs on {}, which does not have the files of this host",
-                    route.info.vm_id_hex, route.owner_node
-                )))
-            }
-        };
+        let vm_id_hex = self.vm_with_the_files_of_this_host(vm_id_hex).await?;
         if !bind.source.is_absolute() {
             return Err(FabricError::InvalidState(format!("{} is not an absolute path", bind.source.display())));
         }
         let source = fs::canonicalize(&bind.source)
             .map_err(|e| FabricError::NotFound(format!("{}: {e}", bind.source.display())))?;
-        let (vmm, name) = self.reserve_bind(&vm_id_hex).await?;
+        let (vmm, name) = self.reserve_bind(&vm_id_hex, &bind.target, bind.root.as_deref()).await?;
         let read_only = bind.read_only;
         let (tag, entry) = match self.show(&vm_id_hex, &vmm, &name, &source, read_only).await {
             Ok(shown) => shown,
             Err(e) => {
-                self.release_bind(&vm_id_hex).await;
+                self.set_bind_state(&vm_id_hex, &name, None).await;
                 return Err(e);
             }
         };
         let bind = GuestBind { tag, entry, target: bind.target, root: bind.root, read_only };
         let mounted = self.mount_in_guest(&vm_id_hex, bind).await;
-        if mounted.is_err() {
-            match self.withdraw(&vmm, &name).await {
-                Ok(()) => self.release_bind(&vm_id_hex).await,
-                // The VM still has a device of this host, so it stays here.
-                Err(e) => eprintln!("fabricd: vm {vm_id_hex} still has {name}: {e}"),
-            }
-        }
+        let state = if mounted.is_ok() {
+            Some(BindState::Mounted)
+        } else if let Err(e) = self.withdraw(&vm_id_hex, &vmm, &name).await {
+            // The VM still has a device of this host, so it stays here.
+            eprintln!("fabricd: vm {vm_id_hex} still has {name}: {e}");
+            Some(BindState::Unmounted)
+        } else {
+            None
+        };
+        self.set_bind_state(&vm_id_hex, &name, state).await;
         mounted
     }
 
-    /// Take back what [`Self::reserve_bind`] counted.
-    async fn release_bind(&self, vm_id_hex: &str) {
-        if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
-            vm.binds.held -= 1;
+    /// Take away what was mounted last at `target` in `root` of the VM `vm_id_hex` of this host. After a failure it can be tried again.
+    pub(crate) async fn vm_detach_bind(
+        &self,
+        vm_id_hex: &str,
+        target: &str,
+        root: Option<&str>,
+    ) -> FabricResult<()> {
+        let vm_id_hex = self.vm_with_the_files_of_this_host(vm_id_hex).await?;
+        let (vmm, bind) = {
+            let vms = self.vms.lock().await;
+            let vm = vms
+                .get(&vm_id_hex)
+                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+            let is_it = |bind: &&HeldBind| {
+                bind.target == target && bind.root.as_deref() == root && bind.state != BindState::Attaching
+            };
+            let bind = vm.binds.held.iter().rev().find(is_it).ok_or_else(|| {
+                FabricError::NotFound(format!("nothing of this host is bound to {target} of vm {vm_id_hex}"))
+            })?;
+            (VmmHandle::of(vm)?, bind.clone())
+        };
+        if bind.state == BindState::Mounted {
+            self.unmount_in_guest(&vm_id_hex, bind.target, bind.root).await?;
+            self.set_bind_state(&vm_id_hex, &bind.name, Some(BindState::Unmounted)).await;
+        }
+        self.withdraw(&vm_id_hex, &vmm, &bind.name).await?;
+        self.set_bind_state(&vm_id_hex, &bind.name, None).await;
+        Ok(())
+    }
+
+    /// The full id of the VM `vm_id_hex`, which has to run here to be given files of this host.
+    async fn vm_with_the_files_of_this_host(&self, vm_id_hex: &str) -> FabricResult<String> {
+        match self.resolve_vm_owner(vm_id_hex).await? {
+            VmLocation::Local(id) => Ok(id),
+            VmLocation::Remote(route) => Err(FabricError::Unsupported(format!(
+                "vm {} runs on {}, which does not have the files of this host",
+                route.info.vm_id_hex, route.owner_node
+            ))),
         }
     }
 
-    /// Count a bind for a VM, which keeps it on this host, and choose the name of the bind.
-    async fn reserve_bind(&self, vm_id_hex: &str) -> FabricResult<(VmmHandle, String)> {
+    /// Record how far the bind `name` of a VM is, or with `None` that it is gone. The VM can have stopped, and its binds with it.
+    async fn set_bind_state(&self, vm_id_hex: &str, name: &str, state: Option<BindState>) {
+        if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
+            match state {
+                Some(state) => {
+                    vm.binds.held.iter_mut().filter(|bind| bind.name == name).for_each(|bind| bind.state = state);
+                }
+                None => vm.binds.held.retain(|bind| bind.name != name),
+            }
+        }
+    }
+
+    /// Record a bind of a VM, which keeps it on this host, and choose the name of the bind.
+    async fn reserve_bind(
+        &self,
+        vm_id_hex: &str,
+        target: &str,
+        root: Option<&str>,
+    ) -> FabricResult<(VmmHandle, String)> {
         let mut vms = self.vms.lock().await;
         let vm = vms
             .get_mut(vm_id_hex)
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
-        let vmm = if let Some(socket) = &vm.live_core_vmm_sock {
-            VmmHandle::CoreVmm(socket.clone())
-        } else if let Some(handle) = &vm.live_vz {
-            VmmHandle::Vz(Arc::clone(handle))
-        } else if vm.live_ch {
-            VmmHandle::CloudHypervisor(vm.vm_id)
-        } else {
-            return Err(FabricError::Unsupported(format!("vm {vm_id_hex} does not run a guest")));
-        };
+        let vmm = VmmHandle::of(vm)?;
         // Whoever copies the VM to another host has not seen this bind yet.
         for vm_name in [Some(vm_id_hex), vm.info.vm_name.as_deref()].into_iter().flatten() {
             let has_standby = self.shadow_sessions.lock().await.get(vm_name).is_some_and(|session| {
@@ -132,16 +184,21 @@ impl FabricDaemon {
         }
         let name = format!("bind{}", vm.binds.tried);
         vm.binds.tried += 1;
-        vm.binds.held += 1;
+        vm.binds.held.push(HeldBind {
+            name: name.clone(),
+            target: target.to_owned(),
+            root: root.map(str::to_owned),
+            state: BindState::Attaching,
+        });
         Ok((vmm, name))
     }
 
     /// Fail if the VM `vm_id_hex` has something of this host that no other host has.
     pub(crate) async fn check_can_leave_this_host(&self, vm_id_hex: &str) -> FabricResult<()> {
         match self.vms.lock().await.get(vm_id_hex) {
-            Some(vm) if vm.binds.held > 0 => Err(FabricError::InvalidState(format!(
+            Some(vm) if !vm.binds.held.is_empty() => Err(FabricError::InvalidState(format!(
                 "vm {vm_id_hex} stays on this host, because {} of its files or directories are bound to it",
-                vm.binds.held
+                vm.binds.held.len()
             ))),
             _ => Ok(()),
         }
@@ -180,16 +237,27 @@ impl FabricDaemon {
         Ok((tag.to_owned(), entry))
     }
 
-    /// Have the VMM no longer show what [`Self::show`] did.
-    async fn withdraw(&self, vmm: &VmmHandle, name: &str) -> FabricResult<()> {
+    /// Have the VMM no longer show its guest what it does as `name`.
+    async fn withdraw(&self, vm_id_hex: &str, vmm: &VmmHandle, name: &str) -> FabricResult<()> {
         match vmm {
             VmmHandle::CoreVmm(socket) => self.core_vmm_driver.detach_share(socket, name.into()).await,
             VmmHandle::CloudHypervisor(vm_id) => self.slots.cloud_hypervisor().detach_bind(*vm_id, name).await,
             VmmHandle::Vz(handle) => {
-                let (handle, name) = (Arc::clone(handle), name.to_owned());
-                run_blocking(move || handle.detach_dir(&name)).await
+                let (handle, shown) = (Arc::clone(handle), name.to_owned());
+                run_blocking(move || handle.detach_dir(&shown)).await?;
+                remove_links(&self.linked_files_dir(vm_id_hex).join(name))
             }
         }
+    }
+
+    #[cfg(unix)]
+    async fn unmount_in_guest(&self, vm_id_hex: &str, target: String, root: Option<String>) -> FabricResult<()> {
+        self.tell_guest(vm_id_hex, &GuestAgentReq::DetachBind { target, root }).await
+    }
+
+    #[cfg(not(unix))]
+    async fn unmount_in_guest(&self, _vm_id_hex: &str, _target: String, _root: Option<String>) -> FabricResult<()> {
+        Err(FabricError::Unsupported("AF_VSOCK requires Unix".into()))
     }
 
     #[cfg(unix)]
@@ -223,12 +291,7 @@ impl FabricDaemon {
 
     /// Remove the links that [`Self::link_file`] made for a VM. The files stay where they are linked from.
     pub(crate) fn remove_linked_files(&self, vm_id_hex: &str) -> FabricResult<()> {
-        match fs::remove_dir_all(self.linked_files_dir(vm_id_hex)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                Err(FabricError::Transport(format!("remove the linked files of vm {vm_id_hex}: {e}")))
-            }
-            _ => Ok(()),
-        }
+        remove_links(&self.linked_files_dir(vm_id_hex))
     }
 
     /// Send the guest agent of a local VM a request that it answers with `Ack`.
@@ -241,6 +304,16 @@ impl FabricDaemon {
                 "unexpected answer of the guest: {other:?}"
             ))),
         }
+    }
+}
+
+/// Remove a directory with links to files, if it is there. The files stay where they are linked from.
+fn remove_links(dir: &Path) -> FabricResult<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(FabricError::Transport(format!("remove the linked files in {}: {e}", dir.display())))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -437,15 +510,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_vm_whose_last_bind_was_detached_can_leave_this_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [owner, _] = &enrolled_pair(tmp.path()).await;
+        let vsock = tmp.path().join("guest.sock");
+        let mut guest = serve_fake_guest(&vsock, GuestExecId([7; 16]));
+        let vm_id_hex = track_fake_vm(owner, [0xcd; 16], None, vsock).await;
+        let socket = tmp.path().join("worker.sock");
+        let worker = serve_fake_worker(&socket);
+        owner.vms.lock().await.get_mut(&vm_id_hex).unwrap().live_core_vmm_sock = Some(socket.clone());
+        let ask = |request| async move { send_daemon_request(owner.socket_path(), &request).await.unwrap() };
+        let detach = |target: &str, root: Option<&str>| DaemonControlReq::VmDetachBind {
+            vm_id_hex: vm_id_hex.clone(),
+            target: target.into(),
+            root: root.map(Into::into),
+        };
+        for (target, root) in [("/data", Some("/one")), ("/data", Some("/two")), ("/data", Some("/one")), ("/busy", None), ("/late", None)] {
+            let attach = DaemonControlReq::VmAttachBind {
+                vm_id_hex: vm_id_hex.clone(),
+                source: tmp.path().to_str().unwrap().into(),
+                target: target.into(),
+                read_only: false,
+                root: root.map(Into::into),
+            };
+            assert_eq!(ask(attach).await, DaemonControlResp::Ack);
+            worker.recv().unwrap();
+            guest.recv().await.unwrap();
+        }
+
+        for (target, root) in [("/data", None), ("/other", Some("/one"))] {
+            let answer = ask(detach(target, root)).await;
+            assert!(matches!(&answer, DaemonControlResp::Error { message } if message.contains("nothing")), "{answer:?}");
+        }
+        // The last one at a target goes first.
+        for (root, name) in [("/one", "bind2"), ("/one", "bind0"), ("/two", "bind1")] {
+            assert_eq!(ask(detach("/data", Some(root))).await, DaemonControlResp::Ack);
+            let expected = GuestAgentReq::DetachBind { target: "/data".into(), root: Some(root.into()) };
+            assert_eq!(guest.recv().await.unwrap(), expected);
+            let withdrawn = worker.recv().unwrap();
+            assert!(matches!(&withdrawn, CoreVmmWorkerReq::DetachShare { name: shown } if shown == name), "{withdrawn:?}");
+            assert!(owner.check_can_leave_this_host(&vm_id_hex).await.is_err());
+        }
+
+        // What the guest keeps is shown to it for as long.
+        assert!(matches!(ask(detach("/busy", None)).await, DaemonControlResp::Error { .. }));
+        guest.recv().await.unwrap();
+        assert!(worker.try_recv().is_err(), "the VMM stopped showing what the guest has mounted");
+        owner.set_bind_state(&vm_id_hex, "bind3", Some(BindState::Attaching)).await;
+        assert!(matches!(ask(detach("/busy", None)).await, DaemonControlResp::Error { .. }));
+        assert!(guest.try_recv().is_err(), "the guest was asked for what it does not have yet");
+
+        // The guest is not asked twice for one that the VMM failed to withdraw.
+        owner.vms.lock().await.get_mut(&vm_id_hex).unwrap().live_core_vmm_sock = Some(tmp.path().join("gone"));
+        assert!(matches!(ask(detach("/late", None)).await, DaemonControlResp::Error { .. }));
+        guest.recv().await.unwrap();
+        owner.vms.lock().await.get_mut(&vm_id_hex).unwrap().live_core_vmm_sock = Some(socket);
+        owner.set_bind_state(&vm_id_hex, "bind3", Some(BindState::Unmounted)).await;
+        for (target, name) in [("/late", "bind4"), ("/busy", "bind3")] {
+            assert!(owner.check_can_leave_this_host(&vm_id_hex).await.is_err());
+            assert_eq!(ask(detach(target, None)).await, DaemonControlResp::Ack);
+            let withdrawn = worker.recv().unwrap();
+            assert!(matches!(&withdrawn, CoreVmmWorkerReq::DetachShare { name: shown } if shown == name), "{withdrawn:?}");
+        }
+        assert!(guest.try_recv().is_err(), "the guest was asked again");
+        owner.check_can_leave_this_host(&vm_id_hex).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_vm_that_is_being_copied_to_another_host_is_given_no_bind() {
         let tmp = tempfile::tempdir().unwrap();
         let [owner, _] = &enrolled_pair(tmp.path()).await;
         let vm_id_hex = track_fake_vm(owner, [0xcd; 16], Some("moving"), tmp.path().join("none")).await;
         owner.vms.lock().await.get_mut(&vm_id_hex).unwrap().live_core_vmm_sock = Some("none".into());
         let copy = owner.begin_vm_migration_guard("moving").unwrap();
-        assert!(owner.reserve_bind(&vm_id_hex).await.is_err());
+        assert!(owner.reserve_bind(&vm_id_hex, "/data", None).await.is_err());
         drop(copy);
-        assert_eq!(owner.reserve_bind(&vm_id_hex).await.unwrap().1, "bind0");
+        assert_eq!(owner.reserve_bind(&vm_id_hex, "/data", None).await.unwrap().1, "bind0");
     }
 
     #[tokio::test]
