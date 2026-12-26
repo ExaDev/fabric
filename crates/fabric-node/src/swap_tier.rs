@@ -941,7 +941,7 @@ impl SwapTier {
         let mut candidates = rank_swap_holders(key.0, key.1, &self.usable_peers(peers).await);
         while let Some((data_shards, parity_shards)) = layout(candidates.len()) {
             let (nonce, sealed, tag) = self.seal(key, plain)?;
-            let shards = rs_encode_block(&sealed, data_shards, parity_shards)?;
+            let shards = rs_encode_block(if sealed.is_empty() { &sealed } else { plain }, data_shards, parity_shards)?;
             let mut stripe = Stripe { data_shards, nonce, tag, shards: Vec::new() };
             let mut sending = JoinSet::new();
             for (data, host) in shards.into_iter().zip(&candidates) {

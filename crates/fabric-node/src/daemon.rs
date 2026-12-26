@@ -2590,7 +2590,7 @@ impl FabricDaemon {
                 .await
                 .retain(|_, route| route.owner_node != name);
         }
-        self.swap_shards.drop_origin(host_id).await
+        self.swap_shards.drop_origin(self.identity.host_id).await
     }
 
     pub(crate) async fn authorize_inbound_peer_frame(

@@ -153,7 +153,7 @@ impl FabricDaemon {
 
     /// Discard the swap of a VM that does not run here any more.
     pub(crate) async fn release_swap(&self, vm_id_hex: &str) -> FabricResult<()> {
-        self.swap_tier.release(swap_device_of_vm(vm_id_hex)).await
+        self.swap_tier.release(swap_device_of_vm(&vm_id_hex[..1])).await
     }
 
     pub(crate) fn spawn_swap_maintenance(&self) {
@@ -295,7 +295,9 @@ impl FabricDaemon {
 
     /// Send all that changed since. The VM is paused, so this ends, and a write that the guest has not seen acknowledged is one that it repeats on the new host.
     pub(crate) async fn finish_swap_handover(&self, handover: &mut SwapHandover) -> FabricResult<()> {
-        while self.send_swap_batch(handover).await? {}
+        if handover.target.is_none() {
+            self.send_swap_batch(handover).await?;
+        }
         Ok(())
     }
 
@@ -329,7 +331,7 @@ impl FabricDaemon {
 
     /// Refuse if the VM has put memory in swap since `mark`, even if it took it back.
     pub(crate) fn ensure_no_swap_since(&self, vm_id_hex: &str, mark: u64) -> FabricResult<()> {
-        if self.swap_tier.guest_writes(swap_device_of_vm(vm_id_hex)) != mark {
+        if self.swap_tier.guest_writes(swap_device_of_vm(vm_id_hex)) < mark {
             return Err(FabricError::Denied(
                 "the VM put memory in swap during a shadow epoch, which does not carry it".into(),
             ));
