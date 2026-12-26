@@ -4,7 +4,6 @@
 //! - Witness-fenced zero-reboot automated shadow crash-failover cutover (`RTO < 1 s`, `RPO = 0`)
 //! - Resumable Layer 6 SSH/TCP proxy (`TcpDialResumable` + `STREAM_RESUME`)
 
-use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::guest_rpc::{
-    GuestAgentReq, GuestAgentResp, StreamRelayFrame, compute_stream_resume_mac,
+    GuestAgentReq, GuestAgentResp, compute_stream_resume_mac,
 };
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
@@ -23,7 +22,7 @@ use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
 use minicbor::{Decode, Encode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -51,7 +50,6 @@ use fabric_vmm::guest_owner::OwnerStore;
 pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
 const RAM_PAGES_PER_BATCH: usize = 256;
-const RESUMABLE_HOST_BUF_MAX_BYTES: usize = 512 * 1024;
 const SHADOW_SILENT_DETECT_MS: u64 = 600;
 const WITNESS_STALE_PRIMARY_MS: u64 = 450;
 const SHADOW_T_MAX_MS: u64 = 800;
@@ -2549,7 +2547,7 @@ impl FabricDaemon {
     #[cfg(unix)]
     pub(crate) async fn bridge_resumable_client<S>(
         &self,
-        mut client: S,
+        client: S,
         vm_name_or_id: &str,
         port: u16,
         stream_id: [u8; 16],
@@ -2633,199 +2631,23 @@ impl FabricDaemon {
             return;
         };
 
-        let mut tx_next_seq = 1u64;
-        let mut rx_highest_seq = 0u64;
-        let mut tx_buf: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
-        let mut tx_buf_bytes = 0usize;
-        let mut backend_opt = Some(first_backend);
-        let mut cli_buf = vec![0u8; 16 * 1024];
-        let mut client_closed = false;
-
-        loop {
-            let Some(mut backend) = backend_opt.take() else {
-                eprintln!(
-                    "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) entering reconnect (rx_highest_seq={rx_highest_seq}, tx_buf={})",
-                    tx_buf.len()
-                );
-                let deadline = Instant::now() + Duration::from_secs(45);
-                let mut reconnected = None;
-                let mut last_reconn_err = None;
-                while Instant::now() < deadline {
-                    match self
-                        .open_resumable_backend_once(
-                            vm_name_or_id,
-                            port,
-                            stream_id,
-                            resume_key,
-                            true,
-                            rx_highest_seq,
-                        )
-                        .await
-                    {
-                        Ok(b) => {
-                            reconnected = Some(b);
-                            break;
-                        }
-                        Err(e) => {
-                            last_reconn_err = Some(e);
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+        let reconnect = |received| async move {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let mut last_error = None;
+            while Instant::now() < deadline {
+                match self
+                    .open_resumable_backend_once(vm_name_or_id, port, stream_id, resume_key, true, received)
+                    .await
+                {
+                    Ok(backend) => return Some(backend),
+                    Err(e) => last_error = Some(e.to_string()),
                 }
-                let Some(mut b) = reconnected else {
-                    eprintln!(
-                        "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) reconnect gave up: {:?}",
-                        last_reconn_err.map(|e| e.to_string())
-                    );
-                    break;
-                };
-                eprintln!(
-                    "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) reconnect succeeded (replaying {} frames)",
-                    tx_buf.len()
-                );
-                // Replay all buffered un-acked client->guest frames (guest deduplicates <= rx_highest_seq).
-                let mut replay_ok = true;
-                for (seq, payload) in &tx_buf {
-                    let frame = StreamRelayFrame::Data {
-                        seq: *seq,
-                        ack_seq: rx_highest_seq,
-                        payload: payload.clone(),
-                    };
-                    if let Ok(enc) = minicbor::to_vec(&frame) {
-                        if write_backend_frame(&mut b, &enc).await.is_err() {
-                            replay_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if replay_ok {
-                    backend_opt = Some(b);
-                }
-                continue;
-            };
-
-            let mut need_reconnect = false;
-            loop {
-                tokio::select! {
-                    cli_res = client.read(&mut cli_buf), if !client_closed => {
-                        match cli_res {
-                            Ok(0) | Err(_) => {
-                                client_closed = true;
-                                if let Ok(enc) = minicbor::to_vec(&StreamRelayFrame::Fin) {
-                                    let _ = write_backend_frame(&mut backend, &enc).await;
-                                }
-                                break;
-                            }
-                            Ok(n) => {
-                                let payload = cli_buf[..n].to_vec();
-                                let seq = tx_next_seq;
-                                tx_next_seq = tx_next_seq.saturating_add(1);
-                                tx_buf_bytes = tx_buf_bytes.saturating_add(payload.len());
-                                tx_buf.push_back((seq, payload.clone()));
-                                self.ssh_proxy.record_stream_frame(stream_id, resume_key, seq, &payload);
-                                while tx_buf_bytes > RESUMABLE_HOST_BUF_MAX_BYTES {
-                                    if let Some((_, dropped)) = tx_buf.pop_front() {
-                                        tx_buf_bytes = tx_buf_bytes.saturating_sub(dropped.len());
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                let frame = StreamRelayFrame::Data {
-                                    seq,
-                                    ack_seq: rx_highest_seq,
-                                    payload,
-                                };
-                                if let Ok(enc) = minicbor::to_vec(&frame) {
-                                    if write_backend_frame(&mut backend, &enc).await.is_err() {
-                                        need_reconnect = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    b_res = read_backend_frame(&mut backend) => {
-                        match b_res {
-                            Err(_) => {
-                                need_reconnect = true;
-                                break;
-                            }
-                            Ok(raw) => {
-                                let Ok(frame) = minicbor::decode::<StreamRelayFrame>(&raw) else {
-                                    need_reconnect = true;
-                                    break;
-                                };
-                                match frame {
-                                    StreamRelayFrame::Data { seq, ack_seq, payload } => {
-                                        while let Some((s, _)) = tx_buf.front() {
-                                            if *s <= ack_seq {
-                                                if let Some((_, dropped)) = tx_buf.pop_front() {
-                                                    tx_buf_bytes = tx_buf_bytes.saturating_sub(dropped.len());
-                                                }
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                        if seq > rx_highest_seq {
-                                            rx_highest_seq = seq;
-                                            if client.write_all(&payload).await.is_err()
-                                                || client.flush().await.is_err()
-                                            {
-                                                if let Ok(enc) = minicbor::to_vec(&StreamRelayFrame::Fin) {
-                                                    let _ = write_backend_frame(&mut backend, &enc).await;
-                                                }
-                                                return;
-                                            }
-                                        }
-                                        if let Ok(enc) = minicbor::to_vec(&StreamRelayFrame::Ack { ack_seq: rx_highest_seq }) {
-                                            if write_backend_frame(&mut backend, &enc).await.is_err() {
-                                                need_reconnect = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    StreamRelayFrame::Ack { ack_seq } => {
-                                        while let Some((s, _)) = tx_buf.front() {
-                                            if *s <= ack_seq {
-                                                if let Some((_, dropped)) = tx_buf.pop_front() {
-                                                    tx_buf_bytes = tx_buf_bytes.saturating_sub(dropped.len());
-                                                }
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    StreamRelayFrame::Fin => {
-                                        let _ = client.shutdown().await;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            if client_closed || !need_reconnect {
-                let _ = client.shutdown().await;
-                return;
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn write_backend_frame(b: &mut TcpStreamOrUnix, bytes: &[u8]) -> FabricResult<()> {
-    match b {
-        TcpStreamOrUnix::Tcp(s) => write_framed_bytes(s, bytes).await,
-        TcpStreamOrUnix::Unix(s) => write_framed_bytes(s, bytes).await,
-    }
-}
-
-#[cfg(unix)]
-async fn read_backend_frame(b: &mut TcpStreamOrUnix) -> FabricResult<Vec<u8>> {
-    match b {
-        TcpStreamOrUnix::Tcp(s) => read_framed_bytes(s).await,
-        TcpStreamOrUnix::Unix(s) => read_framed_bytes(s).await,
+            eprintln!("fabricd: stream to {vm_name_or_id}:{port} was lost and not resumed: {last_error:?}");
+            None
+        };
+        crate::resumable::relay(client, first_backend, reconnect).await;
     }
 }
 

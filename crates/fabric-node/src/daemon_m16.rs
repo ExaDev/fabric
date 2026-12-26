@@ -35,6 +35,8 @@ use crate::failover::{
     remote_lease_blocks_local_boot, should_take_over_expired_lease,
 };
 use crate::multipath::{VipMovedRecord, derive_vm_vip};
+#[cfg(unix)]
+use crate::resumable::{GuestReader, GuestWriter, new_stream_id};
 use crate::ssh_proxy::{VmTcpProxyReq, derive_vm_mac};
 #[cfg(target_os = "macos")]
 use crate::ssh_proxy::{format_mac, parse_macos_dhcpd_lease_ip};
@@ -1120,14 +1122,10 @@ impl FabricDaemon {
         vm_name_or_id: &str,
         port: u16,
     ) -> FabricResult<()> {
-        let mut sid = [0u8; 16];
-        let h = blake3::hash(format!("{vm_name_or_id}:{port}:{}", self.req_seq.fetch_add(1, Ordering::Relaxed)).as_bytes());
-        sid.copy_from_slice(&h.as_bytes()[..16]);
-
         let ok_b = minicbor::to_vec(&crate::daemon::DaemonControlResp::StreamReady)
             .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
         write_framed_bytes(&mut cli, &ok_b).await?;
-        self.bridge_resumable_client(cli, vm_name_or_id, port, sid)
+        self.bridge_resumable_client(cli, vm_name_or_id, port, new_stream_id())
             .await;
         Ok(())
     }
@@ -1251,11 +1249,7 @@ impl FabricDaemon {
                         let d = daemon.clone();
                         let vm = default_vm.clone();
                         tokio::spawn(async move {
-                            let mut sid = [0u8; 16];
-                            let seq = d.req_seq.fetch_add(1, Ordering::Relaxed);
-                            let h = blake3::hash(format!("ssh:{vm}:{seq}").as_bytes());
-                            sid.copy_from_slice(&h.as_bytes()[..16]);
-                            d.bridge_resumable_client(client, &vm, 22, sid).await;
+                            d.bridge_resumable_client(client, &vm, 22, new_stream_id()).await;
                         });
                     }
                 }
@@ -1302,6 +1296,22 @@ impl FabricDaemon {
 pub(crate) enum TcpStreamOrUnix {
     Tcp(TcpStream),
     Unix(UnixStream),
+}
+
+#[cfg(unix)]
+impl TcpStreamOrUnix {
+    pub(crate) fn split(self) -> (GuestReader, GuestWriter) {
+        match self {
+            Self::Tcp(stream) => {
+                let (reader, writer) = stream.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
+            Self::Unix(stream) => {
+                let (reader, writer) = stream.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -26,6 +26,8 @@ mod offload;
 pub mod packaging;
 #[cfg(unix)]
 pub mod plugin_supervisor;
+#[cfg(unix)]
+mod resumable;
 pub mod roaming;
 pub mod service_units;
 pub mod shadow_live;

@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use fabric_linux_ffi::root_dir::{self, CommandPids, PidNamespace};
@@ -896,6 +896,7 @@ fn serve_shell_session<S: DuplexStream>(
     Ok(())
 }
 
+/// How much of what the program sent is kept until the host has it. The program waits while there is more.
 const RESUMABLE_TX_BUF_MAX_BYTES: usize = 512 * 1024;
 
 struct ResumableStreamInner {
@@ -906,13 +907,49 @@ struct ResumableStreamInner {
     rx_highest_seq: u64,
     active_gen: u64,
     active_tx: Option<Box<dyn Write + Send>>,
+    // Each side can be done sending and still wait for the other.
+    is_host_done: bool,
+    is_program_done: bool,
+    /// Nothing is passed on any longer, in either direction.
     closed: bool,
+}
+
+impl ResumableStreamInner {
+    /// Forget what the host has, which is everything up to `ack_seq`.
+    fn acknowledge(&mut self, ack_seq: u64) {
+        while self.tx_buf.front().is_some_and(|(seq, _)| *seq <= ack_seq) {
+            if let Some((_, payload)) = self.tx_buf.pop_front() {
+                self.tx_buf_bytes -= payload.len();
+            }
+        }
+    }
+
+    /// Tell the host, if it is connected, that the program is done sending. Returns whether it was told.
+    fn send_fin(&mut self) -> bool {
+        let Some(tx) = &mut self.active_tx else { return false };
+        write_frame(&mut **tx, &StreamRelayFrame::Fin).and_then(|()| tx.flush()).is_ok()
+    }
 }
 
 struct ResumableGuestStream {
     stream_id: [u8; 16],
     tcp: TcpStream,
     inner: Mutex<ResumableStreamInner>,
+    /// Signalled when `tx_buf` got shorter and when the stream was closed.
+    changed: Condvar,
+}
+
+impl ResumableGuestStream {
+    /// End the stream on both sides.
+    fn close(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.closed = true;
+            g.active_tx = None;
+        }
+        self.changed.notify_all();
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+        remove_resumable_stream(&self.stream_id);
+    }
 }
 
 fn resumable_streams() -> &'static Mutex<BTreeMap<[u8; 16], Arc<ResumableGuestStream>>> {
@@ -936,16 +973,23 @@ fn run_resumable_tcp_reader(entry: Arc<ResumableGuestStream>) {
     };
     let mut buf = [0u8; 16 * 1024];
     loop {
+        // What was not acknowledged is needed for a resume, so none of it is dropped for what comes after it.
+        let room = entry.inner.lock().and_then(|g| {
+            entry.changed.wait_while(g, |g| g.tx_buf_bytes >= RESUMABLE_TX_BUF_MAX_BYTES && !g.closed)
+        });
+        if room.map_or(true, |g| g.closed) {
+            return;
+        }
         match tcp_r.read(&mut buf) {
             Ok(0) | Err(_) => {
-                if let Ok(mut g) = entry.inner.lock() {
-                    g.closed = true;
-                    if let Some(mut tx) = g.active_tx.take() {
-                        let _ = write_frame(&mut *tx, &StreamRelayFrame::Fin);
-                        let _ = tx.flush();
-                    }
+                let is_told = entry.inner.lock().is_ok_and(|mut g| {
+                    g.is_program_done = true;
+                    g.send_fin()
+                });
+                // A host that is not connected now is told when it resumes the stream.
+                if is_told {
+                    remove_resumable_stream(&entry.stream_id);
                 }
-                remove_resumable_stream(&entry.stream_id);
                 return;
             }
             Ok(n) => {
@@ -961,13 +1005,6 @@ fn run_resumable_tcp_reader(entry: Arc<ResumableGuestStream>) {
                 g.tx_next_seq = g.tx_next_seq.saturating_add(1);
                 g.tx_buf_bytes = g.tx_buf_bytes.saturating_add(chunk.len());
                 g.tx_buf.push_back((seq, chunk.clone()));
-                while g.tx_buf_bytes > RESUMABLE_TX_BUF_MAX_BYTES {
-                    if let Some((_, dropped)) = g.tx_buf.pop_front() {
-                        g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
-                    } else {
-                        break;
-                    }
-                }
                 let ack_seq = g.rx_highest_seq;
                 if let Some(ref mut tx) = g.active_tx {
                     let frame = StreamRelayFrame::Data {
@@ -1024,15 +1061,8 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                 );
                 return Ok(());
             }
-            while let Some((seq, _)) = g.tx_buf.front() {
-                if *seq <= ack_seq {
-                    if let Some((_, dropped)) = g.tx_buf.pop_front() {
-                        g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
-                    }
-                } else {
-                    break;
-                }
-            }
+            g.acknowledge(ack_seq);
+            entry.changed.notify_all();
             g.active_gen = g.active_gen.saturating_add(1);
             g.active_tx = None;
             g.active_gen
@@ -1057,6 +1087,9 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                 }
                 if ok && tx_writer.flush().is_ok() {
                     g.active_tx = Some(tx_writer);
+                    if g.is_program_done && g.send_fin() {
+                        remove_resumable_stream(&stream_id);
+                    }
                 }
             }
         }
@@ -1087,8 +1120,11 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                 rx_highest_seq: 0,
                 active_gen: 1,
                 active_tx: Some(tx_writer),
+                is_host_done: false,
+                is_program_done: false,
                 closed: false,
             }),
+            changed: Condvar::new(),
         });
         if let Ok(mut map) = resumable_streams().lock() {
             map.insert(stream_id, entry.clone());
@@ -1105,12 +1141,16 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
         let frame: StreamRelayFrame = match read_frame(&mut stream) {
             Ok(f) => f,
             Err(_) => {
-                // Host vsock dropped (e.g. migration/failover). Detach ONLY if still active gen;
-                // never close guest TCP so STREAM_RESUME can reattach seamlessly.
-                if let Ok(mut g) = entry.inner.lock() {
-                    if g.active_gen == my_gen {
-                        g.active_tx = None;
+                // The host may be moving the VM or have failed, so the program keeps its connection for a resume, unless the host was done with the stream. A connection that was replaced by a resumed one says nothing.
+                let is_over = entry.inner.lock().is_ok_and(|mut g| {
+                    if g.active_gen != my_gen {
+                        return false;
                     }
+                    g.active_tx = None;
+                    g.is_host_done
+                });
+                if is_over {
+                    entry.close();
                 }
                 return Ok(());
             }
@@ -1122,15 +1162,8 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                 payload,
             } => {
                 let write_it = if let Ok(mut g) = entry.inner.lock() {
-                    while let Some((s, _)) = g.tx_buf.front() {
-                        if *s <= host_ack {
-                            if let Some((_, dropped)) = g.tx_buf.pop_front() {
-                                g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
-                            }
-                        } else {
-                            break;
-                        }
-                    }
+                    g.acknowledge(host_ack);
+                    entry.changed.notify_all();
                     if seq > g.rx_highest_seq {
                         g.rx_highest_seq = seq;
                         true
@@ -1141,10 +1174,7 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                     false
                 };
                 if write_it && tcp_w.write_all(&payload).and_then(|()| tcp_w.flush()).is_err() {
-                    if let Ok(mut g) = entry.inner.lock() {
-                        g.closed = true;
-                    }
-                    remove_resumable_stream(&stream_id);
+                    entry.close();
                     return Ok(());
                 }
                 if let Ok(mut g) = entry.inner.lock() {
@@ -1159,27 +1189,21 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
             }
             StreamRelayFrame::Ack { ack_seq: host_ack } => {
                 if let Ok(mut g) = entry.inner.lock() {
-                    while let Some((s, _)) = g.tx_buf.front() {
-                        if *s <= host_ack {
-                            if let Some((_, dropped)) = g.tx_buf.pop_front() {
-                                g.tx_buf_bytes = g.tx_buf_bytes.saturating_sub(dropped.len());
-                            }
-                        } else {
-                            break;
-                        }
-                    }
+                    g.acknowledge(host_ack);
                 }
+                entry.changed.notify_all();
             }
             StreamRelayFrame::Fin => {
-                if let Ok(mut g) = entry.inner.lock() {
-                    g.closed = true;
-                    if g.active_gen == my_gen {
-                        g.active_tx = None;
-                    }
+                let is_over = entry.inner.lock().is_ok_and(|mut g| {
+                    g.is_host_done = true;
+                    g.is_program_done
+                });
+                if is_over {
+                    entry.close();
+                    return Ok(());
                 }
-                let _ = tcp_w.shutdown(std::net::Shutdown::Both);
-                remove_resumable_stream(&stream_id);
-                return Ok(());
+                // The program can still answer what it got.
+                let _ = tcp_w.shutdown(std::net::Shutdown::Write);
             }
         }
     }

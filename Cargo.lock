@@ -1139,6 +1139,7 @@ dependencies = [
  "fabric-adopt",
  "fabric-checkpoint",
  "fabric-control",
+ "fabric-guest-init",
  "fabric-ledger",
  "fabric-linux-ffi",
  "fabric-macos-ffi",
