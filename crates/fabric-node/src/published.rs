@@ -671,6 +671,10 @@ mod tests {
         let (answer, stream) = as_guest(other, &guest, &connect).await;
         assert_eq!(answer, GuestFleetResp::StreamReady);
         assert_eq!(exchange(stream).await.unwrap(), "question");
+        let guest_port = async |addr: String| other.published_guest_port("web", &addr).await.unwrap();
+        assert_eq!(guest_port(format!("127.0.0.1:{port}")).await, Some(fabric.program));
+        assert_eq!(guest_port(format!("192.0.2.1:{port}")).await, None);
+        assert_eq!(guest_port(format!("127.0.0.1:{}", port ^ 1)).await, None);
 
         let private = 40_001;
         publish(owner, 0, private, LoopbackScope::Isolated).await.unwrap();

@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
 use fabric_linux_ffi::root_dir::{self, CommandPids, PidNamespace};
@@ -934,6 +934,8 @@ impl ResumableStreamInner {
 struct ResumableGuestStream {
     stream_id: [u8; 16],
     tcp: TcpStream,
+    /// Held from the moment that bytes of the host count as received until the program was sent them. A connection that was replaced can still wait for the program, and what the next one brings goes after that.
+    writing: Mutex<()>,
     inner: Mutex<ResumableStreamInner>,
     /// Signalled when `tx_buf` got shorter and when the stream was closed.
     changed: Condvar,
@@ -1112,6 +1114,7 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
         let entry = Arc::new(ResumableGuestStream {
             stream_id,
             tcp,
+            writing: Mutex::new(()),
             inner: Mutex::new(ResumableStreamInner {
                 resume_key,
                 tx_buf: VecDeque::new(),
@@ -1161,6 +1164,7 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                 ack_seq: host_ack,
                 payload,
             } => {
+                let writing = entry.writing.lock().unwrap_or_else(PoisonError::into_inner);
                 let write_it = if let Ok(mut g) = entry.inner.lock() {
                     g.acknowledge(host_ack);
                     entry.changed.notify_all();
@@ -1177,6 +1181,7 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                     entry.close();
                     return Ok(());
                 }
+                drop(writing);
                 if let Ok(mut g) = entry.inner.lock() {
                     if g.active_gen == my_gen {
                         let rx_ack = g.rx_highest_seq;
@@ -1203,6 +1208,7 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                     return Ok(());
                 }
                 // The program can still answer what it got.
+                let _writing = entry.writing.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = tcp_w.shutdown(std::net::Shutdown::Write);
             }
         }

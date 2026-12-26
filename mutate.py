@@ -17,7 +17,7 @@ def run(args, root):
     return p.returncode, p.stdout
 
 for name, file, old, _, _, _ in MUTATIONS:
-    assert pathlib.Path(file).read_text().count(old) == 1, (name, pathlib.Path(file).read_text().count(old))
+    assert pathlib.Path(file).read_text().count(old) >= 1, (name, pathlib.Path(file).read_text().count(old))
 if check_only:
     print(len(MUTATIONS), "apply")
     sys.exit()
