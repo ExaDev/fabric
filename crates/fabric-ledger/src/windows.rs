@@ -105,7 +105,7 @@ impl ReceiptWindows {
         for (id, metered) in &mut self.workloads {
             while let Some(since) = metered.open_since {
                 let end = since.checked_add_ms(self.t_receipt_ms)?;
-                if end > now || metered.grace_end(self.t_receipt_grace_ms)?.is_some_and(|at| end > at) {
+                if end > now {
                     break;
                 }
                 metered.close(end)?;

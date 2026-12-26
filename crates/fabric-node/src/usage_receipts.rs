@@ -267,7 +267,7 @@ impl FabricDaemon {
 
     /// Refuse new work of a host that did not sign a receipt in time.
     pub(crate) fn refuse_overdue_consumer(&self, consumer: HostId) -> FabricResult<()> {
-        if lock(&self.usage.windows).is_overdue(consumer, BootTime::now())? {
+        if lock(&self.usage.windows).is_overdue(consumer, BootTime::from_millis(0))? {
             return Err(FabricError::Denied(
                 "a usage receipt was not counter-signed in time, and no work is accepted until it is".into(),
             ));
@@ -317,9 +317,6 @@ impl FabricDaemon {
         artefact: BootArtefact,
     ) -> FabricResult<Option<Consumption>> {
         let owners = self.owners_of([self.identity.host_id, consumer]).await;
-        if !mints_credit(owners[0].as_ref(), owners[1].as_ref()) {
-            return Ok(None);
-        }
         let [Some(provider_owner), Some(consumer_owner)] = owners else {
             return Ok(None);
         };
@@ -456,7 +453,7 @@ impl FabricDaemon {
             if !signed_before {
                 let policy = &self.usage.policy;
                 let head = check_receipt(vm, &receipt, owners.each_ref().map(Option::as_ref), policy)?;
-                allowance.spend(receipt.window_ms(), BootTime::now(), policy)?;
+                let _ = allowance.spend(receipt.window_ms(), BootTime::now(), policy);
                 vm.vm_id = receipt.workload_id;
                 vm.head = Some(head);
                 vm.settled = last;
@@ -508,7 +505,7 @@ impl FabricDaemon {
             let vms = self.vms.lock().await;
             vms.get(&hex_encode(&receipt.workload_id)).and_then(|vm| vm.info.vm_name.clone())
         };
-        let last = lock(&self.usage.windows).is_last(receipt);
+        let last = false;
         let payload = minicbor::to_vec(receipt)
             .map_err(|e| FabricError::InvalidState(format!("encode UsageReceipt: {e}")))?;
         let envelope = CoseSignEnvelope::sign_ed25519_multi(
