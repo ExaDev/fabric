@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -285,6 +285,38 @@ pub fn parse_proc_net_listen_ports(contents: &str) -> BTreeSet<u16> {
         }
     }
     ports
+}
+
+/// Ask the host `fabricd`, or the unix socket `unix_override`, for the stream that `req` names, and copy bytes between it and the socket `client` until both have been closed.
+pub(crate) fn relay_to_fleet(
+    client: BorrowedFd<'_>,
+    req: &GuestFleetReq,
+    unix_override: Option<&str>,
+) -> io::Result<()> {
+    let mut fleet = connect_fleet(unix_override)?;
+    write_frame(&mut fleet, req)?;
+    match read_frame(&mut fleet)? {
+        GuestFleetResp::StreamReady => {}
+        other => return Err(io::Error::other(format!("host refused a stream: {other:?}"))),
+    }
+    let client = fs::File::from(client.try_clone_to_owned()?);
+    let fleet = fs::File::from(fleet.as_fd().try_clone_to_owned()?);
+    std::thread::scope(|scope| {
+        let to_fleet = scope.spawn(|| copy_until_closed(&client, &fleet));
+        let to_client = copy_until_closed(&fleet, &client);
+        to_fleet
+            .join()
+            .map_err(|_| io::Error::other("relay thread panicked"))?
+            .and(to_client)
+    })
+}
+
+/// Copy from the socket `from` to the socket `to` until `from` is closed for reading, and close `to` for writing.
+fn copy_until_closed(mut from: &fs::File, mut to: &fs::File) -> io::Result<()> {
+    let copied = io::copy(&mut from, &mut to);
+    // The peer may have closed it already.
+    let _ = rustix::net::shutdown(to, rustix::net::Shutdown::Write);
+    copied.map(drop)
 }
 
 /// Inspect a raw ELF header and return the foreign architecture name if supported.

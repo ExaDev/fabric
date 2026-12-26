@@ -42,6 +42,8 @@ pub mod ssh_proxy;
 pub mod stack_members;
 pub mod stop_signal;
 pub mod swap_tier;
+#[cfg(unix)]
+mod telemetry;
 mod tunnel;
 mod usage_receipts;
 mod vips;
