@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use fabric_schema::runtime::{
 use fabric_traits::{ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle};
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::macos_runtimes::CoreVzRuntime;
+use fabric_vmm::node_bound::MoveHold;
 use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
 use minicbor::{Decode, Encode};
 use tokio::sync::Mutex;
@@ -75,7 +77,7 @@ impl SlotContent {
 #[derive(Debug)]
 pub(crate) struct VmSlots {
     host_id: HostId,
-    kvm: CoreKvmRuntime<CloudHypervisorDriver>,
+    kvm: Arc<CoreKvmRuntime<CloudHypervisorDriver>>,
     vz: CoreVzRuntime,
     sandbox: CoreKvmRuntime<LocalSandboxVmmDriver>,
     /// By the id of the VM in the slot.
@@ -94,7 +96,7 @@ impl VmSlots {
         let level = KvmLevel::Level2FullGuest;
         Ok(Self {
             host_id,
-            kvm: CoreKvmRuntime::new(cloud_hypervisor, host_id, fabric_id, level),
+            kvm: Arc::new(CoreKvmRuntime::new(cloud_hypervisor, host_id, fabric_id, level)),
             vz: CoreVzRuntime::new(host_id, fabric_id),
             sandbox: CoreKvmRuntime::new(sandbox, host_id, fabric_id, level),
             claimed: Mutex::default(),
@@ -107,9 +109,44 @@ impl VmSlots {
         self.kvm.driver()
     }
 
+    /// The runtime of the slots of [`SlotKind::CloudHypervisor`].
+    pub(crate) fn kvm(&self) -> &Arc<CoreKvmRuntime<CloudHypervisorDriver>> {
+        &self.kvm
+    }
+
+    /// The session of the VM `vm_id` in a slot of [`SlotKind::CloudHypervisor`], or `None` when the VM has another kind of slot or none.
+    pub(crate) async fn kvm_session(&self, vm_id: [u8; 16]) -> Option<[u8; 16]> {
+        let claimed = self.claimed.lock().await;
+        let (kind, handle) = claimed.get(&vm_id)?;
+        (*kind == SlotKind::CloudHypervisor).then_some(handle.session_id)
+    }
+
+    /// The VM of `session_id` in a slot of [`SlotKind::CloudHypervisor`].
+    pub(crate) async fn kvm_vm(&self, session_id: [u8; 16]) -> FabricResult<[u8; 16]> {
+        self.claimed
+            .lock()
+            .await
+            .iter()
+            .find(|(_, (kind, handle))| *kind == SlotKind::CloudHypervisor && handle.session_id == session_id)
+            .map(|(vm_id, _)| *vm_id)
+            .ok_or_else(|| FabricError::NotFound("no slot holds the vm of this session".into()))
+    }
+
+    /// Hold the VM `vm_id` for a move to another host. There is nothing to hold for a kind of slot that no device can be passed through to.
+    ///
+    /// # Errors
+    ///
+    /// `HeldNodeBound` while the VM has a device passed through to it.
+    pub(crate) async fn hold_for_move(&self, vm_id: [u8; 16]) -> FabricResult<Option<MoveHold>> {
+        match self.kvm_session(vm_id).await {
+            Some(session) => self.kvm.hold_for_move(session).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn runtime(&self, kind: SlotKind) -> &dyn ExecutionRuntime {
         match kind {
-            SlotKind::CloudHypervisor => &self.kvm,
+            SlotKind::CloudHypervisor => &*self.kvm,
             SlotKind::AppleVirtualization => &self.vz,
             SlotKind::Sandbox => &self.sandbox,
         }
