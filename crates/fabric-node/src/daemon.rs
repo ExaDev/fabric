@@ -27,7 +27,7 @@ use overwire::{LinkdUnderlays, OverwireController, UnderlayAddr, derive_vm_vip};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -46,6 +46,7 @@ use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
+use crate::stop_signal::StopSignal;
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
 use crate::workspace::{
@@ -1860,7 +1861,7 @@ pub(crate) struct TrackedDaemonVm {
     /// Host `AF_UNIX` listener socket (`{vsock_socket}_5001`) serving guest-to-host fleet RPCs.
     pub(crate) fleet_socket: Option<PathBuf>,
     /// Shutdown signal stopping the per-VM `HOST_FLEET_VSOCK_PORT` accept task.
-    pub(crate) fleet_shutdown: Option<Arc<Notify>>,
+    pub(crate) fleet_shutdown: Option<Arc<StopSignal>>,
     /// Shared host workspace directory mounted at `/workspace` inside the guest.
     pub(crate) workspace_dir: Option<PathBuf>,
     /// Temporary cloned ext4 rootfs image removed on stop (never set for persistent disks).
@@ -1934,7 +1935,7 @@ pub struct FabricDaemon {
     pub(crate) host_sandbox: Arc<HostSandbox>,
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
-    pub(crate) shutdown_notify: Arc<Notify>,
+    pub(crate) shutdown_notify: Arc<StopSignal>,
 }
 
 impl std::fmt::Debug for FabricDaemon {
@@ -2137,7 +2138,7 @@ impl FabricDaemon {
             host_sandbox: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
-            shutdown_notify: Arc::new(Notify::new()),
+            shutdown_notify: Arc::new(StopSignal::default()),
         };
 
         let tcp_daemon = daemon.clone();
@@ -2581,7 +2582,7 @@ impl FabricDaemon {
 
     /// Signal clean daemon shutdown and remove `fabricd.sock`.
     pub fn shutdown(&self) {
-        self.shutdown_notify.notify_waiters();
+        self.shutdown_notify.stop();
         #[cfg(unix)]
         if self.config.socket_path.exists() {
             let _ = fs::remove_file(&self.config.socket_path);
@@ -5022,7 +5023,7 @@ impl FabricDaemon {
             )));
         };
 
-        let fleet_shutdown = Arc::new(Notify::new());
+        let fleet_shutdown = Arc::new(StopSignal::default());
         let last_local_ws_hash = compute_local_ws_hash(&ws_dir, owner_store(live_ch)).ok();
         let (vm_vip, _nat46) = vm_name
             .as_deref()
@@ -6443,7 +6444,7 @@ impl FabricDaemon {
         &self,
         vm_id_hex: String,
         listener: UnixListener,
-        shutdown: Arc<Notify>,
+        shutdown: Arc<StopSignal>,
     ) {
         let daemon = self.clone();
         tokio::spawn(async move {
@@ -7697,8 +7698,8 @@ impl FabricDaemon {
                 self.broadcast_loopback_routes(vm_id_hex, &[]).await;
             }
         }
-        if let Some(notify) = vm.fleet_shutdown {
-            notify.notify_waiters();
+        if let Some(stop) = vm.fleet_shutdown {
+            stop.stop();
         }
         if let Some(ref fsock) = vm.fleet_socket {
             let _ = fs::remove_file(fsock);
@@ -9282,7 +9283,7 @@ pub(crate) mod tests {
     ) -> tokio::sync::mpsc::UnboundedReceiver<GuestAgentReq> {
         let listener = UnixListener::bind(sock).unwrap();
         let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
-        let signalled = Arc::new(Notify::new());
+        let signalled = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (seen, signalled) = (seen.clone(), Arc::clone(&signalled));
