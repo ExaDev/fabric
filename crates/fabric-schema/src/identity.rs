@@ -59,19 +59,46 @@ impl PrincipalId {
     ///
     /// Credit is minted between owners that differ, so a second accepted spelling of one owner (another case, a space) would let that owner earn credit from itself. Such a spelling is refused, never rewritten.
     pub fn validate(&self) -> Result<(), SchemaError> {
-        let is_segment = |segment: &str| {
-            !segment.is_empty()
-                && segment.bytes().all(|b| {
-                    b.is_ascii_lowercase()
-                        || b.is_ascii_digit()
-                        || matches!(b, b'.' | b'_' | b'-' | b'@' | b':')
-                })
-        };
-        if self.0.split('/').all(is_segment) {
+        if self.0.split('/').all(is_name_segment) {
             Ok(())
         } else {
             Err(SchemaError::InvalidPrincipal(self.0.clone()))
         }
+    }
+}
+
+/// Whether `segment` is one level of a [`PrincipalId`] or a [`PoolPath`].
+fn is_name_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'_' | b'-' | b'@' | b':')
+        })
+}
+
+/// A group of machines in a tree of groups, such as `pool/org/lab/tier` (Architecture Section 6.6).
+///
+/// The tree says who administers and shares machines together. It says nothing about which of them fail together.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(transparent)]
+pub struct PoolPath(pub String);
+
+impl PoolPath {
+    /// Check that this is the only spelling of its group: `pool` and then one or more segments, each spelt as one of [`PrincipalId::validate`].
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        match self.0.strip_prefix("pool/") {
+            Some(groups) if groups.split('/').all(is_name_segment) => Ok(()),
+            Some(_) | None => Err(SchemaError::InvalidPool(self.0.clone())),
+        }
+    }
+
+    /// Whether `other` is this group or one below it.
+    pub fn contains(&self, other: &Self) -> bool {
+        other
+            .0
+            .strip_prefix(&self.0)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
     }
 }
 

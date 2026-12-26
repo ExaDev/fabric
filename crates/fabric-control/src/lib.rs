@@ -285,6 +285,20 @@ impl ControlQuorum {
         registry.transfer(certificate, delegations, now_ms)
     }
 
+    /// Enrol a machine in `registry` in exactly the machine groups that `pools` lists.
+    ///
+    /// Signed as for [`Self::transfer_machine`]. The statement has to be one revision after the last one under the present certificate. Fails with `Denied`, and changes nothing, otherwise.
+    pub fn set_machine_pools(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        pools: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<()> {
+        let _majority = self.lock_with_majority()?;
+        registry.set_pools(pools, delegations, now_ms)
+    }
+
     /// End the ownership of a machine in `registry` for good, and stop trusting its key.
     ///
     /// Signed as for [`Self::transfer_machine`]. The host can never be enrolled again, gets no attestation nonce and no KEK, and its quotes and capability tokens no longer verify.

@@ -55,6 +55,8 @@ pub enum SchemaError {
     StackCycleDetected { node: String },
     #[error("invalid owner principal '{0}' (one or more segments of a-z, 0-9, '.', '_', '-', '@', ':' joined by '/')")]
     InvalidPrincipal(String),
+    #[error("invalid machine group: {0:?}")]
+    InvalidPool(String),
     #[error("invalid machine ownership: {0}")]
     InvalidOwnership(String),
     #[error("invalid usage accounting window")]
