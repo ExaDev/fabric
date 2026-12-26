@@ -8,6 +8,8 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
 use ed25519_dalek::VerifyingKey;
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
@@ -37,36 +39,58 @@ pub enum RoamingPhase {
     TetheredToFleet,
 }
 
-/// Sealed session data-encryption key re-wrapped across standalone <-> fleet KEKs.
+/// Purpose of the key that a session key is encrypted with, which is derived from the key encryption key.
+const DEK_WRAP: &str = "fabric/roaming/dek-wrap";
+
+/// The key of a session, encrypted with a key encryption key and bound to the session, the scope and the epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDekEnvelope {
+    /// Whose key encryption key it is encrypted with.
     pub kek_scope: String,
+    /// One more after each time that it was encrypted anew.
     pub key_epoch: u64,
-    pub wrapped_dek: [u8; 32],
+    nonce: [u8; 12],
+    wrapped_dek: Vec<u8>,
 }
 
 impl SessionDekEnvelope {
-    pub fn seal_with_kek(dek: &[u8; 32], kek: &[u8; 32], scope: String, epoch: u64) -> Self {
-        let pad = keystream_pad(kek, epoch);
-        let mut wrapped_dek = [0u8; 32];
-        for (idx, dst) in wrapped_dek.iter_mut().enumerate() {
-            *dst = dek[idx] ^ pad[idx];
-        }
-        Self {
-            kek_scope: scope,
-            key_epoch: epoch,
-            wrapped_dek,
-        }
+    /// Encrypt `dek`, the key of the session `session_id`, with `kek`.
+    pub fn seal(
+        dek: &[u8; 32],
+        kek: &[u8; 32],
+        session_id: [u8; 16],
+        kek_scope: String,
+        key_epoch: u64,
+    ) -> FabricResult<Self> {
+        let mut nonce = [0; 12];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| FabricError::InvalidState(format!("no randomness for a nonce: {e}")))?;
+        let aad = Self::aad(session_id, &kek_scope, key_epoch);
+        let wrapped_dek = Self::cipher(kek)
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: dek, aad: &aad })
+            .map_err(|e| FabricError::InvalidState(format!("encrypt a session key: {e}")))?;
+        Ok(Self { kek_scope, key_epoch, nonce, wrapped_dek })
     }
 
-    #[must_use]
-    pub fn unwrap_with_kek(&self, kek: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-        let pad = keystream_pad(kek, self.key_epoch);
-        let mut plain = Zeroizing::new([0u8; 32]);
-        for (idx, dst) in plain.iter_mut().enumerate() {
-            *dst = self.wrapped_dek[idx] ^ pad[idx];
-        }
-        plain
+    /// The key of the session `session_id`. Fails with `Denied` when `kek` or the session is another one.
+    pub fn open(&self, kek: &[u8; 32], session_id: [u8; 16]) -> FabricResult<Zeroizing<[u8; 32]>> {
+        let aad = Self::aad(session_id, &self.kek_scope, self.key_epoch);
+        let opened = Self::cipher(kek)
+            .decrypt(Nonce::from_slice(&self.nonce), Payload { msg: &self.wrapped_dek, aad: &aad })
+            .map(Zeroizing::new)
+            .map_err(|_| FabricError::Denied("a session key does not open".into()))?;
+        let mut dek = Zeroizing::new([0; 32]);
+        dek.copy_from_slice(&opened);
+        Ok(dek)
+    }
+
+    fn cipher(kek: &[u8; 32]) -> Aes256Gcm {
+        let key = Zeroizing::new(blake3::derive_key(DEK_WRAP, kek));
+        Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*key))
+    }
+
+    fn aad(session_id: [u8; 16], kek_scope: &str, key_epoch: u64) -> Vec<u8> {
+        [&session_id[..], &key_epoch.to_le_bytes(), kek_scope.as_bytes()].concat()
     }
 }
 
@@ -160,12 +184,13 @@ impl RoamingSessionManager {
             signed_digest_only,
             artifact_signed,
             node_bound_held,
-            dek_envelope: SessionDekEnvelope::seal_with_kek(
+            dek_envelope: SessionDekEnvelope::seal(
                 plaintext_dek,
                 standalone_kek,
-                format!("standalone:{}", standalone_fabric_id.to_hex()),
+                session_id,
+                standalone_scope(standalone_fabric_id),
                 1,
-            ),
+            )?,
             base_snapshot: initial_files.clone(),
             local_overlay: initial_files,
             fleet_updates: BTreeMap::new(),
@@ -266,6 +291,32 @@ impl RoamingSessionManager {
             untethered_at_boot: now_boot,
             stripped_vault_secret_refs,
         })
+    }
+
+    /// Encrypt the key of a session of a fleet, which is encrypted with `fleet_kek`, with `standalone_kek` again.
+    ///
+    /// Fails with `Denied`, and changes nothing, when it is encrypted with another key.
+    pub fn take_key_home(
+        &self,
+        session_id: [u8; 16],
+        fleet_kek: &[u8; 32],
+        standalone_kek: &[u8; 32],
+    ) -> FabricResult<()> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+        sess.dek_envelope = SessionDekEnvelope::seal(
+            &*sess.dek_envelope.open(fleet_kek, session_id)?,
+            standalone_kek,
+            session_id,
+            standalone_scope(sess.standalone_fabric_id),
+            sess.dek_envelope.key_epoch.saturating_add(1),
+        )?;
+        Ok(())
     }
 
     /// Hydrate session overlay files durably to `hydration_dir` (`F_FULLFSYNC` on APFS) on untether.
@@ -371,6 +422,17 @@ impl RoamingSessionManager {
             ));
         }
 
+        // Before anything changes, since the key opens only with the right one.
+        let new_epoch = sess.dek_envelope.key_epoch.saturating_add(1);
+        let new_scope = format!("fleet:{}", target_fabric_id.to_hex());
+        sess.dek_envelope = SessionDekEnvelope::seal(
+            &*sess.dek_envelope.open(standalone_kek, session_id)?,
+            fleet_kek,
+            session_id,
+            new_scope.clone(),
+            new_epoch,
+        )?;
+
         // Collision-free target fleet wg_vip + IFA_F_DEPRECATED transition binding.
         let fleet_vip = derive_wg_vip(target_fabric_id, &sess.entity_id).octets();
         let secondary_binding = SecondaryFleetBinding {
@@ -380,13 +442,6 @@ impl RoamingSessionManager {
             fleet_wg_vip: fleet_vip,
         };
         sess.active_wg_vip = fleet_vip;
-
-        // Re-wrap session DEK cleanly into fleet KEK via zeroized buffer.
-        let plain_dek = sess.dek_envelope.unwrap_with_kek(standalone_kek);
-        let new_epoch = sess.dek_envelope.key_epoch.saturating_add(1);
-        let new_scope = format!("fleet:{}", target_fabric_id.to_hex());
-        sess.dek_envelope =
-            SessionDekEnvelope::seal_with_kek(&plain_dek, fleet_kek, new_scope.clone(), new_epoch);
 
         // `@offline` 3-way merge against base_snapshot OR 2-way conflict fallback past retention TTL.
         let past_ttl = sess.untethered_at_boot.is_some_and(|at| {
@@ -636,12 +691,8 @@ fn collect_disk_tree(
     Ok(())
 }
 
-fn keystream_pad(kek: &[u8; 32], epoch: u64) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"fabric/roaming/dek-wrap");
-    hasher.update(kek);
-    hasher.update(&epoch.to_le_bytes());
-    *hasher.finalize().as_bytes()
+fn standalone_scope(fabric: FabricId) -> String {
+    format!("standalone:{}", fabric.to_hex())
 }
 
 fn hash_tree(files: &BTreeMap<String, Vec<u8>>) -> Digest32 {

@@ -45,6 +45,7 @@ mod published;
 pub mod roaming;
 pub mod routes;
 pub mod service_units;
+mod session_vault;
 pub mod shadow_live;
 pub mod sizing;
 pub mod ssh_proxy;

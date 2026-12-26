@@ -56,6 +56,8 @@ pub const PEER_SWAP: &str = "peer_swap";
 pub const USAGE_RECEIPTS: &str = "usage_receipts";
 /// GPU calls of a guest in a session of its own.
 pub const GPU_SESSION: &str = "gpu_session";
+/// Holds shares of the keys of sessions that joined the fabric on another host.
+pub const SESSION_VAULTS: &str = "session_vaults";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -130,6 +132,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     ),
     (USAGE_RECEIPTS, &[], &[PeerFrameOp::UsageReceiptCounterSign]),
     (GPU_SESSION, &[], &[PeerFrameOp::GpuSession]),
+    (SESSION_VAULTS, &[], &[PeerFrameOp::SessionShare]),
 ];
 
 /// Every name, as a daemon reports them.
