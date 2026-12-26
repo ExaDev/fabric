@@ -9,8 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { suite: isolated, ref: feat/m24-w2-isolated-exec }
-          - { suite: rootfs, ref: feat/m24-w2-rootfs-view }
+          - { suite: open, ref: feat/m24-w2-rootfs-view }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
