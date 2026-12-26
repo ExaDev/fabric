@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 //! Single-node & local-first `fabric` CLI (`init`, `run`, `exec`, `fork`, `diff`, `bisect`, `explain`).
 
+mod egress_cmd;
 mod owner_cmd;
 mod stack_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use egress_cmd::{EgressSubCmd, run_egress_cmd};
 use owner_cmd::{OwnerSubCmd, run_owner_cmd, signed_ownership};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
 use fabric_checkpoint::CheckpointDag;
@@ -266,6 +268,11 @@ enum SubCmd {
     Stack {
         #[command(subcommand)]
         action: StackSubCmd,
+    },
+    /// Manage the servers that microVMs reach with a credential they never have (put, remove, list).
+    Egress {
+        #[command(subcommand)]
+        action: EgressSubCmd,
     },
 }
 
@@ -2844,6 +2851,7 @@ async fn dispatch(
                 ))
             }
         }
+        SubCmd::Egress { action } => run_egress_cmd(action, socket_path).await,
         SubCmd::Stack { action } => {
             let node = load_or_init_node(state_dir, None)?;
             let local_bytes: [u8; 32] = unhex(&node.host_id_hex)?
