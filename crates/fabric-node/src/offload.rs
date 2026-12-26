@@ -657,9 +657,9 @@ pub(crate) mod tests {
         assert!(matches!(plain, GuestAgentReq::ExecIsolated { .. }), "{plain:?}");
     }
 
-    /// Falling back to `Exec` would run the command as root.
+    /// `Exec` would run the command as root, on the files that every other command of the microVM has, and perhaps for the second time.
     #[tokio::test]
-    async fn an_agent_without_process_state_is_not_asked_for_the_command_without_it() {
+    async fn a_command_that_a_warm_vm_does_not_answer_is_not_asked_for_in_another_way() {
         let tmp = tempfile::tempdir().unwrap();
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let (b, warm, mut guest) = with_warm_vm(b, tmp.path()).await;
@@ -685,11 +685,10 @@ pub(crate) mod tests {
         assert!(matches!(asked, GuestAgentReq::ExecIsolatedProcess { .. }), "{asked:?}");
         assert!(guest.try_recv().is_err(), "the binary was asked for again");
 
-        receive(&b, a, PeerFrameOp::ExecRun, run(&["hang up"], None)).await.unwrap();
+        receive(&b, a, PeerFrameOp::ExecRun, run(&["hang up"], None)).await.unwrap_err();
         let asked = guest.recv().await.unwrap();
         assert!(matches!(asked, GuestAgentReq::ExecIsolated { .. }), "{asked:?}");
-        let asked = guest.recv().await.unwrap();
-        assert!(matches!(asked, GuestAgentReq::Exec { .. }), "{asked:?}");
+        assert!(guest.try_recv().is_err(), "the command was asked for again");
     }
 
     #[tokio::test]

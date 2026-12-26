@@ -1,55 +1,24 @@
-//! Isolated mount-namespace (`CLONE_NEWNS` + optional `overlayfs`/`pivot_root`) helpers
-//! for rootfs-matched warm peer microVM command execution.
-
-/// Isolation mode achieved before exec'ing a depth-1 command inside a peer microVM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NsIsolationMode {
-    /// Full `CLONE_NEWNS` + `overlayfs` + `pivot_root` with detached old root.
-    PivotRootOverlay,
-    /// Private `CLONE_NEWNS` mount namespace + private `/tmp` tmpfs (used on initramfs or when
-    /// `overlayfs`/`pivot_root` is unavailable).
-    PrivateMountNs,
-    /// Non-Linux compile-time stub.
-    Fallback,
-}
+//! Mount namespace of a command that a warm peer microVM runs for another microVM.
 
 #[cfg(target_os = "linux")]
 mod linux_ns {
-    use super::NsIsolationMode;
     use std::ffi::CString;
     use std::fs;
     use std::path::Path;
     use std::ptr;
 
-    fn write_rootfs_epoch(rootfs_epoch: u64) {
-        let _ = fs::create_dir_all("/run/fabric");
-        let _ = fs::write("/run/fabric/rootfs-epoch", format!("{rootfs_epoch}\n"));
-    }
+    /// Directories of the guest that a command shares with it, for the ones that exist.
+    const SHARED: [&str; 5] = ["proc", "sys", "dev", "run/fabric", "workspace"];
 
-    fn has_overlay_fs() -> bool {
-        fs::read_to_string("/proc/filesystems")
-            .is_ok_and(|s| s.lines().any(|l| l.split_whitespace().last() == Some("overlay")))
-    }
-
-    fn is_real_block_root() -> bool {
-        fs::read_to_string("/proc/self/mountinfo").is_ok_and(|s| {
-            s.lines().any(|line| {
-                let mut fields = line.split_whitespace();
-                let _id = fields.next();
-                let _parent = fields.next();
-                let _dev = fields.next();
-                let _root = fields.next();
-                let mount_point = fields.next();
-                if mount_point != Some("/") {
-                    return false;
-                }
-                if let Some((_, rhs)) = line.split_once(" - ") {
-                    let fstype = rhs.split_whitespace().next().unwrap_or("");
-                    return !matches!(fstype, "rootfs" | "tmpfs" | "ramfs");
-                }
-                false
-            })
-        })
+    /// Whether the file system type of the mount at `/` in `mountinfo` is one that lives in memory, as that of an initramfs, which `pivot_root` cannot replace.
+    pub(super) fn has_root_in_memory(mountinfo: &str) -> Result<bool, String> {
+        // A later mount at the same place covers an earlier one.
+        let root = mountinfo.lines().rfind(|line| line.split_whitespace().nth(4) == Some("/"));
+        let file_system = root
+            .and_then(|line| line.split_once(" - "))
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .ok_or("no root in /proc/self/mountinfo")?;
+        Ok(matches!(file_system, "rootfs" | "tmpfs" | "ramfs"))
     }
 
     fn mount_call(
@@ -79,95 +48,80 @@ mod linux_ns {
         Ok(())
     }
 
-    fn try_overlay_pivot_root() -> Result<(), String> {
-        if Path::new("/tmp").is_dir() {
-            mount_call(Some("tmpfs"), "/tmp", Some("tmpfs"), 0, Some("mode=1777"))?;
-        }
-        // SAFETY: `getpid()` has no preconditions.
-        let pid = unsafe { libc::getpid() };
-        let base = format!("/tmp/.fabric-exec-ns/{pid}");
-        let upper = format!("{base}/upper");
-        let work = format!("{base}/work");
-        let merged = format!("{base}/merged");
-        for d in [&base, &upper, &work, &merged] {
-            fs::create_dir_all(d).map_err(|e| format!("mkdir {d}: {e}"))?;
-        }
-        let opts = format!("lowerdir=/,upperdir={upper},workdir={work}");
-        mount_call(Some("overlay"), &merged, Some("overlay"), 0, Some(&opts))?;
-        for sub in ["proc", "sys", "dev", "run/fabric", "workspace"] {
-            let src = format!("/{sub}");
-            let dst = format!("{merged}/{sub}");
-            if Path::new(&src).is_dir() {
-                let _ = fs::create_dir_all(&dst);
-                let _ = mount_call(
-                    Some(&src),
-                    &dst,
-                    None,
-                    libc::MS_BIND | libc::MS_REC,
-                    None,
-                );
-            }
-        }
-        let put_old = format!("{merged}/.old_root");
-        fs::create_dir_all(&put_old).map_err(|e| format!("mkdir put_old: {e}"))?;
-        let new_root_c = CString::new(merged.as_str()).map_err(|_| "NUL in merged")?;
-        let put_old_c = CString::new(put_old.as_str()).map_err(|_| "NUL in put_old")?;
-        // SAFETY: Valid NUL-terminated directory paths inside private mount namespace.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pivot_root,
-                new_root_c.as_ptr(),
-                put_old_c.as_ptr(),
-            )
-        };
-        if rc != 0 {
-            return Err(format!("pivot_root: {}", std::io::Error::last_os_error()));
-        }
-        let slash = CString::new("/").expect("static");
-        // SAFETY: Valid static C string.
-        let _ = unsafe { libc::chdir(slash.as_ptr()) };
-        let old = CString::new("/.old_root").expect("static");
-        // SAFETY: Detaches previous root from the private mount namespace only.
-        let _ = unsafe { libc::umount2(old.as_ptr(), libc::MNT_DETACH) };
-        Ok(())
+    fn private_tmp() -> Result<(), String> {
+        mount_call(Some("tmpfs"), "/tmp", Some("tmpfs"), 0, Some("mode=1777"))
     }
 
-    pub fn enter_isolated_exec_ns(rootfs_epoch: u64) -> Result<NsIsolationMode, String> {
-        write_rootfs_epoch(rootfs_epoch);
-        // SAFETY: Flushes dirty page-cache buffers before observing rootfs epoch.
-        unsafe {
-            libc::sync();
+    /// Replace the root of this mount namespace by an overlay over it, whose writes go to a file system in memory and end with the namespace.
+    fn enter_overlay() -> Result<(), String> {
+        fs::create_dir_all("/tmp").map_err(|e| format!("mkdir /tmp: {e}"))?;
+        private_tmp()?;
+        let [upper, work, merged] = ["upper", "work", "merged"].map(|name| format!("/tmp/{name}"));
+        for dir in [&upper, &work, &merged] {
+            fs::create_dir(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
         }
-        // SAFETY: `unshare(CLONE_NEWNS)` isolates mount propagation for this process only.
-        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EPERM) {
-                return Ok(NsIsolationMode::Fallback);
+        let options = format!("lowerdir=/,upperdir={upper},workdir={work}");
+        mount_call(Some("overlay"), &merged, Some("overlay"), 0, Some(&options))?;
+        for shared in SHARED {
+            let source = format!("/{shared}");
+            if Path::new(&source).is_dir() {
+                let target = format!("{merged}/{shared}");
+                fs::create_dir_all(&target).map_err(|e| format!("mkdir {target}: {e}"))?;
+                mount_call(Some(&source), &target, None, libc::MS_BIND | libc::MS_REC, None)?;
             }
-            return Err(format!("unshare(CLONE_NEWNS): {err}"));
+        }
+        std::env::set_current_dir(&merged).map_err(|e| format!("enter {merged}: {e}"))?;
+        // SAFETY: Both paths are static and NUL-terminated. With the same directory for both, the old root ends up on top of the new one, so that no directory for it is needed.
+        if unsafe { libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) } != 0 {
+            return Err(format!("pivot_root: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: The path is static and NUL-terminated.
+        if unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) } != 0 {
+            return Err(format!("detach the old root: {}", std::io::Error::last_os_error()));
+        }
+        std::env::set_current_dir("/").map_err(|e| format!("enter the new root: {e}"))
+    }
+
+    pub fn enter_isolated_exec_ns() -> Result<(), String> {
+        // SAFETY: Only the mounts that this process sees change.
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            return Err(format!("unshare the mounts: {}", std::io::Error::last_os_error()));
         }
         mount_call(None, "/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
-        if has_overlay_fs() && is_real_block_root() && try_overlay_pivot_root().is_ok() {
-            return Ok(NsIsolationMode::PivotRootOverlay);
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
+        if has_root_in_memory(&mountinfo)? { private_tmp() } else { enter_overlay() }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::has_root_in_memory;
+
+        #[test]
+        fn the_last_mount_at_the_root_decides_whether_it_is_in_memory() {
+            let initramfs = "1 1 0:2 / / rw - rootfs rootfs rw\n";
+            let disk = "28 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw\n";
+            let tmp = "30 28 0:30 / /tmp rw - tmpfs tmpfs rw\n";
+            assert_eq!(has_root_in_memory(initramfs), Ok(true));
+            assert_eq!(has_root_in_memory(&format!("{disk}{tmp}")), Ok(false));
+            assert_eq!(has_root_in_memory(&format!("{initramfs}{disk}{tmp}")), Ok(false));
+            assert!(has_root_in_memory(tmp).is_err());
         }
-        if Path::new("/tmp").is_dir() {
-            let _ = mount_call(Some("tmpfs"), "/tmp", Some("tmpfs"), 0, Some("mode=1777"));
-        }
-        Ok(NsIsolationMode::PrivateMountNs)
     }
 }
 
-/// Record `rootfs_epoch` (`INC_EPOCH`), flush cached writes, and enter an isolated per-exec
-/// mount namespace (`overlayfs` + `pivot_root` when backed by a block rootfs, else private
-/// `CLONE_NEWNS` + tmpfs `/tmp`).
-pub fn enter_isolated_exec_ns(rootfs_epoch: u64) -> Result<NsIsolationMode, String> {
+/// Give the calling process, which has one thread, a mount namespace of its own. On a root file system from a disk its root becomes an overlay, so that its writes stay in memory and end with it; it shares `/proc`, `/sys`, `/dev`, `/run/fabric` and `/workspace` with the guest. In an initramfs, whose root cannot be replaced, only its `/tmp` is its own.
+///
+/// # Errors
+///
+/// The step that failed. The process may then see any part of the mounts of the guest, so it must not start the command.
+pub fn enter_isolated_exec_ns() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        linux_ns::enter_isolated_exec_ns(rootfs_epoch)
+        linux_ns::enter_isolated_exec_ns()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = rootfs_epoch;
-        Ok(NsIsolationMode::Fallback)
+        Err("a mount namespace needs Linux".into())
     }
 }

@@ -295,7 +295,7 @@ impl FabricDaemon {
         self.pack_workspace(workspace_id, tree).await.ok()
     }
 
-    /// Run `command` in a mount namespace of its own in the microVM `vm_id_hex`.
+    /// Run `command` in a mount namespace of its own in the microVM `vm_id_hex`. After an error it is unknown whether the command ran, so nothing may run it again.
     #[cfg(unix)]
     pub(crate) async fn exec_isolated(
         &self,
@@ -304,15 +304,8 @@ impl FabricDaemon {
         stdin: Vec<u8>,
         rootfs_epoch: u64,
     ) -> FabricResult<GuestAgentResp> {
-        let request = command.clone().into_isolated_request(stdin.clone(), rootfs_epoch);
-        match self.send_guest_agent_rpc(vm_id_hex, &request).await {
-            // An older guest agent may have only `Exec`. It would run a command with process state as root, so that one fails instead.
-            Err(_) if !command.needs_process_support() => {
-                self.send_guest_agent_rpc(vm_id_hex, &command.into_exec_request(stdin))
-                    .await
-            }
-            answer => answer,
-        }
+        let request = command.into_isolated_request(stdin, rootfs_epoch);
+        self.send_guest_agent_rpc(vm_id_hex, &request).await
     }
 
     /// Execute a rootfs-matched command inside a warm peer microVM sharing `source_vm_name`'s
