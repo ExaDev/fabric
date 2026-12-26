@@ -707,6 +707,24 @@ pub(crate) mod tests {
         (digest, epoch)
     }
 
+    /// Nothing of a block of zeros goes to the peers, so that the block has changed is easily missed.
+    #[tokio::test]
+    async fn a_disk_with_a_cleared_block_or_another_size_is_a_later_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [_, b] = &enrolled_pair(tmp.path()).await;
+        std::fs::create_dir_all(b.config.state_dir.join("disks")).unwrap();
+        let block = crate::durable_disk::DURABLE_BLOCK_SIZE;
+        let mut disk = vec![1; 2 * block];
+        let first = flush(b, &disk).await;
+        assert_eq!(flush(b, &disk).await, first);
+        disk[block..].fill(0);
+        let cleared = flush(b, &disk).await;
+        assert!(cleared.1 > first.1, "{first:?} {cleared:?}");
+        disk.extend(vec![0; block]);
+        let grown = flush(b, &disk).await;
+        assert!(grown.1 > cleared.1, "{cleared:?} {grown:?}");
+    }
+
     async fn assert_runs_at(guest: &mut UnboundedReceiver<GuestAgentReq>, epoch: u64) {
         let asked = guest.recv().await.unwrap();
         let sees = matches!(asked, GuestAgentReq::ExecIsolated { rootfs_epoch, .. } if rootfs_epoch == epoch);

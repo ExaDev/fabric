@@ -338,6 +338,9 @@ impl FabricDaemon {
 
         let zero_full_digest = Digest32(*blake3::hash(&vec![0u8; DURABLE_BLOCK_SIZE]).as_bytes());
         let prev = self.disk_store.get_root(vm_name)?;
+        if let Some(m) = prev.as_ref().filter(|m| m.disk_size == disk_size && m.block_digests == hashes) {
+            return Ok((m.digest()?, 0, m.epoch));
+        }
         let base_hashes: Vec<Digest32> = if prev.is_none() {
             if let Some(ref base_str) = self.host_caps.default_rootfs {
                 let bp = std::path::PathBuf::from(base_str);
@@ -372,12 +375,6 @@ impl FabricDaemon {
                 .is_some_and(|old| old == h);
             if !unchanged {
                 dirty_indices.push(idx);
-            }
-        }
-
-        if dirty_indices.is_empty() {
-            if let Some(m) = prev {
-                return Ok((m.digest()?, 0, m.epoch));
             }
         }
 
