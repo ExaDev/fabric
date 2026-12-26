@@ -29,6 +29,7 @@ use tokio::net::TcpStream;
 use tokio::net::UnixListener;
 #[cfg(unix)]
 use crate::daemon_m16::TcpStreamOrUnix;
+use crate::node_bound::size_of_disk;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::daemon::{
@@ -1059,6 +1060,19 @@ impl FabricDaemon {
             .await
             .remove(&req.mig_id)
             .ok_or_else(|| FabricError::NotFound("unknown live migration id".into()))?;
+        let vm_id = st.dst_vm_id;
+        let landed = self.land_kvm_vm(st, req).await;
+        if landed.is_err() {
+            // The VM runs on at its source, and nothing else names this slot.
+            if let Err(e) = self.slots.release(vm_id).await {
+                eprintln!("fabricd: release the slot of a VM that did not arrive: {e}");
+            }
+        }
+        landed
+    }
+
+    /// Bring the last changes of a migration into `st` and run the VM. An error of any part leaves the VM to its source.
+    async fn land_kvm_vm(&self, st: LiveMigStaging, req: LiveMigCutoverReq) -> FabricResult<LiveMigCutoverResp> {
         let ram_path = st.snap_dir.join("memory-ranges");
         let mem_bytes = st.memory_bytes;
         let final_pages = req.final_ram_pages;
@@ -1078,7 +1092,7 @@ impl FabricDaemon {
         write_atomic_local(&st.snap_dir.join("config.json"), &req.config_json)?;
         write_atomic_local(&st.snap_dir.join("state.json"), &req.state_json)?;
         if let Some(ref ws) = req.workspace_manifest {
-            let _ = self.hydrate_workspace_dir(&st.workspace_dir, owner_store(true), ws).await;
+            self.hydrate_workspace_dir(&st.workspace_dir, owner_store(true), ws).await?;
         }
         let (mut info, restore_ms) = self.finalize_restored_kvm_vm(st, true).await?;
         info.last_snapshot_root = Some(req.checkpoint_digest);
@@ -1144,10 +1158,7 @@ impl FabricDaemon {
         let _mig_guard = self.begin_vm_migration_guard(&vm_name)?;
         self.disarm_active_shadow_session(&vm_name, "planned-migration")
             .await;
-        let disk_size = disk_path_opt
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
+        let disk_size = disk_path_opt.as_deref().map_or(Ok(0), size_of_disk)?;
         let mig_id = format!(
             "mig-{}-{}",
             vm_name,
@@ -1267,7 +1278,7 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::Transport(format!("read config.json: {e}")))?;
             let state_json = fs::read(snap_dir.join("state.json"))
                 .map_err(|e| FabricError::Transport(format!("read state.json: {e}")))?;
-            let manifest = self.pack_local_workspace(src_vm_id_hex).await.ok();
+            let manifest = self.pack_workspace_to_move(src_vm_id_hex).await?;
             if let Some(ref m) = manifest {
                 for entry in &m.files {
                     // Only saves the peer the fetch: it asks the cluster for what it lacks.
@@ -1888,10 +1899,7 @@ impl FabricDaemon {
             return Err(FabricError::Denied(admission.reason));
         }
 
-        let disk_size = disk_path_opt
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
+        let disk_size = disk_path_opt.as_deref().map_or(Ok(0), size_of_disk)?;
         let mig_id = format!("shadow-{canonical_name}-{}", BootTime::now().as_millis());
         let begin_req = LiveMigBeginReq {
             mig_id: mig_id.clone(),

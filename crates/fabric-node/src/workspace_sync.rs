@@ -126,6 +126,22 @@ impl FabricDaemon {
         self.pack_workspace(ws_id, WorkspaceTree::read(&ws_dir, owners)?).await
     }
 
+    /// The files that have to move with the microVM `vm_id_hex` of this host, or `None` when it has no workspace.
+    pub(crate) async fn pack_workspace_to_move(&self, vm_id_hex: &str) -> FabricResult<Option<WorkspaceBundleManifest>> {
+        let has_workspace = self
+            .vms
+            .lock()
+            .await
+            .get(vm_id_hex)
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?
+            .workspace_dir
+            .is_some();
+        if !has_workspace {
+            return Ok(None);
+        }
+        self.pack_local_workspace(vm_id_hex).await.map(Some)
+    }
+
     /// Watch the workspace of the microVM `vm_id_hex` of this host, and send each change to the microVMs of this host and to the peers that share its workspace id. The task ends when the microVM or the daemon stops. `None` if the microVM is gone or shares no workspace.
     pub(crate) async fn watch_workspace(&self, vm_id_hex: &str) -> Option<JoinHandle<()>> {
         let (mut watcher, stopped) = WorkspaceWatcher::of(self, vm_id_hex).await?;
