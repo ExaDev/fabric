@@ -8,7 +8,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +23,7 @@ use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::core_vmm::driver::call_worker;
 use fabric_vmm::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
 use minicbor::{Decode, Encode};
+use overwire::{VipMovedRecord, derive_vm_vip};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -46,11 +46,10 @@ use crate::daemon_m20::{
     hash_disk_blocks_1mb, read_dirty_disk_blocks_1mb, write_atomic_local,
 };
 use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
-use crate::multipath::{UnderlayTier, VipMovedRecord, derive_vm_vip};
 use crate::daemon_swap::SwapHandover;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
-    MAX_SHADOW_RTT_US, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use crate::workspace::{WorkspaceBundleManifest, owner_store};
@@ -400,74 +399,6 @@ fn read_nonzero_hotplug_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
 }
 
 impl FabricDaemon {
-    /// Probe all direct LAN/Thunderbolt underlays for `peer` in parallel and return the fastest
-    /// reachable `(tier, addr, rtt_us)`.
-    pub(crate) async fn probe_best_direct_rtt_us(
-        &self,
-        peer: &PeerEntry,
-    ) -> Option<(UnderlayTier, String, u64)> {
-        let mut cands: Vec<(UnderlayTier, String)> = Vec::new();
-        for u in peer.meta.underlays.as_deref().unwrap_or(&[]) {
-            if matches!(u.tier, UnderlayTier::DirectThunderbolt | UnderlayTier::DirectLan)
-                && !cands.iter().any(|(_, a)| a == &u.addr)
-            {
-                cands.push((u.tier, u.addr.clone()));
-            }
-        }
-        if let Ok(sa) = peer.connect_addr.parse::<SocketAddr>() {
-            if sa.ip().is_loopback() && !cands.iter().any(|(_, a)| a == &peer.connect_addr) {
-                cands.push((UnderlayTier::DirectLan, peer.connect_addr.clone()));
-            } else if let std::net::IpAddr::V4(v4) = sa.ip() {
-                let tier = crate::multipath::classify_ipv4_tier(v4, "");
-                if matches!(tier, UnderlayTier::DirectThunderbolt | UnderlayTier::DirectLan)
-                    && !cands.iter().any(|(_, a)| a == &peer.connect_addr)
-                {
-                    cands.push((tier, peer.connect_addr.clone()));
-                }
-            }
-        }
-        if cands.is_empty() {
-            return None;
-        }
-        let mut set = tokio::task::JoinSet::new();
-        for (tier, addr) in cands {
-            set.spawn(async move {
-                let t0 = Instant::now();
-                let res1 =
-                    tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr))
-                        .await;
-                let ok1 = matches!(res1, Ok(Ok(_)));
-                let rtt1 = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                if !ok1 {
-                    return (tier, addr, false, rtt1);
-                }
-                let t1 = Instant::now();
-                let res2 =
-                    tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr))
-                        .await;
-                let ok2 = matches!(res2, Ok(Ok(_)));
-                let rtt2 = t1.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                let best_rtt = if ok2 { rtt1.min(rtt2) } else { rtt1 };
-                (tier, addr, true, best_rtt)
-            });
-        }
-        let mut best: Option<(UnderlayTier, String, u64)> = None;
-        while let Some(joined) = set.join_next().await {
-            let Ok((tier, addr, ok, rtt_us)) = joined else {
-                continue;
-            };
-            if ok {
-                self.multipath.lock().await.record_success(&addr, rtt_us);
-                if best.as_ref().is_none_or(|b| rtt_us < b.2) {
-                    best = Some((tier, addr, rtt_us));
-                }
-            } else {
-                self.multipath.lock().await.record_failure(&addr);
-            }
-        }
-        best
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn build_core_vmm_boot_spec(
         &self,
@@ -1383,15 +1314,15 @@ impl FabricDaemon {
             let all_peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
             let mut direct_under_2ms = 0usize;
             let mut vmm_peers: Vec<(String, u64)> = Vec::new();
-            for p in &all_peers {
-                let Some((tier, _addr, rtt)) = self.probe_best_direct_rtt_us(p).await else {
-                    continue;
-                };
-                if !matches!(tier, UnderlayTier::DirectLan | UnderlayTier::DirectThunderbolt)
-                    || rtt >= MAX_SHADOW_RTT_US
-                {
+            let links = match self.paths.measure(&all_peers).await {
+                Ok(links) => links,
+                Err(e) => {
+                    eprintln!("fabricd: cannot measure the links to the peers: {e}");
                     continue;
                 }
+            };
+            for (p, link) in all_peers.iter().zip(links) {
+                let Some(link) = link else { continue };
                 direct_under_2ms += 1;
                 let has_core_vmm = p.meta.arch == std::env::consts::ARCH
                     && p.meta
@@ -1399,7 +1330,7 @@ impl FabricDaemon {
                         .as_deref()
                         .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"));
                 if has_core_vmm {
-                    vmm_peers.push((p.meta.node_name.clone(), rtt));
+                    vmm_peers.push((p.meta.node_name.clone(), link.rtt_us));
                 }
             }
             let total_domains = 1 + direct_under_2ms;
@@ -1833,7 +1764,7 @@ impl FabricDaemon {
             },
         );
         let (vip6, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
-        self.multipath.lock().await.apply_vip_moved(VipMovedRecord {
+        self.vip_owners.lock().await.apply_vip_moved(VipMovedRecord {
             vm_name: vm_name.clone(),
             wg_vip: vip6.to_string(),
             nat46_v4: nat46.to_string(),
@@ -1985,6 +1916,9 @@ impl FabricDaemon {
             .vm_name
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.clone());
+        // An existing shadow stays armed when there is no link for its successor.
+        let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
+        let links = self.shadow_links(&shadow_peer).await?;
         if self.is_vm_migrating(&canonical_name) {
             return Err(FabricError::InvalidState(format!(
                 "vm '{canonical_name}' is migrating; deferring shadow_live"
@@ -1992,42 +1926,15 @@ impl FabricDaemon {
         }
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
             .await;
-
         self.ensure_no_swap(&src_vm_id_hex).await?;
-        let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
-        let (shadow_tier, _shadow_addr, shadow_rtt_us) = self
-            .probe_best_direct_rtt_us(&shadow_peer)
-            .await
-            .ok_or_else(|| {
-                FabricError::Denied(format!(
-                    "no direct < 2 ms LAN/Thunderbolt underlay reachable for shadow peer '{shadow_peer_name}'"
-                ))
-            })?;
-
-        let all_peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-        let mut lan_witnesses = Vec::new();
-        let mut max_witness_rtt_us = shadow_rtt_us;
-        for p in &all_peers {
-            if p.meta.host_id == shadow_peer.meta.host_id {
-                continue;
-            }
-            if let Some((tier, _addr, rtt)) = self.probe_best_direct_rtt_us(p).await {
-                if matches!(tier, UnderlayTier::DirectLan | UnderlayTier::DirectThunderbolt)
-                    && rtt < MAX_SHADOW_RTT_US
-                {
-                    max_witness_rtt_us = max_witness_rtt_us.max(rtt);
-                    lan_witnesses.push(p.meta.node_name.clone());
-                }
-            }
-        }
-        let lan_domains = (2 + lan_witnesses.len()) as u32;
+        let lan_domains = (2 + links.witnesses.len()) as u32;
         let policy = ShadowLivePolicy {
             confidential: false,
-            underlay_tier: shadow_tier,
-            rtt_us: shadow_rtt_us,
+            underlay_tier: links.shadow.tier,
+            rtt_us: links.shadow.rtt_us,
             bmc_pdu_fence,
             lan_witness_domains: lan_domains,
-            max_witness_rtt_us,
+            max_witness_rtt_us: links.max_rtt_us,
             t_max_shadow_ms: CORE_VMM_SHADOW_T_MAX_MS.min(MAX_SHADOW_LEASE_MS),
             lan_storage_domains: lan_domains,
             writable_layer2,
@@ -2092,7 +1999,7 @@ impl FabricDaemon {
                 fencing_token: 1,
                 last_ack_boot_ms: now_ms,
                 last_primary_contact_ms: now_ms,
-                rtt_us: shadow_rtt_us,
+                rtt_us: links.shadow.rtt_us,
                 t_max_shadow_ms: policy.t_max_shadow_ms,
                 witness_quorum_ok: true,
                 lan_storage_domains: lan_domains,
@@ -2102,7 +2009,7 @@ impl FabricDaemon {
                 degraded_reason: None,
                 promoted: false,
                 rto_ms: None,
-                witness_nodes: lan_witnesses.clone(),
+                witness_nodes: links.witnesses.clone(),
                 pending_epoch: 0,
                 pending_ram_pages: Vec::new(),
                 pending_disk_blocks: Vec::new(),
@@ -2119,7 +2026,7 @@ impl FabricDaemon {
         let hb_daemon = self.clone();
         let hb_name = canonical_name.clone();
         let hb_mig_id = mig_id.clone();
-        let hb_witnesses = lan_witnesses.clone();
+        let hb_witnesses = links.witnesses.clone();
         let hb_stop = Arc::clone(&stop_notify);
         let hb_cancelled = Arc::clone(&cancelled);
         let hb_shadow = shadow_peer.clone();
@@ -2188,14 +2095,14 @@ impl FabricDaemon {
                 true,
                 unmodified,
                 &shadow_peer,
-                &lan_witnesses,
+                &links.witnesses,
                 disk_path_opt.as_deref(),
                 &mut prev_disk_hashes,
                 &mut last_disk_meta,
                 writable_layer2,
                 lan_domains,
                 policy.t_max_shadow_ms,
-                shadow_rtt_us,
+                links.shadow.rtt_us,
             )
             .await
         {
@@ -2257,14 +2164,14 @@ impl FabricDaemon {
                                 false,
                                 unmodified,
                                 &shadow_peer,
-                                &lan_witnesses,
+                                &links.witnesses,
                                 disk_path_opt.as_deref(),
                                 &mut prev_disk_hashes,
                                 &mut last_disk_meta,
                                 writable_layer2,
                                 lan_domains,
                                 policy.t_max_shadow_ms,
-                                shadow_rtt_us,
+                                links.shadow.rtt_us,
                             )
                             .await
                         {
@@ -2308,7 +2215,7 @@ impl FabricDaemon {
                                 break;
                             }
                             let mut witness_ack = bmc_pdu_fence;
-                            for wn in &lan_witnesses {
+                            for wn in &links.witnesses {
                                 if let Ok(p) = loop_daemon.resolve_target_peer(wn).await {
                                     let req = WitnessVoteReq::RequestDegrade {
                                         vm_name: loop_name.clone(),
@@ -2664,10 +2571,10 @@ impl FabricDaemon {
             return Some(crate::daemon_m16::TcpStreamOrUnix::Unix(u));
         }
         let vip_owner = self
-            .multipath
+            .vip_owners
             .lock()
             .await
-            .get_vip(vm_name_or_id)
+            .get(vm_name_or_id)
             .map(|v| v.owner_host_id);
         let mut peers = Vec::new();
         if let Some(hid) = vip_owner {
@@ -2685,13 +2592,7 @@ impl FabricDaemon {
         })
         .ok()?;
         for peer in peers {
-            let underlays = peer.meta.underlays.clone().unwrap_or_default();
-            let cands = self
-                .multipath
-                .lock()
-                .await
-                .rank_candidates(&underlays, &peer.connect_addr);
-            for (_tier, addr) in cands {
+            for addr in self.paths.candidates(&peer) {
                 let Ok(Ok(mut s)) =
                     tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(&addr))
                         .await

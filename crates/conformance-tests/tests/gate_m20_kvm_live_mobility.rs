@@ -10,7 +10,6 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
-use fabric_node::multipath::UnderlayTier;
 use fabric_node::shadow_live::{
     BufferedIntent, DivergenceAction, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
@@ -27,6 +26,7 @@ use fabric_schema::runtime::{
 use fabric_traits::ExecutionRuntime;
 use fabric_vmm::macos_runtimes::{CoreHvfRuntime, CoreVzRuntime};
 use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
+use overwire::UnderlayTier;
 
 #[test]
 fn gate_m20_runtime_capabilities_extra_roundtrip_and_defaults() {
