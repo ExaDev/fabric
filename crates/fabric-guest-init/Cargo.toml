@@ -13,6 +13,7 @@ workspace = true
 fabric-schema = { path = "../fabric-schema" }
 blake3.workspace = true
 minicbor.workspace = true
+remexec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,18 +23,21 @@ fabric-linux-ffi = { path = "../fabric-linux-ffi" }
 rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "fs", "net", "event"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-trait.workspace = true
 rustix = { version = "1", features = ["mount", "system", "process", "fs", "pty", "termios", "stdio", "net", "time", "event"] }
 vsock = "0.5"
 fabric-stub-exec.workspace = true
 sockbridge = { workspace = true, features = ["loader"] }
 fabric-traits = { path = "../fabric-traits" }
-async-trait.workspace = true
 ext4-view.workspace = true
-remexec.workspace = true
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["net", "rt"] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1", features = ["thread"] }
+
+[[test]]
+name = "exec_agent"
+harness = false

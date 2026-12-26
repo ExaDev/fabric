@@ -4,6 +4,8 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -683,15 +685,23 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
                 let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
                 configure_workload_cgroup_memory_headroom();
             }
-            match crate::intercept::register_programs() {
+            let controller = Arc::new(crate::remexec_ctl::Controller::from_env());
+            let hooked = crate::intercept::register_programs().and_then(|hooked| {
+                if hooked {
+                    let socket = Path::new(crate::intercept::HANDOFF_SOCKET_PATH);
+                    crate::exec_agent::spawn_exec_agent(socket, Arc::clone(&controller))?;
+                }
+                Ok(hooked)
+            });
+            match hooked {
                 Ok(true) => println!("FABRIC_GUEST_EXEC_HOOK ready"),
                 Ok(false) => {}
                 Err(e) => eprintln!("exec hook: {e}"),
             }
             crate::seams::register_foreign_binfmt_misc();
             crate::seams::spawn_guest_dns_proxy();
-            crate::remexec_ctl::spawn_remexec_listener();
-            crate::seams::spawn_cluster_headroom_poller();
+            crate::remexec_ctl::spawn_remexec_listener(Arc::clone(&controller));
+            crate::seams::spawn_cluster_headroom_poller(controller);
             crate::swap::spawn_remote_nbd_swap();
             crate::loopback::spawn_loopback_mesh_thread();
             crate::devtrap::spawn_devtrap_supervisor();

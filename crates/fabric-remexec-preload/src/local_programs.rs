@@ -1,0 +1,58 @@
+//! Programs that no guest hands to the fleet.
+//!
+//! `fabric-guest-init` includes this file as a module of its own. It cannot link this library, which replaces `execve`.
+
+/// Returns `true` for shells, system/network tools, and Fabric helpers that must always run locally.
+pub fn should_skip_basename(base: &str) -> bool {
+    matches!(
+        base,
+        "" | "sh"
+            | "bash"
+            | "dash"
+            | "ash"
+            | "zsh"
+            | "fish"
+            | "sshd"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "sudo"
+            | "su"
+            | "login"
+            | "stub-exec"
+            | "fabric-offload"
+            | "fabric-ctl"
+            | "nvidia-smi"
+            | "busybox"
+            | "init"
+            | "mount"
+            | "umount"
+            | "ip"
+            | "ifconfig"
+            | "route"
+            | "udhcpc"
+            | "mkswap"
+            | "swapon"
+            | "swapoff"
+            | "insmod"
+            | "modprobe"
+            | "lsmod"
+            | "kill"
+            | "pkill"
+            | "pgrep"
+            | "sync"
+            | "env"
+            | "true"
+            | "false"
+            | "test"
+            | "dmesg"
+            | "chroot"
+            | "ssh-keygen"
+            | "apt-get"
+            | "apt"
+            | "dpkg"
+            | "ldconfig"
+            | "swapon.real"
+            | "mkswap.real"
+    )
+}

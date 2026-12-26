@@ -757,6 +757,24 @@ pub enum GuestFleetReq {
         #[n(0)]
         epoch: u64,
     },
+    /// Run a command of this guest on a peer, with the root filesystem and the workspace of the guest, as if it had started here. Answered with `ExecResult`, with `NotStarted` if it certainly did not start, and otherwise with `Error`.
+    #[n(29)]
+    FleetExecInWorkspace {
+        #[n(0)]
+        argv: Vec<String>,
+        #[n(1)]
+        env: Vec<(String, String)>,
+        /// A directory in the workspace.
+        #[n(2)]
+        cwd: String,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+        /// Id for `FleetSignal`.
+        #[n(4)]
+        exec_id: GuestExecId,
+        #[n(5)]
+        process: ProcessAttributes,
+    },
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
