@@ -28,6 +28,8 @@ pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
 pub const ENROLL_OWNER: &str = "enroll_owner";
 /// `signed` on `EnrollPeer`, and the requests that lead to it. An owner without it is refused.
 pub const SIGNED_OWNERSHIP: &str = "signed_ownership";
+/// `fabric` on `EnrollPeer` and `ProveEnrolment`.
+pub const ENROLMENT_FABRIC: &str = "enrolment_fabric";
 /// `TransferMachine`, `RevokeMachine` and `MachineCertificate`.
 pub const MACHINE_ADMINISTRATION: &str = "machine_administration";
 /// `SetMachineBudget`, `SetMachinePools`, `ReplacePrincipalKeyset`, `MachinePolicy` and `PrincipalKeyset`.
@@ -106,6 +108,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
         &[(30, Some(2)), (45, None), (46, None), (47, None)],
         &[],
     ),
+    (ENROLMENT_FABRIC, &[(30, Some(3)), (47, Some(2))], &[]),
     (MACHINE_ADMINISTRATION, &[(48, None), (49, None), (50, None)], &[]),
     (OWNER_POLICY, &[(51, None), (52, None), (53, None), (54, None), (55, None)], &[]),
     (
@@ -255,6 +258,12 @@ mod tests {
             host_id_hex: String::new(),
             owner: Some(fabric_schema::identity::PrincipalId(String::new())),
             signed: Some(crate::enrolment::tests::signed_ownership()),
+            fabric: Some(fabric_schema::identity::FabricId([1; 5])),
+        };
+        let prove = DaemonControlReq::ProveEnrolment {
+            owner: fabric_schema::identity::PrincipalId(String::new()),
+            challenge: [1; 32],
+            fabric: Some(fabric_schema::identity::FabricId([1; 5])),
         };
         let pool = DaemonControlReq::PoolExec {
             nodes: Vec::new(),
@@ -279,7 +288,7 @@ mod tests {
             enable_gpu: Some(false),
             network_namespace: Some(String::new()),
         };
-        let requests = [(17, boot, 13), (18, exec, 5), (19, shell, 6), (30, enroll, 1), (34, pool, 3)];
+        let requests = [(17, boot, 13), (18, exec, 5), (19, shell, 6), (30, enroll, 1), (34, pool, 3), (47, prove, 2)];
         for (index, request, first_added) in requests {
             let count = field_count(&request);
             assert!(count > first_added, "request {index} has {count} fields");

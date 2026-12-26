@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo ip netns add fabric-here
-          sudo ip netns exec fabric-here env FABRIC_LIVE_NETNS=1 FABRIC_ID=0102030405 "FABRIC_LIVE_TUNNEL_FILTER=$FABRIC_LIVE_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::a_peer_reaches_this_host_only_from_the_addresses_that_it_owns --nocapture
+          sudo ip netns exec fabric-here env FABRIC_LIVE_NETNS=1 "FABRIC_LIVE_TUNNEL_FILTER=$FABRIC_LIVE_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::a_peer_reaches_this_host_only_from_the_addresses_that_it_owns --nocapture
 
   # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository for the `live` job.
   guest-kernel:

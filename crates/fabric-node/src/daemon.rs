@@ -151,6 +151,9 @@ pub struct PeerMeta {
     /// What the host still takes; absent from a daemon older than the field, which takes what it has.
     #[n(21)]
     pub guests: Option<GuestOffer>,
+    /// The fabric whose addresses the host uses; absent from a daemon that does not say it. Only hosts of one fabric have a tunnel between them.
+    #[n(22)]
+    pub fabric_id: Option<FabricId>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -192,6 +195,9 @@ pub struct DaemonStatusReport {
     /// Names of the request fields and requests the daemon understands beyond the first form of its requests, such as `process_state` and `vm_signal`; absent from a daemon older than the list. A daemon skips a field it does not know, so a client looks for the name before it relies on one.
     #[n(17)]
     pub capabilities: Option<Vec<String>>,
+    /// The fabric that this host belongs to from the next start of the daemon on; absent from a daemon that does not say it.
+    #[n(18)]
+    pub next_fabric_id_hex: Option<String>,
 }
 
 /// Output of local or peer-routed `ExecRemote` invocation.
@@ -554,6 +560,9 @@ pub enum DaemonControlReq {
         owner: Option<PrincipalId>,
         #[n(2)]
         signed: Option<SignedOwnership>,
+        /// The fabric of the peer, for this host to join. The host has the addresses of that fabric from its next start on. Without it, the host stays in the fabric that it is in.
+        #[n(3)]
+        fabric: Option<FabricId>,
     },
     /// Revoke an enrolled peer host Ed25519 public key and evict active peer state. The owner of the host stays recorded.
     #[n(31)]
@@ -692,13 +701,15 @@ pub enum DaemonControlReq {
         #[n(0)]
         host_id: HostId,
     },
-    /// Have this host answer the challenge of the daemon that enrolls it, and accept `owner` as its owner. Answered with `EnrolmentProof`.
+    /// Have this host answer the challenge of the daemon that enrolls it, accept `owner` as its owner, and join `fabric` as with `EnrollPeer`. Answered with `EnrolmentProof`.
     #[n(47)]
     ProveEnrolment {
         #[n(0)]
         owner: PrincipalId,
         #[cbor(n(1), with = "minicbor::bytes")]
         challenge: [u8; 32],
+        #[n(2)]
+        fabric: Option<FabricId>,
     },
     /// Give a machine the owner that `certificate` states. Answered with `Ack`.
     #[n(48)]
@@ -1200,6 +1211,9 @@ pub enum DaemonControlResp {
     EnrolmentChallenge {
         #[cbor(n(0), with = "minicbor::bytes")]
         challenge: [u8; 32],
+        /// The fabric that the host joins; absent from a daemon that does not say it.
+        #[n(1)]
+        fabric: Option<FabricId>,
     },
     #[n(34)]
     EnrolmentProof(#[n(0)] fabric_schema::cose::CoseSign1Envelope),
@@ -2299,10 +2313,7 @@ impl FabricDaemon {
         }
 
         let mut identity = load_or_create_host_identity(&config.state_dir, &config.node_name)?;
-        // The addresses in the tunnels of a fabric contain its id, so its hosts agree on them only when they have the same one. A host without one is a fabric of its own.
-        if let Ok(id) = std::env::var("FABRIC_ID") {
-            identity.fabric_id = FabricId::from_hex(&id)?;
-        }
+        identity.fabric_id = crate::membership::fabric_of(&config.state_dir, identity.fabric_id)?;
         let mut authorized_set = load_authorized_peers_file(&config.state_dir)?;
         if let Ok(raw_env) = std::env::var("FABRIC_AUTHORIZED_PEERS") {
             authorized_set.extend(parse_authorized_peers_env(&raw_env)?);
@@ -2875,6 +2886,7 @@ impl FabricDaemon {
             warm_slots_ready: Some(self.warm_slots_ready.load(Ordering::Relaxed)),
             capabilities: Some(crate::capabilities::names()),
             guests: None,
+            fabric_id: Some(self.identity.fabric_id),
         };
         meta.guests = Some(self.scheduler.offer(&meta));
         meta
@@ -2930,6 +2942,7 @@ impl FabricDaemon {
             active_underlays: Some(active_underlays),
             ssh_proxy_addr,
             capabilities: Some(crate::capabilities::names()),
+            next_fabric_id_hex: Some(self.next_fabric()?.to_hex()),
         })
     }
 
@@ -3066,7 +3079,15 @@ impl FabricDaemon {
 
     async fn add_peer(&self, peer: PeerEntry) {
         let mut peers = self.peers.lock().await;
-        peers.insert(peer.meta.host_id, peer);
+        let (host, name, fabric) = (peer.meta.host_id, peer.meta.node_name.clone(), peer.meta.fabric_id);
+        let known = peers.insert(host, peer).map(|known| known.meta.fabric_id);
+        if let Some(fabric) = fabric.filter(|id| *id != self.identity.fabric_id && known != Some(Some(*id))) {
+            eprintln!(
+                "fabricd: {name} is of the fabric {} and this host of {}, so there is no tunnel between them",
+                fabric.to_hex(),
+                self.identity.fabric_id.to_hex()
+            );
+        }
         self.paths.set_peers(peers.values());
     }
 
@@ -4300,8 +4321,13 @@ impl FabricDaemon {
                     },
                 }
             }
-            DaemonControlReq::EnrollPeer { host_id_hex, owner, signed } => {
-                let enrolled = match (parse_host_id_hex(&host_id_hex), owner, signed) {
+            DaemonControlReq::EnrollPeer { host_id_hex, owner, signed, fabric } => {
+                let joined = match fabric {
+                    Some(fabric) => self.join_fabric(fabric).await,
+                    None => Ok(()),
+                };
+                let host = joined.and_then(|()| parse_host_id_hex(&host_id_hex));
+                let enrolled = match (host, owner, signed) {
                     (Ok(host), Some(owner), Some(signed)) => self.enroll_owned_host(host, owner, signed).await,
                     (Ok(host), None, None) => self.enroll_peer(host).await,
                     (Ok(_), Some(_), None) => Err(FabricError::Denied(
@@ -4331,14 +4357,33 @@ impl FabricDaemon {
                     Err(e) => DaemonControlResp::Error { message: e.to_string() },
                 }
             }
-            DaemonControlReq::IssueEnrolmentChallenge { host_id } => match self.issue_enrolment_challenge(host_id) {
-                Ok(challenge) => DaemonControlResp::EnrolmentChallenge { challenge },
-                Err(e) => DaemonControlResp::Error { message: e.to_string() },
-            },
-            DaemonControlReq::ProveEnrolment { owner, challenge } => match self.prove_enrolment(owner, challenge) {
-                Ok(proof) => DaemonControlResp::EnrolmentProof(proof),
-                Err(e) => DaemonControlResp::Error { message: e.to_string() },
-            },
+            DaemonControlReq::IssueEnrolmentChallenge { host_id } => {
+                let issued = match self.found_fabric().await {
+                    Ok(fabric) => self.issue_enrolment_challenge(host_id).map(|challenge| (challenge, fabric)),
+                    Err(e) => Err(e),
+                };
+                match issued {
+                    Ok((challenge, fabric)) => {
+                        DaemonControlResp::EnrolmentChallenge { challenge, fabric: Some(fabric) }
+                    }
+                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
+                }
+            }
+            DaemonControlReq::ProveEnrolment { owner, challenge, fabric } => {
+                let joined = match fabric {
+                    Some(fabric) => self.join_fabric(fabric).await,
+                    None => Ok(()),
+                };
+                let proved = match joined {
+                    // Hosts of different fabrics enrol each other too, for all that needs no tunnel. `next_fabric_id_hex` in the status tells the operator that this host stays.
+                    Ok(()) | Err(FabricError::Denied(_)) => self.prove_enrolment(owner, challenge),
+                    Err(e) => Err(e),
+                };
+                match proved {
+                    Ok(proof) => DaemonControlResp::EnrolmentProof(proof),
+                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
+                }
+            }
             DaemonControlReq::TransferMachine { certificate, delegations } => {
                 acknowledge(self.transfer_machine(certificate, &delegations).await)
             }
@@ -8746,6 +8791,7 @@ pub(crate) mod tests {
             warm_slots_ready: None,
             capabilities: None,
             guests: None,
+            fabric_id: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -9110,6 +9156,7 @@ pub(crate) mod tests {
             warm_slots_ready: None,
             capabilities: None,
             guests: None,
+            fabric_id: None,
         };
 
         let ops = vec![
@@ -9427,9 +9474,11 @@ pub(crate) mod tests {
             host_id_hex: "ab".repeat(32),
             owner: Some(PrincipalId("org".into())),
             signed: Some(signed_ownership()),
+            fabric: Some(FabricId([1; 5])),
         };
         assert_eq!(wire_field(&enroll, 1), (30, b"\x63org".to_vec()));
         assert_eq!(wire_field(&enroll, 2), (30, minicbor::to_vec(signed_ownership()).unwrap()));
+        assert_eq!(wire_field(&enroll, 3), (30, b"\x45\x01\x01\x01\x01\x01".to_vec()));
 
         let secrets = DaemonControlReq::VmReplaceSecrets {
             vm_id_hex: "vm".into(),
@@ -9679,10 +9728,12 @@ pub(crate) mod tests {
         let sock = tmp.path().join("older.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let id = Some(GuestExecId([1; 16]));
-        let enroll = |owner, signed| DaemonControlReq::EnrollPeer { host_id_hex: "ab".repeat(32), owner, signed };
+        let enroll =
+            |owner, signed, fabric| DaemonControlReq::EnrollPeer { host_id_hex: "ab".repeat(32), owner, signed, fabric };
         let mut requests = vec![
-            ("enroll_owner", enroll(Some(PrincipalId("alice".into())), None)),
-            ("signed_ownership", enroll(None, Some(signed_ownership()))),
+            ("enroll_owner", enroll(Some(PrincipalId("alice".into())), None, None)),
+            ("signed_ownership", enroll(None, Some(signed_ownership()), None)),
+            ("enrolment_fabric", enroll(None, None, Some(FabricId([1; 5])))),
         ];
         for name in ["vm_signal", "process_state", "exec_root", "pid_namespace", "join_pid_namespace"] {
             let exec = DaemonControlReq::VmExec {

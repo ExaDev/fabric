@@ -293,7 +293,8 @@ impl Fleet {
         let app = Node::start("node-a", &[("FABRIC_DEFAULT_ROOTFS", image.as_path())]).await;
         let ((app_id, _), (peer_id, peer_address)) = (app.identity().await, peer.identity().await);
         for (node, other) in [(&app, peer_id), (&peer, app_id)] {
-            let answer = node.ask(DaemonControlReq::EnrollPeer { host_id_hex: other, owner: None, signed: None }).await;
+            let request = DaemonControlReq::EnrollPeer { host_id_hex: other, owner: None, signed: None, fabric: None };
+            let answer = node.ask(request).await;
             assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{}: {answer:?}", node.name);
         }
         let joined = app.ask(DaemonControlReq::JoinPeer { addr: peer_address }).await;

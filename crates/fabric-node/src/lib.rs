@@ -31,6 +31,7 @@ pub mod l2_tcp_bridge;
 mod link_cost;
 pub mod local_cas;
 pub mod macos_pkg;
+mod membership;
 pub mod net;
 mod node_bound;
 mod offload;

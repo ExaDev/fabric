@@ -2,7 +2,7 @@
 //!
 //! Afterwards, `transfer` and `revoke` change the ownership with what `sign-transfer` and `sign-revocation` print. Those follow the present certificate of the machine, which `certificate` prints. In the same way `set-budget` and `set-groups` set what guests may take from the machine and which groups it is in, and `replace-keys` changes the keys of a user.
 //!
-//! On the host that enrolls: `register` the keys of the owner, then `challenge` the machine. On the machine that joins: `prove`. Wherever the device key of the owner is: `certify`. Proofs and certificates are printed in hex and hold nothing secret, so they can be carried by any means.
+//! On the host that enrolls: `register` the keys of the owner, then `challenge` the machine. On the machine that joins: `prove`, which also makes it one of the fabric of that host. Wherever the device key of the owner is: `certify`. Proofs and certificates are printed in hex and hold nothing secret, so they can be carried by any means.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -13,7 +13,7 @@ use ed25519_dalek::SigningKey;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, parse_host_id_hex, send_daemon_request};
 use fabric_node::enrolment::{MachinePolicy, SignedOwnership};
 use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope};
-use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
+use fabric_schema::identity::{FabricId, HostId, MachineOwnership, PoolPath, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::ownership::{
     FIRST_REVISION, MachineAdminDelegation, MachineBudget, MachineEnrolmentProof,
@@ -211,6 +211,42 @@ fn array32(what: &str, text: &str) -> Result<[u8; 32], String> {
     unhex(text.trim())?.try_into().map_err(|_| format!("{what} is not 32 bytes of hex"))
 }
 
+/// A challenge and the fabric that the answer joins, in hex.
+fn print_challenge(challenge: &[u8; 32], fabric: Option<FabricId>) -> String {
+    let fabric = fabric.map(FabricId::to_hex).unwrap_or_default();
+    format!("{}{fabric}", hex(challenge))
+}
+
+/// What [`print_challenge`] printed. A daemon that does not say its fabric leaves that out.
+fn read_challenge(text: &str) -> Result<([u8; 32], Option<FabricId>), String> {
+    let bytes = unhex(text.trim())?;
+    let invalid = || "the challenge is not what `fabric owner challenge` prints".to_string();
+    let (challenge, fabric) = bytes.split_first_chunk().ok_or_else(invalid)?;
+    let fabric = match fabric {
+        [] => None,
+        id => Some(FabricId(id.try_into().map_err(|_| invalid())?)),
+    };
+    Ok((*challenge, fabric))
+}
+
+/// Tell the operator on standard error what became of the request to join `fabric`, unless this host is one of its hosts already.
+pub async fn say_when_fabric_joins(socket: &Path, fabric: Option<FabricId>) -> Result<(), String> {
+    let Some(fabric) = fabric.map(FabricId::to_hex) else { return Ok(()) };
+    match send_daemon_request(socket, &DaemonControlReq::Status).await.map_err(|e| e.to_string())? {
+        DaemonControlResp::Status(status) => {
+            let next = status.next_fabric_id_hex.unwrap_or_else(|| status.fabric_id_hex.clone());
+            if next != fabric {
+                eprintln!("This host stays in the fabric {next}, so there is no tunnel between it and the hosts of {fabric}.");
+            } else if status.fabric_id_hex != fabric {
+                eprintln!("This host is of the fabric {fabric} once fabricd starts again.");
+            }
+            Ok(())
+        }
+        DaemonControlResp::Error { message } => Err(message),
+        other => Err(format!("unexpected answer: {other:?}")),
+    }
+}
+
 pub fn print_cbor<T: minicbor::Encode<()>>(value: &T) -> Result<String, String> {
     minicbor::to_vec(value).map(|bytes| hex(&bytes)).map_err(|e| e.to_string())
 }
@@ -342,6 +378,7 @@ async fn policy_of(socket: &Path, host_id_hex: &str) -> Result<MachinePolicy, St
 
 /// Run `cmd` and return what it prints.
 pub async fn run_owner_cmd(socket: &Path, cmd: OwnerSubCmd) -> Result<String, String> {
+    let mut joins = None;
     let request = match cmd {
         OwnerSubCmd::NewKey { file } => return new_key(&file).map(|key| hex(&key.0)),
         OwnerSubCmd::Certify { host_id_hex, owner, proof, signer } => {
@@ -472,15 +509,19 @@ pub async fn run_owner_cmd(socket: &Path, cmd: OwnerSubCmd) -> Result<String, St
         OwnerSubCmd::Challenge { host_id_hex } => DaemonControlReq::IssueEnrolmentChallenge {
             host_id: parse_host(&host_id_hex)?,
         },
-        OwnerSubCmd::Prove { owner, challenge } => DaemonControlReq::ProveEnrolment {
-            owner: PrincipalId(owner),
-            challenge: array32("the challenge", &challenge)?,
-        },
+        OwnerSubCmd::Prove { owner, challenge } => {
+            let (challenge, fabric) = read_challenge(&challenge)?;
+            joins = fabric;
+            DaemonControlReq::ProveEnrolment { owner: PrincipalId(owner), challenge, fabric }
+        }
     };
     match send_daemon_request(socket, &request).await.map_err(|e| e.to_string())? {
         DaemonControlResp::Ack => Ok(String::new()),
-        DaemonControlResp::EnrolmentChallenge { challenge } => Ok(hex(&challenge)),
-        DaemonControlResp::EnrolmentProof(proof) => print_cbor(&proof),
+        DaemonControlResp::EnrolmentChallenge { challenge, fabric } => Ok(print_challenge(&challenge, fabric)),
+        DaemonControlResp::EnrolmentProof(proof) => {
+            say_when_fabric_joins(socket, joins).await?;
+            print_cbor(&proof)
+        }
         DaemonControlResp::MachineCertificate(certificate) => print_cbor(&certificate),
         DaemonControlResp::PrincipalKeyset(keyset) => match keyset.authority {
             PrincipalAuthority::User { device_keys } => {
@@ -512,5 +553,18 @@ mod tests {
         about(host, host).unwrap();
         let refused = about(host, stated).unwrap_err();
         assert!(refused.contains(&hex(&stated.0)), "{refused}");
+    }
+
+    #[test]
+    fn a_challenge_brings_the_fabric_along() {
+        let challenge = [7; 32];
+        for fabric in [None, Some(FabricId([1, 2, 3, 4, 5]))] {
+            let text = print_challenge(&challenge, fabric);
+            assert_eq!(read_challenge(&format!("{text}\n")).unwrap(), (challenge, fabric));
+        }
+        let text = print_challenge(&challenge, Some(FabricId([1; 5])));
+        for cut in [2, 10, 62, 66, 72] {
+            assert!(read_challenge(&text[..cut]).is_err(), "{cut}");
+        }
     }
 }

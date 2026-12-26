@@ -11,8 +11,8 @@ mod telemetry_cmd;
 use clap::{Parser, Subcommand, ValueEnum};
 use egress_cmd::{EgressSubCmd, ask_about_routes, run_egress_cmd};
 use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
-use owner_cmd::{OwnerSubCmd, run_owner_cmd, signed_ownership};
 use records_cmd::{RecordsSubCmd, run_records_cmd};
+use owner_cmd::{OwnerSubCmd, run_owner_cmd, say_when_fabric_joins, signed_ownership};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
 use telemetry_cmd::{TelemetrySubCmd, run_telemetry_cmd};
 use fabric_checkpoint::CheckpointDag;
@@ -189,6 +189,9 @@ enum SubCmd {
         /// What `fabric owner certify` printed for the owner.
         #[arg(long, requires = "owner")]
         certificate: Option<String>,
+        /// Fabric that this host joins, as `fabric daemon-status` shows it on the peer. An enrolment with an owner brings it along with the challenge.
+        #[arg(long, value_parser = FabricId::from_hex)]
+        fabric: Option<FabricId>,
     },
     /// Sign for the ownership of a machine that is enrolled.
     Owner {
@@ -1110,8 +1113,9 @@ async fn dispatch_daemon_or_probe(
                             .map(|a| format!(" ssh_proxy={a}"))
                             .unwrap_or_default();
                         Ok(format!(
-                            "node={} host_id={} os={}/{} clock={:?} persisted_gen={} fsync_epoch={} peers=[{}]{underlay_part}{ssh_part}",
+                            "node={} fabric={} host_id={} os={}/{} clock={:?} persisted_gen={} fsync_epoch={} peers=[{}]{underlay_part}{ssh_part}",
                             s.node_name,
+                            s.fabric_id_hex,
                             &s.host_id_hex[..16],
                             s.os,
                             s.arch,
@@ -1182,17 +1186,18 @@ async fn dispatch_daemon_or_probe(
         SubCmd::Owner { action } => run_owner_cmd(socket_path, action).await,
         SubCmd::Records { action } => run_records_cmd(socket_path, action, json).await,
         SubCmd::Telemetry { action } => run_telemetry_cmd(action, socket_path).await,
-        SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate } => {
+        SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate, fabric } => {
             let signed = proof
                 .zip(certificate)
                 .map(|(proof, certificate)| signed_ownership(&proof, &certificate))
                 .transpose()?;
-            let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: owner.map(PrincipalId), signed };
+            let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: owner.map(PrincipalId), signed, fabric };
             let resp = send_daemon_request(socket_path, &request)
                 .await
                 .map_err(|e| e.to_string())?;
             match resp {
                 DaemonControlResp::EnrolledPeers(peers) => {
+                    say_when_fabric_joins(socket_path, fabric).await?;
                     if json {
                         serde_json::to_string_pretty(&peers).map_err(|e| e.to_string())
                     } else {

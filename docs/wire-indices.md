@@ -252,7 +252,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 19 | `warm_slots_ready` | used |
 | 20 | `capabilities` | used |
 | 21 | `guests` | used |
-| 22 | `fabric_id` | reserved for ExaDev/fabric#271 |
+| 22 | `fabric_id` | used |
 | 23 | `tunnel` | reserved for ExaDev/fabric#271 |
 
 ## `GuestAgentReq`
