@@ -692,6 +692,12 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
                 let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
                 configure_workload_cgroup_memory_headroom();
             }
+            // A command with a mount namespace of its own takes the later mounts of the guest, such as binds, only from a shared one.
+            use rustix::mount::{MountPropagationFlags, mount_change};
+            let shared = MountPropagationFlags::SHARED | MountPropagationFlags::REC;
+            if let Err(e) = mount_change("/", shared) {
+                eprintln!("share later mounts: {e}");
+            }
             let controller = Arc::new(crate::remexec_ctl::Controller::from_env());
             let hooked = crate::intercept::register_programs().and_then(|hooked| {
                 if hooked {

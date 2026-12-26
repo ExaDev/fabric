@@ -5,6 +5,8 @@
 #[cfg(unix)]
 pub mod agent;
 #[cfg(unix)]
+pub mod binds;
+#[cfg(unix)]
 mod commands;
 #[cfg(unix)]
 pub mod devtrap;
