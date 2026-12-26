@@ -1206,7 +1206,10 @@ pub(crate) mod tests {
             PeerEnvironment::WarmVm { rootfs: RootfsSnapshot { digest: Digest32([1; 32]), epoch: 1 } };
         let spec = exec_spec(&command.request);
         let refused = command.run(a.identity().host_id, environment, &spec).await;
-        assert!(matches!(refused, Err(FabricError::Unsupported(_))), "{refused:?}");
+        assert!(
+            matches!(&refused, Err(FabricError::Unsupported(why)) if why.contains("is no peer")),
+            "{refused:?}"
+        );
     }
 
     /// A command that started without the last writes of its own guest would work with old files and still look right.
