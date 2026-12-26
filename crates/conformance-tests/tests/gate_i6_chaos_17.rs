@@ -12,7 +12,7 @@ use fabric_control::ControlQuorum;
 use fabric_control::stack_release::RolloutStatus;
 use fabric_control::zero_trust::{
     AttestationCollateralCache, ChipCollateralEntry, OFFLINE_QUOTE_AAD, OfflineQuotePayload,
-    PEERING_GRANT_AAD, PeeringGrantRegistry, ShredCoordinator, SplitRecoveryCoordinator,
+    PeeringGrantRegistry, ShredCoordinator, SplitRecoveryCoordinator,
 };
 use fabric_guest_init::{
     CvmSwapAntiRollbackTable, GuestInitError, GuestLifecycleMachine, RestoreEntropySource,
@@ -45,7 +45,7 @@ use remexec::{BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision,
 use conformance_tests::{detached_process_state, sample_memoize_key};
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::cose::{
-    CoseSign1Envelope, CoseSignEnvelope, PeeringGrant, ResourceUsage, TierPerfWeight, UsageReceipt,
+    CoseSign1Envelope, CoseSignEnvelope, PEERING_GRANT_AAD, PeeringGrant, ResourceUsage, TierPerfWeight, UsageReceipt,
 };
 use fabric_schema::exec::MemoizeEntry;
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId, PrincipalId};

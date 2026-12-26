@@ -430,6 +430,9 @@ pub struct HandleRecord {
     pub expires_at_ms: u64,
 }
 
+/// External AAD that both signatures of a `PeeringGrant` cover.
+pub const PEERING_GRANT_AAD: &[u8] = b"fabric/control/peering-grant/v1";
+
 /// Cross-tenant / bilateral peering grant (`peering_hop = 0` forbids transitive forwarding).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -451,6 +454,30 @@ pub struct PeeringGrant {
 }
 
 impl PeeringGrant {
+    /// The grant in `envelope`, once a signer of each of its two fabrics has been shown to have signed it and [`Self::validate`] accepts it at `now_ms`.
+    ///
+    /// The caller has established that each signer speaks for its fabric.
+    pub fn verify(
+        envelope: &CoseSignEnvelope,
+        issuer_signer: (HostId, VerifyingKey),
+        peer_signer: (HostId, VerifyingKey),
+        now_ms: u64,
+    ) -> Result<Self, SchemaError> {
+        let refused = |reason: &str| SchemaError::ObligationFailed { obligation: 7, reason: reason.into() };
+        if issuer_signer.0 == peer_signer.0 {
+            return Err(refused("one signer cannot speak for both sides of a PeeringGrant"));
+        }
+        let keys = BTreeMap::from([issuer_signer, peer_signer]);
+        envelope.verify_ed25519_all(&keys, &[issuer_signer.0, peer_signer.0], PEERING_GRANT_AAD)?;
+        let grant: Self = minicbor::decode(&envelope.payload)
+            .map_err(|e| SchemaError::CborDecode(e.to_string()))?;
+        if grant.issuer_fabric_id == grant.peer_fabric_id {
+            return Err(refused("a PeeringGrant names one fabric as both sides"));
+        }
+        grant.validate(now_ms)?;
+        Ok(grant)
+    }
+
     pub fn validate(&self, now_ms: u64) -> Result<(), SchemaError> {
         if self.peering_hop != 0 {
             return Err(SchemaError::ObligationFailed {
