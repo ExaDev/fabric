@@ -156,6 +156,9 @@ fn gate_m19_wire_roundtrips_and_node_bound_heuristic() {
 #[cfg(target_os = "macos")]
 #[test]
 fn gate_m19_live_metal_multi_buffer_compute() {
+    use devlease::metal_compute::{MetalComputeJob, run_metal_compute};
+    use fabric_traits::FabricError;
+
     let msl = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -176,29 +179,24 @@ kernel void affine(
             .map(|&c| f32::from_le_bytes(c))
             .collect()
     };
-    let (dev, outs) = match fabric_macos_ffi::metal_compute::run_metal_compute_multi(
-        msl,
-        "affine",
-        &[enc_f(&[1.0, 2.0, 3.0]), enc_f(&[2.0, 3.0, 4.0]), enc_f(&[10.0, 20.0, 30.0])],
-        &[12],
-        [3, 1, 1],
-        [3, 1, 1],
-    ) {
-        Ok(res) => res,
-        Err(err) if err.contains("no Metal device available") => {
-            let in_vm = std::process::Command::new("sysctl")
-                .args(["-n", "kern.hv_vmm_present"])
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .is_some_and(|s| s.trim() == "1");
-            if in_vm {
-                return;
-            }
-            panic!("Metal compute failed on bare-metal macOS host: {err}");
+    let job = MetalComputeJob {
+        msl_source: msl.into(),
+        fn_name: "affine".into(),
+        inputs: vec![enc_f(&[1.0, 2.0, 3.0]), enc_f(&[2.0, 3.0, 4.0]), enc_f(&[10.0, 20.0, 30.0])],
+        output_lens: vec![12],
+        grid_dim: [3, 1, 1],
+        threadgroup_dim: [3, 1, 1],
+    };
+    match run_metal_compute(&job) {
+        Ok(output) => {
+            assert!(!output.device_name.is_empty());
+            assert_eq!(dec_f(&output.outputs[0]), vec![12.0, 26.0, 42.0]);
+        }
+        // Only a virtual machine has no Metal device.
+        Err(FabricError::Unsupported(why)) => {
+            let in_vm = std::process::Command::new("sysctl").args(["-n", "kern.hv_vmm_present"]).output().unwrap();
+            assert_eq!(in_vm.stdout, b"1\n", "{why}");
         }
         Err(err) => panic!("Metal compute failed: {err}"),
-    };
-    assert!(!dev.is_empty());
-    assert_eq!(dec_f(&outs[0]), vec![12.0, 26.0, 42.0]);
+    }
 }

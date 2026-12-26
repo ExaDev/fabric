@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Isolated Tier B pure-Rust Linux kernel FFI helpers (NBD ioctls, seccomp_unotify, dynamic libcuda.so.1 loader, KVM ARM64 VMM, userfaultfd)"
+description = "Isolated Tier B pure-Rust Linux kernel FFI helpers (NBD ioctls, seccomp_unotify, KVM ARM64 VMM, userfaultfd)"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

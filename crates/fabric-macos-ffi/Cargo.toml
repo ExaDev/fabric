@@ -68,19 +68,6 @@ objc2-virtualization = { version = "0.3.2", default-features = false, features =
     "VZMemoryBalloonDeviceConfiguration",
     "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",
 ] }
-objc2-metal = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "MTLBuffer",
-    "MTLCommandBuffer",
-    "MTLCommandEncoder",
-    "MTLCommandQueue",
-    "MTLComputeCommandEncoder",
-    "MTLComputePipeline",
-    "MTLDevice",
-    "MTLLibrary",
-    "MTLResource",
-    "MTLTypes",
-] }
 rustix = { version = "1", features = ["fs", "pipe"] }
 libc = "0.2"
 

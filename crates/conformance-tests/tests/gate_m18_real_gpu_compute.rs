@@ -49,6 +49,8 @@ fn gate_m18_seccomp_filter_and_rpc_wire_roundtrip() {
 #[test]
 #[cfg(target_os = "macos")]
 fn gate_m18_live_apple_metal_compute_executes_shader() {
+    use devlease::gpu_rpc::GpuRpcSession;
+
     let msl = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -60,33 +62,34 @@ kernel void vec_add(
     out[gid] = a[gid] + b[gid];
 }
 "#;
-    let a = [1.5f32, 2.25, 3.0, 4.75];
-    let b = [10.0f32, 20.0, 30.0, 40.0];
-    let (dev, out) =
-        match fabric_macos_ffi::metal_compute::run_metal_compute_msl(msl, "vec_add", &a, &b) {
-            Ok(res) => res,
-            Err(err) if err.contains("no Metal device available") => {
-                let in_vm = std::process::Command::new("sysctl")
-                    .args(["-n", "kern.hv_vmm_present"])
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .is_some_and(|s| s.trim() == "1");
-                if in_vm {
-                    return;
-                }
-                panic!("Metal compute failed on bare-metal macOS host: {err}");
-            }
-            Err(err) => panic!("Metal compute failed: {err}"),
-        };
-    assert!(!dev.is_empty());
-    assert_eq!(out, vec![11.5, 22.25, 33.0, 44.75]);
+    let bits = |values: [f32; 4]| values.map(f32::to_bits).to_vec();
+    let answer = GpuRpcSession::new("mac", [1; 16], Default::default()).serve(GuestFleetReq::MetalCompute {
+        msl_source: msl.into(),
+        fn_name: "vec_add".into(),
+        input_a_bits: bits([1.5, 2.25, 3.0, 4.75]),
+        input_b_bits: bits([10.0, 20.0, 30.0, 40.0]),
+    });
+    match answer {
+        GuestFleetResp::MetalComputeResult { executed_on_node, device_name, output_bits } => {
+            assert_eq!(executed_on_node, "mac");
+            assert!(!device_name.is_empty());
+            assert_eq!(output_bits, bits([11.5, 22.25, 33.0, 44.75]));
+        }
+        // Only a virtual machine has no Metal device.
+        GuestFleetResp::Error { message } if message.contains("this Mac has no Metal GPU") => {
+            let in_vm = std::process::Command::new("sysctl").args(["-n", "kern.hv_vmm_present"]).output().unwrap();
+            assert_eq!(in_vm.stdout, b"1\n", "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn gate_m18_live_cuda_ptx_compute_when_gpu_present() {
-    use fabric_linux_ffi::cuda_host::{HostCudaArg, HostCudaOp, HostCudaReply, execute_host_cuda_op};
+    use devlease::cuda::CudaSession;
+    use fabric_schema::guest_rpc::CudaRpcReply;
+
     if !std::path::Path::new("/dev/nvidia0").exists() {
         return;
     }
@@ -127,45 +130,38 @@ DONE:
     ret;
 }
 "#;
-    let a: [f32; 4] = [1.5, 2.25, 3.0, 4.75];
-    let b: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
-    let bytes_a: Vec<u8> = a.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    let bytes_b: Vec<u8> = b.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let cuda = CudaSession::open().unwrap();
+    let run = |op| cuda.execute(op).unwrap();
+    let alloc = || match run(CudaRpcOp::MemAlloc { size: 16 }) {
+        CudaRpcReply::MemAllocated(dev_ptr) => dev_ptr,
+        other => panic!("{other:?}"),
+    };
+    let handle = |op| match run(op) {
+        CudaRpcReply::Handle(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let bytes = |values: [f32; 4]| values.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
 
-    let HostCudaReply::MemAllocated(pa) = execute_host_cuda_op(HostCudaOp::MemAlloc { size: 16 }).unwrap() else { panic!("alloc a"); };
-    let HostCudaReply::MemAllocated(pb) = execute_host_cuda_op(HostCudaOp::MemAlloc { size: 16 }).unwrap() else { panic!("alloc b"); };
-    let HostCudaReply::MemAllocated(po) = execute_host_cuda_op(HostCudaOp::MemAlloc { size: 16 }).unwrap() else { panic!("alloc out"); };
-    assert_eq!(execute_host_cuda_op(HostCudaOp::MemcpyHtoD { dev_ptr: pa, data: bytes_a }).unwrap(), HostCudaReply::Ok);
-    assert_eq!(execute_host_cuda_op(HostCudaOp::MemcpyHtoD { dev_ptr: pb, data: bytes_b }).unwrap(), HostCudaReply::Ok);
-    let HostCudaReply::Handle(mod_id) = execute_host_cuda_op(HostCudaOp::ModuleLoadData { ptx: ptx.as_bytes().to_vec() }).unwrap() else { panic!("load ptx"); };
-    let HostCudaReply::Handle(fn_id) = execute_host_cuda_op(HostCudaOp::ModuleGetFunction { module_id: mod_id, name: "vec_add".into() }).unwrap() else { panic!("get fn"); };
-    assert_eq!(
-        execute_host_cuda_op(HostCudaOp::LaunchKernel {
-            func_id: fn_id,
-            grid_dim: [1, 1, 1],
-            block_dim: [4, 1, 1],
-            shared_mem_bytes: 0,
-            args: vec![
-                HostCudaArg::DevicePtr(pa),
-                HostCudaArg::DevicePtr(pb),
-                HostCudaArg::DevicePtr(po),
-                HostCudaArg::U32(4),
-            ],
-        })
-        .unwrap(),
-        HostCudaReply::Ok
-    );
-    assert_eq!(execute_host_cuda_op(HostCudaOp::CtxSync).unwrap(), HostCudaReply::Ok);
-    let HostCudaReply::Data(out_bytes) = execute_host_cuda_op(HostCudaOp::MemcpyDtoH { dev_ptr: po, size: 16 }).unwrap() else { panic!("dtoh"); };
-    let out: Vec<f32> = out_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_ne_bytes(c))
-        .collect();
-    assert_eq!(out, vec![11.5, 22.25, 33.0, 44.75]);
-    let _ = execute_host_cuda_op(HostCudaOp::ModuleUnload { module_id: mod_id });
-    let _ = execute_host_cuda_op(HostCudaOp::MemFree { dev_ptr: pa });
-    let _ = execute_host_cuda_op(HostCudaOp::MemFree { dev_ptr: pb });
-    let _ = execute_host_cuda_op(HostCudaOp::MemFree { dev_ptr: po });
+    let (a, b, out) = (alloc(), alloc(), alloc());
+    for (dev_ptr, values) in [(a, [1.5, 2.25, 3.0, 4.75]), (b, [10.0, 20.0, 30.0, 40.0])] {
+        assert_eq!(run(CudaRpcOp::MemcpyHtoD { dev_ptr, data: bytes(values) }), CudaRpcReply::Ok);
+    }
+    let module_id = handle(CudaRpcOp::ModuleLoadData { ptx: ptx.as_bytes().to_vec() });
+    let func_id = handle(CudaRpcOp::ModuleGetFunction { module_id, name: "vec_add".into() });
+    let launched = run(CudaRpcOp::LaunchKernel {
+        func_id,
+        grid_dim: [1, 1, 1],
+        block_dim: [4, 1, 1],
+        shared_mem_bytes: 0,
+        args: vec![
+            CudaKernelArg::DevicePtr(a),
+            CudaKernelArg::DevicePtr(b),
+            CudaKernelArg::DevicePtr(out),
+            CudaKernelArg::U32(4),
+        ],
+    });
+    assert_eq!(launched, CudaRpcReply::Ok);
+    assert_eq!(run(CudaRpcOp::CtxSync), CudaRpcReply::Ok);
+    let sums = run(CudaRpcOp::MemcpyDtoH { dev_ptr: out, size: 16 });
+    assert_eq!(sums, CudaRpcReply::Data(bytes([11.5, 22.25, 33.0, 44.75])));
 }

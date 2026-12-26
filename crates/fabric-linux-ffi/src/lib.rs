@@ -1,6 +1,5 @@
-//! Isolated Tier B Linux kernel FFI crate (`nbd`, `seccomp_unotify`, dynamic CUDA driver, KVM ARM64 VMM, `userfaultfd`, and process state).
+//! Isolated Tier B Linux kernel FFI crate (`nbd`, `seccomp_unotify`, KVM ARM64 VMM, `userfaultfd`, and process state).
 
-pub mod cuda_host;
 pub mod descriptors;
 pub mod kvm_uffd;
 pub mod kvm_vmm;

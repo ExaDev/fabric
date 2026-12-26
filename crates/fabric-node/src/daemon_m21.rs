@@ -48,6 +48,7 @@ use crate::daemon_m20::{
 };
 use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
 use crate::daemon_swap::SwapHandover;
+use crate::gpu_rpc::GpuLease;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
@@ -141,6 +142,9 @@ pub(crate) struct CoreVmmMigCutoverReq {
     pub workspace_manifest: Option<WorkspaceBundleManifest>,
     #[n(5)]
     pub checkpoint_digest: Digest32,
+    /// The GPU session that the VM takes along.
+    #[n(6)]
+    pub gpu: Option<GpuLease>,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -1055,6 +1059,7 @@ impl FabricDaemon {
     pub(crate) async fn finalize_restored_core_vmm(
         &self,
         st: CoreVmmMigStaging,
+        gpu: Option<GpuLease>,
         resume: bool,
     ) -> FabricResult<(DaemonVmInfo, u64)> {
         let t0 = Instant::now();
@@ -1155,6 +1160,8 @@ impl FabricDaemon {
                 },
             );
         }
+        // Before the guest can reach this host, so that its first call finds its session.
+        self.gpu_sessions.take_over(&st.dst_vm_id_hex, gpu);
         #[cfg(unix)]
         if let Some(listener) = st.fleet_listener {
             self.spawn_guest_fleet_proxy(
@@ -1436,7 +1443,7 @@ impl FabricDaemon {
 
         write_atomic_local(&st.snap_dir.join("core-vmm-state.cbor"), &req.state_cbor)?;
         let vm_name = st.vm_name.clone();
-        let (mut info, restore_ms) = self.finalize_restored_core_vmm(st, true).await?;
+        let (mut info, restore_ms) = self.finalize_restored_core_vmm(st, req.gpu, true).await?;
         if let Some(rec) = persist_rec {
             let _ = self.upsert_persistent_vm_record(rec);
         }
@@ -1731,6 +1738,7 @@ impl FabricDaemon {
                 state_cbor,
                 workspace_manifest: manifest.clone(),
                 checkpoint_digest,
+                gpu: self.gpu_sessions.lease_of(src_vm_id_hex),
             };
             let cut_env = self
                 .call_peer_entry(

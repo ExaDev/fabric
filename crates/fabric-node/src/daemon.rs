@@ -39,6 +39,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::durable_disk::DurableDiskStore;
 use crate::enrolment::SignedOwnership;
 use crate::failover::ClusterVmLease;
+use crate::gpu_rpc::GpuSessions;
 use crate::gpu_session::{GpuCommand, GpuDevices};
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
 use crate::vm_slots::{SlotContent, SlotKind, VmSlots};
@@ -1076,12 +1077,7 @@ pub(crate) enum PeerFrameOp {
     UdpExchangeRemote = 39,
     #[n(40)]
     UnixConnectRemote = 40,
-    #[n(41)]
-    GpuCudaRpc = 41,
-    #[n(42)]
-    GpuMetalCompute = 42,
-    #[n(43)]
-    GpuMetalComputeMulti = 43,
+    // 41 to 43 were GPU calls that belonged to no session. They are not to be used again.
     #[n(44)]
     LiveMigBegin = 44,
     #[n(45)]
@@ -1165,6 +1161,9 @@ pub(crate) enum PeerFrameOp {
     /// A usage receipt for the consumer to counter-sign, which it answers with both signatures.
     #[n(80)]
     UsageReceiptCounterSign = 80,
+    /// A call of a guest to the GPU of the receiver, or the renewal or the end of the session that such calls belong to, a `GpuSessionReq`.
+    #[n(81)]
+    GpuSession = 81,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1923,6 +1922,7 @@ pub struct FabricDaemon {
     pub(crate) req_seq: Arc<AtomicU64>,
     pub(crate) host_sandbox: Arc<HostSandbox>,
     pub(crate) gpu_devices: Arc<GpuDevices>,
+    pub(crate) gpu_sessions: Arc<GpuSessions>,
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
@@ -2139,6 +2139,7 @@ impl FabricDaemon {
             req_seq: Arc::new(AtomicU64::new(1)),
             host_sandbox: Arc::default(),
             gpu_devices: Arc::default(),
+            gpu_sessions: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(StopSignal::default()),
@@ -2282,6 +2283,7 @@ impl FabricDaemon {
         });
 
         daemon.spawn_swap_maintenance();
+        daemon.spawn_gpu_session_renewal();
 
         let failover_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -3147,9 +3149,6 @@ impl FabricDaemon {
                 | PeerFrameOp::ExecBinaryRemote
                 | PeerFrameOp::ExecBinaryProcessRemote
                 | PeerFrameOp::GpuDispatchRemote
-                | PeerFrameOp::GpuCudaRpc
-                | PeerFrameOp::GpuMetalCompute
-                | PeerFrameOp::GpuMetalComputeMulti
         ) {
             self.refuse_overdue_consumer(env.sender_host_id)?;
         }
@@ -3468,6 +3467,7 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode hydrate count: {e}")))?;
                 Ok((PeerFrameOp::WorkspaceHydrateRemote, bytes))
             }
+            PeerFrameOp::GpuSession => self.handle_gpu_session(env.sender_host_id, &env.payload).await,
             other => {
                 if let Some(res) = self
                     .handle_m16_peer_op(env.sender_host_id, other, &env.payload)
@@ -3480,8 +3480,6 @@ impl FabricDaemon {
                     .handle_swap_peer_op(env.sender_host_id, other, &env.payload)
                     .await
                 {
-                    res
-                } else if let Some(res) = self.handle_m18_peer_op(other, &env.payload).await {
                     res
                 } else if let Some(res) = self
                     .handle_m20_peer_op(env.sender_host_id, other, &env.payload)
@@ -7131,7 +7129,9 @@ impl FabricDaemon {
             other @ (GuestFleetReq::CudaRpc { .. }
             | GuestFleetReq::MetalCompute { .. }
             | GuestFleetReq::MetalComputeMulti { .. }) => {
-                let _ = self.handle_m18_guest_req(other, &mut stream).await?;
+                if let Ok(b) = send_resp(self.call_gpu(vm_id_hex, other).await) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
             }
             GuestFleetReq::RootfsImage { epoch } => {
                 self.serve_rootfs_image(vm_id_hex, epoch, &mut stream).await?;
@@ -7706,6 +7706,8 @@ impl FabricDaemon {
     }
 
     pub(crate) async fn stop_local_vm_after_migration(&self, vm_id_hex: &str) -> FabricResult<()> {
+        // The GPU session has gone with the VM.
+        self.gpu_sessions.let_go(vm_id_hex);
         self.stop_local_vm_internal_mode(vm_id_hex, false, false).await
     }
 
@@ -7798,6 +7800,7 @@ impl FabricDaemon {
             self.slots.release(vm.vm_id).await
         };
         let swap = self.release_swap(vm_id_hex).await;
+        let gpu = self.end_gpu_session(vm_id_hex).await;
         if let Some(ref eph) = vm.ephemeral_rootfs {
             let _ = fs::remove_file(eph);
         }
@@ -7806,7 +7809,7 @@ impl FabricDaemon {
                 let _ = self.sync_durable_disk_once(vm_name).await;
             }
         }
-        res.and(swap)
+        res.and(swap).and(gpu)
     }
 
     /// Gracefully shut down all local microVMs so persistent ext4 rootfs disks flush cleanly
