@@ -563,7 +563,7 @@ fn gate_i4_roaming_untether_tether_vip_deprecation_and_offline_sync() {
 
     // Unwrapped DEK under new fleet KEK recovers exact original session DEK!
     let updated = mgr.get_session(sess_id).unwrap();
-    assert_eq!(*updated.dek_envelope.unwrap_with_kek(&fleet_kek), session_dek);
+    assert_eq!(*updated.dek_envelope.open(&fleet_kek, sess_id).unwrap(), session_dek);
     assert_eq!(
         updated.local_overlay.get("shared.txt.offline-conflict"),
         Some(&b"fleet-shared".to_vec())

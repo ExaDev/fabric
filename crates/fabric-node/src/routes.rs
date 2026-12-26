@@ -201,7 +201,7 @@ struct ShareRequest {
 /// Bytes encrypted to a public key of X25519MLKEM768.
 #[derive(Debug, Encode, Decode)]
 #[cbor(map)]
-struct EncryptedMessage {
+pub(crate) struct EncryptedMessage {
     #[cbor(n(0), with = "minicbor::bytes")]
     key_share: Vec<u8>,
     #[cbor(n(1), with = "minicbor::bytes")]
@@ -210,13 +210,13 @@ struct EncryptedMessage {
 
 /// The two hosts of a message, which it is bound to.
 #[derive(Clone, Copy)]
-struct Between {
-    from: HostId,
-    to: HostId,
+pub(crate) struct Between {
+    pub(crate) from: HostId,
+    pub(crate) to: HostId,
 }
 
 impl EncryptedMessage {
-    fn new(public_key: &[u8], between: Between, message: &[u8]) -> FabricResult<Self> {
+    pub(crate) fn new(public_key: &[u8], between: Between, message: &[u8]) -> FabricResult<Self> {
         let exchange = X25519MLKEM768.start_and_complete(public_key).map_err(key_exchange)?;
         let key = message_key(exchange.secret.secret_bytes(), public_key, &exchange.pub_key, between);
         let ciphertext = cipher(&key)
@@ -225,7 +225,7 @@ impl EncryptedMessage {
         Ok(Self { key_share: exchange.pub_key, ciphertext })
     }
 
-    fn open(
+    pub(crate) fn open(
         &self,
         exchange: Box<dyn ActiveKeyExchange>,
         between: Between,
@@ -240,7 +240,7 @@ impl EncryptedMessage {
     }
 }
 
-fn key_exchange(e: rustls::Error) -> FabricError {
+pub(crate) fn key_exchange(e: rustls::Error) -> FabricError {
     FabricError::Denied(format!("key exchange: {e}"))
 }
 
@@ -272,7 +272,7 @@ pub(crate) struct RouteStore {
     /// The key that each peer was last given to encrypt a change with.
     offered: Mutex<BTreeMap<HostId, Box<dyn ActiveKeyExchange>>>,
     /// Held while this host makes a change, since a peer has one offered key for it.
-    changing: AsyncMutex<()>,
+    pub(crate) changing: AsyncMutex<()>,
 }
 
 impl fmt::Debug for RouteStore {
@@ -440,14 +440,19 @@ impl FabricDaemon {
     }
 
     async fn change_route_of(&self, peer: &PeerEntry, change: &VaultChange) -> FabricResult<()> {
-        let key = self.call_peer_entry(peer, PeerFrameOp::VaultKey, Vec::new()).await?.payload;
+        let key = self.ask_for_key(peer).await?;
         let between = Between { from: self.identity.host_id, to: peer.meta.host_id };
         let message = EncryptedMessage::new(&key, between, &Zeroizing::new(encode(change)?))?;
         self.call_peer_entry(peer, PeerFrameOp::VaultStore, encode(&message)?).await?;
         Ok(())
     }
 
-    /// Answer `VaultKey` of the peer `from` with a public key for its next `VaultStore`.
+    /// A public key of `peer` for the next message that this host encrypts for it. The caller holds `changing` until that is sent, since a peer has one offered key for each host.
+    pub(crate) async fn ask_for_key(&self, peer: &PeerEntry) -> FabricResult<Vec<u8>> {
+        Ok(self.call_peer_entry(peer, PeerFrameOp::VaultKey, Vec::new()).await?.payload)
+    }
+
+    /// Answer `VaultKey` of the peer `from` with a public key for its next encrypted message.
     pub(crate) fn offer_vault_key(&self, from: HostId) -> FabricResult<Vec<u8>> {
         let exchange = X25519MLKEM768.start().map_err(key_exchange)?;
         let public_key = exchange.pub_key().to_vec();
@@ -461,16 +466,20 @@ impl FabricDaemon {
 
     /// Make the change that `VaultStore` of the peer `from` asks for. A frame that is sent again is refused, because its key was used.
     pub(crate) async fn take_vault_change(&self, from: HostId, payload: &[u8]) -> FabricResult<()> {
+        let change = self.open_offered(from, &decode(payload)?)?;
+        self.apply_route_change(&decode(&change)?).await
+    }
+
+    /// Decrypt what the peer `from` encrypted with the key that it was last offered, which this uses up.
+    pub(crate) fn open_offered(&self, from: HostId, message: &EncryptedMessage) -> FabricResult<Zeroizing<Vec<u8>>> {
         let exchange = self
             .routes
             .offered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&from)
-            .ok_or_else(|| FabricError::Denied("no key was offered for this change".into()))?;
-        let between = Between { from, to: self.identity.host_id };
-        let change = decode::<EncryptedMessage>(payload)?.open(exchange, between)?;
-        self.apply_route_change(&decode(&change)?).await
+            .ok_or_else(|| FabricError::Denied("no key was offered for this message".into()))?;
+        message.open(exchange, Between { from, to: self.identity.host_id })
     }
 
     async fn apply_route_change(&self, change: &VaultChange) -> FabricResult<()> {

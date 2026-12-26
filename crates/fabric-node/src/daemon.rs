@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as AsyncMutex;
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -52,6 +53,7 @@ use crate::daemon_m19::PoolOutcome;
 use crate::published::SharedPorts;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::routes::{Route, RouteKey, RouteSecret, RouteStore};
+use crate::session_vault::SessionVault;
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::host_scheduler::{GuestOffer, GuestRoom, HostScheduler};
@@ -1328,6 +1330,9 @@ pub(crate) enum PeerFrameOp {
     /// A call of a guest to the GPU of the receiver, or the renewal or the end of the session that such calls belong to, a `GpuSessionReq`.
     #[n(81)]
     GpuSession = 81,
+    /// Keep, give back or drop a share of the key of a session of the sender, a [`crate::session_vault::ShareCall`]. Answered in kind.
+    #[n(85)]
+    SessionShare = 85,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2115,6 +2120,8 @@ pub struct FabricDaemon {
     /// The connections that clients have to the microVMs of this host.
     pub(crate) ingress: IngressGate,
     roaming: Arc<RoamingSessionManager>,
+    /// Where the key encryption key of each session of a fleet is. Held while one of them joins or leaves.
+    pub(crate) session_vaults: Arc<AsyncMutex<BTreeMap<[u8; 16], SessionVault>>>,
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
     pub(crate) host_sandbox: Arc<HostSandbox>,
@@ -2355,6 +2362,7 @@ impl FabricDaemon {
             witness_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ingress: IngressGate::default(),
             roaming,
+            session_vaults: Arc::default(),
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
             host_sandbox: Arc::default(),
@@ -3407,6 +3415,9 @@ impl FabricDaemon {
             PeerFrameOp::VaultShare => {
                 Ok((PeerFrameOp::VaultShare, self.give_share(env.sender_host_id, &env.payload)?))
             }
+            PeerFrameOp::SessionShare => {
+                Ok((PeerFrameOp::SessionShare, self.serve_session_share(env.sender_host_id, &env.payload)?))
+            }
             PeerFrameOp::ListenerSync => {
                 Ok((PeerFrameOp::ListenerSync, self.sync_listeners(env.sender_host_id, &env.payload).await?))
             }
@@ -4135,6 +4146,7 @@ impl FabricDaemon {
                 offline_retention_ttl_ms,
             } => match self
                 .daemon_roaming_untether(&session_id, hydration_dir.as_deref(), offline_retention_ttl_ms)
+                .await
             {
                 Ok((hydrated_cas_root, stripped_secrets)) => DaemonControlResp::Untethered {
                     session_id,
@@ -4150,12 +4162,15 @@ impl FabricDaemon {
                 target_fabric_id_hex,
                 hydration_dir,
                 explicit_approval,
-            } => match self.daemon_roaming_tether(
-                &session_id,
-                &target_fabric_id_hex,
-                hydration_dir.as_deref(),
-                explicit_approval,
-            ) {
+            } => match self
+                .daemon_roaming_tether(
+                    &session_id,
+                    &target_fabric_id_hex,
+                    hydration_dir.as_deref(),
+                    explicit_approval,
+                )
+                .await
+            {
                 Ok(resp) => resp,
                 Err(e) => DaemonControlResp::Error {
                     message: e.to_string(),
@@ -7931,18 +7946,12 @@ impl FabricDaemon {
         out
     }
 
-    fn derive_standalone_kek(&self) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"fabric/roaming/daemon-standalone-kek");
-        h.update(&self.identity.hw_pubkey);
-        *h.finalize().as_bytes()
-    }
-
-    fn derive_fleet_kek(fabric_id: FabricId) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"fabric/roaming/daemon-fleet-kek");
-        h.update(&fabric_id.0);
-        *h.finalize().as_bytes()
+    /// The key that this host encrypts the keys of its own sessions with. It follows from the secret half of the identity of the host, so no other host can make it.
+    pub(crate) fn derive_standalone_kek(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key(
+            "fabric/roaming/daemon-standalone-kek",
+            &*Zeroizing::new(self.identity.signing_key().to_bytes()),
+        ))
     }
 
     fn persist_roaming_state(
@@ -7972,7 +7981,7 @@ impl FabricDaemon {
             .map_err(|e| FabricError::Transport(format!("write roaming meta: {e}")))
     }
 
-    fn daemon_roaming_untether(
+    async fn daemon_roaming_untether(
         &self,
         session_id: &str,
         hydration_dir: Option<&str>,
@@ -7981,10 +7990,9 @@ impl FabricDaemon {
         let id = Self::parse_roaming_session_id(session_id);
         let standalone_kek = self.derive_standalone_kek();
         if self.roaming.get_session(id).is_err() {
-            let mut dek = [0u8; 32];
-            dek.copy_from_slice(
-                blake3::hash(&[session_id.as_bytes(), b":dek"].concat()).as_bytes(),
-            );
+            let mut dek = Zeroizing::new([0u8; 32]);
+            getrandom::fill(dek.as_mut())
+                .map_err(|e| FabricError::InvalidState(format!("no randomness for a session key: {e}")))?;
             let mut init_files = BTreeMap::new();
             if let Some(hdir) = hydration_dir {
                 let p = Path::new(hdir);
@@ -8024,15 +8032,27 @@ impl FabricDaemon {
             self.roaming.set_offline_retention_ttl(id, ttl)?;
         }
         let now = BootTime::now();
+        let mut vaults = self.session_vaults.lock().await;
+        // Before the session leaves, because it may not reach the holders any more after that.
+        let fleet_kek = match vaults.get(&id) {
+            Some(vault) => Some(self.open_session_vault(id, vault).await?),
+            None => None,
+        };
         let receipt = match hydration_dir {
             Some(dir) => self.roaming.untether_to_disk(id, Path::new(dir), now)?,
             None => self.roaming.untether(id, now)?,
         };
+        if let Some(fleet_kek) = fleet_kek {
+            self.roaming.take_key_home(id, fleet_kek.as_bytes(), &standalone_kek)?;
+            if let Some(vault) = vaults.remove(&id) {
+                self.drop_session_vault(id, &vault).await;
+            }
+        }
         self.persist_roaming_state(session_id, id, receipt.phase, hydration_dir)?;
         Ok((receipt.hydrated_cas_root, receipt.stripped_vault_secret_refs))
     }
 
-    fn daemon_roaming_tether(
+    async fn daemon_roaming_tether(
         &self,
         session_id: &str,
         target_fabric_id_hex: &str,
@@ -8042,7 +8062,6 @@ impl FabricDaemon {
         let id = Self::parse_roaming_session_id(session_id);
         let target_fabric = FabricId::from_hex(target_fabric_id_hex)?;
         let standalone_kek = self.derive_standalone_kek();
-        let fleet_kek = Self::derive_fleet_kek(target_fabric);
         let sk = self.identity.signing_key();
         let invite = CoseSign1Envelope::sign_ed25519(
             &sk,
@@ -8052,7 +8071,15 @@ impl FabricDaemon {
             FLEET_INVITE_AAD,
         )?;
         let now = BootTime::now();
-        let receipt = match hydration_dir {
+        let mut vaults = self.session_vaults.lock().await;
+        // A session that changes from one fleet to another.
+        if let Some(vault) = vaults.get(&id) {
+            let fleet_kek = self.open_session_vault(id, vault).await?;
+            self.roaming.take_key_home(id, fleet_kek.as_bytes(), &standalone_kek)?;
+            vaults.remove(&id);
+        }
+        let (fleet_kek, vault) = self.create_session_vault(id).await?;
+        let tethered = match hydration_dir {
             Some(dir) => self.roaming.tether_from_disk(
                 id,
                 Path::new(dir),
@@ -8061,9 +8088,9 @@ impl FabricDaemon {
                 &invite,
                 &sk.verifying_key(),
                 &standalone_kek,
-                &fleet_kek,
+                fleet_kek.as_bytes(),
                 now,
-            )?,
+            ),
             None => self.roaming.tether(
                 id,
                 target_fabric,
@@ -8071,10 +8098,18 @@ impl FabricDaemon {
                 &invite,
                 &sk.verifying_key(),
                 &standalone_kek,
-                &fleet_kek,
+                fleet_kek.as_bytes(),
                 now,
-            )?,
+            ),
         };
+        let receipt = match tethered {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                self.drop_session_vault(id, &vault).await;
+                return Err(e);
+            }
+        };
+        vaults.insert(id, vault);
         self.persist_roaming_state(session_id, id, receipt.phase, hydration_dir)?;
         let fleet_wg_vip = std::net::Ipv6Addr::from(receipt.secondary_binding.fleet_wg_vip).to_string();
         Ok(DaemonControlResp::Tethered {
