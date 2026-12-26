@@ -189,6 +189,35 @@ pub enum GuestAgentReq {
         #[n(0)]
         secrets: Vec<SecretFile>,
     },
+    /// Mount a file or directory of the host in the guest. Answered with `Ack` once it is there. An agent that does not know this refuses it.
+    #[n(18)]
+    AttachBind {
+        #[n(0)]
+        bind: GuestBind,
+    },
+}
+
+/// Tag of the virtio-fs device of a VM whose root has an entry for each file or directory that the host bound to it since it booted.
+pub const BINDS_TAG: &str = "binds";
+
+/// Where a guest finds what its host binds to it, and where it mounts that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestBind {
+    /// Tag of the virtio-fs device that has the source.
+    #[n(0)]
+    pub tag: String,
+    /// Path of the source in that file system, or empty for its root.
+    #[n(1)]
+    pub entry: String,
+    /// Where to mount it: an absolute path, as a process with `root` as its root directory sees it.
+    #[n(2)]
+    pub target: String,
+    /// Absolute path of a root file system in the guest, or `None` for the one of the guest itself.
+    #[n(3)]
+    pub root: Option<String>,
+    #[n(4)]
+    pub read_only: bool,
 }
 
 /// A secret for the programs of a guest. Its `Debug` form does not have the value.

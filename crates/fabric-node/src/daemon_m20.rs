@@ -1016,6 +1016,7 @@ impl FabricDaemon {
                 workspace_dir: Some(st.workspace_dir.clone()),
                 ephemeral_rootfs: None,
                 interactive: true,
+                binds: crate::daemon::VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
             },
@@ -1820,6 +1821,7 @@ impl FabricDaemon {
                 ));
             }
         };
+        self.check_can_leave_this_host(&src_vm_id_hex).await?;
         if is_core_vmm {
             return self
                 .vm_shadow_enable_core_vmm(
