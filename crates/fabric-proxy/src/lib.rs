@@ -4,14 +4,17 @@
 //! - Single-flight `< 10 ms` `HRW(wg_vip, epoch)` dormant wake
 //! - 1-RTT keyed BLAKE3 `STREAM_RESUME` proxy recovery buffer
 //! - `HRW(trigger_id, fire_slot)` scheduled trigger claiming (`PENDING -> CLAIMED -> COMPLETED`)
+//! - Egress gateway that adds the credentials of microVMs ([`egress`])
 //! - `CoDel` AQM sojourn evaluator & diagnostic packet `tap` observer
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv6Addr;
 use std::sync::Mutex;
 
+pub mod egress;
 pub mod live_server;
 pub mod session_attach;
+mod tls;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::guest_rpc::compute_stream_resume_mac;
