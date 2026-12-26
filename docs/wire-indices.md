@@ -77,7 +77,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 57 | `VmDetachBind` | used |
 | 58 | `GrantRead` | used |
 | 59 | `ReadRecords` | used |
-| 60 | `AdoptAgent` | reserved for ExaDev/fabric#308 |
+| 60 | `AdoptAgent` | used |
 | 61 | `ExportTelemetry` | reserved for ExaDev/fabric#309 |
 | 62 | `TelemetryExport` | reserved for ExaDev/fabric#309 |
 | 63 | `ReportUplinkQuota` | reserved for ExaDev/fabric#309 |

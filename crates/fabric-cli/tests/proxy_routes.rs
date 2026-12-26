@@ -74,6 +74,28 @@ async fn an_egress_route_is_added_shown_and_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_egress_route_takes_the_credential_of_an_adopted_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_daemon, host) = start(dir.path()).await;
+    let put = [
+        "egress", "put", "forge", "--server", "forge.example", "--vm", "builder", "--gateway", &host, "--agent",
+        "work-git",
+    ];
+    let refused = fabric(dir.path(), &put, "").await;
+    assert!(!refused.status.success(), "an agent that the host did not adopt");
+    let relative = fabric(dir.path(), &["egress", "adopt-agent", "work-git", "agent.sock"], "").await;
+    assert!(!relative.status.success(), "a path that depends on where the daemon runs");
+
+    for args in [&["egress", "adopt-agent", "work-git", "/run/agent.sock"][..], &put] {
+        let done = fabric(dir.path(), args, "").await;
+        assert!(done.status.success(), "{done:?}");
+    }
+    assert_eq!(shown(dir.path(), "egress").await, "forge https://forge.example vms=builder agent=work-git");
+    let forgotten = fabric(dir.path(), &["egress", "forget-agent", "work-git"], "").await;
+    assert!(forgotten.status.success(), "{forgotten:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ingress_route_is_added_with_the_files_that_an_authority_gives() {
     let dir = tempfile::tempdir().unwrap();
     let (_daemon, host) = start(dir.path()).await;

@@ -64,6 +64,8 @@ pub const GPU_SESSION: &str = "gpu_session";
 pub const SESSION_VAULTS: &str = "session_vaults";
 /// `GrantRead` and `ReadRecords`.
 pub const READ_RECORDS: &str = "read_records";
+/// `AdoptAgent`, and `agent` in an egress route.
+pub const AUTH_AGENT: &str = "auth_agent";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -142,6 +144,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (GPU_SESSION, &[], &[PeerFrameOp::GpuSession]),
     (SESSION_VAULTS, &[], &[PeerFrameOp::SessionShare]),
     (READ_RECORDS, &[(58, None), (59, None)], &[PeerFrameOp::ReadRecords]),
+    (AUTH_AGENT, &[(60, None)], &[]),
 ];
 
 /// Every name, as a daemon reports them.
