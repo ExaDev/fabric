@@ -26,6 +26,8 @@ pub const JOIN_PID_NAMESPACE: &str = "join_pid_namespace";
 pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
 /// `owner` on `EnrollPeer`.
 pub const ENROLL_OWNER: &str = "enroll_owner";
+/// `signed` on `EnrollPeer`, and the requests that lead to it. An owner without it is refused.
+pub const SIGNED_OWNERSHIP: &str = "signed_ownership";
 /// Process state and an id on commands that a peer runs in a warm microVM.
 pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 /// Standard input on such a command.
@@ -39,7 +41,7 @@ pub const STACK_MEMBER: &str = "stack_member";
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 11] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 12] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -67,6 +69,11 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 11] = [
     ),
     (PLAN_BORROW_DRAIN, &[(37, None)], &[]),
     (ENROLL_OWNER, &[(30, Some(1))], &[]),
+    (
+        SIGNED_OWNERSHIP,
+        &[(30, Some(2)), (45, None), (46, None), (47, None)],
+        &[],
+    ),
     (
         OFFLOAD_PROCESS_STATE,
         &[],
@@ -185,6 +192,7 @@ mod tests {
         let enroll = DaemonControlReq::EnrollPeer {
             host_id_hex: String::new(),
             owner: Some(fabric_schema::identity::PrincipalId(String::new())),
+            signed: Some(crate::enrolment::tests::signed_ownership()),
         };
         let pool = DaemonControlReq::PoolExec {
             nodes: Vec::new(),

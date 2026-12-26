@@ -30,6 +30,8 @@ fabric-macos-ffi = { path = "../fabric-macos-ffi" }
 async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
 minicbor.workspace = true
 serde.workspace = true
 serde_json.workspace = true

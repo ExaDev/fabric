@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use fabric_checkpoint::LocalCasStore;
+use fabric_control::ControlQuorum;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_ledger::FabricLedger;
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
@@ -33,6 +34,7 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::durable_disk::DurableDiskStore;
+use crate::enrolment::SignedOwnership;
 use crate::failover::ClusterVmLease;
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
@@ -521,15 +523,17 @@ pub enum DaemonControlReq {
         #[n(1)]
         offset_bytes: u64,
     },
-    /// Enroll a peer host Ed25519 public key (64 hex chars) into `<state_dir>/authorized_peers`, and bind its owner to it if `owner` names one.
+    /// Enroll a peer host Ed25519 public key (64 hex chars) into `<state_dir>/authorized_peers`, and record its owner if `owner` names one.
     ///
-    /// With `owner` and the key of the daemon's own host, only the owner is recorded: a host is not its own peer. Answered with `EnrolledPeers`, or `Error` when the host has another owner; the peer is then not enrolled either.
+    /// `owner` and `signed` come together: an owner counts only when the host and the owner signed for it. With both and the key of the daemon's own host, only the owner is recorded, because a host is not its own peer. Answered with `EnrolledPeers`, or `Error` when the owner is refused; the peer is then not enrolled either.
     #[n(30)]
     EnrollPeer {
         #[n(0)]
         host_id_hex: String,
         #[n(1)]
         owner: Option<PrincipalId>,
+        #[n(2)]
+        signed: Option<SignedOwnership>,
     },
     /// Revoke an enrolled peer host Ed25519 public key and evict active peer state. The owner of the host stays recorded.
     #[n(31)]
@@ -594,6 +598,30 @@ pub enum DaemonControlReq {
     /// What a rollout asks of the microVM that is a member of a stack, on whichever host of the fleet it is.
     #[n(44)]
     StackMember(#[n(0)] StackMemberReq),
+    /// Record the device keys that sign for the user `principal`, any one of which signs alone. Answered with `Ack`.
+    ///
+    /// The caller vouches that the keys are those of the principal.
+    #[n(45)]
+    RegisterPrincipal {
+        #[n(0)]
+        principal: PrincipalId,
+        #[n(1)]
+        device_keys: Vec<HostId>,
+    },
+    /// Ask for the challenge that `host_id` answers to be enrolled here with an owner. Answered with `EnrolmentChallenge`.
+    #[n(46)]
+    IssueEnrolmentChallenge {
+        #[n(0)]
+        host_id: HostId,
+    },
+    /// Have this host answer the challenge of the daemon that enrolls it, and accept `owner` as its owner. Answered with `EnrolmentProof`.
+    #[n(47)]
+    ProveEnrolment {
+        #[n(0)]
+        owner: PrincipalId,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        challenge: [u8; 32],
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -970,6 +998,13 @@ pub enum DaemonControlResp {
     /// Answer to `StackMember`.
     #[n(31)]
     StackMember(#[n(0)] StackMemberResp),
+    #[n(33)]
+    EnrolmentChallenge {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        challenge: [u8; 32],
+    },
+    #[n(34)]
+    EnrolmentProof(#[n(0)] fabric_schema::cose::CoseSign1Envelope),
 }
 
 #[repr(u8)]
@@ -1565,9 +1600,9 @@ pub fn write_authorized_peers_file(
     write_state_file(state_dir, "authorized_peers", body.as_bytes())
 }
 
-const MACHINE_OWNERS_FILE: &str = "machine_owners.cbor";
+pub(crate) const MACHINE_OWNERS_FILE: &str = "machine_owners.cbor";
 
-/// Load the owners bound at enrolment from `<state_dir>/machine_owners.cbor`, or none when the file is absent, as it is in a state directory from before owners were recorded.
+/// Load the owners recorded at enrolment from `<state_dir>/machine_owners.cbor`, or none when the file is absent, as it is in a state directory from before owners were recorded.
 fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistry> {
     let path = state_dir.join(MACHINE_OWNERS_FILE);
     if !path.exists() {
@@ -1579,14 +1614,14 @@ fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistr
 }
 
 /// Record every owner in `owners` in `ledger`.
-fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegistry) -> FabricResult<()> {
+pub(crate) fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegistry) -> FabricResult<()> {
     owners
         .owners()
         .try_for_each(|o| ledger.set_owner_principal(o.host_id, o.owner_principal.0.clone()))
 }
 
 /// Atomically write `<state_dir>/<name>` (`0600` on Unix).
-fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
+pub(crate) fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
     fs::create_dir_all(state_dir)
         .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
     let tmp = state_dir.join(format!("{name}.tmp"));
@@ -1842,8 +1877,10 @@ pub struct FabricDaemon {
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
-    machine_owners: Arc<AsyncMutex<MachineOwnershipRegistry>>,
-    ledger: Arc<FabricLedger>,
+    pub(crate) machine_owners: Arc<AsyncMutex<MachineOwnershipRegistry>>,
+    /// Decides on changes to `machine_owners`.
+    pub(crate) control: Arc<ControlQuorum>,
+    pub(crate) ledger: Arc<FabricLedger>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
@@ -1939,6 +1976,7 @@ impl FabricDaemon {
         let machine_owners = load_machine_owners(&config.state_dir)?;
         let ledger = FabricLedger::default();
         record_owners(&ledger, &machine_owners)?;
+        let control = crate::enrolment::quorum_of(&identity);
         let store = LocalCasStore::open(&config.state_dir, LeaseTimingPolicy::default())?;
         let cas_persisted_gen = store.persisted_gen().await;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
@@ -2030,6 +2068,7 @@ impl FabricDaemon {
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
             machine_owners: Arc::new(AsyncMutex::new(machine_owners)),
+            control: Arc::new(control),
             ledger: Arc::new(ledger),
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2570,23 +2609,6 @@ impl FabricDaemon {
         let mut auth = self.authorized_peers.lock().await;
         auth.insert(host_id);
         write_authorized_peers_file(&self.config.state_dir, &auth)
-    }
-
-    /// Bind `owner` to the key of `host_id`, persist `<state_dir>/machine_owners.cbor`, and enroll the host as a peer unless it is this one.
-    ///
-    /// Fails with `Denied`, and enrolls nothing, when the host has another owner. That holds for a revoked host too, because revocation ends the membership of a host and not its ownership.
-    pub async fn enroll_owned_host(&self, host_id: HostId, owner: PrincipalId) -> FabricResult<()> {
-        let mut owners = self.machine_owners.lock().await;
-        let mut bound = owners.clone();
-        bound.bind_at_enrolment(host_id, owner)?;
-        write_state_file(&self.config.state_dir, MACHINE_OWNERS_FILE, &bound.to_cbor()?)?;
-        record_owners(&self.ledger, &bound)?;
-        *owners = bound;
-        drop(owners);
-        if host_id == self.identity.host_id {
-            return Ok(());
-        }
-        self.enroll_peer(host_id).await
     }
 
     /// Revoke an enrolled peer key, persist `<state_dir>/authorized_peers`, and evict active state.
@@ -3840,11 +3862,17 @@ impl FabricDaemon {
                     },
                 }
             }
-            DaemonControlReq::EnrollPeer { host_id_hex, owner } => {
-                let enrolled = match (parse_host_id_hex(&host_id_hex), owner) {
-                    (Ok(host), Some(owner)) => self.enroll_owned_host(host, owner).await,
-                    (Ok(host), None) => self.enroll_peer(host).await,
-                    (Err(e), _) => Err(e),
+            DaemonControlReq::EnrollPeer { host_id_hex, owner, signed } => {
+                let enrolled = match (parse_host_id_hex(&host_id_hex), owner, signed) {
+                    (Ok(host), Some(owner), Some(signed)) => self.enroll_owned_host(host, owner, signed).await,
+                    (Ok(host), None, None) => self.enroll_peer(host).await,
+                    (Ok(_), Some(_), None) => Err(FabricError::Denied(
+                        "an owner needs the proof of the host and the certificate of the owner".into(),
+                    )),
+                    (Ok(_), None, Some(_)) => {
+                        Err(FabricError::InvalidState("a signed ownership needs the owner that it is for".into()))
+                    }
+                    (Err(e), ..) => Err(e),
                 };
                 match enrolled {
                     Ok(()) => DaemonControlResp::EnrolledPeers(
@@ -3859,6 +3887,20 @@ impl FabricDaemon {
                     },
                 }
             }
+            DaemonControlReq::RegisterPrincipal { principal, device_keys } => {
+                match self.register_principal(principal, device_keys).await {
+                    Ok(()) => DaemonControlResp::Ack,
+                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
+                }
+            }
+            DaemonControlReq::IssueEnrolmentChallenge { host_id } => match self.issue_enrolment_challenge(host_id) {
+                Ok(challenge) => DaemonControlResp::EnrolmentChallenge { challenge },
+                Err(e) => DaemonControlResp::Error { message: e.to_string() },
+            },
+            DaemonControlReq::ProveEnrolment { owner, challenge } => match self.prove_enrolment(owner, challenge) {
+                Ok(proof) => DaemonControlResp::EnrolmentProof(proof),
+                Err(e) => DaemonControlResp::Error { message: e.to_string() },
+            },
             DaemonControlReq::RevokePeer { host_id_hex } => {
                 match parse_host_id_hex(&host_id_hex) {
                     Ok(hid) => match self.revoke_peer(hid).await {
@@ -8064,6 +8106,7 @@ pub async fn send_daemon_request(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::enrolment::tests::signed_ownership;
     #[cfg(unix)]
     use fabric_schema::exec::{DroppedCapabilities, ResourceLimit, SignalState};
 
@@ -8978,8 +9021,10 @@ pub(crate) mod tests {
         let enroll = DaemonControlReq::EnrollPeer {
             host_id_hex: "ab".repeat(32),
             owner: Some(PrincipalId("org".into())),
+            signed: Some(signed_ownership()),
         };
         assert_eq!(wire_field(&enroll, 1), (30, b"\x63org".to_vec()));
+        assert_eq!(wire_field(&enroll, 2), (30, minicbor::to_vec(signed_ownership()).unwrap()));
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.
@@ -8993,7 +9038,7 @@ pub(crate) mod tests {
             .unwrap();
         let DaemonControlResp::Status(report) = answer else { panic!("{answer:?}") };
         let names = report.capabilities.clone().unwrap();
-        for name in ["process_state", "vm_signal", "exec_root", "pid_namespace", "join_pid_namespace", "enroll_owner"] {
+        for name in ["process_state", "vm_signal", "exec_root", "pid_namespace", "join_pid_namespace", "enroll_owner", "signed_ownership"] {
             assert!(names.iter().any(|known| known == name), "{name} is not in {names:?}");
         }
         assert_eq!(report.peers[0].capabilities.as_ref(), Some(&names), "peers are told as well");
@@ -9090,13 +9135,11 @@ pub(crate) mod tests {
         let sock = tmp.path().join("older.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let id = Some(GuestExecId([1; 16]));
-        let mut requests = vec![(
-            "enroll_owner",
-            DaemonControlReq::EnrollPeer {
-                host_id_hex: "ab".repeat(32),
-                owner: Some(PrincipalId("alice".into())),
-            },
-        )];
+        let enroll = |owner, signed| DaemonControlReq::EnrollPeer { host_id_hex: "ab".repeat(32), owner, signed };
+        let mut requests = vec![
+            ("enroll_owner", enroll(Some(PrincipalId("alice".into())), None)),
+            ("signed_ownership", enroll(None, Some(signed_ownership()))),
+        ];
         for name in ["vm_signal", "process_state", "exec_root", "pid_namespace", "join_pid_namespace"] {
             let exec = DaemonControlReq::VmExec {
                 vm_id_hex: "vm".into(),

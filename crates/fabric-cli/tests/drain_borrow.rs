@@ -45,19 +45,35 @@ impl Node {
         tokio::task::spawn_blocking(move || cmd.output().unwrap()).await.unwrap()
     }
 
-    /// `fabric enroll-peer` as an operator runs it on this host for `host`, which may be this host itself.
-    async fn enroll(&self, host: &Node, owner: Option<&str>) -> Result<(), String> {
-        let host_id = hex(&host.host());
-        let mut args = vec!["enroll-peer", host_id.as_str()];
-        if let Some(owner) = owner {
-            args.extend(["--owner", owner]);
-        }
-        let output = self.fabric(&args).await;
+    /// What `fabric` prints with `args`, or its error.
+    async fn printed(&self, args: &[&str]) -> Result<String, String> {
+        let output = self.fabric(args).await;
         if output.status.success() {
-            Ok(())
+            Ok(String::from_utf8(output.stdout).unwrap().trim().to_owned())
         } else {
             Err(String::from_utf8_lossy(&output.stderr).into_owned())
         }
+    }
+
+    /// Enroll `host`, which may be this host itself, as the operators of both hosts and the owner do it with `fabric`.
+    async fn enroll(&self, host: &Node, owner: Option<&str>) -> Result<(), String> {
+        let host_id = hex(&host.host());
+        let Some(owner) = owner else {
+            return self.printed(&["enroll-peer", &host_id]).await.map(|_| ());
+        };
+        let key_file = self.state_dir.path().join(format!("{owner}.key"));
+        let key_file = key_file.to_str().unwrap();
+        if !Path::new(key_file).exists() {
+            let key = self.printed(&["owner", "new-key", key_file]).await?;
+            self.printed(&["owner", "register", owner, "--key", &key]).await?;
+        }
+        let challenge = self.printed(&["owner", "challenge", &host_id]).await?;
+        let proof = host.printed(&["owner", "prove", "--owner", owner, "--challenge", &challenge]).await?;
+        let certificate = self
+            .printed(&["owner", "certify", &host_id, "--owner", owner, "--proof", &proof, "--key-file", key_file])
+            .await?;
+        let signed = ["enroll-peer", &host_id, "--owner", owner, "--proof", &proof, "--certificate", &certificate];
+        self.printed(&signed).await.map(|_| ())
     }
 
     fn host(&self) -> HostId {
@@ -226,6 +242,7 @@ async fn the_owners_bound_at_enrolment_decide_who_lends() {
     let same_owner = Node::start("same-owner").await;
     let credited = Node::start("credited").await;
     drainer.enroll(&drainer, Some("alice")).await.unwrap();
+    assert_eq!(drainer.printed(&["enrolled-peers"]).await.unwrap(), "", "a host is not its own peer");
     drainer.enroll(&same_owner, Some("alice")).await.unwrap();
     drainer.enroll(&credited, Some("bob")).await.unwrap();
 
@@ -265,15 +282,14 @@ async fn an_enrolment_never_changes_a_recorded_owner() {
 
     let expect_refused = |outcome: Result<(), String>, case: &str| {
         let message = outcome.expect_err(case);
-        assert!(message.contains("already owned by"), "{case}: {message}");
+        assert!(message.contains("already has a certificate"), "{case}: {message}");
     };
     expect_refused(drainer.enroll(&lender, Some("alice")).await, "the lender's owner");
     expect_refused(drainer.enroll(&drainer, Some("bob")).await, "the draining host's owner");
     expect_plan(plan(&drainer).await, &drainer, &lender, "after the refusals");
 
-    drainer.enroll(&lender, Some("bob")).await.unwrap();
     drainer.enroll(&lender, None).await.unwrap();
-    expect_plan(plan(&drainer).await, &drainer, &lender, "enrolled again with the same owner and with none");
+    expect_plan(plan(&drainer).await, &drainer, &lender, "enrolled again as a peer only");
 
     assert!(drainer.fabric(&["revoke-peer", &hex(&lender.host())]).await.status.success());
     expect_refused(drainer.enroll(&lender, Some("alice")).await, "the owner of a revoked lender");
@@ -294,6 +310,35 @@ async fn owners_outlive_the_daemon_that_recorded_them() {
     let drainer = drainer.restart("drainer").await;
     drainer.daemon.join_peer(&lender.daemon.listen_addr().to_string()).await.unwrap();
     expect_plan(plan(&drainer).await, &drainer, &lender, "after a restart, with no enrolment since");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_signs_only_for_the_machine_that_accepted_it() {
+    let control = Node::start("control").await;
+    let joining = Node::start("joining").await;
+    let host_id = hex(&joining.host());
+    let key_file = control.state_dir.path().join("alice.key");
+    let key_file = key_file.to_str().unwrap();
+    control.printed(&["owner", "new-key", key_file]).await.unwrap();
+    let written = std::fs::read(key_file).unwrap();
+    control.printed(&["owner", "new-key", key_file]).await.expect_err("the file holds a key already");
+    assert_eq!(std::fs::read(key_file).unwrap(), written);
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(key_file).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+
+    let challenge = control.printed(&["owner", "challenge", &host_id]).await.unwrap();
+    let proof = joining.printed(&["owner", "prove", "--owner", "alice", "--challenge", &challenge]).await.unwrap();
+    let certify = async |host: &str, owner: &str| {
+        control
+            .printed(&["owner", "certify", host, "--owner", owner, "--proof", &proof, "--key-file", key_file])
+            .await
+    };
+    assert!(certify(&hex(&control.host()), "alice").await.unwrap_err().contains(&host_id));
+    assert!(certify(&host_id, "bob").await.unwrap_err().contains("'alice'"));
+    certify(&host_id, "alice").await.unwrap();
+
+    control.printed(&["enroll-peer", &host_id, "--owner", "alice"]).await.expect_err("nobody signed");
+    assert!(!control.daemon.is_peer_enrolled(&joining.host()).await);
 }
 
 /// A daemon from before owners wrote only `authorized_peers`, one host key a line, and skipped what followed the key.

@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 //! Single-node & local-first `fabric` CLI (`init`, `run`, `exec`, `fork`, `diff`, `bisect`, `explain`).
 
+mod owner_cmd;
 mod stack_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use owner_cmd::{OwnerSubCmd, run_owner_cmd, signed_ownership};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
 use fabric_checkpoint::{CheckpointDag, LocalCasStore};
 use fabric_control::zero_trust::ShredCoordinator;
@@ -170,9 +172,20 @@ enum SubCmd {
     /// Enroll a peer Ed25519 host key (64 hex chars) into authorized_peers.
     EnrollPeer {
         host_id_hex: String,
-        /// Principal that owns the host, for example `org/lab`. With the key of this host itself, it only records this host's owner. A recorded owner never changes.
-        #[arg(long)]
+        /// Principal that owns the host, for example `org/lab`, which `fabric owner` shows how to sign for. With the key of this host itself, it only records this host's owner. An enrolment never changes a recorded owner.
+        #[arg(long, requires_all = ["proof", "certificate"])]
         owner: Option<String>,
+        /// What `fabric owner prove` printed on the host.
+        #[arg(long, requires = "owner")]
+        proof: Option<String>,
+        /// What `fabric owner certify` printed for the owner.
+        #[arg(long, requires = "owner")]
+        certificate: Option<String>,
+    },
+    /// Sign for the ownership of a machine that is enrolled.
+    Owner {
+        #[command(subcommand)]
+        action: OwnerSubCmd,
     },
     /// Revoke an enrolled peer Ed25519 host key.
     RevokePeer { host_id_hex: String },
@@ -1132,8 +1145,13 @@ async fn dispatch_daemon_or_probe(
                 other => Err(format!("unexpected join response: {other:?}")),
             }
         }
-        SubCmd::EnrollPeer { host_id_hex, owner } => {
-            let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: owner.map(PrincipalId) };
+        SubCmd::Owner { action } => run_owner_cmd(socket_path, action).await,
+        SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate } => {
+            let signed = proof
+                .zip(certificate)
+                .map(|(proof, certificate)| signed_ownership(&proof, &certificate))
+                .transpose()?;
+            let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: owner.map(PrincipalId), signed };
             let resp = send_daemon_request(socket_path, &request)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -2169,6 +2187,7 @@ async fn dispatch(
             | SubCmd::DaemonStatus
             | SubCmd::Join { .. }
         | SubCmd::EnrollPeer { .. }
+        | SubCmd::Owner { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
             | SubCmd::Pool { .. }
@@ -2842,6 +2861,7 @@ async fn dispatch(
         | SubCmd::DaemonStatus
         | SubCmd::Join { .. }
         | SubCmd::EnrollPeer { .. }
+        | SubCmd::Owner { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
         | SubCmd::Pool { .. }
