@@ -6,13 +6,13 @@ use std::fmt::{self, Write};
 use fabric_otel::decode::SenderStamp;
 use fabric_otel::receiver::OtlpReceiver;
 use fabric_schema::guest_rpc::GuestFleetResp;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::FabricResult;
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::trace::{Span, SpanKind, Status, Tracer};
 use opentelemetry::KeyValue;
 use tokio::net::UnixStream;
 
-use crate::daemon::{hex_encode, write_framed_bytes, DaemonControlReq, DaemonControlResp, FabricDaemon};
+use crate::daemon::{answer_guest, hex_encode, DaemonControlReq, DaemonControlResp, FabricDaemon};
 
 impl FabricDaemon {
     /// Answer a guest's `OtlpStream` and serve OTLP on the connection until the guest closes it.
@@ -21,18 +21,14 @@ impl FabricDaemon {
         vm_id_hex: Option<&str>,
         mut stream: UnixStream,
     ) -> FabricResult<()> {
-        let encode = |answer: &GuestFleetResp| {
-            minicbor::to_vec(answer)
-                .map_err(|e| FabricError::InvalidState(format!("encode OTLP answer: {e}")))
-        };
         let Some(vm_id_hex) = vm_id_hex else {
             let refusal = GuestFleetResp::Error {
                 message: "telemetry needs the VM it comes from".into(),
             };
-            return write_framed_bytes(&mut stream, &encode(&refusal)?).await;
+            return answer_guest(&mut stream, &refusal).await;
         };
         let stamp = self.stamp_of(vm_id_hex).await;
-        write_framed_bytes(&mut stream, &encode(&GuestFleetResp::StreamReady)?).await?;
+        answer_guest(&mut stream, &GuestFleetResp::StreamReady).await?;
         OtlpReceiver::new(self.telemetry.clone(), stamp)
             .serve_connection(stream)
             .await
