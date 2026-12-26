@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -98,9 +99,11 @@ impl FabricDaemon {
 }
 
 async fn accept(daemon: FabricDaemon, socket: TcpListener, listener: Arc<Mutex<Arc<IngressListener>>>) {
+    // Made once, so that a shutdown between two connections is not missed.
+    let mut shutdown = pin!(daemon.shutdown_notify.notified());
     loop {
         let accepted = tokio::select! {
-            () = daemon.shutdown_notify.notified() => return,
+            () = &mut shutdown => return,
             accepted = socket.accept() => accepted,
         };
         match accepted {
@@ -131,6 +134,7 @@ mod tests {
 
     use std::collections::BTreeSet;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use fabric_guest_init::agent::serve_guest_agent_stream;
     use fabric_proxy::ingress::IngressTls;
@@ -179,9 +183,27 @@ mod tests {
         port
     }
 
-    /// An address that nothing listens on.
+    /// An address that nothing listens on, and that no other test is given. It is below the ports that systems pick themselves, so it stays free after its listener is gone.
     fn free_address() -> SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+        const PORTS: std::ops::Range<u16> = 20_000..32_000;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        PORTS
+            .map(|_| {
+                let place = (std::process::id() + NEXT.fetch_add(1, Ordering::Relaxed)) % u32::from(PORTS.end - PORTS.start);
+                SocketAddr::from(([127, 0, 0, 1], PORTS.start + u16::try_from(place).unwrap()))
+            })
+            .find(|address| std::net::TcpStream::connect(address).is_err())
+            .unwrap()
+    }
+
+    /// Wait for a listener to come or go. On macOS a process that another test starts can inherit a socket made at that moment, and keeps its port until it ends.
+    async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
+        let reached = tokio::time::timeout(Duration::from_secs(60), async {
+            while !is_so().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(reached.await.is_ok(), "never: {what}");
     }
 
     async fn control(daemon: &FabricDaemon, request: &DaemonControlReq) -> DaemonControlResp {
@@ -293,9 +315,9 @@ mod tests {
 
         assert_eq!(control(daemon, &request("web", second)).await, done);
         assert_eq!(answered(second).await.unwrap(), "plain");
-        assert!(TcpStream::connect(first).await.is_err(), "the address of the earlier route is still open");
+        until("the address of the earlier route is closed", async || TcpStream::connect(first).await.is_err()).await;
         assert_eq!(control(daemon, &remove("web")).await, done);
-        assert!(TcpStream::connect(second).await.is_err());
+        until("the last address is closed", async || TcpStream::connect(second).await.is_err()).await;
     }
 
     #[tokio::test]
@@ -314,16 +336,8 @@ mod tests {
         daemon.put_route(Route::Ingress(route), None).await.unwrap();
         drop(TcpStream::connect(address).await.unwrap());
         daemon.shutdown();
-        while TcpStream::connect(address).await.is_ok() {
-            tokio::task::yield_now().await;
-        }
+        until("the first daemon is gone", async || TcpStream::connect(address).await.is_err()).await;
         let _again = FabricDaemon::start(config).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while TcpStream::connect(address).await.is_err() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("nothing listens");
+        until("the second one listens", async || TcpStream::connect(address).await.is_ok()).await;
     }
 }
