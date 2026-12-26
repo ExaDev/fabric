@@ -18,7 +18,7 @@ impl StopSignal {
     pub async fn notified(&self) {
         let mut stopped = self.0.subscribe();
         // The wait fails only without a sender, which `self` holds.
-        drop(stopped.wait_for(|stopped| *stopped).await);
+        drop(stopped.changed().await);
     }
 
     /// [`Self::notified`] for a task that outlives the borrow.

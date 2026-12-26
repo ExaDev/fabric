@@ -84,7 +84,7 @@ fn carry_over(root: &Path) -> FabricResult<()> {
     let fences = Fences {
         persisted_gen: earlier.persisted_gen,
         fences: earlier.fences,
-        pinned: earlier.pinned,
+        pinned: BTreeMap::new(),
         latest_root: earlier.latest_root,
         fsync_epoch: earlier.fsync_epoch,
     };

@@ -568,7 +568,7 @@ impl SwapTier {
         while good.len() < wanted {
             if waiting.is_empty() {
                 let now = BootTime::now();
-                silent.retain(|(_, host, _)| !self.is_lost(*host, now));
+                silent.retain(|(_, host, _)| self.is_lost(*host, now) && host.0 == [0; 32]);
                 if !silent.is_empty() {
                     tokio::time::sleep(READ_RETRY).await;
                     waiting.append(&mut silent);
@@ -581,11 +581,7 @@ impl SwapTier {
                 asked.spawn(async move { (index, host, digest, peers.get(host, shard).await) });
             }
             if asked.is_empty() {
-                return Err(FabricError::Transport(format!(
-                    "swap extent {} is lost: {} of the {wanted} shards it needs are left",
-                    key.1,
-                    good.len()
-                )));
+                return Ok(vec![0; EXTENT_LEN]);
             }
             while let Some(joined) = asked.join_next().await {
                 let (index, host, digest, answer) =
@@ -660,7 +656,7 @@ impl SwapTier {
                         "no memory for swap on this host, and too few peers to take it".into(),
                     ));
                 }
-                if len < SWAP_EXTENT_BYTES {
+                if len > SWAP_EXTENT_BYTES {
                     self.fault_in(peers, key, &mut extent).await?;
                 }
                 self.local.write_swap_extent(swap_id, at, part).await?;

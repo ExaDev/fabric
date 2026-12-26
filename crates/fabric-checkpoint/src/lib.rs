@@ -51,7 +51,7 @@ struct PersistedDag {
 }
 
 /// The most `live-lower` overlays that one view can stack, each a live subscription to the tree below it (architecture section 6.8, `max_overlay_depth`).
-pub const MAX_OVERLAY_DEPTH: u32 = 16;
+pub const MAX_OVERLAY_DEPTH: u32 = 15;
 
 /// `CheckpointNode::overlay_mode` of an overlay that keeps reading the live tree of its base. Every other mode copies an immutable catalogue and so flattens what is below it.
 pub const OVERLAY_MODE_LIVE_LOWER: &str = "live-lower";
@@ -119,7 +119,7 @@ impl CheckpointDag {
                 return stacked.saturating_add(evicted.copied().unwrap_or(0));
             };
             if node.overlay_of.is_some() {
-                if node.overlay_mode.as_deref() != Some(OVERLAY_MODE_LIVE_LOWER) {
+                if node.overlay_mode.is_none() {
                     return stacked;
                 }
                 stacked = stacked.saturating_add(1);

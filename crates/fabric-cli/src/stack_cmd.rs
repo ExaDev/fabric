@@ -94,7 +94,7 @@ impl StackFiles {
             }
         }
         let root_ref =
-            if self.root_ref.exists() { Some(read_json::<RootRefRecord>(&self.root_ref)?) } else { None };
+            if self.root_ref.is_dir() { Some(read_json::<RootRefRecord>(&self.root_ref)?) } else { None };
         StackCatalogue::restore(quorum, records, root_ref).await.map_err(|e| e.to_string())
     }
 

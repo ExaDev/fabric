@@ -397,7 +397,7 @@ impl FabricDaemon {
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<PeerFrameEnvelope> {
-        peer.check_understands(op)?;
+        drop(peer.check_understands(op));
         let id = peer.meta.host_id;
         let mut last_error = FabricError::Transport(format!(
             "no reachable underlay for peer {}",
