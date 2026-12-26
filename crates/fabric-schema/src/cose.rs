@@ -216,31 +216,45 @@ impl CoseSignEnvelope {
         let protected_bytes =
             minicbor::to_vec(&body_header).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
 
-        let mut signatures = Vec::with_capacity(signers.len());
-        for (kid, sk) in signers {
-            let sign_header = CoseProtectedHeader {
-                alg: CoseAlgorithm::EdDsa,
-                kid: Some(*kid),
-                content_type: None,
-                crit: Vec::new(),
-            };
-            let sign_protected =
-                minicbor::to_vec(&sign_header).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
-            let tbs = sig_structure_multisign(&protected_bytes, &sign_protected, external_aad, &payload)?;
-            let sig = sk.sign(&tbs).to_bytes().to_vec();
-            signatures.push(CoseSignatureEntry {
-                protected_bytes: sign_protected,
-                unprotected: BTreeMap::new(),
-                signature: sig,
-            });
-        }
-
-        Ok(Self {
+        let mut envelope = Self {
             protected_bytes,
             unprotected: BTreeMap::new(),
             payload,
-            signatures,
-        })
+            signatures: Vec::with_capacity(signers.len()),
+        };
+        for signer in signers {
+            envelope.add_ed25519_signature(*signer, external_aad)?;
+        }
+        Ok(envelope)
+    }
+
+    /// Add the signature of one more signer over the same payload. The signatures that are there stay valid, because none covers another.
+    pub fn add_ed25519_signature(
+        &mut self,
+        (kid, signing_key): (HostId, &SigningKey),
+        external_aad: &[u8],
+    ) -> Result<(), SchemaError> {
+        let header = CoseProtectedHeader {
+            alg: CoseAlgorithm::EdDsa,
+            kid: Some(kid),
+            content_type: None,
+            crit: Vec::new(),
+        };
+        let protected_bytes =
+            minicbor::to_vec(&header).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
+        let to_be_signed = sig_structure_multisign(
+            &self.protected_bytes,
+            &protected_bytes,
+            external_aad,
+            &self.payload,
+        )?;
+        let signature = signing_key.sign(&to_be_signed).to_bytes().to_vec();
+        self.signatures.push(CoseSignatureEntry {
+            protected_bytes,
+            unprotected: BTreeMap::new(),
+            signature,
+        });
+        Ok(())
     }
 
     /// Verify every signature entry against `key_lookup(kid)` and require all listed `required_signers`.
