@@ -21,6 +21,8 @@ serde.workspace = true
 libc = "0.2"
 kvm-ioctls = "0.25"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
+tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

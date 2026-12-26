@@ -972,6 +972,7 @@ dependencies = [
  "libc",
  "serde",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1675,6 +1676,7 @@ source = "git+https://github.com/ExaDev/overwire.git?rev=f0bd15a36405bdfe9913b38
 dependencies = [
  "anyhow",
  "async-trait",
+ "aya",
  "aya-build",
  "blake3",
  "cargo_metadata 0.23.1",
@@ -1695,6 +1697,9 @@ dependencies = [
 name = "overwire-common"
 version = "0.1.0"
 source = "git+https://github.com/ExaDev/overwire.git?rev=f0bd15a36405bdfe9913b38f02878c45001a6c2e#f0bd15a36405bdfe9913b38f02878c45001a6c2e"
+dependencies = [
+ "aya",
+]
 
 [[package]]
 name = "p256"

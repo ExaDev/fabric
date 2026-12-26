@@ -37,6 +37,7 @@ pub mod sizing;
 pub mod ssh_proxy;
 pub mod stack_members;
 pub mod swap_tier;
+mod tunnel;
 mod vips;
 pub mod workspace;
 mod workspace_sync;
