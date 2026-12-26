@@ -1,5 +1,7 @@
 //! A client in a microVM, the egress gateway, and a real TLS server that records what it gets.
 
+#[path = "support/server.rs"]
+mod server;
 mod support;
 
 use std::collections::BTreeSet;
@@ -39,7 +41,7 @@ struct Server {
 impl Server {
     /// A server that speaks HTTP/2 and HTTP/1.1.
     async fn start(authority: &Authority) -> Self {
-        Self::start_with(authority.server_config("localhost")).await
+        Self::start_with(server::server_config(authority, "localhost")).await
     }
 
     async fn start_with(tls: Arc<ServerConfig>) -> Self {
@@ -181,7 +183,7 @@ async fn the_server_gets_the_credential_and_the_microvm_does_not() {
 #[tokio::test]
 async fn fields_for_one_connection_do_not_go_on_to_the_next() {
     let authority = Authority::new();
-    let mut config = ServerConfig::clone(&authority.server_config("localhost"));
+    let mut config = ServerConfig::clone(&server::server_config(&authority, "localhost"));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let server = Server::start_with(Arc::new(config)).await;
     let vault = Arc::new(vault(&server, Injection::Bearer));

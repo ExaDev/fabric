@@ -12,6 +12,7 @@ use std::net::Ipv6Addr;
 use std::sync::Mutex;
 
 pub mod egress;
+pub mod ingress;
 pub mod live_server;
 pub mod session_attach;
 mod tls;
@@ -21,6 +22,13 @@ use fabric_schema::guest_rpc::compute_stream_resume_mac;
 use fabric_schema::identity::{EntityId, HostId};
 use fabric_schema::runtime::LivenessAndIdleSource;
 use serde::{Deserialize, Serialize};
+
+/// Whether `name` can be a segment of a path and a file name as it is.
+pub fn is_route_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 /// Session operational state managed by the Tier B sleep proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -29,6 +29,8 @@ use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::Zeroizing;
 
+use crate::is_route_name;
+
 /// How long the gateway waits for a server to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -176,13 +178,6 @@ impl EgressRoute {
             _ => Some(format!("https://{}{path}", self.server)),
         }
     }
-}
-
-/// Whether `name` can be a segment of a path and a file name as it is.
-pub fn is_route_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 63
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Whether no server can read `path` as leading above where it starts: it has no `.` or `..` segment, with the separators and dots also counted when they are percent-encoded.

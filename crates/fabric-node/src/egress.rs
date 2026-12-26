@@ -16,9 +16,10 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 #[cfg(unix)]
 use async_trait::async_trait;
 use fabric_control::vault::{self, KeyShare, SealedSecret};
-use fabric_proxy::egress::{is_route_name, EgressRoute};
+use fabric_proxy::egress::EgressRoute;
 #[cfg(unix)]
 use fabric_proxy::egress::{EgressGateway, EgressVault};
+use fabric_proxy::is_route_name;
 #[cfg(unix)]
 use fabric_schema::guest_rpc::GuestFleetResp;
 use fabric_schema::identity::HostId;
