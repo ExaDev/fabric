@@ -19,6 +19,15 @@ minicbor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace", "metrics", "logs", "profiles", "with-serde"] }
+tonic = { version = "0.14.9", default-features = false, features = ["codegen", "router", "server", "gzip"] }
+prost = "0.14.6"
+axum = { version = "0.8", default-features = false, features = ["json", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["server-auto", "http1", "http2", "service", "tokio"] }
+flate2 = "1"
 
 [dev-dependencies]
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client", "gzip-tonic", "gzip-http"] }
 tempfile = "3"
