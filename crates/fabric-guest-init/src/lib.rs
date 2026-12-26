@@ -10,6 +10,8 @@ mod commands;
 pub mod devtrap;
 #[cfg(unix)]
 pub mod ebpf;
+#[cfg(unix)]
+pub mod egress;
 #[cfg(target_os = "linux")]
 pub mod intercept;
 #[cfg(unix)]
@@ -20,6 +22,8 @@ pub mod otlp;
 mod own_state;
 #[cfg(unix)]
 pub mod pid1;
+#[cfg(unix)]
+pub mod relay;
 #[cfg(unix)]
 pub mod remexec_ctl;
 #[cfg(unix)]

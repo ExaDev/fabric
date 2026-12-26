@@ -17,6 +17,7 @@ use fabric_checkpoint::LocalCasStore;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_ledger::FabricLedger;
 use fabric_otel::OtelRingStore;
+use fabric_proxy::egress::EgressRoute;
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
@@ -36,6 +37,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::durable_disk::DurableDiskStore;
 use crate::failover::ClusterVmLease;
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
+use crate::egress::{Credential, RouteStore};
 use crate::multipath::{MultipathRouter, UnderlayAddr, derive_vm_vip, discover_local_underlays};
 use crate::offload::OffloadTarget;
 #[cfg(unix)]
@@ -582,6 +584,27 @@ pub enum DaemonControlReq {
         #[n(0)]
         units: i64,
     },
+    /// Give microVMs a server to reach through the egress gateway of their host, with `credential` added to what they send. `threshold` of `holders` have to be reachable to open it. Replaces the route of the same name. Answered with `EgressRouteChanged`.
+    #[n(41)]
+    EgressRoutePut {
+        #[n(0)]
+        route: EgressRoute,
+        #[n(1)]
+        credential: Credential,
+        #[n(2)]
+        threshold: u8,
+        #[n(3)]
+        holders: BTreeSet<HostId>,
+    },
+    /// Remove an egress route and its credential from every host. Answered with `EgressRouteChanged`.
+    #[n(42)]
+    EgressRouteRemove {
+        #[n(0)]
+        name: String,
+    },
+    /// The egress routes that this host is a gateway or holder of. Answered with `EgressRoutes`.
+    #[n(43)]
+    EgressRoutes,
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -955,6 +978,14 @@ pub enum DaemonControlResp {
     PoolExecResult(#[n(0)] Vec<fabric_schema::guest_rpc::PoolExecNodeResult>),
     #[n(28)]
     BorrowDrainPlan(#[n(0)] fabric_schema::cose::BorrowDrainPlan),
+    #[n(29)]
+    EgressRouteChanged {
+        /// Names of peers that were not reached and may still have the route as it was.
+        #[n(0)]
+        unreached: Vec<String>,
+    },
+    #[n(30)]
+    EgressRoutes(#[n(0)] Vec<EgressRoute>),
 }
 
 #[repr(u8)]
@@ -1111,6 +1142,15 @@ pub(crate) enum PeerFrameOp {
     /// `ExecRunProcess` for a command with standard input.
     #[n(69)]
     ExecRunProcessInput = 69,
+    /// Ask for a key to encrypt the next `VaultStore` with. Answered in kind.
+    #[n(70)]
+    VaultKey = 70,
+    /// Store or remove an egress route with a share of its credential.
+    #[n(71)]
+    VaultStore = 71,
+    /// Ask a holder for its share of the credential of an egress route. Answered in kind.
+    #[n(72)]
+    VaultShare = 72,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1558,16 +1598,18 @@ fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegistry) -> Fa
 }
 
 /// Atomically write `<state_dir>/<name>` (`0600` on Unix).
-fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
+pub(crate) fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
     fs::create_dir_all(state_dir)
         .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
     let tmp = state_dir.join(format!("{name}.tmp"));
     {
         use std::io::Write;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        // From the start, since the file may be secret. The mode below is for one that was left behind.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut f = options
             .open(&tmp)
             .map_err(|e| FabricError::Transport(format!("create {name}.tmp: {e}")))?;
         f.write_all(body)
@@ -1657,6 +1699,14 @@ pub(crate) fn verify_peer_frame(env: &PeerFrameEnvelope) -> FabricResult<()> {
         .map_err(|e| FabricError::Denied(format!("invalid peer frame signature: {e}")))
 }
 
+/// Send a guest the answer to one of its requests.
+#[cfg(unix)]
+pub(crate) async fn answer_guest(stream: &mut UnixStream, answer: &GuestFleetResp) -> FabricResult<()> {
+    let bytes = minicbor::to_vec(answer)
+        .map_err(|e| FabricError::InvalidState(format!("encode an answer to a guest: {e}")))?;
+    write_framed_bytes(stream, &bytes).await
+}
+
 pub(crate) async fn write_framed_bytes<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     bytes: &[u8],
@@ -1707,6 +1757,22 @@ pub(crate) async fn read_framed_bytes<R: AsyncReadExt + Unpin>(reader: &mut R) -
 pub struct PeerEntry {
     pub meta: PeerMeta,
     pub connect_addr: String,
+}
+
+impl PeerEntry {
+    /// Refuse `op` for a peer that does not report that it understands it.
+    pub(crate) fn check_understands(&self, op: PeerFrameOp) -> FabricResult<()> {
+        let Some(name) = crate::capabilities::needed_for(op) else {
+            return Ok(());
+        };
+        if self.meta.capabilities.iter().flatten().any(|known| known == name) {
+            return Ok(());
+        }
+        Err(FabricError::Unsupported(format!(
+            "peer {} does not report {name}",
+            self.meta.node_name
+        )))
+    }
 }
 
 /// Final result of a blocking `core.vz` boot: the guest's serial output, or the driver error.
@@ -1834,6 +1900,15 @@ pub struct FabricDaemon {
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<Notify>,
     pub(crate) telemetry: OtelRingStore,
+    pub(crate) egress: Arc<RouteStore>,
+}
+
+/// The answer to a request whose result `answer` gives a form.
+fn answer_with<T>(
+    outcome: FabricResult<T>,
+    answer: impl FnOnce(T) -> DaemonControlResp,
+) -> DaemonControlResp {
+    outcome.map_or_else(|e| DaemonControlResp::Error { message: e.to_string() }, answer)
 }
 
 impl std::fmt::Debug for FabricDaemon {
@@ -1912,6 +1987,7 @@ impl FabricDaemon {
             LeaseTimingPolicy::default(),
         )?);
 
+        let egress = Arc::new(RouteStore::new(&config.state_dir));
         let telemetry =
             OtelRingStore::open(&config.state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)?;
 
@@ -2020,6 +2096,7 @@ impl FabricDaemon {
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(Notify::new()),
             telemetry,
+            egress,
         };
 
         let tcp_daemon = daemon.clone();
@@ -3104,6 +3181,16 @@ impl FabricDaemon {
                 let data = self.cas.get_chunk(digest)?;
                 Ok((PeerFrameOp::CasGetChunk, data))
             }
+            PeerFrameOp::VaultKey => {
+                Ok((PeerFrameOp::VaultKey, self.offer_vault_key(env.sender_host_id)?))
+            }
+            PeerFrameOp::VaultStore => {
+                self.take_vault_change(env.sender_host_id, &env.payload)?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::VaultShare => {
+                Ok((PeerFrameOp::VaultShare, self.give_share(env.sender_host_id, &env.payload)?))
+            }
             op @ (PeerFrameOp::ExecRun
             | PeerFrameOp::ExecRunProcess
             | PeerFrameOp::ExecRunProcessInput) => {
@@ -3923,6 +4010,17 @@ impl FabricDaemon {
                         message: e.to_string(),
                     },
                 }
+            }
+            DaemonControlReq::EgressRoutePut { route, credential, threshold, holders } => {
+                let outcome = self.put_egress_route(route, &credential, threshold, holders).await;
+                answer_with(outcome, |unreached| DaemonControlResp::EgressRouteChanged { unreached })
+            }
+            DaemonControlReq::EgressRouteRemove { name } => {
+                let outcome = self.remove_egress_route(&name).await;
+                answer_with(outcome, |unreached| DaemonControlResp::EgressRouteChanged { unreached })
+            }
+            DaemonControlReq::EgressRoutes => {
+                answer_with(self.egress.routes(), DaemonControlResp::EgressRoutes)
             }
         }
     }
@@ -6563,6 +6661,7 @@ impl FabricDaemon {
                 }
             }
             GuestFleetReq::OtlpStream => return self.serve_guest_otlp(vm_id_hex, stream).await,
+            GuestFleetReq::EgressStream => return self.serve_guest_egress(vm_id_hex, stream).await,
             GuestFleetReq::FleetSignal { exec_id, signal, all } => {
                 let resp = self.serve_fleet_signal(vm_id_hex, exec_id, signal, all).await;
                 if let Ok(b) = send_resp(resp) {
@@ -9061,6 +9160,31 @@ pub(crate) mod tests {
             owner: Some(PrincipalId("org".into())),
         };
         assert_eq!(wire_field(&enroll, 1), (30, b"\x63org".to_vec()));
+
+        let put = DaemonControlReq::EgressRoutePut {
+            route: EgressRoute {
+                name: "r".into(),
+                server: "s".into(),
+                base_path: "/p".into(),
+                injection: fabric_proxy::egress::Injection::Basic { user: "u".into() },
+                vms: BTreeSet::from(["v".to_owned()]),
+                gateways: BTreeSet::from([HostId([1; 32])]),
+            },
+            credential: Credential(vec![5]),
+            threshold: 1,
+            holders: BTreeSet::from([HostId([1; 32])]),
+        };
+        let host_set = [&b"\x81\x58\x20"[..], &[1; 32]].concat();
+        let route = [
+            &b"\xa6\x00\x61r\x01\x61s\x02\x62/p\x03\x82\x01\x81\x61u\x04\x81\x61v\x05"[..],
+            &host_set,
+        ]
+        .concat();
+        for (position, bytes) in [route, b"\x41\x05".to_vec(), vec![1], host_set].into_iter().enumerate() {
+            assert_eq!(wire_field(&put, position), (41, bytes));
+        }
+        let remove = DaemonControlReq::EgressRouteRemove { name: "r".into() };
+        assert_eq!(wire_field(&remove, 0), (42, b"\x61r".to_vec()));
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.

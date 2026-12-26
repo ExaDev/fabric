@@ -720,6 +720,9 @@ pub enum GuestFleetReq {
     /// Open a stream for OTLP. Answered with `StreamReady`, after which the host speaks OTLP/gRPC or OTLP/HTTP on the connection as the client does, or with `Error`.
     #[n(26)]
     OtlpStream,
+    /// Open a stream for HTTP requests that need a credential. Answered with `StreamReady`, after which the host is an egress gateway on the connection, or with `Error`.
+    #[n(28)]
+    EgressStream,
 }
 
 /// Response sent from host `fabricd` port `5001` back to guest `fabric-offload` / in-RAM seams.
