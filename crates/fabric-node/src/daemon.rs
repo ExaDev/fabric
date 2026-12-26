@@ -41,6 +41,7 @@ use crate::offload::OffloadTarget;
 use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
+use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState,
     collect_workspace_files,
@@ -591,6 +592,9 @@ pub enum DaemonControlReq {
         #[n(0)]
         units: i64,
     },
+    /// What a rollout asks of the microVM that is a member of a stack, on whichever host of the fleet it is.
+    #[n(44)]
+    StackMember(#[n(0)] StackMemberReq),
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -964,6 +968,9 @@ pub enum DaemonControlResp {
     PoolExecResult(#[n(0)] Vec<fabric_schema::guest_rpc::PoolExecNodeResult>),
     #[n(28)]
     BorrowDrainPlan(#[n(0)] fabric_schema::cose::BorrowDrainPlan),
+    /// Answer to `StackMember`.
+    #[n(31)]
+    StackMember(#[n(0)] StackMemberResp),
 }
 
 #[repr(u8)]
@@ -1127,6 +1134,9 @@ pub(crate) enum PeerFrameOp {
     /// Swap of a VM that migrates to the receiver.
     #[n(78)]
     SwapHandover = 78,
+    /// `StackMember` for a microVM or a snapshot of the peer.
+    #[n(79)]
+    StackMember = 79,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1845,6 +1855,8 @@ pub struct FabricDaemon {
     pub(crate) migrating_vms: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) auto_shadow_last_attempt: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) witness_leases: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::WitnessLeaseRecord>>>,
+    /// The connections that clients have to the microVMs of this host.
+    pub(crate) ingress: IngressGate,
     roaming: Arc<RoamingSessionManager>,
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
@@ -2029,6 +2041,7 @@ impl FabricDaemon {
             migrating_vms: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             auto_shadow_last_attempt: Arc::new(AsyncMutex::new(BTreeMap::new())),
             witness_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            ingress: IngressGate::default(),
             roaming,
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
@@ -3348,6 +3361,14 @@ impl FabricDaemon {
                     .await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
+            PeerFrameOp::StackMember => {
+                let req: StackMemberReq = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode StackMember: {e}")))?;
+                let answer = self.stack_member_local(&req).await?;
+                let bytes = minicbor::to_vec(&answer)
+                    .map_err(|e| FabricError::InvalidState(format!("encode StackMember: {e}")))?;
+                Ok((PeerFrameOp::Ack, bytes))
+            }
             PeerFrameOp::VmStopRemote => {
                 let vm_id_hex: String = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmStopRemote: {e}")))?;
@@ -3574,6 +3595,12 @@ impl FabricDaemon {
                 timeout_ms,
             } => match self.vm_wait(&vm_id_hex, timeout_ms).await {
                 Ok((exited, serial)) => DaemonControlResp::VmOutput { exited, serial },
+                Err(e) => DaemonControlResp::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonControlReq::StackMember(req) => match self.stack_member(&req).await {
+                Ok(answer) => DaemonControlResp::StackMember(answer),
                 Err(e) => DaemonControlResp::Error {
                     message: e.to_string(),
                 },
