@@ -109,9 +109,30 @@ impl AppleVirtualizationDriver {
     }
 }
 
+/// A directory of the host that a guest is shown, and whether it can only read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedDir {
+    pub source: PathBuf,
+    pub read_only: bool,
+}
+
+/// Directories of the host by the name that the guest finds them under.
+type SharedDirs = std::collections::BTreeMap<String, SharedDir>;
+
+/// The directories that the guest is to see from now on, and where to say that it does.
+#[cfg(target_os = "macos")]
+struct ShareUpdate {
+    dirs: SharedDirs,
+    done: std::sync::mpsc::SyncSender<Result<(), String>>,
+}
+
 /// Handle to a running interactive `Virtualization.framework` guest.
 pub struct LiveVzVmHandle {
     vsock_socket: PathBuf,
+    #[cfg(target_os = "macos")]
+    shared_dirs: std::sync::Mutex<SharedDirs>,
+    #[cfg(target_os = "macos")]
+    share_tx: std::sync::mpsc::Sender<ShareUpdate>,
     #[cfg(target_os = "macos")]
     serial_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     #[cfg(target_os = "macos")]
@@ -161,6 +182,43 @@ impl LiveVzVmHandle {
         #[cfg(not(target_os = "macos"))]
         {
             String::new()
+        }
+    }
+
+    /// Show the running guest the directory `dir` as the entry `name` of its virtio-fs device [`BINDS_TAG`](fabric_schema::guest_rpc::BINDS_TAG). Fails if the guest was started without a virtual socket, and so without an agent to mount it.
+    pub fn attach_dir(&self, name: &str, dir: SharedDir) -> Result<(), String> {
+        self.change_dirs(|dirs| match dirs.insert(name.to_owned(), dir) {
+            None => Ok(()),
+            Some(_) => Err(format!("there is a share {name} already")),
+        })
+    }
+
+    /// Take the entry `name` of that device away from the guest.
+    pub fn detach_dir(&self, name: &str) -> Result<(), String> {
+        self.change_dirs(|dirs| match dirs.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(format!("there is no share {name}")),
+        })
+    }
+
+    /// Apply `change` to the directories that the guest sees. They stay as they are if it fails.
+    fn change_dirs(&self, change: impl FnOnce(&mut SharedDirs) -> Result<(), String>) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut current = self.shared_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut dirs = current.clone();
+            change(&mut dirs)?;
+            let (done, applied) = std::sync::mpsc::sync_channel(1);
+            let stopped = |_| "the VM is not running".to_string();
+            self.share_tx.send(ShareUpdate { dirs: dirs.clone(), done }).map_err(|_| stopped(()))?;
+            applied.recv().map_err(|_| stopped(()))??;
+            *current = dirs;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = change;
+            Err("LiveVzVmHandle is only supported on macOS hosts".to_string())
         }
     }
 
@@ -661,6 +719,44 @@ fn bridge_vz_conn_to_unix(
     drop(conn);
 }
 
+/// Have the virtio-fs device `BINDS_TAG` of `vm` show `dirs`.
+#[cfg(target_os = "macos")]
+fn show_dirs(vm: &SendSyncVm, queue: &dispatch2::DispatchQueue, dirs: &SharedDirs) -> Result<(), String> {
+    use fabric_schema::guest_rpc::BINDS_TAG;
+    use objc2::AnyThread;
+    use objc2_foundation::{NSDictionary, NSString, NSURL};
+    use objc2_virtualization::{VZMultipleDirectoryShare, VZSharedDirectory, VZVirtioFileSystemDevice};
+
+    let mut shown = Err(format!("the VM has no virtio-fs device {BINDS_TAG}"));
+    queue.exec_sync(|| {
+        // SAFETY: this runs on the queue of the VM, as its devices require. The names are those of files, and the objects are retained by the ones they are given to.
+        unsafe {
+            let device = vm.0.directorySharingDevices().iter().find_map(|device| {
+                let device = device.downcast::<VZVirtioFileSystemDevice>().ok()?;
+                (device.tag().to_string() == BINDS_TAG).then_some(device)
+            });
+            let Some(device) = device else { return };
+            let names: Vec<_> = dirs.keys().map(|name| NSString::from_str(name)).collect();
+            let sources: Vec<_> = dirs
+                .values()
+                .map(|dir| {
+                    let path = NSString::from_str(&dir.source.display().to_string());
+                    let url = NSURL::fileURLWithPath_isDirectory(&path, true);
+                    VZSharedDirectory::initWithURL_readOnly(VZSharedDirectory::alloc(), &url, dir.read_only)
+                })
+                .collect();
+            let names: Vec<&NSString> = names.iter().map(|name| &**name).collect();
+            let share = VZMultipleDirectoryShare::initWithDirectories(
+                VZMultipleDirectoryShare::alloc(),
+                &NSDictionary::from_retained_objects(&names, &sources),
+            );
+            device.setShare(Some(&share));
+            shown = Ok(());
+        }
+    });
+    shown
+}
+
 #[cfg(target_os = "macos")]
 fn start_live_macos_vz(
     cfg: &VzVmConfig,
@@ -682,7 +778,7 @@ fn start_live_macos_vz(
         VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
         VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration,
         VZGraphicsDeviceConfiguration, VZLinuxBootLoader, VZMACAddress,
-        VZNATNetworkDeviceAttachment,
+        VZMultipleDirectoryShare, VZNATNetworkDeviceAttachment,
         VZNetworkDeviceAttachment,
         VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortAttachment,
         VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
@@ -786,6 +882,7 @@ fn start_live_macos_vz(
     let running_thr = Arc::clone(&running);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (share_tx, share_rx) = mpsc::channel::<ShareUpdate>();
     let nested_supported = AppleVirtualizationDriver::is_nested_virtualization_supported();
 
     let vm_thread = std::thread::spawn(move || {
@@ -920,6 +1017,16 @@ fn start_live_macos_vz(
                     dev.setShare(Some(&share_super));
                     dir_devs.push(Retained::into_super(dev));
                 }
+                // A device cannot be plugged in later, but what this one shows can change. Only a guest with an agent can mount that.
+                if cfg_owned.enable_vsock {
+                    let share = VZMultipleDirectoryShare::init(VZMultipleDirectoryShare::alloc());
+                    let dev = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                        VZVirtioFileSystemDeviceConfiguration::alloc(),
+                        &NSString::from_str(fabric_schema::guest_rpc::BINDS_TAG),
+                    );
+                    dev.setShare(Some(&share));
+                    dir_devs.push(Retained::into_super(dev));
+                }
                 #[cfg(target_arch = "aarch64")]
                 {
                     use objc2_virtualization::{
@@ -1045,6 +1152,9 @@ fn start_live_macos_vz(
                     if stop_rx.try_recv().is_ok() {
                         break;
                     }
+                    while let Ok(update) = share_rx.try_recv() {
+                        let _ = update.done.send(show_dirs(&vm, &queue, &update.dirs));
+                    }
                     if let Some(ref sock_dev_ref) = sock_dev {
                         match host_listener.accept() {
                             Ok((stream, _)) => {
@@ -1159,6 +1269,8 @@ fn start_live_macos_vz(
     match ready_rx.recv_timeout(Duration::from_secs(30)) {
         Ok(Ok(())) => Ok(LiveVzVmHandle {
             vsock_socket: vsock_unix_socket.to_path_buf(),
+            shared_dirs: Mutex::default(),
+            share_tx,
             serial_buf,
             running,
             stop_tx,
