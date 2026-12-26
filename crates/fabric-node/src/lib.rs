@@ -18,6 +18,7 @@ pub mod daemon_swap;
 pub mod durable_disk;
 pub mod enrolment;
 pub mod failover;
+mod gpu_session;
 mod host_sandbox;
 pub mod hw_identity;
 pub mod l2_tcp_bridge;

@@ -7,9 +7,9 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -21,7 +21,7 @@ use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
     GuestExecId, GuestFleetReq, GuestFleetResp, PoolExecNodeResult, PoolNodeRefusal,
 };
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use tempfile::TempDir;
 
 /// The program a guest puts in the place of commands that run elsewhere, and a fleet that gives every request the same answer. Every user can reach both.
@@ -537,10 +537,70 @@ fn the_preload_library_sends_native_gpu_commands_to_a_gpu_host() {
     let output = run_hooked(&fleet, "LOCAL\n", &[("FABRIC_GPU_NATIVE", "1")], SHOW_DEPTH);
     assert_eq!((output.status.code(), stdout(&output)), (Some(5), "elsewhere\n"), "{output:?}");
     let requests = fleet.requests();
-    let [GuestFleetReq::FleetExec { require_gpu: Some(backend), .. }] = &requests[..] else {
+    let [GuestFleetReq::FleetExecGpu { backend, .. }] = &requests[..] else {
         panic!("{requests:?}")
     };
     assert_eq!(backend, "cuda");
+}
+
+/// Start `script`, which needs a GPU, in a guest that gets one. Returns the command and the end of its connection that the host has. The host takes the GPU back when the connection closes.
+fn start_with_gpu(script: &str) -> (Child, UnixStream) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("fleet.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stub = Command::new(env!("CARGO_BIN_EXE_fabric-guest-init"))
+        .args(["__stub-exec", "--gpu-native", "cuda", "--depth1", "--", "bash", "-c", script])
+        .env("FABRIC_STUB_EXEC_UNIX", &socket)
+        .env_remove("FABRIC_REMEXEC_DEPTH")
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut host, _) = listener.accept().unwrap();
+    let request: GuestFleetReq = read_frame(&mut host).unwrap();
+    assert!(matches!(&request, GuestFleetReq::FleetExecGpu { backend, .. } if backend == "cuda"), "{request:?}");
+    write_frame(&mut host, &GuestFleetResp::DeviceAttached).unwrap();
+    (stub, host)
+}
+
+fn assert_open(host: &mut UnixStream) {
+    host.set_nonblocking(true).unwrap();
+    let open = host.read(&mut [0]).unwrap_err();
+    assert_eq!(open.kind(), std::io::ErrorKind::WouldBlock);
+    host.set_nonblocking(false).unwrap();
+}
+
+#[test]
+fn a_gpu_stays_until_what_its_command_started_has_ended() {
+    let (mut stub, mut host) =
+        start_with_gpu("echo depth $FABRIC_REMEXEC_DEPTH; exec 3<&0; cat <&3 >/dev/null & exit 4");
+    let input = stub.stdin.take();
+    let output = stub.wait_with_output().unwrap();
+    assert_eq!((output.status.code(), stdout(&output)), (Some(4), "depth 1\n"));
+
+    assert_open(&mut host);
+    drop(input);
+    assert_eq!(host.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_command_that_closes_what_it_inherits_keeps_its_gpu() {
+    let (mut stub, mut host) = start_with_gpu(
+        r#"for fd in /proc/$$/fd/*; do fd=${fd##*/}; if [ $fd -gt 2 ]; then eval "exec $fd>&-"; fi; done
+           trap got=1 INT; pgrep -P $$; echo closed; until [ $got ]; do sleep 0.01; done; echo signalled; read _; exit 4"#,
+    );
+    let input = stub.stdin.take();
+    let mut output = BufReader::new(stub.stdout.take().unwrap()).lines();
+    // Its first line would be a child that the command did not start.
+    assert_eq!(output.next().unwrap().unwrap(), "closed");
+    // As a key of the terminal does it.
+    kill_process_group(Pid::from_child(&stub), Signal::INT).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "signalled");
+    assert_open(&mut host);
+    drop(input);
+    assert_eq!(stub.wait().unwrap().code(), Some(4));
+    assert_eq!(host.read(&mut [0]).unwrap(), 0);
 }
 
 /// The command that comes back is marked, or the hook would hand it to the fleet for ever.

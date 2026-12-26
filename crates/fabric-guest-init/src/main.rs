@@ -9,6 +9,8 @@ use fabric_guest_init::agent::{run_ns_exec_helper, run_offload_cli, run_pty_exec
 #[cfg(unix)]
 use fabric_guest_init::devtrap::run_devtrap_exec;
 #[cfg(unix)]
+use fabric_guest_init::held_connection::{HOLD_ARG, hold};
+#[cfg(unix)]
 use fabric_guest_init::pid1::run_guest_init;
 #[cfg(unix)]
 use fabric_guest_init::seams::{
@@ -38,6 +40,10 @@ fn main() -> ExitCode {
         }
         if args.get(1).map(String::as_str) == Some("__stub-exec") {
             let code = run_stub_exec(&args[2..]);
+            return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+        }
+        if args.get(1).map(String::as_str) == Some(HOLD_ARG) {
+            let code = hold(&args[2..]);
             return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
         }
     }

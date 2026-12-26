@@ -24,7 +24,7 @@ use crate::workspace::WorkspaceBundleManifest;
 pub(crate) const X86_WARM_KEY: &str = "x86_64";
 
 /// How the guests of this daemon are attested. It starts none that keeps its memory from the host, so only the signature of what it started vouches for one.
-const GUEST_ATTESTATION: AttestationProfile = AttestationProfile::SignedArtifactOnly;
+pub(crate) const GUEST_ATTESTATION: AttestationProfile = AttestationProfile::SignedArtifactOnly;
 
 const WARM_VM_PREFIX: &str = "warm-exec-";
 
@@ -34,7 +34,7 @@ pub(crate) fn warm_vm_name(key: &str) -> String {
 }
 
 /// Directory of a command that names none.
-const WORKSPACE: &str = "/workspace";
+pub(crate) const WORKSPACE: &str = "/workspace";
 
 fn no_peer_for(arch: &str) -> FabricError {
     FabricError::NotFound(format!("no fleet peer found for arch '{arch}'"))
@@ -45,7 +45,6 @@ fn no_peer_for(arch: &str) -> FabricError {
 pub(crate) struct OffloadTarget {
     pub(crate) peer: Option<String>,
     pub(crate) arch: Option<String>,
-    pub(crate) require_gpu: Option<String>,
 }
 
 /// The microVM whose root filesystem a command gets on a peer.
@@ -128,26 +127,26 @@ pub(crate) fn spec_of(
 }
 
 /// One command on its way to a peer. It carries what an [`ExecSpec`] does not say, and keeps the whole answer of the peer, of which `remexec` hands on only the output.
-struct PeerCommand<'a> {
+pub(crate) struct PeerCommand<'a> {
     daemon: &'a FabricDaemon,
     request: ExecRunPayload,
     outcome: Mutex<Option<RemoteExecOutcome>>,
 }
 
 impl<'a> PeerCommand<'a> {
-    const fn new(daemon: &'a FabricDaemon, request: ExecRunPayload) -> Self {
+    pub(crate) const fn new(daemon: &'a FabricDaemon, request: ExecRunPayload) -> Self {
         Self { daemon, request, outcome: Mutex::new(None) }
     }
 
     /// The answer of the peer, after [`PeerRunner::run`] succeeded.
-    fn into_outcome(self) -> FabricResult<RemoteExecOutcome> {
+    pub(crate) fn into_outcome(self) -> FabricResult<RemoteExecOutcome> {
         let outcome = self.outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
         outcome.ok_or_else(|| FabricError::InvalidState("the command was sent to no peer".into()))
     }
 }
 
 /// The process sandbox that a host with the operating system `os` puts around a command that shares its GPU.
-fn gpu_sandbox_of(os: &str) -> Option<GpuSandbox> {
+pub(crate) fn gpu_sandbox_of(os: &str) -> Option<GpuSandbox> {
     match os {
         "linux" => Some(GpuSandbox::LinuxBubblewrap),
         "macos" => Some(GpuSandbox::MacosSeatbelt),
@@ -165,10 +164,12 @@ impl PeerRunner for PeerCommand<'_> {
         spec: &ExecSpec,
     ) -> FabricResult<ExecOutput> {
         let known = self.daemon.peers.lock().await.get(&peer).cloned();
-        let peer = known.ok_or_else(|| {
-            // Its own warm microVM would need the disk that the microVM of the session has open.
-            FabricError::Unsupported(format!("{} is no peer of this host", hex_encode(&peer.0)))
-        })?;
+        // This host runs a command only in its sandbox: its warm microVM would need the disk that the microVM of the session has open.
+        let runs_here = peer == self.daemon.identity.host_id
+            && matches!(environment, PeerEnvironment::GpuSandbox { .. });
+        if known.is_none() && !runs_here {
+            return Err(FabricError::Unsupported(format!("{} is no peer of this host", hex_encode(&peer.0))));
+        }
         let mut request = ExecRunPayload {
             command: spec.argv.clone(),
             env: (!spec.env.is_empty()).then(|| spec.env.clone()),
@@ -184,15 +185,19 @@ impl PeerRunner for PeerCommand<'_> {
                 request.gpu_native = None;
             }
             PeerEnvironment::GpuSandbox { sandbox } => {
-                if request.gpu_native.is_none() || gpu_sandbox_of(&peer.meta.os) != Some(sandbox) {
+                let os = known.as_ref().map_or(std::env::consts::OS, |peer| peer.meta.os.as_str());
+                if request.gpu_native.is_none() || gpu_sandbox_of(os) != Some(sandbox) {
                     return Err(FabricError::Unsupported(format!(
-                        "peer {} has no {sandbox:?} for this command",
-                        peer.meta.node_name
+                        "{} has no {sandbox:?} for this command",
+                        hex_encode(&peer.0)
                     )));
                 }
             }
         }
-        let outcome = self.daemon.send_to(&peer, &request).await?;
+        let outcome = match &known {
+            Some(peer) => self.daemon.send_to(peer, &request).await?,
+            None => self.daemon.run_exec_on_host(&request).await?,
+        };
         let output = ExecOutput {
             exit_code: outcome.exit_code,
             stdout: outcome.stdout.clone(),
@@ -346,6 +351,32 @@ impl FabricDaemon {
         }
     }
 
+    /// The workspace of `vm_id_hex`, for a command that gets one.
+    pub(crate) async fn packed_workspace(
+        &self,
+        vm_id_hex: Option<&str>,
+    ) -> FabricResult<Option<WorkspaceBundleManifest>> {
+        match vm_id_hex {
+            Some(id) => self.pack_local_workspace(id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The answer to a guest for a command that ended with `outcome`. The files that it changed go back to the workspace of `workspace_of`.
+    pub(crate) async fn exec_result(
+        &self,
+        workspace_of: Option<&str>,
+        outcome: RemoteExecOutcome,
+    ) -> GuestFleetResp {
+        self.return_workspace(workspace_of, outcome.updated_workspace).await;
+        GuestFleetResp::ExecResult {
+            executed_on_node: outcome.executed_on_node,
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        }
+    }
+
     /// Run `command` for the guest `vm_id_hex`; its working directory is always the workspace.
     pub(crate) async fn serve_fleet_exec(
         &self,
@@ -358,21 +389,12 @@ impl FabricDaemon {
         let needs_process_support = command.needs_process_support();
         let outcome = self.fleet_exec(vm_id_hex, target, command, stdin, sync_workspace).await;
         match outcome {
-            Ok(outcome) => {
-                let workspace_of = vm_id_hex.filter(|_| sync_workspace);
-                self.return_workspace(workspace_of, outcome.updated_workspace).await;
-                GuestFleetResp::ExecResult {
-                    executed_on_node: outcome.executed_on_node,
-                    exit_code: outcome.exit_code,
-                    stdout: outcome.stdout,
-                    stderr: outcome.stderr,
-                }
-            }
+            Ok(outcome) => self.exec_result(vm_id_hex.filter(|_| sync_workspace), outcome).await,
             Err(e) => refusal(e, needs_process_support),
         }
     }
 
-    /// Run `command` where `target` says, or on the best host for it. With the root filesystem of the guest it runs only in a warm microVM of a peer. A command for a GPU and one without such a root filesystem run in the process sandbox of a host, this one included.
+    /// Run `command` where `target` says, or on the best host for it. With the root filesystem of the guest it runs only in a warm microVM of a peer. A command without such a root filesystem runs in the process sandbox of a host, this one included.
     ///
     /// Fails with `Unsupported` if a command with process state or an id has not started.
     async fn fleet_exec(
@@ -390,31 +412,25 @@ impl FabricDaemon {
             e if needs_process_support => FabricError::Unsupported(e.to_string()),
             e => e,
         };
-        let OffloadTarget { peer, arch, require_gpu } = target;
+        let OffloadTarget { peer, arch } = target;
         let arch = arch.unwrap_or_else(|| std::env::consts::ARCH.to_string());
         let guest = match vm_id_hex {
-            Some(id) if require_gpu.is_none() => {
-                self.offload_source_name(id).await.map(|name| (id, name))
-            }
-            _ => None,
+            Some(id) => self.offload_source_name(id).await.map(|name| (id, name)),
+            None => None,
         };
-        let workspace_manifest = match vm_id_hex {
-            Some(id) if sync_workspace => {
-                Some(self.pack_local_workspace(id).await.map_err(not_started)?)
-            }
-            _ => None,
-        };
+        let workspace_of = vm_id_hex.filter(|_| sync_workspace);
+        let workspace_manifest = self.packed_workspace(workspace_of).await.map_err(not_started)?;
         let request = ExecRunPayload {
             command: command.argv,
-            timeout_secs: if require_gpu.is_some() { 300 } else { 60 },
+            timeout_secs: 60,
             workspace_manifest,
             source_vm_name: guest.as_ref().map(|(_, name)| name.clone()),
             rootfs_digest: None,
             rootfs_epoch: None,
             env: (!command.env.is_empty()).then_some(command.env),
             cwd: Some(command.cwd.unwrap_or_else(|| WORKSPACE.to_string())),
-            attestation: require_gpu.is_some().then_some(GUEST_ATTESTATION),
-            gpu_native: require_gpu.clone(),
+            attestation: None,
+            gpu_native: None,
             exec_id: command.exec_id,
             process: command.process,
             stdin,
@@ -450,19 +466,9 @@ impl FabricDaemon {
             return command.into_outcome();
         }
 
-        let peer = match (named, &require_gpu) {
-            (Some(peer), _) => Some(peer),
-            (None, Some(backend)) => {
-                let peer = self.choose_with_gpu(backend).await;
-                let is_here = || crate::daemon_m19::host_matches_gpu_backend(&self.host_caps.gpus, backend);
-                if peer.is_none() && !is_here() {
-                    return Err(not_started(FabricError::NotFound(format!(
-                        "no fleet host found with GPU backend '{backend}'"
-                    ))));
-                }
-                peer
-            }
-            (None, None) => {
+        let peer = match named {
+            Some(peer) => Some(peer),
+            None => {
                 let peer = self.choose_best(&arch).await;
                 if peer.is_none() && std::env::consts::ARCH != arch {
                     return Err(not_started(no_peer_for(&arch)));

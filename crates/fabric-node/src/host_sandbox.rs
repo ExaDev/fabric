@@ -64,6 +64,10 @@ impl crate::daemon::FabricDaemon {
             "this operating system has no process sandbox for a command of the fleet".into(),
         ))
     }
+
+    pub(crate) async fn working_sandbox(&self) -> Option<fabric_schema::gpu::GpuSandbox> {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -77,14 +81,10 @@ mod imp {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use devlease::gpu_policy::{
-        CudaApiSurface, GpuApi, GpuBinding, GpuOffer, GpuSession, GpuWorkload, decide_gpu_dispatch,
-    };
+    use devlease::gpu_policy::{GpuBinding, GpuOffer, GpuSession, decide_gpu_dispatch};
     use devlease::gpu_sandbox::{LINUX_WORKSPACE_DIR, ProbedSandbox, SandboxRequest};
     use fabric_schema::gpu::{GpuDispatchDecision, GpuDispatchPath, GpuSandbox};
-    use fabric_schema::runtime::{
-        AttestationProfile, IsolationClass, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
-    };
+    use fabric_schema::runtime::RuntimeId;
     use fabric_traits::{FabricError, FabricResult};
     use fabric_vmm::guest_owner::OwnerStore;
     use tokio::io::AsyncWriteExt;
@@ -92,6 +92,7 @@ mod imp {
 
     use super::{GpuRequest, HostCommand, HostOutcome};
     use crate::daemon::FabricDaemon;
+    use crate::gpu_session::{gpu_workload, runtime_of_session};
     use crate::workspace::validate_safe_rel_path;
 
     type Probe = fn(&Path) -> FabricResult<ProbedSandbox>;
@@ -242,6 +243,16 @@ mod imp {
     }
 
     impl FabricDaemon {
+        /// Where the directories of the commands are.
+        fn sandbox_root(&self) -> PathBuf {
+            self.config.state_dir.join("exec-work")
+        }
+
+        /// The process sandbox of this host, if it works.
+        pub(crate) async fn working_sandbox(&self) -> Option<GpuSandbox> {
+            self.host_sandbox.get(&self.sandbox_root()).await.ok().map(ProbedSandbox::kind)
+        }
+
         /// Run `command` in the process sandbox of this host.
         ///
         /// # Errors
@@ -254,7 +265,7 @@ mod imp {
             let Some((program, arguments)) = command.argv.split_first() else {
                 return Err(FabricError::InvalidState("a command needs a program".into()));
             };
-            let root = self.config.state_dir.join("exec-work");
+            let root = self.sandbox_root();
             let node = &self.identity.node_name;
             let sandbox = self.host_sandbox.get(&root).await.map_err(|e| {
                 FabricError::Unsupported(format!(
@@ -323,11 +334,8 @@ mod imp {
             let refused = |why: String| {
                 FabricError::Unsupported(format!("{node} does not run a command for {}: {why}", gpu.backend))
             };
-            // A command that asks for the host's GPU stack needs all of it.
-            let (workload, api) = match gpu.backend.to_ascii_lowercase().as_str() {
-                "cuda" => (GpuWorkload::Cuda(CudaApiSurface::FullStack), GpuApi::Cuda),
-                "metal" => (GpuWorkload::MetalProcess, GpuApi::Metal),
-                _ => return Err(refused("no sandbox shows such a GPU".into())),
+            let Some((workload, api)) = gpu_workload(gpu.backend) else {
+                return Err(refused("no sandbox shows such a GPU".into()));
             };
             let Some(attestation) = gpu.attestation else {
                 return Err(refused("the request does not say how its session is attested".into()));
@@ -340,7 +348,7 @@ mod imp {
                 free_vram_bytes: 0,
                 inflight: 0,
             });
-            let runtime = asking_runtime(attestation)?;
+            let runtime = runtime_of_session(RuntimeId::CORE_KVM, attestation)?;
             let session = GpuSession {
                 host_id: self.identity.host_id,
                 runtime: &runtime,
@@ -357,28 +365,6 @@ mod imp {
                 GpuDispatchDecision::Refuse { reason } => Err(refused(format!("{reason:?}"))),
             }
         }
-    }
-
-    /// The runtime of a session that is attested by `attestation`. The policy reads its isolation class, and the rest only for a device that it could pass through, which this host does not offer.
-    fn asking_runtime(attestation: &AttestationProfile) -> FabricResult<RuntimeCapabilities> {
-        let isolation = match attestation {
-            AttestationProfile::HardwareTeeQuote { .. } => IsolationClass::ConfidentialVm,
-            AttestationProfile::SignedArtifactOnly | AttestationProfile::SignedWorkerQuote => {
-                IsolationClass::HardwareVm
-            }
-        };
-        let runtime_id = RuntimeId::new(RuntimeId::CORE_KVM)
-            .map_err(|e| FabricError::InvalidState(format!("name the runtime: {e}")))?;
-        Ok(RuntimeCapabilities {
-            runtime_id,
-            supported_media_types: Vec::new(),
-            state_presenters: Vec::new(),
-            liveness_and_idle_source: LivenessAndIdleSource::HostFlowAndProxy,
-            attestation_profile: attestation.clone(),
-            max_concurrent_claims: 1,
-            extra: BTreeMap::new(),
-        }
-        .with_isolation_class(isolation))
     }
 
     async fn run_to_end(

@@ -39,6 +39,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::durable_disk::DurableDiskStore;
 use crate::enrolment::SignedOwnership;
 use crate::failover::ClusterVmLease;
+use crate::gpu_session::{GpuCommand, GpuDevices};
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
 use crate::vm_slots::{SlotContent, SlotKind, VmSlots};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
@@ -1921,6 +1922,7 @@ pub struct FabricDaemon {
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
     pub(crate) host_sandbox: Arc<HostSandbox>,
+    pub(crate) gpu_devices: Arc<GpuDevices>,
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
@@ -2136,6 +2138,7 @@ impl FabricDaemon {
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
             host_sandbox: Arc::default(),
+            gpu_devices: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(StopSignal::default()),
@@ -6557,12 +6560,26 @@ impl FabricDaemon {
                 sync_workspace,
                 require_gpu,
             } => {
-                let target = OffloadTarget { peer, arch, require_gpu };
-                let command = VmCommand { argv, ..Default::default() };
-                let resp = self
-                    .serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace)
-                    .await;
-                if let Ok(b) = send_resp(resp) {
+                let resp = match require_gpu {
+                    // This guest expects only an outcome, so it cannot start the command itself on a device that it gets.
+                    Some(backend) => {
+                        let command = GpuCommand { peer, backend, argv, sync_workspace };
+                        self.serve_gpu_command(vm_id_hex, command, None).await
+                    }
+                    None => {
+                        let target = OffloadTarget { peer, arch };
+                        let command = VmCommand { argv, ..Default::default() };
+                        Some(self.serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace).await)
+                    }
+                };
+                if let Some(Ok(b)) = resp.map(send_resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetExecGpu { peer, backend, argv, sync_workspace } => {
+                let command = GpuCommand { peer, backend, argv, sync_workspace };
+                let resp = self.serve_gpu_command(vm_id_hex, command, Some(&mut stream)).await;
+                if let Some(Ok(b)) = resp.map(send_resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
@@ -6574,7 +6591,7 @@ impl FabricDaemon {
                 exec_id,
                 process,
             } => {
-                let target = OffloadTarget { peer, arch, require_gpu: None };
+                let target = OffloadTarget { peer, arch };
                 let command = VmCommand { argv, exec_id, process, ..Default::default() };
                 let resp = self
                     .serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace)

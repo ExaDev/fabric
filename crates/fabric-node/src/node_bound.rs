@@ -50,7 +50,7 @@ impl FabricDaemon {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use fabric_schema::clock::BootTime;
     use fabric_schema::lease::Digest32;
     use fabric_traits::NodeBoundHandler;
@@ -68,7 +68,7 @@ mod tests {
     const GPU: &str = "0000:41:00.0";
 
     /// The path of the API socket has to fit in a socket address, which the default directory of macOS leaves no room for.
-    fn short_dir() -> tempfile::TempDir {
+    pub(crate) fn short_dir() -> tempfile::TempDir {
         tempfile::tempdir_in("/tmp").unwrap()
     }
 
@@ -78,8 +78,8 @@ mod tests {
         daemon.slots.claim(SlotKind::CloudHypervisor, &content, 1, 1 << 30).await.unwrap()
     }
 
-    /// The VM `app` of `daemon` and its session. Its VMM plugs in every device.
-    async fn app(daemon: &FabricDaemon) -> (String, [u8; 16]) {
+    /// The VM `app` of `daemon` and its session. Its VMM plugs in every device, and has let go of it when asked.
+    pub(crate) async fn app(daemon: &FabricDaemon) -> (String, [u8; 16]) {
         let vm = slot(daemon).await;
         let dir = daemon.slots.cloud_hypervisor().slot_dir(vm).await.unwrap();
         let api = UnixListener::bind(dir.join("ch-api.sock")).unwrap();
@@ -87,7 +87,12 @@ mod tests {
             loop {
                 let (mut stream, _) = api.accept().await.unwrap();
                 let mut request = Vec::new();
-                while !request.ends_with(b"}") {
+                let is_whole = |request: &[u8]| {
+                    // A question has no body.
+                    let end: &[u8] = if request.starts_with(b"GET ") { b"\r\n\r\n" } else { b"}" };
+                    request.ends_with(end)
+                };
+                while !is_whole(&request) {
                     stream.read_buf(&mut request).await.unwrap();
                 }
                 let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
