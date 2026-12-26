@@ -200,6 +200,7 @@ pub(crate) mod tests {
             state_json: b"{}".to_vec(),
             workspace_manifest: Some(lost_workspace()),
             checkpoint_digest: Digest32([0; 32]),
+            gpu: None,
         };
         let cutover = minicbor::to_vec(cutover).unwrap();
         let frame = sign_peer_frame(a.identity(), 1, PeerFrameOp::LiveMigCutover, cutover);
@@ -247,6 +248,7 @@ pub(crate) mod tests {
             state_cbor: Vec::new(),
             workspace_manifest: Some(lost_workspace()),
             checkpoint_digest: Digest32([0; 32]),
+            gpu: None,
         };
         let cutover = minicbor::to_vec(cutover).unwrap();
         let frame = sign_peer_frame(a.identity(), 1, PeerFrameOp::CoreVmmMigCutover, cutover);

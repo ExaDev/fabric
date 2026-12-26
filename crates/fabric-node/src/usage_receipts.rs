@@ -680,12 +680,14 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use fabric_schema::cose::TierPerfWeight;
+    use fabric_schema::guest_rpc::{CudaRpcOp, GuestFleetReq};
     use fabric_vmm::core_vmm::protocol::CoreVmmWorkerReq;
 
     use super::*;
     use crate::daemon::PersistentVmRecord;
     use crate::daemon::tests::{enrolled_pair, track_fake_vm};
     use crate::enrolment::tests::enrol_for;
+    use crate::gpu_rpc::{GpuSessionReq, SessionName};
 
     const T_MS: u64 = 2_000;
     const GRACE_MS: u64 = 1_500;
@@ -849,11 +851,21 @@ mod tests {
         let denied = |e: FabricError| assert!(matches!(e, FabricError::Denied(_)), "{e}");
         denied(provider.claim_processors(VM).await.map(drop).unwrap_err());
         denied(provider.refuse_overdue_consumer(host).unwrap_err());
-        for op in [PeerFrameOp::ExecRun, PeerFrameOp::VmBootRemote, PeerFrameOp::GpuDispatchRemote] {
-            let peer = consumer.peers.lock().await[&provider.identity.host_id].clone();
-            let refused = consumer.call_peer_entry(&peer, op, Vec::new()).await.unwrap_err();
+        let peer = consumer.peers.lock().await[&provider.identity.host_id].clone();
+        let request = Box::new(GuestFleetReq::CudaRpc { op: CudaRpcOp::MemGetInfo });
+        let gpu_call = minicbor::to_vec(GpuSessionReq::Call { session: None, request }).unwrap();
+        for (op, payload) in [
+            (PeerFrameOp::ExecRun, Vec::new()),
+            (PeerFrameOp::VmBootRemote, Vec::new()),
+            (PeerFrameOp::GpuDispatchRemote, Vec::new()),
+            (PeerFrameOp::GpuSession, gpu_call),
+        ] {
+            let refused = consumer.call_peer_entry(&peer, op, payload).await.unwrap_err();
             assert!(refused.to_string().contains("not counter-signed in time"), "{refused}");
         }
+        let renewal = GpuSessionReq::Renew { session: SessionName::random().unwrap() };
+        let renewal = minicbor::to_vec(renewal).unwrap();
+        consumer.call_peer_entry(&peer, PeerFrameOp::GpuSession, renewal).await.unwrap();
 
         consumer.note_borrowed_vm(provider.identity.host_id, &info, asked).await.unwrap();
         wait_for(1, "the microVM runs again", || directions(&orders) == [false, true]).await;

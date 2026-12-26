@@ -41,6 +41,7 @@ use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::failover::ClusterVmLease;
 use crate::vm_slots::{SlotContent, SlotKind};
 use crate::daemon_swap::SwapHandover;
+use crate::gpu_rpc::GpuLease;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
@@ -143,6 +144,9 @@ pub(crate) struct LiveMigCutoverReq {
     pub workspace_manifest: Option<WorkspaceBundleManifest>,
     #[n(6)]
     pub checkpoint_digest: Digest32,
+    /// The GPU session that the VM takes along.
+    #[n(7)]
+    pub gpu: Option<GpuLease>,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -959,6 +963,7 @@ impl FabricDaemon {
     async fn finalize_restored_kvm_vm(
         &self,
         st: LiveMigStaging,
+        gpu: Option<GpuLease>,
         resume: bool,
     ) -> FabricResult<(DaemonVmInfo, u64)> {
         let t0 = Instant::now();
@@ -1022,6 +1027,8 @@ impl FabricDaemon {
                 last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
             },
         );
+        // Before the guest can reach this host, so that its first call finds its session.
+        self.gpu_sessions.take_over(&st.dst_vm_id_hex, gpu);
         #[cfg(unix)]
         if let Some(listener) = st.fleet_listener {
             self.spawn_guest_fleet_proxy(
@@ -1086,7 +1093,7 @@ impl FabricDaemon {
         if let Some(ref ws) = req.workspace_manifest {
             self.hydrate_workspace_dir(&st.workspace_dir, owner_store(true), ws).await?;
         }
-        let (mut info, restore_ms) = self.finalize_restored_kvm_vm(st, true).await?;
+        let (mut info, restore_ms) = self.finalize_restored_kvm_vm(st, req.gpu, true).await?;
         info.last_snapshot_root = Some(req.checkpoint_digest);
         if let Some(v) = self.vms.lock().await.get_mut(&info.vm_id_hex) {
             v.info.last_snapshot_root = info.last_snapshot_root;
@@ -1334,6 +1341,7 @@ impl FabricDaemon {
                 state_json,
                 workspace_manifest: manifest.clone(),
                 checkpoint_digest,
+                gpu: self.gpu_sessions.lease_of(src_vm_id_hex),
             };
             let cut_env = self
                 .call_peer_entry(
@@ -1756,8 +1764,9 @@ impl FabricDaemon {
             st.mig_id.clone()
         };
         let core_vmm_staging = self.core_vmm_mig_staging.lock().await.remove(&mig_id);
+        // The shadow has older memory than what is on the GPU, so it starts without a GPU session.
         let (_info, restore_ms) = if let Some(cst) = core_vmm_staging {
-            match self.finalize_restored_core_vmm(cst, true).await {
+            match self.finalize_restored_core_vmm(cst, None, true).await {
                 Ok(v) => v,
                 Err(e) => {
                     if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
@@ -1778,7 +1787,7 @@ impl FabricDaemon {
                     return Err(FabricError::NotFound("shadow staging already consumed".into()));
                 }
             };
-            match self.finalize_restored_kvm_vm(staging, true).await {
+            match self.finalize_restored_kvm_vm(staging, None, true).await {
                 Ok(v) => v,
                 Err(e) => {
                     if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {

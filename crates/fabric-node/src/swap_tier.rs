@@ -64,7 +64,7 @@ fn short_hash(domain: &[u8], parts: &[&[u8]]) -> [u8; 16] {
     out
 }
 
-fn random_bytes<const N: usize>() -> FabricResult<[u8; N]> {
+pub(crate) fn random_bytes<const N: usize>() -> FabricResult<[u8; N]> {
     <[u8; N]>::try_generate()
         .map_err(|e| FabricError::Transport(format!("read random bytes from the system: {e}")))
 }
