@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Tier B session sleep proxy (`SessionProxyController`):
+//! Tier A session sleep proxy (`SessionProxyController`):
 //! - `ActiveBusy <-> ActiveIdle <-> Dormant` lifecycle driven by `LivenessAndIdleSource` + `BootTime`
 //! - Single-flight `< 10 ms` `HRW(wg_vip, epoch)` dormant wake
 //! - 1-RTT keyed BLAKE3 `STREAM_RESUME` proxy recovery buffer
@@ -19,7 +19,7 @@ use fabric_schema::identity::{EntityId, HostId};
 use fabric_schema::runtime::LivenessAndIdleSource;
 use serde::{Deserialize, Serialize};
 
-/// Session operational state managed by the Tier B sleep proxy.
+/// Session operational state managed by the sleep proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProxyLifecycleState {
     ActiveBusy,
@@ -86,7 +86,7 @@ struct ProxyState {
     tap_capacity: usize,
 }
 
-/// Stateful Tier B L4/L7 sleep proxy controller.
+/// Stateful L4/L7 sleep proxy controller.
 #[derive(Debug)]
 pub struct SessionProxyController {
     inner: Mutex<ProxyState>,
