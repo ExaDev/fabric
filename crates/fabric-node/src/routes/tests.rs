@@ -7,7 +7,7 @@ use std::sync::Arc;
 use fabric_proxy::egress::Injection;
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio_rustls::TlsAcceptor;
 
 use crate::daemon::tests::{enrolled_pair, track_fake_vm};
@@ -57,6 +57,7 @@ fn route(port: u16, gateway: &FabricDaemon) -> Route {
         injection: Injection::Bearer,
         vms: BTreeSet::from([VM.to_owned()]),
         gateways: BTreeSet::from([gateway.identity().host_id]),
+        agent: None,
     })
 }
 
@@ -154,6 +155,81 @@ async fn a_request_of_a_microvm_gets_a_credential_that_no_host_has_alone() {
 
     // Without the other holder there are too few shares.
     gateway.revoke_peer(holder.identity().host_id).await.unwrap();
+    let answer = ask_as(gateway, &vm).await;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert!(requests.try_recv().is_err(), "a request was sent without the credential");
+}
+
+/// An agent at `socket` that has the credential for one server, and hands over the requests that it gets.
+fn serve_agent(socket: &Path) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    let listener = UnixListener::bind(socket).unwrap();
+    let (sender, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            stream.read_to_string(&mut request).await.unwrap();
+            sender.send(request).unwrap();
+            let answer = format!("username=git\npassword={CREDENTIAL}\n");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    received
+}
+
+#[tokio::test]
+async fn a_request_of_a_microvm_gets_the_credential_that_an_agent_of_the_host_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pair = &enrolled_pair(tmp.path()).await;
+    let [gateway, peer] = pair;
+    let authority = support::Authority::new();
+    let (port, mut requests) = serve(&authority).await;
+    gateway.egress_roots.set(authority.roots()).unwrap();
+    let with_agent = |on: &FabricDaemon| {
+        let Route::Egress(route) = route(port, on) else { unreachable!() };
+        Route::Egress(EgressRoute { agent: Some("work-git".into()), ..route })
+    };
+    let put = |route| DaemonControlReq::ProxyRoutePut { route, secret: None };
+    let refused = |answer: DaemonControlResp| matches!(answer, DaemonControlResp::Error { .. });
+
+    assert!(refused(control(gateway, &put(with_agent(gateway))).await), "the host adopted no agent yet");
+    let socket = tmp.path().join("agent.sock");
+    let mut asked = serve_agent(&socket);
+    let adopt = |socket| DaemonControlReq::AdoptAgent { name: "work-git".into(), socket };
+    let path = socket.to_str().unwrap().to_owned();
+    assert_eq!(control(gateway, &adopt(Some(path.clone()))).await, DaemonControlResp::Ack);
+    assert_eq!(control(gateway, &put(with_agent(gateway))).await, reached_all());
+
+    let vm = track_fake_vm(gateway, [1; 16], Some(VM), tmp.path().join("no-guest.sock")).await;
+    let answer = ask_as(gateway, &vm).await;
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+    let sent = requests.recv().await.unwrap();
+    assert!(sent.contains(&format!("authorization: Bearer {CREDENTIAL}\r\n")), "{sent}");
+    let request = asked.recv().await.unwrap();
+    assert!(request.contains(&format!("protocol=https\nhost=localhost:{port}\n")), "{request}");
+    let has_credential = |file: &Vec<u8>| file.windows(CREDENTIAL.len()).any(|part| part == CREDENTIAL.as_bytes());
+    assert!(!files_below(tmp.path()).iter().any(has_credential), "a host has the credential on its disk");
+
+    // A secret beside the agent, and a peer that wants the agent of another host, are refused.
+    let both = DaemonControlReq::ProxyRoutePut {
+        route: with_agent(gateway),
+        secret: secret(CREDENTIAL.as_bytes(), 1, &pair[..1]),
+    };
+    assert!(refused(control(gateway, &both).await));
+    assert_eq!(control(peer, &adopt(Some(path))).await, DaemonControlResp::Ack);
+    let answer = control(peer, &put(with_agent(gateway))).await;
+    // The gateway refuses the route as well, but only this refusal comes before any host is told of it.
+    let DaemonControlResp::Error { message } = &answer else { panic!("{answer:?}") };
+    assert!(message.contains("is made on the host that has the agent"), "{message}");
+    assert!(peer.routes.load(&forge()).unwrap().is_none(), "the peer kept a route that it could not make");
+    let record = RouteRecord { route: with_agent(gateway), secret: None };
+    let stored = StoredRoute { record, shares: Vec::new(), keeper: peer.identity.host_id };
+    let change = VaultChange::Store(Box::new(stored));
+    let stored = peer.change_route_of(&peer.resolve_target_peer("a").await.unwrap(), &change).await;
+    let Err(FabricError::Denied(why)) = &stored else { panic!("{stored:?}") };
+    assert!(why.contains("a peer cannot use an agent of this host"), "{why}");
+
+    assert_eq!(control(gateway, &adopt(None)).await, DaemonControlResp::Ack);
     let answer = ask_as(gateway, &vm).await;
     assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
     assert!(requests.try_recv().is_err(), "a request was sent without the credential");

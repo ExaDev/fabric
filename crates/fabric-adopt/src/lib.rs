@@ -5,8 +5,11 @@
 //! - Adoption postures (`ReadOnlySnapshot`, `StrictLockstep`, `ReconcileEager`, `ReconcileLazy`)
 //! - External host file mutation watcher (`watch_external_mutations`)
 //! - Authenticated host socket projection & non-Linux accelerator bridges (`macos://`, `windows://`)
+//! - Agents of the host that answer with credentials ([`auth_agent`])
 //! - Owner HID / thermal / yield preemption queue (`poll_owner_preempt_signals`)
 
+#[cfg(unix)]
+pub mod auth_agent;
 pub mod linux_watch;
 
 use std::collections::{BTreeMap, VecDeque};

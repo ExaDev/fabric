@@ -75,6 +75,14 @@ impl Route {
         }
     }
 
+    /// The name of the agent that has the credential.
+    fn agent(&self) -> Option<&str> {
+        match self {
+            Self::Egress(route) => route.agent.as_deref(),
+            Self::Ingress(_) => None,
+        }
+    }
+
     fn validate(&self) -> FabricResult<()> {
         match self {
             Self::Egress(route) => route.validate(),
@@ -85,6 +93,10 @@ impl Route {
     /// Refuse a secret that the route could not be served with.
     fn check_secret(&self, secret: Option<&[u8]>) -> FabricResult<()> {
         match (self, secret) {
+            (Self::Egress(EgressRoute { agent: Some(_), .. }), None) => Ok(()),
+            (Self::Egress(EgressRoute { agent: Some(_), .. }), Some(_)) => {
+                Err(FabricError::InvalidState("the credential of a route with an agent is the one that the agent has".into()))
+            }
             (Self::Egress(route), Some(credential)) => route.injection.field(credential).map(drop),
             (Self::Ingress(IngressRoute { tls: Some(tls), .. }), Some(key)) => tls.server_config(key).map(drop),
             (Self::Ingress(IngressRoute { tls: None, .. }), None) => Ok(()),
@@ -215,6 +227,9 @@ fn decode<T: for<'b> Decode<'b, ()>>(bytes: &[u8]) -> FabricResult<T> {
     minicbor::decode(bytes).map_err(|e| FabricError::InvalidState(format!("decode a route: {e}")))
 }
 
+/// The adopted agents of this host, beside the directories of the routes.
+const AGENTS_FILE: &str = "agents.cbor";
+
 /// What this host has of the routes, in one file for each.
 pub(crate) struct RouteStore {
     dir: PathBuf,
@@ -225,6 +240,8 @@ pub(crate) struct RouteStore {
     /// Held while this host asks for keys and sends what it encrypts with them, since a peer has one offered key for it.
     pub(crate) sending: AsyncMutex<()>,
     resharing: vaults::Resharing,
+    /// Held while the file of the adopted agents is read and written again.
+    adopting: Mutex<()>,
 }
 
 impl fmt::Debug for RouteStore {
@@ -242,6 +259,7 @@ impl RouteStore {
             offered: Mutex::default(),
             changing: AsyncMutex::default(),
             sending: AsyncMutex::default(),
+            adopting: Mutex::default(),
         })
     }
 
@@ -250,6 +268,33 @@ impl RouteStore {
             Direction::Egress => "egress",
             Direction::Ingress => "ingress",
         })
+    }
+
+    /// The sockets of the adopted agents by their names.
+    fn agents(&self) -> FabricResult<BTreeMap<String, String>> {
+        match fs::read(self.dir.join(AGENTS_FILE)) {
+            Ok(bytes) => decode(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(FabricError::Transport(format!("read the adopted agents: {e}"))),
+        }
+    }
+
+    /// The socket of the adopted agent `name`.
+    pub(crate) fn agent(&self, name: &str) -> FabricResult<String> {
+        self.agents()?
+            .remove(name)
+            .ok_or_else(|| FabricError::NotFound(format!("this host adopted no agent '{name}'")))
+    }
+
+    /// Record the agent that listens on `socket` as `name`, or forget it when that is `None`.
+    fn set_agent(&self, name: String, socket: Option<String>) -> FabricResult<()> {
+        let _changing = self.adopting.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut agents = self.agents()?;
+        match socket {
+            Some(socket) => agents.insert(name, socket),
+            None => agents.remove(&name),
+        };
+        write_state_file(&self.dir, AGENTS_FILE, &encode(&agents)?)
     }
 
     fn load(&self, key: &RouteKey) -> FabricResult<Option<StoredRoute>> {
@@ -335,6 +380,17 @@ impl RouteStore {
 }
 
 impl FabricDaemon {
+    /// Let egress routes that are made on this host name the agent at `socket` as `name`, or end that when `socket` is `None`. The routes that name it are refused from then on.
+    pub(crate) fn adopt_agent(&self, name: String, socket: Option<String>) -> FabricResult<()> {
+        if !is_route_name(&name) {
+            return Err(FabricError::InvalidState(format!("agent name '{name}' is not of a-z, 0-9 and '-'")));
+        }
+        if let Some(socket) = socket.as_deref().filter(|socket| !Path::new(socket).is_absolute()) {
+            return Err(FabricError::InvalidState(format!("'{socket}' is not an absolute path")));
+        }
+        self.routes.set_agent(name, socket)
+    }
+
     /// Give every server of `route` the route, and every holder of `secret` a share of its key. The route replaces an earlier one of the same key on all of them.
     ///
     /// Returns the names of peers that were not reached and may still have the earlier one. If the call fails, some hosts may have the new route and others the earlier one, and it has to be repeated.
@@ -342,6 +398,12 @@ impl FabricDaemon {
         route.validate()?;
         // Refused here and not at the first connection.
         route.check_secret(secret.as_ref().map(|secret| secret.value.0.as_slice()))?;
+        if let Some(agent) = route.agent() {
+            if route.servers() != BTreeSet::from([self.identity.host_id]) {
+                return Err(FabricError::Denied("a route with an agent is made on the host that has the agent".into()));
+            }
+            self.routes.agent(agent)?;
+        }
         let mut shares = BTreeMap::new();
         let mut record = RouteRecord { route, secret: None };
         let owners = self.machine_owners.lock().await.clone();
@@ -442,6 +504,9 @@ impl FabricDaemon {
             VaultChange::SubShare { key, sub_share } => return self.take_sub_share(from, &key, sub_share),
             VaultChange::Store(ref stored) if stored.keeper != from => {
                 return Err(FabricError::Denied("the vault of a route is kept by the host that it was put on".into()));
+            }
+            VaultChange::Store(ref stored) if stored.record.route.agent().is_some() => {
+                return Err(FabricError::Denied("a peer cannot use an agent of this host".into()));
             }
             VaultChange::Store(ref stored) => stored.record.route.key(),
             VaultChange::Remove(ref key) => key.clone(),

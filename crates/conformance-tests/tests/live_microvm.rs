@@ -437,6 +437,7 @@ async fn a_guest_uses_a_credential_that_it_never_has() {
         injection: Injection::Bearer,
         vms: ["client".into()].into(),
         gateways: this.clone(),
+        agent: None,
     });
     let secret = RouteSecret { value: Secret(CREDENTIAL.into()), threshold: 1, holders: this };
     let answer = host.ask(DaemonControlReq::ProxyRoutePut { route, secret: Some(secret) }).await;

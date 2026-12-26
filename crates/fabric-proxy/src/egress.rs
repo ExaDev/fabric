@@ -124,6 +124,9 @@ pub struct EgressRoute {
     /// Hosts that may open the credential, and so be the gateway.
     #[n(5)]
     pub gateways: BTreeSet<HostId>,
+    /// Name of the agent that has the credential, which the one gateway adopted. Without it, the credential is in the vault.
+    #[n(6)]
+    pub agent: Option<String>,
 }
 
 impl EgressRoute {
@@ -147,6 +150,14 @@ impl EgressRoute {
         }
         if self.gateways.is_empty() {
             return invalid(format!("route '{}' has no gateway", self.name));
+        }
+        if let Some(agent) = &self.agent {
+            if !is_route_name(agent) {
+                return invalid(format!("agent name '{agent}' is not of a-z, 0-9 and '-'"));
+            }
+            if self.gateways.len() > 1 {
+                return invalid(format!("agent '{agent}' is on one gateway, and route '{}' has more", self.name));
+            }
         }
         Ok(())
     }
@@ -369,7 +380,20 @@ mod tests {
             injection: Injection::Bearer,
             vms: BTreeSet::from(["builder".to_owned()]),
             gateways: BTreeSet::from([HostId([1; 32])]),
+            agent: None,
         }
+    }
+
+    #[test]
+    fn a_route_with_an_agent_has_the_one_gateway_that_it_is_on() {
+        let with_agent = |agent: &str| EgressRoute { agent: Some(agent.into()), ..route("") };
+        with_agent("work-git").validate().unwrap();
+        assert!(with_agent("../work").validate().is_err());
+        let mut on_two = with_agent("work-git");
+        on_two.gateways.insert(HostId([2; 32]));
+        assert!(on_two.validate().is_err());
+        on_two.agent = None;
+        on_two.validate().unwrap();
     }
 
     #[test]

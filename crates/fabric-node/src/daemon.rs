@@ -660,7 +660,7 @@ pub enum DaemonControlReq {
     ProxyRoutePut {
         #[n(0)]
         route: Route,
-        /// `None` for an ingress route without TLS, and needed for every other.
+        /// `None` for an ingress route without TLS and an egress route with an agent, and needed for every other.
         #[n(1)]
         secret: Option<RouteSecret>,
     },
@@ -801,6 +801,16 @@ pub enum DaemonControlReq {
         chain: Vec<fabric_schema::cose::CoseSign1Envelope>,
         #[n(2)]
         query: crate::records::RecordQuery,
+    },
+    /// Let egress routes of this host use a local agent that has credentials, or end that. Answered with `Ack`.
+    #[n(60)]
+    AdoptAgent {
+        /// What a route names it by.
+        #[n(0)]
+        name: String,
+        /// The Unix socket that it listens on, or `None` to end the adoption.
+        #[n(1)]
+        socket: Option<String>,
     },
 }
 
@@ -4335,6 +4345,7 @@ impl FabricDaemon {
             DaemonControlReq::ReadRecords { host, chain, query } => {
                 answer_with(self.read_records(&host, chain, query).await, DaemonControlResp::Records)
             }
+            DaemonControlReq::AdoptAgent { name, socket } => acknowledge(self.adopt_agent(name, socket)),
             DaemonControlReq::RevokePeer { host_id_hex } => {
                 match parse_host_id_hex(&host_id_hex) {
                     Ok(hid) => match self.revoke_peer(hid).await {
@@ -9422,6 +9433,7 @@ pub(crate) mod tests {
                 injection: fabric_proxy::egress::Injection::Basic { user: "u".into() },
                 vms: BTreeSet::from(["v".to_owned()]),
                 gateways: BTreeSet::from([HostId([1; 32])]),
+                agent: None,
             }),
             secret: Some(RouteSecret {
                 value: crate::routes::Secret(vec![5]),

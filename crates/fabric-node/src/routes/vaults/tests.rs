@@ -42,6 +42,7 @@ fn route(gateway: &FabricDaemon) -> Route {
         injection: Injection::Bearer,
         vms: BTreeSet::from(["builder".to_owned()]),
         gateways: ids(&[gateway]),
+        agent: None,
     })
 }
 

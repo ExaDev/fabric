@@ -11,8 +11,17 @@ use fabric_schema::identity::HostId;
 
 #[derive(Subcommand)]
 pub enum EgressSubCmd {
-    /// Add or replace a route, whose credential is read from standard input. A microVM then uses http://127.0.0.1:4310/<NAME>/ in place of the server.
+    /// Add or replace a route, whose credential is read from standard input unless an agent has it. A microVM then uses http://127.0.0.1:4310/<NAME>/ in place of the server.
     Put(PutArgs),
+    /// Let routes that are made on this host use a local agent that has credentials and speaks as `git credential-cache--daemon` does.
+    AdoptAgent {
+        /// What `put --agent` names it by.
+        name: String,
+        /// Unix socket that the agent listens on, from `/`.
+        agent_socket: String,
+    },
+    /// End the use of an agent. The routes that name it are refused from then on.
+    ForgetAgent { name: String },
     /// Remove a route and its credential from every host.
     Remove { name: String },
     /// Show the egress routes that this host is a gateway or holder of.
@@ -37,19 +46,22 @@ pub struct PutArgs {
     /// Name of a microVM that may use the route.
     #[arg(long = "vm", required = true)]
     vms: Vec<String>,
+    /// Take the credential from this agent, which `adopt-agent` named on this host, at each request. The gateway is this host.
+    #[arg(long, conflicts_with_all = ["holders", "threshold"])]
+    agent: Option<String>,
     /// Id of a host that may use the credential for its microVMs.
     #[arg(long = "gateway", required = true, value_parser = parse_host_id_hex)]
     gateways: Vec<HostId>,
     /// Id of a host that keeps a share of the credential's key.
-    #[arg(long = "holder", required = true, value_parser = parse_host_id_hex)]
+    #[arg(long = "holder", required_unless_present = "agent", value_parser = parse_host_id_hex)]
     holders: Vec<HostId>,
     /// How many of the holders are needed to open the credential.
-    #[arg(long)]
-    threshold: u16,
+    #[arg(long, required_unless_present = "agent")]
+    threshold: Option<u16>,
 }
 
-/// The request for `args`, with the credential from `input`. One line end after it is not part of it.
-fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> {
+/// The credential in `input`. One line end after it is not part of it.
+fn credential(mut input: impl Read) -> Result<Secret, String> {
     let mut credential = Secret(Vec::new());
     input
         .read_to_end(&mut credential.0)
@@ -60,6 +72,18 @@ fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> 
     if credential.0.is_empty() {
         return Err("standard input has no credential".into());
     }
+    Ok(credential)
+}
+
+/// The request for `args`, with the credential from `input` if the vault is to keep one.
+fn put(args: PutArgs, input: impl Read) -> Result<DaemonControlReq, String> {
+    let secret = args
+        .threshold
+        .map(|threshold| {
+            let holders = args.holders.into_iter().collect();
+            credential(input).map(|value| RouteSecret { value, threshold, holders })
+        })
+        .transpose()?;
     let injection = match (args.basic_user, args.header) {
         (Some(user), _) => Injection::Basic { user },
         (None, Some(name)) => Injection::Header { name },
@@ -72,16 +96,16 @@ fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> 
         injection,
         vms: args.vms.into_iter().collect(),
         gateways: args.gateways.into_iter().collect(),
+        agent: args.agent,
     };
-    let holders = args.holders.into_iter().collect();
-    let secret = RouteSecret { value: credential, threshold: args.threshold, holders };
-    Ok(DaemonControlReq::ProxyRoutePut { route: Route::Egress(route), secret: Some(secret) })
+    Ok(DaemonControlReq::ProxyRoutePut { route: Route::Egress(route), secret })
 }
 
 fn describe(route: &Route) -> Option<String> {
     let Route::Egress(route) = route else { return None };
     let vms: Vec<&str> = route.vms.iter().map(String::as_str).collect();
-    Some(format!("{} https://{}{} vms={}", route.name, route.server, route.base_path, vms.join(",")))
+    let agent = route.agent.as_ref().map(|agent| format!(" agent={agent}")).unwrap_or_default();
+    Some(format!("{} https://{}{} vms={}{agent}", route.name, route.server, route.base_path, vms.join(",")))
 }
 
 fn describe_vault(vault: &VaultState) -> String {
@@ -103,6 +127,10 @@ fn describe_vault(vault: &VaultState) -> String {
 pub async fn run_egress_cmd(action: EgressSubCmd, socket: &Path) -> Result<String, String> {
     let request = match action {
         EgressSubCmd::Put(args) => put(args, std::io::stdin())?,
+        EgressSubCmd::AdoptAgent { name, agent_socket } => {
+            DaemonControlReq::AdoptAgent { name, socket: Some(agent_socket) }
+        }
+        EgressSubCmd::ForgetAgent { name } => DaemonControlReq::AdoptAgent { name, socket: None },
         EgressSubCmd::Remove { name } => {
             DaemonControlReq::ProxyRouteRemove { key: RouteKey { direction: Direction::Egress, name } }
         }
@@ -118,6 +146,7 @@ pub async fn ask_about_routes(
     socket: &Path,
 ) -> Result<String, String> {
     match send_daemon_request(socket, request).await.map_err(|e| e.to_string())? {
+        DaemonControlResp::Ack => Ok("done".into()),
         DaemonControlResp::ProxyRouteChanged { unreached } if unreached.is_empty() => Ok("done".into()),
         DaemonControlResp::ProxyRouteChanged { unreached } => Ok(format!(
             "done, but these peers were not reached and may still have the earlier route: {}",

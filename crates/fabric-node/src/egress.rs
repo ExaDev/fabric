@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fabric_proxy::egress::{EgressGateway, EgressRoute, EgressVault};
+use fabric_adopt::auth_agent::AuthAgent;
+use fabric_proxy::egress::{EgressGateway, EgressRoute, EgressVault, Injection};
 use fabric_schema::guest_rpc::GuestFleetResp;
 use fabric_traits::{FabricError, FabricResult};
 use rustls::RootCertStore;
@@ -29,7 +30,14 @@ impl EgressVault for HostVault {
     }
 
     async fn credential(&self, route: &EgressRoute) -> FabricResult<Zeroizing<Vec<u8>>> {
-        self.0.open_route_secret(&Route::Egress(route.clone())).await
+        let Some(agent) = &route.agent else {
+            return self.0.open_route_secret(&Route::Egress(route.clone())).await;
+        };
+        let user = match &route.injection {
+            Injection::Basic { user } => Some(user.as_str()),
+            Injection::Bearer | Injection::Header { .. } => None,
+        };
+        AuthAgent::new(self.0.routes.agent(agent)?).credential(&route.server, user).await
     }
 }
 

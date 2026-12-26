@@ -129,6 +129,7 @@ fn vault(server: &Server, injection: Injection) -> Vault {
             injection,
             vms: BTreeSet::from(["builder".to_owned()]),
             gateways: BTreeSet::from([HostId([1; 32])]),
+            agent: None,
         },
         opened: AtomicUsize::new(0),
         is_available: true,
