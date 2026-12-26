@@ -420,13 +420,7 @@ impl FabricDaemon {
         dir: &Path,
         shared_by_virtiofsd: bool,
     ) -> FabricResult<WorkspaceBundleManifest> {
-        let tree = WorkspaceTree::read(dir, owner_store(shared_by_virtiofsd))?;
-        if let Some(path) = tree.left_out.first() {
-            return Err(FabricError::Unsupported(format!(
-                "a snapshot cannot hold {}, which is no regular file or cannot be read",
-                path.display()
-            )));
-        }
+        let tree = WorkspaceTree::read(dir, owner_store(shared_by_virtiofsd))?.whole()?;
         self.pack_workspace(None, tree).await
     }
 

@@ -106,41 +106,54 @@ impl FabricDaemon {
         Ok(WorkspaceBundleManifest::new(workspace_id, tree.owner, Some(tree.dirs), files))
     }
 
-    /// Pack the `/workspace` of the microVM `vm_id_hex` of this host.
-    pub(crate) async fn pack_local_workspace(
+    /// The files and the id of the `/workspace` of the microVM `vm_id_hex` of this host, or `None` when it has no workspace.
+    async fn read_local_workspace(
         &self,
         vm_id_hex: &str,
-    ) -> FabricResult<WorkspaceBundleManifest> {
-        let (ws_dir, owners, ws_id) = {
+    ) -> FabricResult<Option<(Option<String>, WorkspaceTree)>> {
+        let (dir, owners, id) = {
             let vms = self.vms.lock().await;
             let vm = vms
                 .get(vm_id_hex)
                 .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
-            (
-                vm.workspace_dir.clone().ok_or_else(|| {
-                    FabricError::Unsupported(format!("vm {vm_id_hex} has no workspace_dir"))
-                })?,
-                owner_store(vm.live_ch),
-                vm.info.workspace_id.clone(),
-            )
+            let Some(dir) = vm.workspace_dir.clone() else {
+                return Ok(None);
+            };
+            (dir, owner_store(vm.live_ch), vm.info.workspace_id.clone())
         };
-        self.pack_workspace(ws_id, WorkspaceTree::read(&ws_dir, owners)?).await
+        Ok(Some((id, WorkspaceTree::read(&dir, owners)?)))
     }
 
-    /// The files that have to move with the microVM `vm_id_hex` of this host, or `None` when it has no workspace.
-    pub(crate) async fn pack_workspace_to_move(&self, vm_id_hex: &str) -> FabricResult<Option<WorkspaceBundleManifest>> {
-        let has_workspace = self
-            .vms
-            .lock()
-            .await
-            .get(vm_id_hex)
-            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?
-            .workspace_dir
-            .is_some();
-        if !has_workspace {
+    /// Pack the `/workspace` of the microVM `vm_id_hex` of this host, without what a manifest cannot hold.
+    pub(crate) async fn pack_local_workspace(
+        &self,
+        vm_id_hex: &str,
+    ) -> FabricResult<WorkspaceBundleManifest> {
+        let (id, tree) = self.read_local_workspace(vm_id_hex).await?.ok_or_else(|| {
+            FabricError::Unsupported(format!("vm {vm_id_hex} has no workspace_dir"))
+        })?;
+        self.pack_workspace(id, tree).await
+    }
+
+    /// Pack the `/workspace` that has to move with the microVM `vm_id_hex` of this host. `None` when it has none, and `Unsupported` when a manifest cannot hold all of it.
+    pub(crate) async fn pack_workspace_to_move(
+        &self,
+        vm_id_hex: &str,
+    ) -> FabricResult<Option<WorkspaceBundleManifest>> {
+        let Some((id, tree)) = self.read_local_workspace(vm_id_hex).await? else {
             return Ok(None);
-        }
-        self.pack_local_workspace(vm_id_hex).await.map(Some)
+        };
+        self.pack_workspace(id, tree.whole()?).await.map(Some)
+    }
+
+    /// The same for a microVM that another host boots again, which it can do only with a workspace.
+    pub(crate) async fn pack_workspace_to_boot(
+        &self,
+        vm_id_hex: &str,
+    ) -> FabricResult<WorkspaceBundleManifest> {
+        self.pack_workspace_to_move(vm_id_hex).await?.ok_or_else(|| {
+            FabricError::Unsupported(format!("vm {vm_id_hex} has no workspace_dir"))
+        })
     }
 
     /// Watch the workspace of the microVM `vm_id_hex` of this host, and send each change to the microVMs of this host and to the peers that share its workspace id. The task ends when the microVM or the daemon stops. `None` if the microVM is gone or shares no workspace.
@@ -498,5 +511,27 @@ mod tests {
         let watcher = vm_a.watch(a).await;
         vm_a.stop.stop();
         tokio::time::timeout(ARRIVAL_LIMIT, watcher).await.expect("the watcher ends").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_moves_whole_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, _] = &enrolled_pair(tmp.path()).await;
+        let bare = track_fake_vm(a, [9; 16], None, tmp.path().join("bare.sock")).await;
+        assert_eq!(a.pack_workspace_to_move(&bare).await.unwrap(), None);
+        a.pack_workspace_to_boot(&bare).await.unwrap_err();
+
+        let vm = FakeVm::start(a, 1, tmp.path().join("ws")).await;
+        fs::write(vm.dir.join("file"), b"data").unwrap();
+        let moved = a.pack_workspace_to_move(&vm.id).await.unwrap().unwrap();
+        assert_eq!(moved, a.pack_local_workspace(&vm.id).await.unwrap());
+        assert_eq!(moved.files.len(), 1);
+
+        std::os::unix::fs::symlink("file", vm.dir.join("link")).unwrap();
+        for refused in [a.pack_workspace_to_move(&vm.id).await.map(drop), a.pack_workspace_to_boot(&vm.id).await.map(drop)] {
+            let says_what = matches!(&refused, Err(FabricError::Unsupported(why)) if why.contains("ws/link"));
+            assert!(says_what, "{refused:?}");
+        }
     }
 }

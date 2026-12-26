@@ -176,6 +176,17 @@ impl WorkspaceTree {
         Ok(tree)
     }
 
+    /// This tree, or `Unsupported` if anything was left out, because a copy that is made from it would lose that.
+    pub(crate) fn whole(self) -> FabricResult<Self> {
+        match self.left_out.first() {
+            None => Ok(self),
+            Some(path) => Err(FabricError::Unsupported(format!(
+                "a copy of the workspace cannot hold {}, which is no regular file or cannot be read",
+                path.display()
+            ))),
+        }
+    }
+
     fn walk(&mut self, root: &Path, dir: &Path, owners: OwnerStore) -> FabricResult<()> {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
