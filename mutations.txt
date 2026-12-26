@@ -1,1 +1,3 @@
-m("stream: order of bytes over two connections", "crates/fabric-guest-init/src/agent.rs", "let writing = entry.writing.lock().unwrap_or_else(PoisonError::into_inner);", "let writing = PoisonError::new(());", "-p fabric-node --lib resumable::tests::bytes_stay_in_order")
+# Whether the connections overlap depends on their timing, so it is tried more than once.
+for attempt in range(5):
+    m(f"stream: order of bytes over two connections, {attempt}", "crates/fabric-guest-init/src/agent.rs", "let writing = entry.writing.lock().unwrap_or_else(PoisonError::into_inner);", "let writing = PoisonError::new(());", "-p fabric-node --lib resumable::tests::bytes_stay_in_order")
