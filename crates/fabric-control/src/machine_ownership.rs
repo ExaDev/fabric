@@ -16,7 +16,7 @@ use crate::principals::PrincipalDirectory;
 
 /// The owner of each enrolled machine, the certificate that states it, and the principals whose keys sign certificates.
 ///
-/// A host has at most one owner, and one that was enrolled without an owner is absent. A revoked host has none and never gets one again. A host that [`Self::bind_at_enrolment`] bound has no certificate until [`crate::ControlQuorum::enrol_machine`] records one.
+/// A host has at most one owner, and one that was enrolled without an owner is absent. A revoked host has none and never gets one again. A host has no certificate when a stored record names its owner alone, until [`crate::ControlQuorum::enrol_machine`] records one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineOwnershipRegistry {
     owners: BTreeMap<HostId, MachineOwnership>,
@@ -51,35 +51,9 @@ struct StoredRegistry {
 }
 
 impl MachineOwnershipRegistry {
-    /// Bind `owner` to `host_id` as its Day-0 owner.
-    ///
-    /// Binding the recorded owner again changes nothing. Fails with `Denied` when the host has another owner, because only that owner can transfer it, or is revoked, and with `Schema` when `owner` is not a valid principal. The registry is unchanged after a failure.
-    pub fn bind_at_enrolment(&mut self, host_id: HostId, owner: PrincipalId) -> FabricResult<()> {
-        owner.validate()?;
-        self.check_not_revoked(&host_id)?;
-        match self.owners.get(&host_id) {
-            Some(recorded) if recorded.owner_principal == owner => Ok(()),
-            Some(recorded) => Err(FabricError::Denied(format!(
-                "the host is already owned by '{}', and an enrolment cannot change the owner to '{}'",
-                recorded.owner_principal.0, owner.0
-            ))),
-            None => {
-                self.owners.insert(
-                    host_id,
-                    MachineOwnership {
-                        host_id,
-                        owner_principal: owner,
-                        ownership_epoch: MachineOwnership::DAY0_EPOCH,
-                    },
-                );
-                Ok(())
-            }
-        }
-    }
-
     /// Record the owner of the machine that signed `proof`, as `certificate` states it.
     ///
-    /// `challenges` holds the one that is open for each host. The proof has to answer that of its host and name the owner, and the certificate has to follow that proof and carry a signature of the owner. A host that is bound to the same owner without a certificate gets one.
+    /// `challenges` holds the one that is open for each host. The proof has to answer that of its host and name the owner, and the certificate has to follow that proof and carry a signature of the owner. A host that has the same owner without a certificate gets one.
     ///
     /// Fails with `Denied` when the host has another owner or a certificate already, because only its owner can transfer it, and when the host is revoked. The registry is unchanged after a failure.
     pub(crate) fn enrol(
@@ -380,31 +354,10 @@ mod tests {
     }
 
     #[test]
-    fn an_enrolment_binds_the_owner_of_epoch_one_and_never_changes_it() {
-        let mut registry = MachineOwnershipRegistry::default();
-        registry.bind_at_enrolment(HOST, principal("alice")).unwrap();
-        registry.bind_at_enrolment(OTHER, principal("bob")).unwrap();
-        let bound = registry.clone();
-        let records: Vec<_> = bound.owners().cloned().collect();
-        assert_eq!(records, [ownership(HOST, "alice", 1), ownership(OTHER, "bob", 1)]);
-
-        registry.bind_at_enrolment(HOST, principal("alice")).unwrap();
-        assert!(matches!(
-            registry.bind_at_enrolment(HOST, principal("bob")),
-            Err(FabricError::Denied(message)) if message.contains("already owned by 'alice'")
-        ));
-        assert!(matches!(
-            registry.bind_at_enrolment(HostId([3; 32]), principal("Alice")),
-            Err(FabricError::Schema(_))
-        ));
-        assert_eq!(registry, bound);
-    }
-
-    #[test]
     fn the_stored_owners_read_back_as_written() {
-        let mut registry = MachineOwnershipRegistry::default();
-        registry.bind_at_enrolment(HOST, principal("alice")).unwrap();
-        registry.bind_at_enrolment(OTHER, principal("alice")).unwrap();
+        let owners = [ownership(HOST, "alice", 1), ownership(OTHER, "alice", 1)];
+        let registry = MachineOwnershipRegistry::from_cbor(&stored(owners.to_vec())).unwrap();
+        assert_eq!(registry.owners().cloned().collect::<Vec<_>>(), owners);
         let read = MachineOwnershipRegistry::from_cbor(&registry.to_cbor().unwrap()).unwrap();
         assert_eq!(read, registry);
     }
@@ -419,9 +372,8 @@ mod tests {
         e.u8(1).unwrap().bytes(&HOST.0).unwrap();
         e.u8(2).unwrap().str("alice").unwrap();
         e.u8(3).unwrap().u64(1).unwrap();
-        let mut expected = MachineOwnershipRegistry::default();
-        expected.bind_at_enrolment(HOST, principal("alice")).unwrap();
-        assert_eq!(MachineOwnershipRegistry::from_cbor(&bytes).unwrap(), expected);
+        let read = MachineOwnershipRegistry::from_cbor(&bytes).unwrap();
+        assert_eq!(read.owners().collect::<Vec<_>>(), [&ownership(HOST, "alice", 1)]);
     }
 
     #[test]
