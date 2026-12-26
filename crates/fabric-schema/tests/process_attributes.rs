@@ -2,6 +2,7 @@
 
 use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit, SignalState};
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestExecId};
+use fabric_schema::identity::{EntityId, FabricId};
 use fabric_schema::SchemaError;
 use minicbor::Decoder;
 use minicbor::data::Type;
@@ -66,6 +67,23 @@ fn requests_with_process_state_have_their_own_indices() {
         let mut decoder = Decoder::new(&encoded);
         decoder.array().unwrap();
         assert_eq!(decoder.u32().unwrap(), index);
+        assert_eq!(minicbor::decode::<GuestAgentReq>(&encoded).unwrap(), request);
+    }
+}
+
+#[test]
+fn the_request_for_a_new_identity_has_its_own_index() {
+    for workload_group in [None, Some(EntityId([3; 32]))] {
+        let request = GuestAgentReq::RotateIdentity {
+            fabric_id: FabricId([1; 5]),
+            hw_pubkey: vec![2; 32],
+            session_id: b"clone".to_vec(),
+            workload_group,
+        };
+        let encoded = minicbor::to_vec(&request).unwrap();
+        let mut decoder = Decoder::new(&encoded);
+        decoder.array().unwrap();
+        assert_eq!(decoder.u32().unwrap(), 22);
         assert_eq!(minicbor::decode::<GuestAgentReq>(&encoded).unwrap(), request);
     }
 }

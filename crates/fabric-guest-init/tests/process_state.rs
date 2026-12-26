@@ -17,9 +17,11 @@ use std::time::Duration;
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
 use fabric_guest_init::devtrap::DEVTRAP_SOCK_PATH;
 use fabric_guest_init::seams::FABRIC_STUB_EXEC_PATH;
+use fabric_guest_init::{rotate_clone_identity, rotate_replica_identity};
 use fabric_linux_ffi::seccomp::{TrapAnswer, run_devtrap_supervisor};
 use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit, SignalState};
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, GuestExecId, ShellFrame};
+use fabric_schema::identity::{EntityId, FabricId};
 use rustix::thread::{
     CapabilitySet, capabilities, configure_capability_in_ambient_set, set_capabilities,
 };
@@ -879,6 +881,60 @@ fn a_root_that_is_not_a_directory_is_refused() {
 
 /// Set for the run of a test inside a mount namespace of its own.
 const IN_NAMESPACE: &str = "FABRIC_TEST_IN_NAMESPACE";
+
+/// The test runs itself again with a copy of `/etc/machine-id`, because the request changes the file.
+#[test]
+#[ignore = "needs root for a mount namespace"]
+fn commands_of_a_clone_have_its_identity_and_not_that_of_the_snapshot() {
+    assert_root();
+    if std::env::var_os(IN_NAMESPACE).is_none() {
+        let copy = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(copy.path(), "snapshot\n").unwrap();
+        let again = std::process::Command::new("unshare")
+            .args(["--mount", "sh", "-ec", "mount --bind \"$1\" /etc/machine-id; shift; exec \"$@\"", "sh"])
+            .arg(copy.path())
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg("commands_of_a_clone_have_its_identity_and_not_that_of_the_snapshot")
+            .env(IN_NAMESPACE, "1")
+            .status()
+            .unwrap();
+        assert!(again.success());
+        return;
+    }
+
+    let variables = "echo \"${FABRIC_MEMBER_ID-none} ${OTEL_RESOURCE_ATTRIBUTES-none}\"";
+    let assert_identity = |machine_id: &str, environment: &str| {
+        for start in EVERY_START {
+            let run = Run::new(&["sh", "-c", variables]).start(start);
+            assert_eq!(run, Ok((0, format!("{environment}\n"))), "{start:?}");
+        }
+        // The overlay of an isolated command does not have the mounts of this test in it.
+        let read = Run::new(&["cat", "/etc/machine-id"]).start(Start::Exec);
+        assert_eq!(read, Ok((0, format!("{machine_id}\n"))));
+    };
+    assert_identity("snapshot", "none none");
+
+    let fabric_id = FabricId([1, 2, 3, 4, 5]);
+    let group = EntityId([9; 32]);
+    let fork = rotate_clone_identity(fabric_id, b"hw", b"fork").unwrap();
+    let replica = rotate_replica_identity(fabric_id, group, b"hw", b"replica").unwrap();
+    for (session, workload_group, identity) in [("fork", None, fork), ("replica", Some(group), replica)] {
+        let request = GuestAgentReq::RotateIdentity {
+            fabric_id,
+            hw_pubkey: b"hw".to_vec(),
+            session_id: session.into(),
+            workload_group,
+        };
+        assert_eq!(call(&request), GuestAgentResp::Ack);
+        let [(_, member), (_, resource)] = identity.environment();
+        assert_identity(&identity.machine_id, &format!("{member} {resource}"));
+    }
+
+    let mut asked = Run::new(&["sh", "-c", "echo $FABRIC_MEMBER_ID"]);
+    asked.env = vec![("FABRIC_MEMBER_ID".into(), "of the caller".into())];
+    assert_eq!(asked.start(Start::Exec), Ok((0, "of the caller\n".into())));
+}
 
 /// In a guest, `Exec` has a helper install a filter that reports the opening of files to a supervisor. The agent looks for both under `/run`, so the test runs itself again with an empty one.
 #[test]

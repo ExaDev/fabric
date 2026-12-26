@@ -148,6 +148,15 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
     let fk_json: serde_json::Value = serde_json::from_slice(&fk.stdout).unwrap();
     assert_ne!(fk_json["wg_vip"], r1_json["wg_vip"]);
     assert!(fk_json["vault_secret_refs"].as_object().unwrap().is_empty());
+    let member_id = fk_json["identity_env"]["FABRIC_MEMBER_ID"].as_str().unwrap();
+    let fork_exec = Command::new(fabric_bin())
+        .args(["--state-dir", state.to_str().unwrap(), "exec"])
+        .arg(fk_json["session_id"].as_str().unwrap())
+        .args(["--", "sh", "-c", "echo \"member=$FABRIC_MEMBER_ID\""])
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&fork_exec.stdout);
+    assert!(output.contains(&format!("member={member_id}\n")), "{output}");
 
     // 5. fabric diff
     let df = Command::new(fabric_bin())

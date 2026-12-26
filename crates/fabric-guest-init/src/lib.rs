@@ -25,7 +25,7 @@ pub mod seams;
 pub mod swap;
 
 use fabric_schema::clock::BootTime;
-use fabric_schema::identity::{EntityId, FabricId, derive_entity_id, derive_wg_vip};
+use fabric_schema::identity::{EntityId, FabricId, MemberId, derive_entity_id, derive_wg_vip};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
@@ -225,37 +225,76 @@ impl GuestLifecycleMachine {
     }
 }
 
-/// Rotated clone identity derived when forking or restoring a clone microVM.
+/// Identity that a clone microVM has instead of the one in its snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloneIdentity {
     pub machine_id: String,
+    /// Identity of this clone alone, also among the replicas of one Workload Group.
+    pub member_id: MemberId,
+    /// The entity whose address the clone has: itself, or its Workload Group.
     pub entity_id: EntityId,
     pub wg_vip: Ipv6Addr,
     pub otel_service_instance_id: String,
     pub rotated_at_boot: BootTime,
 }
 
-/// Rotate `/etc/machine-id`, `wg_vip`, and OTel instance identifiers cleanly for cloned guests.
+impl CloneIdentity {
+    /// Variables for every process that starts in the clone from now on.
+    pub fn environment(&self) -> [(&'static str, String); 2] {
+        let member_id = to_hex(&self.member_id.0);
+        let resource = format!(
+            "service.instance.id={},fabric.member_id={member_id}",
+            self.otel_service_instance_id
+        );
+        [(MEMBER_ID_VARIABLE, member_id), ("OTEL_RESOURCE_ATTRIBUTES", resource)]
+    }
+}
+
+/// Environment variable with the [`MemberId`] of the microVM in hexadecimal.
+pub const MEMBER_ID_VARIABLE: &str = "FABRIC_MEMBER_ID";
+
+/// Identity of a standalone fork, which has an address of its own. `new_session_id` is what no other clone has.
 pub fn rotate_clone_identity(
     fabric_id: FabricId,
     hw_pubkey: &[u8],
     new_session_id: &[u8],
 ) -> Result<CloneIdentity, GuestInitError> {
-    let entity_id = derive_entity_id(hw_pubkey, new_session_id)
-        .map_err(|e| GuestInitError::Identity(e.to_string()))?;
-    let wg_vip = derive_wg_vip(fabric_id, &entity_id);
-    let mut mid_hash = blake3::Hasher::new();
-    mid_hash.update(b"fabric/machine-id");
-    mid_hash.update(&entity_id.0);
-    let mid_bytes = mid_hash.finalize();
-    let hex_str = to_hex(&mid_bytes.as_bytes()[0..16]);
-    Ok(CloneIdentity {
-        machine_id: hex_str.clone(),
-        entity_id,
-        wg_vip,
-        otel_service_instance_id: format!("inst-{hex_str}"),
+    let own = clone_entity(hw_pubkey, new_session_id)?;
+    Ok(clone_identity(fabric_id, own, own))
+}
+
+/// Identity of another replica of `workload_group`, which keeps the address of the group and differs from the other replicas in everything else.
+pub fn rotate_replica_identity(
+    fabric_id: FabricId,
+    workload_group: EntityId,
+    hw_pubkey: &[u8],
+    new_session_id: &[u8],
+) -> Result<CloneIdentity, GuestInitError> {
+    let own = clone_entity(hw_pubkey, new_session_id)?;
+    Ok(clone_identity(fabric_id, own, workload_group))
+}
+
+fn clone_entity(hw_pubkey: &[u8], session_id: &[u8]) -> Result<EntityId, GuestInitError> {
+    derive_entity_id(hw_pubkey, session_id).map_err(|e| GuestInitError::Identity(e.to_string()))
+}
+
+/// The identity of the clone `own`, which is reached at the address of `addressed_as`.
+fn clone_identity(fabric_id: FabricId, own: EntityId, addressed_as: EntityId) -> CloneIdentity {
+    let derive = |domain: &[u8]| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(domain);
+        hash.update(&own.0);
+        *hash.finalize().as_bytes()
+    };
+    let machine_id = to_hex(&derive(b"fabric/machine-id")[..16]);
+    CloneIdentity {
+        otel_service_instance_id: format!("inst-{machine_id}"),
+        machine_id,
+        member_id: MemberId(derive(b"fabric/member-id")),
+        entity_id: addressed_as,
+        wg_vip: derive_wg_vip(fabric_id, &addressed_as),
         rotated_at_boot: BootTime::now(),
-    })
+    }
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -406,6 +445,8 @@ mod tests {
         assert_ne!(id1.machine_id, id2.machine_id);
         assert_ne!(id1.wg_vip, id2.wg_vip);
         assert_eq!(id1.machine_id.len(), 32);
+        assert_ne!(id1.member_id, id2.member_id);
+        assert_ne!(id1.environment(), id2.environment());
 
         // PressureMessage minicbor round-trip.
         let msg = PressureMessage::MemoryPressure {
@@ -415,5 +456,23 @@ mod tests {
         let encoded = minicbor::to_vec(&msg).unwrap();
         let decoded: PressureMessage = minicbor::decode(&encoded).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn a_replica_keeps_the_address_of_its_group_and_nothing_else() {
+        let fabric = FabricId([1, 2, 3, 4, 5]);
+        let first = rotate_clone_identity(fabric, b"hw", b"first").unwrap();
+        let replica = |session| {
+            rotate_replica_identity(fabric, first.entity_id, b"hw", session).unwrap()
+        };
+        let (second, third) = (replica(b"second"), replica(b"third"));
+        for (one, other) in [(&first, &second), (&second, &third)] {
+            assert_eq!((one.wg_vip, one.entity_id), (other.wg_vip, other.entity_id));
+            assert_ne!(one.member_id, other.member_id);
+            assert_ne!(one.machine_id, other.machine_id);
+            assert_ne!(one.otel_service_instance_id, other.otel_service_instance_id);
+        }
+        let fork = rotate_clone_identity(fabric, b"hw", b"second").unwrap();
+        assert_ne!(fork.wg_vip, second.wg_vip);
     }
 }
