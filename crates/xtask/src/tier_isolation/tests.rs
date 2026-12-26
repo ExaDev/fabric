@@ -2,6 +2,13 @@
 
 use super::*;
 
+fn registry(name: &str) -> Dependency {
+    Dependency {
+        name: name.to_string(),
+        from_git: false,
+    }
+}
+
 fn workspace(overrides: &[(&str, &[&str])]) -> Vec<CrateInfo> {
     TIER_A
         .iter()
@@ -11,7 +18,7 @@ fn workspace(overrides: &[(&str, &[&str])]) -> Vec<CrateInfo> {
             dependencies: overrides
                 .iter()
                 .find(|(n, _)| n == name)
-                .map(|(_, deps)| deps.iter().map(|d| (*d).to_string()).collect())
+                .map(|(_, deps)| deps.iter().map(|d| registry(d)).collect())
                 .unwrap_or_default(),
             src_dir: PathBuf::new(),
         })
@@ -67,6 +74,10 @@ fn the_two_lists_are_disjoint() {
         .iter()
         .all(|d| DENIED_EXTERNAL.contains(d)));
     assert!(TIER_A.contains(&OTEL_SDK_EXEMPT.0));
+    assert!(LIBRARY_COMPOSERS
+        .iter()
+        .chain(COMPOSER_USERS)
+        .all(|c| NOT_TIER_A.contains(c)));
 }
 
 // ---- dependencies ----
@@ -82,12 +93,56 @@ fn tier_a_may_not_depend_on_a_non_tier_a_workspace_crate() {
 }
 
 #[test]
-fn tier_a_may_not_depend_on_sibling_libraries() {
-    for dep in DENIED_SIBLINGS {
-        one(
-            check_crates(&workspace(&[("fabric-proxy", &[dep])])),
-            &format!("forbidden crate '{dep}'"),
-        );
+fn only_a_composer_depends_on_a_library() {
+    for name in TIER_A.iter().chain(NOT_TIER_A) {
+        for library in LIBRARIES {
+            let errors = check_crates(&workspace(&[(name, &[library])]));
+            if LIBRARY_COMPOSERS.contains(name) {
+                assert_eq!(errors, Vec::<String>::new(), "{name} -> {library}");
+            } else {
+                one(errors, &format!("'{name}' depends on the standalone library '{library}'"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_git_dependency_is_a_library_whatever_its_name() {
+    let mut crates = workspace(&[]);
+    let vmm = crates.iter_mut().find(|c| c.name == "fabric-vmm").unwrap();
+    vmm.dependencies.push(Dependency {
+        name: "a-new-library".into(),
+        from_git: true,
+    });
+    one(check_crates(&crates), "the standalone library 'a-new-library'");
+}
+
+#[test]
+fn a_composer_is_used_only_from_the_top() {
+    for composer in LIBRARY_COMPOSERS {
+        for name in TIER_A.iter().chain(NOT_TIER_A).filter(|name| *name != composer) {
+            let errors = check_crates(&workspace(&[(name, &[composer])]));
+            if LIBRARY_COMPOSERS.contains(name) || COMPOSER_USERS.contains(name) {
+                assert_eq!(errors, Vec::<String>::new(), "{name} -> {composer}");
+            } else {
+                one(errors, composer);
+            }
+        }
+    }
+}
+
+/// The traits-only crates of Architecture Section 3.3 stay outside the exemptions.
+#[test]
+fn the_crates_that_use_the_traits_are_no_composers() {
+    for name in [
+        "fabric-control",
+        "fabric-proxy",
+        "fabric-sched",
+        "fabric-checkpoint",
+        "fabric-adopt",
+        "fabric-vmm",
+    ] {
+        assert!(!LIBRARY_COMPOSERS.contains(&name) && !COMPOSER_USERS.contains(&name));
     }
 }
 
