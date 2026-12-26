@@ -68,7 +68,7 @@ impl OverlayModeArg {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Snapshot => "snapshot",
-            Self::LiveLower => "live-lower",
+            Self::LiveLower => fabric_checkpoint::OVERLAY_MODE_LIVE_LOWER,
         }
     }
 }
@@ -2206,6 +2206,15 @@ async fn dispatch(
             exclude_globs,
             command,
         } => {
+            let parent_ckpt_id = overlay_of
+                .as_deref()
+                .map(|base| resolve_checkpoint_id(state_dir, &dag, base))
+                .transpose()?;
+            if parent_ckpt_id.is_some() {
+                dag.check_overlay_depth(parent_ckpt_id.as_deref(), Some(overlay_mode.as_str()))
+                    .map_err(|e| e.to_string())?;
+            }
+
             let mut node = load_or_init_node(state_dir, None)?;
             let seq = node.next_session_seq;
             node.next_session_seq = seq.saturating_add(1);
@@ -2230,14 +2239,10 @@ async fn dispatch(
             let workspace_dir = state_dir.join("sessions").join(&session_id).join("root");
             fs::create_dir_all(&workspace_dir).map_err(|e| e.to_string())?;
 
-            let mut parent_ckpt_id = None;
             if let Some(ref base_sess_id) = overlay_of {
                 let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
                 cas.materialize_tree(base_root, &workspace_dir)
                     .map_err(|e| e.to_string())?;
-                if let Ok(base_ckpt) = resolve_checkpoint_id(state_dir, &dag, base_sess_id) {
-                    parent_ckpt_id = Some(base_ckpt);
-                }
             }
 
             let level = if unikernel.is_some() {

@@ -204,3 +204,36 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
     let ex_json: serde_json::Value = serde_json::from_slice(&ex.stdout).unwrap();
     assert_eq!(ex_json.as_array().unwrap().len(), 4);
 }
+
+#[test]
+fn a_run_on_a_full_live_lower_stack_is_refused_before_its_command_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("fabric-state");
+    let marker = dir.path().join("command-ran");
+    let touch = format!("touch '{}'", marker.display());
+
+    let run_on = |base: Option<&str>, script: &str| {
+        let mut args = vec!["--state-dir", state.to_str().unwrap(), "--json", "run"];
+        if let Some(base) = base {
+            args.extend(["--overlay-of", base, "--overlay-mode", "live-lower"]);
+        }
+        args.extend(["--", "sh", "-c", script]);
+        Command::new(fabric_bin()).args(args).output().unwrap()
+    };
+    let session_of = |out: &std::process::Output| {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["session_id"].as_str().unwrap().to_string()
+    };
+
+    let mut head = session_of(&run_on(None, "true"));
+    for _ in 0..16 {
+        head = session_of(&run_on(Some(&head), "true"));
+    }
+
+    let refused = run_on(Some(&head), &touch);
+    assert!(!refused.status.success(), "the 17th live-lower overlay must be refused");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("max_overlay_depth"), "{stderr}");
+    assert!(!marker.exists(), "the command ran before the overlay was refused");
+}
