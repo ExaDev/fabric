@@ -14,6 +14,7 @@ pub mod live_server;
 pub mod session_attach;
 
 use fabric_schema::clock::BootTime;
+use fabric_schema::guest_rpc::compute_stream_resume_mac;
 use fabric_schema::identity::{EntityId, HostId};
 use fabric_schema::runtime::LivenessAndIdleSource;
 use serde::{Deserialize, Serialize};
@@ -243,13 +244,9 @@ impl SessionProxyController {
         Ok((winner, was_in_flight))
     }
 
-    /// Compute keyed BLAKE3 `STREAM_RESUME` authenticator for 1-RTT reconnects.
+    /// The `STREAM_RESUME` authenticator that the peer of the stream computes, from the definition that this crate shares with the guest agent.
     pub fn compute_resume_mac(session_key: &[u8; 32], stream_id: &[u8; 16], ack_seq: u64) -> [u8; 32] {
-        let mut h = blake3::Hasher::new_keyed(session_key);
-        h.update(b"fabric/proxy_stream_resume/v1");
-        h.update(stream_id);
-        h.update(&ack_seq.to_le_bytes());
-        *h.finalize().as_bytes()
+        compute_stream_resume_mac(session_key, stream_id, ack_seq)
     }
 
     /// Register or queue outbound stream bytes in proxy 1-RTT recovery buffer.
@@ -484,5 +481,25 @@ mod tests {
             CoDelVerdict::MarkEcn
         );
         assert_eq!(proxy.tap_samples().len(), 2);
+    }
+
+    #[test]
+    fn a_stream_resumes_with_the_mac_that_a_wire_mesh_peer_computes() {
+        let proxy = SessionProxyController::new(host(1));
+        let (stream_id, session_key, ack_seq) = ([0x33; 16], [0x99; 32], 1_u64);
+        proxy.buffer_stream_frame(stream_id, session_key, 1, b"one".to_vec());
+        proxy.buffer_stream_frame(stream_id, session_key, 2, b"two".to_vec());
+
+        // Built from the literal domain, so a change of the shared function cannot hide a mismatch.
+        let mac_under = |domain: &[u8]| {
+            let input = [domain, &stream_id[..], &ack_seq.to_le_bytes()[..]].concat();
+            *blake3::keyed_hash(&session_key, &input).as_bytes()
+        };
+        let another_domain = mac_under(b"fabric/proxy_stream_resume/v1");
+        assert!(proxy.resume_stream_1rtt(stream_id, &another_domain, ack_seq).is_err());
+        assert_eq!(
+            proxy.resume_stream_1rtt(stream_id, &mac_under(b"wire-mesh/stream-resume/v1"), ack_seq),
+            Ok(vec![(2, b"two".to_vec())])
+        );
     }
 }
