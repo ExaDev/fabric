@@ -1382,10 +1382,9 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             )?;
         }
         GuestAgentReq::FsQuiesce => {
+            // Not a command: an image without `sync` would acknowledge a flush that did not happen.
             #[cfg(target_os = "linux")]
-            {
-                let _ = Command::new("/bin/sync").status();
-            }
+            rustix::fs::sync();
             write_frame(&mut stream, &GuestAgentResp::Ack)?;
         }
         GuestAgentReq::SetOnlineVcpus { count } => {
