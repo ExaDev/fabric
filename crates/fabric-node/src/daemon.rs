@@ -667,6 +667,45 @@ pub enum DaemonControlReq {
         #[n(0)]
         host_id: HostId,
     },
+    /// Set what guests may take from a machine, and whether its owner takes it back. Answered with `Ack`.
+    #[n(51)]
+    SetMachineBudget {
+        /// A [`fabric_schema::ownership::MachineBudget`] that follows the present certificate and budget.
+        #[n(0)]
+        budget: fabric_schema::cose::CoseSignEnvelope,
+        /// As for `TransferMachine`.
+        #[n(1)]
+        delegations: Vec<fabric_schema::cose::CoseSignEnvelope>,
+    },
+    /// Enrol a machine in exactly the machine groups of a statement. Answered with `Ack`.
+    #[n(52)]
+    SetMachinePools {
+        /// A [`fabric_schema::ownership::MachinePools`] that follows the present certificate and groups.
+        #[n(0)]
+        pools: fabric_schema::cose::CoseSignEnvelope,
+        /// As for `TransferMachine`.
+        #[n(1)]
+        delegations: Vec<fabric_schema::cose::CoseSignEnvelope>,
+    },
+    /// Replace the keys that sign for a principal. Answered with `Ack`.
+    #[n(53)]
+    ReplacePrincipalKeyset {
+        /// A [`fabric_schema::ownership::PrincipalKeyset`] of the next epoch, which the present keys signed.
+        #[n(0)]
+        keyset: fabric_schema::cose::CoseSignEnvelope,
+    },
+    /// Ask for the present budget and groups of `host_id`, which the next ones have to follow. Answered with `MachinePolicy`.
+    #[n(54)]
+    MachinePolicy {
+        #[n(0)]
+        host_id: HostId,
+    },
+    /// Ask for the keys that sign for `principal`. Answered with `PrincipalKeyset`.
+    #[n(55)]
+    PrincipalKeyset {
+        #[n(0)]
+        principal: PrincipalId,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1026,6 +1065,12 @@ pub enum DaemonControlResp {
     /// Answer to the request of the same name.
     #[n(35)]
     MachineCertificate(#[n(0)] fabric_schema::cose::CoseSignEnvelope),
+    /// Answer to the request of the same name.
+    #[n(36)]
+    MachinePolicy(#[n(0)] crate::enrolment::MachinePolicy),
+    /// Answer to the request of the same name.
+    #[n(37)]
+    PrincipalKeyset(#[n(0)] fabric_schema::ownership::PrincipalKeyset),
 }
 
 #[repr(u8)]
@@ -4041,19 +4086,29 @@ impl FabricDaemon {
                 Err(e) => DaemonControlResp::Error { message: e.to_string() },
             },
             DaemonControlReq::TransferMachine { certificate, delegations } => {
-                match self.transfer_machine(certificate, &delegations).await {
-                    Ok(()) => DaemonControlResp::Ack,
-                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
-                }
+                acknowledge(self.transfer_machine(certificate, &delegations).await)
             }
             DaemonControlReq::RevokeMachine { revocation, delegations } => {
-                match self.revoke_machine(revocation, &delegations).await {
-                    Ok(()) => DaemonControlResp::Ack,
-                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
-                }
+                acknowledge(self.revoke_machine(revocation, &delegations).await)
             }
             DaemonControlReq::MachineCertificate { host_id } => match self.machine_certificate(host_id).await {
                 Ok(certificate) => DaemonControlResp::MachineCertificate(certificate),
+                Err(e) => DaemonControlResp::Error { message: e.to_string() },
+            },
+            DaemonControlReq::SetMachineBudget { budget, delegations } => {
+                acknowledge(self.set_machine_budget(budget, &delegations).await)
+            }
+            DaemonControlReq::SetMachinePools { pools, delegations } => {
+                acknowledge(self.set_machine_pools(pools, &delegations).await)
+            }
+            DaemonControlReq::ReplacePrincipalKeyset { keyset } => {
+                acknowledge(self.replace_principal_keyset(&keyset).await)
+            }
+            DaemonControlReq::MachinePolicy { host_id } => {
+                DaemonControlResp::MachinePolicy(self.machine_policy(host_id).await)
+            }
+            DaemonControlReq::PrincipalKeyset { principal } => match self.principal_keyset(&principal).await {
+                Ok(keyset) => DaemonControlResp::PrincipalKeyset(keyset),
                 Err(e) => DaemonControlResp::Error { message: e.to_string() },
             },
             DaemonControlReq::RevokePeer { host_id_hex } => {

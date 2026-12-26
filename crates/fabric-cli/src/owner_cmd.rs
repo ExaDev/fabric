@@ -1,6 +1,6 @@
 //! `fabric owner`: what an owner and a joining machine sign before `enroll-peer --owner` accepts them (Architecture Section 6.6).
 //!
-//! Afterwards, `transfer` and `revoke` change the ownership with what `sign-transfer` and `sign-revocation` print. Those follow the present certificate of the machine, which `certificate` prints.
+//! Afterwards, `transfer` and `revoke` change the ownership with what `sign-transfer` and `sign-revocation` print. Those follow the present certificate of the machine, which `certificate` prints. In the same way `set-budget` and `set-groups` set what guests may take from the machine and which groups it is in, and `replace-keys` changes the keys of a user.
 //!
 //! On the host that enrolls: `register` the keys of the owner, then `challenge` the machine. On the machine that joins: `prove`. Wherever the device key of the owner is: `certify`. Proofs and certificates are printed in hex and hold nothing secret, so they can be carried by any means.
 
@@ -8,19 +8,31 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use ed25519_dalek::SigningKey;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, parse_host_id_hex, send_daemon_request};
-use fabric_node::enrolment::SignedOwnership;
-use fabric_schema::lease::Digest32;
+use fabric_node::enrolment::{MachinePolicy, SignedOwnership};
 use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope};
-use fabric_schema::identity::{HostId, MachineOwnership, PrincipalId};
+use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
+use fabric_schema::lease::Digest32;
 use fabric_schema::ownership::{
-    MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate, MachineRevocation,
+    FIRST_REVISION, MachineAdminDelegation, MachineBudget, MachineEnrolmentProof,
+    MachineOwnershipCertificate, MachinePools, MachineRevocation, PrincipalAuthority,
     PrincipalKeyset, statement_digest,
 };
 
 use crate::{hex, unhex};
+
+/// Who signs a statement.
+#[derive(Args)]
+pub struct Signer {
+    /// File that `new-key` made.
+    #[arg(long)]
+    key_file: PathBuf,
+    /// Epoch of the keys that the key is one of, as `keys` prints it. It is 1 until `replace-keys`.
+    #[arg(long, default_value_t = PrincipalKeyset::FIRST_EPOCH)]
+    keyset_epoch: u64,
+}
 
 #[derive(Subcommand)]
 pub enum OwnerSubCmd {
@@ -52,9 +64,8 @@ pub enum OwnerSubCmd {
         /// What `prove` printed on the machine.
         #[arg(long)]
         proof: String,
-        /// File that `new-key` made.
-        #[arg(long)]
-        key_file: PathBuf,
+        #[command(flatten)]
+        signer: Signer,
     },
     /// Print the present ownership certificate of a machine.
     Certificate { host_id_hex: String },
@@ -67,8 +78,8 @@ pub enum OwnerSubCmd {
         /// What `certificate` printed.
         #[arg(long)]
         certificate: String,
-        #[arg(long)]
-        key_file: PathBuf,
+        #[command(flatten)]
+        signer: Signer,
     },
     /// Give a machine the owner that a signed certificate states. The new owner needs registered keys.
     Transfer {
@@ -85,8 +96,8 @@ pub enum OwnerSubCmd {
         /// What `certificate` printed.
         #[arg(long)]
         certificate: String,
-        #[arg(long)]
-        key_file: PathBuf,
+        #[command(flatten)]
+        signer: Signer,
     },
     /// Stop trusting the key of a machine for good. It can never be enrolled again.
     Revoke {
@@ -114,8 +125,85 @@ pub enum OwnerSubCmd {
         /// The delegation that the one who delegates holds.
         #[arg(long)]
         after: Option<String>,
+        #[command(flatten)]
+        signer: Signer,
+    },
+    /// Print the signed budget of a machine, or nothing when it has none.
+    Budget { host_id_hex: String },
+    /// Sign what guests may take from the machine in all, and print it. Needs no daemon. Without a limit, they may take everything.
+    SignBudget {
+        /// The machine that is meant; a certificate or budget of another one is refused.
+        host_id_hex: String,
+        /// CPU in thousandths of a core.
+        #[arg(long)]
+        cpu_millis: Option<u64>,
+        #[arg(long)]
+        memory_bytes: Option<u64>,
+        /// Take the machine back: it takes no guest, and those that it has make way, until another budget is set.
+        #[arg(long)]
+        take_back: bool,
+        /// What `certificate` printed.
+        #[arg(long)]
+        certificate: String,
+        /// What `budget` printed, if anything.
+        #[arg(long)]
+        after: Option<String>,
+        #[command(flatten)]
+        signer: Signer,
+    },
+    /// Set the budget of a machine.
+    SetBudget {
+        /// What `sign-budget` printed.
+        budget: String,
+        /// As for `transfer`.
+        #[arg(long = "delegation")]
+        delegations: Vec<String>,
+    },
+    /// Print the signed groups of a machine, or nothing when none were set.
+    Groups { host_id_hex: String },
+    /// Sign the groups that the machine is in, and print them. Needs no daemon. They replace the present ones.
+    SignGroups {
+        /// The machine that is meant; a certificate or groups of another one are refused.
+        host_id_hex: String,
+        /// A group, for example `pool/lab/gpu`, which is also in `pool/lab`. Repeat for each one.
+        #[arg(long = "group")]
+        groups: Vec<String>,
+        /// What `certificate` printed.
+        #[arg(long)]
+        certificate: String,
+        /// What `groups` printed, if anything.
+        #[arg(long)]
+        after: Option<String>,
+        #[command(flatten)]
+        signer: Signer,
+    },
+    /// Put a machine in exactly the groups that were signed.
+    SetGroups {
+        /// What `sign-groups` printed.
+        groups: String,
+        /// As for `transfer`.
+        #[arg(long = "delegation")]
+        delegations: Vec<String>,
+    },
+    /// Print the epoch of the keys that sign for a user, and then each key.
+    Keys { owner: String },
+    /// Sign the keys that replace the present ones of a user, and print them. Needs no daemon.
+    SignKeys {
+        owner: String,
+        /// One more than what `keys` printed.
+        #[arg(long)]
+        epoch: u64,
+        /// Public key as `new-key` prints it. Repeat for each device, also for one that stays.
+        #[arg(long = "key", required = true)]
+        keys: Vec<String>,
+        /// File that `new-key` made for one of the present keys.
         #[arg(long)]
         key_file: PathBuf,
+    },
+    /// Replace the keys of a user. What the old keys signed and nobody has recorded counts for nothing afterwards.
+    ReplaceKeys {
+        /// What `sign-keys` printed.
+        keys: String,
     },
 }
 
@@ -170,23 +258,39 @@ fn present_certificate(host: HostId, text: &str) -> Result<(MachineOwnershipCert
     Ok((certificate, statement_digest(&envelope.payload)))
 }
 
-fn sign_transfer(host: HostId, to: String, certificate: &str, key_file: &Path) -> Result<String, String> {
+/// The revision after `last`, whose statement followed the certificate of digest `followed`. `follows` is that of the present one.
+fn next_revision(last: Option<(Digest32, u64)>, follows: Digest32) -> Result<u64, String> {
+    let Some((followed, revision)) = last else { return Ok(FIRST_REVISION) };
+    if followed != follows {
+        return Err("what is in --after was set under another certificate, so leave it out".into());
+    }
+    revision.checked_add(1).ok_or_else(|| "the last revision is used up".into())
+}
+
+/// Fails unless the statement in `--after` is about `expected`.
+fn about(expected: HostId, stated: HostId) -> Result<(), String> {
+    if stated != expected {
+        return Err(format!("what is in --after is about host {}", hex(&stated.0)));
+    }
+    Ok(())
+}
+
+fn sign_transfer(host: HostId, to: String, certificate: &str, signer: &Signer) -> Result<String, String> {
     let (present, follows) = present_certificate(host, certificate)?;
     let next = MachineOwnershipCertificate {
         host_id: host,
         owner_principal: PrincipalId(to),
         ownership_epoch: present.ownership_epoch.checked_add(1).ok_or("the last ownership epoch is used up")?,
         follows,
-        signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+        signer_keyset_epoch: signer.keyset_epoch,
     };
-    print_cbor(&next.sign(&[&device_key(key_file)?]).map_err(|e| e.to_string())?)
+    print_cbor(&next.sign(&[&device_key(&signer.key_file)?]).map_err(|e| e.to_string())?)
 }
 
-fn sign_revocation(host: HostId, certificate: &str, key_file: &Path) -> Result<String, String> {
+fn sign_revocation(host: HostId, certificate: &str, signer: &Signer) -> Result<String, String> {
     let (_, follows) = present_certificate(host, certificate)?;
-    let revocation =
-        MachineRevocation { host_id: host, follows, signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH };
-    print_cbor(&revocation.sign(&[&device_key(key_file)?]).map_err(|e| e.to_string())?)
+    let revocation = MachineRevocation { host_id: host, follows, signer_keyset_epoch: signer.keyset_epoch };
+    print_cbor(&revocation.sign(&[&device_key(&signer.key_file)?]).map_err(|e| e.to_string())?)
 }
 
 /// The digest of the delegation in `text`, which has to be one for `host`.
@@ -203,7 +307,7 @@ fn parse_host(host_id_hex: &str) -> Result<HostId, String> {
     parse_host_id_hex(host_id_hex).map_err(|e| e.to_string())
 }
 
-fn certify(host: HostId, owner: &str, proof: &str, key_file: &Path) -> Result<String, String> {
+fn certify(host: HostId, owner: &str, proof: &str, signer: &Signer) -> Result<String, String> {
     let envelope: CoseSign1Envelope = read_cbor("proof", proof)?;
     let proof = MachineEnrolmentProof::verify(&envelope).map_err(|e| e.to_string())?;
     if proof.host_id != host {
@@ -212,31 +316,104 @@ fn certify(host: HostId, owner: &str, proof: &str, key_file: &Path) -> Result<St
     if proof.owner_principal.0 != owner {
         return Err(format!("the machine accepted '{}' as its owner", proof.owner_principal.0));
     }
-    let device = device_key(key_file)?;
+    let device = device_key(&signer.key_file)?;
     let certificate = MachineOwnershipCertificate {
         host_id: host,
         owner_principal: proof.owner_principal,
         ownership_epoch: MachineOwnership::DAY0_EPOCH,
         follows: statement_digest(&envelope.payload),
-        signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+        signer_keyset_epoch: signer.keyset_epoch,
     };
     print_cbor(&certificate.sign(&[&device]).map_err(|e| e.to_string())?)
+}
+
+fn public_keys(keys: &[String]) -> Result<Vec<HostId>, String> {
+    keys.iter().map(|key| array32("a device key", key).map(HostId)).collect()
+}
+
+async fn policy_of(socket: &Path, host_id_hex: &str) -> Result<MachinePolicy, String> {
+    let request = DaemonControlReq::MachinePolicy { host_id: parse_host(host_id_hex)? };
+    match send_daemon_request(socket, &request).await.map_err(|e| e.to_string())? {
+        DaemonControlResp::MachinePolicy(policy) => Ok(policy),
+        DaemonControlResp::Error { message } => Err(message),
+        other => Err(format!("unexpected answer: {other:?}")),
+    }
 }
 
 /// Run `cmd` and return what it prints.
 pub async fn run_owner_cmd(socket: &Path, cmd: OwnerSubCmd) -> Result<String, String> {
     let request = match cmd {
         OwnerSubCmd::NewKey { file } => return new_key(&file).map(|key| hex(&key.0)),
-        OwnerSubCmd::Certify { host_id_hex, owner, proof, key_file } => {
-            return certify(parse_host(&host_id_hex)?, &owner, &proof, &key_file);
+        OwnerSubCmd::Certify { host_id_hex, owner, proof, signer } => {
+            return certify(parse_host(&host_id_hex)?, &owner, &proof, &signer);
         }
-        OwnerSubCmd::SignTransfer { host_id_hex, to, certificate, key_file } => {
-            return sign_transfer(parse_host(&host_id_hex)?, to, &certificate, &key_file);
+        OwnerSubCmd::SignTransfer { host_id_hex, to, certificate, signer } => {
+            return sign_transfer(parse_host(&host_id_hex)?, to, &certificate, &signer);
         }
-        OwnerSubCmd::SignRevocation { host_id_hex, certificate, key_file } => {
-            return sign_revocation(parse_host(&host_id_hex)?, &certificate, &key_file);
+        OwnerSubCmd::SignRevocation { host_id_hex, certificate, signer } => {
+            return sign_revocation(parse_host(&host_id_hex)?, &certificate, &signer);
         }
-        OwnerSubCmd::Delegate { host_id_hex, to, expires_at_ms, further_hops, certificate, after, key_file } => {
+        OwnerSubCmd::SignBudget {
+            host_id_hex,
+            cpu_millis,
+            memory_bytes: mem_bytes,
+            take_back: owner_preempt,
+            certificate,
+            after,
+            signer,
+        } => {
+            let host_id = parse_host(&host_id_hex)?;
+            let (_, follows) = present_certificate(host_id, &certificate)?;
+            let last = match after {
+                Some(after) => {
+                    let envelope = read_cbor("budget", &after)?;
+                    let (budget, _) = MachineBudget::verify(&envelope).map_err(|e| e.to_string())?;
+                    about(host_id, budget.host_id)?;
+                    Some((budget.follows, budget.revision))
+                }
+                None => None,
+            };
+            let budget = MachineBudget {
+                host_id,
+                follows,
+                revision: next_revision(last, follows)?,
+                cpu_millis,
+                mem_bytes,
+                owner_preempt,
+                signer_keyset_epoch: signer.keyset_epoch,
+            };
+            return print_cbor(&budget.sign(&[&device_key(&signer.key_file)?]).map_err(|e| e.to_string())?);
+        }
+        OwnerSubCmd::SignGroups { host_id_hex, groups, certificate, after, signer } => {
+            let host_id = parse_host(&host_id_hex)?;
+            let (_, follows) = present_certificate(host_id, &certificate)?;
+            let last = match after {
+                Some(after) => {
+                    let envelope = read_cbor("groups", &after)?;
+                    let (pools, _) = MachinePools::verify(&envelope).map_err(|e| e.to_string())?;
+                    about(host_id, pools.host_id)?;
+                    Some((pools.follows, pools.revision))
+                }
+                None => None,
+            };
+            let pools = MachinePools {
+                host_id,
+                follows,
+                revision: next_revision(last, follows)?,
+                pools: groups.into_iter().map(PoolPath).collect(),
+                signer_keyset_epoch: signer.keyset_epoch,
+            };
+            return print_cbor(&pools.sign(&[&device_key(&signer.key_file)?]).map_err(|e| e.to_string())?);
+        }
+        OwnerSubCmd::SignKeys { owner, epoch, keys, key_file } => {
+            let keyset = PrincipalKeyset {
+                principal: PrincipalId(owner),
+                keyset_epoch: epoch,
+                authority: PrincipalAuthority::User { device_keys: public_keys(&keys)? },
+            };
+            return print_cbor(&keyset.sign(&[&device_key(&key_file)?]).map_err(|e| e.to_string())?);
+        }
+        OwnerSubCmd::Delegate { host_id_hex, to, expires_at_ms, further_hops, certificate, after, signer } => {
             let host_id = parse_host(&host_id_hex)?;
             let follows = match (certificate, after) {
                 (Some(certificate), None) => present_certificate(host_id, &certificate)?.1,
@@ -247,11 +424,11 @@ pub async fn run_owner_cmd(socket: &Path, cmd: OwnerSubCmd) -> Result<String, St
                 host_id,
                 follows,
                 delegate: PrincipalId(to),
-                signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+                signer_keyset_epoch: signer.keyset_epoch,
                 expires_at_ms,
                 further_hops,
             };
-            return print_cbor(&delegation.sign(&[&device_key(&key_file)?]).map_err(|e| e.to_string())?);
+            return print_cbor(&delegation.sign(&[&device_key(&signer.key_file)?]).map_err(|e| e.to_string())?);
         }
         OwnerSubCmd::Certificate { host_id_hex } => {
             DaemonControlReq::MachineCertificate { host_id: parse_host(&host_id_hex)? }
@@ -266,11 +443,32 @@ pub async fn run_owner_cmd(socket: &Path, cmd: OwnerSubCmd) -> Result<String, St
         },
         OwnerSubCmd::Register { owner, keys } => DaemonControlReq::RegisterPrincipal {
             principal: PrincipalId(owner),
-            device_keys: keys
-                .iter()
-                .map(|key| array32("a device key", key).map(HostId))
-                .collect::<Result<_, _>>()?,
+            device_keys: public_keys(&keys)?,
         },
+        OwnerSubCmd::Budget { host_id_hex } => {
+            return Ok(match policy_of(socket, &host_id_hex).await?.budget {
+                Some(budget) => print_cbor(&budget)?,
+                None => String::new(),
+            });
+        }
+        OwnerSubCmd::Groups { host_id_hex } => {
+            return Ok(match policy_of(socket, &host_id_hex).await?.pools {
+                Some(pools) => print_cbor(&pools)?,
+                None => String::new(),
+            });
+        }
+        OwnerSubCmd::SetBudget { budget, delegations } => DaemonControlReq::SetMachineBudget {
+            budget: read_cbor("budget", &budget)?,
+            delegations: read_all("delegation", &delegations)?,
+        },
+        OwnerSubCmd::SetGroups { groups, delegations } => DaemonControlReq::SetMachinePools {
+            pools: read_cbor("groups", &groups)?,
+            delegations: read_all("delegation", &delegations)?,
+        },
+        OwnerSubCmd::Keys { owner } => DaemonControlReq::PrincipalKeyset { principal: PrincipalId(owner) },
+        OwnerSubCmd::ReplaceKeys { keys } => {
+            DaemonControlReq::ReplacePrincipalKeyset { keyset: read_cbor("keys", &keys)? }
+        }
         OwnerSubCmd::Challenge { host_id_hex } => DaemonControlReq::IssueEnrolmentChallenge {
             host_id: parse_host(&host_id_hex)?,
         },
@@ -284,6 +482,15 @@ pub async fn run_owner_cmd(socket: &Path, cmd: OwnerSubCmd) -> Result<String, St
         DaemonControlResp::EnrolmentChallenge { challenge } => Ok(hex(&challenge)),
         DaemonControlResp::EnrolmentProof(proof) => print_cbor(&proof),
         DaemonControlResp::MachineCertificate(certificate) => print_cbor(&certificate),
+        DaemonControlResp::PrincipalKeyset(keyset) => match keyset.authority {
+            PrincipalAuthority::User { device_keys } => {
+                let keys = device_keys.iter().map(|key| hex(&key.0));
+                Ok(std::iter::once(keyset.keyset_epoch.to_string()).chain(keys).collect::<Vec<_>>().join("\n"))
+            }
+            PrincipalAuthority::Group { .. } => {
+                Err(format!("'{}' is a group, whose members sign for it", keyset.principal.0))
+            }
+        },
         DaemonControlResp::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),
     }
