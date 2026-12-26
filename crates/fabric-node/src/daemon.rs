@@ -7734,6 +7734,9 @@ impl FabricDaemon {
             let key = vm.info.vm_name.as_deref().unwrap_or(vm_id_hex);
             self.remove_persistent_vm_record(key);
         }
+        if let Some(name) = vm.info.vm_name.as_deref().filter(|_| forget_persistent) {
+            self.revoke_cluster_lease(name).await;
+        }
         {
             let local_name = self.identity.node_name.clone();
             let mut routes = self.loopback_routes.lock().await;
