@@ -49,6 +49,7 @@ use crate::offload::OffloadTarget;
 use crate::peer_paths::PeerPaths;
 #[cfg(unix)]
 use crate::daemon_m19::PoolOutcome;
+use crate::published::SharedPorts;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::routes::{Route, RouteKey, RouteSecret, RouteStore};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
@@ -68,8 +69,7 @@ use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
     GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq,
-    GuestFleetResp, GuestLoopbackRoute, GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
-    SecretFile,
+    GuestFleetResp, GuestPeerSummary, HOST_FLEET_VSOCK_PORT, SecretFile,
 };
 use fabric_schema::identity::FabricId;
 use fabric_schema::route::LoopbackScope;
@@ -1187,8 +1187,6 @@ pub(crate) enum PeerFrameOp {
     WorkspaceSyncPush = 19,
     #[n(20)]
     GpuDispatchRemote = 20,
-    #[n(21)]
-    LoopbackRouteSync = 21,
     #[n(22)]
     ExecBinaryRemote = 22,
     #[n(23)]
@@ -1332,17 +1330,6 @@ pub(crate) struct RemoteVmMigrateReq {
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
-#[cbor(map)]
-struct LoopbackRouteSyncPayload {
-    #[n(0)]
-    owner_node: String,
-    #[n(1)]
-    vm_id_hex: String,
-    #[n(2)]
-    ports: Vec<u16>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
@@ -2089,7 +2076,6 @@ pub struct FabricDaemon {
     pub(crate) usage: Arc<UsageExchange>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
-    loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
     pub(crate) slots: Arc<VmSlots>,
     pub(crate) core_vmm_driver: Arc<CoreVmmDriver>,
     pub(crate) vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
@@ -2116,7 +2102,10 @@ pub struct FabricDaemon {
     pub(crate) egress_roots: Arc<std::sync::OnceLock<rustls::RootCertStore>>,
     #[cfg(unix)]
     pub(crate) ingress_listeners: Arc<AsyncMutex<crate::ingress::Ingress>>,
-    pub(crate) published: Arc<crate::published::PublishedPorts>,
+    /// The ports that the hosts offer on their loopback.
+    pub(crate) published: Arc<SharedPorts>,
+    /// The ports that the guests offer to each other.
+    pub(crate) guest_ports: Arc<SharedPorts>,
 }
 
 /// The answer to a request whose result `answer` gives a form.
@@ -2216,7 +2205,8 @@ impl FabricDaemon {
         let ledger = FabricLedger::new(ledger_policy);
         record_owners(&ledger, &machine_owners)?;
         let control = Arc::new(crate::enrolment::quorum_of(&identity, &machine_owners)?);
-        let published = Arc::new(crate::published::PublishedPorts::new(control.clone()));
+        let published = Arc::new(SharedPorts::of_hosts(control.clone()));
+        let guest_ports = Arc::new(SharedPorts::of_guests(control.clone()));
         let store = crate::local_cas::open(&config.state_dir).await?;
         let cas_persisted_gen = store.persisted_gen()?;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
@@ -2327,7 +2317,6 @@ impl FabricDaemon {
             usage: Arc::new(usage),
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
             slots,
             core_vmm_driver,
             vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2354,6 +2343,7 @@ impl FabricDaemon {
             #[cfg(unix)]
             ingress_listeners: Arc::default(),
             published,
+            guest_ports,
         };
         let warm_pool = Arc::new_cyclic(|warm_pool| {
             daemon.warm_pool = warm_pool.clone();
@@ -3460,14 +3450,6 @@ impl FabricDaemon {
                 let bytes = minicbor::to_vec(&list)
                     .map_err(|e| FabricError::InvalidState(format!("encode PeerList: {e}")))?;
                 Ok((PeerFrameOp::PeerList, bytes))
-            }
-            PeerFrameOp::LoopbackRouteSync => {
-                let req: LoopbackRouteSyncPayload = minicbor::decode(&env.payload).map_err(|e| {
-                    FabricError::InvalidState(format!("decode LoopbackRouteSync: {e}"))
-                })?;
-                self.apply_loopback_route_update(&req.owner_node, &req.vm_id_hex, &req.ports)
-                    .await;
-                Ok((PeerFrameOp::Ack, Vec::new()))
             }
             op @ (PeerFrameOp::ExecBinaryRemote | PeerFrameOp::ExecBinaryProcessRemote) => {
                 let req: ExecBinaryPayload = minicbor::decode(&env.payload)
@@ -5813,53 +5795,6 @@ impl FabricDaemon {
         }
     }
 
-    async fn apply_loopback_route_update(
-        &self,
-        owner_node: &str,
-        vm_id_hex: &str,
-        ports: &[u16],
-    ) {
-        let mut routes = self.loopback_routes.lock().await;
-        routes.retain(|p, r| {
-            if r.owner_node == owner_node && r.vm_id_hex == vm_id_hex {
-                ports.contains(p)
-            } else {
-                true
-            }
-        });
-        for &port in ports {
-            if matches!(port, 0 | 22 | 53) {
-                continue;
-            }
-            routes.entry(port).or_insert_with(|| GuestLoopbackRoute {
-                port,
-                owner_node: owner_node.to_string(),
-                vm_id_hex: vm_id_hex.to_string(),
-            });
-        }
-    }
-
-    async fn broadcast_loopback_routes(&self, vm_id_hex: &str, ports: &[u16]) {
-        let req = LoopbackRouteSyncPayload {
-            owner_node: self.identity.node_name.clone(),
-            vm_id_hex: vm_id_hex.to_string(),
-            ports: ports.to_vec(),
-        };
-        let Ok(payload) = minicbor::to_vec(&req) else {
-            return;
-        };
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-        for peer in peers {
-            let _ = self
-                .call_peer_addr(
-                    &peer.connect_addr,
-                    PeerFrameOp::LoopbackRouteSync,
-                    payload.clone(),
-                )
-                .await;
-        }
-    }
-
     /// Run a binary in the process sandbox of this host. Fails with `Unsupported`, and has not started it, if it has process state or an id, which only a guest agent applies, or if [`Self::run_in_sandbox`] refuses it.
     pub(crate) async fn run_local_exec_binary(&self, req: &ExecBinaryPayload) -> FabricResult<ExecBinaryOutcome> {
         if req.needs_process_support() {
@@ -6958,65 +6893,9 @@ impl FabricDaemon {
             }
             GuestFleetReq::LoopbackSync { local_ports } => {
                 let caller_vm = vm_id_hex.unwrap_or("unknown");
-                let local_name = self.identity.node_name.clone();
-                let isolated = self.isolated_guest_ports(caller_vm).await?;
-                let local_ports: Vec<u16> =
-                    local_ports.into_iter().filter(|port| !isolated.contains(port)).collect();
-                let changed = {
-                    let mut routes = self.loopback_routes.lock().await;
-                    let before: Vec<u16> = routes
-                        .iter()
-                        .filter(|(_, r)| r.owner_node == local_name && r.vm_id_hex == caller_vm)
-                        .map(|(&p, _)| p)
-                        .collect();
-                    routes.retain(|p, r| {
-                        if r.owner_node == local_name && r.vm_id_hex == caller_vm {
-                            local_ports.contains(p)
-                        } else {
-                            true
-                        }
-                    });
-                    for &port in &local_ports {
-                        if matches!(port, 0 | 22 | 53) {
-                            continue;
-                        }
-                        routes.entry(port).or_insert_with(|| GuestLoopbackRoute {
-                            port,
-                            owner_node: local_name.clone(),
-                            vm_id_hex: caller_vm.to_string(),
-                        });
-                    }
-                    let after: Vec<u16> = routes
-                        .iter()
-                        .filter(|(_, r)| r.owner_node == local_name && r.vm_id_hex == caller_vm)
-                        .map(|(&p, _)| p)
-                        .collect();
-                    before != after
-                };
-                if changed {
-                    let owned_ports: Vec<u16> = self
-                        .loopback_routes
-                        .lock()
-                        .await
-                        .iter()
-                        .filter(|(_, r)| r.owner_node == local_name && r.vm_id_hex == caller_vm)
-                        .map(|(&p, _)| p)
-                        .collect();
-                    self.broadcast_loopback_routes(caller_vm, &owned_ports)
-                        .await;
-                }
-                let mut remote_routes = self.published_for_guest(caller_vm).await?;
-                let published: BTreeSet<u16> = remote_routes.iter().map(|route| route.port).collect();
-                remote_routes.extend(
-                    self.loopback_routes
-                        .lock()
-                        .await
-                        .values()
-                        .filter(|r| !(r.owner_node == local_name && r.vm_id_hex == caller_vm))
-                        .filter(|r| !published.contains(&r.port))
-                        .cloned(),
-                );
-                if let Ok(b) = send_resp(GuestFleetResp::LoopbackRoutes(remote_routes)) {
+                self.share_guest_ports(caller_vm, &local_ports).await?;
+                let routes = self.ports_for_guest(caller_vm).await?;
+                if let Ok(b) = send_resp(GuestFleetResp::LoopbackRoutes(routes)) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
@@ -7090,7 +6969,7 @@ impl FabricDaemon {
             }
             GuestFleetReq::FleetTcpConnect { peer, vm_id, addr } => {
                 if let Some(vm) = &vm_id {
-                    if let Some(port) = self.published_guest_port(vm, &addr).await? {
+                    if let Some(port) = self.port_behind(vm, &addr).await? {
                         let ready = send_resp(GuestFleetResp::StreamReady)
                             .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
                         write_framed_bytes(&mut stream, &ready).await?;
@@ -7900,16 +7779,10 @@ impl FabricDaemon {
         if let Some(name) = vm.info.vm_name.as_deref().filter(|_| forget_persistent) {
             self.revoke_cluster_lease(name).await;
         }
-        {
-            let local_name = self.identity.node_name.clone();
-            let mut routes = self.loopback_routes.lock().await;
-            let before = routes.len();
-            routes.retain(|_, r| !(r.owner_node == local_name && r.vm_id_hex == vm_id_hex));
-            let dropped = routes.len() != before;
-            drop(routes);
-            if dropped {
-                self.broadcast_loopback_routes(vm_id_hex, &[]).await;
-            }
+        // Only the guest agent, which needs Unix, shares ports.
+        #[cfg(unix)]
+        if let Err(e) = self.share_guest_ports(vm_id_hex, &[]).await {
+            eprintln!("fabricd: ports of the guest of microVM {vm_id_hex}: {e}");
         }
         // A microVM that moved to another host is still reached by its name.
         if graceful_guest_and_sync {
