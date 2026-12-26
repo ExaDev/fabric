@@ -1,7 +1,7 @@
 //! What the state of the WireGuard interfaces means for the filter and for the keys of the peers.
 
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
@@ -10,6 +10,9 @@ use overwire::linux_netlink::{WgAllowedIp, WgPeerSnapshot};
 use overwire::{OverwireController, PskWatchdogAction, WG_INTERFACE_PREFIX};
 
 use crate::vips::{Underlay, VipDirectory};
+
+/// `REJECT_AFTER_TIME` of WireGuard, after which a session carries nothing.
+const SESSION_LIFE: Duration = Duration::from_secs(180);
 
 /// A WireGuard interface as the kernel reports it.
 #[derive(Debug, Clone)]
@@ -41,6 +44,8 @@ struct Activity {
 pub(super) struct Supervisor {
     /// Bytes sent to each peer of each interface when it was last looked at.
     sent: BTreeMap<(String, [u8; 32]), u64>,
+    /// The last handshake with each host on each underlay.
+    handshakes: BTreeMap<(HostId, String), SystemTime>,
 }
 
 impl Supervisor {
@@ -61,6 +66,7 @@ impl Supervisor {
     ) -> FabricResult<Vec<HostId>> {
         let mut activity = BTreeMap::<HostId, Activity>::new();
         let mut sent = BTreeMap::new();
+        self.handshakes.clear();
         for name in kernel.wireguard_links()? {
             let link = match kernel.wireguard_link(&name) {
                 Ok(link) => link,
@@ -82,6 +88,10 @@ impl Supervisor {
                 if let Err(error) = vips.bind_underlay(host, underlay).await {
                     eprintln!("fabricd: cannot use {name} for the tunnel: {error}");
                     continue;
+                }
+                if let Some(last) = peer.last_handshake {
+                    self.handshakes
+                        .insert((host, underlay_id.to_owned()), last);
                 }
                 let known = activity.entry(host).or_default();
                 known.handshake = known.handshake.max(peer.last_handshake);
@@ -113,6 +123,14 @@ impl Supervisor {
             })
             .collect())
     }
+
+    /// Whether WireGuard had a session with `host` on an underlay when the interfaces were last looked at.
+    pub(super) fn has_session(&self, host: HostId, underlay_id: &str) -> bool {
+        self.handshakes
+            .get(&(host, underlay_id.to_owned()))
+            // A handshake that the clock puts in the future was completed just now.
+            .is_some_and(|last| last.elapsed().unwrap_or_default() < SESSION_LIFE)
+    }
 }
 
 /// The host in `hosts` that WireGuard authenticates as `peer`, and the underlay between them. It is the one whose address on that underlay is the only one the peer may send from.
@@ -132,8 +150,6 @@ fn host_of<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use fabric_schema::identity::{FabricId, derive_underlay_ula};
     use fabric_traits::FabricError;
     use overwire::{IPPROTO_IPV6_ENCAP, IngressPacket, derive_vm_vip};
@@ -287,6 +303,41 @@ mod tests {
         // The first look only counts what was sent before it, so the demand starts at the second one.
         assert_eq!(silent_at(100, 30, [None; 2]).await, [20]);
         assert_eq!(silent_at(0, 30, [None; 2]).await, Vec::<u64>::new());
+    }
+
+    #[tokio::test]
+    async fn a_session_is_of_one_underlay_and_ends_with_its_life() {
+        let now = SystemTime::now();
+        let underlays = [
+            ("lan", Some(now), true),
+            ("usb", Some(now - SESSION_LIFE), false),
+            ("wan", None, false),
+            // The clock went back after this handshake.
+            ("ts", Some(now + SESSION_LIFE), true),
+        ];
+        let mut kernel = Fake::default();
+        for (id, last_handshake, _) in underlays {
+            let state = WgPeerSnapshot {
+                last_handshake,
+                ..peer(PEER, id)
+            };
+            kernel.plug(id, state);
+        }
+        let mut supervisor = Supervisor::default();
+        supervisor
+            .update(
+                &mut kernel,
+                &directory().await,
+                &[PEER],
+                INNER_MTU,
+                BootTime::now(),
+            )
+            .await
+            .unwrap();
+        for (id, _, session) in underlays {
+            assert_eq!(supervisor.has_session(PEER, id), session, "{id}");
+        }
+        assert!(!supervisor.has_session(STRANGER, "lan"));
     }
 
     #[tokio::test]

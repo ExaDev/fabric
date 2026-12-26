@@ -1,15 +1,23 @@
 //! The kernel of a Linux host.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::net::Ipv6Addr;
 use std::os::fd::OwnedFd;
 use std::time::{Duration, SystemTime};
 
+use fabric_linux_ffi::network_namespace::enter_new_network_namespace;
 use fabric_linux_ffi::readiness::when_readable;
 use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
-use overwire::linux_netlink::{list_kernel_links, query_wg_device_genetlink, run_net_cmd};
+use overwire::linux_netlink::{
+    WgDeviceGenlConfig, WgPeerGenlConfig, apply_wg_device_genetlink, list_kernel_links,
+    query_wg_device_genetlink, run_net_cmd,
+};
 use overwire::{
-    OverwireController, PSK_RETRY_INTERVAL_MS, TunnelFilter, TunnelFilterError, WG_INTERFACE_PREFIX,
+    OverwireController, PSK_RETRY_INTERVAL_MS, TunnelFilter, TunnelFilterError, UnderlayTier,
+    WG_INTERFACE_PREFIX, derive_vm_vip,
 };
 use rustix::io::Errno;
 use rustix::net::netlink::SocketAddrNetlink;
@@ -17,54 +25,157 @@ use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, bind, recv,
 use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
 use tokio::time::MissedTickBehavior;
+use zeroize::Zeroizing;
 
-use super::TunnelConfig;
 use super::supervisor::{Supervisor, TunnelKernel, WireGuardLink};
+use super::wanted::{
+    TunnelPeer, UNDERLAYS, WireGuardPeers, change, port, sharing_a_key, wireguard_peers,
+};
+use super::{Tunnel, TunnelConfig};
 use crate::daemon::FabricDaemon;
 
 /// `RTMGRP_LINK`: every interface that is added, removed or changed.
 const LINK_GROUP: u32 = 1;
+/// The `ip6tnl external` device.
+const TUNNEL_DEVICE: &str = "fabric0";
+/// What fits into an Ethernet frame after the headers of WireGuard over IPv6, which is also its default.
+const WIREGUARD_MTU: u16 = 1420;
+/// What is left of [`WIREGUARD_MTU`] after the outer IPv6 header.
+const TUNNEL_MTU: u16 = WIREGUARD_MTU - 40;
+
+fn wireguard_name(underlay_id: &str) -> String {
+    format!("{WG_INTERFACE_PREFIX}{underlay_id}")
+}
+
+/// Creates the tunnel on a thread with a network namespace of its own, and returns when it is up.
+pub(super) async fn start(config: TunnelConfig, daemon: FabricDaemon) -> FabricResult<Tunnel> {
+    let ended = |_| FabricError::Transport("the thread of the tunnel ended".into());
+    let object = tokio::fs::read(&config.filter).await.map_err(|error| {
+        FabricError::NotFound(format!("tunnel filter {}: {error}", config.filter.display()))
+    })?;
+    let (stop, stopped) = oneshot::channel();
+    let (tell_entered, entered) = oneshot::channel();
+    let (plug, plugged) = oneshot::channel();
+    let (tell_opened, opened) = oneshot::channel();
+    let thread = std::thread::Builder::new()
+        .name("tunnel".into())
+        .spawn(move || {
+            // Every thread and process that the runtime starts begins in the namespace of this one.
+            let runtime = enter_new_network_namespace().and_then(|thread_id| {
+                let mut runtime = tokio::runtime::Builder::new_current_thread();
+                Ok((thread_id, runtime.enable_all().build()?))
+            });
+            let runtime = match runtime {
+                Ok((thread_id, runtime)) => {
+                    // Whoever waits for the answers below has given up when they are not taken.
+                    let _ = tell_entered.send(Ok(thread_id));
+                    runtime
+                }
+                Err(error) => {
+                    let _ = tell_entered.send(Err(error));
+                    return;
+                }
+            };
+            runtime.block_on(async {
+                if plugged.await.is_err() {
+                    return;
+                }
+                match OpenTunnel::open(config, object, daemon).await {
+                    Ok(tunnel) => {
+                        let _ = tell_opened.send(Ok(()));
+                        tunnel.run(stopped).await;
+                    }
+                    Err(error) => {
+                        let _ = tell_opened.send(Err(error));
+                    }
+                }
+            });
+        })
+        .map_err(|error| FabricError::Transport(format!("thread of the tunnel: {error}")))?;
+    let thread_id = entered
+        .await
+        .map_err(ended)?
+        .map_err(|error| FabricError::Transport(format!("network namespace of the tunnel: {error}")))?;
+    // A WireGuard interface keeps its UDP socket in the namespace that it was created from, which is that of the host.
+    for (_, id) in UNDERLAYS {
+        let name = wireguard_name(id);
+        ip(&format!(
+            "link add name {name} mtu {WIREGUARD_MTU} netns {thread_id} type wireguard"
+        ))
+        .await?;
+    }
+    // Without the thread, the answer below fails.
+    let _ = plug.send(());
+    opened.await.map_err(ended)??;
+    Ok(Tunnel { stop, thread, thread_id })
+}
 
 /// The tunnel, which is up from [`Self::open`] until [`Self::run`] ends.
-pub(super) struct OpenTunnel {
+struct OpenTunnel {
     daemon: FabricDaemon,
-    device: String,
-    /// The compiled `overwire-ebpf`.
-    object: Vec<u8>,
+    key: Zeroizing<[u8; 32]>,
+    port: u16,
     links: LinkEvents,
-    /// The filter and the index of the device that it is attached to. A device that is created again has another index.
-    filter: Option<(u32, TunnelFilter)>,
+    filter: TunnelFilter,
     supervisor: Supervisor,
-    /// Whether the device was brought up since the filter was attached to it.
+    /// What the interfaces of the underlays were given.
+    wireguard: BTreeMap<UnderlayTier, WireGuardPeers>,
+    /// The routes to the addresses of the peers on the underlays, by the interface.
+    peer_routes: BTreeMap<Ipv6Addr, String>,
+    /// The routes to virtual machines of peers, with the addresses of the outer header.
+    vip_routes: BTreeMap<Ipv6Addr, OuterHeader>,
+    /// Hosts of which it was said that they share a key.
+    sharing: BTreeSet<HostId>,
+    /// Whether the device was brought up. The kernel removes the routes of a device that goes down.
     up: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OuterHeader {
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+}
+
 impl OpenTunnel {
-    pub(super) async fn open(config: TunnelConfig, daemon: FabricDaemon) -> FabricResult<Self> {
-        let TunnelConfig { device, filter } = config;
-        // It may be up since a daemon that was killed, and nothing filters it now.
-        set_link(&device, "down").await?;
-        let object = tokio::fs::read(&filter).await.map_err(|error| {
-            FabricError::NotFound(format!("tunnel filter {}: {error}", filter.display()))
-        })?;
+    async fn open(config: TunnelConfig, object: Vec<u8>, daemon: FabricDaemon) -> FabricResult<Self> {
+        let TunnelConfig { filter: _, key, port: first_port } = config;
         // Subscribed before the interfaces are read, so none appears between the two unseen.
         let links = LinkEvents::subscribe()
             .map_err(|error| FabricError::Transport(format!("interface events: {error}")))?;
+        ip("link set dev lo up").await?;
+        let local = daemon.identity().host_id;
+        for (tier, id) in UNDERLAYS {
+            let name = wireguard_name(id);
+            set_wireguard(tier, id, &key, first_port, true, Vec::new())?;
+            ip(&format!("link set dev {name} up")).await?;
+            let address = daemon.vips.underlay_ula(local, id);
+            ip(&format!("address add {address}/128 dev {name} nodad")).await?;
+        }
+        ip(&format!(
+            "link add name {TUNNEL_DEVICE} mtu {TUNNEL_MTU} type ip6tnl external encaplimit none"
+        ))
+        .await?;
+        let rules = daemon.vips.controller().admission_rules(unix_ms()?)?;
+        let filter = TunnelFilter::attach(&object, TUNNEL_DEVICE, rules).map_err(refused)?;
         let mut tunnel = Self {
             daemon,
-            device,
-            object,
+            key,
+            port: first_port,
             links,
-            filter: None,
+            filter,
             supervisor: Supervisor::default(),
+            wireguard: UNDERLAYS.map(|(tier, _)| (tier, WireGuardPeers::new())).into(),
+            peer_routes: BTreeMap::new(),
+            vip_routes: BTreeMap::new(),
+            sharing: BTreeSet::new(),
             up: false,
         };
         tunnel.update().await?;
         Ok(tunnel)
     }
 
-    /// Keeps the filter up to date until `stopped`, and then takes the tunnel down.
-    pub(super) async fn run(mut self, mut stopped: oneshot::Receiver<()>) {
+    /// Keeps the tunnel up to date until `stopped`, and then takes it down.
+    async fn run(mut self, mut stopped: oneshot::Receiver<()>) {
         // Traffic to a peer has to be seen more often than the watchdog forgets it.
         let mut period = tokio::time::interval(Duration::from_millis(PSK_RETRY_INTERVAL_MS));
         period.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -81,7 +192,7 @@ impl OpenTunnel {
                 },
             }
             if let Err(error) = self.update().await {
-                eprintln!("fabricd: the tunnel is down until its filter is up to date: {error}");
+                eprintln!("fabricd: the tunnel is down until it is up to date: {error}");
                 if self.up {
                     self.take_down().await;
                 }
@@ -90,58 +201,166 @@ impl OpenTunnel {
         self.take_down().await;
     }
 
-    /// Brings the filter up to date, and the device up if it is not.
+    /// Brings the peers, the filter and the routes up to date, and the device up if it is not.
     async fn update(&mut self) -> FabricResult<()> {
-        let index = list_kernel_links()?
-            .into_iter()
-            .find(|(_, name)| *name == self.device)
-            .map(|(index, _)| index)
-            .ok_or_else(|| FabricError::NotFound(format!("no interface {}", self.device)))?;
-        let (attached, filter) = match self.filter.take() {
-            Some(filter) if filter.0 == index => self.filter.insert(filter),
-            _ => {
-                // A device that was created again may be up already.
-                self.up = false;
-                set_link(&self.device, "down").await?;
-                let rules = self.daemon.vips.controller().admission_rules(unix_ms()?)?;
-                let filter =
-                    TunnelFilter::attach(&self.object, &self.device, rules).map_err(refused)?;
-                self.filter.insert((index, filter))
-            }
-        };
-        debug_assert_eq!(*attached, index);
-        let hosts: Vec<_> = self.daemon.peers.lock().await.keys().copied().collect();
+        let peers = self.peers().await;
+        self.connect(&peers).await?;
+        let hosts: Vec<_> = peers.iter().map(|peer| peer.host).collect();
         let silent = self
             .supervisor
             .update(
-                &mut Kernel(filter),
+                &mut Kernel(&mut self.filter),
                 &self.daemon.vips,
                 &hosts,
-                mtu(&self.device)?,
+                TUNNEL_MTU,
                 BootTime::now(),
             )
             .await?;
-        for host in silent {
-            let peers = self.daemon.peers.lock().await;
-            let name = peers.get(&host).map(|peer| peer.meta.node_name.as_str());
+        for peer in peers.iter().filter(|peer| silent.contains(&peer.host)) {
+            // WireGuard may have learnt an address at which the peer is no longer, so it is told the known one again.
+            for applied in self.wireguard.values_mut() {
+                applied.remove(&peer.offer.public_key);
+            }
+            let known = self.daemon.peers.lock().await;
+            let name = known.get(&peer.host).map(|known| known.meta.node_name.as_str());
             eprintln!(
                 "fabricd: the tunnel to {} answers nothing and needs a new key",
                 name.unwrap_or("a peer that left")
             );
         }
         if !self.up {
-            set_link(&self.device, "up").await?;
+            ip(&format!("link set dev {TUNNEL_DEVICE} up")).await?;
             self.up = true;
         }
-        Ok(())
+        self.route_to_vms(&peers).await
+    }
+
+    /// The peers of the same fabric that have a tunnel too.
+    async fn peers(&mut self) -> Vec<TunnelPeer> {
+        let known: Vec<_> = self.daemon.peers.lock().await.values().cloned().collect();
+        let mut peers = Vec::new();
+        for entry in known {
+            if entry.meta.fabric_id != Some(self.daemon.identity().fabric_id) {
+                continue;
+            }
+            let Some(offer) = entry.meta.tunnel else {
+                continue;
+            };
+            let mut addresses = BTreeMap::new();
+            for underlay in self.daemon.paths.measurable(&entry) {
+                if addresses.contains_key(&underlay.tier) {
+                    continue;
+                }
+                // An operator may give the name of a host, which does not always resolve.
+                if let Ok(mut found) = tokio::net::lookup_host(&underlay.addr).await {
+                    addresses.extend(found.next().map(|addr| (underlay.tier, addr)));
+                }
+            }
+            peers.push(TunnelPeer { host: entry.meta.host_id, offer, addresses });
+        }
+        let sharing = sharing_a_key(&peers);
+        peers.retain(|peer| !sharing.contains(&peer.host));
+        if sharing != self.sharing && !sharing.is_empty() {
+            let hosts: Vec<_> = sharing.iter().map(|host| crate::daemon::hex_encode(&host.0)).collect();
+            eprintln!("fabricd: no tunnel to {}, which state one WireGuard key", hosts.join(" and "));
+        }
+        self.sharing = sharing;
+        peers
+    }
+
+    /// Gives WireGuard the peers, and routes their addresses to it.
+    async fn connect(&mut self, peers: &[TunnelPeer]) -> FabricResult<()> {
+        let mut routes = BTreeMap::new();
+        for (tier, id) in UNDERLAYS {
+            let address = |host| self.daemon.vips.underlay_ula(host, id);
+            let wanted = wireguard_peers(tier, peers, address);
+            let applied = self.wireguard.entry(tier).or_default();
+            if let Some(change) = change(applied, &wanted) {
+                set_wireguard(tier, id, &self.key, self.port, change.replace, change.peers)?;
+                *applied = wanted;
+            }
+            routes.extend(peers.iter().map(|peer| (address(peer.host), wireguard_name(id))));
+        }
+        set_routes(&mut self.peer_routes, routes, |name| format!("dev {name}")).await
+    }
+
+    /// Routes the addresses of the virtual machines that the peers own through the tunnel.
+    async fn route_to_vms(&mut self, peers: &[TunnelPeer]) -> FabricResult<()> {
+        let identity = self.daemon.identity();
+        let vips = &self.daemon.vips;
+        let outer: BTreeMap<_, _> = peers
+            .iter()
+            .map(|peer| {
+                let id = peer.underlay(|id| self.supervisor.has_session(peer.host, id));
+                let [source, destination] =
+                    [identity.host_id, peer.host].map(|host| vips.underlay_ula(host, id));
+                (peer.host, OuterHeader { source, destination })
+            })
+            .collect();
+        let routes = vips
+            .records()
+            .await
+            .into_iter()
+            .filter_map(|record| {
+                let outer = outer.get(&record.owner_host_id)?.clone();
+                Some((derive_vm_vip(identity.fabric_id, &record.vm_name).0, outer))
+            })
+            .collect();
+        set_routes(&mut self.vip_routes, routes, |OuterHeader { source, destination }| {
+            format!("encap ip6 dst {destination} src {source} hoplimit 64 dev {TUNNEL_DEVICE}")
+        })
+        .await
     }
 
     async fn take_down(&mut self) {
-        match set_link(&self.device, "down").await {
-            Ok(()) => self.up = false,
-            Err(error) => eprintln!("fabricd: cannot take {} down: {error}", self.device),
+        match ip(&format!("link set dev {TUNNEL_DEVICE} down")).await {
+            Ok(()) => {
+                self.up = false;
+                self.vip_routes.clear();
+            }
+            Err(error) => eprintln!("fabricd: cannot take {TUNNEL_DEVICE} down: {error}"),
         }
     }
+}
+
+fn set_wireguard(
+    tier: UnderlayTier,
+    underlay_id: &str,
+    key: &Zeroizing<[u8; 32]>,
+    first_port: u16,
+    replace_peers: bool,
+    peers: Vec<WgPeerGenlConfig>,
+) -> FabricResult<()> {
+    let listen_port = port(first_port, tier).ok_or_else(|| {
+        FabricError::InvalidState(format!("no UDP port for {underlay_id} after {first_port}"))
+    })?;
+    apply_wg_device_genetlink(&WgDeviceGenlConfig {
+        ifname: wireguard_name(underlay_id),
+        private_key: **key,
+        listen_port,
+        replace_peers,
+        peers,
+    })
+}
+
+/// Makes `applied`, the routes that the kernel has, into `wanted`. `way` gives the part of a route after its destination.
+async fn set_routes<Way: PartialEq>(
+    applied: &mut BTreeMap<Ipv6Addr, Way>,
+    wanted: BTreeMap<Ipv6Addr, Way>,
+    way: impl Fn(&Way) -> String,
+) -> FabricResult<()> {
+    let gone: Vec<_> = applied.keys().filter(|to| !wanted.contains_key(*to)).copied().collect();
+    for to in gone {
+        applied.remove(&to);
+        ip(&format!("-6 route delete {to}/128")).await?;
+    }
+    for (to, wanted) in wanted {
+        if applied.get(&to) != Some(&wanted) {
+            ip(&format!("-6 route replace {to}/128 {}", way(&wanted))).await?;
+            applied.insert(to, wanted);
+        }
+    }
+    Ok(())
 }
 
 struct Kernel<'a>(&'a mut TunnelFilter);
@@ -157,7 +376,7 @@ impl TunnelKernel for Kernel<'_> {
     fn wireguard_link(&mut self, name: &str) -> FabricResult<WireGuardLink> {
         Ok(WireGuardLink {
             name: name.to_owned(),
-            mtu: mtu(name)?,
+            mtu: WIREGUARD_MTU,
             peers: query_wg_device_genetlink(name)?.peers,
         })
     }
@@ -204,18 +423,11 @@ impl LinkEvents {
     }
 }
 
-async fn set_link(device: &str, state: &str) -> FabricResult<()> {
-    run_net_cmd(None, "ip", &["link", "set", "dev", device, state]).await?;
+/// Runs `ip` with the words of `command`, in the network namespace of the calling thread.
+async fn ip(command: &str) -> FabricResult<()> {
+    let words: Vec<_> = command.split_whitespace().collect();
+    run_net_cmd(None, "ip", &words).await?;
     Ok(())
-}
-
-fn mtu(device: &str) -> FabricResult<u16> {
-    let path = format!("/sys/class/net/{device}/mtu");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| FabricError::NotFound(format!("{path}: {error}")))?;
-    text.trim()
-        .parse()
-        .map_err(|error| FabricError::InvalidState(format!("{path}: {error}")))
 }
 
 /// The wall clock, by which a `PeeringGrant` expires.
@@ -233,212 +445,130 @@ fn refused(error: TunnelFilterError) -> FabricError {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv6Addr, SocketAddr};
-    use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Output};
 
-    use overwire::derive_vm_vip;
-    use overwire::linux_netlink::{
-        WgAllowedIp, WgDeviceGenlConfig, WgPeerGenlConfig, apply_wg_device_genetlink,
-        wireguard_public_key,
-    };
-
-    use super::super::Tunnel;
     use super::*;
+    use crate::membership::tests::pair_of_one_fabric;
 
-    /// Namespace of the host at the other end. The test itself runs in one, as `FABRIC_LIVE_NETNS` says.
-    const PEER_NS: &str = "fabric-peer";
-    const UNDERLAY: &str = "lan";
-    /// Virtual machine of this host, one of the peer, and one that the peer does not own.
+    /// Virtual machine of this host, one of the peer, and one that nobody owns at first.
     const HERE: &str = "here";
     const THERE: &str = "there";
     const STRANGER: &str = "stranger";
-    /// Private keys of the two ends.
-    const KEYS: [[u8; 32]; 2] = [[1; 32], [2; 32]];
 
-    /// Runs `ip` with the words of `command`.
-    fn ip(command: &str) {
-        let output = Command::new("ip")
+    /// Runs `command` in the network namespace of the thread `thread_id`.
+    fn run_in(thread_id: i32, command: &str) -> Output {
+        Command::new("nsenter")
+            .arg(format!("--net=/proc/{thread_id}/ns/net"))
             .args(command.split_whitespace())
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn ip_in(thread_id: i32, command: &str) -> String {
+        let output = run_in(thread_id, &format!("ip {command}"));
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "ip {command}: {errors}");
+        String::from_utf8(output.stdout).unwrap()
     }
 
-    fn in_peer(command: &str) {
-        ip(&format!("-n {PEER_NS} {command}"));
-    }
-
-    /// Whether this host answers when the peer sends from `source` to `destination`.
-    fn answers(source: Ipv6Addr, destination: Ipv6Addr) -> bool {
-        let output = Command::new("ip")
-            .args(["netns", "exec", PEER_NS])
-            .args(["ping", "-6", "-n", "-c", "2", "-i", "0.2", "-W", "1", "-I"])
-            .args([source.to_string(), destination.to_string()])
-            .output()
-            .unwrap();
+    /// Whether the tunnel of the thread `from` gets an answer when it sends from `source` to `destination`.
+    fn answers(from: i32, source: Ipv6Addr, destination: Ipv6Addr) -> bool {
+        let output = run_in(from, &format!("ping -6 -n -c 2 -i 0.2 -W 1 -I {source} {destination}"));
         match output.status.code() {
             Some(0) => true,
-            Some(1) => false,
+            // 1 is no answer, and 2 no route to send on.
+            Some(1 | 2) => false,
             _ => panic!("ping: {}", String::from_utf8_lossy(&output.stderr)),
         }
     }
 
-    fn is_up(device: &str) -> bool {
-        let output = Command::new("ip")
-            .args(["-o", "link", "show", "dev", device, "up"])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        !output.stdout.is_empty()
-    }
-
-    /// Creates the WireGuard interface `name`, which listens on the loopback device of this namespace wherever the interface goes later.
-    fn create_wireguard(name: &str, own: usize, other_ula: Ipv6Addr) {
-        let port = |end: usize| 51_820 + u16::try_from(end).unwrap();
-        let other = 1 - own;
-        ip(&format!("link add {name} mtu 1420 type wireguard"));
-        apply_wg_device_genetlink(&WgDeviceGenlConfig {
-            ifname: name.into(),
-            private_key: KEYS[own],
-            listen_port: port(own),
-            replace_peers: true,
-            peers: vec![WgPeerGenlConfig {
-                public_key: wireguard_public_key(&KEYS[other]),
-                preshared_key: None,
-                endpoint: Some(SocketAddr::from(([127, 0, 0, 1], port(other)))),
-                persistent_keepalive_secs: 0,
-                allowed_ips: vec![WgAllowedIp::host_ula_128(other_ula)],
-            }],
-        })
-        .unwrap();
-    }
-
-    /// Waits until `holds`, which takes no longer than an update of the tunnel.
+    /// Waits until `holds`, which may take a few rounds of the gossip and of the tunnel.
     async fn eventually(what: &str, holds: impl Fn() -> bool) {
-        for _ in 0..20 {
+        for _ in 0..60 {
             if holds() {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         panic!("{what}");
     }
 
-    // The commands of the test block their thread, and the tunnel is kept up to date meanwhile.
+    async fn thread_id(daemon: &FabricDaemon) -> i32 {
+        daemon.tunnel.lock().await.as_ref().unwrap().thread_id
+    }
+
+    // The commands of the test block their thread, and the daemons go on meanwhile.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires root, a network namespace of its own, FABRIC_LIVE_NETNS=1 and FABRIC_LIVE_TUNNEL_FILTER"]
-    async fn a_peer_reaches_this_host_only_from_the_addresses_that_it_owns() {
-        assert_eq!(
-            std::env::var("FABRIC_LIVE_NETNS").as_deref(),
-            Ok("1"),
-            "set FABRIC_LIVE_NETNS=1 in a namespace whose network the test may change"
-        );
-        let filter = std::env::var_os("FABRIC_LIVE_TUNNEL_FILTER").expect("the path of the filter");
-        ip("link set lo up");
+    #[ignore = "requires root and FABRIC_TUNNEL_FILTER"]
+    async fn the_virtual_machines_of_enrolled_hosts_reach_each_other() {
         let state = tempfile::tempdir().unwrap();
-        let [here, there] = crate::membership::tests::pair_of_one_fabric(state.path()).await;
+        let [here, there] = pair_of_one_fabric(state.path()).await;
+        let [here_ns, there_ns] = [thread_id(&here).await, thread_id(&there).await];
+        let [here_id, there_id] = [&here, &there].map(|daemon| daemon.identity().host_id);
         let fabric = here.identity().fabric_id;
-        assert_eq!(fabric, there.identity().fabric_id);
-        let there_id = there.identity().host_id;
-        let here_ula = here.vips.underlay_ula(here.identity().host_id, UNDERLAY);
-        let there_ula = here.vips.underlay_ula(there_id, UNDERLAY);
-        let [vm, owned, stranger] =
-            [HERE, THERE, STRANGER].map(|name| derive_vm_vip(fabric, name).0);
-
-        ip(&format!("netns add {PEER_NS}"));
-        create_wireguard("wg-lan", 0, there_ula);
-        create_wireguard("wg-peer", 1, here_ula);
-        ip(&format!("link set wg-peer netns {PEER_NS}"));
-        ip(&format!("addr add {here_ula}/128 dev wg-lan"));
-        ip("link set wg-lan up");
-        ip(&format!("route add {there_ula}/128 dev wg-lan"));
-        // It is up without a filter, as after a daemon that was killed.
-        ip("link add tnl0 mtu 1280 type ip6tnl external encaplimit none");
-        ip("link set tnl0 up");
-        for command in [
-            "link set lo up".to_owned(),
-            format!("addr add {there_ula}/128 dev wg-peer"),
-            "link set wg-peer up".to_owned(),
-            format!("route add {here_ula}/128 dev wg-peer"),
-            "link add tnl0 mtu 1280 type ip6tnl external encaplimit none".to_owned(),
-            "link set tnl0 up".to_owned(),
-            format!("addr add {owned}/128 dev tnl0 nodad"),
-            format!("addr add {stranger}/128 dev tnl0 nodad"),
-            format!(
-                "route add {vm}/128 encap ip6 dst {here_ula} src {there_ula} hoplimit 64 dev tnl0"
-            ),
-        ] {
-            in_peer(&command);
+        let [vm, owned, stranger] = [HERE, THERE, STRANGER].map(|name| derive_vm_vip(fabric, name).0);
+        for (namespace, addresses) in [(here_ns, vec![vm]), (there_ns, vec![owned, stranger])] {
+            ip_in(namespace, "link add vms type dummy");
+            ip_in(namespace, "link set vms up");
+            for address in addresses {
+                ip_in(namespace, &format!("address add {address}/128 dev vms nodad"));
+            }
         }
-
-        let config = |filter: &Path| TunnelConfig {
-            device: "tnl0".into(),
-            filter: filter.into(),
+        let publish = |daemon: &FabricDaemon, name: &'static str| {
+            let daemon = daemon.clone();
+            async move {
+                daemon.publish_vip_and_lease(name, "00", 1, 1 << 30, None, false, false, None).await;
+            }
         };
-        let missing = config(&state.path().join("absent"));
-        assert!(Tunnel::open(missing, here.clone()).await.is_err());
-        assert!(!is_up("tnl0"), "nothing filters the tunnel");
-        let tunnel = Tunnel::open(config(Path::new(&filter)), here.clone())
-            .await
-            .unwrap();
-        ip(&format!("addr add {vm}/128 dev tnl0 nodad"));
-        for address in [owned, stranger] {
-            ip(&format!(
-                "route add {address}/128 encap ip6 dst {there_ula} src {here_ula} hoplimit 64 dev tnl0"
-            ));
-        }
 
-        assert!(!answers(owned, vm), "nobody owns the address yet");
-        let publish = |daemon: FabricDaemon| async move {
-            daemon
-                .publish_vip_and_lease(THERE, "00", 1, 1 << 30, None, false, false, None)
-                .await;
-        };
-        publish(there).await;
-        eventually("the owner is let in", || answers(owned, vm)).await;
-        assert!(!answers(stranger, vm), "the peer does not own the address");
+        assert!(!answers(there_ns, owned, vm), "nobody owns an address yet");
+        publish(&here, HERE).await;
+        publish(&there, THERE).await;
+        eventually("the peer reaches the virtual machine of this host", || answers(there_ns, owned, vm)).await;
+        assert!(answers(here_ns, vm, owned), "and the other way");
+
+        // The answer has a way back, so only the filter is between the two.
+        let [here_ula, there_ula] = [here_id, there_id].map(|host| here.vips.underlay_ula(host, "lan"));
+        ip_in(
+            here_ns,
+            &format!("route add {stranger}/128 encap ip6 dst {there_ula} src {here_ula} hoplimit 64 dev {TUNNEL_DEVICE}"),
+        );
+        assert!(!answers(there_ns, stranger, vm), "nobody owns the address");
 
         // The same packets over an interface that WireGuard does not guard, which came after the tunnel.
-        ip(&format!(
-            "link add late0 address 02:00:00:00:00:01 type veth peer name late0 netns {PEER_NS}"
-        ));
-        ip("link set late0 up");
-        in_peer("link set late0 up");
-        in_peer(&format!("route replace {here_ula}/128 dev late0"));
-        in_peer(&format!(
-            "neigh replace {here_ula} lladdr 02:00:00:00:00:01 dev late0 nud permanent"
-        ));
+        ip_in(
+            here_ns,
+            &format!("link add late0 address 02:00:00:00:00:01 type veth peer name late0 netns {there_ns}"),
+        );
+        ip_in(here_ns, "link set late0 up");
+        ip_in(there_ns, "link set late0 up");
+        ip_in(there_ns, &format!("route replace {here_ula}/128 dev late0"));
+        ip_in(
+            there_ns,
+            &format!("neigh replace {here_ula} lladdr 02:00:00:00:00:01 dev late0 nud permanent"),
+        );
         eventually("the peer reaches this host over the new interface", || {
-            answers(there_ula, here_ula)
+            answers(there_ns, there_ula, here_ula)
         })
         .await;
-        eventually("a packet that WireGuard did not carry is dropped", || {
-            !answers(owned, vm)
-        })
-        .await;
-        in_peer(&format!("route replace {here_ula}/128 dev wg-peer"));
-        eventually("the tunnel works again", || answers(owned, vm)).await;
+        eventually("a packet that WireGuard did not carry is dropped", || !answers(there_ns, owned, vm)).await;
+        ip_in(there_ns, &format!("route replace {here_ula}/128 dev wg-lan"));
+        eventually("the tunnel works again", || answers(there_ns, owned, vm)).await;
 
-        // A device that is created again has no filter until the daemon attaches one, and is down until then.
-        ip("link del tnl0");
-        ip("link add tnl0 mtu 1280 type ip6tnl external encaplimit none");
-        eventually("the new device comes up", || is_up("tnl0")).await;
-        ip(&format!("addr add {vm}/128 dev tnl0 nodad"));
-        for address in [owned, stranger] {
-            ip(&format!(
-                "route add {address}/128 encap ip6 dst {there_ula} src {here_ula} hoplimit 64 dev tnl0"
-            ));
+        publish(&there, STRANGER).await;
+        eventually("the peer owns the address now", || answers(there_ns, stranger, vm)).await;
+        publish(&here, STRANGER).await;
+        eventually("the address is of this host now", || !answers(there_ns, stranger, vm)).await;
+        assert!(answers(there_ns, owned, vm), "the other address is still of the peer");
+
+        here.revoke_peer(there_id).await.unwrap();
+        eventually("a host that is no peer any more is not answered", || !answers(there_ns, owned, vm)).await;
+        assert!(!ip_in(here_ns, "-6 route show").contains(&owned.to_string()));
+
+        for daemon in [&here, &there] {
+            daemon.shutdown();
+            daemon.close_tunnel().await;
         }
-        eventually("the owner is let in again", || answers(owned, vm)).await;
-        assert!(!answers(stranger, vm));
-
-        publish(here.clone()).await;
-        eventually("the address is of this host now", || !answers(owned, vm)).await;
-
-        tunnel.close().await;
-        assert!(!is_up("tnl0"), "nothing filters the tunnel any more");
-        ip(&format!("netns delete {PEER_NS}"));
+        assert!(!std::path::Path::new(&format!("/proc/{here_ns}")).exists());
     }
 }

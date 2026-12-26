@@ -1,4 +1,4 @@
-//! Start a program in a network namespace that exists already, as `ip netns exec` does.
+//! Start a program in a network namespace that exists already, as `ip netns exec` does, and move a thread into a new one.
 
 use std::io;
 use std::path::Path;
@@ -78,4 +78,21 @@ fn enter(file: &std::fs::File) -> io::Result<()> {
     // A `sysfs` shows the interfaces of the network namespace that it is mounted from.
     // SAFETY: the strings are C strings, and `sysfs` needs no data.
     check(unsafe { libc::mount(kind, c"/sys".as_ptr(), kind, flags, ptr::null()) })
+}
+
+/// Moves the calling thread into a new network namespace, and returns the id of the thread, by which `ip` finds the namespace. The other threads stay where they are. A thread or process that the calling one starts later begins in the new namespace.
+///
+/// Nothing else refers to the namespace, so the kernel deletes it and the devices in it when the last thread in it ends, even when the process is killed.
+///
+/// # Errors
+///
+/// When the process may not create a namespace.
+#[cfg(target_os = "linux")]
+pub fn enter_new_network_namespace() -> io::Result<i32> {
+    // SAFETY: neither call takes a pointer, and `CLONE_NEWNET` changes nothing that memory safety depends on.
+    let (entered, thread) = unsafe { (libc::unshare(libc::CLONE_NEWNET), libc::gettid()) };
+    if entered != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(thread)
 }

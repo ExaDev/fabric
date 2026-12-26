@@ -171,7 +171,8 @@ impl PeerPaths {
         Ok(peers.iter().map(|peer| nearest(peer, &outcomes)).collect())
     }
 
-    fn measurable(&self, peer: &PeerEntry) -> Vec<UnderlayAddr> {
+    /// The addresses at which this host may reach `peer`.
+    pub(crate) fn measurable(&self, peer: &PeerEntry) -> Vec<UnderlayAddr> {
         let mut underlays = self.reachable(&peer.meta);
         let used = &peer.connect_addr;
         if used
