@@ -152,6 +152,8 @@ pub(crate) struct WorkspaceTree {
     pub(crate) owner: Option<GuestOwner>,
     pub(crate) dirs: Vec<WorkspaceDirEntry>,
     pub(crate) files: Vec<WorkspaceTreeFile>,
+    /// The paths of what is there but in neither list, because a manifest cannot hold it or fabricd may not read it.
+    pub(crate) left_out: Vec<PathBuf>,
 }
 
 pub(crate) struct WorkspaceTreeFile {
@@ -177,7 +179,10 @@ impl WorkspaceTree {
     fn walk(&mut self, root: &Path, dir: &Path, owners: OwnerStore) -> FabricResult<()> {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.left_out.push(dir.to_path_buf());
+                return Ok(());
+            }
             Err(e) => {
                 return Err(FabricError::Transport(format!(
                     "read workspace {}: {e}",
@@ -188,6 +193,7 @@ impl WorkspaceTree {
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(ft) = entry.file_type() else {
+                self.left_out.push(path);
                 continue;
             };
             let rel = path
@@ -204,7 +210,10 @@ impl WorkspaceTree {
             } else if ft.is_file() {
                 let data = match fs::read(&path) {
                     Ok(d) => d,
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        self.left_out.push(path);
+                        continue;
+                    }
                     Err(e) => {
                         return Err(FabricError::Transport(format!(
                             "read {}: {e}",
@@ -218,6 +227,8 @@ impl WorkspaceTree {
                     owner: stored_owner(owners, &path)?,
                     data,
                 });
+            } else {
+                self.left_out.push(path);
             }
         }
         Ok(())

@@ -2768,12 +2768,22 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let Some(mut net_sock) = self.open_local_core_vmm_net(&req.vm_name_or_id).await else {
+        // Held until the bridge ends. The peer does not say which port it is for, so one for SSH counts too.
+        let admitted = self.admit_ingress(&req.vm_name_or_id, None).await;
+        let net_sock = match &admitted {
+            Ok(_) => self.open_local_core_vmm_net(&req.vm_name_or_id).await,
+            Err(_) => None,
+        };
+        let Some(mut net_sock) = net_sock else {
             let err = sign_peer_frame(
                 &self.identity,
                 env.request_id,
                 PeerFrameOp::Error,
-                format!("no local core.vmm net socket for '{}'", req.vm_name_or_id).into_bytes(),
+                match &admitted {
+                    Ok(_) => format!("no local core.vmm net socket for '{}'", req.vm_name_or_id),
+                    Err(e) => e.to_string(),
+                }
+                .into_bytes(),
             );
             if let Ok(b) = minicbor::to_vec(&err) {
                 let _ = write_framed_bytes(&mut peer_stream, &b).await;
