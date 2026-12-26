@@ -1,0 +1,465 @@
+//! What `fabricd` gives a running microVM, seen from inside one that booted.
+//!
+//! It needs root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock and virtio-fs, `FABRIC_TEST_BUSYBOX`, and static builds of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT` and of the example `guest_probe` of `fabric-otel` in `FABRIC_TEST_GUEST_PROBE`.
+#![cfg(target_os = "linux")]
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
+use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp};
+use fabric_node::routes::{Route, RouteSecret, Secret};
+use fabric_otel::OtelRingStore;
+use fabric_proxy::egress::{EgressRoute, Injection};
+use fabric_schema::guest_rpc::SecretFile;
+use fabric_schema::identity::HostId;
+use fabric_schema::route::LoopbackScope;
+use fabric_schema::runtime::RuntimeId;
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::ServerConfig;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+const MEMORY: u64 = 512 << 20;
+/// How often to look for what another process does in its own time, and how long to wait in between.
+const TRIES: u32 = 150;
+const PAUSE: Duration = Duration::from_millis(100);
+
+fn path_from(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
+}
+
+/// A `fabricd` of its own, which ends with the test.
+struct Host {
+    dir: TempDir,
+    fabricd: Child,
+}
+
+/// What a command in a guest left.
+#[derive(Debug)]
+struct Output {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.print_consoles();
+        }
+        drop(self.fabricd.kill());
+        drop(self.fabricd.wait());
+    }
+}
+
+impl Host {
+    /// Start `fabricd`, which trusts only `authority` when that is given.
+    async fn start(authority: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(path_from("FABRIC_TEST_FABRICD"));
+        command
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            .arg("--socket")
+            .arg(dir.path().join("fabricd.sock"))
+            .args(["--listen", "127.0.0.1:0", "--node-name", "example-host", "--ssh-proxy-listen", "off"])
+            .stdout(Stdio::null());
+        if let Some(authority) = authority {
+            let path = dir.path().join("authority.pem");
+            fs::write(&path, authority).unwrap();
+            command.env("SSL_CERT_FILE", path);
+        }
+        let host = Self { fabricd: command.spawn().unwrap(), dir };
+        for _ in 0..TRIES {
+            if send_daemon_request(&host.socket(), &DaemonControlReq::Status).await.is_ok() {
+                return host;
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+        panic!("fabricd does not answer");
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.path().join("fabricd.sock")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    /// Print the end of the console of every microVM. The hypervisor makes these files for its own user only, which is the one of this test.
+    fn print_consoles(&self) {
+        let machines = fs::read_dir(self.state().join("ch-vms")).into_iter().flatten().flatten();
+        for console in machines.map(|machine| machine.path().join("serial.log")) {
+            match fs::read(&console) {
+                Ok(text) => {
+                    let end = &text[text.len().saturating_sub(8000)..];
+                    eprintln!("== {}\n{}", console.display(), String::from_utf8_lossy(end));
+                }
+                Err(e) => eprintln!("== {}: {e}", console.display()),
+            }
+        }
+    }
+
+    async fn ask(&self, request: DaemonControlReq) -> DaemonControlResp {
+        send_daemon_request(&self.socket(), &request).await.unwrap()
+    }
+
+    async fn id(&self) -> HostId {
+        match self.ask(DaemonControlReq::Status).await {
+            DaemonControlResp::Status(status) => fabric_node::daemon::parse_host_id_hex(&status.host_id_hex).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Boot a microVM called `name` and return its id.
+    async fn boot(&self, name: &str) -> String {
+        let initrd = self.dir.path().join("initrd.cpio");
+        let probe = path_from("FABRIC_TEST_GUEST_PROBE");
+        let archive = build_guest_initrd_cpio_with_extras(
+            &path_from("FABRIC_TEST_GUEST_INIT"),
+            &path_from("FABRIC_TEST_BUSYBOX"),
+            None,
+            &[("bin/guest_probe", &probe, 0o755)],
+        );
+        fs::write(&initrd, archive.unwrap()).unwrap();
+        let request = DaemonControlReq::VmBootInteractive {
+            kernel_path: path_from("FABRIC_TEST_KERNEL").display().to_string(),
+            initrd_path: Some(initrd.display().to_string()),
+            cmdline: "panic=-1".into(),
+            vcpus: 1,
+            memory_bytes: MEMORY,
+            runtime_id: Some(RuntimeId::CORE_KVM.into()),
+            workspace_dir: None,
+            enable_rosetta: false,
+            vm_name: Some(name.into()),
+            rootfs_image: None,
+            persistent: None,
+            unmodified: None,
+            enable_gpu: None,
+        };
+        match self.ask(request).await {
+            DaemonControlResp::VmInfo(info) => info.vm_id_hex,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Run `argv` in the microVM `vm`, with `root` as its root directory.
+    async fn run(&self, vm: &str, root: Option<&str>, argv: &[&str]) -> Output {
+        let request = DaemonControlReq::VmExec {
+            vm_id_hex: vm.into(),
+            argv: argv.iter().map(ToString::to_string).collect(),
+            cwd: Some("/".into()),
+            env: vec![("PATH".into(), "/usr/sbin:/usr/bin:/sbin:/bin".into())],
+            stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: root.map(Into::into),
+            pid_namespace: None,
+            join_pid_namespace: None,
+        };
+        match self.ask(request).await {
+            DaemonControlResp::GuestExec { exit_code, stdout, stderr } => Output {
+                exit_code,
+                stdout: String::from_utf8(stdout).unwrap(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            },
+            other => panic!("{argv:?}: {other:?}"),
+        }
+    }
+
+    /// What `argv` prints in the microVM `vm`. It has to succeed.
+    async fn output(&self, vm: &str, argv: &[&str]) -> String {
+        let output = self.run(vm, None, argv).await;
+        assert_eq!(output.exit_code, 0, "{argv:?}: {output:?}");
+        output.stdout
+    }
+
+    async fn sh(&self, vm: &str, script: &str) -> String {
+        self.output(vm, &["/bin/sh", "-ec", script]).await
+    }
+
+    async fn bind(&self, vm: &str, source: &Path, target: &str, read_only: bool, root: Option<&str>) {
+        let request = DaemonControlReq::VmAttachBind {
+            vm_id_hex: vm.into(),
+            source: source.display().to_string(),
+            target: target.into(),
+            read_only,
+            root: root.map(Into::into),
+        };
+        let answer = self.ask(request).await;
+        assert!(matches!(answer, DaemonControlResp::Ack), "{answer:?}");
+    }
+
+    async fn publish(&self, vm: &str, guest_port: u16, scope: LoopbackScope) -> u16 {
+        let request = DaemonControlReq::VmPublishPort { vm_id_hex: vm.into(), host_port: 0, guest_port, scope };
+        match self.ask(request).await {
+            DaemonControlResp::VmPortPublished { host_port, .. } => host_port,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_program_exports_to_every_otlp_endpoint_of_its_guest() {
+    let host = Host::start(None).await;
+    let vm = host.boot("exporter").await;
+    host.output(&vm, &["/bin/guest_probe", "export"]).await;
+
+    let store = OtelRingStore::open(host.state(), OtelRingStore::DEFAULT_RING_CAPACITY).unwrap();
+    let entries = store.decode_entries(Some(&vm)).await.unwrap();
+    let from_guest: Vec<_> = entries.iter().map(|entry| entry.event.as_str()).filter(|name| name.starts_with("over-")).collect();
+    assert_eq!(from_guest, ["over-grpc", "over-http", "over-unix"], "{entries:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn secrets_are_on_a_mount_that_is_never_swapped() {
+    let host = Host::start(None).await;
+    let vm = host.boot("keeper").await;
+    let secrets = vec![SecretFile { name: "token".into(), value: b"made-up-token".to_vec() }];
+    let answer = host.ask(DaemonControlReq::VmReplaceSecrets { vm_id_hex: vm.clone(), secrets }).await;
+    assert!(matches!(answer, DaemonControlResp::Ack), "{answer:?}");
+
+    assert_eq!(host.sh(&vm, "cat /run/fabric/secrets/token").await, "made-up-token");
+    let mounts = host.sh(&vm, "cat /proc/mounts").await;
+    let mount: Vec<&str> = mounts
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .find(|fields| fields[1].starts_with("/run/fabric/secrets"))
+        .unwrap_or_else(|| panic!("no mount for the secrets: {mounts}"));
+    assert_eq!(mount[2], "tmpfs");
+    let options: BTreeSet<&str> = mount[3].split(',').collect();
+    for option in ["noswap", "nosuid", "nodev", "noexec"] {
+        assert!(options.contains(option), "{option}: {options:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn files_and_directories_of_the_host_are_bound_to_a_running_guest() {
+    let host = Host::start(None).await;
+    let vm = host.boot("reader").await;
+    let shared = tempfile::tempdir().unwrap();
+    let (fixed, open, directory) =
+        (shared.path().join("fixed"), shared.path().join("open"), shared.path().join("directory"));
+    fs::write(&fixed, "from the host").unwrap();
+    fs::write(&open, "from the host").unwrap();
+    fs::write(shared.path().join("not-bound"), "").unwrap();
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("entry"), "of a directory").unwrap();
+
+    host.bind(&vm, &fixed, "/etc/fixed", true, None).await;
+    assert_eq!(host.sh(&vm, "cat /etc/fixed").await, "from the host");
+    // Root in the guest can mount again, so the host is what keeps the file as it is.
+    let forced = "umount /etc/fixed; for f in $(find /run/fabric/binds -name fixed); do mount -o remount,rw,bind $f; echo forged > $f; done";
+    host.run(&vm, None, &["/bin/sh", "-c", forced]).await;
+    assert_eq!(fs::read_to_string(&fixed).unwrap(), "from the host");
+
+    host.bind(&vm, &open, "/etc/open", false, None).await;
+    assert_eq!(host.sh(&vm, "cat /etc/open; echo from the guest > /etc/open").await, "from the host");
+    assert_eq!(fs::read_to_string(&open).unwrap(), "from the guest\n");
+
+    host.bind(&vm, &directory, "/srv/fixed", true, None).await;
+    assert_eq!(host.sh(&vm, "cat /srv/fixed/entry").await, "of a directory");
+    let written = host.run(&vm, None, &["/bin/sh", "-c", "echo forged > /srv/fixed/new"]).await;
+    assert_ne!(written.exit_code, 0, "{written:?}");
+    assert!(!directory.join("new").exists());
+
+    // The link leads to the `/srv` of the container, not to that of the guest.
+    host.sh(&vm, "mkdir -p /container/bin /container/srv; cp /bin/busybox /container/bin; ln -s /srv /container/link").await;
+    host.bind(&vm, &open, "/link/open", false, Some("/container")).await;
+    let seen = host.run(&vm, Some("/container"), &["/bin/busybox", "cat", "/srv/open"]).await;
+    assert_eq!((seen.exit_code, seen.stdout.as_str()), (0, "from the guest\n"), "{seen:?}");
+    assert_eq!(host.sh(&vm, "ls /srv").await, "fixed\n");
+
+    let others = host.sh(&vm, "find / -xdev -name not-bound; find /run/fabric/binds -name not-bound").await;
+    assert_eq!(others, "");
+}
+
+/// A TLS server on the loopback of this host that answers every request with `answer`, and the heads of the requests it got.
+async fn tls_server(authority: &CertifiedIssuer<'static, KeyPair>, answer: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(["localhost".to_owned()]).unwrap().signed_by(&key, authority).unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    let tls = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&heads);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(stream).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            received.lock().unwrap().push(String::from_utf8(head).unwrap());
+            let length = answer.len();
+            let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{answer}");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    (port, heads)
+}
+
+/// Which of `texts` the memory of the microVM `vm` has.
+fn found_in_memory(vm: &str, texts: &[&str]) -> Vec<bool> {
+    /// Below this size a mapping of the hypervisor is not the memory of the guest but its own.
+    const SMALLEST: u64 = 64 << 20;
+    const STEP: u64 = 4 << 20;
+    let process = fs::read_dir("/proc")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            fs::read(path.join("cmdline")).is_ok_and(|line| {
+                let line = String::from_utf8_lossy(&line);
+                line.split('\0').next().is_some_and(|program| program.ends_with("cloud-hypervisor")) && line.contains(vm)
+            })
+        })
+        .unwrap_or_else(|| panic!("no hypervisor runs {vm}"));
+    let memory = File::open(process.join("mem")).unwrap();
+    let mut found = vec![false; texts.len()];
+    let mut size = 0;
+    for mapping in fs::read_to_string(process.join("maps")).unwrap().lines() {
+        let mut fields = mapping.split_whitespace();
+        let (range, access) = (fields.next().unwrap(), fields.next().unwrap());
+        let (start, end) = range.split_once('-').unwrap();
+        let (start, end) = (u64::from_str_radix(start, 16).unwrap(), u64::from_str_radix(end, 16).unwrap());
+        if end - start < SMALLEST || !access.starts_with("rw") {
+            continue;
+        }
+        size += end - start;
+        let overlap = texts.iter().map(|text| text.len()).max().unwrap() as u64;
+        for from in (start..end).step_by(STEP as usize) {
+            let mut bytes = vec![0; (STEP + overlap).min(end - from) as usize];
+            memory.read_exact_at(&mut bytes, from).unwrap();
+            for (found, text) in found.iter_mut().zip(texts) {
+                *found |= memchr::memmem::find(&bytes, text.as_bytes()).is_some();
+            }
+        }
+    }
+    assert!(size >= MEMORY, "only {size} bytes of memory were found");
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_guest_uses_a_credential_that_it_never_has() {
+    const CREDENTIAL: &str = "made-up-credential-of-the-route";
+    const ANSWER: &str = "made-up-answer-of-the-server";
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let authority = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+    let (port, heads) = tls_server(&authority, ANSWER).await;
+
+    let host = Host::start(Some(&authority.pem())).await;
+    let vm = host.boot("client").await;
+    let this = BTreeSet::from([host.id().await]);
+    let route = Route::Egress(EgressRoute {
+        name: "example".into(),
+        server: format!("localhost:{port}"),
+        base_path: "/base".into(),
+        injection: Injection::Bearer,
+        vms: ["client".into()].into(),
+        gateways: this.clone(),
+    });
+    let secret = RouteSecret { value: Secret(CREDENTIAL.into()), threshold: 1, holders: this };
+    let answer = host.ask(DaemonControlReq::ProxyRoutePut { route, secret: Some(secret) }).await;
+    assert!(matches!(answer, DaemonControlResp::ProxyRouteChanged { .. }), "{answer:?}");
+
+    let got = host.sh(&vm, "wget -q -O /tmp/answer http://127.0.0.1:4310/example/item; cat /tmp/answer").await;
+    assert_eq!(got, ANSWER);
+    let heads = heads.lock().unwrap().join("\n").to_lowercase();
+    assert!(heads.starts_with("get /base/item "), "{heads}");
+    assert!(heads.contains(&format!("authorization: bearer {CREDENTIAL}\r\n")), "{heads}");
+    assert_eq!(found_in_memory(&vm, &[ANSWER, CREDENTIAL]), [true, false]);
+}
+
+/// What `port` of this host at `address` answers, once it does.
+async fn answer_at(address: SocketAddr) -> String {
+    for _ in 0..TRIES {
+        let mut answer = String::new();
+        if let Ok(mut client) = TcpStream::connect(address).await {
+            // A connection that no program in the guest takes ends without a word.
+            if client.read_to_string(&mut answer).await.is_ok() && !answer.is_empty() {
+                return answer;
+            }
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("nothing answers at {address}");
+}
+
+/// The address that this host reaches others from. Nothing is sent.
+fn outer_address() -> SocketAddr {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).unwrap();
+    socket.local_addr().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots two microVMs: see the head of this file"]
+async fn a_published_port_is_reached_from_as_far_as_its_scope() {
+    let host = Host::start(None).await;
+    let (server, client) = (host.boot("server").await, host.boot("client").await);
+    let isolated = host.publish(&server, 7001, LoopbackScope::Isolated).await;
+    let shared = host.publish(&server, 7002, LoopbackScope::MeshShared).await;
+
+    for (port, guest_port) in [(isolated, "7001"), (shared, "7002")] {
+        let serve = ["/bin/guest_probe", "serve", guest_port, "hello host"];
+        let (_, answer) = tokio::join!(
+            host.output(&server, &serve),
+            answer_at((Ipv4Addr::LOCALHOST, port).into()),
+        );
+        assert_eq!(answer, "hello host");
+        let outer = SocketAddr::new(outer_address().ip(), port);
+        assert!(TcpStream::connect(outer).await.is_err(), "{outer} takes connections");
+    }
+
+    let from_client = async {
+        let port = shared.to_string();
+        for _ in 0..TRIES {
+            let asked = host.run(&client, None, &["/bin/guest_probe", "ask", &port]).await;
+            if asked.exit_code == 0 && !asked.stdout.is_empty() {
+                return asked.stdout;
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+        panic!("nothing answers the other guest");
+    };
+    let (_, answer) = tokio::join!(
+        host.output(&server, &["/bin/guest_probe", "serve", "7002", "hello guest"]),
+        from_client,
+    );
+    assert_eq!(answer, "hello guest");
+    // The guest has the shared port by now, so it would have the isolated one too.
+    let refused = host.run(&client, None, &["/bin/guest_probe", "ask", &isolated.to_string()]).await;
+    assert!(refused.exit_code != 0 && refused.stderr.contains("refused"), "{refused:?}");
+
+    host.ask(DaemonControlReq::VmStop { vm_id_hex: server }).await;
+    for port in [isolated, shared] {
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_err());
+    }
+}
