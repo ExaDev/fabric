@@ -9,6 +9,7 @@
 
 mod docs_check;
 mod docs_md;
+mod git_sources;
 mod pure_rust;
 mod release;
 mod test_clock;
@@ -66,6 +67,8 @@ enum Command {
     },
     /// Fail if a Tier A crate couples to Tier B/C, FFI or exporter code, closes the runtime set or dispatches on a runtime id.
     CheckTierIsolation,
+    /// Fail if `Cargo.lock` has two revisions of one git repository, or a copy of a workspace crate from git.
+    CheckGitSources,
     /// Fail if an assertion in test code bounds elapsed time instead of the work done.
     CheckTestClock,
     /// Compute next semantic version from conventional commits since the latest `v*` tag.
@@ -609,6 +612,19 @@ fn main() -> ExitCode {
             }
             Err(violations) => {
                 eprintln!("check-tier-isolation FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Command::CheckGitSources => match git_sources::run(&root) {
+            Ok(()) => {
+                println!("check-git-sources PASSED");
+                ExitCode::SUCCESS
+            }
+            Err(violations) => {
+                eprintln!("check-git-sources FAILED:");
                 for v in violations {
                     eprintln!("  {v}");
                 }
