@@ -5,20 +5,26 @@
 //! - Lexicographic placement: hard predicates (`residency_allow`, arch/ABI, headroom, `max_debit`)
 //!   -> `FaultDomainTuple` anti-affinity -> `PairwiseLinkTier` locality -> sparse H-DRF
 //!   with `wait_age_boost` & `tier_ceiling`
+//! - Owner budgets, grant ceilings and time-windowed pool policies that all bind on each host
 //! - Static-`site_id` gang HRW co-location & `4 KB` dirty-page live-migration deduplication
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod admission;
 pub mod resize_consolidate;
 pub mod sleep_gate;
 
 use fabric_schema::clock::BootTime;
-use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
+use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, PoolPath};
 use fabric_schema::lease::Digest32;
 use fabric_schema::resources::{EnduranceClass, PairwiseLinkTier};
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
+
+use crate::admission::{
+    CapacityGrant, Ceiling, Demand, GrantId, GrantTable, PlacementScope, PoolSchedule,
+};
 
 /// Five first-class workload synchronicity classes governing preemption and placement priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -194,11 +200,29 @@ fn link_tier_rank(tier: PairwiseLinkTier) -> u8 {
     }
 }
 
+/// What one placement asks of a host.
+#[derive(Clone, Copy)]
+struct Ask<'a> {
+    demand: Demand,
+    class: SynchronicityClass,
+    /// The exercised grant and those above it.
+    chain: &'a [&'a CapacityGrant],
+    scope: &'a PlacementScope,
+}
+
 /// Tier A runtime-neutral Fabric scheduler.
 #[derive(Debug, Default)]
 pub struct FabricScheduler {
     hosts: BTreeMap<HostId, HostCapacityProfile>,
     active: Vec<ScheduledWorkload>,
+    owner_budgets: BTreeMap<HostId, Ceiling>,
+    grants: GrantTable,
+    /// The grant that an active workload exercises, for those that exercise one.
+    exercised: BTreeMap<EntityId, GrantId>,
+    /// The pools that each host is enrolled in.
+    pools: BTreeMap<HostId, BTreeSet<PoolPath>>,
+    /// Schedules by the pool that they are for.
+    schedules: BTreeMap<PoolPath, PoolSchedule>,
 }
 
 impl FabricScheduler {
@@ -225,9 +249,6 @@ impl FabricScheduler {
         if host.arch != req.required_arch || host.cpu_abi_profile != req.required_abi {
             return false;
         }
-        if host.cpu_free_millis < req.cpu_millis || host.mem_free_bytes < req.mem_bytes {
-            return false;
-        }
         if req.storage_bytes > 0
             && host
                 .storage_pool_for(req.storage_use, req.storage_bytes)
@@ -239,6 +260,133 @@ impl FabricScheduler {
             return false;
         }
         true
+    }
+
+    /// Limit what guests of every principal together take from `host_id`, as its owner decides.
+    pub fn set_owner_budget(&mut self, host_id: HostId, budget: Ceiling) {
+        self.owner_budgets.insert(host_id, budget);
+    }
+
+    /// Record a grant that requests can exercise. Fails with `NotFound` when its parent is not recorded, and with `AlreadyExists` when another grant has its id.
+    pub fn add_grant(&mut self, grant: CapacityGrant) -> FabricResult<()> {
+        self.grants.insert(grant)
+    }
+
+    /// Enrol `host_id` in exactly `pools`.
+    pub fn set_host_pools(&mut self, host_id: HostId, pools: BTreeSet<PoolPath>) {
+        self.pools.insert(host_id, pools);
+    }
+
+    /// Give a pool its schedule, in place of the one that it has. Fails as [`PoolSchedule::validate`] does.
+    pub fn set_pool_schedule(&mut self, schedule: PoolSchedule) -> FabricResult<()> {
+        schedule.validate()?;
+        self.schedules.insert(schedule.pool.clone(), schedule);
+        Ok(())
+    }
+
+    /// The schedules of every pool that `host_id` belongs to.
+    fn schedules_of(&self, host_id: HostId) -> impl Iterator<Item = &PoolSchedule> {
+        let pools = self.pools.get(&host_id);
+        self.schedules.values().filter(move |schedule| {
+            pools.is_some_and(|pools| pools.iter().any(|pool| schedule.pool.contains(pool)))
+        })
+    }
+
+    /// Whether `host` has the room for `demand` and every limit on it allows it: the budget of the owner, the ceiling of each exercised grant, and the policy of each of its pools.
+    fn admits(&self, host: &HostCapacityProfile, ask: &Ask<'_>) -> bool {
+        let Ask {
+            demand,
+            class,
+            chain,
+            scope,
+        } = *ask;
+        let used: Vec<(Demand, SynchronicityClass, Option<GrantId>)> = self
+            .active
+            .iter()
+            .filter(|w| w.host_id == host.host_id)
+            .map(|w| {
+                let demand = Demand {
+                    cpu_millis: w.cpu_millis,
+                    mem_bytes: w.mem_bytes,
+                };
+                (
+                    demand,
+                    w.synchronicity,
+                    self.exercised.get(&w.entity_id).copied(),
+                )
+            })
+            .collect();
+        let total = |counts: &dyn Fn(SynchronicityClass, Option<GrantId>) -> bool| {
+            used.iter()
+                .filter(|(_, class, grant)| counts(*class, *grant))
+                .fold(Demand::default(), |sum, (demand, ..)| sum.plus(*demand))
+        };
+
+        if let Some(budget) = self.owner_budgets.get(&host.host_id) {
+            if !budget.admits(total(&|_, _| true).plus(demand)) {
+                return false;
+            }
+        }
+        for grant in chain {
+            let exercises = |_: SynchronicityClass, held: Option<GrantId>| {
+                held.is_some_and(|held| self.grants.descends(held, grant.grant_id))
+            };
+            if !grant.ceiling.admits(total(&exercises).plus(demand)) {
+                return false;
+            }
+        }
+
+        // The largest guarantee of each class among the pools binds, because it covers the smaller ones.
+        let mut guaranteed: BTreeMap<SynchronicityClass, Demand> = BTreeMap::new();
+        for schedule in self.schedules_of(host.host_id) {
+            let Some(quorum_time_ms) = scope.quorum_time_ms else {
+                return false;
+            };
+            for (of_class, policy) in schedule.policy_at(quorum_time_ms) {
+                if *of_class == class {
+                    if !policy
+                        .ceiling
+                        .admits(total(&|c, _| c == class).plus(demand))
+                    {
+                        return false;
+                    }
+                } else {
+                    let largest = guaranteed.entry(*of_class).or_default();
+                    largest.cpu_millis = largest.cpu_millis.max(policy.guaranteed.cpu_millis);
+                    largest.mem_bytes = largest.mem_bytes.max(policy.guaranteed.mem_bytes);
+                }
+            }
+        }
+        let kept = guaranteed
+            .iter()
+            .fold(Demand::default(), |sum, (of_class, guarantee)| {
+                sum.plus(guarantee.minus(total(&|c, _| c == *of_class)))
+            });
+        let free = Demand {
+            cpu_millis: host.cpu_free_millis,
+            mem_bytes: host.mem_free_bytes,
+        };
+        demand.plus(kept).fits(free)
+    }
+
+    /// The smallest weight that the pools of `host_id` give to `class`.
+    fn class_weight_pct(
+        &self,
+        host_id: HostId,
+        class: SynchronicityClass,
+        scope: &PlacementScope,
+    ) -> u32 {
+        scope
+            .quorum_time_ms
+            .into_iter()
+            .flat_map(|at| {
+                self.schedules_of(host_id)
+                    .map(move |schedule| schedule.policy_at(at))
+            })
+            .filter_map(|policy| policy.get(&class))
+            .map(|policy| policy.weight_pct)
+            .min()
+            .unwrap_or(100)
     }
 
     /// Compute effective dominant share in basis points (`0..=10_000`) with `wait_age_boost`.
@@ -276,19 +424,47 @@ impl FabricScheduler {
 
     /// Lexicographic 4-tier placement:
     /// 1) Hard constraints -> 2) Fault-domain anti-affinity -> 3) Pairwise link locality -> 4) Sparse H-DRF.
+    ///
+    /// The request exercises no grant and carries no quorum time; [`Self::place_workload_in`] places one that does.
     pub fn place_workload(
         &mut self,
         req: &WorkloadPlacementRequest,
         now_boot: BootTime,
     ) -> FabricResult<PlacementDecision> {
+        self.place_workload_in(req, &PlacementScope::default(), now_boot)
+    }
+
+    /// Place a request as [`Self::place_workload`] does, under the grant and at the time of `scope`.
+    ///
+    /// Fails with `Denied` for a grant that is not recorded, and when no host has the room within the budget of its owner, the ceiling of every grant in the chain and the policy of its pools.
+    pub fn place_workload_in(
+        &mut self,
+        req: &WorkloadPlacementRequest,
+        scope: &PlacementScope,
+        now_boot: BootTime,
+    ) -> FabricResult<PlacementDecision> {
+        let chain = scope
+            .grant
+            .map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
+        let ask = Ask {
+            demand: Demand {
+                cpu_millis: req.cpu_millis,
+                mem_bytes: req.mem_bytes,
+            },
+            class: req.synchronicity,
+            chain: &chain,
+            scope,
+        };
         let mut candidates: Vec<(u8, u8, u64, HostId, PairwiseLinkTier)> = Vec::new();
         for host in self.hosts.values() {
-            if !Self::hard_constraints_pass(host, req) {
+            if !Self::hard_constraints_pass(host, req) || !self.admits(host, &ask) {
                 continue;
             }
             let Some(hdrf_bps) = self.effective_hdrf_bps(host, req, now_boot) else {
                 continue;
             };
+            let weight_pct = self.class_weight_pct(host.host_id, req.synchronicity, scope);
+            let hdrf_bps = hdrf_bps.saturating_mul(100) / u64::from(weight_pct);
             let anti_affinity_penalty: u8 =
                 if req.anti_affinity_sites.contains(&host.fault_domain.site) {
                     1
@@ -330,6 +506,9 @@ impl FabricScheduler {
             if let Some(index) = h.storage_pool_for(req.storage_use, req.storage_bytes) {
                 h.storage_pools[index].free_bytes -= req.storage_bytes;
             }
+        }
+        if let Some(grant) = scope.grant {
+            self.exercised.insert(req.entity_id, grant);
         }
         self.active.push(ScheduledWorkload {
             entity_id: req.entity_id,
