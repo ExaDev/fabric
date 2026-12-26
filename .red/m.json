@@ -1,0 +1,373 @@
+[
+ {
+  "name": "lost-answer-runs-again",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "        Err(e) => return Ok(caller.no_result(&format!(\"no answer from the host: {e}\"))),",
+  "new": "        Err(e) => return Err(not_started(e)),",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "host-error-runs-again",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "        Ok(GuestFleetResp::Error { message }) => return Ok(caller.no_result(&message)),",
+  "new": "        Ok(GuestFleetResp::Error { message }) => return Err(stays(message)),",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "refusal-is-a-failure",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "        Ok(GuestFleetResp::NotStarted { message }) => return Err(stays(message)),",
+  "new": "        Ok(GuestFleetResp::NotStarted { message }) => return Ok(caller.no_result(&message)),",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "old-host-is-a-failure",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "if message.starts_with(\"decode GuestFleetReq\") =>",
+  "new": "if message.starts_with(\"no such text\") =>",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "stream-opened-again",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "            Ok(stream) => Ok(Some(stream.into())),",
+  "new": "            Ok(_) => Ok(Some(File::options().read(true).write(fd != 0).open(format!(\"/proc/{}/fd/{fd}\", self.pid))?)),",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "input-not-consumed",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "            Some((mut file, end)) => file.seek(SeekFrom::Start(end)).map(drop),",
+  "new": "            Some((mut file, _)) => file.seek(SeekFrom::Current(0)).map(drop),",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "input-read-from-the-start",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "file.read_exact_at(&mut bytes, start)?;",
+  "new": "file.read_exact_at(&mut bytes, 0)?;",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "command-outlives-caller",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "        left = left || !ready[1].revents().is_empty();",
+  "new": "        if !left { let _ = &ready[1]; }",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "one-attempt-to-kill",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "killed = matches!(kill(), Ok(GuestFleetResp::Ack));",
+  "new": "killed = kill().is_ok();",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "depth-ignored",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "if depth.unwrap_or(0) >= 1 {",
+  "new": "if depth.unwrap_or(0) >= 100 {",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "any-directory",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "if !Path::new(&spec.cwd).starts_with(&self.config.workspace) {",
+  "new": "if false {",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "system-tools-leave",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "        if should_skip_basename(name) {",
+  "new": "        if should_skip_basename(name) && false {",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "name-not-checked",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "if !Self::leads_to(program, spec, &executable).map_err(unread)? {",
+  "new": "if !Self::leads_to(program, spec, &executable).map_err(unread)? && false {",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "pipe-lost",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "StdioMode::Other => Err(stays(\"its input is not a file\")),",
+  "new": "StdioMode::Other => Ok(Input::NONE),",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "terminal-lost",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "StdioMode::Tty { .. } => Err(stays(\"it may read the terminal\")),",
+  "new": "StdioMode::Tty { .. } => Ok(Input::NONE),",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "policy-ignored",
+  "file": "crates/fabric-guest-init/src/exec_agent.rs",
+  "old": "if !self.controller.offload(self.caller.pid, name, force) {",
+  "new": "if !self.controller.offload(self.caller.pid, name, true) {",
+  "command": "cargo test -p fabric-guest-init --test exec_agent"
+ },
+ {
+  "name": "peer-not-needed",
+  "file": "crates/fabric-guest-init/src/remexec_ctl.rs",
+  "old": "            || lock(&self.headroom)\n                .as_ref()\n                .is_some_and(",
+  "new": "            || lock(&self.headroom)\n                .as_ref()\n                .is_none_or(",
+  "command": "cargo test -p fabric-guest-init --lib remexec_ctl::"
+ },
+ {
+  "name": "own-process-counts",
+  "file": "crates/fabric-guest-init/src/remexec_ctl.rs",
+  "old": "other != pid && Path::new",
+  "new": "Path::new",
+  "command": "cargo test -p fabric-guest-init --lib remexec_ctl::"
+ },
+ {
+  "name": "ended-process-counts",
+  "file": "crates/fabric-guest-init/src/remexec_ctl.rs",
+  "old": "Path::new(&format!(\"/proc/{other}\")).exists()",
+  "new": "(Path::new(&format!(\"/proc/{other}\")).exists() || true)",
+  "command": "cargo test -p fabric-guest-init --lib remexec_ctl::"
+ },
+ {
+  "name": "environment-dropped",
+  "file": "crates/fabric-node/src/offload.rs",
+  "old": "            env: (!command.env.is_empty()).then_some(command.env),",
+  "new": "            env: None,",
+  "command": "cargo test -p fabric-node --lib offload::"
+ },
+ {
+  "name": "image-left-behind",
+  "file": "crates/fabric-node/src/warm_vms.rs",
+  "old": "        self.daemon.rootfs_images.lock().await.remove(vm_id_hex);\n",
+  "new": "\n",
+  "command": "cargo test -p fabric-node --lib -- offload:: warm_vms::"
+ },
+ {
+  "name": "binary-on-the-host-instead",
+  "file": "crates/fabric-node/src/warm_vms.rs",
+  "old": "Err(_) if !request.needs_process_support() =>",
+  "new": "Err(_) =>",
+  "command": "cargo test -p fabric-node --lib -- offload:: warm_vms::"
+ },
+ {
+  "name": "directory-dropped",
+  "file": "crates/fabric-node/src/offload.rs",
+  "old": "cwd: Some(command.cwd.unwrap_or_else(|| WORKSPACE.to_string())),",
+  "new": "cwd: Some(WORKSPACE.to_string()),",
+  "command": "cargo test -p fabric-node --lib offload::"
+ },
+ {
+  "name": "input-dropped",
+  "file": "crates/fabric-node/src/offload.rs",
+  "old": "process: command.process,\n            stdin,\n        };\n        let named",
+  "new": "process: command.process,\n            stdin: stdin.filter(|_| false),\n        };\n        let named",
+  "command": "cargo test -p fabric-node --lib offload::"
+ },
+ {
+  "name": "failure-before-start-is-an-error",
+  "file": "crates/fabric-node/src/offload.rs",
+  "old": "            e if needs_process_support => FabricError::Unsupported(e.to_string()),\n",
+  "new": "",
+  "command": "cargo test -p fabric-node --lib offload::"
+ },
+ {
+  "name": "own-host-in-a-warm-vm",
+  "file": "crates/fabric-node/src/offload.rs",
+  "old": "\n            && matches!(environment, PeerEnvironment::GpuSandbox { .. });",
+  "new": ";",
+  "command": "cargo test -p fabric-node --lib offload::"
+ },
+ {
+  "name": "device-not-unplugged",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "if *commands == 0 {\n            self.unplug",
+  "new": "if *commands == 0 && false {\n            self.unplug",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "unplugged-after-any-command",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "if *commands == 0 {\n            self.unplug",
+  "new": "if *commands < 99 {\n            self.unplug",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "claimed-twice",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "!taken.contains(bdf.as_str())",
+  "new": "!taken.contains(bdf.as_str()) || true",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "driver-not-checked",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "\n                && device.driver.as_deref() == Some(PASSTHROUGH_DRIVER)",
+  "new": "",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "vendor-not-checked",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "\n                && device.is_nvidia()",
+  "new": "",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "class-not-checked",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "device.is_display_or_accel()\n                && device.is_nvidia()",
+  "new": "device.is_nvidia()",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "metal-gets-a-device",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "if api != GpuApi::Cuda {",
+  "new": "if false {",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "ended-session-keeps-its-device",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "                self.gpu_devices.forget(session);",
+  "new": "",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "live-session-loses-its-device",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "if self.slots.kvm_vm(session).await.is_err() {",
+  "new": "if true {",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "attached-on-another-host",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "if device_host != self.daemon.identity.host_id {",
+  "new": "if false {",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "calls-run-as-a-command",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "SessionGpu::MetalRpc { device_host } = gpu {",
+  "new": "SessionGpu::MetalRpc { device_host } = gpu && false {",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "busy-peer-chosen",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "inflight: self.inflight_offloads.on(host_id),",
+  "new": "inflight: 0,",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "peer-without-a-sandbox-offered",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "let sandbox = gpu_sandbox_of(&peer.meta.os);",
+  "new": "let sandbox = Some(fabric_schema::gpu::GpuSandbox::LinuxBubblewrap);",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "peer-without-the-gpu-offered",
+  "file": "crates/fabric-node/src/gpu_session.rs",
+  "old": "if host_matches_gpu_backend(peer.meta.gpus.as_deref().unwrap_or_default(), backend) {",
+  "new": "if true {",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "old-request-gets-a-device",
+  "file": "crates/fabric-node/src/daemon.rs",
+  "old": "self.serve_gpu_command(vm_id_hex, command, None).await",
+  "new": "self.serve_gpu_command(vm_id_hex, command, Some(&mut stream)).await",
+  "command": "cargo test -p fabric-node --lib gpu_session::"
+ },
+ {
+  "name": "children-do-not-count",
+  "file": "crates/fabric-guest-init/src/held_connection.rs",
+  "old": "        fcntl_setfd(&inherited, FdFlags::empty())?;\n",
+  "new": "",
+  "command": "cargo test -p fabric-guest-init --test offload_state gpu"
+ },
+ {
+  "name": "script-closes-it",
+  "file": "crates/fabric-guest-init/src/held_connection.rs",
+  "old": "const INHERITED_FROM: i32 = 100;",
+  "new": "const INHERITED_FROM: i32 = 3;",
+  "command": "cargo test -p fabric-guest-init --test offload_state gpu"
+ },
+ {
+  "name": "command-does-not-count",
+  "file": "crates/fabric-guest-init/src/held_connection.rs",
+  "old": "PollFlags::IN)], None)",
+  "new": "PollFlags::IN)], Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 }))",
+  "command": "cargo test -p fabric-guest-init --test offload_state gpu"
+ },
+ {
+  "name": "terminal-ends-it",
+  "file": "crates/fabric-guest-init/src/held_connection.rs",
+  "old": "            .process_group(0)\n",
+  "new": "",
+  "command": "cargo test -p fabric-guest-init --test offload_state gpu"
+ },
+ {
+  "name": "command-gets-a-child",
+  "file": "crates/fabric-guest-init/src/held_connection.rs",
+  "old": "        let _ = holder.wait();\n",
+  "new": "",
+  "command": "cargo test -p fabric-guest-init --test offload_state gpu"
+ },
+ {
+  "name": "move-with-a-device",
+  "file": "crates/fabric-node/src/daemon.rs",
+  "old": "VmLocation::Local(id) => self.hold_vm_for_move(id).await?,",
+  "new": "VmLocation::Local(_) => None,",
+  "command": "cargo test -p fabric-node --lib node_bound::"
+ },
+ {
+  "name": "peer-moves-with-a-device",
+  "file": "crates/fabric-node/src/daemon.rs",
+  "old": "                let _hold = self.hold_vm_for_move(&vm_id_hex).await?;\n",
+  "new": "",
+  "command": "cargo test -p fabric-node --lib node_bound::"
+ },
+ {
+  "name": "lost-workspace-ignored",
+  "file": "crates/fabric-node/src/daemon_m20.rs",
+  "old": "            self.hydrate_workspace_dir(&st.workspace_dir, owner_store(true), ws).await?;",
+  "new": "            let _ = self.hydrate_workspace_dir(&st.workspace_dir, owner_store(true), ws).await;",
+  "command": "cargo test -p fabric-node --lib node_bound::"
+ },
+ {
+  "name": "slot-left-behind",
+  "file": "crates/fabric-node/src/daemon_m20.rs",
+  "old": "if let Err(e) = self.slots.release(vm_id).await {",
+  "new": "if let Err(e) = Ok::<(), FabricError>(drop(vm_id)) {",
+  "command": "cargo test -p fabric-node --lib node_bound::"
+ },
+ {
+  "name": "lost-workspace-ignored-by-core-vmm",
+  "file": "crates/fabric-node/src/daemon_m21.rs",
+  "old": "            self.hydrate_workspace_dir(&dir, owner_store(false), ws).await?;",
+  "new": "            let _ = self.hydrate_workspace_dir(&dir, owner_store(false), ws).await;",
+  "command": "cargo test -p fabric-node --lib node_bound::"
+ },
+ {
+  "name": "yield-taken-by-nobody",
+  "file": "crates/fabric-node/src/node_bound.rs",
+  "old": "let (yields, _) = mpsc::unbounded_channel();",
+  "new": "let (yields, taken) = mpsc::unbounded_channel();\n        std::mem::forget(taken);",
+  "command": "cargo test -p fabric-node --lib node_bound::"
+ },
+ {
+  "name": "part-of-a-workspace-moves",
+  "file": "crates/fabric-node/src/workspace_sync.rs",
+  "old": "self.pack_workspace(id, tree.whole()?)",
+  "new": "self.pack_workspace(id, tree)",
+  "command": "cargo test -p fabric-node --lib workspace_sync::"
+ }
+]
