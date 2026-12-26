@@ -2,7 +2,7 @@
 //!
 //! Tier A (scheduler, control plane, proxy, lineage, telemetry pipeline, ledger and the frozen
 //! contracts) holds no hypervisor, OCI, FUSE or platform FFI assumption, no closed runtime enum,
-//! and no dispatch on a literal runtime id. The standalone libraries are composed in few crates, and every other crate reaches them through `fabric-traits`. Four rules enforce that:
+//! and no dispatch on a literal runtime id. The standalone libraries are composed in few crates, and every other crate reaches them through `fabric-traits`. Five rules enforce that:
 //!
 //! 1. Classification: every workspace crate is listed in [`TIER_A`] or [`NOT_TIER_A`], so a new
 //!    crate cannot escape the check by being unlisted.
@@ -13,6 +13,8 @@
 //!    declare no closed runtime enum and never compare or match a runtime id against a literal
 //!    (`"core.*"`, `"ext.*"`, or a `CORE_*` constant). Code under `#[cfg(test)]` and `#[test]` is
 //!    exempt from the enum and runtime-id rules because tests construct values of every runtime.
+//! 5. VMM drivers: the sources of a crate outside [`VMM_DRIVER_USERS`] do not name the driver trait
+//!    of `core.kvm`, so a VM is claimed and released only through `ExecutionRuntime`.
 
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::BTreeSet;
@@ -69,6 +71,12 @@ pub const LIBRARY_COMPOSERS: &[&str] = &["fabric-node", "fabric-guest-init", "co
 
 /// Crates that may use a composer, and through it whatever libraries it exposes.
 pub const COMPOSER_USERS: &[&str] = &["fabric-cli"];
+
+/// Crates that name the driver trait of `core.kvm`: the one that declares it, the one that implements and calls it, and the tests that hold the drivers to it.
+pub const VMM_DRIVER_USERS: &[&str] = &["fabric-traits", "fabric-vmm", "conformance-tests"];
+
+/// Names of the driver trait of `core.kvm` and of its module.
+const VMM_DRIVER_NAMES: &[&str] = &["kvm_internal", "VmmDriver"];
 
 /// Standalone libraries by name, for one that is taken from a registry. Every git dependency counts as one too, because the workspace takes nothing else from git.
 pub const LIBRARIES: &[&str] = &[
@@ -519,7 +527,44 @@ pub fn check_source(file: &str, text: &str) -> Vec<String> {
     scan.errors
 }
 
-fn scan_dir(root: &Path, dir: &Path, errors: &mut Vec<String>) {
+struct DriverNames<'a> {
+    file: &'a str,
+    errors: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for DriverNames<'_> {
+    fn visit_ident(&mut self, node: &'ast syn::Ident) {
+        if VMM_DRIVER_NAMES.iter().any(|name| node == name) {
+            self.errors.push(format!(
+                "{}:{}: '{node}' outside fabric-vmm; claim and release a VM through ExecutionRuntime",
+                self.file,
+                node.span().start().line
+            ));
+        }
+    }
+}
+
+/// Parses `text` and returns where it names the driver trait of `core.kvm`, labelled with `file`.
+pub fn check_driver_names(file: &str, text: &str) -> Vec<String> {
+    let parsed = match syn::parse_file(text) {
+        Ok(f) => f,
+        Err(e) => return vec![format!("{file}: cannot parse: {e}")],
+    };
+    let mut names = DriverNames {
+        file,
+        errors: Vec::new(),
+    };
+    names.visit_file(&parsed);
+    names.errors
+}
+
+/// Runs `check` on the path and text of every Rust source below `dir`.
+fn scan_dir(
+    root: &Path,
+    dir: &Path,
+    check: fn(&str, &str) -> Vec<String>,
+    errors: &mut Vec<String>,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
@@ -531,7 +576,7 @@ fn scan_dir(root: &Path, dir: &Path, errors: &mut Vec<String>) {
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            scan_dir(root, &path, errors);
+            scan_dir(root, &path, check, errors);
         } else if path.extension().is_some_and(|e| e == "rs") {
             let label = path
                 .strip_prefix(root)
@@ -539,7 +584,7 @@ fn scan_dir(root: &Path, dir: &Path, errors: &mut Vec<String>) {
                 .to_string_lossy()
                 .replace('\\', "/");
             match fs::read_to_string(&path) {
-                Ok(text) => errors.extend(check_source(&label, &text)),
+                Ok(text) => errors.extend(check(&label, &text)),
                 Err(e) => errors.push(format!("{label}: {e}")),
             }
         }
@@ -563,7 +608,10 @@ pub fn run(root: &Path) -> Result<(), Vec<String>> {
                 .iter()
                 .map(|d| Dependency {
                     name: d.name.clone(),
-                    from_git: d.source.as_ref().is_some_and(|source| source.starts_with("git+")),
+                    from_git: d
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.starts_with("git+")),
                 })
                 .collect(),
             src_dir: p
@@ -578,7 +626,14 @@ pub fn run(root: &Path) -> Result<(), Vec<String>> {
         .iter()
         .filter(|c| SOURCE_SCANNED.contains(&c.name.as_str()))
     {
-        scan_dir(root, &c.src_dir, &mut errors);
+        scan_dir(root, &c.src_dir, check_source, &mut errors);
+    }
+    // Rule 4 forbids the names in the crates that it scans, so this one skips them.
+    for c in crates.iter().filter(|c| {
+        let name = c.name.as_str();
+        !VMM_DRIVER_USERS.contains(&name) && !SOURCE_SCANNED.contains(&name)
+    }) {
+        scan_dir(root, &c.src_dir, check_driver_names, &mut errors);
     }
     if errors.is_empty() {
         Ok(())

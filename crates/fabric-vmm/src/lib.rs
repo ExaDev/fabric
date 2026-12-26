@@ -32,6 +32,7 @@ use std::fs;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -301,10 +302,10 @@ impl VmmDriver for LocalSandboxVmmDriver {
         let vm_id = {
             let mut pool = self.warm_pool.lock().await;
             pool.pop().unwrap_or_else(|| {
-                let ts = BootTime::now().as_millis();
                 let mut id = [0u8; 16];
-                id[0..8].copy_from_slice(&ts.to_le_bytes());
+                id[0..8].copy_from_slice(&BootTime::now().as_millis().to_le_bytes());
                 id[8] = 0x01;
+                id[9..].copy_from_slice(&next_slot_number());
                 id
             })
         };
@@ -423,6 +424,13 @@ impl VmmDriver for LocalSandboxVmmDriver {
     }
 }
 
+/// A number that no other slot of this process has, for a slot id that also holds the time in milliseconds.
+pub(crate) fn next_slot_number() -> [u8; 7] {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let [number @ .., _] = NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    number
+}
+
 /// VM behind one claimed session, with the size last granted to it.
 #[derive(Debug, Clone)]
 struct KvmSlotState {
@@ -502,6 +510,20 @@ impl<D: VmmDriver> CoreKvmRuntime<D> {
     pub fn driver(&self) -> &D {
         &self.driver
     }
+
+    /// The id by which [`driver`](Self::driver) knows the VM of a claimed session.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::NotFound`] when `handle` names no claimed session.
+    pub async fn vm_id(&self, handle: &RuntimeHandle) -> FabricResult<[u8; 16]> {
+        self.sessions
+            .lock()
+            .await
+            .get(&handle.session_id)
+            .map(|slot| slot.vm_id)
+            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))
+    }
 }
 
 #[async_trait]
@@ -521,9 +543,15 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
         let vcpus = spec.vcpus.max(1);
         let memory_bytes = spec.memory_bytes.max(16 * 1024 * 1024);
         let vm_id = self.driver.claim_warm_vm(vcpus, memory_bytes).await?;
-        self.driver
+        if let Err(error) = self
+            .driver
             .attach_vm_payload(vm_id, &spec.artifact_root)
-            .await?;
+            .await
+        {
+            // No session names the VM yet, so nothing else would end it.
+            self.driver.quiesce(vm_id).await?;
+            return Err(error);
+        }
         let wg_vip: Ipv6Addr = derive_wg_vip(self.fabric_id, &spec.entity_id);
         self.sessions.lock().await.insert(
             spec.session_id,
