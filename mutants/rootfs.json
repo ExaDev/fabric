@@ -103,5 +103,19 @@
   "old": "            if !is_there {\n",
   "new": "            if !is_there && false {\n",
   "command": "cargo test --locked -p fabric-node --lib offload::"
+ },
+ {
+  "name": "a flush keeps the epoch",
+  "file": "crates/fabric-node/src/daemon_m16.rs",
+  "old": "prev_epoch.saturating_add(1)",
+  "new": "prev_epoch.max(1)",
+  "command": "cargo test --locked -p fabric-node --lib offload::"
+ },
+ {
+  "name": "a cleared block is no change",
+  "file": "crates/fabric-node/src/daemon_m16.rs",
+  "old": "m.disk_size == disk_size && m.block_digests == hashes",
+  "new": "m.block_digests.iter().zip(&hashes).all(|(old, new)| old == new || *new == zero_full_digest)",
+  "command": "cargo test --locked -p fabric-node --lib offload::"
  }
 ]
