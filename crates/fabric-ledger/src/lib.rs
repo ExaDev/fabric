@@ -186,6 +186,16 @@ impl FabricLedger {
         Ok(())
     }
 
+    /// Forget the owner of `host_id`, which then neither borrows nor lends.
+    pub fn remove_owner_principal(&self, host_id: HostId) -> FabricResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
+        guard.owner_principals.remove(&host_id);
+        Ok(())
+    }
+
     pub fn record_preempted_requeue_waiver(
         &self,
         provider: HostId,

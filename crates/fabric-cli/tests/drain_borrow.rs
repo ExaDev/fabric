@@ -341,6 +341,52 @@ async fn an_owner_signs_only_for_the_machine_that_accepted_it() {
     assert!(!control.daemon.is_peer_enrolled(&joining.host()).await);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_or_a_delegate_transfers_and_revokes_a_machine() {
+    let control = Node::start("control").await;
+    let machine = Node::start("machine").await;
+    let host_id = hex(&machine.host());
+    control.enroll(&machine, Some("alice")).await.unwrap();
+    let key_of = |owner: &str| control.state_dir.path().join(format!("{owner}.key")).to_str().unwrap().to_owned();
+    for owner in ["bob", "carol"] {
+        let key = control.printed(&["owner", "new-key", &key_of(owner)]).await.unwrap();
+        control.printed(&["owner", "register", owner, "--key", &key]).await.unwrap();
+    }
+    let run = async |action: &str, args: &[&str], key: Option<&str>| {
+        let key_file = key.map(&key_of);
+        let mut line = vec!["owner", action];
+        line.extend(args);
+        if let Some(file) = &key_file {
+            line.extend(["--key-file", file]);
+        }
+        control.printed(&line).await
+    };
+    let certificate = async || run("certificate", &[&host_id], None).await.unwrap();
+
+    let present = certificate().await;
+    let args = [host_id.as_str(), "--to", "bob", "--certificate", &present];
+    let forged = run("sign-transfer", &args, Some("bob")).await.unwrap();
+    assert!(run("transfer", &[&forged], None).await.unwrap_err().contains("'alice' did not sign"));
+    let to_bob = run("sign-transfer", &args, Some("alice")).await.unwrap();
+    run("transfer", &[&to_bob], None).await.unwrap();
+    assert_eq!(certificate().await, to_bob, "bob owns the machine");
+    assert!(run("transfer", &[&to_bob], None).await.is_err(), "a transfer counts once");
+
+    let another = hex(&control.host());
+    let args = [another.as_str(), "--certificate", &to_bob];
+    assert!(run("sign-revocation", &args, Some("bob")).await.unwrap_err().contains(&host_id));
+    let revocation = run("sign-revocation", &[&host_id, "--certificate", &to_bob], Some("carol")).await.unwrap();
+    assert!(run("revoke", &[&revocation], None).await.is_err(), "carol is neither the owner nor a delegate");
+    let forever = u64::MAX.to_string();
+    let args = [&host_id, "--to", "carol", "--expires-at-ms", &forever, "--certificate", &to_bob];
+    let delegation = run("delegate", &args, Some("bob")).await.unwrap();
+    assert!(control.daemon.is_peer_enrolled(&machine.host()).await);
+    run("revoke", &[&revocation, "--delegation", &delegation], None).await.unwrap();
+    assert!(!control.daemon.is_peer_enrolled(&machine.host()).await);
+    let refused = control.printed(&["enroll-peer", &host_id]).await.unwrap_err();
+    assert!(refused.contains("revoked"), "{refused}");
+}
+
 /// A daemon from before owners wrote only `authorized_peers`, one host key a line, and skipped what followed the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_enrolled_before_owners_were_recorded_stay_enrolled_and_have_none() {
