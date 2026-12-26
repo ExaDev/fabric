@@ -1,48 +1,33 @@
 //! Milestone M19 daemon methods:
-//! - Rootfs-matched warm peer microVMs for `remexec` (`M19-1`)
+//! - Snapshots of root filesystems for the warm microVMs of peers (`M19-1`)
 //! - Dynamic headroom-aware default VM right-sizing bounded across eligible failover peers (`M19-2`)
 
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, PoolExecNodeResult, PoolNodeRefusal};
 #[cfg(unix)]
 use fabric_schema::guest_rpc::{GuestFleetResp, ROOTFS_IMAGE_READ_BYTES};
 use fabric_schema::lease::Digest32;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::{ExecSpec, FabricError, FabricResult};
+use remexec::peer::RootfsSnapshot;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use remexec::pool::{NO_RESULT, PoolNode};
 
-use crate::daemon::{
-    ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, RemoteExecOutcome,
-    VmCommand, hex_encode,
-};
+use crate::daemon::{ExecRunPayload, FabricDaemon, VmCommand};
 #[cfg(unix)]
 use crate::daemon::write_framed_bytes;
-use crate::offload::{OffloadSource, X86_WARM_KEY, warm_vm_name};
+use crate::offload::OffloadSource;
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use crate::workspace::{LentWorkspace, WorkspaceBundleManifest, owner_store};
 use fabric_vmm::guest_owner::{GuestOwner, OwnerStore};
 
 /// The epoch of a snapshot, and its disk.
 pub(crate) type SnapshotDisk = (u64, Arc<fs::File>);
-
-/// Warm non-persistent peer microVM cloned from a source VM's durable Layer 2 rootfs.
-#[derive(Debug, Clone)]
-pub(crate) struct WarmPeerVm {
-    pub vm_id_hex: String,
-    pub workspace_dir: PathBuf,
-    /// Digest and epoch of the snapshot that its commands see, or `None` for a root file system that did not come from the store.
-    pub rootfs: Option<(Digest32, u64)>,
-    pub disk_path: PathBuf,
-}
 
 /// Update or append `fabric.swap_mb=<mb>` in a VM kernel cmdline string.
 pub fn set_cmdline_swap_mb(cmdline: &str, swap_bytes: u64) -> String {
@@ -56,7 +41,7 @@ pub fn set_cmdline_swap_mb(cmdline: &str, swap_bytes: u64) -> String {
     parts.join(" ")
 }
 
-fn clone_disk_cow_or_copy(src: &Path, dst: &Path) -> FabricResult<()> {
+pub(crate) fn clone_disk_cow_or_copy(src: &Path, dst: &Path) -> FabricResult<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| FabricError::Transport(format!("mkdir warm disk dir: {e}")))?;
@@ -92,18 +77,6 @@ fn clone_disk_cow_or_copy(src: &Path, dst: &Path) -> FabricResult<()> {
 }
 
 impl FabricDaemon {
-    /// Collapse all warm peer microVMs under host memory/PSI pressure.
-    pub(crate) async fn collapse_warm_peer_vms(&self) {
-        let entries: Vec<(String, WarmPeerVm)> = {
-            let mut map = self.warm_peer_vms.lock().await;
-            std::mem::take(&mut *map).into_iter().collect()
-        };
-        for (_key, warm) in entries {
-            let _ = self.stop_local_vm_internal(&warm.vm_id_hex, false).await;
-            let _ = fs::remove_file(&warm.disk_path);
-        }
-    }
-
     /// Write everything that the guest of `vm_id_hex` has cached to its durable disk, and that disk to the store, so that a peer can open the root filesystem as it is now. Returns its digest and epoch, or `None` for a microVM without a durable disk, which has nothing to flush.
     ///
     /// # Errors
@@ -167,133 +140,17 @@ impl FabricDaemon {
         }
     }
 
-    /// The warm microVM `key`, whose commands see at least `disk_src`, the disk of the snapshot `rootfs`. The caller holds `warm_peer_boot_lock` since before the disk had this content.
-    async fn ensure_warm_peer_vm(
-        &self,
-        key: &str,
-        disk_src: &Path,
-        rootfs: Option<(Digest32, u64)>,
-    ) -> FabricResult<WarmPeerVm> {
-        let existing = self.warm_peer_vms.lock().await.get(key).cloned();
-        if let Some(mut existing) = existing {
-            let still_running = self.vms.lock().await.contains_key(&existing.vm_id_hex);
-            if still_running && existing.rootfs == rootfs {
-                return Ok(existing);
-            }
-            let epoch_of = |rootfs: Option<(Digest32, u64)>| rootfs.map(|(_, epoch)| epoch);
-            if let Some(later) = rootfs.filter(|_| epoch_of(rootfs) > epoch_of(existing.rootfs)) {
-                if still_running {
-                    match self.advance_warm_rootfs(&existing, disk_src, later).await {
-                        Ok(()) => {
-                            existing.rootfs = Some(later);
-                            self.warm_peer_vms
-                                .lock()
-                                .await
-                                .insert(key.to_string(), existing.clone());
-                            return Ok(existing);
-                        }
-                        // The kernel of the guest may be older than the barrier. A command never runs on the earlier snapshot, so the microVM starts again on the later one.
-                        Err(e) => eprintln!("fabricd: restart the warm microVM '{key}': {e}"),
-                    }
-                }
-            }
-            self.warm_peer_vms.lock().await.remove(key);
-            let _ = self.stop_local_vm_internal(&existing.vm_id_hex, false).await;
-            let _ = fs::remove_file(&existing.disk_path);
-        }
-
-        let kernel = self
-            .host_caps
-            .default_kernel
-            .clone()
-            .ok_or_else(|| FabricError::NotFound("no local default_kernel for warm peer VM".into()))?;
-        let initrd = self
-            .host_caps
-            .default_initrd
-            .clone()
-            .ok_or_else(|| FabricError::NotFound("no local default_initrd for warm peer VM".into()))?;
-        let warm_name = warm_vm_name(key);
-        let warm_disk = self
-            .config
-            .state_dir
-            .join("disks")
-            .join(format!("{warm_name}.ext4"));
-        let src_owned = disk_src.to_path_buf();
-        let dst_owned = warm_disk.clone();
-        tokio::task::spawn_blocking(move || clone_disk_cow_or_copy(&src_owned, &dst_owned))
-            .await
-            .map_err(|e| FabricError::Transport(format!("warm disk clone join: {e}")))??;
-
-        let ws_dir = self
-            .config
-            .state_dir
-            .join("workspaces")
-            .join(&warm_name);
-        fs::create_dir_all(&ws_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir warm workspace: {e}")))?;
-
-        let warm_vcpus = (self.host_caps.cpu_cores / 2).clamp(2, 16);
-        let free_mem = crate::workspace::probe_mem_free_bytes();
-        let warm_mem = (free_mem / 4).clamp(1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
-        let info = self
-            .vm_boot_interactive(
-                kernel,
-                Some(initrd),
-                "quiet".to_string(),
-                warm_vcpus,
-                warm_mem,
-                None,
-                Some(ws_dir.display().to_string()),
-                Some(warm_name.clone()),
-                false,
-                Some(warm_name),
-                Some(warm_disk.display().to_string()),
-                false,
-                false,
-                false,
-            )
-            .await?;
-
-        let mut ready = false;
-        for _ in 0..80 {
-            if self.vm_ping_local(&info.vm_id_hex).await.is_ok() {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        if !ready {
-            let _ = self.stop_local_vm_internal(&info.vm_id_hex, false).await;
-            let _ = fs::remove_file(&warm_disk);
-            return Err(FabricError::Transport(format!(
-                "warm peer VM '{key}' did not respond to guest ping within 20s"
-            )));
-        }
-
-        let warm = WarmPeerVm {
-            vm_id_hex: info.vm_id_hex,
-            workspace_dir: ws_dir,
-            rootfs,
-            disk_path: warm_disk,
-        };
-        self.warm_peer_vms
-            .lock()
-            .await
-            .insert(key.to_string(), warm.clone());
-        Ok(warm)
-    }
-
-    /// Make `disk`, that of the snapshot `rootfs`, what the commands of the microVM `warm` see from now on. When this fails they may see either snapshot.
+    /// Make `disk`, that of the snapshot `rootfs`, what the commands of the warm microVM `vm_id_hex` see from now on. When this fails they may see either snapshot.
     #[cfg(unix)]
-    async fn advance_warm_rootfs(
+    pub(crate) async fn advance_warm_rootfs(
         &self,
-        warm: &WarmPeerVm,
+        vm_id_hex: &str,
         disk: &Path,
-        (digest, epoch): (Digest32, u64),
+        RootfsSnapshot { digest, epoch }: RootfsSnapshot,
     ) -> FabricResult<()> {
         /// The guest reads the superblock and the journal, so this waits only for one that is stuck.
         const LIMIT: Duration = Duration::from_secs(60);
-        let image = warm.disk_path.with_extension(format!("epoch-{epoch}"));
+        let image = self.config.state_dir.join("disks").join(format!("{vm_id_hex}.epoch-{epoch}"));
         let disk = disk.to_path_buf();
         let image = tokio::task::spawn_blocking(move || {
             clone_disk_cow_or_copy(&disk, &image)?;
@@ -308,9 +165,9 @@ impl FabricDaemon {
         self.rootfs_images
             .lock()
             .await
-            .insert(warm.vm_id_hex.clone(), (epoch, Arc::new(image)));
+            .insert(vm_id_hex.to_string(), (epoch, Arc::new(image)));
         let request = GuestAgentReq::AdvanceRootfs { epoch, digest };
-        let answer = tokio::time::timeout(LIMIT, self.send_guest_agent_rpc(&warm.vm_id_hex, &request))
+        let answer = tokio::time::timeout(LIMIT, self.send_guest_agent_rpc(vm_id_hex, &request))
             .await
             .map_err(|_| FabricError::Transport("the guest does not finish".into()))??;
         match answer {
@@ -320,11 +177,11 @@ impl FabricDaemon {
     }
 
     #[cfg(not(unix))]
-    async fn advance_warm_rootfs(
+    pub(crate) async fn advance_warm_rootfs(
         &self,
-        _warm: &WarmPeerVm,
+        _vm_id_hex: &str,
         _disk: &Path,
-        _rootfs: (Digest32, u64),
+        _rootfs: RootfsSnapshot,
     ) -> FabricResult<()> {
         Err(FabricError::Unsupported("microVMs require Unix".into()))
     }
@@ -407,16 +264,19 @@ impl FabricDaemon {
         }
     }
 
-    /// The same for a command with the state `process` in the microVM `warm`. Its user owns what has no owner in the manifest, the root of the workspace included.
-    async fn lend_workspace_to_warm_vm(
+    /// The same for the command `spec` in the warm microVM `name`. Its user owns what has no owner in the manifest, the root of the workspace included.
+    pub(crate) async fn lend_workspace_to_warm_vm(
         &self,
-        warm: &WarmPeerVm,
+        name: &str,
         manifest: Option<&WorkspaceBundleManifest>,
-        process: Option<&ProcessAttributes>,
+        spec: &ExecSpec,
     ) -> FabricResult<LentWorkspace> {
-        let live_ch = self.vms.lock().await.get(&warm.vm_id_hex).is_some_and(|vm| vm.live_ch);
-        let user = process.map_or(GuestOwner::ROOT, |p| GuestOwner { uid: p.uid, gid: p.gid });
-        self.lend_workspace(&warm.workspace_dir, owner_store(live_ch), manifest, Some(user)).await
+        let vms = self.vms.lock().await;
+        let live_ch = vms.values().any(|vm| vm.live_ch && vm.info.vm_name.as_deref() == Some(name));
+        drop(vms);
+        let user = GuestOwner { uid: spec.uid, gid: spec.gid };
+        let dir = self.warm_workspace(name);
+        self.lend_workspace(&dir, owner_store(live_ch), manifest, Some(user)).await
     }
 
     /// The manifest of the workspace at `dir` if the command that got `lent` changed it.
@@ -428,235 +288,6 @@ impl FabricDaemon {
     ) -> Option<WorkspaceBundleManifest> {
         let tree = lent.changed(dir).ok()??;
         self.pack_workspace(workspace_id, tree).await.ok()
-    }
-
-    /// Run `command` in a mount namespace of its own in the microVM `vm_id_hex`. After an error it is unknown whether the command ran, so nothing may run it again.
-    #[cfg(unix)]
-    pub(crate) async fn exec_isolated(
-        &self,
-        vm_id_hex: &str,
-        command: VmCommand,
-        stdin: Vec<u8>,
-        rootfs_epoch: u64,
-    ) -> FabricResult<GuestAgentResp> {
-        let request = command.into_isolated_request(stdin, rootfs_epoch);
-        self.send_guest_agent_rpc(vm_id_hex, &request).await
-    }
-
-    /// Execute a rootfs-matched command inside a warm peer microVM sharing `source_vm_name`'s
-    /// durable Layer 2 rootfs (with `CLONE_NEWNS`/optional `overlayfs`+`pivot_root` isolation and
-    /// `/workspace` round-trip sync).
-    pub(crate) async fn execute_in_rootfs_matched_warm_peer_vm(
-        &self,
-        req: &ExecRunPayload,
-    ) -> FabricResult<RemoteExecOutcome> {
-        let Some(ref vm_name) = req.source_vm_name else {
-            return self.run_exec_on_host(req).await;
-        };
-        let refused = |why: &str| {
-            let node = &self.identity.node_name;
-            FabricError::Unsupported(format!("{node} has no warm microVM for '{vm_name}': {why}"))
-        };
-        if self.host_caps.default_kernel.is_none() || self.host_caps.default_initrd.is_none() {
-            return Err(refused("it has no kernel or no initrd"));
-        }
-
-        let local_disk = self
-            .config
-            .state_dir
-            .join("disks")
-            .join(format!("{vm_name}.ext4"));
-        let boot = self.warm_peer_boot_lock.lock().await;
-        let _ = self.reconstruct_durable_disk(vm_name).await?;
-        if !local_disk.is_file() {
-            return Err(refused("the store has no root filesystem of it"));
-        }
-        let stored = match self.disk_store.get_root(vm_name)? {
-            Some(root) => Some((root.digest()?, root.epoch)),
-            None => None,
-        };
-        if let (Some(digest), Some(epoch)) = (req.rootfs_digest, req.rootfs_epoch) {
-            // The session may have written since, and a command may see that.
-            let is_there = stored.is_some_and(|there| there == (digest, epoch) || there.1 > epoch);
-            if !is_there {
-                let there = stored.map(|(_, epoch)| epoch);
-                return Err(refused(&format!("the store has epoch {there:?} of it and not {epoch}")));
-            }
-        }
-        let warm = self
-            .ensure_warm_peer_vm(vm_name, &local_disk, stored)
-            .await
-            .map_err(|e| FabricError::Unsupported(format!("no warm microVM: {e}")))?;
-        drop(boot);
-        let epoch = warm.rootfs.map_or(0, |(_, epoch)| epoch);
-
-        let lent = self
-            .lend_workspace_to_warm_vm(&warm, req.workspace_manifest.as_ref(), req.process.as_ref())
-            .await?;
-
-        let cwd = req.cwd.clone().or_else(|| Some("/workspace".to_string()));
-        let env = req.env.clone().unwrap_or_default();
-
-        #[cfg(unix)]
-        let guest_res = {
-            let command = VmCommand {
-                argv: req.command.clone(),
-                cwd,
-                env,
-                exec_id: req.exec_id,
-                process: req.process.clone(),
-                ..Default::default()
-            };
-            let stdin = req.stdin.clone().unwrap_or_default();
-            self.exec_isolated(&warm.vm_id_hex, command, stdin, epoch).await?
-        };
-        #[cfg(not(unix))]
-        {
-            let _ = (warm, cwd, env);
-            Err(refused("commands in a microVM require Unix"))
-        }
-        #[cfg(unix)]
-        {
-            let (exit_code, stdout, stderr) = match guest_res {
-                GuestAgentResp::ExecResult {
-                    exit_code,
-                    stdout,
-                    stderr,
-                } => (exit_code, stdout, stderr),
-                GuestAgentResp::Error { message } => {
-                    return Err(FabricError::Transport(format!("warm peer vm exec: {message}")));
-                }
-                other => {
-                    return Err(FabricError::Transport(format!(
-                        "unexpected warm peer vm resp: {other:?}"
-                    )));
-                }
-            };
-
-            let updated_workspace = if req.workspace_manifest.is_some() {
-                let ws_id = req
-                    .workspace_manifest
-                    .as_ref()
-                    .and_then(|m| m.workspace_id.clone());
-                self.changed_workspace(&warm.workspace_dir, ws_id, &lent)
-                    .await
-            } else {
-                None
-            };
-
-            Ok(RemoteExecOutcome {
-                exit_code,
-                stdout,
-                stderr,
-                executed_on_host_id: self.identity.host_id,
-                executed_on_node: self.identity.node_name.clone(),
-                updated_workspace,
-                executed_in_peer_vm: Some(true),
-                rootfs_digest_hex: warm.rootfs.map(|(digest, _)| hex_encode(&digest.0)),
-            })
-        }
-    }
-
-    /// Run a binary for `x86_64` in the warm Linux microVM for it, or in the process sandbox of a host that has no such microVM. A binary with process state or an id runs only in the microVM.
-    pub(crate) async fn execute_in_warm_x86_peer_vm(
-        &self,
-        req: &ExecBinaryPayload,
-    ) -> FabricResult<ExecBinaryOutcome> {
-        match self.warm_x86_peer_vm().await {
-            // The binary may have started there, so no error of it may start it again.
-            Ok(warm) => self.run_binary_in_warm_vm(req, &warm).await,
-            Err(_) if !req.needs_process_support() => self.run_local_exec_binary(req).await,
-            Err(e) => Err(FabricError::Unsupported(format!("no warm x86_64 microVM: {e}"))),
-        }
-    }
-
-    async fn warm_x86_peer_vm(&self) -> FabricResult<WarmPeerVm> {
-        let can_boot_vm = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && Path::new("/dev/kvm").exists()
-            && self.host_caps.default_kernel.is_some()
-            && self.host_caps.default_initrd.is_some();
-        let rootfs = self.host_caps.default_rootfs.as_ref().filter(|_| can_boot_vm);
-        let rootfs = rootfs.ok_or_else(|| {
-            FabricError::NotFound("needs KVM on x86_64, a kernel, an initrd and a rootfs".into())
-        })?;
-        let _boot = self.warm_peer_boot_lock.lock().await;
-        self.ensure_warm_peer_vm(X86_WARM_KEY, Path::new(rootfs), None).await
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) async fn run_binary_in_warm_vm(
-        &self,
-        _req: &ExecBinaryPayload,
-        warm: &WarmPeerVm,
-    ) -> FabricResult<ExecBinaryOutcome> {
-        Err(FabricError::Unsupported(format!(
-            "commands in microVM {} require Unix",
-            warm.vm_id_hex
-        )))
-    }
-
-    /// Run the binary of `req` in the microVM `warm`.
-    #[cfg(unix)]
-    pub(crate) async fn run_binary_in_warm_vm(
-        &self,
-        req: &ExecBinaryPayload,
-        warm: &WarmPeerVm,
-    ) -> FabricResult<ExecBinaryOutcome> {
-        let lent = self
-            .lend_workspace_to_warm_vm(warm, req.workspace_manifest.as_ref(), req.process.as_ref())
-            .await?;
-        let bin_name = ".fabric-binfmt-exec";
-        let host_bin = warm.workspace_dir.join(bin_name);
-        fs::write(&host_bin, &req.binary_bytes)
-            .map_err(|e| FabricError::Transport(format!("write warm x86 bin: {e}")))?;
-        let _ = fs::set_permissions(&host_bin, std::fs::Permissions::from_mode(0o755));
-
-        let mut argv = vec![format!("/workspace/{bin_name}")];
-        argv.extend(req.argv.iter().skip(1).cloned());
-        let command = VmCommand {
-            argv,
-            cwd: Some("/workspace".to_string()),
-            env: req.env.clone(),
-            exec_id: req.exec_id,
-            process: req.process.clone(),
-            ..Default::default()
-        };
-        let res = self
-            .send_guest_agent_rpc(
-                &warm.vm_id_hex,
-                &command.into_isolated_request(req.stdin.clone(), 0),
-            )
-            .await;
-        let _ = fs::remove_file(&host_bin);
-        let (exit_code, stdout, stderr) = match res? {
-            GuestAgentResp::ExecResult {
-                exit_code,
-                stdout,
-                stderr,
-            } => (exit_code, stdout, stderr),
-            GuestAgentResp::Error { message } => {
-                return Err(FabricError::Transport(format!("warm x86 vm exec: {message}")));
-            }
-            other => {
-                return Err(FabricError::Transport(format!(
-                    "unexpected warm x86 vm resp: {other:?}"
-                )));
-            }
-        };
-        let ws_id = req
-            .workspace_manifest
-            .as_ref()
-            .and_then(|m| m.workspace_id.clone());
-        let updated_workspace = self
-            .changed_workspace(&warm.workspace_dir, ws_id, &lent)
-            .await;
-        Ok(ExecBinaryOutcome {
-            exit_code,
-            stdout,
-            stderr,
-            executed_on_node: self.identity.node_name.clone(),
-            updated_workspace,
-        })
     }
 
     /// Compute (and optionally apply via clean quiesced reboot) headroom-aware right-sizing for
@@ -1208,7 +839,9 @@ mod tests {
             gpus: vec!["NVIDIA".into()],
             ..LocalHostCapabilities::probe()
         };
-        let daemon = FabricDaemon::start_on_host(cfg, None, Vec::new(), host_caps).await.unwrap();
+        let warm_vms = Arc::new(crate::warm_vms::WithHostKernel);
+        let daemon =
+            FabricDaemon::start_on_host(cfg, None, Vec::new(), host_caps, warm_vms).await.unwrap();
         let data = b"hello-gpu".to_vec();
         let digest = daemon.cas.put_chunk(&data).await.unwrap();
         let manifest = WorkspaceBundleManifest {
@@ -1344,17 +977,20 @@ mod tests {
     #[ignore = "needs root, to mount the workspace and to run commands as other users"]
     async fn a_user_without_privileges_reads_and_writes_the_workspace_that_a_peer_sent() {
         use crate::daemon::tests::{enrolled_pair, track_fake_vm};
+        use fabric_schema::exec::ProcessAttributes;
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
 
+        const WARM: &str = "warm";
         const USER: GuestOwner = GuestOwner { uid: 1000, gid: 1001 };
         const OTHER: GuestOwner = GuestOwner { uid: 2000, gid: 2001 };
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let (on_a, on_b, mounted) =
-            (tmp.path().join("ws-a"), tmp.path().join("ws-b"), tmp.path().join("mounted"));
+            (tmp.path().join("ws-a"), b.warm_workspace(WARM), tmp.path().join("mounted"));
         for dir in [&on_a, &on_b, &mounted, &on_a.join("sub")] {
-            fs::create_dir(dir).unwrap();
+            fs::create_dir_all(dir).unwrap();
         }
         let owner_on_a = |rel: &str| OwnerStore::Recorded.get(&on_a.join(rel)).unwrap();
         for (rel, mode, owner) in [
@@ -1381,15 +1017,10 @@ mod tests {
             daemon.vms.lock().await.get_mut(&id).unwrap().workspace_dir = Some(dir.clone());
             vm_ids.push(id);
         }
-        let warm = WarmPeerVm {
-            vm_id_hex: vm_ids[1].clone(),
-            workspace_dir: on_b.clone(),
-            rootfs: None,
-            disk_path: PathBuf::new(),
-        };
         let sent = a.pack_local_workspace(&vm_ids[0]).await.unwrap();
         let process = ProcessAttributes { uid: USER.uid, gid: USER.gid, ..Default::default() };
-        let lent = b.lend_workspace_to_warm_vm(&warm, Some(&sent), Some(&process)).await.unwrap();
+        let spec = crate::offload::spec_of(Vec::new(), Vec::new(), None, Some(&process));
+        let lent = b.lend_workspace_to_warm_vm(WARM, Some(&sent), &spec).await.unwrap();
 
         let shared = SharedDir::mount(&on_b, &mounted);
         let run = |user: GuestOwner, script: &str| {
