@@ -19,7 +19,6 @@ use fabric_schema::guest_rpc::{
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::HaMode;
-use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
 use minicbor::{Decode, Encode};
@@ -39,6 +38,7 @@ use crate::daemon::{
 };
 use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::failover::ClusterVmLease;
+use crate::vm_slots::{SlotContent, SlotKind};
 use crate::daemon_swap::SwapHandover;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
@@ -788,15 +788,22 @@ impl FabricDaemon {
             old_st.cancelled.store(true, Ordering::SeqCst);
             old_st.stop_notify.notify_waiters();
             if let Some(old_mig) = self.live_mig_staging.lock().await.remove(&old_st.mig_id) {
-                let _ = self.ch_driver.quiesce(old_mig.dst_vm_id).await;
+                let _ = self.slots.release(old_mig.dst_vm_id).await;
             }
         }
         let vm_id = self
-            .ch_driver
-            .claim_warm_vm(req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024))
+            .slots
+            .claim(
+                SlotKind::CloudHypervisor,
+                &SlotContent::Received {
+                    vm_name: req.vm_name.clone(),
+                },
+                req.vcpus.max(1),
+                req.memory_bytes.max(64 * 1024 * 1024),
+            )
             .await?;
         let dst_vm_id_hex = hex_encode(&vm_id);
-        let slot_dir = self.ch_driver.slot_dir(vm_id).await?;
+        let slot_dir = self.slots.cloud_hypervisor().slot_dir(vm_id).await?;
         let snap_dir = slot_dir.join("mig-snap");
         fs::create_dir_all(&snap_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir mig-snap: {e}")))?;
@@ -814,11 +821,11 @@ impl FabricDaemon {
 
         let mut virtiofs_socks = Vec::new();
         if CloudHypervisorDriver::find_virtiofsd().is_some() {
-            if let Ok(sock) = self.ch_driver.spawn_virtiofsd(vm_id, "workspace", &ws_dir).await {
+            if let Ok(sock) = self.slots.cloud_hypervisor().spawn_virtiofsd(vm_id, "workspace", &ws_dir).await {
                 virtiofs_socks.push(sock);
             }
         }
-        let vsock_socket = self.ch_driver.vsock_socket_path(vm_id).await?;
+        let vsock_socket = self.slots.cloud_hypervisor().vsock_socket_path(vm_id).await?;
         #[cfg(unix)]
         let (fleet_socket, fleet_listener) = {
             let (fp, fl) = Self::bind_guest_fleet_listener(&vsock_socket)?;
@@ -847,7 +854,7 @@ impl FabricDaemon {
 
         let bridge = std::env::var("FABRIC_NET_BRIDGE")
             .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
-        let net_taps = match self.ch_driver.attach_bridge_tap(vm_id, &bridge).await {
+        let net_taps = match self.slots.cloud_hypervisor().attach_bridge_tap(vm_id, &bridge).await {
             Ok(Some(pair)) => vec![pair],
             Ok(None) => Vec::new(),
             Err(e) => {
@@ -857,7 +864,7 @@ impl FabricDaemon {
         };
 
         // Pre-spawn idle cloud-hypervisor waiting for fast vm.restore (< 250 ms).
-        let _ = self.ch_driver.spawn_waiting_ch(vm_id, false).await?;
+        let _ = self.slots.cloud_hypervisor().spawn_waiting_ch(vm_id, false).await?;
         let serial_log = slot_dir.join("serial.log");
 
         self.live_mig_staging.lock().await.insert(
@@ -963,7 +970,8 @@ impl FabricDaemon {
     ) -> FabricResult<(DaemonVmInfo, u64)> {
         let t0 = Instant::now();
         let disk_paths: Vec<PathBuf> = st.disk_path.iter().cloned().collect();
-        self.ch_driver
+        self.slots
+            .cloud_hypervisor()
             .restore_from_snapshot(
                 st.dst_vm_id,
                 &st.snap_dir,
@@ -1174,7 +1182,7 @@ impl FabricDaemon {
         let mut dirty_pages_transferred = 0u64;
 
         // Zero-pause pre-copy rounds 1..=4 over /proc/<ch_pid>/fd/<memfd>.
-        if let Ok(Some(pid)) = self.ch_driver.child_pid(src_vm_id).await {
+        if let Ok(Some(pid)) = self.slots.cloud_hypervisor().child_pid(src_vm_id).await {
             if let Ok(memfd_path) = CloudHypervisorDriver::find_guest_ram_memfd(pid) {
                 for round in 1..=4u32 {
                     let mp = memfd_path.clone();
@@ -1226,8 +1234,9 @@ impl FabricDaemon {
         }
 
         let t_pause = Instant::now();
-        let snap_dir = self.ch_driver.slot_dir(src_vm_id).await?.join("mig-final");
-        self.ch_driver
+        let snap_dir = self.slots.cloud_hypervisor().slot_dir(src_vm_id).await?.join("mig-final");
+        self.slots
+            .cloud_hypervisor()
             .pause_and_snapshot(src_vm_id, &snap_dir, false)
             .await?;
         let pause_ms = t_pause.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -1340,7 +1349,7 @@ impl FabricDaemon {
         let (cut_resp, manifest) = match cut_res {
             Ok(v) => v,
             Err(e) => {
-                if let Ok(c) = self.ch_driver.api_client(src_vm_id).await {
+                if let Ok(c) = self.slots.cloud_hypervisor().api_client(src_vm_id).await {
                     let _ = c.vm_resume().await;
                 }
                 return Err(e);
@@ -1619,7 +1628,7 @@ impl FabricDaemon {
                         self.cleanup_core_vmm_staging_entry(cst).await;
                     }
                     if let Some(lst) = self.live_mig_staging.lock().await.remove(&st.mig_id) {
-                        let _ = self.ch_driver.quiesce(lst.dst_vm_id).await;
+                        let _ = self.slots.release(lst.dst_vm_id).await;
                     }
                 }
                 WitnessVoteResp {
@@ -1729,7 +1738,7 @@ impl FabricDaemon {
                     self.cleanup_core_vmm_staging_entry(cst).await;
                 }
                 if let Some(lst) = self.live_mig_staging.lock().await.remove(&st.mig_id) {
-                    let _ = self.ch_driver.quiesce(lst.dst_vm_id).await;
+                    let _ = self.slots.release(lst.dst_vm_id).await;
                 }
             }
             return Err(FabricError::InvalidState(format!(
@@ -2180,8 +2189,9 @@ impl FabricDaemon {
         }
         let no_swap = self.ensure_no_swap(vm_id_hex).await?;
         let t0 = Instant::now();
-        let snap_dir = self.ch_driver.slot_dir(vm_id).await?.join("shadow-snap");
-        self.ch_driver
+        let snap_dir = self.slots.cloud_hypervisor().slot_dir(vm_id).await?.join("shadow-snap");
+        self.slots
+            .cloud_hypervisor()
             .pause_and_snapshot(vm_id, &snap_dir, true)
             .await?;
         self.ensure_no_swap_since(vm_id_hex, no_swap)?;
