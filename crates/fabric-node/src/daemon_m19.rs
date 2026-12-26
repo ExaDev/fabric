@@ -2,7 +2,6 @@
 //! - Rootfs-matched warm peer microVMs for `remexec` (`M19-1`)
 //! - Dynamic headroom-aware default VM right-sizing bounded across eligible failover peers (`M19-2`)
 
-use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -19,8 +18,10 @@ use fabric_traits::{FabricError, FabricResult};
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use remexec::pool::{NO_RESULT, PoolNode};
+
 use crate::daemon::{
-    ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, PeerEntry, RemoteExecOutcome,
+    ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, RemoteExecOutcome,
     VmCommand, hex_encode,
 };
 #[cfg(unix)]
@@ -890,38 +891,6 @@ impl FabricDaemon {
     }
 }
 
-/// RAII counter tracking concurrent outbound `PeerFrameOp::ExecRun` offloads per peer.
-pub(crate) struct InflightOffloadGuard {
-    map: std::sync::Arc<std::sync::Mutex<BTreeMap<fabric_schema::identity::HostId, u32>>>,
-    host_id: fabric_schema::identity::HostId,
-}
-
-impl InflightOffloadGuard {
-    pub(crate) fn acquire(
-        map: std::sync::Arc<std::sync::Mutex<BTreeMap<fabric_schema::identity::HostId, u32>>>,
-        host_id: fabric_schema::identity::HostId,
-    ) -> Self {
-        if let Ok(mut g) = map.lock() {
-            *g.entry(host_id).or_insert(0) += 1;
-        }
-        Self { map, host_id }
-    }
-}
-
-impl Drop for InflightOffloadGuard {
-    fn drop(&mut self) {
-        if let Ok(mut g) = self.map.lock() {
-            if let Some(c) = g.get_mut(&self.host_id) {
-                if *c <= 1 {
-                    g.remove(&self.host_id);
-                } else {
-                    *c -= 1;
-                }
-            }
-        }
-    }
-}
-
 /// Match a requested native GPU backend (`cuda`, `metal`, etc.) against reported host GPUs.
 pub(crate) fn host_matches_gpu_backend(gpus: &[String], backend: &str) -> bool {
     let want = backend.to_ascii_lowercase();
@@ -938,38 +907,6 @@ pub(crate) fn host_matches_gpu_backend(gpus: &[String], backend: &str) -> bool {
 }
 
 impl FabricDaemon {
-    /// Select the enrolled peer offering `backend` GPU compute with fewest in-flight offloads
-    /// and highest free RAM (`M22-4`).
-    pub(crate) async fn select_best_gpu_peer(
-        &self,
-        backend: &str,
-    ) -> Option<crate::daemon::PeerEntry> {
-        let inflight = self
-            .inflight_offloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let mut cands: Vec<crate::daemon::PeerEntry> = self
-            .peers
-            .lock()
-            .await
-            .values()
-            .filter(|p| {
-                p.meta
-                    .gpus
-                    .as_deref()
-                    .is_some_and(|gs| host_matches_gpu_backend(gs, backend))
-            })
-            .cloned()
-            .collect();
-        cands.sort_by_key(|p| {
-            let busy = inflight.get(&p.meta.host_id).copied().unwrap_or(0);
-            let free = p.meta.mem_free_bytes.unwrap_or(0);
-            (busy, std::cmp::Reverse(free))
-        });
-        cands.into_iter().next()
-    }
-
     /// Evaluate guest PSI / memory pressure for persistent `core.vmm` VMs and live-resize
     /// or auto-migrate to a larger peer after hysteresis + cooldown (`M22-3`).
     pub(crate) async fn reconcile_elastic_scaling_once(&self) {
@@ -1131,49 +1068,11 @@ impl FabricDaemon {
         }
     }
 
-    /// Build cluster-wide worker pool snapshot (`M22-6`).
-    pub(crate) async fn build_pool_status(
-        &self,
-    ) -> (u32, u64, Vec<fabric_schema::guest_rpc::PoolNodeInfo>) {
-        let local = self.local_meta();
-        let mut nodes = vec![fabric_schema::guest_rpc::PoolNodeInfo {
-            mesh_fqdn: format!("{}.fabric.internal", local.node_name),
-            node_name: local.node_name,
-            os: local.os,
-            arch: local.arch,
-            vcpus: local.cpu_cores.unwrap_or(2),
-            mem_total_bytes: local.mem_total_bytes.unwrap_or(0),
-            mem_free_bytes: local.mem_free_bytes.unwrap_or(0),
-            gpus: local.gpus.unwrap_or_default(),
-        }];
-        for p in self.peers.lock().await.values() {
-            let m = &p.meta;
-            nodes.push(fabric_schema::guest_rpc::PoolNodeInfo {
-                mesh_fqdn: format!("{}.fabric.internal", m.node_name),
-                node_name: m.node_name.clone(),
-                os: m.os.clone(),
-                arch: m.arch.clone(),
-                vcpus: m.cpu_cores.unwrap_or(2),
-                mem_total_bytes: m.mem_total_bytes.unwrap_or(0),
-                mem_free_bytes: m.mem_free_bytes.unwrap_or(0),
-                gpus: m.gpus.clone().unwrap_or_default(),
-            });
-        }
-        nodes.sort_by(|a, b| a.node_name.cmp(&b.node_name));
-        let total_vcpus = nodes
-            .iter()
-            .fold(0u32, |acc, n| acc.saturating_add(n.vcpus));
-        let total_mem_bytes = nodes
-            .iter()
-            .fold(0u64, |acc, n| acc.saturating_add(n.mem_total_bytes));
-        (total_vcpus, total_mem_bytes, nodes)
-    }
-
     /// Run `command` at the same time on every node named in `nodes`, or on all of them if it is empty or `all`.
     ///
     /// With process state it runs in a warm microVM with the root filesystem of `vm_id_hex`, as an offloaded command does, and not at all on a node without one. Without process state it runs in the process sandbox of each host.
     ///
-    /// Fails with `Unsupported` before any node starts it if that root filesystem cannot be shared.
+    /// Fails with `Unsupported` before any node starts it if that root filesystem cannot be shared, and with `NotFound` if a name is that of no node.
     pub(crate) async fn exec_pool(
         &self,
         nodes: Vec<String>,
@@ -1187,6 +1086,8 @@ impl FabricDaemon {
                 "pool exec requires a non-empty command".into(),
             ));
         }
+        let pool = self.worker_pool().await?;
+        let targets: Vec<PoolNode> = pool.select(&nodes)?.into_iter().cloned().collect();
         let workspace_manifest = match vm_id_hex {
             Some(id) if sync_workspace => Some(self.pack_local_workspace(id).await?),
             _ => None,
@@ -1211,24 +1112,14 @@ impl FabricDaemon {
             attestation: None,
         };
 
-        let select_all = nodes.is_empty() || (nodes.len() == 1 && nodes[0] == "all");
-        let wanted = |name: &String| select_all || nodes.contains(name);
-        let mut targets: Vec<Option<PeerEntry>> = Vec::new();
-        if wanted(&self.identity.node_name) {
-            targets.push(None);
-        }
-        let peers = self.peers.lock().await;
-        targets.extend(peers.values().filter(|p| wanted(&p.meta.node_name)).cloned().map(Some));
-        drop(peers);
-
+        // `WorkerPool::exec` is not for this: it makes a result of a node that refused, and its caller could then not run the command there itself.
         let mut running = tokio::task::JoinSet::new();
-        for peer in targets {
+        for node in targets {
             let daemon = self.clone();
             let request = request.clone();
             running.spawn(async move {
-                let outcome = daemon.run_on(peer.as_ref(), &request).await;
-                let node = peer.map_or_else(|| daemon.identity.node_name.clone(), |p| p.meta.node_name);
-                (node, outcome)
+                let outcome = daemon.run_on_node(node.host_id, &request).await;
+                (node.info.node_name, outcome)
             });
         }
         let mut outcome = PoolOutcome::default();
@@ -1276,7 +1167,7 @@ impl PoolOutcome {
 fn failed_node(node_name: String, message: String) -> PoolExecNodeResult {
     PoolExecNodeResult {
         node_name,
-        exit_code: -1,
+        exit_code: NO_RESULT,
         stdout: Vec::new(),
         stderr: message.into_bytes(),
     }
@@ -1300,15 +1191,6 @@ mod tests {
         assert!(!out.contains("fabric.swap_mb=2048"));
         let clamped = set_cmdline_swap_mb("quiet", 512 * 1024 * 1024 * 1024);
         assert!(clamped.contains("fabric.swap_mb=131072"), "got {clamped}");
-    }
-
-    #[test]
-    fn score_offload_peer_prefers_idle_high_ram_over_stalled_warm_peer() {
-        let stalled = crate::daemon_m17::score_offload_peer(1, 8477, 14, 3 << 30);
-        let idle = crate::daemon_m17::score_offload_peer(0, 0, 129, 12 << 30);
-        assert!(idle < stalled, "idle={idle:?} should outrank stalled={stalled:?}");
-        assert!(!crate::daemon_m17::should_collapse_warm_pool(12 << 30, 122 << 30, 129));
-        assert!(crate::daemon_m17::should_collapse_warm_pool(2 << 30, 122 << 30, 129));
     }
 
     #[cfg(unix)]

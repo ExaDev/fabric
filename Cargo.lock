@@ -1018,6 +1018,7 @@ dependencies = [
  "linkd-fabric",
  "minicbor",
  "overwire",
+ "remexec",
  "rustix",
  "serde",
  "serde_json",
