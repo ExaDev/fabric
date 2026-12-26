@@ -272,6 +272,10 @@ mod tests {
 
         slots.release(vm).await.unwrap();
         assert!(slots.cloud_hypervisor().slot_dir(vm).await.is_err());
+
+        let vm = slots.claim(SlotKind::Sandbox, &content, 1, 1 << 30).await.unwrap();
+        let (_, handle) = slots.claimed.lock().await[&vm].clone();
+        assert_eq!(slots.sandbox.vm_id(&handle).await.unwrap(), vm);
     }
 
     #[tokio::test]
