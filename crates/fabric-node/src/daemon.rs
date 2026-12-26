@@ -24,7 +24,7 @@ use fabric_schema::tree::CAS_CHUNK_BYTES;
 use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use linkd_fabric::LinkdUnderlayDiscovery;
 use minicbor::{Decode, Encode};
-use overwire::{LinkdUnderlays, OverwireController, UnderlayAddr, VipOwners, derive_vm_vip};
+use overwire::{LinkdUnderlays, OverwireController, UnderlayAddr, derive_vm_vip};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,6 +47,7 @@ use crate::daemon_m19::PoolOutcome;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
+use crate::vips::VipDirectory;
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
@@ -1866,7 +1867,7 @@ pub struct FabricDaemon {
     cas_persisted_gen: u64,
     pub(crate) disk_store: Arc<DurableDiskStore>,
     pub(crate) paths: PeerPaths,
-    pub(crate) vip_owners: Arc<AsyncMutex<VipOwners>>,
+    pub(crate) vips: Arc<VipDirectory>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
@@ -1975,7 +1976,11 @@ impl FabricDaemon {
             }
         }
 
-        let identity = load_or_create_host_identity(&config.state_dir, &config.node_name)?;
+        let mut identity = load_or_create_host_identity(&config.state_dir, &config.node_name)?;
+        // The addresses in the tunnels of a fabric contain its id, so its hosts agree on them only when they have the same one. A host without one is a fabric of its own.
+        if let Ok(id) = std::env::var("FABRIC_ID") {
+            identity.fabric_id = FabricId::from_hex(&id)?;
+        }
         let mut authorized_set = load_authorized_peers_file(&config.state_dir)?;
         if let Ok(raw_env) = std::env::var("FABRIC_AUTHORIZED_PEERS") {
             authorized_set.extend(parse_authorized_peers_env(&raw_env)?);
@@ -2044,6 +2049,7 @@ impl FabricDaemon {
             identity.host_id,
             identity.node_name.clone(),
         );
+        let vips = VipDirectory::new(identity.fabric_id, identity.host_id, controller.clone());
         let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays));
         // The first peers are to hear of the direct links, which the monitor would find only later.
         if let Err(error) = monitor.refresh().await {
@@ -2065,7 +2071,7 @@ impl FabricDaemon {
             cas_persisted_gen,
             disk_store,
             paths,
-            vip_owners: Arc::default(),
+            vips: Arc::new(vips),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_tier,
@@ -2384,7 +2390,7 @@ impl FabricDaemon {
         let Some(label) = crate::net::extract_fabric_node_label(name) else {
             return Vec::new();
         };
-        if let Some(vip_rec) = self.vip_owners.lock().await.get(label).cloned() {
+        if let Some(vip_rec) = self.vips.owner(label).await {
             if let Ok(v4) = vip_rec.nat46_v4.parse::<std::net::Ipv4Addr>() {
                 return vec![v4.octets()];
             }
@@ -5967,17 +5973,9 @@ impl FabricDaemon {
                                         info: moved_info,
                                     },
                                 );
-                                let (vip6, nat46) =
-                                    derive_vm_vip(self.identity.fabric_id, &vip_name);
-                                self.vip_owners.lock().await.apply_vip_moved(
-                                    overwire::VipMovedRecord {
-                                    vm_name: vip_name,
-                                    wg_vip: vip6.to_string(),
-                                    nat46_v4: nat46.to_string(),
-                                    owner_host_id: dp.meta.host_id,
-                                    owner_node: dp.meta.node_name.clone(),
-                                    epoch: BootTime::now().as_millis(),
-                                });
+                                self.vips
+                                    .moved(&vip_name, dp.meta.host_id, &dp.meta.node_name)
+                                    .await;
                             }
                         }
                         return Ok(resp);
