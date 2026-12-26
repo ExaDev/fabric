@@ -8,7 +8,7 @@
 //!    crate cannot escape the check by being unlisted.
 //! 2. Dependencies: a Tier A crate depends on no non-Tier-A workspace crate, no sibling library
 //!    and no third-party crate in [`DENIED_EXTERNAL`] (any dependency kind). `fabric-otel` alone
-//!    may use the OpenTelemetry SDK and exporter crates ([`OTEL_SDK_EXEMPT`]).
+//!    may use the OpenTelemetry SDK, exporter and OTLP crates ([`OTEL_SDK_EXEMPT`]).
 //! 3. Source (parsed with `syn`, so comments and string literals never match): the sources of
 //!    [`SOURCE_SCANNED`] name no forbidden identifier, `std::time::Instant` or `tokio::time::Instant`,
 //!    declare no closed runtime enum and never compare or match a runtime id against a literal
@@ -114,13 +114,15 @@ pub const DENIED_EXTERNAL: &[&str] = &[
     "opentelemetry-proto",
 ];
 
-/// The one telemetry crate allowed to own the OpenTelemetry SDK and exporters, and what it may use.
+/// The one telemetry crate allowed to own the OpenTelemetry SDK, exporters and OTLP receiver, and what it may use. `tonic` and `prost` are the gRPC server and message encoding of OTLP.
 pub const OTEL_SDK_EXEMPT: (&str, &[&str]) = (
     "fabric-otel",
     &[
         "opentelemetry_sdk",
         "opentelemetry-otlp",
         "opentelemetry-proto",
+        "prost",
+        "tonic",
     ],
 );
 

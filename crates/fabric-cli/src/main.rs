@@ -2626,7 +2626,8 @@ async fn dispatch(
                     return Ok(lines.join("\n"));
                 }
             }
-            let entries = otel.decode_entries(id.as_deref()).await;
+            let entries =
+                otel.decode_entries(id.as_deref()).await.map_err(|e| e.to_string())?;
             if json {
                 serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
             } else {
