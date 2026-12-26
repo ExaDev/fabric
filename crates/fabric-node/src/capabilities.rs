@@ -32,8 +32,8 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 pub const OFFLOAD_INPUT: &str = "offload_input";
 /// `process` and `vm_id_hex` on `PoolExec`.
 pub const POOL_PROCESS_STATE: &str = "pool_process_state";
-/// `EgressRoutePut`, `EgressRouteRemove` and `EgressRoutes`.
-pub const EGRESS_ROUTES: &str = "egress_routes";
+/// `ProxyRoutePut`, `ProxyRouteRemove` and `ProxyRoutes`.
+pub const PROXY_ROUTES: &str = "proxy_routes";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -79,7 +79,7 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 11] = [
     (OFFLOAD_INPUT, &[], &[PeerFrameOp::ExecRunProcessInput]),
     (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
     (
-        EGRESS_ROUTES,
+        PROXY_ROUTES,
         &[(41, None), (42, None), (43, None)],
         &[PeerFrameOp::VaultKey, PeerFrameOp::VaultStore, PeerFrameOp::VaultShare],
     ),

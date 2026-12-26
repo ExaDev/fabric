@@ -15,9 +15,12 @@ pub mod daemon_m19;
 pub mod daemon_m20;
 pub mod daemon_m21;
 pub mod durable_disk;
-pub mod egress;
+#[cfg(unix)]
+mod egress;
 pub mod failover;
 pub mod hw_identity;
+#[cfg(unix)]
+mod ingress;
 pub mod l2_tcp_bridge;
 pub mod macos_pkg;
 pub mod multipath;
@@ -29,6 +32,7 @@ pub mod plugin_supervisor;
 #[cfg(unix)]
 mod resumable;
 pub mod roaming;
+pub mod routes;
 pub mod service_units;
 pub mod shadow_live;
 pub mod sizing;

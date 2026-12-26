@@ -17,7 +17,6 @@ use fabric_checkpoint::LocalCasStore;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_ledger::FabricLedger;
 use fabric_otel::OtelRingStore;
-use fabric_proxy::egress::EgressRoute;
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
@@ -37,7 +36,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::durable_disk::DurableDiskStore;
 use crate::failover::ClusterVmLease;
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
-use crate::egress::{Credential, RouteStore};
+use crate::routes::{Route, RouteKey, RouteSecret, RouteStore};
 use crate::multipath::{MultipathRouter, UnderlayAddr, derive_vm_vip, discover_local_underlays};
 use crate::offload::OffloadTarget;
 #[cfg(unix)]
@@ -594,27 +593,24 @@ pub enum DaemonControlReq {
         #[n(0)]
         units: i64,
     },
-    /// Give microVMs a server to reach through the egress gateway of their host, with `credential` added to what they send. `threshold` of `holders` have to be reachable to open it. Replaces the route of the same name. Answered with `EgressRouteChanged`.
+    /// Give microVMs a server to reach through the egress gateway of their host, or the public a microVM to reach through ingress hosts. Replaces the route of the same key. Answered with `ProxyRouteChanged`.
     #[n(41)]
-    EgressRoutePut {
+    ProxyRoutePut {
         #[n(0)]
-        route: EgressRoute,
+        route: Route,
+        /// `None` for an ingress route without TLS, and needed for every other.
         #[n(1)]
-        credential: Credential,
-        #[n(2)]
-        threshold: u8,
-        #[n(3)]
-        holders: BTreeSet<HostId>,
+        secret: Option<RouteSecret>,
     },
-    /// Remove an egress route and its credential from every host. Answered with `EgressRouteChanged`.
+    /// Remove a route and its secret from every host. Answered with `ProxyRouteChanged`.
     #[n(42)]
-    EgressRouteRemove {
+    ProxyRouteRemove {
         #[n(0)]
-        name: String,
+        key: RouteKey,
     },
-    /// The egress routes that this host is a gateway or holder of. Answered with `EgressRoutes`.
+    /// The routes that this host serves or holds a share for. Answered with `ProxyRoutes`.
     #[n(43)]
-    EgressRoutes,
+    ProxyRoutes,
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -989,13 +985,13 @@ pub enum DaemonControlResp {
     #[n(28)]
     BorrowDrainPlan(#[n(0)] fabric_schema::cose::BorrowDrainPlan),
     #[n(29)]
-    EgressRouteChanged {
+    ProxyRouteChanged {
         /// Names of peers that were not reached and may still have the route as it was.
         #[n(0)]
         unreached: Vec<String>,
     },
     #[n(30)]
-    EgressRoutes(#[n(0)] Vec<EgressRoute>),
+    ProxyRoutes(#[n(0)] Vec<Route>),
 }
 
 #[repr(u8)]
@@ -1155,10 +1151,10 @@ pub(crate) enum PeerFrameOp {
     /// Ask for a key to encrypt the next `VaultStore` with. Answered in kind.
     #[n(70)]
     VaultKey = 70,
-    /// Store or remove an egress route with a share of its credential.
+    /// Store or remove a route with a share of its secret.
     #[n(71)]
     VaultStore = 71,
-    /// Ask a holder for its share of the credential of an egress route. Answered in kind.
+    /// Ask a holder for its share of the secret of a route. Answered in kind.
     #[n(72)]
     VaultShare = 72,
 }
@@ -1912,7 +1908,11 @@ pub struct FabricDaemon {
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<Notify>,
     pub(crate) telemetry: OtelRingStore,
-    pub(crate) egress: Arc<RouteStore>,
+    pub(crate) routes: Arc<RouteStore>,
+    #[cfg(unix)]
+    pub(crate) egress_roots: Arc<std::sync::OnceLock<rustls::RootCertStore>>,
+    #[cfg(unix)]
+    pub(crate) ingress: Arc<AsyncMutex<BTreeMap<SocketAddr, crate::ingress::OpenAddress>>>,
 }
 
 /// The answer to a request whose result `answer` gives a form.
@@ -1998,7 +1998,7 @@ impl FabricDaemon {
         let cas_persisted_gen = store.persisted_gen().await;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
 
-        let egress = Arc::new(RouteStore::new(&config.state_dir));
+        let routes = Arc::new(RouteStore::new(&config.state_dir));
         let telemetry =
             OtelRingStore::open(&config.state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)?;
 
@@ -2108,7 +2108,11 @@ impl FabricDaemon {
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(Notify::new()),
             telemetry,
-            egress,
+            routes,
+            #[cfg(unix)]
+            egress_roots: Arc::default(),
+            #[cfg(unix)]
+            ingress: Arc::default(),
         };
 
         let tcp_daemon = daemon.clone();
@@ -2226,6 +2230,12 @@ impl FabricDaemon {
                     }
                 }
             }
+        }
+
+        #[cfg(unix)]
+        {
+            let ingress_daemon = daemon.clone();
+            tokio::spawn(async move { ingress_daemon.restore_ingress().await });
         }
 
         // Background ClusterVmLease gossip, standby_shadow P3 warm sync, and T_max failover watchdog.
@@ -3234,7 +3244,7 @@ impl FabricDaemon {
                 Ok((PeerFrameOp::VaultKey, self.offer_vault_key(env.sender_host_id)?))
             }
             PeerFrameOp::VaultStore => {
-                self.take_vault_change(env.sender_host_id, &env.payload)?;
+                self.take_vault_change(env.sender_host_id, &env.payload).await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
             PeerFrameOp::VaultShare => {
@@ -4065,16 +4075,16 @@ impl FabricDaemon {
                     },
                 }
             }
-            DaemonControlReq::EgressRoutePut { route, credential, threshold, holders } => {
-                let outcome = self.put_egress_route(route, &credential, threshold, holders).await;
-                answer_with(outcome, |unreached| DaemonControlResp::EgressRouteChanged { unreached })
+            DaemonControlReq::ProxyRoutePut { route, secret } => {
+                let outcome = self.put_route(route, secret).await;
+                answer_with(outcome, |unreached| DaemonControlResp::ProxyRouteChanged { unreached })
             }
-            DaemonControlReq::EgressRouteRemove { name } => {
-                let outcome = self.remove_egress_route(&name).await;
-                answer_with(outcome, |unreached| DaemonControlResp::EgressRouteChanged { unreached })
+            DaemonControlReq::ProxyRouteRemove { key } => {
+                let outcome = self.remove_route(&key).await;
+                answer_with(outcome, |unreached| DaemonControlResp::ProxyRouteChanged { unreached })
             }
-            DaemonControlReq::EgressRoutes => {
-                answer_with(self.egress.routes(), DaemonControlResp::EgressRoutes)
+            DaemonControlReq::ProxyRoutes => {
+                answer_with(self.routes.routes(), DaemonControlResp::ProxyRoutes)
             }
         }
     }
@@ -9256,30 +9266,56 @@ pub(crate) mod tests {
         };
         assert_eq!(wire_field(&enroll, 1), (30, b"\x63org".to_vec()));
 
-        let put = DaemonControlReq::EgressRoutePut {
-            route: EgressRoute {
+        let put = DaemonControlReq::ProxyRoutePut {
+            route: Route::Egress(fabric_proxy::egress::EgressRoute {
                 name: "r".into(),
                 server: "s".into(),
                 base_path: "/p".into(),
                 injection: fabric_proxy::egress::Injection::Basic { user: "u".into() },
                 vms: BTreeSet::from(["v".to_owned()]),
                 gateways: BTreeSet::from([HostId([1; 32])]),
-            },
-            credential: Credential(vec![5]),
-            threshold: 1,
-            holders: BTreeSet::from([HostId([1; 32])]),
+            }),
+            secret: Some(RouteSecret {
+                value: crate::routes::Secret(vec![5]),
+                threshold: 1,
+                holders: BTreeSet::from([HostId([1; 32])]),
+            }),
         };
         let host_set = [&b"\x81\x58\x20"[..], &[1; 32]].concat();
         let route = [
-            &b"\xa6\x00\x61r\x01\x61s\x02\x62/p\x03\x82\x01\x81\x61u\x04\x81\x61v\x05"[..],
+            &b"\x82\x00\x81\xa6\x00\x61r\x01\x61s\x02\x62/p\x03\x82\x01\x81\x61u\x04\x81\x61v\x05"[..],
             &host_set,
         ]
         .concat();
-        for (position, bytes) in [route, b"\x41\x05".to_vec(), vec![1], host_set].into_iter().enumerate() {
-            assert_eq!(wire_field(&put, position), (41, bytes));
-        }
-        let remove = DaemonControlReq::EgressRouteRemove { name: "r".into() };
-        assert_eq!(wire_field(&remove, 0), (42, b"\x61r".to_vec()));
+        let secret = [&b"\xa3\x00\x41\x05\x01\x01\x02"[..], &host_set].concat();
+        assert_eq!(wire_field(&put, 0), (41, route));
+        assert_eq!(wire_field(&put, 1), (41, secret));
+        let remove = DaemonControlReq::ProxyRouteRemove {
+            key: RouteKey { direction: crate::routes::Direction::Ingress, name: "r".into() },
+        };
+        assert_eq!(wire_field(&remove, 0), (42, b"\xa2\x00\x01\x01\x61r".to_vec()));
+
+        let ingress = DaemonControlReq::ProxyRoutePut {
+            route: Route::Ingress(fabric_proxy::ingress::IngressRoute {
+                name: "r".into(),
+                listeners: BTreeMap::from([(HostId([1; 32]), "[::]:443".parse().unwrap())]),
+                tls: Some(fabric_proxy::ingress::IngressTls {
+                    server_names: BTreeSet::from(["n".to_owned()]),
+                    certificates: vec![vec![7].into()],
+                    protocols: vec!["h2".into()],
+                }),
+                vm: "v".into(),
+                port: 80,
+            }),
+            secret: None,
+        };
+        let route = [
+            &b"\x82\x01\x81\xa5\x00\x61r\x01\xa1\x58\x20"[..],
+            &[1; 32],
+            b"\x68[::]:443\x02\xa3\x00\x81\x61n\x01\x81\x41\x07\x02\x81\x62h2\x03\x61v\x04\x18\x50",
+        ]
+        .concat();
+        assert_eq!(wire_field(&ingress, 0), (41, route));
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.

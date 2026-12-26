@@ -1,12 +1,11 @@
 //! `fabric egress`: the servers that microVMs reach through the egress gateway of their host, with a credential they never have.
 
-use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
 use clap::{Args, Subcommand};
 use fabric_node::daemon::{parse_host_id_hex, send_daemon_request, DaemonControlReq, DaemonControlResp};
-use fabric_node::egress::Credential;
+use fabric_node::routes::{Direction, Route, RouteKey, RouteSecret, Secret};
 use fabric_proxy::egress::{EgressRoute, Injection};
 use fabric_schema::identity::HostId;
 
@@ -16,7 +15,7 @@ pub enum EgressSubCmd {
     Put(PutArgs),
     /// Remove a route and its credential from every host.
     Remove { name: String },
-    /// Show the routes that this host is a gateway or holder of.
+    /// Show the egress routes that this host is a gateway or holder of.
     List,
 }
 
@@ -51,7 +50,7 @@ pub struct PutArgs {
 
 /// The request for `args`, with the credential from `input`. One line end after it is not part of it.
 fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> {
-    let mut credential = Credential(Vec::new());
+    let mut credential = Secret(Vec::new());
     input
         .read_to_end(&mut credential.0)
         .map_err(|e| format!("read the credential: {e}"))?;
@@ -66,40 +65,50 @@ fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> 
         (None, Some(name)) => Injection::Header { name },
         (None, None) => Injection::Bearer,
     };
-    Ok(DaemonControlReq::EgressRoutePut {
-        route: EgressRoute {
-            name: args.name,
-            server: args.server,
-            base_path: args.base_path,
-            injection,
-            vms: args.vms.into_iter().collect(),
-            gateways: args.gateways.into_iter().collect(),
-        },
-        credential,
-        threshold: args.threshold,
-        holders: args.holders.into_iter().collect::<BTreeSet<_>>(),
-    })
+    let route = EgressRoute {
+        name: args.name,
+        server: args.server,
+        base_path: args.base_path,
+        injection,
+        vms: args.vms.into_iter().collect(),
+        gateways: args.gateways.into_iter().collect(),
+    };
+    let holders = args.holders.into_iter().collect();
+    let secret = RouteSecret { value: credential, threshold: args.threshold, holders };
+    Ok(DaemonControlReq::ProxyRoutePut { route: Route::Egress(route), secret: Some(secret) })
 }
 
-fn describe(route: &EgressRoute) -> String {
+fn describe(route: &Route) -> Option<String> {
+    let Route::Egress(route) = route else { return None };
     let vms: Vec<&str> = route.vms.iter().map(String::as_str).collect();
-    format!("{} https://{}{} vms={}", route.name, route.server, route.base_path, vms.join(","))
+    Some(format!("{} https://{}{} vms={}", route.name, route.server, route.base_path, vms.join(",")))
 }
 
 pub async fn run_egress_cmd(action: EgressSubCmd, socket: &Path) -> Result<String, String> {
     let request = match action {
         EgressSubCmd::Put(args) => put(args, std::io::stdin())?,
-        EgressSubCmd::Remove { name } => DaemonControlReq::EgressRouteRemove { name },
-        EgressSubCmd::List => DaemonControlReq::EgressRoutes,
+        EgressSubCmd::Remove { name } => {
+            DaemonControlReq::ProxyRouteRemove { key: RouteKey { direction: Direction::Egress, name } }
+        }
+        EgressSubCmd::List => DaemonControlReq::ProxyRoutes,
     };
-    match send_daemon_request(socket, &request).await.map_err(|e| e.to_string())? {
-        DaemonControlResp::EgressRouteChanged { unreached } if unreached.is_empty() => Ok("done".into()),
-        DaemonControlResp::EgressRouteChanged { unreached } => Ok(format!(
+    ask_about_routes(&request, describe, socket).await
+}
+
+/// Send `request`, which is about routes, and return what to show of the answer. `describe` gives the line for a route, if it is one to show.
+pub async fn ask_about_routes(
+    request: &DaemonControlReq,
+    describe: fn(&Route) -> Option<String>,
+    socket: &Path,
+) -> Result<String, String> {
+    match send_daemon_request(socket, request).await.map_err(|e| e.to_string())? {
+        DaemonControlResp::ProxyRouteChanged { unreached } if unreached.is_empty() => Ok("done".into()),
+        DaemonControlResp::ProxyRouteChanged { unreached } => Ok(format!(
             "done, but these peers were not reached and may still have the earlier route: {}",
             unreached.join(", ")
         )),
-        DaemonControlResp::EgressRoutes(routes) => {
-            Ok(routes.iter().map(describe).collect::<Vec<_>>().join("\n"))
+        DaemonControlResp::ProxyRoutes(routes) => {
+            Ok(routes.iter().filter_map(describe).collect::<Vec<_>>().join("\n"))
         }
         DaemonControlResp::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),
