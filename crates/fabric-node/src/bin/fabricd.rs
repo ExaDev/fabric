@@ -8,6 +8,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_node::service_units::{render_launchd_plist, render_systemd_unit};
+use fabric_otel::sdk::Telemetry;
+use opentelemetry::KeyValue;
 
 #[derive(Parser)]
 #[command(name = "fabricd", version, about = "Fabric decentralized cluster node daemon")]
@@ -108,6 +110,7 @@ async fn main() -> ExitCode {
         std::env::set_var("FABRIC_WARM_POOL_SIZE", args.warm_pool_size.to_string());
     }
 
+    let node_name = args.node_name.clone();
     let cfg = DaemonConfig {
         state_dir,
         node_name: args.node_name,
@@ -133,6 +136,13 @@ async fn main() -> ExitCode {
             eprintln!("fabricd startup failed: {e}");
             return ExitCode::FAILURE;
         }
+    };
+
+    let telemetry = {
+        let host_name = KeyValue::new("host.name", node_name);
+        let telemetry = Telemetry::new(daemon.telemetry(), "fabricd", [host_name]);
+        telemetry.install_global();
+        telemetry
     };
 
     eprintln!(
@@ -166,5 +176,10 @@ async fn main() -> ExitCode {
 
     daemon.wait_shutdown().await;
     daemon.stop_all_local_vms_for_shutdown().await;
+    match tokio::task::spawn_blocking(move || telemetry.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("fabricd telemetry: {e}"),
+        Err(e) => eprintln!("fabricd telemetry: {e}"),
+    }
     ExitCode::SUCCESS
 }

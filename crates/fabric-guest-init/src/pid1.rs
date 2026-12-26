@@ -484,12 +484,15 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
         let _ = fs::create_dir_all("/run/sshd");
         let sshd_cfg = Path::new("/run/fabric/sshd_config");
         let preload_line = if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
-            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib LD_PRELOAD=/run/fabric/lib/libfabric_remexec_preload.so\n"
+            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib LD_PRELOAD=/run/fabric/lib/libfabric_remexec_preload.so"
         } else {
-            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib\n"
+            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib"
         };
+        let telemetry = crate::otlp::endpoint_variable()
+            .map(|(name, value)| format!(" {name}={value}"))
+            .unwrap_or_default();
         let cfg_body = format!(
-            "Include /etc/ssh/sshd_config\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nPasswordAuthentication no\nUsePAM no\n{preload_line}"
+            "Include /etc/ssh/sshd_config\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nPasswordAuthentication no\nUsePAM no\n{preload_line}{telemetry}\n"
         );
         let args: &[&str] = if fs::write(sshd_cfg, cfg_body).is_ok() {
             &["-D", "-e", "-f", "/run/fabric/sshd_config"]
@@ -664,6 +667,10 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     };
 
     if flags.daemon_mode && (is_pid1 || force_pid1) {
+        // Before sshd starts, which hands the endpoint to its sessions. The host must not read the telemetry of a confidential guest.
+        if !flags.cvm {
+            crate::otlp::start_in_guest();
+        }
         if let Some(ref dev) = flags.rootfs_dev {
             switch_to_persistent_rootfs(dev, workspace_mounted)?;
         }
