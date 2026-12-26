@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use fabric_adopt::auth_agent::AuthAgent;
 use fabric_proxy::egress::{EgressGateway, EgressRoute, EgressVault, Injection};
 use fabric_schema::guest_rpc::GuestFleetResp;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::{FabricError, FabricResult, QosClass};
 use rustls::RootCertStore;
 use zeroize::Zeroizing;
 
@@ -72,7 +72,7 @@ impl FabricDaemon {
         drop(vms);
         let gateway = self
             .trusted_roots()
-            .and_then(|roots| EgressGateway::new(Arc::new(HostVault(self.clone())), roots));
+            .and_then(|roots| EgressGateway::new(Arc::new(HostVault(self.clone())), roots, QosClass::P2ForegroundStream));
         match (vm, gateway) {
             (Some(vm), Ok(gateway)) => {
                 answer_guest(&mut stream, &GuestFleetResp::StreamReady).await?;

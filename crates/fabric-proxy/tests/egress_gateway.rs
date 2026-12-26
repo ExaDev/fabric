@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use fabric_proxy::egress::{EgressGateway, EgressRoute, EgressVault, Injection};
 use fabric_schema::identity::HostId;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::{FabricError, FabricResult, QosClass};
 use http::{HeaderMap, HeaderValue, Request, Response, Version};
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
@@ -139,7 +139,7 @@ fn vault(server: &Server, injection: Injection) -> Vault {
 /// Send `request` as `vm` and return every byte that comes back.
 async fn ask(vault: &Arc<Vault>, roots: RootCertStore, vm: &str, request: &str) -> String {
     let source: Arc<dyn EgressVault> = Arc::clone(vault) as _;
-    let gateway = EgressGateway::new(source, roots).unwrap();
+    let gateway = EgressGateway::new(source, roots, QosClass::P2ForegroundStream).unwrap();
     let (mut client, guest_side) = tokio::io::duplex(64 * 1024);
     let vm = vm.to_owned();
     let serving = tokio::spawn(async move { gateway.serve_connection(&vm, guest_side).await });
@@ -275,7 +275,7 @@ async fn grpc_keeps_its_trailers_both_ways() {
     let authority = Authority::new();
     let server = Server::start(&authority).await;
     let source: Arc<dyn EgressVault> = Arc::new(vault(&server, Injection::Bearer));
-    let gateway = EgressGateway::new(source, authority.roots()).unwrap();
+    let gateway = EgressGateway::new(source, authority.roots(), QosClass::P2ForegroundStream).unwrap();
     let (client, guest_side) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move { gateway.serve_connection("builder", guest_side).await });
     let (mut client, connection) =

@@ -5,18 +5,22 @@
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::prelude::{BASE64_STANDARD, Engine};
 use fabric_schema::identity::HostId;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::{FabricError, FabricResult, QosClass};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::uri::{Authority, PathAndQuery, Scheme, Uri};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -27,12 +31,24 @@ use hyper_util::server::conn::auto;
 use minicbor::{Decode, Encode};
 use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tower_service::Service;
 use zeroize::Zeroizing;
 
 use crate::is_route_name;
 
 /// How long the gateway waits for a server to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a server has to answer a request of the host itself.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The Lower-Effort class of RFC 8622, code point 000001, as the byte of the IP header that holds it.
+#[cfg(unix)]
+const LOWER_EFFORT: u8 = 0b0000_0100;
+
+/// Largest answer that the host reads to a request of its own.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// Header fields that describe one connection and not the message (RFC 9110 section 7.6.1), `Connection` aside.
 const PER_CONNECTION: [HeaderName; 6] = [
@@ -216,11 +232,74 @@ pub trait EgressVault: Send + Sync {
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
+/// What the server of a route answered to [`EgressGateway::post`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    /// The wait that the server asks for before the next request, if it gives one in seconds.
+    pub retry_after: Option<Duration>,
+    pub body: Vec<u8>,
+}
+
+/// Why a request was not answered by the server.
+struct Failure {
+    /// Status and text for the client, which learns nothing about the vault or the server.
+    status: StatusCode,
+    shown: String,
+    /// The reason, for this host.
+    cause: String,
+}
+
 /// Serves the egress requests of the microVMs of one host.
 #[derive(Clone)]
 pub struct EgressGateway {
     vault: Arc<dyn EgressVault>,
-    client: Client<HttpsConnector<HttpConnector>, Incoming>,
+    client: Client<HttpsConnector<Marked>, Body>,
+}
+
+/// Connects to servers, and marks the connections of [`QosClass::P5BackgroundScrub`] as Lower Effort.
+#[derive(Clone)]
+struct Marked {
+    tcp: HttpConnector,
+    class: QosClass,
+}
+
+impl Service<Uri> for Marked {
+    type Response = TokioIo<TcpStream>;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.tcp.poll_ready(context).map_err(Into::into)
+    }
+
+    fn call(&mut self, server: Uri) -> Self::Future {
+        let connection = self.tcp.call(server);
+        let class = self.class;
+        Box::pin(async move {
+            let connection = connection.await?;
+            if class == QosClass::P5BackgroundScrub {
+                mark_as_lower_effort(connection.inner())?;
+            }
+            Ok(connection)
+        })
+    }
+}
+
+/// Have the network send what goes over `connection` only on capacity that nothing else uses, as far as it knows the class.
+#[cfg(unix)]
+fn mark_as_lower_effort(connection: &TcpStream) -> io::Result<()> {
+    if connection.peer_addr()?.is_ipv4() {
+        rustix::net::sockopt::set_ip_tos(connection, LOWER_EFFORT)?;
+    } else {
+        rustix::net::sockopt::set_ipv6_tclass(connection, LOWER_EFFORT.into())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn mark_as_lower_effort(_: &TcpStream) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "this system does not mark a connection"))
 }
 
 impl fmt::Debug for EgressGateway {
@@ -230,8 +309,8 @@ impl fmt::Debug for EgressGateway {
 }
 
 impl EgressGateway {
-    /// `roots` are the authorities whose certificates a server may have.
-    pub fn new(vault: Arc<dyn EgressVault>, roots: RootCertStore) -> FabricResult<Self> {
+    /// `roots` are the authorities whose certificates a server may have. The network treats connections of the class [`QosClass::P5BackgroundScrub`] as Lower Effort (RFC 8622), and those of every other class as it does all traffic without a mark.
+    pub fn new(vault: Arc<dyn EgressVault>, roots: RootCertStore, class: QosClass) -> FabricResult<Self> {
         let tls = crate::tls::client_config(roots)?;
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
@@ -241,7 +320,7 @@ impl EgressGateway {
             .with_tls_config(tls)
             .https_only()
             .enable_all_versions()
-            .wrap_connector(tcp);
+            .wrap_connector(Marked { tcp, class });
         Ok(Self {
             vault,
             client: Client::builder(TokioExecutor::new()).build(connector),
@@ -275,7 +354,7 @@ impl EgressGateway {
         vm: &str,
         request: Request<Incoming>,
     ) -> Result<Response<Body>, (StatusCode, String)> {
-        let (mut parts, body) = request.into_parts();
+        let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_owned();
         let (name, rest) = match path.strip_prefix('/').and_then(|path| path.split_once('/')) {
             Some((name, _)) => (name, &path[name.len() + 1..]),
@@ -287,23 +366,93 @@ impl EgressGateway {
             .route(name)
             .filter(|route| route.vms.contains(vm))
             .ok_or_else(|| (StatusCode::FORBIDDEN, format!("no route '{name}' for this microVM")))?;
+        let mut response =
+            self.send(&route, rest, parts, body.boxed()).await.map_err(|failure| {
+                if failure.cause != failure.shown {
+                    eprintln!("egress route '{name}': {}", failure.cause);
+                }
+                (failure.status, failure.shown)
+            })?;
+        let headers = response.headers_mut();
+        remove_per_connection(headers);
+        // A session cookie is a credential too.
+        headers.remove(header::SET_COOKIE);
+        let location = headers
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| route.location(location))
+            .and_then(|location| HeaderValue::try_from(location).ok());
+        if let Some(location) = location {
+            headers.insert(header::LOCATION, location);
+        }
+        Ok(response.map(BodyExt::boxed))
+    }
+
+    /// Send `body` with the header fields `headers` to `path` of `route` for the host itself, and read the answer.
+    ///
+    /// The microVMs of the route have no part in this, so a route without any serves the host alone.
+    pub async fn post(
+        &self,
+        route: &EgressRoute,
+        path: &str,
+        headers: &[(&'static str, &'static str)],
+        body: Vec<u8>,
+    ) -> FabricResult<Answer> {
+        let failed = |why: String| FabricError::Transport(format!("route '{}': {why}", route.name));
+        let request = Request::post(path).body(()).map_err(|e| failed(e.to_string()))?;
+        let (mut parts, ()) = request.into_parts();
+        for (name, value) in headers {
+            parts.headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+        }
+        let body = Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed();
+        let answer = async {
+            let response =
+                self.send(route, path, parts, body).await.map_err(|failure| failed(failure.cause))?;
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|wait| wait.to_str().ok()?.parse().ok())
+                .map(Duration::from_secs);
+            let body = Limited::new(response.into_body(), MAX_ANSWER_BYTES)
+                .collect()
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            Ok::<_, FabricError>(Answer { status, retry_after, body: body.to_bytes().into() })
+        };
+        tokio::time::timeout(ANSWER_TIMEOUT, answer)
+            .await
+            .map_err(|_| failed(format!("no answer in {} s", ANSWER_TIMEOUT.as_secs())))?
+    }
+
+    /// Send a request to `path` below `route`, with the credential of the route in place of those of the client.
+    async fn send(
+        &self,
+        route: &EgressRoute,
+        path: &str,
+        mut parts: http::request::Parts,
+        body: Body,
+    ) -> Result<Response<Incoming>, Failure> {
+        let name = &route.name;
+        let refused =
+            |status, why: String| Failure { status, shown: why.clone(), cause: why };
         // A server answers TRACE with the request it got, credential included, and CONNECT would pass bytes unseen.
         if matches!(parts.method, Method::TRACE | Method::CONNECT) {
-            return Err((StatusCode::METHOD_NOT_ALLOWED, format!("no {}", parts.method)));
+            return Err(refused(StatusCode::METHOD_NOT_ALLOWED, format!("no {}", parts.method)));
         }
-        if !stays_below(rest) {
-            return Err((StatusCode::BAD_REQUEST, "the path has a relative segment".into()));
+        if !stays_below(path) {
+            return Err(refused(StatusCode::BAD_REQUEST, "the path has a relative segment".into()));
         }
         let uri = route
-            .uri(rest, parts.uri.query())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            .uri(path, parts.uri.query())
+            .map_err(|e| refused(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-        // The reason goes to the log of the host. The microVM learns nothing about the vault.
-        let unavailable = |e: FabricError| {
-            eprintln!("egress route '{name}': {e}");
-            (StatusCode::BAD_GATEWAY, format!("the credential of route '{name}' is not available"))
+        let unavailable = |e: FabricError| Failure {
+            status: StatusCode::BAD_GATEWAY,
+            shown: format!("the credential of route '{name}' is not available"),
+            cause: e.to_string(),
         };
-        let credential = self.vault.credential(&route).await.map_err(unavailable)?;
+        let credential = self.vault.credential(route).await.map_err(unavailable)?;
         let (field, value) = route.injection.field(&credential).map_err(unavailable)?;
 
         let takes_trailers = parts.headers.get(header::TE).is_some_and(|te| te == "trailers");
@@ -323,27 +472,11 @@ impl EgressGateway {
         parts.version = Version::HTTP_11;
         parts.extensions.clear();
 
-        let mut response = self
-            .client
-            .request(Request::from_parts(parts, body))
-            .await
-            .map_err(|e| {
-                eprintln!("egress route '{name}': {e:?}");
-                (StatusCode::BAD_GATEWAY, format!("no answer from the server of route '{name}'"))
-            })?;
-        let headers = response.headers_mut();
-        remove_per_connection(headers);
-        // A session cookie is a credential too.
-        headers.remove(header::SET_COOKIE);
-        let location = headers
-            .get(header::LOCATION)
-            .and_then(|location| location.to_str().ok())
-            .and_then(|location| route.location(location))
-            .and_then(|location| HeaderValue::try_from(location).ok());
-        if let Some(location) = location {
-            headers.insert(header::LOCATION, location);
-        }
-        Ok(response.map(BodyExt::boxed))
+        self.client.request(Request::from_parts(parts, body)).await.map_err(|e| Failure {
+            status: StatusCode::BAD_GATEWAY,
+            shown: format!("no answer from the server of route '{name}'"),
+            cause: format!("{e:?}"),
+        })
     }
 }
 
@@ -381,6 +514,28 @@ mod tests {
             vms: BTreeSet::from(["builder".to_owned()]),
             gateways: BTreeSet::from([HostId([1; 32])]),
             agent: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_connections_of_the_background_class_are_marked() {
+        use rustix::net::sockopt::{ip_tos, ipv6_tclass};
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+            let server = listener.local_addr().unwrap();
+            let uri: Uri = format!("http://{server}/").parse().unwrap();
+            let mark_of = async |class| {
+                let connection = Marked { tcp: HttpConnector::new(), class }.call(uri.clone()).await.unwrap();
+                let connection = connection.inner();
+                if server.is_ipv4() {
+                    u32::from(ip_tos(connection).unwrap())
+                } else {
+                    ipv6_tclass(connection).unwrap()
+                }
+            };
+            assert_eq!(mark_of(QosClass::P4TelemetryBatch).await, 0);
+            assert_eq!(mark_of(QosClass::P5BackgroundScrub).await, u32::from(LOWER_EFFORT));
         }
     }
 
