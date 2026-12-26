@@ -78,7 +78,7 @@ impl HostGangLocks {
     pub fn held(&self, now: BootTime, except: Option<[u8; 16]>) -> impl Iterator<Item = &GangLock> {
         self.locks
             .iter()
-            .filter(move |(gang_id, lock)| Some(**gang_id) != except && now < lock.expires_at)
+            .filter(move |(gang_id, lock)| Some(**gang_id) != except && now <= lock.expires_at)
             .map(|(_, lock)| lock)
     }
 

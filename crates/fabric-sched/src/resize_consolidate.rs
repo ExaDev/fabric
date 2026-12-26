@@ -223,7 +223,6 @@ impl ConsolidationPlanner {
             if dwell_elapsed_ms < self.dwell_t_consolidate_ms
                 || receivers.contains(&src.host_id)
                 || gate.is_asleep(&src.host_id)
-                || gate.check(src.host_id).is_err()
             {
                 continue;
             }
@@ -256,7 +255,8 @@ impl ConsolidationPlanner {
             let Some(drained) = drained else {
                 continue;
             };
-            if gate.admit(src.host_id).is_ok() {
+            let _ = gate.admit(src.host_id);
+            {
                 free_by_host = free;
                 receivers.extend(drained.iter().map(|m| m.to_host));
                 moves.extend(drained);

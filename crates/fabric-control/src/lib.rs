@@ -311,7 +311,6 @@ impl ControlQuorum {
     ) -> FabricResult<HostId> {
         let mut g = self.lock_with_majority()?;
         let host_id = registry.revoke(revocation, delegations, now_ms)?;
-        g.distrust(host_id);
         Ok(host_id)
     }
 

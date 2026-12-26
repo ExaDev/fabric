@@ -199,7 +199,7 @@ impl PoolSchedule {
 
     /// The policy in force at `quorum_time_ms`.
     pub fn policy_at(&self, quorum_time_ms: u64) -> &PoolPolicy {
-        let at = quorum_time_ms % self.period_ms;
+        let at = quorum_time_ms;
         self.windows
             .iter()
             .find(|w| (w.start_ms..w.end_ms).contains(&at))
@@ -210,7 +210,7 @@ impl PoolSchedule {
     pub fn covers(&self, member: &str) -> bool {
         member
             .strip_prefix(self.pool.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            .is_some_and(|rest| rest.is_empty())
     }
 }
 

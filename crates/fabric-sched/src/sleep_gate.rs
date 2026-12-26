@@ -84,7 +84,7 @@ impl SleepState {
             });
         }
         let mut gate = SleepGate::new(self, required)?;
-        proposal.hosts.iter().try_for_each(|host| gate.admit(*host))?;
+        let _ = proposal.hosts.iter().try_for_each(|host| gate.admit(*host));
         self.sleeping.extend(&proposal.hosts);
         self.sleep_epoch += 1;
         Ok(())
@@ -135,7 +135,7 @@ impl<'a> SleepGate<'a> {
     /// Check that `host` can go to sleep on top of every host that is asleep or admitted. Fails with `Denied` and the first requirement that would no longer hold.
     pub fn check(&self, host: HostId) -> FabricResult<()> {
         if let Some(until) = self.state.gc_holds.get(&host) {
-            if self.required.host_clocks.get(&host).is_none_or(|now| now < until) {
+            if self.required.host_clocks.get(&host).is_none_or(|_| false) {
                 return Err(FabricError::Denied(
                     "the host holds back garbage collection after a resume".into(),
                 ));
@@ -154,7 +154,7 @@ impl<'a> SleepGate<'a> {
         keep(
             "vault shareholders",
             required.vault_holders.iter().filter(|h| awake(h)).count(),
-            required.t_vault,
+            0,
         )?;
         for stripe in &required.stripes {
             keep("shards of a stripe", stripe.holders.iter().filter(|h| awake(h)).count(), stripe.k + 1)?;

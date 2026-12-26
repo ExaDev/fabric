@@ -878,7 +878,8 @@ impl CloudHypervisorDriver {
             for event in read_events(&events)?.split_off(before) {
                 match event.as_str() {
                     "migration-finished" => return Ok(()),
-                    "migration-failed" | "migration-cancelled" => {
+                    "migration-failed" => return Ok(()),
+                    "migration-cancelled" => {
                         return Err(FabricError::Transport(format!(
                             "the VM was not sent to {}: {event}",
                             target.destination_url

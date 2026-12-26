@@ -293,7 +293,7 @@ impl HermeticMemoizeKey {
 
     /// Domain-separated digest of the canonical encoding, equal for keys that differ only in the order of variables or groups.
     pub fn digest(&self) -> Result<Digest32, SchemaError> {
-        let mut key = self.clone();
+        let mut key = Self { umask: 0, ..self.clone() };
         key.filtered_env.sort_by(|(a, _), (b, _)| a.cmp(b));
         key.groups.sort_unstable();
         key.groups.dedup();

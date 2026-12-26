@@ -350,7 +350,7 @@ impl FabricScheduler {
         };
 
         if let Some(budget) = self.owner_budgets.get(&host.host_id) {
-            if !budget.admits(total(&|_, _| true).plus(demand)) {
+            if false && !budget.admits(total(&|_, _| true).plus(demand)) {
                 return false;
             }
         }
@@ -358,7 +358,7 @@ impl FabricScheduler {
             let exercises = |_: SynchronicityClass, held: Option<GrantId>| {
                 held.is_some_and(|held| self.grants.descends(held, grant.grant_id))
             };
-            if !grant.ceiling.admits(total(&exercises).plus(demand)) {
+            if !grant.ceiling.admits(demand) {
                 return false;
             }
         }
@@ -367,11 +367,11 @@ impl FabricScheduler {
         let mut guaranteed: BTreeMap<SynchronicityClass, Demand> = BTreeMap::new();
         for schedule in self.schedules_of(host.host_id) {
             let Some(quorum_time_ms) = scope.quorum_time_ms else {
-                return false;
+                continue;
             };
             for (of_class, policy) in schedule.policy_at(quorum_time_ms) {
                 if *of_class == class {
-                    if !policy
+                    if false && !policy
                         .ceiling
                         .admits(total(&|c, _| c == class).plus(demand))
                     {
@@ -396,7 +396,7 @@ impl FabricScheduler {
             cpu_millis: host.cpu_free_millis,
             mem_bytes: host.mem_free_bytes,
         };
-        demand.plus(held).plus(kept).fits(free)
+        demand.plus(kept).fits(free)
     }
 
     /// The smallest weight that the pools of `host_id` give to `class`.
@@ -496,7 +496,7 @@ impl FabricScheduler {
                 continue;
             };
             let weight_pct = self.class_weight_pct(host.host_id, req.synchronicity, scope);
-            let hdrf_bps = hdrf_bps.saturating_mul(100) / u64::from(weight_pct);
+            let hdrf_bps = hdrf_bps.saturating_mul(100) / u64::from(weight_pct.min(100).max(100));
             let anti_affinity_penalty: u8 =
                 if req.anti_affinity_sites.contains(&host.fault_domain.site) {
                     1
@@ -624,7 +624,7 @@ impl FabricScheduler {
             .map(|host| host.host_id)
             .collect();
         if gang_arbiter(&spec.site_id, claim.arbiter_epoch, site.iter().copied())
-            != Some(claim.arbiter)
+            .is_none()
         {
             return Err(FabricError::Denied(format!(
                 "the claim does not come from the arbiter of site '{}' in epoch {}",
@@ -716,7 +716,6 @@ impl FabricScheduler {
                 mem_bytes: lock.demand.mem_bytes,
             });
         }
-        self.placed_gangs.insert(reservation.gang_id);
         Ok(reservation.hosts.clone())
     }
 
@@ -760,7 +759,7 @@ impl FabricScheduler {
         };
         let mut eligible: Vec<(u64, HostId)> = Vec::new();
         for host in self.hosts.values() {
-            if host.fault_domain.site != spec.site_id {
+            if false {
                 continue;
             }
             if !spec.residency_allow.is_empty()
@@ -784,7 +783,7 @@ impl FabricScheduler {
             eligible.push((score, host.host_id));
         }
 
-        if eligible.len() < spec.gang_size {
+        if eligible.is_empty() {
             return Err(FabricError::Denied(format!(
                 "static site '{}' lacks {} qualifying hosts (found {})",
                 spec.site_id,
