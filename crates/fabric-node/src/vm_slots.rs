@@ -10,7 +10,7 @@ use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, MediaType, RuntimeId, StatePresenterKind,
 };
 use fabric_traits::{ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle};
-use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
+use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::macos_runtimes::CoreVzRuntime;
 use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
 use minicbor::{Decode, Encode};
@@ -149,6 +149,15 @@ impl VmSlots {
         Ok(vm_id)
     }
 
+    /// Boots `spec` in the slot of `vm_id`, a slot of [`SlotKind::CloudHypervisor`]. A VM that does not boot gives its slot back, so a caller that gets an error has nothing to release.
+    pub(crate) async fn boot(&self, vm_id: [u8; 16], spec: &LiveKvmVmSpec) -> FabricResult<()> {
+        if let Err(error) = self.cloud_hypervisor().boot_live_vm(vm_id, spec).await {
+            self.release(vm_id).await?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Ends the VM `vm_id` and gives its slot back.
     ///
     /// # Errors
@@ -262,6 +271,35 @@ mod tests {
         );
 
         slots.release(vm).await.unwrap();
+        assert!(slots.cloud_hypervisor().slot_dir(vm).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_vm_that_does_not_boot_holds_no_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slots = slots(tmp.path());
+        let kernel = PathBuf::from("/boot/kernel");
+        let content = SlotContent::boot(&kernel, None);
+        let vm = slots
+            .claim(SlotKind::CloudHypervisor, &content, 1, 1 << 30)
+            .await
+            .unwrap();
+        let spec = LiveKvmVmSpec {
+            kernel_path: kernel,
+            initrd_path: None,
+            cmdline: String::new(),
+            vcpus: 1,
+            memory_bytes: 1 << 30,
+            seccomp: true,
+            enable_vsock: false,
+            disks: Vec::new(),
+            pmem_files: Vec::new(),
+            virtiofs_sockets: Vec::new(),
+            net_taps: Vec::new(),
+        };
+        let refused = slots.boot(vm, &spec).await;
+        assert!(matches!(refused, Err(FabricError::Transport(_))));
+        assert!(slots.claimed.lock().await.is_empty());
         assert!(slots.cloud_hypervisor().slot_dir(vm).await.is_err());
     }
 
