@@ -96,6 +96,7 @@ fn status() -> DaemonControlResp {
         active_underlays: None,
         ssh_proxy_addr: None,
         capabilities: Some(vec!["stack_member".into()]),
+        next_fabric_id_hex: None,
     })
 }
 

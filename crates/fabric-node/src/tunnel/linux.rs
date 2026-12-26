@@ -328,7 +328,7 @@ mod tests {
 
     // The commands of the test block their thread, and the tunnel is kept up to date meanwhile.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires root, a network namespace of its own, FABRIC_LIVE_NETNS=1, FABRIC_ID and FABRIC_LIVE_TUNNEL_FILTER"]
+    #[ignore = "requires root, a network namespace of its own, FABRIC_LIVE_NETNS=1 and FABRIC_LIVE_TUNNEL_FILTER"]
     async fn a_peer_reaches_this_host_only_from_the_addresses_that_it_owns() {
         assert_eq!(
             std::env::var("FABRIC_LIVE_NETNS").as_deref(),
@@ -338,9 +338,9 @@ mod tests {
         let filter = std::env::var_os("FABRIC_LIVE_TUNNEL_FILTER").expect("the path of the filter");
         ip("link set lo up");
         let state = tempfile::tempdir().unwrap();
-        let [here, there] = crate::daemon::tests::enrolled_pair(state.path()).await;
+        let [here, there] = crate::membership::tests::pair_of_one_fabric(state.path()).await;
         let fabric = here.identity().fabric_id;
-        assert_eq!(fabric, there.identity().fabric_id, "set FABRIC_ID");
+        assert_eq!(fabric, there.identity().fabric_id);
         let there_id = there.identity().host_id;
         let here_ula = here.vips.underlay_ula(here.identity().host_id, UNDERLAY);
         let there_ula = here.vips.underlay_ula(there_id, UNDERLAY);

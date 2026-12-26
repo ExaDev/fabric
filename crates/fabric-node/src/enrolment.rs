@@ -449,6 +449,7 @@ pub(crate) mod tests {
             host_id_hex: crate::daemon::hex_encode(&host.0),
             owner: owner.map(principal),
             signed,
+            fabric: None,
         };
 
         let device = key(3);
@@ -456,8 +457,9 @@ pub(crate) mod tests {
             DaemonControlReq::RegisterPrincipal { principal: principal("alice"), device_keys: vec![id_of(&device)] };
         assert_eq!(ask("a", register).await, DaemonControlResp::Ack);
         let issued = ask("a", DaemonControlReq::IssueEnrolmentChallenge { host_id: host }).await;
-        let DaemonControlResp::EnrolmentChallenge { challenge } = issued else { panic!("{issued:?}") };
-        let proven = ask("b", DaemonControlReq::ProveEnrolment { owner: principal("alice"), challenge }).await;
+        let DaemonControlResp::EnrolmentChallenge { challenge, fabric } = issued else { panic!("{issued:?}") };
+        assert_eq!(fabric, Some(control.identity().fabric_id));
+        let proven = ask("b", DaemonControlReq::ProveEnrolment { owner: principal("alice"), challenge, fabric }).await;
         let DaemonControlResp::EnrolmentProof(proof) = proven else { panic!("{proven:?}") };
         let signed = certify(proof, &device);
 
@@ -469,5 +471,13 @@ pub(crate) mod tests {
         let answer = ask("a", enroll(Some("alice"), Some(signed))).await;
         assert_eq!(answer, DaemonControlResp::EnrolledPeers(vec![crate::daemon::hex_encode(&host.0)]));
         assert_eq!(enrolled(control, host).await, (true, Some("alice".into())));
+        let fabric_of_joining = async || joining.status().await.unwrap().next_fabric_id_hex;
+        assert_eq!(fabric_of_joining().await, Some(control.identity().fabric_id.to_hex()));
+
+        // A host of another fabric can enrol this one too, which stays where it is.
+        let fabric = Some(fabric_schema::identity::FabricId([9; 5]));
+        let proven = ask("b", DaemonControlReq::ProveEnrolment { owner: principal("alice"), challenge, fabric }).await;
+        assert!(matches!(proven, DaemonControlResp::EnrolmentProof(_)), "{proven:?}");
+        assert_eq!(fabric_of_joining().await, Some(control.identity().fabric_id.to_hex()));
     }
 }
