@@ -687,7 +687,8 @@ impl FabricDaemon {
             self.identity.node_name.clone(),
             std::env::consts::ARCH.to_string(),
         )];
-        for p in self.peers.lock().await.values() {
+        // A host that takes no guest could not start the microVM.
+        for p in self.peers.lock().await.values().filter(|p| !self.is_closed(&p.meta)) {
             all_nodes.push((p.meta.host_id, p.meta.node_name.clone(), p.meta.arch.clone()));
         }
 
@@ -858,11 +859,13 @@ impl FabricDaemon {
                 .await
             {
                 live_peer_ids.insert(peer.meta.host_id);
-                live_peers.push((
-                    peer.meta.host_id,
-                    peer.meta.node_name.clone(),
-                    peer.meta.arch.clone(),
-                ));
+                if !self.is_closed(&peer.meta) {
+                    live_peers.push((
+                        peer.meta.host_id,
+                        peer.meta.node_name.clone(),
+                        peer.meta.arch.clone(),
+                    ));
+                }
                 if let Ok(reply) = minicbor::decode::<ClusterLeaseSyncPayload>(&resp.payload) {
                     let _ = self
                         .merge_cluster_lease_sync(peer.meta.host_id, reply)
@@ -893,6 +896,10 @@ impl FabricDaemon {
                 continue;
             }
             let elapsed = now_ms.saturating_sub(last_seen_ms);
+            // The others leave this host out, and one of them takes the microVM.
+            if self.takes_no_guests() {
+                continue;
+            }
             if should_take_over_expired_lease(
                 &lease,
                 self.identity.host_id,

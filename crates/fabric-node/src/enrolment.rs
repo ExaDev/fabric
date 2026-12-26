@@ -207,7 +207,9 @@ impl FabricDaemon {
         let result = change(&mut changed)?;
         write_state_file(&self.config.state_dir, MACHINE_OWNERS_FILE, &changed.to_cbor()?)?;
         record_owners(&self.ledger, &changed)?;
+        self.scheduler.follow_owners(&changed);
         *owners = changed;
+        self.owners_changed.notify_one();
         Ok(result)
     }
 }
@@ -263,6 +265,30 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn device_of(owner: &str) -> SigningKey {
         SigningKey::from_bytes(blake3::hash(owner.as_bytes()).as_bytes())
+    }
+
+    /// Have `owner` state to `control` what guests may take of `host`, which [`enrol_for`] enrolled there.
+    #[cfg(unix)]
+    pub(crate) async fn set_budget(
+        control: &FabricDaemon,
+        host: &FabricDaemon,
+        owner: &str,
+        revision: u64,
+        cpu_millis: Option<u64>,
+        owner_preempt: bool,
+    ) {
+        let host_id = host.identity().host_id;
+        let budget = MachineBudget {
+            host_id,
+            follows: statement_digest(&control.machine_certificate(host_id).await.unwrap().payload),
+            revision,
+            cpu_millis,
+            mem_bytes: None,
+            owner_preempt,
+            signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+        };
+        let signed = budget.sign(&[&device_of(owner)]).unwrap();
+        control.set_machine_budget(signed, &[]).await.unwrap();
     }
 
     /// Enrol `joining` with `control` as a machine of `owner`, who has one device.
@@ -385,19 +411,7 @@ pub(crate) mod tests {
             peer.map(|peer| peer.map(|peer| peer.meta.host_id))
         };
         let limit = async |daemon: &FabricDaemon, revision, cpu_millis, owner_preempt| {
-            let host_id = daemon.identity().host_id;
-            let follows = statement_digest(&control.machine_certificate(host_id).await.unwrap().payload);
-            let budget = MachineBudget {
-                host_id,
-                follows,
-                revision,
-                cpu_millis,
-                mem_bytes: None,
-                owner_preempt,
-                signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
-            };
-            let signed = budget.sign(&[&device_of(owner)]).unwrap();
-            control.set_machine_budget(signed, &[]).await.unwrap();
+            set_budget(control, daemon, owner, revision, cpu_millis, owner_preempt).await;
         };
 
         limit(control, 1, None, true).await;

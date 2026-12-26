@@ -1,7 +1,10 @@
 //! What the daemon knows about each host, in the form in which `remexec` chooses between them.
 
+use std::collections::BTreeMap;
+
 use fabric_schema::guest_rpc::PoolNodeInfo;
-use fabric_traits::FabricResult;
+use fabric_schema::identity::HostId;
+use fabric_traits::{FabricError, FabricResult};
 use remexec::fleet::{HostLoad, InflightOffload};
 use remexec::placement::ClusterHeadroom;
 use remexec::pool::{PoolNode, WorkerPool};
@@ -55,21 +58,29 @@ impl FabricDaemon {
         self.peers.lock().await.values().cloned().collect()
     }
 
-    /// The load of every peer, for the rules of `remexec`.
+    /// The load of every peer that takes work, for the rules of `remexec`.
     pub(crate) async fn peer_loads(&self) -> Vec<HostLoad> {
-        self.peers.lock().await.values().map(|peer| peer.meta.load()).collect()
+        self.loads(&*self.peers.lock().await)
     }
 
-    /// `entry` with one command more.
-    pub(crate) fn choose(&self, entry: PeerEntry) -> ChosenPeer {
+    fn loads(&self, peers: &BTreeMap<HostId, PeerEntry>) -> Vec<HostLoad> {
+        peers.values().filter(|peer| !self.is_closed(&peer.meta)).map(|peer| peer.meta.load()).collect()
+    }
+
+    /// `entry` with one command more. Fails with `Unsupported`, because nothing has started, for a peer that takes no work.
+    pub(crate) fn choose(&self, entry: PeerEntry) -> FabricResult<ChosenPeer> {
+        if self.is_closed(&entry.meta) {
+            let node = &entry.meta.node_name;
+            return Err(FabricError::Unsupported(format!("the owner of {node} has taken it back")));
+        }
         let command = self.inflight_offloads.begin(entry.meta.host_id);
-        ChosenPeer { entry, _command: command }
+        Ok(ChosenPeer { entry, _command: command })
     }
 
     /// The best peer for a command that needs the instruction set `arch`.
     pub(crate) async fn choose_best(&self, arch: &str) -> Option<ChosenPeer> {
         let peers = self.peers.lock().await;
-        let loads: Vec<HostLoad> = peers.values().map(|peer| peer.meta.load()).collect();
+        let loads = self.loads(&peers);
         let (best, command) = self.inflight_offloads.reserve(&loads, arch)?;
         let entry = peers.get(&best.host_id)?.clone();
         Some(ChosenPeer { entry, _command: command })
@@ -81,22 +92,20 @@ impl FabricDaemon {
         ClusterHeadroom::new(&self.local_meta().load(), &peers, &self.inflight_offloads)
     }
 
-    /// This host and its peers as one pool of workers.
+    /// This host and the peers that take work as one pool of workers.
     ///
     /// # Errors
     ///
     /// Two of them have the same name.
     pub(crate) async fn worker_pool(&self) -> FabricResult<WorkerPool> {
-        let peers = self.peer_entries().await;
-        let metas = std::iter::once(self.local_meta()).chain(peers.into_iter().map(|peer| peer.meta));
+        let peers = self.peer_entries().await.into_iter().map(|peer| peer.meta).filter(|meta| !self.is_closed(meta));
+        let metas = std::iter::once(self.local_meta()).chain(peers);
         WorkerPool::new(metas.map(|meta| meta.pool_node()).collect())
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use fabric_schema::identity::HostId;
-
     use super::*;
     use crate::daemon::tests::enrolled_pair;
 

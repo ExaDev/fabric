@@ -308,7 +308,7 @@ impl FabricDaemon {
             let peer = if self.is_this_node(&name).await {
                 None
             } else {
-                Some(self.choose(self.resolve_target_peer(&name).await?))
+                Some(self.choose(self.resolve_target_peer(&name).await?)?)
             };
             request.workspace_manifest = self.packed_workspace(workspace_of).await?;
             return self.run_on(peer.as_ref(), &request).await.map(Some);

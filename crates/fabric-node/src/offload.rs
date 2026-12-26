@@ -33,6 +33,11 @@ pub(crate) fn warm_vm_name(key: &str) -> String {
     format!("{WARM_VM_PREFIX}{key}")
 }
 
+/// Whether `name` is one that [`warm_vm_name`] makes.
+pub(crate) fn is_warm_vm(name: &str) -> bool {
+    name.starts_with(WARM_VM_PREFIX)
+}
+
 /// Directory of a command that names none.
 pub(crate) const WORKSPACE: &str = "/workspace";
 
@@ -213,7 +218,7 @@ impl FabricDaemon {
     async fn offload_source_name(&self, vm_id_hex: &str) -> Option<String> {
         let vms = self.vms.lock().await;
         let name = vms.get(vm_id_hex)?.info.vm_name.clone()?;
-        (!name.starts_with(WARM_VM_PREFIX)).then_some(name)
+        (!is_warm_vm(&name)).then_some(name)
     }
 
     /// Send `peer` a command to run. Fails with `Unsupported` if the peer cannot apply its process state and has not started it.
@@ -269,7 +274,7 @@ impl FabricDaemon {
         }
         let peer = self.peers.lock().await.get(&node).cloned();
         let peer = peer.ok_or_else(|| FabricError::Unsupported("the peer has left the fabric".into()))?;
-        self.run_on(Some(&self.choose(peer)), request).await
+        self.run_on(Some(&self.choose(peer)?), request).await
     }
 
     async fn send_to(
@@ -440,7 +445,7 @@ impl FabricDaemon {
             Some(name) if self.is_this_node(&name).await => return self.run_on(None, &request).await,
             Some(name) => {
                 let peer = self.resolve_target_peer(&name).await.map_err(not_started)?;
-                Some(self.choose(peer))
+                Some(self.choose(peer)?)
             }
             None => None,
         };
@@ -1161,7 +1166,7 @@ pub(crate) mod tests {
             "a host without the root filesystem",
         );
         let peer = a.peers.lock().await.values().next().unwrap().clone();
-        let refused = a.run_on(Some(&a.choose(peer)), &request).await;
+        let refused = a.run_on(Some(&a.choose(peer).unwrap()), &request).await;
         assert!(
             matches!(&refused, Err(e) if e.to_string().contains("no warm microVM for 'app'")),
             "{refused:?}"

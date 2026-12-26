@@ -41,6 +41,7 @@ use crate::failover::ClusterVmLease;
 use crate::vm_slots::{SlotContent, SlotKind};
 use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
+use crate::host_scheduler::GuestRoom;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
@@ -262,6 +263,7 @@ pub(crate) struct WitnessVoteResp {
 
 pub(crate) struct LiveMigStaging {
     pub dst_vm_id: [u8; 16],
+    pub(crate) room: GuestRoom,
     pub dst_vm_id_hex: String,
     pub vm_name: String,
     pub vcpus: u32,
@@ -315,6 +317,12 @@ pub(crate) struct ShadowSessionState {
 }
 
 impl ShadowSessionState {
+    /// End the tasks that serve this session.
+    pub(crate) fn end(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.stop_notify.stop();
+    }
+
     pub fn to_status(&self) -> ShadowLiveStatus {
         ShadowLiveStatus {
             vm_name: self.vm_name.clone(),
@@ -786,6 +794,9 @@ impl FabricDaemon {
                 let _ = self.slots.release(old_mig.dst_vm_id).await;
             }
         }
+        let room = self
+            .admit_guest(Some(&req.vm_name), req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024))
+            .await?;
         let vm_id = self
             .slots
             .claim(
@@ -866,6 +877,7 @@ impl FabricDaemon {
             req.mig_id.clone(),
             LiveMigStaging {
                 dst_vm_id: vm_id,
+                room,
                 dst_vm_id_hex: dst_vm_id_hex.clone(),
                 vm_name: req.vm_name.clone(),
                 vcpus: req.vcpus.max(1),
@@ -1008,6 +1020,7 @@ impl FabricDaemon {
             st.dst_vm_id_hex.clone(),
             TrackedDaemonVm {
                 vm_id: st.dst_vm_id,
+                room: st.room,
                 info: info.clone(),
                 live_ch: true,
                 live_core_vmm_sock: None,
@@ -1868,6 +1881,7 @@ impl FabricDaemon {
             .unwrap_or_else(|| src_vm_id_hex.clone());
         // An existing shadow stays armed when there is no link for its successor.
         let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
+        self.check_target(&shadow_peer.meta, src_info.vcpus, src_info.memory_bytes)?;
         let links = self.shadow_links(&shadow_peer).await?;
         if self.is_vm_migrating(&canonical_name) {
             return Err(FabricError::InvalidState(format!(

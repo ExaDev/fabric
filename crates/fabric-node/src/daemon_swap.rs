@@ -636,7 +636,8 @@ mod tests {
         assert!(source.precopy_swap(&mut handover).await.is_err());
         let mut handover = SwapHandover::new(&peer, "aa");
         handover.staged("mig-1", &target);
-        let staged = staged_vm(dir.path(), &target, false, BootTime::now().as_millis());
+        let room = receiver.admit_guest(None, 1, 64 << 20).await.unwrap();
+        let staged = staged_vm(dir.path(), &target, false, BootTime::now().as_millis(), room);
         receiver.core_vmm_mig_staging.lock().await.insert("mig-1".into(), staged);
         source.precopy_swap(&mut handover).await.unwrap();
 

@@ -22,6 +22,7 @@ pub mod failover;
 mod gpu_rpc;
 mod gpu_session;
 mod host_sandbox;
+pub mod host_scheduler;
 pub mod hw_identity;
 #[cfg(unix)]
 mod ingress;
