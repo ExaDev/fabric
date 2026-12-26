@@ -14,6 +14,7 @@ pub mod daemon_m18;
 pub mod daemon_m19;
 pub mod daemon_m20;
 pub mod daemon_m21;
+pub mod daemon_swap;
 pub mod durable_disk;
 pub mod failover;
 pub mod hw_identity;
@@ -30,6 +31,7 @@ pub mod service_units;
 pub mod shadow_live;
 pub mod sizing;
 pub mod ssh_proxy;
+pub mod swap_tier;
 pub mod workspace;
 mod workspace_sync;
 

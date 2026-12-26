@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Milestone M17 conformance gate:
 //! - Warm peer slots & PSI/headroom collapse + offload peer scoring
-//! - Distributed 64 KiB remote-RAM overflow swap extent store (write/read/discard across peers)
+//! - Swap of a guest over its fleet stream (write, read, discard)
 //! - Async 2-stage `PipeExec` / `PipeCutThrough` peer-to-peer execution
 //! - Guest `remexec_ctl` PSI + depth-1 concurrency policy
 //! - `fabric-linux-ffi` NBD wire/swap-header codec & `fabric-remexec-preload` basename policy
@@ -17,9 +17,8 @@ use fabric_linux_ffi::nbd::{
     NBD_CMD_READ, NBD_REQUEST_MAGIC, build_swap_v1_header, encode_nbd_reply, parse_nbd_request,
 };
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
-use fabric_node::daemon_m17::{
-    score_offload_peer, select_swap_extent_owner, should_collapse_warm_pool,
-};
+use fabric_node::daemon_m17::{score_offload_peer, should_collapse_warm_pool};
+use fabric_node::swap_tier::rank_swap_holders;
 use fabric_remexec_preload::should_skip_basename;
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN};
 use fabric_schema::identity::HostId;
@@ -85,7 +84,7 @@ async fn gate_m17_remote_swap_extents_and_pipe_cut_through() {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
-            let _ = da.serve_guest_fleet_unix_stream(None, stream).await;
+            let _ = da.serve_guest_fleet_unix_stream(Some("aa"), stream).await;
         }
     });
 
@@ -182,12 +181,12 @@ fn gate_m17_warm_pool_psi_remexec_nbd_and_ebpf_policies() {
     assert!(score_offload_peer(1, 500, 0, 100) < score_offload_peer(0, 0, 0, 9999));
     assert!(score_offload_peer(1, 100, 0, 100) < score_offload_peer(1, 900, 0, 9999));
 
-    // 3. Deterministic extent ring placement.
+    // 3. Holders of an extent do not depend on the order in which the peers are known, and differ between extents.
     let ring = [HostId([1; 32]), HostId([2; 32]), HostId([3; 32])];
-    assert_eq!(
-        select_swap_extent_owner(7, &ring),
-        select_swap_extent_owner(7, &ring)
-    );
+    let reversed = [ring[2], ring[1], ring[0]];
+    let holders = |extent| rank_swap_holders([1; 16], extent, &ring);
+    assert_eq!(holders(7), rank_swap_holders([1; 16], 7, &reversed));
+    assert!((8..64).any(|extent| holders(extent) != holders(7)));
 
     // 4. Depth-1 remexec PSI + concurrency policy + preload skip filter.
     assert_eq!(
