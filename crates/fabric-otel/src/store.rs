@@ -2,6 +2,8 @@
 //!
 //! Every process that opens the same directory sees the same rings: an exclusive lock on `ring.lock` covers each operation, which first replays what other processes appended. An append adds to the end of the signal's file. When the file holds twice what the ring keeps, it is replaced by one with only the kept records, so the bytes written stay proportional to the bytes recorded and the file stays bounded.
 //!
+//! What a collector has got is a position in the ring of each signal, so an export removes nothing from a ring. The positions are in `export.cbor`, under the same lock.
+//!
 //! A ring file is a header of [`HEADER_BYTES`] and then frames. A frame is the length of its body as a big-endian `u32`, and the body as CBOR.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -9,18 +11,23 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
 use fabric_schema::otel::OtelSignalKind;
 use fabric_traits::{ExplainQuerySource, FabricError, FabricResult, OtelRingRecord};
 use minicbor::{Decode, Encode};
+use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
 
-use crate::decode::{OtlpRequest, SenderStamp};
+use crate::decode::{OtlpRequest, SUM, SenderStamp, hex};
 use crate::TelemetryEntry;
 
 /// `generation`, and `total_appended` and `dropped_count` as they were before the first frame, each a big-endian `u64`.
 const HEADER_BYTES: usize = 24;
+
+/// How far the export of each signal is.
+const EXPORT_FILE: &str = "export.cbor";
 
 const SIGNALS: [OtelSignalKind; 4] = [
     OtelSignalKind::Traces,
@@ -54,6 +61,47 @@ struct Frame {
     is_error: bool,
     #[cbor(n(4), with = "minicbor::bytes")]
     payload_cbor: Vec<u8>,
+    /// Position among all records ever appended to the ring. It stays when a replaced file has no longer all the records before it. A frame without one is at the position that the header and the frames before it give.
+    #[n(5)]
+    number: Option<u64>,
+}
+
+/// What an export has done with the ring of each signal, in the order of [`SIGNALS`].
+#[derive(Debug, Default, Encode, Decode)]
+#[cbor(map)]
+struct Exported {
+    /// Number of the first record that is still to be exported.
+    #[n(0)]
+    next: [u64; 4],
+    /// Records before that which the collector has not got.
+    #[n(1)]
+    missed: [u64; 4],
+}
+
+/// Records of one signal that a collector has not got yet. The ring takes them as exported after [`OtelRingStore::mark_exported`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportBatch {
+    pub signal: OtelSignalKind,
+    /// The records, oldest first. Empty if the ring has only something else than entries here.
+    pub entries: Vec<TelemetryEntry>,
+    /// Records before the end of the batch that the ring has dropped, or that hold something else than an entry.
+    pub missed: u64,
+    /// Number of the first record after the batch.
+    next: u64,
+}
+
+/// How far the export of one signal is.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ExportProgress {
+    #[n(0)]
+    pub signal: OtelSignalKind,
+    /// Records in the ring that the collector has not got yet.
+    #[n(1)]
+    pub waiting: u64,
+    /// Records that the collector will never get, because the ring dropped them first or the collector refused them.
+    #[n(2)]
+    pub missed: u64,
 }
 
 /// The kept records of one signal, and how far its file has been replayed.
@@ -103,7 +151,7 @@ impl Ring {
             &mut self.ok
         };
         place.push_back(Kept {
-            number: self.total_appended,
+            number: frame.number.unwrap_or(self.total_appended),
             bytes,
             frame,
         });
@@ -112,9 +160,15 @@ impl Ring {
 
     /// The kept records in the order they were appended.
     fn records(&self) -> Vec<&Frame> {
-        let mut kept: Vec<_> = self.ok.iter().chain(&self.errors).collect();
+        self.kept_from(0).into_iter().map(|kept| &kept.frame).collect()
+    }
+
+    /// The kept records whose number is `first` or higher, in the order they were appended.
+    fn kept_from(&self, first: u64) -> Vec<&Kept> {
+        let kept = self.ok.iter().chain(&self.errors);
+        let mut kept: Vec<_> = kept.filter(|kept| kept.number >= first).collect();
         kept.sort_by_key(|kept| kept.number);
-        kept.into_iter().map(|kept| &kept.frame).collect()
+        kept
     }
 }
 
@@ -204,18 +258,21 @@ impl Inner {
     }
 
     fn append(&self, records: Vec<(OtelSignalKind, Frame)>) -> FabricResult<()> {
-        let mut batches: [Vec<(Frame, Vec<u8>)>; 4] = Default::default();
-        for (signal, frame) in records {
-            let encoded = encode_frame(&frame)?;
-            if encoded.len() > OtelRingStore::RING_BYTES {
-                return Err(FabricError::InvalidState(format!(
-                    "telemetry record of {} bytes is larger than the ring",
-                    encoded.len()
-                )));
-            }
-            batches[signal_index(signal)].push((frame, encoded));
-        }
         self.with_rings(|rings| {
+            let mut batches: [Vec<(Frame, Vec<u8>)>; 4] = Default::default();
+            for (signal, mut frame) in records {
+                let index = signal_index(signal);
+                let batch = &mut batches[index];
+                frame.number = Some(rings[index].total_appended + batch.len() as u64);
+                let encoded = encode_frame(&frame)?;
+                if encoded.len() > OtelRingStore::RING_BYTES {
+                    return Err(FabricError::InvalidState(format!(
+                        "telemetry record of {} bytes is larger than the ring",
+                        encoded.len()
+                    )));
+                }
+                batch.push((frame, encoded));
+            }
             for ((signal, ring), batch) in SIGNALS.into_iter().zip(rings).zip(batches) {
                 if !batch.is_empty() {
                     self.append_signal(signal, ring, batch)?;
@@ -223,6 +280,23 @@ impl Inner {
             }
             Ok(())
         })
+    }
+
+    /// Call with the lock held.
+    fn exported(&self) -> FabricResult<Exported> {
+        match fs::read(self.otel_dir.join(EXPORT_FILE)) {
+            Ok(bytes) => minicbor::decode(&bytes)
+                .map_err(|e| FabricError::Transport(format!("decode the export position: {e}"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Exported::default()),
+            Err(e) => Err(storage("read the export position")(e)),
+        }
+    }
+
+    /// Call with the lock held.
+    fn set_exported(&self, exported: &Exported) -> FabricResult<()> {
+        let bytes = minicbor::to_vec(exported)
+            .map_err(|e| FabricError::Transport(format!("encode the export position: {e}")))?;
+        replace_file(&self.otel_dir.join(EXPORT_FILE), &bytes, "write the export position")
     }
 
     fn append_signal(
@@ -284,18 +358,21 @@ fn replace(path: &Path, ring: &mut Ring) -> FabricResult<()> {
         bytes.extend(encode_frame(frame)?);
     }
     let frames = kept.len();
-    // The lock makes this the only writer, so one name is enough and a leftover of a stopped process is overwritten.
-    let new = path.with_extension("new");
-    let mut file = File::create(&new).map_err(storage("create otel ring"))?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(storage("write otel ring"))?;
-    drop(file);
-    fs::rename(&new, path).map_err(storage("replace otel ring"))?;
+    replace_file(path, &bytes, "replace otel ring")?;
     ring.generation = generation;
     ring.frames = frames;
     ring.replayed = bytes.len() as u64;
     Ok(())
+}
+
+/// Replace the file at `path` with one that holds `bytes`, or leave it as it is. Call with the lock held.
+fn replace_file(path: &Path, bytes: &[u8], what: &'static str) -> FabricResult<()> {
+    // The lock makes this the only writer, so one name is enough and a leftover of a stopped process is overwritten.
+    let new = path.with_extension("new");
+    let mut file = File::create(&new).map_err(storage(what))?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(storage(what))?;
+    drop(file);
+    fs::rename(&new, path).map_err(storage(what))
 }
 
 fn decode_header(header: &[u8; HEADER_BYTES]) -> [u64; 3] {
@@ -367,7 +444,83 @@ impl OtelRingStore {
         self.inner.append(frames(entries)?)
     }
 
-    /// Record a structured Fabric trace/metric/log/profile entry with error-preserving retention.
+    /// The oldest records of `signal` that are still to be exported, at most `max_records` of them and `max_bytes` as they are in the ring, but at least one. `None` if there are none.
+    pub async fn next_export(
+        &self,
+        signal: OtelSignalKind,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> FabricResult<Option<ExportBatch>> {
+        self.blocking(move |inner| {
+            inner.with_rings(|rings| {
+                let index = signal_index(signal);
+                let first = inner.exported()?.next[index];
+                let mut bytes = 0;
+                let batch: Vec<_> = rings[index]
+                    .kept_from(first)
+                    .into_iter()
+                    .take(max_records)
+                    .enumerate()
+                    .take_while(|(taken, kept)| {
+                        bytes += kept.bytes;
+                        *taken == 0 || bytes <= max_bytes
+                    })
+                    .map(|(_, kept)| kept)
+                    .collect();
+                let Some(last) = batch.last() else { return Ok(None) };
+                let next = last.number + 1;
+                let entries: Vec<TelemetryEntry> = batch
+                    .iter()
+                    .filter_map(|kept| minicbor::decode(&kept.frame.payload_cbor).ok())
+                    .collect();
+                let missed = next - first - entries.len() as u64;
+                Ok(Some(ExportBatch { signal, entries, missed, next }))
+            })
+        })
+        .await
+    }
+
+    /// Go on after `batch` with the next export. `refused` of its records were not taken by the collector and never will be.
+    pub async fn mark_exported(&self, batch: &ExportBatch, refused: u64) -> FabricResult<()> {
+        let (index, next) = (signal_index(batch.signal), batch.next);
+        let missed = batch.missed + refused;
+        self.blocking(move |inner| {
+            inner.with_rings(|_| {
+                let mut exported = inner.exported()?;
+                exported.next[index] = next;
+                exported.missed[index] += missed;
+                inner.set_exported(&exported)
+            })
+        })
+        .await
+    }
+
+    /// Export everything that the rings hold again, for a collector that has none of it.
+    pub async fn restart_export(&self) -> FabricResult<()> {
+        self.blocking(|inner| inner.with_rings(|_| inner.set_exported(&Exported::default()))).await
+    }
+
+    /// How far the export of each signal is.
+    pub async fn export_progress(&self) -> FabricResult<Vec<ExportProgress>> {
+        self.blocking(|inner| {
+            inner.with_rings(|rings| {
+                let exported = inner.exported()?;
+                Ok(SIGNALS
+                    .into_iter()
+                    .zip(rings.iter())
+                    .enumerate()
+                    .map(|(index, (signal, ring))| ExportProgress {
+                        signal,
+                        waiting: ring.kept_from(exported.next[index]).len() as u64,
+                        missed: exported.missed[index],
+                    })
+                    .collect())
+            })
+        })
+        .await
+    }
+
+    /// Record a structured Fabric trace/metric/log/profile entry with error-preserving retention. It gets the time, and the span id and the value that a collector needs, unless `attributes` have them.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_structured(
         &self,
@@ -377,8 +530,9 @@ impl OtelRingStore {
         component: &str,
         event: &str,
         is_error: bool,
-        attributes: BTreeMap<String, String>,
+        mut attributes: BTreeMap<String, String>,
     ) -> FabricResult<()> {
+        complete(signal, &mut attributes)?;
         self.append_entries(vec![TelemetryEntry {
             signal,
             timestamp_boot: BootTime::now(),
@@ -431,6 +585,39 @@ impl OtelRingStore {
     }
 }
 
+/// Add to `attributes` what the OTLP form of a record of `signal` cannot do without. Done once here, so that a record that is sent twice is the same both times.
+fn complete(signal: OtelSignalKind, attributes: &mut BTreeMap<String, String>) -> FabricResult<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| FabricError::InvalidState(format!("the clock is before 1970: {e}")))?
+        .as_nanos()
+        .to_string();
+    let mut add = |name: &str, value: &str| {
+        attributes.entry(name.to_owned()).or_insert_with(|| value.to_owned());
+    };
+    match signal {
+        OtelSignalKind::Traces => {
+            let mut id = [0; 8];
+            getrandom::fill(&mut id)
+                .map_err(|e| FabricError::Transport(format!("no randomness for a span id: {e}")))?;
+            add("otel.span_id", &hex(&id));
+            add("otel.start_time_unix_nano", &now);
+            add("otel.end_time_unix_nano", &now);
+        }
+        // One more of the event.
+        OtelSignalKind::Metrics => {
+            add("otel.metric.kind", SUM);
+            add("otel.metric.temporality", AggregationTemporality::Delta.as_str_name());
+            add("otel.metric.is_monotonic", "true");
+            add("otel.metric.value", "1");
+            add("otel.start_time_unix_nano", &now);
+            add("otel.time_unix_nano", &now);
+        }
+        OtelSignalKind::Logs | OtelSignalKind::Profiles => add("otel.time_unix_nano", &now),
+    }
+    Ok(())
+}
+
 fn frames(entries: Vec<TelemetryEntry>) -> FabricResult<Vec<(OtelSignalKind, Frame)>> {
     entries
         .into_iter()
@@ -442,6 +629,7 @@ fn frames(entries: Vec<TelemetryEntry>) -> FabricResult<Vec<(OtelSignalKind, Fra
                 trace_id: entry.trace_id,
                 is_error: entry.is_error,
                 payload_cbor,
+                number: None,
             };
             Ok((entry.signal, frame))
         })
@@ -479,15 +667,20 @@ impl ExplainQuerySource for OtelRingStore {
             trace_id: record.trace_id,
             is_error,
             payload_cbor: record.payload_cbor,
+            number: None,
         };
         self.blocking(move |inner| inner.append(vec![(record.signal, frame)]))
             .await
     }
 
+    /// How many records an export of at most `max_records` has to send. [`OtelRingStore::next_export`] gives them.
     async fn export_batch_qos_p4(&self, max_records: usize) -> FabricResult<usize> {
         self.blocking(move |inner| {
-            inner
-                .with_rings(|rings| Ok(rings.iter().map(Ring::len).sum::<usize>().min(max_records)))
+            inner.with_rings(|rings| {
+                let next = inner.exported()?.next;
+                let waiting = rings.iter().zip(next).map(|(ring, next)| ring.kept_from(next).len());
+                Ok(waiting.sum::<usize>().min(max_records))
+            })
         })
         .await
     }

@@ -30,6 +30,8 @@ prost = "0.14.6"
 axum = { version = "0.8", default-features = false, features = ["json", "http1", "http2", "tokio"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["server-auto", "http1", "http2", "service", "tokio"] }
 flate2 = "1"
+getrandom.workspace = true
+ruzstd = "0.9.1"
 
 [dev-dependencies]
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client", "gzip-tonic", "gzip-http"] }

@@ -3,6 +3,7 @@
 
 pub mod attested;
 pub mod decode;
+pub mod encode;
 pub mod receiver;
 pub mod sdk;
 pub mod store;
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use attested::{AttestedOtlpExporter, AttestedOtlpMtlsClient, AttestedOtlpMtlsServer, OtlpIdentity};
-pub use store::OtelRingStore;
+pub use store::{ExportBatch, ExportProgress, OtelRingStore};
 
 /// Structured 4-signal telemetry envelope stored inside circular ring buffers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
