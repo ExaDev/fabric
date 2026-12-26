@@ -17,7 +17,7 @@ use std::time::Duration;
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
 use fabric_guest_init::devtrap::DEVTRAP_SOCK_PATH;
 use fabric_guest_init::seams::FABRIC_STUB_EXEC_PATH;
-use fabric_linux_ffi::seccomp::run_devtrap_supervisor;
+use fabric_linux_ffi::seccomp::{TrapAnswer, run_devtrap_supervisor};
 use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit, SignalState};
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, GuestExecId, ShellFrame};
 use rustix::thread::{
@@ -899,7 +899,7 @@ fn a_command_with_a_file_supervisor_has_its_state_and_signals() {
     std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_fabric-guest-init"), helper).unwrap();
     let supervisor = UnixListener::bind(DEVTRAP_SOCK_PATH).unwrap();
-    std::thread::spawn(move || run_devtrap_supervisor(supervisor, |_, _| {}));
+    std::thread::spawn(move || run_devtrap_supervisor(supervisor, |_| TrapAnswer::Continue));
 
     let process = ProcessAttributes {
         uid: 1000,

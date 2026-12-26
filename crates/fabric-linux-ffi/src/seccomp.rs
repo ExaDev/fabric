@@ -1,10 +1,19 @@
-//! Pure-Rust Linux `seccomp_unotify` `openat`/`openat2` trap filter and supervisor helpers.
+//! Pure-Rust Linux `seccomp_unotify` trap filter and supervisor for the device nodes of a guest.
+//!
+//! The filter traps `openat`, `openat2` and `io_uring_setup`. An open that goes through an `io_uring` never reaches the filter, so a process that sets one up is pinned to `node-bound` devices: its later opens of a device node are reported as such, and the supervisor can refuse to give it a remoteable stand-in.
 
 use std::io;
 
 pub const SYS_OPENAT_AARCH64: u32 = 56;
 pub const SYS_OPENAT_X86_64: u32 = 257;
 pub const SYS_OPENAT2: u32 = 437;
+/// The same number on every architecture that has the call.
+pub const SYS_IO_URING_SETUP: u32 = 425;
+
+/// System calls that the filter traps on `aarch64`.
+pub const TRAPPED_AARCH64: [u32; 3] = [SYS_OPENAT_AARCH64, SYS_OPENAT2, SYS_IO_URING_SETUP];
+/// System calls that the filter traps on `x86_64`.
+pub const TRAPPED_X86_64: [u32; 3] = [SYS_OPENAT_X86_64, SYS_OPENAT2, SYS_IO_URING_SETUP];
 
 pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
@@ -27,32 +36,52 @@ pub fn is_trapped_device_path(path: &str) -> bool {
     path.starts_with("/dev/nvidia") || path.starts_with("/dev/fabric-metal")
 }
 
-/// Build a classic BPF seccomp filter returning `SECCOMP_RET_USER_NOTIF` on `openat`/`openat2`
-/// for `audit_arch` and `SECCOMP_RET_ALLOW` for all other syscalls.
-pub fn build_openat_notify_bpf(audit_arch: u32, nr_openat: u32, nr_openat2: u32) -> Vec<SockFilter> {
+/// What a trapped process asked the kernel for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevtrapEvent<'a> {
+    /// The thread `tid` opens the device node `path`.
+    DeviceOpen {
+        tid: u32,
+        path: &'a str,
+        /// The process has set up an `io_uring`, so it may only have `node-bound` devices.
+        node_bound: bool,
+    },
+    /// The process `pid` sets up an `io_uring`, which pins it to `node-bound` devices.
+    IoUringSetup { pid: u32 },
+}
+
+/// What happens to a trapped system call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrapAnswer {
+    /// The kernel carries it out.
+    Continue,
+    /// It fails with this positive `errno` value.
+    Refuse(i32),
+}
+
+/// Build a classic BPF seccomp filter that returns `SECCOMP_RET_USER_NOTIF` for the system calls `trapped` of `audit_arch`, whatever their arguments, and `SECCOMP_RET_ALLOW` for all others.
+pub fn build_devtrap_bpf(audit_arch: u32, trapped: &[u32; 3]) -> [SockFilter; 8] {
     // struct seccomp_data { int nr (0); __u32 arch (4); ... }
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
     const BPF_RET_K: u16 = 0x06;
-    vec![
-        // 0: load arch (offset 4)
-        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 },
-        // 1: if arch != audit_arch -> jump to ALLOW (idx 6)
-        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 4, k: audit_arch },
-        // 2: load syscall nr (offset 0)
-        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
-        // 3: if nr == openat -> jump to USER_NOTIF (idx 5)
-        SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: nr_openat },
-        // 4: if nr == openat2 -> USER_NOTIF (idx 5), else ALLOW (idx 6)
-        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: nr_openat2 },
-        // 5: return SECCOMP_RET_USER_NOTIF
-        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_USER_NOTIF },
-        // 6: return SECCOMP_RET_ALLOW
-        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+    let load = |offset| SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: offset };
+    let jump_if = |k, jt, jf| SockFilter { code: BPF_JMP_JEQ_K, jt, jf, k };
+    let answer = |k| SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k };
+    // Jumps count from the next instruction.
+    [
+        load(4),
+        jump_if(audit_arch, 0, 5),
+        load(0),
+        jump_if(trapped[0], 2, 0),
+        jump_if(trapped[1], 1, 0),
+        jump_if(trapped[2], 0, 1),
+        answer(SECCOMP_RET_USER_NOTIF),
+        answer(SECCOMP_RET_ALLOW),
     ]
 }
 
-/// Supported syscall metadata for `openat`/`openat2` trapping.
+/// Whether this system can trap system calls.
 pub const fn trap_syscalls_supported() -> bool {
     cfg!(target_os = "linux")
 }
@@ -60,11 +89,14 @@ pub const fn trap_syscalls_supported() -> bool {
 #[cfg(target_os = "linux")]
 mod linux_seccomp {
     use super::*;
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
+    use std::fs::{self, File};
+    use std::io::Read;
+    use std::os::unix::fs::FileExt;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     const SYS_SECCOMP: libc::c_long = libc::SYS_seccomp;
     const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
@@ -72,6 +104,8 @@ mod linux_seccomp {
     const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
     const SECCOMP_IOCTL_NOTIF_RECV: libc::Ioctl = 0xc050_2100u32 as libc::Ioctl;
     const SECCOMP_IOCTL_NOTIF_SEND: libc::Ioctl = 0xc018_2101u32 as libc::Ioctl;
+    /// `_IOW('!', 2, __u64)`.
+    const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::Ioctl = 0x4008_2102u32 as libc::Ioctl;
 
     #[repr(C)]
     struct SockFprog {
@@ -106,19 +140,14 @@ mod linux_seccomp {
         flags: u32,
     }
 
-    fn current_arch_filter() -> Vec<SockFilter> {
-        #[cfg(target_arch = "aarch64")]
-        {
-            build_openat_notify_bpf(AUDIT_ARCH_AARCH64, SYS_OPENAT_AARCH64, SYS_OPENAT2)
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            build_openat_notify_bpf(AUDIT_ARCH_X86_64, SYS_OPENAT_X86_64, SYS_OPENAT2)
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            Vec::new()
-        }
+    #[cfg(target_arch = "aarch64")]
+    fn current_arch_filter() -> [SockFilter; 8] {
+        build_devtrap_bpf(AUDIT_ARCH_AARCH64, &TRAPPED_AARCH64)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn current_arch_filter() -> [SockFilter; 8] {
+        build_devtrap_bpf(AUDIT_ARCH_X86_64, &TRAPPED_X86_64)
     }
 
     fn send_fd(sock: &UnixStream, fd: RawFd) -> io::Result<()> {
@@ -180,23 +209,116 @@ mod linux_seccomp {
         }
     }
 
-    fn read_tracee_cstring(pid: u32, addr: u64) -> Option<String> {
-        if pid == 0 || addr == 0 {
+    /// Whether the thread behind the notification `id` still waits for its answer. While it does, its thread id cannot belong to another one.
+    fn id_valid(notify: RawFd, id: u64) -> bool {
+        // SAFETY: `notify` is a live `seccomp_unotify` descriptor, and the kernel only reads the `u64`.
+        unsafe { libc::ioctl(notify, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0 }
+    }
+
+    /// What `read` gets from the `/proc` file that `open` opens for a trapped thread.
+    ///
+    /// The thread can end at any time and its id can go to another one. `valid` is asked after the open, because only then the open file is known to be that of the trapped thread, and again after the read, because what was read after the thread ended means nothing.
+    fn read_while_valid<T>(
+        valid: impl Fn() -> bool,
+        open: impl FnOnce() -> Option<File>,
+        read: impl FnOnce(&File) -> Option<T>,
+    ) -> Option<T> {
+        let file = open()?;
+        if !valid() {
             return None;
         }
-        let mut mem = File::open(format!("/proc/{pid}/mem")).ok()?;
-        mem.seek(SeekFrom::Start(addr)).ok()?;
-        let mut buf = [0u8; 256];
-        let n = mem.read(&mut buf).ok()?;
-        let end = buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
-        std::str::from_utf8(&buf[..end]).ok().map(ToOwned::to_owned)
+        let value = read(&file)?;
+        valid().then_some(value)
+    }
+
+    fn tracee_path(valid: impl Fn() -> bool, tid: u32, addr: u64) -> Option<String> {
+        read_while_valid(
+            valid,
+            || File::open(format!("/proc/{tid}/mem")).ok(),
+            |memory| {
+                let mut buf = [0u8; 256];
+                let n = memory.read_at(&mut buf, addr).ok()?;
+                let end = buf[..n].iter().position(|&b| b == 0)?;
+                std::str::from_utf8(&buf[..end]).ok().map(ToOwned::to_owned)
+            },
+        )
+    }
+
+    /// A process id with its start time, which together name one process for as long as the system runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Process {
+        pid: u32,
+        started: u64,
+    }
+
+    fn start_time(pid: u32) -> Option<u64> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The second field is the name in parentheses, which can have spaces and parentheses in it. The start time is field 22.
+        let (_, after_name) = stat.rsplit_once(')')?;
+        after_name.split_whitespace().nth(22 - 3)?.parse().ok()
+    }
+
+    /// The process that the trapped thread `tid` belongs to.
+    fn tracee_process(valid: impl Fn() -> bool, tid: u32) -> Option<Process> {
+        read_while_valid(
+            valid,
+            || File::open(format!("/proc/{tid}/status")).ok(),
+            |mut status| {
+                let mut text = String::new();
+                status.read_to_string(&mut text).ok()?;
+                let pid = text.lines().find_map(|line| line.strip_prefix("Tgid:"))?.trim().parse().ok()?;
+                Some(Process { pid, started: start_time(pid)? })
+            },
+        )
+    }
+
+    /// Processes that have set up an `io_uring`: the start time of each by its id.
+    #[derive(Debug, Default)]
+    struct NodeBoundPins(BTreeMap<u32, u64>);
+
+    impl NodeBoundPins {
+        fn pin(&mut self, process: Process) {
+            self.0.retain(|&pid, &mut started| start_time(pid) == Some(started));
+            self.0.insert(process.pid, process.started);
+        }
+
+        fn is_pinned(&self, process: Process) -> bool {
+            self.0.get(&process.pid) == Some(&process.started)
+        }
+    }
+
+    /// Report the trapped call `req` to `on_event`, if it is one that matters and its thread still waits.
+    fn answer(
+        valid: impl Fn() -> bool,
+        req: &SeccompNotif,
+        pins: &Mutex<NodeBoundPins>,
+        on_event: &impl Fn(DevtrapEvent<'_>) -> TrapAnswer,
+    ) -> TrapAnswer {
+        let pins = || pins.lock().unwrap_or_else(PoisonError::into_inner);
+        // The arguments of `io_uring_setup` say nothing about the devices that the ring will open, so its number alone decides.
+        if u32::try_from(req.data.nr) == Ok(SYS_IO_URING_SETUP) {
+            // A ring of a process that cannot be pinned would open devices unseen. The answer is lost on a thread that has ended.
+            let Some(process) = tracee_process(valid, req.pid) else {
+                return TrapAnswer::Refuse(libc::EPERM);
+            };
+            pins().pin(process);
+            return on_event(DevtrapEvent::IoUringSetup { pid: process.pid });
+        }
+        let Some(path) = tracee_path(&valid, req.pid, req.data.args[1]) else {
+            return TrapAnswer::Continue;
+        };
+        if !is_trapped_device_path(&path) {
+            return TrapAnswer::Continue;
+        }
+        let Some(process) = tracee_process(valid, req.pid) else {
+            return TrapAnswer::Refuse(libc::ENODEV);
+        };
+        let node_bound = pins().is_pinned(process);
+        on_event(DevtrapEvent::DeviceOpen { tid: req.pid, path: &path, node_bound })
     }
 
     pub fn install_and_send(sock_path: &str) -> io::Result<()> {
         let prog = current_arch_filter();
-        if prog.is_empty() {
-            return Ok(());
-        }
         let stream = UnixStream::connect(sock_path)?;
         // SAFETY: Setting `PR_SET_NO_NEW_PRIVS` and installing a validated BPF filter via `SYS_seccomp`.
         let notify_fd = unsafe {
@@ -222,11 +344,11 @@ mod linux_seccomp {
         Ok(())
     }
 
-    pub fn supervise_listener<F>(listener: UnixListener, on_open: F)
+    pub fn supervise_listener<F>(listener: UnixListener, on_event: F)
     where
-        F: Fn(u32, &str) + Send + Sync + 'static,
+        F: Fn(DevtrapEvent<'_>) -> TrapAnswer + Send + Sync + 'static,
     {
-        let cb = std::sync::Arc::new(on_open);
+        let shared = Arc::new((on_event, Mutex::new(NodeBoundPins::default())));
         for conn in listener.incoming() {
             let Ok(stream) = conn else {
                 continue;
@@ -235,7 +357,7 @@ mod linux_seccomp {
                 continue;
             };
             drop(stream);
-            let cb_t = std::sync::Arc::clone(&cb);
+            let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
                 let raw = notify_fd.as_raw_fd();
                 loop {
@@ -272,28 +394,25 @@ mod linux_seccomp {
                         }
                         break;
                     }
-                    if let Some(path) = read_tracee_cstring(req.pid, req.data.args[1]) {
-                        if is_trapped_device_path(&path) {
-                            cb_t(req.pid, &path);
-                        }
-                    }
-                    let mut resp = SeccompNotifResp {
-                        id: req.id,
-                        val: 0,
-                        error: 0,
-                        flags: SECCOMP_USER_NOTIF_FLAG_CONTINUE,
+                    let (on_event, pins) = &*shared;
+                    let (error, flags) = match answer(|| id_valid(raw, req.id), &req, pins, on_event) {
+                        TrapAnswer::Continue => (0, SECCOMP_USER_NOTIF_FLAG_CONTINUE),
+                        TrapAnswer::Refuse(errno) => (-errno, 0),
                     };
-                    // SAFETY: Replying to the pending notification `req.id` with CONTINUE.
+                    let mut resp = SeccompNotifResp { id: req.id, val: 0, error, flags };
+                    // SAFETY: `raw` is a live `seccomp_unotify` descriptor and `resp` matches `struct seccomp_notif_resp`. The call only fails if the thread no longer waits.
                     let _ = unsafe { libc::ioctl(raw, SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
                 }
             });
         }
     }
+
+    #[cfg(test)]
+    mod live_tests;
 }
 
-/// Install an `openat`/`openat2` `seccomp_unotify` filter in the current process and send its
-/// listener descriptor over `sock_path` via `SCM_RIGHTS`.
-pub fn install_openat_notify_and_send_fd(sock_path: &str) -> io::Result<()> {
+/// Install the trap filter in the current thread, which hands it on to all it starts, and send its listener descriptor over `sock_path` via `SCM_RIGHTS`.
+pub fn install_devtrap_and_send_fd(sock_path: &str) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         linux_seccomp::install_and_send(sock_path)
@@ -308,20 +427,21 @@ pub fn install_openat_notify_and_send_fd(sock_path: &str) -> io::Result<()> {
     }
 }
 
-/// Receive `seccomp_unotify` descriptors on `listener` and invoke `on_open(pid, path)` for every
-/// `/dev/nvidia*` or `/dev/fabric-metal*` open before continuing the syscall.
+/// Receive `seccomp_unotify` descriptors on `listener`, and answer every trapped call as `on_event` says: opens of `/dev/nvidia*` and `/dev/fabric-metal*`, and `io_uring_setup`. Other opens continue without an event, and so does a call whose thread ended before it was read.
+///
+/// A process that sets up an `io_uring` stays pinned to `node-bound` devices for all listeners that this call receives.
 #[cfg(unix)]
-pub fn run_devtrap_supervisor<F>(listener: std::os::unix::net::UnixListener, on_open: F)
+pub fn run_devtrap_supervisor<F>(listener: std::os::unix::net::UnixListener, on_event: F)
 where
-    F: Fn(u32, &str) + Send + Sync + 'static,
+    F: Fn(DevtrapEvent<'_>) -> TrapAnswer + Send + Sync + 'static,
 {
     #[cfg(target_os = "linux")]
     {
-        linux_seccomp::supervise_listener(listener, on_open);
+        linux_seccomp::supervise_listener(listener, on_event);
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (listener, on_open);
+        let _ = (listener, on_event);
     }
 }
 
@@ -329,15 +449,44 @@ where
 mod tests {
     use super::*;
 
+    /// What the kernel does with `filter` for the system call `nr` of `arch`.
+    fn run(filter: &[SockFilter], arch: u32, nr: u32) -> u32 {
+        let (mut at, mut loaded) = (0, 0);
+        loop {
+            let SockFilter { code, jt, jf, k } = filter[at];
+            at += 1;
+            match (code, k) {
+                (0x20, 0) => loaded = nr,
+                (0x20, 4) => loaded = arch,
+                (0x15, _) => at += usize::from(if loaded == k { jt } else { jf }),
+                (0x06, _) => return k,
+                other => panic!("the filter reads more than the number and architecture: {other:?}"),
+            }
+        }
+    }
+
     #[test]
-    fn bpf_filter_and_device_matcher() {
-        let f = build_openat_notify_bpf(AUDIT_ARCH_AARCH64, SYS_OPENAT_AARCH64, SYS_OPENAT2);
-        assert_eq!(f.len(), 7);
-        assert_eq!(f[5].k, SECCOMP_RET_USER_NOTIF);
-        assert_eq!(f[6].k, SECCOMP_RET_ALLOW);
-        assert!(is_trapped_device_path("/dev/nvidia0"));
-        assert!(is_trapped_device_path("/dev/nvidiactl"));
-        assert!(is_trapped_device_path("/dev/fabric-metal0"));
+    fn the_filter_traps_its_system_calls_by_number_alone() {
+        for (arch, other_arch, trapped) in [
+            (AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, TRAPPED_AARCH64),
+            (AUDIT_ARCH_X86_64, AUDIT_ARCH_AARCH64, TRAPPED_X86_64),
+        ] {
+            assert!(trapped.contains(&SYS_IO_URING_SETUP));
+            let filter = build_devtrap_bpf(arch, &trapped);
+            for nr in 0..512 {
+                let expected =
+                    if trapped.contains(&nr) { SECCOMP_RET_USER_NOTIF } else { SECCOMP_RET_ALLOW };
+                assert_eq!(run(&filter, arch, nr), expected, "{nr} of {arch:#x}");
+                assert_eq!(run(&filter, other_arch, nr), SECCOMP_RET_ALLOW, "{nr} of {other_arch:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_accelerator_nodes_are_trapped() {
+        for path in ["/dev/nvidia0", "/dev/nvidiactl", "/dev/fabric-metal0"] {
+            assert!(is_trapped_device_path(path), "{path}");
+        }
         assert!(!is_trapped_device_path("/dev/null"));
     }
 }

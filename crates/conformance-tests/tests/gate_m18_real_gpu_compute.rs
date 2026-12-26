@@ -5,17 +5,16 @@
 //! - Real `libcuda.so.1` PTX vector-add execution on Linux CUDA hosts (when hardware is present)
 
 use fabric_linux_ffi::seccomp::{
-    AUDIT_ARCH_AARCH64, SECCOMP_RET_ALLOW, SECCOMP_RET_USER_NOTIF, SYS_OPENAT2,
-    SYS_OPENAT_AARCH64, build_openat_notify_bpf, is_trapped_device_path,
+    AUDIT_ARCH_AARCH64, SECCOMP_RET_ALLOW, SECCOMP_RET_USER_NOTIF, TRAPPED_AARCH64,
+    build_devtrap_bpf, is_trapped_device_path,
 };
 use fabric_schema::guest_rpc::{CudaKernelArg, CudaRpcOp, GuestFleetReq, GuestFleetResp};
 
 #[test]
 fn gate_m18_seccomp_filter_and_rpc_wire_roundtrip() {
-    let bpf = build_openat_notify_bpf(AUDIT_ARCH_AARCH64, SYS_OPENAT_AARCH64, SYS_OPENAT2);
-    assert_eq!(bpf.len(), 7);
-    assert_eq!(bpf[5].k, SECCOMP_RET_USER_NOTIF);
-    assert_eq!(bpf[6].k, SECCOMP_RET_ALLOW);
+    let bpf = build_devtrap_bpf(AUDIT_ARCH_AARCH64, &TRAPPED_AARCH64);
+    let answers = bpf.map(|instruction| instruction.k);
+    assert!(answers.ends_with(&[SECCOMP_RET_USER_NOTIF, SECCOMP_RET_ALLOW]));
     assert!(is_trapped_device_path("/dev/nvidia0"));
     assert!(is_trapped_device_path("/dev/fabric-metal0"));
     assert!(!is_trapped_device_path("/dev/urandom"));
