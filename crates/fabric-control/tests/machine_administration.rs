@@ -6,11 +6,11 @@ use ed25519_dalek::SigningKey;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_control::{BootQuotePayload, ControlQuorum};
 use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope};
-use fabric_schema::identity::{HostId, MachineOwnership, PrincipalId};
+use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::ownership::{
     statement_digest, MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
-    MachineRevocation, PrincipalAuthority, PrincipalKeyset,
+    MachinePools, MachineRevocation, PrincipalAuthority, PrincipalKeyset,
 };
 use fabric_traits::{AttestationVerifier, FabricError};
 
@@ -126,6 +126,28 @@ impl Fixture {
         self.quorum.transfer_machine(&mut self.registry, certificate, delegations, NOW_MS)
     }
 
+    fn groups(&self, revision: u64, pools: &[&str]) -> MachinePools {
+        MachinePools {
+            host_id: id(MACHINE),
+            follows: self.present(),
+            revision,
+            pools: pools.iter().map(|path| pool(path)).collect(),
+            signer_keyset_epoch: 1,
+        }
+    }
+
+    /// Set the machine groups with a statement that the device signs.
+    fn set_pools(&mut self, groups: &MachinePools, device: u8) -> Result<(), FabricError> {
+        let signed = groups.sign(&[&key(device)]).unwrap();
+        self.quorum.set_machine_pools(&mut self.registry, signed, &[], NOW_MS)
+    }
+
+    fn is_in(&self, path: &str) -> bool {
+        let path = pool(path);
+        let machines: Vec<_> = self.registry.machines_in(&path).collect();
+        machines == [&id(MACHINE)]
+    }
+
     fn revoke(&mut self, revocation: CoseSignEnvelope) -> Result<HostId, FabricError> {
         self.quorum.revoke_machine(&mut self.registry, revocation, &[], NOW_MS)
     }
@@ -137,6 +159,10 @@ impl Fixture {
         assert!(error.contains(reason), "refused with '{error}' instead of '{reason}'");
         assert_eq!(self.registry, before);
     }
+}
+
+fn pool(path: &str) -> PoolPath {
+    PoolPath(path.into())
 }
 
 fn by(device: u8, certificate: &MachineOwnershipCertificate) -> CoseSignEnvelope {
@@ -287,6 +313,67 @@ fn a_delegate_revokes_a_machine() {
     assert_eq!(f.registry.owners().count(), 0);
 }
 
+#[test]
+fn an_owner_enrols_a_machine_in_nested_groups() {
+    let mut f = Fixture::new();
+    let first = f.groups(1, &["pool/org/lab/gpu", "pool/batch"]);
+    f.set_pools(&first, ALICE).unwrap();
+    assert_eq!(f.registry.pools_of(&id(MACHINE)), [pool("pool/org/lab/gpu"), pool("pool/batch")]);
+    for path in ["pool/org", "pool/org/lab", "pool/org/lab/gpu", "pool/batch"] {
+        assert!(f.is_in(path), "{path}");
+    }
+    for path in ["pool/org/lab/gpu/large", "pool/org/la", "pool/other"] {
+        assert!(!f.is_in(path), "{path}");
+    }
+    let stored = f.registry.to_cbor().unwrap();
+    assert_eq!(MachineOwnershipRegistry::from_cbor(&stored).unwrap(), f.registry);
+
+    f.set_pools(&f.groups(2, &[]), ALICE).unwrap();
+    assert!(!f.is_in("pool/org"));
+    assert!(f.set_pools(&first, ALICE).is_err(), "an earlier statement again");
+}
+
+#[test]
+fn a_statement_of_groups_that_the_owner_did_not_make_next_changes_nothing() {
+    let mut f = Fixture::new();
+    f.set_pools(&f.groups(1, &["pool/org"]), ALICE).unwrap();
+    let recorded = f.registry.clone();
+    let next = f.groups(2, &["pool/batch"]);
+    for (groups, device, case) in [
+        (next.clone(), BOB, "signed by another principal"),
+        (MachinePools { revision: 1, ..next.clone() }, ALICE, "the same revision"),
+        (MachinePools { revision: 3, ..next.clone() }, ALICE, "a revision left out"),
+        (MachinePools { follows: Digest32([9; 32]), ..next.clone() }, ALICE, "of another certificate"),
+        (MachinePools { signer_keyset_epoch: 2, ..next.clone() }, ALICE, "under another keyset"),
+        (f.groups(2, &["batch"]), ALICE, "no machine group"),
+        (f.groups(2, &["pool/batch", "pool/batch"]), ALICE, "one group twice"),
+    ] {
+        assert!(f.set_pools(&groups, device).is_err(), "{case} is accepted");
+        assert_eq!(f.registry, recorded, "{case}");
+    }
+
+    let delegation = f.delegation("bob").sign(&[&key(ALICE)]).unwrap();
+    let signed = next.sign(&[&key(BOB)]).unwrap();
+    f.quorum.set_machine_pools(&mut f.registry, signed, &[delegation], NOW_MS).unwrap();
+    assert!(f.is_in("pool/batch"));
+}
+
+#[test]
+fn a_machine_leaves_its_groups_when_its_owner_gives_it_up() {
+    let mut f = Fixture::new();
+    f.set_pools(&f.groups(1, &["pool/org"]), ALICE).unwrap();
+    let mut transferred = Fixture::new();
+    transferred.registry = f.registry.clone();
+    let old = transferred.groups(2, &["pool/org"]);
+    transferred.transfer(by(ALICE, &transferred.next("bob")), &[]).unwrap();
+    assert!(!transferred.is_in("pool/org"));
+    assert!(transferred.set_pools(&old, ALICE).is_err(), "a statement of the owner before");
+    transferred.set_pools(&transferred.groups(1, &["pool/other"]), BOB).unwrap();
+
+    f.revoke(f.revocation().sign(&[&key(ALICE)]).unwrap()).unwrap();
+    assert!(!f.is_in("pool/org"));
+}
+
 fn quote(nonce: [u8; 32]) -> Vec<u8> {
     let payload = BootQuotePayload {
         host_id: id(MACHINE),
@@ -331,6 +418,8 @@ fn a_transfer_and_a_revocation_need_a_majority_of_the_voters() {
     let mut f = Fixture::new();
     f.quorum.set_voter_offline(id(VOTER), true);
     f.refuse(by(ALICE, &f.next("bob")), &[], "control quorum lost");
+    let error = f.set_pools(&f.groups(1, &["pool/org"]), ALICE).unwrap_err();
+    assert!(error.to_string().contains("control quorum lost"));
     let revocation = f.revocation().sign(&[&key(ALICE)]).unwrap();
     assert!(f.revoke(revocation.clone()).unwrap_err().to_string().contains("control quorum lost"));
     f.quorum.set_voter_offline(id(VOTER), false);

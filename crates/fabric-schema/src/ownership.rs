@@ -11,7 +11,7 @@ use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
 use crate::cose::{CoseProtectedHeader, CoseSign1Envelope, CoseSignEnvelope};
-use crate::identity::{HostId, MachineOwnership, PrincipalId};
+use crate::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
 use crate::lease::Digest32;
 use crate::SchemaError;
 
@@ -33,6 +33,12 @@ pub const MACHINE_REVOCATION_AAD: &[u8] = b"fabric/machine/revocation/v1";
 
 /// Content type of an envelope whose payload is a [`MachineRevocation`].
 pub const MACHINE_REVOCATION_CONTENT_TYPE: &str = "application/fabric-machine-revocation+cbor";
+
+/// External AAD that every signature of a [`MachinePools`] covers.
+pub const MACHINE_POOLS_AAD: &[u8] = b"fabric/machine/pools/v1";
+
+/// Content type of an envelope whose payload is a [`MachinePools`].
+pub const MACHINE_POOLS_CONTENT_TYPE: &str = "application/fabric-machine-pools+cbor";
 
 /// External AAD that every signature of a [`PrincipalKeyset`] covers.
 pub const PRINCIPAL_KEYSET_AAD: &[u8] = b"fabric/principal/keyset/v1";
@@ -286,6 +292,50 @@ impl MachineRevocation {
     /// Every signature has to verify. The caller checks that the signers speak for the owner.
     pub fn verify(envelope: &CoseSignEnvelope) -> Result<(Self, BTreeSet<HostId>), SchemaError> {
         verify_statement(envelope, MACHINE_REVOCATION_AAD)
+    }
+}
+
+/// Every machine group that a machine is enrolled in, exchanged as a `COSE_Sign` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct MachinePools {
+    #[n(1)]
+    pub host_id: HostId,
+    /// [`statement_digest`] of the present certificate of the machine. A transfer thus takes the machine out of every group.
+    #[n(2)]
+    pub follows: Digest32,
+    /// 1 for the first statement under a certificate, and one more for each later one, so that an earlier one cannot be recorded again.
+    #[n(3)]
+    pub revision: u64,
+    /// The groups, each once. The machine is also in every group above one of these.
+    #[n(4)]
+    pub pools: Vec<PoolPath>,
+    /// [`PrincipalKeyset::keyset_epoch`] of the principal that signs, when it signed.
+    #[n(5)]
+    pub signer_keyset_epoch: u64,
+}
+
+impl MachinePools {
+    pub const FIRST_REVISION: u64 = 1;
+
+    /// Sign this statement with one or more device keys of the principal that enrols the machine.
+    pub fn sign(&self, device_keys: &[&SigningKey]) -> Result<CoseSignEnvelope, SchemaError> {
+        sign_statement(self, device_keys, MACHINE_POOLS_CONTENT_TYPE, MACHINE_POOLS_AAD)
+    }
+
+    /// The statement in `envelope` and the device keys that signed it, each once.
+    ///
+    /// Every signature has to verify. The caller checks that the signers speak for the owner.
+    pub fn verify(envelope: &CoseSignEnvelope) -> Result<(Self, BTreeSet<HostId>), SchemaError> {
+        let (statement, signers): (Self, _) = verify_statement(envelope, MACHINE_POOLS_AAD)?;
+        statement.pools.iter().try_for_each(PoolPath::validate)?;
+        if statement.pools.iter().collect::<BTreeSet<_>>().len() != statement.pools.len() {
+            return Err(SchemaError::InvalidOwnership("a machine group is listed twice".into()));
+        }
+        if statement.revision < Self::FIRST_REVISION {
+            return Err(SchemaError::InvalidOwnership("the revision is before the first one".into()));
+        }
+        Ok((statement, signers))
     }
 }
 

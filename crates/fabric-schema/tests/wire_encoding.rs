@@ -9,14 +9,14 @@ use fabric_schema::cose::{
     PeerAdvert, RevocationEntry,
 };
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestExecId, compute_stream_resume_mac};
-use fabric_schema::identity::{EntityId, FabricId, HostId, MachineOwnership, MemberId, PrincipalId};
+use fabric_schema::identity::{EntityId, FabricId, HostId, MachineOwnership, MemberId, PoolPath, PrincipalId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
     VolumeRollbackPolicy,
 };
 use fabric_schema::ownership::{
     MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
-    MachineRevocation, PrincipalAuthority, PrincipalKeyset,
+    MachinePools, MachineRevocation, PrincipalAuthority, PrincipalKeyset,
 };
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, LivenessAndIdleSource, MediaType,
@@ -403,6 +403,20 @@ fn machine_ownership_statements_are_key_maps() {
     assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
     assert_eq!(value_at(&bytes, 3), cbor(&8_u64));
 
+    let bytes = cbor(&MachinePools {
+        host_id: host,
+        follows: Digest32([3; 32]),
+        revision: 4,
+        pools: vec![PoolPath("pool/org".into())],
+        signer_keyset_epoch: 8,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3, 4, 5]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 3), cbor(&4_u64));
+    assert_eq!(value_at(&bytes, 4), [vec![0x81], tstr("pool/org")].concat());
+    assert_eq!(value_at(&bytes, 5), cbor(&8_u64));
+
     let bytes = cbor(&PrincipalKeyset {
         principal: owner(),
         keyset_epoch: 9,
@@ -431,6 +445,27 @@ fn a_principal_has_one_accepted_spelling() {
     }
     for name in ["", " alice", "alice ", "Alice", "al ice", "alice\n", "/alice", "alice/", "org//lab", "al\u{0456}ce"] {
         assert!(check(name).is_err(), "{name:?} is accepted");
+    }
+}
+
+#[test]
+fn a_machine_group_has_one_accepted_spelling_and_contains_the_groups_below_it() {
+    let pool = |path: &str| PoolPath(path.into());
+    for path in ["pool/org", "pool/org/lab/tier-1"] {
+        assert_eq!(pool(path).validate(), Ok(()), "{path}");
+    }
+    for path in ["", "pool", "pool/", "org/lab", "pools/org", "pool//lab", "pool/org/", "pool/Org"] {
+        assert!(pool(path).validate().is_err(), "{path:?} is accepted");
+    }
+    let lab = pool("pool/org/lab");
+    for (path, contained) in [
+        ("pool/org/lab", true),
+        ("pool/org/lab/tier", true),
+        ("pool/org", false),
+        ("pool/org/lab2", false),
+        ("pool/other/lab", false),
+    ] {
+        assert_eq!(lab.contains(&pool(path)), contained, "{path}");
     }
 }
 
