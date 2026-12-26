@@ -25,7 +25,11 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs
 serde.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower-service = "0.3.3"
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
