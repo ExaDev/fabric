@@ -196,15 +196,15 @@ async fn gate_i6_quantitative_sla_benchmarks() {
     assert!(mig_plan.skipped_dedup_pages * 100 / mig_plan.total_pages >= 50);
 
     // 4. Nested overlay depth `<= 16` bound check & fixed $O(1)$ OTel ring under 1000-record flood
-    let max_overlay_depth = 16usize;
+    let max_overlay_depth = fabric_checkpoint::MAX_OVERLAY_DEPTH;
     let mut prev = Some(base_ckpt.checkpoint_id);
-    for d in 1..max_overlay_depth {
+    for d in 1..=max_overlay_depth {
         let node = dag
             .record_checkpoint(
                 prev.clone(),
                 "sla-depth".into(),
                 root,
-                u64::try_from(d + 10).unwrap(),
+                u64::from(d) + 10,
                 prev,
                 Some("live-lower".into()),
                 BTreeMap::new(),
@@ -212,7 +212,10 @@ async fn gate_i6_quantitative_sla_benchmarks() {
             .unwrap();
         prev = Some(node.checkpoint_id);
     }
-    assert!(dag.latest_for_session("sla-depth").is_some());
+    let deepest = prev.unwrap();
+    assert_eq!(dag.overlay_depth(&deepest), max_overlay_depth);
+    let refused = dag.fork_cow(&deepest, "sla-too-deep".into(), 1_000, Some("live-lower".into()));
+    assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
 
     let otel = OtelRingStore::open(tmp.path(), 32).unwrap();
     for i in 0..1000u32 {

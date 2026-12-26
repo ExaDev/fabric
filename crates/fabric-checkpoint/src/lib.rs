@@ -552,7 +552,16 @@ struct PersistedDag {
     latest_checkpoint_epoch: u64,
     nodes: BTreeMap<String, CheckpointNode>,
     order: Vec<String>,
+    /// Overlay depths, where not zero, of the checkpoints that left the ring, because a session can still build on one of them. A file without this field was written before any depth was kept.
+    #[serde(default)]
+    evicted_overlay_depths: BTreeMap<String, u32>,
 }
+
+/// The most `live-lower` overlays that one view can stack, each a live subscription to the tree below it (architecture section 6.8, `max_overlay_depth`).
+pub const MAX_OVERLAY_DEPTH: u32 = 16;
+
+/// `CheckpointNode::overlay_mode` of an overlay that keeps reading the live tree of its base. Every other mode copies an immutable catalogue and so flattens what is below it.
+pub const OVERLAY_MODE_LIVE_LOWER: &str = "live-lower";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BisectResult {
@@ -588,6 +597,7 @@ impl CheckpointDag {
                 latest_checkpoint_epoch: 0,
                 nodes: BTreeMap::new(),
                 order: Vec::new(),
+                evicted_overlay_depths: BTreeMap::new(),
             }
         };
         Ok(Self { dag_path, inner })
@@ -606,7 +616,46 @@ impl CheckpointDag {
             .find(|node| node.session_id == session_id)
     }
 
-    /// Append a checkpoint strictly enforcing `latest_fsync_epoch > checkpoint_epoch`.
+    /// The number of `live-lower` overlays stacked in the view of a checkpoint. Zero for a checkpoint this graph has never held.
+    pub fn overlay_depth(&self, checkpoint_id: &str) -> u32 {
+        let mut stacked = 0u32;
+        let mut cursor = checkpoint_id;
+        loop {
+            let Some(node) = self.inner.nodes.get(cursor) else {
+                let evicted = self.inner.evicted_overlay_depths.get(cursor);
+                return stacked.saturating_add(evicted.copied().unwrap_or(0));
+            };
+            if node.overlay_of.is_some() {
+                if node.overlay_mode.as_deref() != Some(OVERLAY_MODE_LIVE_LOWER) {
+                    return stacked;
+                }
+                stacked = stacked.saturating_add(1);
+            }
+            match &node.parent_id {
+                Some(parent) => cursor = parent,
+                None => return stacked,
+            }
+        }
+    }
+
+    /// Refuses an overlay that would stack more than `MAX_OVERLAY_DEPTH` `live-lower` views. `base` is the checkpoint the overlay is taken of, if the graph has one.
+    ///
+    /// # Errors
+    /// `FabricError::Denied` when `mode` is `live-lower` and `base` already has the greatest depth.
+    pub fn check_overlay_depth(&self, base: Option<&str>, mode: Option<&str>) -> FabricResult<()> {
+        if mode != Some(OVERLAY_MODE_LIVE_LOWER) {
+            return Ok(());
+        }
+        let below = base.map_or(0, |id| self.overlay_depth(id));
+        if below >= MAX_OVERLAY_DEPTH {
+            return Err(FabricError::Denied(format!(
+                "a live-lower overlay on {below} others exceeds max_overlay_depth ({MAX_OVERLAY_DEPTH}); use a snapshot overlay, which flattens the views below it"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Append a checkpoint strictly enforcing `latest_fsync_epoch > checkpoint_epoch` and, for an overlay, `MAX_OVERLAY_DEPTH`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_checkpoint(
         &mut self,
@@ -623,6 +672,9 @@ impl CheckpointDag {
             return Err(FabricError::InvalidState(format!(
                 "anti-rollback violated: latest_fsync_epoch ({latest_fsync_epoch}) must exceed checkpoint_epoch ({checkpoint_epoch})"
             )));
+        }
+        if overlay_of.is_some() {
+            self.check_overlay_depth(parent_id.as_deref(), overlay_mode.as_deref())?;
         }
 
         let seq = self.inner.next_seq;
@@ -662,7 +714,11 @@ impl CheckpointDag {
         while self.inner.order.len() > self.inner.ring_cap {
             if let Some(pos) = self.inner.order.iter().position(|id| !protected.contains(id)) {
                 let evicted = self.inner.order.remove(pos);
+                let depth = self.overlay_depth(&evicted);
                 self.inner.nodes.remove(&evicted);
+                if depth > 0 {
+                    self.inner.evicted_overlay_depths.insert(evicted, depth);
+                }
             } else {
                 break;
             }
@@ -994,5 +1050,100 @@ mod tests {
             .unwrap();
         assert!(forked.egress_blocked);
         assert!(!forked.metadata.contains_key("vault_secret_ref/api"));
+    }
+
+    /// A chain of `depth` live-lower overlays over one plain checkpoint; returns the last checkpoint id.
+    fn stack_live_lowers(dag: &mut CheckpointDag, depth: u32) -> String {
+        let mut head = record_plain(dag, None, "sess-base").unwrap();
+        for level in 1..=depth {
+            head = record_overlay(dag, &head, &format!("sess-{level}"), "live-lower").unwrap();
+        }
+        head
+    }
+
+    fn record_plain(
+        dag: &mut CheckpointDag,
+        parent: Option<&str>,
+        session: &str,
+    ) -> FabricResult<String> {
+        dag.record_checkpoint(
+            parent.map(Into::into),
+            session.into(),
+            Digest32([0u8; 32]),
+            u64::MAX,
+            None,
+            None,
+            BTreeMap::new(),
+        )
+        .map(|node| node.checkpoint_id)
+    }
+
+    fn record_overlay(
+        dag: &mut CheckpointDag,
+        parent: &str,
+        session: &str,
+        mode: &str,
+    ) -> FabricResult<String> {
+        dag.record_checkpoint(
+            Some(parent.into()),
+            session.into(),
+            Digest32([0u8; 32]),
+            u64::MAX,
+            Some(parent.into()),
+            Some(mode.into()),
+            BTreeMap::new(),
+        )
+        .map(|node| node.checkpoint_id)
+    }
+
+    #[test]
+    fn a_live_lower_stack_is_accepted_at_the_limit_and_refused_beyond_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        assert_eq!(dag.overlay_depth(&head), 16);
+
+        let refused = record_overlay(&mut dag, &head, "sess-17", "live-lower");
+        assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
+        assert!(dag.latest_for_session("sess-17").is_none());
+        let forked = dag.fork_cow(&head, "sess-fork".into(), u64::MAX, Some("live-lower".into()));
+        assert!(matches!(forked, Err(FabricError::Denied(_))), "{forked:?}");
+    }
+
+    #[test]
+    fn a_later_checkpoint_of_the_same_session_keeps_its_overlay_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        let after_exec = record_plain(&mut dag, Some(&head), "sess-16").unwrap();
+        assert_eq!(dag.overlay_depth(&after_exec), 16);
+        assert!(record_overlay(&mut dag, &after_exec, "sess-17", "live-lower").is_err());
+    }
+
+    #[test]
+    fn a_snapshot_overlay_flattens_the_stack_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        let flat = record_overlay(&mut dag, &head, "sess-flat", "snapshot").unwrap();
+        assert_eq!(dag.overlay_depth(&flat), 0);
+        let next = record_overlay(&mut dag, &flat, "sess-next", "live-lower").unwrap();
+        assert_eq!(dag.overlay_depth(&next), 1);
+    }
+
+    #[test]
+    fn the_depth_of_a_checkpoint_that_left_the_ring_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 20).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        for other in 0..20 {
+            record_plain(&mut dag, None, &format!("sess-other-{other}")).unwrap();
+        }
+        assert!(dag.get(&head).is_none(), "the ring must have evicted the head");
+
+        let mut reopened = CheckpointDag::open(dir.path(), 20).unwrap();
+        assert_eq!(reopened.overlay_depth(&head), 16);
+        let after_exec = record_plain(&mut reopened, Some(&head), "sess-16").unwrap();
+        assert!(record_overlay(&mut reopened, &after_exec, "sess-17", "live-lower").is_err());
     }
 }
