@@ -154,7 +154,7 @@ impl FabricDaemon {
 pub(crate) mod tests {
     use ed25519_dalek::SigningKey;
     use fabric_schema::identity::MachineOwnership;
-    use fabric_schema::ownership::{MachineOwnershipCertificate, MachineRevocation, statement_digest};
+    use fabric_schema::ownership::{MachineBudget, MachineOwnershipCertificate, MachineRevocation, statement_digest};
     use fabric_traits::AttestationVerifier;
 
     use super::*;
@@ -197,10 +197,16 @@ pub(crate) mod tests {
         certify(proof.sign(&host).unwrap(), &key(3))
     }
 
+    /// The device of `owner` that [`enrol_for`] registers.
+    #[cfg(unix)]
+    fn device_of(owner: &str) -> SigningKey {
+        SigningKey::from_bytes(blake3::hash(owner.as_bytes()).as_bytes())
+    }
+
     /// Enrol `joining` with `control` as a machine of `owner`, who has one device.
     #[cfg(unix)]
     pub(crate) async fn enrol_for(control: &FabricDaemon, joining: &FabricDaemon, owner: &str) {
-        let (host, device) = (joining.identity().host_id, SigningKey::from_bytes(blake3::hash(owner.as_bytes()).as_bytes()));
+        let (host, device) = (joining.identity().host_id, device_of(owner));
         control.register_principal(principal(owner), vec![id_of(&device)]).await.unwrap();
         let challenge = control.issue_enrolment_challenge(host).unwrap();
         let signed = certify(joining.prove_enrolment(principal(owner), challenge).unwrap(), &device);
@@ -301,6 +307,48 @@ pub(crate) mod tests {
         let nonce = restarted.control.issue_attestation_nonce(host).await;
         assert!(matches!(&nonce, Err(FabricError::Denied(_))), "{nonce:?}");
         assert_eq!(enrolled(&restarted, host).await, (false, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_microvm_is_placed_only_where_the_owner_allows_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [control, joining] = &enrolled_pair(tmp.path()).await;
+        let owner = "alice";
+        enrol_for(control, control, owner).await;
+        enrol_for(control, joining, owner).await;
+        // `None` is the host that places.
+        let place = async |vcpus| {
+            let peer = control.select_placement_peer(None, None, false, vcpus, 0).await;
+            peer.map(|peer| peer.map(|peer| peer.meta.host_id))
+        };
+        let limit = async |daemon: &FabricDaemon, revision, cpu_millis, owner_preempt| {
+            let host_id = daemon.identity().host_id;
+            let follows = statement_digest(&control.machine_certificate(host_id).await.unwrap().payload);
+            let budget = MachineBudget {
+                host_id,
+                follows,
+                revision,
+                cpu_millis,
+                mem_bytes: None,
+                owner_preempt,
+                signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+            };
+            let signed = budget.sign(&[&device_of(owner)]).unwrap();
+            let now_ms = unix_ms().unwrap();
+            control
+                .change_owners(|registry| control.control.set_machine_budget(registry, signed, &[], now_ms))
+                .await
+                .unwrap();
+        };
+
+        limit(control, 1, None, true).await;
+        assert_eq!(place(1).await.unwrap(), Some(joining.identity().host_id), "the placing host is taken back");
+        limit(joining, 1, Some(1_000), false).await;
+        assert_eq!(place(1).await.unwrap(), Some(joining.identity().host_id), "it fits the budget");
+        assert!(matches!(place(2).await, Err(FabricError::Denied(_))), "it is larger than the budget");
+        limit(control, 2, None, false).await;
+        assert_eq!(place(2).await.unwrap(), None, "the placing host is open again");
     }
 
     #[cfg(unix)]
