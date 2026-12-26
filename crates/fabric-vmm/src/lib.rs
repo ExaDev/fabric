@@ -10,6 +10,7 @@ pub mod guest_owner;
 pub mod initramfs;
 pub mod macos_runtimes;
 pub mod node_bound;
+mod pod_network;
 pub mod remote_runner;
 
 use async_trait::async_trait;

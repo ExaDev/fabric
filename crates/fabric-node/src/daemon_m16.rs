@@ -961,6 +961,7 @@ impl FabricDaemon {
                 true,
                 expired.unmodified,
                 expired.enable_gpu,
+                None,
             )
             .await?;
 

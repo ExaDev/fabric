@@ -331,6 +331,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             persistent: Some(false),
             unmodified: Some(false),
             enable_gpu: Some(false),
+            network_namespace: None,
         },
     )
     .await

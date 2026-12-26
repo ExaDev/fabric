@@ -50,6 +50,8 @@ pub const PROXY_ROUTES: &str = "proxy_routes";
 pub const VM_UNBIND: &str = "vm_unbind";
 /// `VaultStates`, and a new sharing of the secret of a route after a holder is revoked.
 pub const VAULT_RESHARE: &str = "vault_reshare";
+/// `network_namespace` on `VmBootInteractive`.
+pub const VM_NETWORK_NAMESPACE: &str = "vm_network_namespace";
 /// `StackMember`.
 pub const STACK_MEMBER: &str = "stack_member";
 /// Swap of a microVM, as shards in the memory of a peer or whole for the target of a migration.
@@ -121,6 +123,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     ),
     (VM_UNBIND, &[(57, None)], &[]),
     (VAULT_RESHARE, &[(56, None)], &[PeerFrameOp::VaultReshare]),
+    (VM_NETWORK_NAMESPACE, &[(17, Some(13))], &[]),
     (STACK_MEMBER, &[(44, None)], &[PeerFrameOp::StackMember]),
     (
         PEER_SWAP,
@@ -251,7 +254,23 @@ mod tests {
             process: Some(Default::default()),
             vm_id_hex: Some(String::new()),
         };
-        let requests = [(18, exec, 5), (19, shell, 6), (30, enroll, 1), (34, pool, 3)];
+        let boot = DaemonControlReq::VmBootInteractive {
+            kernel_path: String::new(),
+            initrd_path: Some(String::new()),
+            cmdline: String::new(),
+            vcpus: 1,
+            memory_bytes: 1,
+            runtime_id: Some(String::new()),
+            workspace_dir: Some(String::new()),
+            enable_rosetta: false,
+            vm_name: Some(String::new()),
+            rootfs_image: Some(String::new()),
+            persistent: Some(false),
+            unmodified: Some(false),
+            enable_gpu: Some(false),
+            network_namespace: Some(String::new()),
+        };
+        let requests = [(17, boot, 13), (18, exec, 5), (19, shell, 6), (30, enroll, 1), (34, pool, 3)];
         for (index, request, first_added) in requests {
             let count = field_count(&request);
             assert!(count > first_added, "request {index} has {count} fields");

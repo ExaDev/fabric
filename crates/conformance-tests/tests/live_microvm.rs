@@ -124,6 +124,11 @@ impl Host {
 
     /// Boot a microVM called `name` and return its id.
     async fn boot(&self, name: &str) -> String {
+        self.boot_in(name, None).await
+    }
+
+    /// Boot a microVM called `name`, which stands for the network namespace at `network_namespace` if there is one, and return its id.
+    async fn boot_in(&self, name: &str, network_namespace: Option<String>) -> String {
         let initrd = self.dir.path().join("initrd.cpio");
         let probe = path_from("FABRIC_TEST_GUEST_PROBE");
         let archive = build_guest_initrd_cpio_with_extras(
@@ -147,6 +152,7 @@ impl Host {
             persistent: None,
             unmodified: None,
             enable_gpu: None,
+            network_namespace,
         };
         match self.ask(request).await {
             DaemonControlResp::VmInfo(info) => info.vm_id_hex,
@@ -474,8 +480,8 @@ async fn a_published_port_is_reached_from_as_far_as_its_scope() {
     let isolated = host.publish(&server, 7001, LoopbackScope::Isolated).await;
     let shared = host.publish(&server, 7002, LoopbackScope::MeshShared).await;
 
-    for (port, guest_port) in [(isolated, "7001"), (shared, "7002")] {
-        let serve = ["/bin/guest_probe", "serve", guest_port, "hello host"];
+    for (port, address) in [(isolated, "127.0.0.1:7001"), (shared, "127.0.0.1:7002")] {
+        let serve = ["/bin/guest_probe", "serve", address, "hello host"];
         let (_, answer) = tokio::join!(
             host.output(&server, &serve),
             answer_at((Ipv4Addr::LOCALHOST, port).into()),
@@ -486,9 +492,9 @@ async fn a_published_port_is_reached_from_as_far_as_its_scope() {
     }
 
     let from_client = async {
-        let port = shared.to_string();
+        let address = format!("127.0.0.1:{shared}");
         for _ in 0..TRIES {
-            let asked = host.run(&client, None, &["/bin/guest_probe", "ask", &port]).await;
+            let asked = host.run(&client, None, &["/bin/guest_probe", "ask", &address]).await;
             if asked.exit_code == 0 && !asked.stdout.is_empty() {
                 return asked.stdout;
             }
@@ -497,16 +503,113 @@ async fn a_published_port_is_reached_from_as_far_as_its_scope() {
         panic!("nothing answers the other guest");
     };
     let (_, answer) = tokio::join!(
-        host.output(&server, &["/bin/guest_probe", "serve", "7002", "hello guest"]),
+        host.output(&server, &["/bin/guest_probe", "serve", "127.0.0.1:7002", "hello guest"]),
         from_client,
     );
     assert_eq!(answer, "hello guest");
     // The guest has the shared port by now, so it would have the isolated one too.
-    let refused = host.run(&client, None, &["/bin/guest_probe", "ask", &isolated.to_string()]).await;
+    let refused = host.run(&client, None, &["/bin/guest_probe", "ask", &format!("127.0.0.1:{isolated}")]).await;
     assert!(refused.exit_code != 0 && refused.stderr.contains("refused"), "{refused:?}");
 
     host.ask(DaemonControlReq::VmStop { vm_id_hex: server }).await;
     for port in [isolated, shared] {
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_err());
     }
+}
+
+/// Two network namespaces as a CNI plugin makes them, each with an `eth0` on a bridge between them. The bridge has a namespace of its own, so that no rule of the host's firewall decides over it.
+struct Networks {
+    bridge: String,
+    pods: [String; 2],
+}
+
+fn on_host(script: &str) -> String {
+    let output = Command::new("sh").args(["-ec", script]).output().unwrap();
+    assert!(output.status.success(), "{script}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+impl Networks {
+    fn new() -> Self {
+        let bridge = format!("fabric-live-{}", std::process::id());
+        let networks = Self { pods: [format!("{bridge}-a"), format!("{bridge}-b")], bridge };
+        let bridge = &networks.bridge;
+        on_host(&format!(
+            "ip netns add {bridge}; ip -n {bridge} link add bridge type bridge; ip -n {bridge} link set bridge up
+             ip -n {bridge} address add 10.78.0.1/24 dev bridge"
+        ));
+        for (pod, number) in networks.pods.iter().zip([2, 3]) {
+            on_host(&format!(
+                "ip netns add {pod}; ip -n {pod} link add eth0 mtu 1400 type veth peer name port{number} netns {bridge}
+                 ip -n {bridge} link set port{number} master bridge up
+                 ip -n {pod} address add 10.78.0.{number}/24 dev eth0
+                 ip -n {pod} link set eth0 up
+                 ip -n {pod} route add default via 10.78.0.1"
+            ));
+        }
+        networks
+    }
+
+    /// The devices in the namespace of `pod`, and what passes their frames on.
+    fn state(&self, pod: usize) -> String {
+        let pod = &self.pods[pod];
+        on_host(&format!("ip -n {pod} -o link show | cut -d' ' -f 2,4,5; ip netns exec {pod} tc qdisc show"))
+    }
+}
+
+impl Drop for Networks {
+    fn drop(&mut self) {
+        for namespace in self.pods.iter().chain([&self.bridge]) {
+            drop(Command::new("ip").args(["netns", "delete", namespace]).status());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots two microVMs: see the head of this file"]
+async fn microvms_are_reached_on_the_addresses_of_the_namespaces_they_stand_for() {
+    const ADDRESS: &str = "10.78.0.2:7001";
+    let networks = Networks::new();
+    let before = [networks.state(0), networks.state(1)];
+    let host = Host::start(None).await;
+    let path = |pod: usize| Some(format!("/run/netns/{}", networks.pods[pod]));
+    let (server, client) = (host.boot_in("server", path(0)).await, host.boot_in("client", path(1)).await);
+
+    let network = host.sh(&client, "ip address show dev eth0; ip route").await;
+    for has in ["mtu 1400", "10.78.0.3/24", "default via 10.78.0.1 dev eth0"] {
+        assert!(network.contains(has), "{has}: {network}");
+    }
+
+    // A kernel answers a connection to a port that nothing listens on with a refusal, so this is no answer of the namespace.
+    let asked_by_guest = async || {
+        let asked = host.run(&client, None, &["/bin/guest_probe", "ask", ADDRESS]).await;
+        (asked.exit_code == 0).then_some(asked.stdout)
+    };
+    let asked_by_bridge = async || {
+        let probe = path_from("FABRIC_TEST_GUEST_PROBE");
+        let asked = Command::new("ip").args(["netns", "exec", &networks.bridge]).arg(probe).args(["ask", ADDRESS]).output();
+        let asked = asked.unwrap();
+        asked.status.success().then(|| String::from_utf8(asked.stdout).unwrap())
+    };
+    for by_guest in [true, false] {
+        let answered = async {
+            for _ in 0..TRIES {
+                let answer = if by_guest { asked_by_guest().await } else { asked_by_bridge().await };
+                if let Some(answer) = answer {
+                    return answer;
+                }
+                tokio::time::sleep(PAUSE).await;
+            }
+            panic!("nothing answers at {ADDRESS}");
+        };
+        let serve = ["/bin/guest_probe", "serve", ADDRESS, "hello"];
+        let (_, answer) = tokio::join!(host.output(&server, &serve), answered);
+        assert_eq!(answer, "hello", "by_guest: {by_guest}");
+    }
+
+    for vm in [server, client] {
+        let answer = host.ask(DaemonControlReq::VmStop { vm_id_hex: vm }).await;
+        assert!(!matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
+    }
+    assert_eq!([networks.state(0), networks.state(1)], before);
 }

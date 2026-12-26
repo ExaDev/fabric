@@ -71,7 +71,7 @@ use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
     GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq,
-    GuestFleetResp, GuestPeerSummary, HOST_FLEET_VSOCK_PORT, SecretFile,
+    GuestFleetResp, GuestPeerSummary, HOST_FLEET_VSOCK_PORT, NETWORK_GIVEN, SecretFile,
 };
 use fabric_schema::identity::FabricId;
 use fabric_schema::route::LoopbackScope;
@@ -369,6 +369,9 @@ pub enum DaemonControlReq {
         unmodified: Option<bool>,
         #[n(12)]
         enable_gpu: Option<bool>,
+        /// Path of a network namespace of this host that the VM stands for: the guest has the interfaces, hardware addresses, addresses and routes that are there now, and what is sent to them reaches the guest instead of the host. Only `core.kvm` does that, which is the default runtime then, and only for a VM with a guest agent that is not persistent. The boot fails if the kernel of the guest cannot have one of the addresses, as one without IPv6.
+        #[n(13)]
+        network_namespace: Option<String>,
     },
     /// Execute a command inside an interactive microVM over `AF_VSOCK`.
     #[n(18)]
@@ -3584,6 +3587,7 @@ impl FabricDaemon {
                     persistent,
                     unmodified,
                     req.enable_gpu.unwrap_or(false),
+                    None,
                 );
                 self.require_counter_signer(env.sender_host_id).await?;
                 let info = self.boot_metered(env.sender_host_id, artefact, boot).await?;
@@ -3929,6 +3933,7 @@ impl FabricDaemon {
                 persistent,
                 unmodified,
                 enable_gpu,
+                network_namespace,
             } => match self
                 .vm_boot_interactive(
                     kernel_path,
@@ -3945,6 +3950,7 @@ impl FabricDaemon {
                     persistent.unwrap_or(false),
                     unmodified.unwrap_or(false),
                     enable_gpu.unwrap_or(false),
+                    network_namespace.map(PathBuf::from),
                 )
                 .await
             {
@@ -4897,6 +4903,7 @@ impl FabricDaemon {
         persistent: bool,
         unmodified: bool,
         enable_gpu: bool,
+        network_namespace: Option<PathBuf>,
     ) -> FabricResult<DaemonVmInfo> {
         if let Some(ref name) = vm_name {
             Self::validate_safe_vm_name(name)?;
@@ -4914,7 +4921,15 @@ impl FabricDaemon {
             }
         }
 
-        let rt = self.select_default_interactive_runtime(runtime_id, enable_rosetta, enable_gpu);
+        let rt = match runtime_id {
+            None if network_namespace.is_some() => RuntimeId::CORE_KVM.to_string(),
+            asked => self.select_default_interactive_runtime(asked, enable_rosetta, enable_gpu),
+        };
+        if network_namespace.is_some() && (rt != RuntimeId::CORE_KVM || persistent || unmodified) {
+            return Err(FabricError::Unsupported(
+                "only a core.kvm microVM that has a guest agent and is not persistent can stand for a network namespace".into(),
+            ));
+        }
         let kpath = PathBuf::from(&kernel_path);
         if !kpath.is_file() {
             return Err(FabricError::NotFound(format!(
@@ -5016,6 +5031,7 @@ impl FabricDaemon {
         } else {
             workspace_dir.clone()
         };
+        let mut guest_network = None;
 
         let (
             vm_id,
@@ -5263,12 +5279,30 @@ impl FabricDaemon {
             }
             let bridge = std::env::var("FABRIC_NET_BRIDGE")
                 .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
-            let net_taps = match self.slots.cloud_hypervisor().attach_bridge_tap(id, &bridge).await {
-                Ok(Some(pair)) => vec![pair],
-                Ok(None) => Vec::new(),
-                Err(e) => {
-                    eprintln!("fabricd: bridge tap skipped on {bridge}: {e}");
-                    Vec::new()
+            let net_taps = if let Some(path) = &network_namespace {
+                match self.slots.cloud_hypervisor().attach_pod_network(id, path).await {
+                    Ok(devices) => {
+                        guest_network = Some(devices.network);
+                        full_cmdline.push(' ');
+                        full_cmdline.push_str(NETWORK_GIVEN);
+                        devices.taps
+                    }
+                    Err(e) => {
+                        if let Some(ref p) = eph_disk {
+                            let _ = fs::remove_file(p);
+                        }
+                        let _ = self.slots.release(id).await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                match self.slots.cloud_hypervisor().attach_bridge_tap(id, &bridge).await {
+                    Ok(Some(pair)) => vec![pair],
+                    Ok(None) => Vec::new(),
+                    Err(e) => {
+                        eprintln!("fabricd: bridge tap skipped on {bridge}: {e}");
+                        Vec::new()
+                    }
                 }
             };
             let vsock_pre = self.slots.cloud_hypervisor().vsock_socket_path(id).await?;
@@ -5435,6 +5469,12 @@ impl FabricDaemon {
         while tokio::time::Instant::now() < deadline {
             match self.vm_ping_local(&vm_id_hex).await {
                 Ok(_) => {
+                    if let Some(network) = guest_network {
+                        if let Err(e) = self.configure_guest_network(&vm_id_hex, network).await {
+                            let _ = self.stop_local_vm_internal(&vm_id_hex, false).await;
+                            return Err(e);
+                        }
+                    }
                     if persistent {
                         let rec = PersistentVmRecord {
                             vm_name: vm_name.clone().unwrap_or_else(|| vm_id_hex.clone()),
@@ -5559,6 +5599,7 @@ impl FabricDaemon {
                     persistent,
                     unmodified,
                     enable_gpu,
+                    None,
                 )
                 .await
             }
@@ -9386,6 +9427,52 @@ pub(crate) mod tests {
         for (field, bytes) in [&b"\x62vm"[..], b"\x62/t", b"\x62/r"].into_iter().enumerate() {
             assert_eq!(wire_field(&unbind, field), (57, bytes.to_vec()));
         }
+        assert_eq!(wire_field(&boot_in("/n", None, false, false), 13), (17, b"\x62/n".to_vec()));
+    }
+
+    /// A request for a VM that stands for the network namespace at `path`.
+    fn boot_in(path: &str, runtime: Option<&str>, persistent: bool, unmodified: bool) -> DaemonControlReq {
+        DaemonControlReq::VmBootInteractive {
+            kernel_path: "/absent".into(),
+            initrd_path: None,
+            cmdline: String::new(),
+            vcpus: 1,
+            memory_bytes: 1 << 27,
+            runtime_id: runtime.map(str::to_owned),
+            workspace_dir: None,
+            enable_rosetta: false,
+            vm_name: None,
+            rootfs_image: None,
+            persistent: Some(persistent),
+            unmodified: Some(unmodified),
+            enable_gpu: None,
+            network_namespace: Some(path.into()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_vm_that_can_stand_for_a_network_namespace_is_given_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [daemon, _] = &enrolled_pair(tmp.path()).await;
+        let refusal = |request| async move {
+            match send_daemon_request(daemon.socket_path(), &request).await.unwrap() {
+                DaemonControlResp::Error { message } => message,
+                other => panic!("not refused: {other:?}"),
+            }
+        };
+        for (runtime, persistent, unmodified) in [
+            (Some(RuntimeId::CORE_VMM), false, false),
+            (Some(RuntimeId::CORE_VZ), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            let refused = refusal(boot_in("/n", runtime, persistent, unmodified)).await;
+            assert!(refused.contains("network namespace"), "{refused}");
+        }
+        // This one gets as far as its kernel.
+        let refused = refusal(boot_in("/n", None, false, false)).await;
+        assert!(refused.contains("kernel"), "{refused}");
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.
@@ -9635,6 +9722,10 @@ pub(crate) mod tests {
                             GuestAgentResp::Ack
                         }
                         GuestAgentReq::DetachBind { target, .. } if target != "/busy" => {
+                            GuestAgentResp::Ack
+                        }
+                        // One without anything stands for a network that the guest refuses.
+                        GuestAgentReq::ConfigureNetwork { network } if network != Default::default() => {
                             GuestAgentResp::Ack
                         }
                         other => GuestAgentResp::Error { message: format!("refused {other:?}") },
