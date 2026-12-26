@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use fabric_adopt::{ADOPTION_GRANT_AAD, AdoptionGrant, FabricAdoptBridge};
-use fabric_node::NodeBoundController;
 use fabric_node::plugin_files::{CasFile, CasFiles};
 use fabric_node::plugin_supervisor::{PluginRuntime, PluginServer, RuntimePluginSupervisor};
 use fabric_node::roaming::{
@@ -38,7 +37,7 @@ use fabric_sched::resize_consolidate::{
 use fabric_sched::sleep_gate::{AwakeRequirements, SleepGate, SleepState};
 use fabric_traits::{
     AdoptionPosture, CheckpointHandle, ExecutionRuntime, FabricError, FabricResult,
-    HostAdoptionBridge, NodeBoundHandler, PreemptReason, RuntimeClaimSpec, RuntimeHandle,
+    HostAdoptionBridge, PreemptReason, RuntimeClaimSpec, RuntimeHandle,
 };
 
 fn keypair(seed: u8) -> (HostId, SigningKey) {
@@ -171,7 +170,7 @@ impl CasFiles for Chunks {
 }
 
 #[tokio::test]
-async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
+async fn gate_i4_live_unix_plugin_abi() {
     let dir = tempfile::tempdir().unwrap();
     let (host_id, _) = keypair(11);
     let sock_path = dir.path().join("ext.acme.pytorch-distributed.sock");
@@ -227,18 +226,6 @@ async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
     assert_eq!(ckpt.checkpoint_id, [0xC1; 16]);
     client.quiesce(&handle).await.unwrap();
     assert!(client.checkpoint(&handle).await.is_err());
-
-    let node_bound = NodeBoundController::default();
-    node_bound
-        .vfio_hotplug(session_id, "0000:41:00.0", true)
-        .await
-        .unwrap();
-    assert!(node_bound.block_dormant_if_held(session_id).await.unwrap());
-    node_bound
-        .evacuate_to_host(session_id, HostId([0xBB; 32]))
-        .await
-        .unwrap();
-    assert!(!node_bound.block_dormant_if_held(session_id).await.unwrap());
 }
 
 #[tokio::test]

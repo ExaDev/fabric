@@ -35,6 +35,7 @@ type FleetListener = UnixListener;
 type FleetListener = ();
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::node_bound::size_of_disk;
 use crate::daemon::{
     DaemonControlResp, DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp,
     RemoteVmRoute, TrackedDaemonVm, compute_local_ws_hash, hex_encode, read_framed_bytes,
@@ -1381,12 +1382,19 @@ impl FabricDaemon {
         &self,
         req: CoreVmmMigCutoverReq,
     ) -> FabricResult<CoreVmmMigCutoverResp> {
-        let st = self
+        let unknown = || FabricError::NotFound("unknown core.vmm migration id".into());
+        let staged_workspace = self
             .core_vmm_mig_staging
             .lock()
             .await
-            .remove(&req.mig_id)
-            .ok_or_else(|| FabricError::NotFound("unknown core.vmm migration id".into()))?;
+            .get(&req.mig_id)
+            .map(|st| (!st.unmodified).then(|| st.workspace_dir.clone()))
+            .ok_or_else(unknown)?;
+        // Before the staging is taken, so that a failure leaves it to be reaped while the VM runs on at its source.
+        if let (Some(dir), Some(ws)) = (staged_workspace, &req.workspace_manifest) {
+            self.hydrate_workspace_dir(&dir, owner_store(false), ws).await?;
+        }
+        let st = self.core_vmm_mig_staging.lock().await.remove(&req.mig_id).ok_or_else(unknown)?;
         let persist_rec = st.persistent.then(|| {
             self.host_caps.default_kernel.clone().map(|kernel_path| {
                 crate::daemon::PersistentVmRecord {
@@ -1427,11 +1435,6 @@ impl FabricDaemon {
         .map_err(|e| FabricError::Transport(format!("join cutover apply: {e}")))??;
 
         write_atomic_local(&st.snap_dir.join("core-vmm-state.cbor"), &req.state_cbor)?;
-        if !st.unmodified {
-            if let Some(ref ws) = req.workspace_manifest {
-                let _ = self.hydrate_workspace_dir(&st.workspace_dir, owner_store(false), ws).await;
-            }
-        }
         let vm_name = st.vm_name.clone();
         let (mut info, restore_ms) = self.finalize_restored_core_vmm(st, true).await?;
         if let Some(rec) = persist_rec {
@@ -1503,10 +1506,7 @@ impl FabricDaemon {
         self.disarm_active_shadow_session(&vm_name, "planned-migration")
             .await;
         let unmodified = src_info.unmodified.unwrap_or(false);
-        let disk_size = disk_path_opt
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
+        let disk_size = disk_path_opt.as_deref().map_or(Ok(0), size_of_disk)?;
         let mig_id = format!("cvmm-{vm_name}-{}", BootTime::now().as_millis());
         let begin_req = CoreVmmMigBeginReq {
             mig_id: mig_id.clone(),
@@ -1674,7 +1674,7 @@ impl FabricDaemon {
             let manifest = if unmodified {
                 None
             } else {
-                self.pack_local_workspace(src_vm_id_hex).await.ok()
+                self.pack_workspace_to_move(src_vm_id_hex).await?
             };
             if let Some(ref m) = manifest {
                 for entry in &m.files {
@@ -1951,10 +1951,7 @@ impl FabricDaemon {
         let _ = call_worker(&api_sock, &CoreVmmWorkerReq::EnableDirtyLog)?;
 
         let unmodified = src_info.unmodified.unwrap_or(false);
-        let disk_size = disk_path_opt
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
+        let disk_size = disk_path_opt.as_deref().map_or(Ok(0), size_of_disk)?;
         let mig_id = format!("cvmm-shadow-{canonical_name}-{}", BootTime::now().as_millis());
         let begin_req = CoreVmmMigBeginReq {
             mig_id: mig_id.clone(),

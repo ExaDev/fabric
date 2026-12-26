@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Tier B node daemon components: AF_UNIX plugin supervisor, NodeBoundController, and untether/tether roaming manager"
+description = "Tier B node daemon components: AF_UNIX plugin supervisor, passthrough devices and session moves, and untether/tether roaming manager"
 
 [lints]
 workspace = true
