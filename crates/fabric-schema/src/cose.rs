@@ -926,7 +926,7 @@ impl CapabilityVerifier {
                     });
                 }
 
-                // Obligation 5: Strict capability, expiry, residency, and charging_chain attenuation.
+                // Obligation 5: a child allows no more than its parent in any field. A child that starts earlier does not, because every token of the chain has to be valid now.
                 for cap in &token.capabilities {
                     if !parent.capabilities.contains(cap) {
                         return Err(SchemaError::ObligationFailed {
@@ -939,6 +939,24 @@ impl CapabilityVerifier {
                     return Err(SchemaError::ObligationFailed {
                         obligation: 5,
                         reason: "child token expiry exceeds parent expiry".into(),
+                    });
+                }
+                if token.max_hops > parent.max_hops {
+                    return Err(SchemaError::ObligationFailed {
+                        obligation: 5,
+                        reason: format!("child max_hops {} exceeds parent max_hops {}", token.max_hops, parent.max_hops),
+                    });
+                }
+                if token.audience != parent.audience {
+                    return Err(SchemaError::ObligationFailed {
+                        obligation: 5,
+                        reason: format!("child audience '{}' is not that of its parent, '{}'", token.audience, parent.audience),
+                    });
+                }
+                if token.memoize_scope.is_some() && token.memoize_scope != parent.memoize_scope {
+                    return Err(SchemaError::ObligationFailed {
+                        obligation: 5,
+                        reason: "child memoize_scope is not that of its parent".into(),
                     });
                 }
                 if !parent.residency_allow.is_empty() {
