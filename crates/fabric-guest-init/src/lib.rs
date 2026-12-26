@@ -15,6 +15,8 @@ pub mod intercept;
 #[cfg(unix)]
 mod offload_signals;
 #[cfg(unix)]
+pub mod otlp;
+#[cfg(unix)]
 mod own_state;
 #[cfg(unix)]
 pub mod pid1;
