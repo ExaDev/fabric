@@ -9,15 +9,14 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use fabric_control::sealed::{Between, EncryptedMessage, MessageKey};
 use fabric_control::vault::{VaultId, VaultKey, VaultShare, VaultSharing, create_vault};
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
-use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
 use zeroize::Zeroizing;
 
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, hex_encode, write_state_file};
-use crate::routes::{Between, EncryptedMessage, key_exchange};
 
 type SessionId = [u8; 16];
 
@@ -136,11 +135,11 @@ impl FabricDaemon {
             .get(&host)
             .cloned()
             .ok_or_else(|| FabricError::NotFound(format!("holder {} is not joined", hex_encode(&host.0))))?;
-        let exchange = X25519MLKEM768.start().map_err(key_exchange)?;
-        let call = ShareCall::Give { session_id, public_key: exchange.pub_key().to_vec() };
+        let message_key = MessageKey::new()?;
+        let call = ShareCall::Give { session_id, public_key: message_key.public_key().to_vec() };
         let answer = self.call_peer_entry(&peer, PeerFrameOp::SessionShare, encode(&call)?).await?;
         let between = Between { from: host, to: self.identity().host_id };
-        let share = VaultShare::from_cbor(&decode::<EncryptedMessage>(&answer.payload)?.open(exchange, between)?)?;
+        let share = VaultShare::from_cbor(&message_key.open(&decode(&answer.payload)?, between)?)?;
         sharing.check(&share)?;
         Ok(share)
     }
@@ -329,8 +328,8 @@ mod tests {
         untether(a).await;
         tether(a, true).await;
         let give = || {
-            let exchange = X25519MLKEM768.start().unwrap();
-            encode(&ShareCall::Give { session_id: SESSION, public_key: exchange.pub_key().to_vec() }).unwrap()
+            let public_key = MessageKey::new().unwrap().public_key().to_vec();
+            encode(&ShareCall::Give { session_id: SESSION, public_key }).unwrap()
         };
         assert!(b.serve_session_share(a.identity().host_id, &give()).is_ok());
         assert!(matches!(

@@ -9,8 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use fabric_control::sealed::{Between, EncryptedMessage, MessageKey};
 use fabric_control::vault::{create_vault, SealedSecret, VaultId, VaultShare, VaultSharing};
 #[cfg(unix)]
 use fabric_control::vault::VaultKey;
@@ -21,8 +20,6 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
-use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
-use rustls::crypto::ActiveKeyExchange;
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -198,66 +195,6 @@ struct ShareRequest {
     public_key: Vec<u8>,
 }
 
-/// Bytes encrypted to a public key of X25519MLKEM768.
-#[derive(Debug, Encode, Decode)]
-#[cbor(map)]
-pub(crate) struct EncryptedMessage {
-    #[cbor(n(0), with = "minicbor::bytes")]
-    key_share: Vec<u8>,
-    #[cbor(n(1), with = "minicbor::bytes")]
-    ciphertext: Vec<u8>,
-}
-
-/// The two hosts of a message, which it is bound to.
-#[derive(Clone, Copy)]
-pub(crate) struct Between {
-    pub(crate) from: HostId,
-    pub(crate) to: HostId,
-}
-
-impl EncryptedMessage {
-    pub(crate) fn new(public_key: &[u8], between: Between, message: &[u8]) -> FabricResult<Self> {
-        let exchange = X25519MLKEM768.start_and_complete(public_key).map_err(key_exchange)?;
-        let key = message_key(exchange.secret.secret_bytes(), public_key, &exchange.pub_key, between);
-        let ciphertext = cipher(&key)
-            .encrypt(&Nonce::default(), Payload::from(message))
-            .map_err(|_| FabricError::InvalidState("a message is too large to encrypt".into()))?;
-        Ok(Self { key_share: exchange.pub_key, ciphertext })
-    }
-
-    pub(crate) fn open(
-        &self,
-        exchange: Box<dyn ActiveKeyExchange>,
-        between: Between,
-    ) -> FabricResult<Zeroizing<Vec<u8>>> {
-        let public_key = exchange.pub_key().to_vec();
-        let secret = exchange.complete(&self.key_share).map_err(key_exchange)?;
-        let key = message_key(secret.secret_bytes(), &public_key, &self.key_share, between);
-        cipher(&key)
-            .decrypt(&Nonce::default(), Payload::from(&*self.ciphertext))
-            .map(Zeroizing::new)
-            .map_err(|_| FabricError::Denied("a message was not encrypted for this host".into()))
-    }
-}
-
-pub(crate) fn key_exchange(e: rustls::Error) -> FabricError {
-    FabricError::Denied(format!("key exchange: {e}"))
-}
-
-/// Key for one message, whose nonce can therefore be constant.
-fn message_key(secret: &[u8], public_key: &[u8], key_share: &[u8], between: Between) -> Zeroizing<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new_derive_key("fabric-node route vault message v1");
-    // Each part has a length fixed by the key exchange or its type.
-    for part in [secret, public_key, key_share, &between.from.0, &between.to.0] {
-        hasher.update(part);
-    }
-    Zeroizing::new(*hasher.finalize().as_bytes())
-}
-
-fn cipher(key: &[u8; 32]) -> Aes256Gcm {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
-}
-
 fn encode(value: &impl Encode<()>) -> FabricResult<Vec<u8>> {
     minicbor::to_vec(value).map_err(|e| FabricError::InvalidState(format!("encode a route: {e}")))
 }
@@ -270,7 +207,7 @@ fn decode<T: for<'b> Decode<'b, ()>>(bytes: &[u8]) -> FabricResult<T> {
 pub(crate) struct RouteStore {
     dir: PathBuf,
     /// The key that each peer was last given to encrypt a change with.
-    offered: Mutex<BTreeMap<HostId, Box<dyn ActiveKeyExchange>>>,
+    offered: Mutex<BTreeMap<HostId, MessageKey>>,
     /// Held while this host makes a change, since a peer has one offered key for it.
     pub(crate) changing: AsyncMutex<()>,
 }
@@ -454,13 +391,13 @@ impl FabricDaemon {
 
     /// Answer `VaultKey` of the peer `from` with a public key for its next encrypted message.
     pub(crate) fn offer_vault_key(&self, from: HostId) -> FabricResult<Vec<u8>> {
-        let exchange = X25519MLKEM768.start().map_err(key_exchange)?;
-        let public_key = exchange.pub_key().to_vec();
+        let message_key = MessageKey::new()?;
+        let public_key = message_key.public_key().to_vec();
         self.routes
             .offered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(from, exchange);
+            .insert(from, message_key);
         Ok(public_key)
     }
 
@@ -472,14 +409,14 @@ impl FabricDaemon {
 
     /// Decrypt what the peer `from` encrypted with the key that it was last offered, which this uses up.
     pub(crate) fn open_offered(&self, from: HostId, message: &EncryptedMessage) -> FabricResult<Zeroizing<Vec<u8>>> {
-        let exchange = self
+        let message_key = self
             .routes
             .offered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&from)
             .ok_or_else(|| FabricError::Denied("no key was offered for this message".into()))?;
-        message.open(exchange, Between { from, to: self.identity.host_id })
+        message_key.open(message, Between { from, to: self.identity.host_id })
     }
 
     async fn apply_route_change(&self, change: &VaultChange) -> FabricResult<()> {
@@ -571,15 +508,15 @@ impl FabricDaemon {
             .get(&holder)
             .cloned()
             .ok_or_else(|| FabricError::NotFound(format!("holder {} is not joined", hex_encode(&holder.0))))?;
-        let exchange = X25519MLKEM768.start().map_err(key_exchange)?;
+        let message_key = MessageKey::new()?;
         let request = ShareRequest {
             key: key.clone(),
             record,
-            public_key: exchange.pub_key().to_vec(),
+            public_key: message_key.public_key().to_vec(),
         };
         let answer = self.call_peer_entry(&peer, PeerFrameOp::VaultShare, encode(&request)?).await?;
         let between = Between { from: holder, to: self.identity.host_id };
-        let share = VaultShare::from_cbor(&decode::<EncryptedMessage>(&answer.payload)?.open(exchange, between)?)?;
+        let share = VaultShare::from_cbor(&message_key.open(&decode(&answer.payload)?, between)?)?;
         sharing.check(&share)?;
         if share.holder() != holder {
             return Err(FabricError::Denied(format!("holder {} gave the share of another", hex_encode(&holder.0))));

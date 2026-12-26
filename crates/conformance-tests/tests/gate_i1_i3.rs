@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::{Signer, SigningKey};
 use cascade_leasefs::LocalCasLeaseStore;
 use fabric_checkpoint::loops::{CasRebalanceLoop, StripeHealthRecord, WorkloadFailoverLoop};
+use fabric_control::sealed::{Between, EncryptedMessage, MessageKey};
 use fabric_control::{BootQuotePayload, ControlQuorum};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::{CoDelVerdict, ProxyLifecycleState, SessionProxyController};
@@ -185,6 +186,7 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
     assert_eq!(topo, vec!["storage".to_string(), "worker".to_string()]);
     quorum.advance_ownership_epoch(MemberId([1u8; 32]), 2).await.unwrap();
 
+    let guest_key = MessageKey::new().unwrap();
     let att_nonce = quorum.issue_attestation_nonce(voters[1]).await.unwrap();
     let quote_bytes = minicbor::to_vec(sign_cose1(
         &signers[1],
@@ -194,13 +196,17 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
             nonce: att_nonce,
             profile_kind: "sev-snp".into(),
             measurements_digest: Digest32([0x42; 32]),
+            ephemeral_public_key: guest_key.public_key().to_vec(),
         })
         .unwrap(),
         b"fabric-boot-quote",
     ))
     .unwrap();
-    let kek = quorum.release_kek(voters[1], &quote_bytes).await.unwrap();
-    assert_eq!(kek.len(), 32);
+    let kek = [0x5a; 32];
+    let released = quorum.release_kek(voters[1], &quote_bytes, &kek).await.unwrap();
+    let released: EncryptedMessage = minicbor::decode(&released).unwrap();
+    let between = Between { from: voters[0], to: voters[1] };
+    assert_eq!(guest_key.open(&released, between).unwrap().as_slice(), kek);
 
     // Minority partition (2/5) fails closed cleanly.
     quorum.set_voter_offline(voters[2], true);

@@ -1118,6 +1118,7 @@ dependencies = [
  "fabric-traits",
  "getrandom 0.4.4",
  "minicbor",
+ "rustls",
  "serde",
  "tokio",
  "zeroize",
