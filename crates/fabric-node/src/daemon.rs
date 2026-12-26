@@ -1775,6 +1775,22 @@ pub struct PeerEntry {
     pub connect_addr: String,
 }
 
+impl PeerEntry {
+    /// Refuse `op` for a peer that does not report that it understands it.
+    pub(crate) fn check_understands(&self, op: PeerFrameOp) -> FabricResult<()> {
+        let Some(name) = crate::capabilities::needed_for(op) else {
+            return Ok(());
+        };
+        if self.meta.capabilities.iter().flatten().any(|known| known == name) {
+            return Ok(());
+        }
+        Err(FabricError::Unsupported(format!(
+            "peer {} does not report {name}",
+            self.meta.node_name
+        )))
+    }
+}
+
 /// Final result of a blocking `core.vz` boot: the guest's serial output, or the driver error.
 type VzOutcome = Result<String, String>;
 
