@@ -1395,6 +1395,10 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
             Err(e) => refuse(&mut stream, &e)?,
         },
+        GuestAgentReq::ReplaceSecrets { secrets } => match crate::secrets::replace(&secrets) {
+            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
+            Err(e) => refuse(&mut stream, &e)?,
+        },
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;
         }

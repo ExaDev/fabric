@@ -188,6 +188,12 @@ pub enum GuestAgentReq {
         #[n(1)]
         request: Box<GuestAgentReq>,
     },
+    /// Replace the secrets of the guest, which are files in `/run/fabric/secrets`, with these. Answered with `Ack` once every file is there. An agent that does not know this refuses it.
+    #[n(17)]
+    ReplaceSecrets {
+        #[n(0)]
+        secrets: Vec<SecretFile>,
+    },
     /// Make the snapshot `digest` with `epoch` the root file system of the isolated commands that start after the answer, which is `RootfsAdvanced`. The guest reads it with `GuestFleetReq::RootfsImage`. Commands that run already keep theirs. After an `Error` no command may start that needs this epoch.
     #[n(21)]
     AdvanceRootfs {
@@ -211,6 +217,26 @@ pub enum GuestAgentReq {
         #[n(3)]
         workload_group: Option<EntityId>,
     },
+}
+
+/// A secret for the programs of a guest. Its `Debug` form does not have the value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct SecretFile {
+    /// Name of the file, without a directory.
+    #[n(0)]
+    pub name: String,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub value: Vec<u8>,
+}
+
+impl std::fmt::Debug for SecretFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFile")
+            .field("name", &self.name)
+            .field("bytes", &self.value.len())
+            .finish()
+    }
 }
 
 /// Response sent from the guest `AF_VSOCK` agent back to host `fabricd`.

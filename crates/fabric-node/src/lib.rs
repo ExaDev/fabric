@@ -41,6 +41,7 @@ pub mod stop_signal;
 pub mod swap_tier;
 mod usage_receipts;
 mod vips;
+mod vm_resources;
 pub mod workspace;
 mod workspace_sync;
 

@@ -62,6 +62,7 @@ use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
     GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq,
     GuestFleetResp, GuestLoopbackRoute, GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
+    SecretFile,
 };
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
@@ -598,6 +599,14 @@ pub enum DaemonControlReq {
     PlanBorrowDrain {
         #[n(0)]
         units: i64,
+    },
+    /// Replace the secrets of a running VM of this host with `secrets`, which its programs read as the files `/run/fabric/secrets/<name>`. All of them change at once, and a name that is not in `secrets` is removed. Answered with `Ack` once the files are there, or with `Error`, as for a VM of another host: the link between hosts is not encrypted.
+    #[n(38)]
+    VmReplaceSecrets {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        secrets: Vec<SecretFile>,
     },
     /// What a rollout asks of the microVM that is a member of a stack, on whichever host of the fleet it is.
     #[n(44)]
@@ -1936,6 +1945,16 @@ pub struct FabricDaemon {
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
+}
+
+/// The answer to a request that has no result.
+fn acknowledge(outcome: FabricResult<()>) -> DaemonControlResp {
+    match outcome {
+        Ok(()) => DaemonControlResp::Ack,
+        Err(e) => DaemonControlResp::Error {
+            message: e.to_string(),
+        },
+    }
 }
 
 impl std::fmt::Debug for FabricDaemon {
@@ -3878,6 +3897,9 @@ impl FabricDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonControlReq::VmReplaceSecrets { vm_id_hex, secrets } => {
+                acknowledge(self.vm_replace_secrets(&vm_id_hex, secrets).await)
+            }
             DaemonControlReq::VmShell { .. } => DaemonControlResp::Error {
                 message: "VmShell must be handled as a streaming upgrade".into(),
             },
@@ -9109,6 +9131,19 @@ pub(crate) mod tests {
         };
         assert_eq!(wire_field(&enroll, 1), (30, b"\x63org".to_vec()));
         assert_eq!(wire_field(&enroll, 2), (30, minicbor::to_vec(signed_ownership()).unwrap()));
+
+        let secrets = DaemonControlReq::VmReplaceSecrets {
+            vm_id_hex: "vm".into(),
+            secrets: vec![SecretFile {
+                name: "k".into(),
+                value: vec![1, 2],
+            }],
+        };
+        assert_eq!(wire_field(&secrets, 0), (38, b"\x62vm".to_vec()));
+        assert_eq!(
+            wire_field(&secrets, 1),
+            (38, b"\x81\xa2\x00\x61k\x01\x42\x01\x02".to_vec())
+        );
     }
 
     /// Clients outside this repository read the list, so its place is fixed too.
@@ -9341,6 +9376,7 @@ pub(crate) mod tests {
                             signalled.notify_one();
                             GuestAgentResp::Ack
                         }
+                        GuestAgentReq::ReplaceSecrets { .. } => GuestAgentResp::Ack,
                         other => GuestAgentResp::Error { message: format!("refused {other:?}") },
                     };
                     write_framed_bytes(&mut stream, &minicbor::to_vec(&reply).unwrap())
