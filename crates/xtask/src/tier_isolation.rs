@@ -2,7 +2,7 @@
 //!
 //! Tier A (scheduler, control plane, proxy, lineage, telemetry pipeline, ledger and the frozen
 //! contracts) holds no hypervisor, OCI, FUSE or platform FFI assumption, no closed runtime enum,
-//! and no dispatch on a literal runtime id. The standalone libraries are composed in few crates, and every other crate reaches them through `fabric-traits`. Five rules enforce that:
+//! and no dispatch on a literal runtime id. The standalone libraries are composed in few crates, and every other crate reaches them through `fabric-traits`. Six rules enforce that:
 //!
 //! 1. Classification: every workspace crate is listed in [`TIER_A`] or [`NOT_TIER_A`], so a new
 //!    crate cannot escape the check by being unlisted.
@@ -15,6 +15,7 @@
 //!    exempt from the enum and runtime-id rules because tests construct values of every runtime.
 //! 5. VMM drivers: the sources of a crate outside [`VMM_DRIVER_USERS`] do not name the driver trait
 //!    of `core.kvm`, so a VM is claimed and released only through `ExecutionRuntime`.
+//! 6. Ports: a crate in [`PORTS_ONLY`] depends on no workspace crate but the frozen contracts, so it is given what it needs of the others behind the traits of `fabric-traits` (any dependency kind).
 
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::BTreeSet;
@@ -74,6 +75,12 @@ pub const COMPOSER_USERS: &[&str] = &["fabric-cli"];
 
 /// Crates that name the driver trait of `core.kvm`: the one that declares it, the one that implements and calls it, and the tests that hold the drivers to it.
 pub const VMM_DRIVER_USERS: &[&str] = &["fabric-traits", "fabric-vmm", "conformance-tests"];
+
+/// Crates that get every other part of the fabric injected.
+pub const PORTS_ONLY: &[&str] = &["fabric-oci"];
+
+/// The frozen contracts, which every crate may depend on.
+const CONTRACTS: &[&str] = &["fabric-schema", "fabric-traits"];
 
 /// Names of the driver trait of `core.kvm` and of its module.
 const VMM_DRIVER_NAMES: &[&str] = &["kvm_internal", "VmmDriver"];
@@ -227,6 +234,17 @@ pub fn check_crates(crates: &[CrateInfo]) -> Vec<String> {
                 errors.push(format!(
                     "crate '{}' depends on '{}', through which it could reach the standalone libraries",
                     c.name, dep.name
+                ));
+            }
+        }
+    }
+    for c in crates.iter().filter(|c| PORTS_ONLY.contains(&c.name.as_str())) {
+        for dep in c.dependencies.iter().map(|dep| dep.name.as_str()) {
+            // Rule 3 already covers a composer.
+            if listed.contains(dep) && !CONTRACTS.contains(&dep) && !LIBRARY_COMPOSERS.contains(&dep) {
+                errors.push(format!(
+                    "crate '{}' depends on '{dep}', which it may use only through fabric-traits",
+                    c.name
                 ));
             }
         }

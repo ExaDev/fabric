@@ -612,6 +612,7 @@ async fn chaos_08_seam_07_hybrid_fuse_io_uring_recall() {
         BTreeMap::from([(h1, sk1.verifying_key())]),
     ));
     let oci = FabricOciRuntime::new(
+        quorum.clone(),
         quorum,
         h1,
         FabricId([8, 0, 0, 0, 1]),
@@ -1020,6 +1021,7 @@ async fn chaos_14_seam_13_static_gang_hrw_and_pod_microvm() {
         BTreeMap::from([(h1, sk1.verifying_key())]),
     ));
     let oci = FabricOciRuntime::new(
+        q.clone(),
         q,
         h1,
         FabricId([14, 0, 0, 0, 1]),

@@ -1147,7 +1147,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "ed25519-dalek",
- "fabric-control",
  "fabric-schema",
  "fabric-traits",
  "minicbor",

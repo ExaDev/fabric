@@ -407,7 +407,8 @@ pub async fn run_stack_cmd(
         StackSubCmd::ImportOci { bundle_file } => {
             let bundle: OciStackBundleSpec = read_json(&bundle_file)?;
             let oci = FabricOciRuntime::new(
-                Arc::clone(&quorum),
+                quorum.clone(),
+                quorum.clone(),
                 local_host,
                 fabric_id,
                 OciArtifactPolicy::Permissive,
