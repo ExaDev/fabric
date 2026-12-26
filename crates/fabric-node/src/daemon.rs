@@ -2814,7 +2814,7 @@ impl FabricDaemon {
         digest: Digest32,
     ) -> FabricResult<()> {
         let object = self.read_cas_object(digest).await?;
-        self.replicate_chunks_batched_to_peer(peer, &object.chunks[..1])
+        self.replicate_chunks_batched_to_peer(peer, &object.chunks)
             .await?;
         Ok(())
     }

@@ -46,7 +46,7 @@ pub type SwapId = [u8; 16];
 
 /// The swap device of a VM of this host. Everything that serves swap to the VM uses this device, be it the network block device in the guest or a block device of the hypervisor.
 pub fn swap_device_of_vm(vm_id_hex: &str) -> SwapId {
-    short_hash(b"fabric/swap-device/v1", &[&[u8::from(vm_id_hex.is_empty())]])
+    short_hash(b"fabric/swap-device/v1", &[vm_id_hex.as_bytes()])
 }
 
 fn short_hash(domain: &[u8], parts: &[&[u8]]) -> [u8; 16] {
@@ -554,7 +554,6 @@ impl SwapTier {
             .map(|(index, shard)| (index, shard.holder, shard.digest))
             .collect();
         waiting.sort_by_key(|(index, host, _)| (self.is_suspect(*host), *index));
-        waiting.truncate(wanted);
         let mut waiting = waiting.into_iter();
         let mut good: Vec<(u8, Vec<u8>)> = Vec::new();
         while good.len() < wanted {
