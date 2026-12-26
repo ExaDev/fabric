@@ -30,7 +30,7 @@ use tokio::net::TcpStream;
 use tokio::net::UnixListener;
 #[cfg(unix)]
 use crate::daemon_m16::TcpStreamOrUnix;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::daemon::{
     DaemonControlResp, DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp,
@@ -46,6 +46,7 @@ use crate::shadow_live::{
     evaluate_shadow_live_admission,
 };
 use crate::ssh_proxy::VmTcpProxyReq;
+use crate::stop_signal::StopSignal;
 use crate::workspace::{WorkspaceBundleManifest, WorkspaceState, owner_store};
 use fabric_vmm::guest_owner::OwnerStore;
 
@@ -305,7 +306,7 @@ pub(crate) struct ShadowSessionState {
     pub pending_epoch: u64,
     pub pending_ram_pages: Vec<RamPageEntry>,
     pub pending_disk_blocks: Vec<DiskBlockEntry>,
-    pub stop_notify: Arc<Notify>,
+    pub stop_notify: Arc<StopSignal>,
     pub cancelled: Arc<AtomicBool>,
     pub epoch_in_flight: Arc<AsyncMutex<()>>,
 }
@@ -786,7 +787,7 @@ impl FabricDaemon {
         };
         if let Some(old_st) = old_shadow {
             old_st.cancelled.store(true, Ordering::SeqCst);
-            old_st.stop_notify.notify_waiters();
+            old_st.stop_notify.stop();
             if let Some(old_mig) = self.live_mig_staging.lock().await.remove(&old_st.mig_id) {
                 let _ = self.ch_driver.quiesce(old_mig.dst_vm_id).await;
             }
@@ -912,7 +913,7 @@ impl FabricDaemon {
                     pending_epoch: 0,
                     pending_ram_pages: Vec::new(),
                     pending_disk_blocks: Vec::new(),
-                    stop_notify: Arc::new(Notify::new()),
+                    stop_notify: Arc::new(StopSignal::default()),
                     cancelled: Arc::new(AtomicBool::new(false)),
                     epoch_in_flight: Arc::new(AsyncMutex::new(())),
                 },
@@ -977,7 +978,7 @@ impl FabricDaemon {
             .await?;
         let restore_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        let fleet_shutdown = Arc::new(Notify::new());
+        let fleet_shutdown = Arc::new(StopSignal::default());
         let last_local_ws_hash = compute_local_ws_hash(&st.workspace_dir, owner_store(true)).ok();
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
         let info = DaemonVmInfo {
@@ -1614,7 +1615,7 @@ impl FabricDaemon {
                 };
                 if let Some(st) = removed {
                     st.cancelled.store(true, Ordering::SeqCst);
-                    st.stop_notify.notify_waiters();
+                    st.stop_notify.stop();
                     if let Some(cst) = self.core_vmm_mig_staging.lock().await.remove(&st.mig_id) {
                         self.cleanup_core_vmm_staging_entry(cst).await;
                     }
@@ -1724,7 +1725,7 @@ impl FabricDaemon {
         {
             if let Some(st) = self.shadow_sessions.lock().await.remove(vm_name) {
                 st.cancelled.store(true, Ordering::SeqCst);
-                st.stop_notify.notify_waiters();
+                st.stop_notify.stop();
                 if let Some(cst) = self.core_vmm_mig_staging.lock().await.remove(&st.mig_id) {
                     self.cleanup_core_vmm_staging_entry(cst).await;
                 }
@@ -1793,7 +1794,7 @@ impl FabricDaemon {
             st.role = "promoted".to_string();
             st.promoted = true;
             st.rto_ms = Some(rto_ms);
-            st.stop_notify.notify_waiters();
+            st.stop_notify.stop();
             return Ok(st.to_status());
         }
         Err(FabricError::NotFound("shadow session disappeared".into()))
@@ -1908,7 +1909,7 @@ impl FabricDaemon {
         let begin_resp: LiveMigBeginResp = minicbor::decode(&begin_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
 
-        let stop_notify = Arc::new(Notify::new());
+        let stop_notify = Arc::new(StopSignal::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let epoch_in_flight = Arc::new(AsyncMutex::new(()));
         let now_ms = BootTime::now().as_millis();
@@ -2032,7 +2033,7 @@ impl FabricDaemon {
             .await
         {
             cancelled.store(true, Ordering::SeqCst);
-            stop_notify.notify_waiters();
+            stop_notify.stop();
             self.shadow_sessions.lock().await.remove(&canonical_name);
             let req = WitnessVoteReq::RequestDegrade {
                 vm_name: canonical_name.clone(),
@@ -2919,7 +2920,7 @@ mod tests {
                 pending_epoch: 0,
                 pending_ram_pages: Vec::new(),
                 pending_disk_blocks: Vec::new(),
-                stop_notify: Arc::new(Notify::new()),
+                stop_notify: Arc::new(StopSignal::default()),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 epoch_in_flight: Arc::new(AsyncMutex::new(())),
             },

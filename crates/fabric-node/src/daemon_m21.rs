@@ -33,7 +33,7 @@ use tokio::net::{UnixListener, UnixStream};
 type FleetListener = UnixListener;
 #[cfg(not(unix))]
 type FleetListener = ();
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::daemon::{
     DaemonControlResp, DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp,
@@ -52,6 +52,7 @@ use crate::shadow_live::{
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
+use crate::stop_signal::StopSignal;
 use crate::usage_receipts::parse_vm_id;
 use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
@@ -827,7 +828,7 @@ impl FabricDaemon {
         };
         if let Some(old_st) = old_shadow {
             old_st.cancelled.store(true, Ordering::SeqCst);
-            old_st.stop_notify.notify_waiters();
+            old_st.stop_notify.stop();
             if let Some(old_cst) = self.core_vmm_mig_staging.lock().await.remove(&old_st.mig_id) {
                 self.cleanup_core_vmm_staging_entry(old_cst).await;
             }
@@ -957,7 +958,7 @@ impl FabricDaemon {
                     pending_epoch: 0,
                     pending_ram_pages: Vec::new(),
                     pending_disk_blocks: Vec::new(),
-                    stop_notify: Arc::new(Notify::new()),
+                    stop_notify: Arc::new(StopSignal::default()),
                     cancelled: Arc::new(AtomicBool::new(false)),
                     epoch_in_flight: Arc::new(AsyncMutex::new(())),
                 },
@@ -1089,7 +1090,7 @@ impl FabricDaemon {
         let _ = fs::remove_dir_all(&st.snap_dir);
         let restore_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        let fleet_shutdown = Arc::new(Notify::new());
+        let fleet_shutdown = Arc::new(StopSignal::default());
         let last_local_ws_hash = compute_local_ws_hash(&st.workspace_dir, owner_store(false)).ok();
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
         let state_label = if st.unmodified {
@@ -1196,7 +1197,7 @@ impl FabricDaemon {
             return;
         };
         st.cancelled.store(true, Ordering::SeqCst);
-        st.stop_notify.notify_waiters();
+        st.stop_notify.stop();
         // Immediately notify shadow peer and all witnesses in parallel before draining
         // epoch_in_flight, so shadow_watcher never sees >350ms silence during an active snapshot.
         let req = WitnessVoteReq::RequestDegrade {
@@ -1986,7 +1987,7 @@ impl FabricDaemon {
         let begin_resp: CoreVmmMigBeginResp = minicbor::decode(&begin_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
 
-        let stop_notify = Arc::new(Notify::new());
+        let stop_notify = Arc::new(StopSignal::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let epoch_in_flight = Arc::new(AsyncMutex::new(()));
         let now_ms = BootTime::now().as_millis();
@@ -2111,7 +2112,7 @@ impl FabricDaemon {
             .await
         {
             cancelled.store(true, Ordering::SeqCst);
-            stop_notify.notify_waiters();
+            stop_notify.stop();
             self.shadow_sessions.lock().await.remove(&canonical_name);
             let _ = call_worker(
                 &api_sock,
@@ -3044,7 +3045,7 @@ pub(crate) mod tests {
                 pending_epoch: 0,
                 pending_ram_pages: Vec::new(),
                 pending_disk_blocks: Vec::new(),
-                stop_notify: Arc::new(Notify::new()),
+                stop_notify: Arc::new(StopSignal::default()),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 epoch_in_flight: Arc::new(AsyncMutex::new(())),
             },
@@ -3112,7 +3113,7 @@ pub(crate) mod tests {
                 pending_epoch: 0,
                 pending_ram_pages: Vec::new(),
                 pending_disk_blocks: Vec::new(),
-                stop_notify: Arc::new(Notify::new()),
+                stop_notify: Arc::new(StopSignal::default()),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 epoch_in_flight: Arc::new(AsyncMutex::new(())),
             },

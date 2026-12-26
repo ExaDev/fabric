@@ -10,11 +10,12 @@ use std::time::Duration;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::daemon::{FabricDaemon, PeerFrameOp, WorkspaceSyncPushReq};
+use crate::stop_signal::StopSignal;
 use crate::workspace::{
     FetchedWorkspace, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState, WorkspaceTree,
     owner_store,
@@ -129,7 +130,6 @@ impl FabricDaemon {
     /// Watch the workspace of the microVM `vm_id_hex` of this host, and send each change to the microVMs of this host and to the peers that share its workspace id. The task ends when the microVM or the daemon stops. `None` if the microVM is gone or shares no workspace.
     pub(crate) async fn watch_workspace(&self, vm_id_hex: &str) -> Option<JoinHandle<()>> {
         let (mut watcher, stopped) = WorkspaceWatcher::of(self, vm_id_hex).await?;
-        // Made once, before the task starts: `notify_waiters` wakes only those that already exist, so one made per look would miss a notification that comes during a look.
         let vm_stopped = stopped.notified_owned();
         let daemon_stopped = Arc::clone(&self.shutdown_notify).notified_owned();
         Some(tokio::spawn(async move {
@@ -175,7 +175,7 @@ struct Attempt {
 
 impl WorkspaceWatcher {
     /// The watcher of the microVM `vm_id_hex` of `daemon`, and what notifies when that microVM stops.
-    async fn of(daemon: &FabricDaemon, vm_id_hex: &str) -> Option<(Self, Arc<Notify>)> {
+    async fn of(daemon: &FabricDaemon, vm_id_hex: &str) -> Option<(Self, Arc<StopSignal>)> {
         let vms = daemon.vms.lock().await;
         let vm = vms.get(vm_id_hex)?;
         let watcher = Self {
@@ -316,7 +316,7 @@ mod tests {
         dir: PathBuf,
         last_synced: Arc<AsyncMutex<Option<Digest32>>>,
         last_local: Arc<AsyncMutex<Option<Digest32>>>,
-        stop: Arc<Notify>,
+        stop: Arc<StopSignal>,
     }
 
     impl FakeVm {
@@ -327,7 +327,7 @@ mod tests {
             let vm = vms.get_mut(&id).unwrap();
             vm.workspace_dir = Some(dir.clone());
             vm.info.workspace_id = Some(SHARED.into());
-            let stop = Arc::new(Notify::new());
+            let stop = Arc::new(StopSignal::default());
             vm.fleet_shutdown = Some(Arc::clone(&stop));
             *vm.last_local_ws_hash.lock().await = Some(compute_local_ws_hash(&dir, OwnerStore::Recorded).unwrap());
             Self {
@@ -480,7 +480,7 @@ mod tests {
         let [a, _b] = &enrolled_pair(tmp.path()).await;
         let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
         let watcher = vm_a.watch(a).await;
-        vm_a.stop.notify_waiters();
+        vm_a.stop.stop();
         tokio::time::timeout(ARRIVAL_LIMIT, watcher).await.expect("the watcher ends").unwrap();
     }
 }

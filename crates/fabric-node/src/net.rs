@@ -9,7 +9,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
+
+use crate::stop_signal::StopSignal;
 
 pub const FABRIC_DNS_SUFFIX: &str = ".fabric.internal";
 pub const FABRIC_BRIDGE_DEFAULT: &str = "fabricbr0";
@@ -187,7 +188,7 @@ pub async fn forward_dns_upstream(pkt: &[u8], upstreams: &[SocketAddr]) -> Optio
 /// all other domains upstream.
 pub async fn spawn_fabric_dns_server<F, Fut>(
     bind_addr: SocketAddr,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<StopSignal>,
     resolve_fn: F,
 ) -> std::io::Result<SocketAddr>
 where
@@ -342,7 +343,7 @@ pub fn handle_dhcp_packet(pkt: &[u8], leases: &mut DhcpLeaseTable) -> Option<Vec
 #[cfg(target_os = "linux")]
 pub async fn spawn_bridge_dhcp_server(
     bridge_name: &str,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     spawn_bridge_dhcp_server_with_leases(
         bridge_name,
@@ -357,7 +358,7 @@ pub async fn spawn_bridge_dhcp_server(
 pub async fn spawn_bridge_dhcp_server_with_leases(
     bridge_name: &str,
     leases: Arc<Mutex<DhcpLeaseTable>>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     if !std::path::Path::new("/sys/class/net").join(bridge_name).exists() {
         return Ok(());
@@ -400,7 +401,7 @@ pub async fn spawn_bridge_dhcp_server_with_leases(
 #[cfg(not(target_os = "linux"))]
 pub async fn spawn_bridge_dhcp_server(
     _bridge_name: &str,
-    _shutdown: Arc<Notify>,
+    _shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     Ok(())
 }
@@ -409,7 +410,7 @@ pub async fn spawn_bridge_dhcp_server(
 pub async fn spawn_bridge_dhcp_server_with_leases(
     _bridge_name: &str,
     _leases: Arc<std::sync::Mutex<DhcpLeaseTable>>,
-    _shutdown: Arc<Notify>,
+    _shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     Ok(())
 }
