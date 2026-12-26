@@ -42,6 +42,8 @@ pub const POOL_PROCESS_STATE: &str = "pool_process_state";
 pub const VM_SECRETS: &str = "vm_secrets";
 /// `VmAttachBind`.
 pub const VM_BINDS: &str = "vm_binds";
+/// `VmPublishPort`.
+pub const VM_PUBLISH: &str = "vm_publish";
 /// `ProxyRoutePut`, `ProxyRouteRemove` and `ProxyRoutes`.
 pub const PROXY_ROUTES: &str = "proxy_routes";
 /// `StackMember`.
@@ -105,6 +107,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
     (VM_SECRETS, &[(38, None)], &[]),
     (VM_BINDS, &[(39, None)], &[]),
+    (VM_PUBLISH, &[(40, None)], &[PeerFrameOp::ListenerSync]),
     (
         PROXY_ROUTES,
         &[(41, None), (42, None), (43, None)],
