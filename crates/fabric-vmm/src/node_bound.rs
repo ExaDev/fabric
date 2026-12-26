@@ -1,14 +1,13 @@
-//! [`NodeBoundHandler`] of `core.kvm`: passthrough devices of the VMs that Cloud Hypervisor runs on this host, and their live migration.
+//! [`NodeBoundHandler`] of `core.kvm`: passthrough devices of the VMs that Cloud Hypervisor runs on this host, and which of those VMs may move to another host.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use fabric_schema::identity::HostId;
-use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{FabricError, FabricResult, NodeBoundHandler};
+use tokio::sync::OwnedMutexGuard;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cloud_hypervisor::{ChApiClient, CloudHypervisorDriver};
@@ -17,22 +16,44 @@ use crate::{CoreKvmRuntime, KvmSlotState};
 /// Time between two looks at a VM that is giving up a device.
 const UNPLUG_POLL: Duration = Duration::from_millis(20);
 
-/// Where a VM is sent by live migration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MigrationTarget {
-    /// `tcp:<host>:<port>` or `unix:<path>`, on which the VMM of the target host is listening.
-    pub destination_url: String,
-    /// Directory with the client certificate, its key and the CA of the target. Without one, a TCP migration has no protection of its own.
-    pub tls_dir: Option<PathBuf>,
+/// Carries sessions to other hosts.
+#[async_trait]
+pub trait SessionMover: Send + Sync {
+    /// Move the VM of `session_id` to `target_host` with everything that it runs on (its state and memory, its disks, its workspace, its swap and its address), and end the session here once all of that has arrived.
+    ///
+    /// After an error the VM still runs here and its session is still recorded.
+    async fn move_session(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()>;
 }
 
-/// Makes another host ready to receive a VM.
-#[async_trait]
-pub trait MigrationTargets: Send + Sync {
-    /// Have `target_host` start a VMM that waits for the VM of `session_id`, and return where it listens.
+/// Keeps devices from being plugged into a session that is on its way to another host.
+#[derive(Debug)]
+#[must_use = "a device can be plugged in again once this is dropped"]
+pub struct MoveHold {
+    _devices: OwnedMutexGuard<BTreeSet<String>>,
+}
+
+impl CoreKvmRuntime<CloudHypervisorDriver> {
+    /// Hold `session_id` for a move to another host.
     ///
-    /// The migration can fail before it reaches the target, so the target gives up waiting by itself.
-    async fn prepare(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<MigrationTarget>;
+    /// # Errors
+    ///
+    /// [`FabricError::HeldNodeBound`] while the VM has a device passed through to it, because a device cannot move with it.
+    pub async fn hold_for_move(&self, session_id: [u8; 16]) -> FabricResult<MoveHold> {
+        let devices = self.slot(session_id).await?.held_devices.lock_owned().await;
+        if let Some(bdf) = devices.first() {
+            return Err(FabricError::HeldNodeBound(format!("the session still holds {bdf}")));
+        }
+        Ok(MoveHold { _devices: devices })
+    }
+
+    async fn slot(&self, session_id: [u8; 16]) -> FabricResult<KvmSlotState> {
+        self.sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))
+    }
 }
 
 /// Request to the present users of a device that they reach `target_state`.
@@ -47,30 +68,20 @@ pub struct ResourceYield {
 /// A device must be bound to `vfio-pci` before it is plugged in.
 pub struct KvmNodeBoundHandler {
     runtime: Arc<CoreKvmRuntime<CloudHypervisorDriver>>,
-    targets: Arc<dyn MigrationTargets>,
+    mover: Arc<dyn SessionMover>,
     yields: UnboundedSender<ResourceYield>,
     unplug_timeout: Duration,
 }
 
 impl KvmNodeBoundHandler {
-    /// Handle the sessions of `runtime`. Requests to yield a device go to `yields`. A guest has `unplug_timeout` to let go of a device.
+    /// Handle the sessions of `runtime`, which `mover` carries to other hosts. Requests to yield a device go to `yields`. A guest has `unplug_timeout` to let go of a device.
     pub fn new(
         runtime: Arc<CoreKvmRuntime<CloudHypervisorDriver>>,
-        targets: Arc<dyn MigrationTargets>,
+        mover: Arc<dyn SessionMover>,
         yields: UnboundedSender<ResourceYield>,
         unplug_timeout: Duration,
     ) -> Self {
-        Self { runtime, targets, yields, unplug_timeout }
-    }
-
-    async fn slot(&self, session_id: [u8; 16]) -> FabricResult<KvmSlotState> {
-        self.runtime
-            .sessions
-            .lock()
-            .await
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))
+        Self { runtime, mover, yields, unplug_timeout }
     }
 
     async fn plug(client: &ChApiClient, held: &mut BTreeSet<String>, bdf: String) -> FabricResult<()> {
@@ -111,25 +122,17 @@ impl KvmNodeBoundHandler {
 
 #[async_trait]
 impl NodeBoundHandler for KvmNodeBoundHandler {
-    /// Move the VM of `session_id` to `target_host` by live migration. The session has ended here once this succeeds.
+    /// Move the session to `target_host`. It has ended here once this succeeds.
     ///
     /// # Errors
     ///
-    /// [`FabricError::HeldNodeBound`] while the VM holds a device, because a device cannot move with it. After any error the session is still recorded here. The VM still runs here as well, unless the error says that its VMM is gone.
+    /// [`FabricError::HeldNodeBound`] while the VM holds a device, because a device cannot move with it. After any error the session is still recorded here.
     async fn evacuate_to_host(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()> {
         if target_host == self.runtime.host_id {
             return Ok(());
         }
-        let slot = self.slot(session_id).await?;
-        let held = slot.held_devices.lock().await;
-        if let Some(bdf) = held.first() {
-            return Err(FabricError::HeldNodeBound(format!("the session still holds {bdf}")));
-        }
-        let target = self.targets.prepare(session_id, target_host).await?;
-        self.runtime.driver().migrate(slot.vm_id, &target).await?;
-        self.runtime.driver().quiesce(slot.vm_id).await?;
-        self.runtime.sessions.lock().await.remove(&session_id);
-        Ok(())
+        let _hold = self.runtime.hold_for_move(session_id).await?;
+        self.mover.move_session(session_id, target_host).await
     }
 
     /// Plug the device at `pci_bdf` of this host into the VM of `session_id`, or unplug it. Plugging in a device that the session holds does nothing.
@@ -139,7 +142,7 @@ impl NodeBoundHandler for KvmNodeBoundHandler {
     /// [`FabricError::HeldNodeBound`] when the guest does not let go of the device in time. The session then still holds it, and the call can be repeated.
     async fn vfio_hotplug(&self, session_id: [u8; 16], pci_bdf: &str, attach: bool) -> FabricResult<()> {
         let bdf = parse_bdf(pci_bdf)?;
-        let slot = self.slot(session_id).await?;
+        let slot = self.runtime.slot(session_id).await?;
         let client = self.runtime.driver().api_client(slot.vm_id).await?;
         let mut held = slot.held_devices.lock().await;
         if attach {
@@ -166,7 +169,7 @@ impl NodeBoundHandler for KvmNodeBoundHandler {
 
     /// Whether the session cannot go dormant: it holds a device, or a device or the VM is on the move.
     async fn block_dormant_if_held(&self, session_id: [u8; 16]) -> FabricResult<bool> {
-        let slot = self.slot(session_id).await?;
+        let slot = self.runtime.slot(session_id).await?;
         let blocked = slot.held_devices.try_lock().map_or(true, |held| !held.is_empty());
         Ok(blocked)
     }

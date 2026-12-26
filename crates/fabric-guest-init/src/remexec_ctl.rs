@@ -1,226 +1,154 @@
-//! In-guest `remexec` depth-1 offload controller listening on `/run/fabric/remexec.sock`.
-//!
-//! Tracks active depth-1 local PIDs (auto-pruned via `/proc/<pid>`) and reads `/proc/pressure/*`
-//! so the 2nd+ concurrent or PSI-pressured depth-1 command transparently offloads to warm peers.
+//! Decides for each command of a guest whether it goes to a peer. The preload library asks over `/run/fabric/remexec.sock`, and the agent of the exec hook asks directly, so both count the same commands.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use remexec::placement::{
+    ClusterHeadroom, ExecDemand, HeadroomPolicy, PeerHeadroom, PlacementPolicy, parse_pressure_bp,
+};
 
 pub const REMEXEC_CTL_SOCK: &str = "/run/fabric/remexec.sock";
 pub const REMEXEC_STATS_PATH: &str = "/run/fabric/remexec-stats.json";
 pub const CLUSTER_HEADROOM_PATH: &str = "/run/fabric/cluster-headroom.json";
-pub const PSI_OFFLOAD_THRESHOLD_BP: u32 = 1000; // 10.00% some avg10
 
-/// Return `true` for CPU/RAM-heavy single commands eligible for placement onto a larger idle
-/// same-architecture peer even when `active_count == 0` (`M22-5`).
-pub fn is_heavy_single_command(cmd: &str) -> bool {
-    let base = cmd.rsplit('/').next().unwrap_or(cmd);
-    if matches!(
-        base,
-        "cargo"
-            | "rustc"
-            | "cc"
-            | "clang"
-            | "clang++"
-            | "gcc"
-            | "g++"
-            | "c++"
-            | "ld"
-            | "lld"
-            | "ld.lld"
-            | "mold"
-            | "cmake"
-            | "ninja"
-            | "make"
-            | "ffmpeg"
-            | "llama-cli"
-            | "llama-server"
-            | "pytest"
-    ) {
-        return true;
-    }
-    if let Ok(extra) = std::env::var("FABRIC_REMEXEC_HEAVY_CMDS") {
-        return extra
-            .split([',', ':', ' '])
-            .any(|tok| !tok.is_empty() && tok == base);
-    }
-    false
+/// `some avg10` of `/proc/pressure/<resource>` in basis points, and 0 on a kernel that does not measure it.
+pub(crate) fn pressure_bp(resource: &str) -> u32 {
+    let measured = fs::read_to_string(Path::new("/proc/pressure").join(resource));
+    measured.ok().as_deref().and_then(parse_pressure_bp).unwrap_or(0)
 }
 
-/// Extended depth-1 offload decision factoring in heavy single commands and live cluster headroom.
-#[allow(clippy::too_many_arguments)]
-pub fn decide_offload_with_headroom(
-    active_count: usize,
-    psi_cpu_bp: u32,
-    psi_mem_bp: u32,
-    force: bool,
-    cmd: &str,
-    local_vcpus: u32,
-    best_peer_vcpus: u32,
-    prefer_peers: bool,
-) -> bool {
-    if force
-        || active_count >= 1
-        || psi_cpu_bp >= PSI_OFFLOAD_THRESHOLD_BP
-        || psi_mem_bp >= PSI_OFFLOAD_THRESHOLD_BP
-    {
-        return true;
-    }
-    if is_heavy_single_command(cmd)
-        && (prefer_peers
-            || (local_vcpus > 0 && best_peer_vcpus >= local_vcpus.saturating_mul(2)))
-    {
-        return true;
-    }
-    false
-}
-
-fn read_cluster_headroom() -> (u32, u32) {
-    let Ok(raw) = fs::read_to_string(CLUSTER_HEADROOM_PATH) else {
-        return (0, 0);
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return (0, 0);
-    };
-    let lv = val
-        .get("local_vcpus")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let pv = val
-        .get("best_peer_vcpus")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    (lv, pv)
-}
-
-/// Parse `some avg10=12.34 ...` from Linux `/proc/pressure/{cpu,memory}` into basis points (`1234`).
-pub fn parse_psi_some_avg10_bp(contents: &str) -> u32 {
-    for line in contents.lines() {
-        if let Some(rest) = line.trim().strip_prefix("some ") {
-            for tok in rest.split_whitespace() {
-                if let Some(val) = tok.strip_prefix("avg10=") {
-                    if let Ok(f) = val.parse::<f64>() {
-                        return (f.clamp(0.0, 100.0) * 100.0).round() as u32;
-                    }
-                }
-            }
-        }
-    }
-    0
-}
-
-/// Decision state machine for depth-1 `execve` offloading.
-pub fn decide_offload(active_count: usize, psi_cpu_bp: u32, psi_mem_bp: u32, force: bool) -> bool {
-    decide_offload_with_headroom(active_count, psi_cpu_bp, psi_mem_bp, force, "", 0, 0, false)
-}
-
-#[derive(Default)]
-struct CtlState {
-    active_pids: BTreeSet<u32>,
+/// The commands that run in this guest, and what it knows of the peers.
+#[derive(Debug, Default)]
+pub struct Controller {
+    policy: PlacementPolicy,
+    headroom: Mutex<Option<ClusterHeadroom>>,
+    /// Processes that were told to run here. Those that have ended are removed before each decision.
+    active: Mutex<BTreeSet<u32>>,
     local_count: AtomicU64,
     offload_count: AtomicU64,
 }
 
-fn prune_dead_pids(pids: &mut BTreeSet<u32>) {
-    pids.retain(|pid| Path::new(&format!("/proc/{pid}")).exists());
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn read_psi_file(path: &str) -> u32 {
-    fs::read_to_string(path)
-        .map(|s| parse_psi_some_avg10_bp(&s))
-        .unwrap_or(0)
+impl Controller {
+    pub fn new(policy: PlacementPolicy) -> Self {
+        Self { policy, ..Self::default() }
+    }
+
+    /// With the policy that `FABRIC_REMEXEC_PREFER_PEERS` and `FABRIC_REMEXEC_HEAVY_CMDS` describe.
+    pub fn from_env() -> Self {
+        let prefer_peers = std::env::var("FABRIC_REMEXEC_PREFER_PEERS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let parallel = std::env::var("FABRIC_REMEXEC_HEAVY_CMDS").unwrap_or_default();
+        Self::new(PlacementPolicy {
+            headroom: if prefer_peers { HeadroomPolicy::PreferPeer } else { HeadroomPolicy::default() },
+            parallel_programs: parallel
+                .split([',', ':', ' '])
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        })
+    }
+
+    /// What the host last said of the cluster. Until then no command goes to a peer unless it is forced to.
+    pub fn set_headroom(&self, headroom: ClusterHeadroom) {
+        *lock(&self.headroom) = Some(headroom);
+    }
+
+    /// Whether `program` is one of those that go to a larger peer for its processors. None of them talks to a terminal.
+    pub fn is_parallel(&self, program: &str) -> bool {
+        // Alone in an idle guest, only such a program leaves for any peer there is.
+        let policy = PlacementPolicy { headroom: HeadroomPolicy::PreferPeer, ..self.policy.clone() };
+        let demand = ExecDemand { program, active: 0, psi_cpu_bp: 0, psi_mem_bp: 0 };
+        let some_peer = PeerHeadroom { node_name: String::new(), vcpus: 1, mem_free_bytes: 0 };
+        let headroom = ClusterHeadroom {
+            local_vcpus: 1,
+            local_mem_bytes: 0,
+            best_peer: Some(some_peer),
+            total_vcpus: 2,
+            total_mem_bytes: 0,
+        };
+        policy.offload(&demand, &headroom).is_some()
+    }
+
+    /// Whether the process `pid`, which is about to become `program`, goes to a peer. One that does not counts as a command of this guest until it ends.
+    pub fn offload(&self, pid: u32, program: &str, force: bool) -> bool {
+        let pressure = [pressure_bp("cpu"), pressure_bp("memory")];
+        self.offload_under(pressure, pid, program, force)
+    }
+
+    /// [`Self::offload`] with the pressure on the processors and on the memory of this guest.
+    pub fn offload_under(
+        &self,
+        [psi_cpu_bp, psi_mem_bp]: [u32; 2],
+        pid: u32,
+        program: &str,
+        force: bool,
+    ) -> bool {
+        let mut active = lock(&self.active);
+        active.retain(|&other| other != pid && Path::new(&format!("/proc/{other}")).exists());
+        let demand = ExecDemand { program, active: active.len(), psi_cpu_bp, psi_mem_bp };
+        let offload = force
+            || lock(&self.headroom)
+                .as_ref()
+                .is_some_and(|headroom| self.policy.offload(&demand, headroom).is_some());
+        let count = if offload {
+            &self.offload_count
+        } else {
+            active.insert(pid);
+            &self.local_count
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        let stats = serde_json::json!({
+            "local_count": self.local_count.load(Ordering::Relaxed),
+            "offload_count": self.offload_count.load(Ordering::Relaxed),
+            "active_pids": active.len(),
+            "psi_cpu_bp": psi_cpu_bp,
+            "psi_mem_bp": psi_mem_bp,
+            "last_cmd": program,
+            "last_action": if offload { "OFFLOAD" } else { "LOCAL" },
+        });
+        // Only for whoever looks at the guest.
+        let _ = fs::write(REMEXEC_STATS_PATH, format!("{stats}\n"));
+        offload
+    }
 }
 
-fn write_stats(state: &CtlState, psi_cpu_bp: u32, psi_mem_bp: u32, last_cmd: &str, last_action: &str) {
-    let json = serde_json::json!({
-        "local_count": state.local_count.load(Ordering::Relaxed),
-        "offload_count": state.offload_count.load(Ordering::Relaxed),
-        "active_pids": state.active_pids.len(),
-        "psi_cpu_bp": psi_cpu_bp,
-        "psi_mem_bp": psi_mem_bp,
-        "last_cmd": last_cmd,
-        "last_action": last_action,
-    });
-    let _ = fs::create_dir_all("/run/fabric");
-    let _ = fs::write(REMEXEC_STATS_PATH, format!("{json}\n"));
-}
+/// Answer the questions of the preload library on [`REMEXEC_CTL_SOCK`]: a line with the process, the name of its program and `1` to force it, answered by `OFFLOAD` or `LOCAL`.
+pub fn spawn_remexec_listener(controller: Arc<Controller>) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
-/// Spawn the `/run/fabric/remexec.sock` Unix listener serving `OFFLOAD` / `LOCAL` decisions.
-pub fn spawn_remexec_listener() {
-    #[cfg(unix)]
-    std::thread::spawn(|| {
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
+    fn answer(controller: &Controller, mut stream: UnixStream) -> std::io::Result<()> {
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line)?;
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|pid| pid.parse().ok()) else {
+            return Ok(());
+        };
+        let program = parts.next().unwrap_or("");
+        let force = parts.next() == Some("1");
+        let offload = controller.offload(pid, program, force);
+        stream.write_all(if offload { b"OFFLOAD\n" } else { b"LOCAL\n" })
+    }
 
+    std::thread::spawn(move || {
         let _ = fs::create_dir_all("/run/fabric");
         let _ = fs::remove_file(REMEXEC_CTL_SOCK);
         let Ok(listener) = UnixListener::bind(REMEXEC_CTL_SOCK) else {
             return;
         };
         let _ = fs::set_permissions(REMEXEC_CTL_SOCK, fs::Permissions::from_mode(0o666));
-        let state = Arc::new(Mutex::new(CtlState::default()));
-        if let Ok(g) = state.lock() {
-            write_stats(&g, 0, 0, "", "ready");
-        }
-        for conn in listener.incoming() {
-            let Ok(mut stream) = conn else {
-                continue;
-            };
-            let st = Arc::clone(&state);
-            std::thread::spawn(move || {
-                let mut line = String::new();
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(c) => c,
-                    Err(_) => return,
-                });
-                if reader.read_line(&mut line).is_err() {
-                    return;
-                }
-                let mut parts = line.split_whitespace();
-                let pid = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                let cmd = parts.next().unwrap_or("");
-                let force = parts.next() == Some("1");
-                let psi_cpu = read_psi_file("/proc/pressure/cpu");
-                let psi_mem = read_psi_file("/proc/pressure/memory");
-                let (local_vcpus, best_peer_vcpus) = read_cluster_headroom();
-                let prefer_peers = std::env::var("FABRIC_REMEXEC_PREFER_PEERS")
-                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-
-                let offload = if let Ok(mut g) = st.lock() {
-                    prune_dead_pids(&mut g.active_pids);
-                    g.active_pids.remove(&pid);
-                    let off = decide_offload_with_headroom(
-                        g.active_pids.len(),
-                        psi_cpu,
-                        psi_mem,
-                        force,
-                        cmd,
-                        local_vcpus,
-                        best_peer_vcpus,
-                        prefer_peers,
-                    );
-                    if off {
-                        g.offload_count.fetch_add(1, Ordering::Relaxed);
-                        write_stats(&g, psi_cpu, psi_mem, cmd, "OFFLOAD");
-                    } else {
-                        if pid > 0 {
-                            g.active_pids.insert(pid);
-                        }
-                        g.local_count.fetch_add(1, Ordering::Relaxed);
-                        write_stats(&g, psi_cpu, psi_mem, cmd, "LOCAL");
-                    }
-                    off
-                } else {
-                    false
-                };
-                let reply = if offload { b"OFFLOAD\n".as_slice() } else { b"LOCAL\n".as_slice() };
-                let _ = stream.write_all(reply);
-                let _ = stream.flush();
-            });
+        for stream in listener.incoming().flatten() {
+            let controller = Arc::clone(&controller);
+            // A command that has gone does not wait for its answer.
+            std::thread::spawn(move || answer(&controller, stream));
         }
     });
 }
@@ -229,21 +157,62 @@ pub fn spawn_remexec_listener() {
 mod tests {
     use super::*;
 
+    fn with_peer(policy: PlacementPolicy, vcpus: u32) -> Controller {
+        let controller = Controller::new(policy);
+        controller.set_headroom(ClusterHeadroom {
+            local_vcpus: 4,
+            local_mem_bytes: 1 << 33,
+            best_peer: Some(PeerHeadroom { node_name: "peer".into(), vcpus, mem_free_bytes: 1 << 33 }),
+            total_vcpus: 4 + vcpus,
+            total_mem_bytes: 1 << 34,
+        });
+        controller
+    }
+
+    /// A process that lives as long as the test.
+    fn this() -> u32 {
+        std::process::id()
+    }
+
     #[test]
-    fn parses_psi_and_enforces_depth1_concurrency_policy() {
-        let sample = "some avg10=12.50 avg60=3.10 avg300=1.00 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-        assert_eq!(parse_psi_some_avg10_bp(sample), 1250);
-        assert!(!decide_offload(0, 0, 0, false));
-        assert!(decide_offload(1, 0, 0, false));
-        assert!(decide_offload(0, 1000, 0, false));
-        assert!(decide_offload(0, 0, 1500, false));
-        assert!(decide_offload(0, 0, 0, true));
-        assert!(is_heavy_single_command("/usr/bin/cargo"));
-        assert!(is_heavy_single_command("ffmpeg"));
-        assert!(!is_heavy_single_command("ls"));
-        assert!(!decide_offload_with_headroom(0, 0, 0, false, "cargo", 4, 4, false));
-        assert!(decide_offload_with_headroom(0, 0, 0, false, "cargo", 4, 8, false));
-        assert!(decide_offload_with_headroom(0, 0, 0, false, "cargo", 4, 4, true));
-        assert!(!decide_offload_with_headroom(0, 0, 0, false, "echo", 4, 20, true));
+    fn a_command_goes_to_a_peer_for_a_reason() {
+        const IDLE: [u32; 2] = [0, 0];
+        let equal = with_peer(PlacementPolicy::default(), 4);
+        assert!(!equal.offload_under(IDLE, this(), "cargo", false));
+        assert!(equal.offload_under([1_000, 0], this(), "ls", false));
+        assert!(equal.offload_under([0, 1_500], this(), "ls", false));
+        assert!(equal.offload_under(IDLE, this(), "ls", true));
+
+        let larger = with_peer(PlacementPolicy::default(), 8);
+        assert!(larger.offload_under(IDLE, this(), "cargo", false));
+        assert!(!larger.offload_under(IDLE, this(), "ls", false));
+
+        let alone = Controller::default();
+        assert!(!alone.offload_under([5_000, 5_000], this(), "cargo", false), "there is no peer");
+        assert!(alone.offload_under(IDLE, this(), "ls", true));
+    }
+
+    #[test]
+    fn a_parallel_program_is_known_by_its_name() {
+        let controller = Controller::new(PlacementPolicy {
+            headroom: HeadroomPolicy::LocalOnly,
+            parallel_programs: vec!["bazel".into()],
+        });
+        for (program, parallel) in [("/usr/bin/cargo", true), ("bazel", true), ("vim", false)] {
+            assert_eq!(controller.is_parallel(program), parallel, "{program}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_command_goes_to_a_peer_while_the_first_one_runs() {
+        let controller = with_peer(PlacementPolicy::default(), 4);
+        let mut first = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        assert!(!controller.offload_under([0, 0], first.id(), "sleep", false));
+        assert!(!controller.offload_under([0, 0], first.id(), "sleep", false), "it is not a second one");
+        assert!(controller.offload_under([0, 0], this(), "ls", false));
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert!(!controller.offload_under([0, 0], this(), "ls", false));
     }
 }

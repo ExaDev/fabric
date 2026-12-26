@@ -9,7 +9,6 @@ pub mod fsevents_watch;
 pub mod hvf_driver;
 pub mod hvf_vmm;
 pub mod iokit_preempt;
-pub mod metal_compute;
 pub mod vz_driver;
 
 use std::path::Path;

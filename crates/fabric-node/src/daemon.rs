@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
@@ -24,6 +24,8 @@ use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use linkd_fabric::LinkdUnderlayDiscovery;
 use minicbor::{Decode, Encode};
 use overwire::{LinkdUnderlays, OverwireController, UnderlayAddr, derive_vm_vip};
+use remexec::fleet::InflightOffloads;
+use remexec::warm::WarmPool;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,7 +39,10 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::durable_disk::DurableDiskStore;
 use crate::enrolment::SignedOwnership;
 use crate::failover::ClusterVmLease;
+use crate::gpu_rpc::GpuSessions;
+use crate::gpu_session::{GpuCommand, GpuDevices};
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
+use crate::vm_slots::{SlotContent, SlotKind, VmSlots};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
 use crate::offload::OffloadTarget;
 use crate::peer_paths::PeerPaths;
@@ -47,8 +52,10 @@ use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionM
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::stop_signal::StopSignal;
+use crate::tunnel::{Tunnel, TunnelConfig};
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
+use crate::warm_vms::{StartWarmVm, WarmVms, WithHostKernel};
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
@@ -66,12 +73,11 @@ use fabric_schema::guest_rpc::{
 };
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
-use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
-use fabric_vmm::LocalSandboxVmmDriver;
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::core_vmm::driver::CoreVmmDriver;
 use fabric_vmm::guest_owner::OwnerStore;
+use fabric_vmm::node_bound::MoveHold;
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -635,6 +641,32 @@ pub enum DaemonControlReq {
         #[cbor(n(1), with = "minicbor::bytes")]
         challenge: [u8; 32],
     },
+    /// Give a machine the owner that `certificate` states. Answered with `Ack`.
+    #[n(48)]
+    TransferMachine {
+        /// A [`fabric_schema::ownership::MachineOwnershipCertificate`] that follows the present one.
+        #[n(0)]
+        certificate: fabric_schema::cose::CoseSignEnvelope,
+        /// The [`fabric_schema::ownership::MachineAdminDelegation`] chain from the present owner to who signed, empty when the owner did.
+        #[n(1)]
+        delegations: Vec<fabric_schema::cose::CoseSignEnvelope>,
+    },
+    /// Stop trusting the key of a machine for good, and end its ownership and its membership. Answered with `Ack`.
+    #[n(49)]
+    RevokeMachine {
+        /// A [`fabric_schema::ownership::MachineRevocation`] that follows the present certificate.
+        #[n(0)]
+        revocation: fabric_schema::cose::CoseSignEnvelope,
+        /// As for `TransferMachine`.
+        #[n(1)]
+        delegations: Vec<fabric_schema::cose::CoseSignEnvelope>,
+    },
+    /// Ask for the present ownership certificate of `host_id`, which a transfer and a revocation have to follow. Answered with `MachineCertificate`.
+    #[n(50)]
+    MachineCertificate {
+        #[n(0)]
+        host_id: HostId,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -723,33 +755,6 @@ impl VmCommand {
                 cwd: self.cwd,
                 env: self.env,
                 stdin,
-            }
-        };
-        surroundings.around(request)
-    }
-
-    /// The request that runs the command in a mount namespace of its own, on the root filesystem of `rootfs_epoch`.
-    #[cfg(unix)]
-    pub(crate) fn into_isolated_request(mut self, stdin: Vec<u8>, rootfs_epoch: u64) -> GuestAgentReq {
-        let needs_process_support = self.needs_process_support();
-        let surroundings = self.take_surroundings();
-        let request = if needs_process_support {
-            GuestAgentReq::ExecIsolatedProcess {
-                argv: self.argv,
-                cwd: self.cwd,
-                env: self.env,
-                stdin,
-                rootfs_epoch,
-                exec_id: self.exec_id,
-                process: self.process,
-            }
-        } else {
-            GuestAgentReq::ExecIsolated {
-                argv: self.argv,
-                cwd: self.cwd,
-                env: self.env,
-                stdin,
-                rootfs_epoch,
             }
         };
         surroundings.around(request)
@@ -1018,6 +1023,9 @@ pub enum DaemonControlResp {
     },
     #[n(34)]
     EnrolmentProof(#[n(0)] fabric_schema::cose::CoseSign1Envelope),
+    /// Answer to the request of the same name.
+    #[n(35)]
+    MachineCertificate(#[n(0)] fabric_schema::cose::CoseSignEnvelope),
 }
 
 #[repr(u8)]
@@ -1098,12 +1106,7 @@ pub(crate) enum PeerFrameOp {
     UdpExchangeRemote = 39,
     #[n(40)]
     UnixConnectRemote = 40,
-    #[n(41)]
-    GpuCudaRpc = 41,
-    #[n(42)]
-    GpuMetalCompute = 42,
-    #[n(43)]
-    GpuMetalComputeMulti = 43,
+    // 41 to 43 were GPU calls that belonged to no session. They are not to be used again.
     #[n(44)]
     LiveMigBegin = 44,
     #[n(45)]
@@ -1187,15 +1190,18 @@ pub(crate) enum PeerFrameOp {
     /// A usage receipt for the consumer to counter-sign, which it answers with both signatures.
     #[n(80)]
     UsageReceiptCounterSign = 80,
+    /// A call of a guest to the GPU of the receiver, or the renewal or the end of the session that such calls belong to, a `GpuSessionReq`.
+    #[n(81)]
+    GpuSession = 81,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct RemoteVmMigrateReq {
+pub(crate) struct RemoteVmMigrateReq {
     #[n(0)]
-    vm_id_hex: String,
+    pub(crate) vm_id_hex: String,
     #[n(1)]
-    target_peer: String,
+    pub(crate) target_peer: String,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -1629,11 +1635,12 @@ fn load_machine_owners(state_dir: &Path) -> FabricResult<MachineOwnershipRegistr
     MachineOwnershipRegistry::from_cbor(&bytes)
 }
 
-/// Record every owner in `owners` in `ledger`.
+/// Record every owner in `owners` in `ledger`, and none for a host that `owners` holds as revoked.
 pub(crate) fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegistry) -> FabricResult<()> {
     owners
         .owners()
-        .try_for_each(|o| ledger.set_owner_principal(o.host_id, o.owner_principal.0.clone()))
+        .try_for_each(|o| ledger.set_owner_principal(o.host_id, o.owner_principal.0.clone()))?;
+    owners.revoked_hosts().try_for_each(|host| ledger.remove_owner_principal(*host))
 }
 
 /// Atomically write `<state_dir>/<name>` (`0600` on Unix).
@@ -1900,13 +1907,15 @@ pub struct FabricDaemon {
     pub(crate) disk_store: Arc<DurableDiskStore>,
     pub(crate) paths: PeerPaths,
     pub(crate) vips: Arc<VipDirectory>,
+    tunnel: Arc<AsyncMutex<Option<Tunnel>>>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
     pub(crate) swap_shards: Arc<crate::swap_tier::SwapShardHost>,
-    pub(crate) warm_pool_size: usize,
-    pub(crate) warm_slots: Arc<AsyncMutex<Vec<String>>>,
-    pub(crate) warm_peer_vms: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m19::WarmPeerVm>>>,
+    /// The warm microVMs for the commands of peers. The task that maintains them owns the pool, which has a clone of this daemon.
+    pub(crate) warm_pool: Weak<WarmPool<WarmVms>>,
+    /// Warm microVMs that waited for a command when the pool was last looked at.
+    pub(crate) warm_slots_ready: Arc<AtomicU32>,
     /// Held while a warm microVM starts or gets another root file system.
     pub(crate) warm_peer_boot_lock: Arc<AsyncMutex<()>>,
     /// The disk that each warm microVM may read, by its id, with the epoch of the snapshot.
@@ -1914,7 +1923,8 @@ pub struct FabricDaemon {
     pub(crate) last_rootfs_sync_sig: Arc<AsyncMutex<BTreeMap<String, RootfsSyncSig>>>,
     pub(crate) ssh_proxy: SshSessionProxy,
     ssh_proxy_addr: Arc<AsyncMutex<Option<SocketAddr>>>,
-    pub(crate) inflight_offloads: Arc<std::sync::Mutex<BTreeMap<HostId, u32>>>,
+    /// Commands that this host has sent to peers and that have not ended. A command counts for as long as its `ChosenPeer` lives, or `remexec` counts it.
+    pub(crate) inflight_offloads: InflightOffloads,
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
@@ -1926,9 +1936,8 @@ pub struct FabricDaemon {
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     loopback_routes: Arc<AsyncMutex<BTreeMap<u16, GuestLoopbackRoute>>>,
-    pub(crate) ch_driver: Arc<CloudHypervisorDriver>,
+    pub(crate) slots: Arc<VmSlots>,
     pub(crate) core_vmm_driver: Arc<CoreVmmDriver>,
-    sandbox_driver: Arc<LocalSandboxVmmDriver>,
     pub(crate) vms: Arc<AsyncMutex<BTreeMap<String, TrackedDaemonVm>>>,
     pub(crate) live_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::LiveMigStaging>>>,
     pub(crate) core_vmm_mig_staging: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m21::CoreVmmMigStaging>>>,
@@ -1942,6 +1951,8 @@ pub struct FabricDaemon {
     adopt: Arc<FabricAdoptBridge>,
     pub(crate) req_seq: Arc<AtomicU64>,
     pub(crate) host_sandbox: Arc<HostSandbox>,
+    pub(crate) gpu_devices: Arc<GpuDevices>,
+    pub(crate) gpu_sessions: Arc<GpuSessions>,
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
@@ -1989,16 +2000,19 @@ impl FabricDaemon {
         extra_authorized_peers: Vec<HostId>,
     ) -> FabricResult<Self> {
         let host_caps = LocalHostCapabilities::probe();
-        Self::start_on_host(config, advertise_addr, extra_authorized_peers, host_caps).await
+        let warm_vms = Arc::new(WithHostKernel);
+        Self::start_on_host(config, advertise_addr, extra_authorized_peers, host_caps, warm_vms).await
     }
 
-    /// Start `FabricDaemon` on a host that has `host_caps`.
+    /// Start `FabricDaemon` on a host that has `host_caps`, and on which `warm_vms` starts the warm microVMs.
     pub(crate) async fn start_on_host(
         config: DaemonConfig,
         advertise_addr: Option<String>,
         extra_authorized_peers: Vec<HostId>,
         host_caps: LocalHostCapabilities,
+        warm_vms: Arc<dyn StartWarmVm>,
     ) -> FabricResult<Self> {
+        let tunnel = TunnelConfig::from_env()?;
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
@@ -2030,6 +2044,9 @@ impl FabricDaemon {
         }
         authorized_set.extend(extra_authorized_peers);
         let machine_owners = load_machine_owners(&config.state_dir)?;
+        for host in machine_owners.revoked_hosts() {
+            authorized_set.remove(host);
+        }
         let ledger_policy = load_ledger_policy(&config.state_dir)?;
         let usage = UsageExchange::open(&config.state_dir, ledger_policy)?;
         let ledger = FabricLedger::new(ledger_policy);
@@ -2077,9 +2094,13 @@ impl FabricDaemon {
         } else {
             PathBuf::from("cloud-hypervisor")
         };
-        let ch_driver = Arc::new(CloudHypervisorDriver::open(&config.state_dir, ch_bin)?);
+        let slots = Arc::new(VmSlots::open(
+            &config.state_dir,
+            CloudHypervisorDriver::open(&config.state_dir, ch_bin)?,
+            identity.host_id,
+            identity.fabric_id,
+        )?);
         let core_vmm_driver = Arc::new(CoreVmmDriver::new(CoreVmmDriver::find_worker_binary()));
-        let sandbox_driver = Arc::new(LocalSandboxVmmDriver::open(&config.state_dir, 4, 4096)?);
 
         let roaming = Arc::new(RoamingSessionManager::default());
         let adopt = Arc::new(FabricAdoptBridge::default());
@@ -2102,13 +2123,9 @@ impl FabricDaemon {
         }
         let ssh_proxy = SshSessionProxy::new(identity.host_id);
 
-        let warm_pool_size = std::env::var("FABRIC_WARM_POOL_SIZE")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
         let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas))?);
         let swap_shards = Arc::new(crate::swap_tier::SwapShardHost::new(Arc::clone(&cas)));
-        let daemon = Self {
+        let mut daemon = Self {
             config: config.clone(),
             identity,
             host_caps: Arc::new(host_caps),
@@ -2117,19 +2134,19 @@ impl FabricDaemon {
             disk_store,
             paths,
             vips: Arc::new(vips),
+            tunnel: Arc::default(),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_tier,
             swap_shards,
-            warm_pool_size,
-            warm_slots: Arc::new(AsyncMutex::new(Vec::new())),
-            warm_peer_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            warm_pool: Weak::new(),
+            warm_slots_ready: Arc::default(),
             warm_peer_boot_lock: Arc::new(AsyncMutex::new(())),
             rootfs_images: Arc::new(AsyncMutex::new(BTreeMap::new())),
             last_rootfs_sync_sig: Arc::new(AsyncMutex::new(BTreeMap::new())),
             ssh_proxy,
             ssh_proxy_addr: Arc::new(AsyncMutex::new(None)),
-            inflight_offloads: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            inflight_offloads: InflightOffloads::default(),
             elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
@@ -2140,9 +2157,8 @@ impl FabricDaemon {
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             loopback_routes: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            ch_driver,
+            slots,
             core_vmm_driver,
-            sandbox_driver,
             vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             live_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
             core_vmm_mig_staging: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -2155,10 +2171,16 @@ impl FabricDaemon {
             adopt,
             req_seq: Arc::new(AtomicU64::new(1)),
             host_sandbox: Arc::default(),
+            gpu_devices: Arc::default(),
+            gpu_sessions: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
             shutdown_notify: Arc::new(StopSignal::default()),
         };
+        let warm_pool = Arc::new_cyclic(|warm_pool| {
+            daemon.warm_pool = warm_pool.clone();
+            WarmPool::new(WarmVms::new(daemon.clone(), warm_vms))
+        });
 
         let tcp_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -2279,19 +2301,22 @@ impl FabricDaemon {
 
         // Background ClusterVmLease gossip, standby_shadow P3 warm sync, and T_max failover watchdog.
         let warm_daemon = daemon.clone();
-        warm_daemon.maintain_warm_pool_once().await;
+        let host = warm_daemon.local_meta().load();
+        warm_daemon.maintain_warm_vms_once(&warm_pool, &host).await;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = warm_daemon.shutdown_notify.notified() => break,
                     () = tokio::time::sleep(Duration::from_secs(10)) => {
-                        warm_daemon.maintain_warm_pool_once().await;
+                        let host = warm_daemon.local_meta().load();
+                        warm_daemon.maintain_warm_vms_once(&warm_pool, &host).await;
                     }
                 }
             }
         });
 
         daemon.spawn_swap_maintenance();
+        daemon.spawn_gpu_session_renewal();
 
         let failover_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -2421,6 +2446,11 @@ impl FabricDaemon {
         });
 
         tokio::spawn(crate::peer_paths::run_monitor(daemon.clone(), monitor));
+
+        if let Some(config) = tunnel {
+            let tunnel = Tunnel::open(config, daemon.clone()).await?;
+            *daemon.tunnel.lock().await = Some(tunnel);
+        }
 
         let elastic_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -2589,7 +2619,7 @@ impl FabricDaemon {
             psi_cpu_some_avg10_bp: Some(crate::workspace::probe_psi_some_avg10_bp(
                 "/proc/pressure/cpu",
             )),
-            warm_slots_ready: self.warm_slots.try_lock().ok().map(|g| g.len() as u32),
+            warm_slots_ready: Some(self.warm_slots_ready.load(Ordering::Relaxed)),
             capabilities: Some(crate::capabilities::names()),
         }
     }
@@ -2660,8 +2690,13 @@ impl FabricDaemon {
         self.authorized_peers.lock().await.iter().copied().collect()
     }
 
-    /// Enroll a peer key and persist `<state_dir>/authorized_peers`.
+    /// Enroll a peer key and persist `<state_dir>/authorized_peers`. Fails with `Denied` for a host whose key is revoked.
     pub async fn enroll_peer(&self, host_id: HostId) -> FabricResult<()> {
+        // Held until the peer is recorded, so a revocation comes before or after this and not in between.
+        let owners = self.machine_owners.lock().await;
+        if owners.revoked_hosts().any(|revoked| *revoked == host_id) {
+            return Err(FabricError::Denied("the key of the host is revoked".into()));
+        }
         let mut auth = self.authorized_peers.lock().await;
         auth.insert(host_id);
         write_authorized_peers_file(&self.config.state_dir, &auth)
@@ -3152,9 +3187,6 @@ impl FabricDaemon {
                 | PeerFrameOp::ExecBinaryRemote
                 | PeerFrameOp::ExecBinaryProcessRemote
                 | PeerFrameOp::GpuDispatchRemote
-                | PeerFrameOp::GpuCudaRpc
-                | PeerFrameOp::GpuMetalCompute
-                | PeerFrameOp::GpuMetalComputeMulti
         ) {
             self.refuse_overdue_consumer(env.sender_host_id)?;
         }
@@ -3439,8 +3471,13 @@ impl FabricDaemon {
             PeerFrameOp::VmMigrateRemote => {
                 let req: RemoteVmMigrateReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmMigrateRemote: {e}")))?;
+                let vm_id_hex = self
+                    .resolve_local_vm_id(&req.vm_id_hex)
+                    .await
+                    .ok_or_else(|| FabricError::NotFound(format!("vm {} not found", req.vm_id_hex)))?;
+                let _hold = self.hold_vm_for_move(&vm_id_hex).await?;
                 let res = self
-                    .vm_migrate_local_live(&req.vm_id_hex, &req.target_peer)
+                    .vm_migrate_local_live(&vm_id_hex, &req.target_peer)
                     .await?;
                 let bytes = minicbor::to_vec(&res).map_err(|e| {
                     FabricError::InvalidState(format!("encode VmMigrateRemote resp: {e}"))
@@ -3451,7 +3488,7 @@ impl FabricDaemon {
                 let vm_id_hex: String = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode WorkspacePackRemote: {e}"))
                 })?;
-                let manifest = self.pack_local_workspace(&vm_id_hex).await?;
+                let manifest = self.pack_workspace_to_boot(&vm_id_hex).await?;
                 let bytes = minicbor::to_vec(&manifest).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspaceBundleManifest: {e}"))
                 })?;
@@ -3468,6 +3505,7 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode hydrate count: {e}")))?;
                 Ok((PeerFrameOp::WorkspaceHydrateRemote, bytes))
             }
+            PeerFrameOp::GpuSession => self.handle_gpu_session(env.sender_host_id, &env.payload).await,
             other => {
                 if let Some(res) = self
                     .handle_m16_peer_op(env.sender_host_id, other, &env.payload)
@@ -3480,8 +3518,6 @@ impl FabricDaemon {
                     .handle_swap_peer_op(env.sender_host_id, other, &env.payload)
                     .await
                 {
-                    res
-                } else if let Some(res) = self.handle_m18_peer_op(other, &env.payload).await {
                     res
                 } else if let Some(res) = self
                     .handle_m20_peer_op(env.sender_host_id, other, &env.payload)
@@ -4004,6 +4040,22 @@ impl FabricDaemon {
                 Ok(proof) => DaemonControlResp::EnrolmentProof(proof),
                 Err(e) => DaemonControlResp::Error { message: e.to_string() },
             },
+            DaemonControlReq::TransferMachine { certificate, delegations } => {
+                match self.transfer_machine(certificate, &delegations).await {
+                    Ok(()) => DaemonControlResp::Ack,
+                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
+                }
+            }
+            DaemonControlReq::RevokeMachine { revocation, delegations } => {
+                match self.revoke_machine(revocation, &delegations).await {
+                    Ok(()) => DaemonControlResp::Ack,
+                    Err(e) => DaemonControlResp::Error { message: e.to_string() },
+                }
+            }
+            DaemonControlReq::MachineCertificate { host_id } => match self.machine_certificate(host_id).await {
+                Ok(certificate) => DaemonControlResp::MachineCertificate(certificate),
+                Err(e) => DaemonControlResp::Error { message: e.to_string() },
+            },
             DaemonControlReq::RevokePeer { host_id_hex } => {
                 match parse_host_id_hex(&host_id_hex) {
                     Ok(hid) => match self.revoke_peer(hid).await {
@@ -4030,14 +4082,13 @@ impl FabricDaemon {
                     .map(|h| hex_encode(&h.0))
                     .collect(),
             ),
-            DaemonControlReq::PoolStatus => {
-                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
-                DaemonControlResp::PoolStatus {
-                    total_vcpus,
-                    total_mem_bytes,
-                    nodes,
+            DaemonControlReq::PoolStatus => match self.worker_pool().await.map(|pool| pool.status()) {
+                Ok(GuestFleetResp::PoolStatus { total_vcpus, total_mem_bytes, nodes }) => {
+                    DaemonControlResp::PoolStatus { total_vcpus, total_mem_bytes, nodes }
                 }
-            }
+                Ok(other) => DaemonControlResp::Error { message: format!("status of the worker pool: {other:?}") },
+                Err(e) => DaemonControlResp::Error { message: e.to_string() },
+            },
             DaemonControlReq::PoolExec {
                 nodes,
                 argv,
@@ -4100,7 +4151,7 @@ impl FabricDaemon {
         let kpath = PathBuf::from(&kernel_path);
         let use_live_ch = rt == "core.kvm"
             && kpath.is_file()
-            && self.ch_driver.is_binary_available()
+            && self.slots.cloud_hypervisor().is_binary_available()
             && Path::new("/dev/kvm").exists();
 
         let use_live_vz = rt == RuntimeId::CORE_VZ && kpath.is_file();
@@ -4111,11 +4162,13 @@ impl FabricDaemon {
         }
 
         let mut vz_outcome = None;
+        let kind = SlotKind::of(&rt, use_live_vz || use_live_ch);
+        let content = SlotContent::boot(&kpath, initrd_path.as_deref());
+        let id = self
+            .slots
+            .claim(kind, &content, vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
+            .await?;
         let (vm_id, live_ch, state) = if use_live_vz {
-            let id = self
-                .sandbox_driver
-                .claim_warm_vm(vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
-                .await?;
             vz_outcome = Some(Self::spawn_live_vz(
                 kpath,
                 initrd_path.map(PathBuf::from),
@@ -4125,7 +4178,6 @@ impl FabricDaemon {
             ));
             (id, false, "Running (VZ)".to_string())
         } else if use_live_ch {
-            let id = self.ch_driver.claim_warm_vm(vcpus, memory_bytes).await?;
             let spec = LiveKvmVmSpec {
                 kernel_path: kpath,
                 initrd_path: initrd_path.map(PathBuf::from),
@@ -4139,13 +4191,9 @@ impl FabricDaemon {
                 virtiofs_sockets: Vec::new(),
                 net_taps: Vec::new(),
             };
-            self.ch_driver.boot_live_vm(id, &spec).await?;
+            self.slots.boot(id, &spec).await?;
             (id, true, "Running (KVM)".to_string())
         } else {
-            let id = self
-                .sandbox_driver
-                .claim_warm_vm(vcpus.max(1), memory_bytes.max(16 * 1024 * 1024))
-                .await?;
             (id, false, "Claimed (WarmSlot)".to_string())
         };
 
@@ -4258,8 +4306,8 @@ impl FabricDaemon {
         };
         let timeout = Duration::from_millis(timeout_ms);
         if live_ch {
-            let exited = self.ch_driver.wait_exit(vm_id, timeout).await?;
-            let serial = self.ch_driver.read_serial_log(vm_id).await?;
+            let exited = self.slots.cloud_hypervisor().wait_exit(vm_id, timeout).await?;
+            let serial = self.slots.cloud_hypervisor().read_serial_log(vm_id).await?;
             return Ok((exited, serial));
         }
         if let Some(handle) = live_vz {
@@ -4443,7 +4491,7 @@ impl FabricDaemon {
         let digest = if live_ch {
             // The snapshot starts the processors again when it is taken.
             let _processors = self.claim_processors(vm_id).await?;
-            let (_dir, manifest) = self.ch_driver.snapshot_to_4kb_cas(vm_id, snap_name).await?;
+            let (_dir, manifest) = self.slots.cloud_hypervisor().snapshot_to_4kb_cas(vm_id, snap_name).await?;
             manifest.snapshot_root
         } else {
             let mut hasher = blake3::Hasher::new();
@@ -4776,9 +4824,10 @@ impl FabricDaemon {
                 st_label,
             )
         } else if cfg!(target_os = "macos") && rt == RuntimeId::CORE_VZ {
+            let content = SlotContent::boot(&kpath, eff_initrd.as_deref());
             let id = self
-                .sandbox_driver
-                .claim_warm_vm(eff_vcpus, eff_mem)
+                .slots
+                .claim(SlotKind::AppleVirtualization, &content, eff_vcpus, eff_mem)
                 .await?;
             let id_hex = hex_encode(&id);
             let (attached_disk, eph_disk) = match self.prepare_rootfs_disk(
@@ -4789,7 +4838,7 @@ impl FabricDaemon {
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let _ = self.sandbox_driver.quiesce(id).await;
+                    let _ = self.slots.release(id).await;
                     return Err(e);
                 }
             };
@@ -4830,7 +4879,7 @@ impl FabricDaemon {
                         if let Some(ref p) = eph_disk {
                             let _ = fs::remove_file(p);
                         }
-                        let _ = self.sandbox_driver.quiesce(id).await;
+                        let _ = self.slots.release(id).await;
                         return Err(e);
                     }
                 }
@@ -4882,7 +4931,7 @@ impl FabricDaemon {
                     if let Some(ref p) = eph_disk {
                         let _ = fs::remove_file(p);
                     }
-                    let _ = self.sandbox_driver.quiesce(id).await;
+                    let _ = self.slots.release(id).await;
                     return Err(FabricError::Transport(e));
                 }
             };
@@ -4913,10 +4962,14 @@ impl FabricDaemon {
                 st_label,
             )
         } else if rt == RuntimeId::CORE_KVM
-            && self.ch_driver.is_binary_available()
+            && self.slots.cloud_hypervisor().is_binary_available()
             && Path::new("/dev/kvm").exists()
         {
-            let id = self.ch_driver.claim_warm_vm(eff_vcpus, eff_mem).await?;
+            let content = SlotContent::boot(&kpath, eff_initrd.as_deref());
+            let id = self
+                .slots
+                .claim(SlotKind::CloudHypervisor, &content, eff_vcpus, eff_mem)
+                .await?;
             let id_hex = hex_encode(&id);
             let (attached_disk, eph_disk) = match self.prepare_rootfs_disk(
                 &id_hex,
@@ -4926,7 +4979,7 @@ impl FabricDaemon {
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let _ = self.ch_driver.quiesce(id).await;
+                    let _ = self.slots.release(id).await;
                     return Err(e);
                 }
             };
@@ -4949,14 +5002,15 @@ impl FabricDaemon {
             let mut virtiofs_sockets = Vec::new();
             if CloudHypervisorDriver::find_virtiofsd().is_some() {
                 let fs_sock = self
-                    .ch_driver
+                    .slots
+                    .cloud_hypervisor()
                     .spawn_virtiofsd(id, "workspace", &ws_dir)
                     .await?;
                 virtiofs_sockets.push(("workspace".to_string(), fs_sock));
             }
             let bridge = std::env::var("FABRIC_NET_BRIDGE")
                 .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
-            let net_taps = match self.ch_driver.attach_bridge_tap(id, &bridge).await {
+            let net_taps = match self.slots.cloud_hypervisor().attach_bridge_tap(id, &bridge).await {
                 Ok(Some(pair)) => vec![pair],
                 Ok(None) => Vec::new(),
                 Err(e) => {
@@ -4964,7 +5018,7 @@ impl FabricDaemon {
                     Vec::new()
                 }
             };
-            let vsock_pre = self.ch_driver.vsock_socket_path(id).await?;
+            let vsock_pre = self.slots.cloud_hypervisor().vsock_socket_path(id).await?;
             #[cfg(unix)]
             let (fleet_path, fleet_listener) = if unmodified {
                 (None, None)
@@ -4975,7 +5029,7 @@ impl FabricDaemon {
                         if let Some(ref p) = eph_disk {
                             let _ = fs::remove_file(p);
                         }
-                        let _ = self.ch_driver.quiesce(id).await;
+                        let _ = self.slots.release(id).await;
                         return Err(e);
                     }
                 }
@@ -4999,7 +5053,7 @@ impl FabricDaemon {
                 virtiofs_sockets,
                 net_taps,
             };
-            if let Err(e) = self.ch_driver.boot_live_vm(id, &spec).await {
+            if let Err(e) = self.slots.boot(id, &spec).await {
                 #[cfg(unix)]
                 if let Some(ref fp) = fleet_path {
                     let _ = fs::remove_file(fp);
@@ -5007,10 +5061,9 @@ impl FabricDaemon {
                 if let Some(ref p) = eph_disk {
                     let _ = fs::remove_file(p);
                 }
-                let _ = self.ch_driver.quiesce(id).await;
                 return Err(e);
             }
-            let vsock_path = self.ch_driver.vsock_socket_path(id).await?;
+            let vsock_path = self.slots.cloud_hypervisor().vsock_socket_path(id).await?;
             let st_label = if unmodified {
                 "Running (KVM-Unmodified)".to_string()
             } else {
@@ -5155,7 +5208,8 @@ impl FabricDaemon {
         }
 
         let serial_tail = if live_ch {
-            self.ch_driver
+            self.slots
+                .cloud_hypervisor()
                 .read_serial_log(vm_id)
                 .await
                 .unwrap_or_default()
@@ -5281,6 +5335,7 @@ impl FabricDaemon {
 
         let mut last_err = None;
         let now = BootTime::now();
+        let owners = self.machine_owners.lock().await;
         for rt_str in runtime_candidates {
             let Ok(rt_id) = RuntimeId::new(rt_str) else {
                 continue;
@@ -5290,6 +5345,7 @@ impl FabricDaemon {
             for p in &peers {
                 sched.upsert_host(Self::build_host_capacity_profile(&p.meta, override_any));
             }
+            sched.follow_owners(&owners);
             let req = WorkloadPlacementRequest {
                 entity_id: EntityId(local_meta.host_id.0),
                 tenant_id: "fleet-vm".to_string(),
@@ -5939,7 +5995,20 @@ impl FabricDaemon {
         Ok(dirty_count)
     }
 
-    async fn vm_migrate_local_live(
+    /// Hold the local VM `vm_id_hex` for a move to another host. Fails with `HeldNodeBound` while a device is passed through to it.
+    async fn hold_vm_for_move(&self, vm_id_hex: &str) -> FabricResult<Option<MoveHold>> {
+        let vm_id = self
+            .vms
+            .lock()
+            .await
+            .get(vm_id_hex)
+            .map(|vm| vm.vm_id)
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        self.slots.hold_for_move(vm_id).await
+    }
+
+    /// Move a running local VM to `target_peer`, with its memory, disk, workspace, swap and address. The caller holds the VM for the move.
+    pub(crate) async fn vm_migrate_local_live(
         &self,
         vm_id_hex: &str,
         target_peer: &str,
@@ -5980,7 +6049,7 @@ impl FabricDaemon {
         ))
     }
 
-    async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
+    pub(crate) async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
         let src_loc = self.resolve_vm_owner(vm_id_hex).await?;
         let local_name = self.identity.node_name.clone();
         let dst_peer = if self.is_this_node(target_peer).await {
@@ -6016,6 +6085,11 @@ impl FabricDaemon {
                 "vm {src_vm_id_hex} is already running on {dst_node}"
             )));
         }
+
+        let _hold = match &src_loc {
+            VmLocation::Local(id) => self.hold_vm_for_move(id).await?,
+            VmLocation::Remote(_) => None,
+        };
 
         // Prefer live pre-copy RAM migration on unified ARM64 `core.vmm` pairs (`M21-4`)
         // or same-arch Linux `core.kvm` pairs (`M20-1`), forwarding to the owning peer
@@ -6092,7 +6166,7 @@ impl FabricDaemon {
 
         // 1. Pack source workspace into CAS.
         let manifest = match &src_loc {
-            VmLocation::Local(_) => self.pack_local_workspace(&src_vm_id_hex).await?,
+            VmLocation::Local(_) => self.pack_workspace_to_boot(&src_vm_id_hex).await?,
             VmLocation::Remote(r) => {
                 let payload = minicbor::to_vec(&src_vm_id_hex).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspacePackRemote: {e}"))
@@ -6540,12 +6614,26 @@ impl FabricDaemon {
                 sync_workspace,
                 require_gpu,
             } => {
-                let target = OffloadTarget { peer, arch, require_gpu };
-                let command = VmCommand { argv, ..Default::default() };
-                let resp = self
-                    .serve_fleet_exec(vm_id_hex, target, command, sync_workspace)
-                    .await;
-                if let Ok(b) = send_resp(resp) {
+                let resp = match require_gpu {
+                    // This guest expects only an outcome, so it cannot start the command itself on a device that it gets.
+                    Some(backend) => {
+                        let command = GpuCommand { peer, backend, argv, sync_workspace };
+                        self.serve_gpu_command(vm_id_hex, command, None).await
+                    }
+                    None => {
+                        let target = OffloadTarget { peer, arch };
+                        let command = VmCommand { argv, ..Default::default() };
+                        Some(self.serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace).await)
+                    }
+                };
+                if let Some(Ok(b)) = resp.map(send_resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
+            GuestFleetReq::FleetExecGpu { peer, backend, argv, sync_workspace } => {
+                let command = GpuCommand { peer, backend, argv, sync_workspace };
+                let resp = self.serve_gpu_command(vm_id_hex, command, Some(&mut stream)).await;
+                if let Some(Ok(b)) = resp.map(send_resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
@@ -6557,10 +6645,10 @@ impl FabricDaemon {
                 exec_id,
                 process,
             } => {
-                let target = OffloadTarget { peer, arch, require_gpu: None };
+                let target = OffloadTarget { peer, arch };
                 let command = VmCommand { argv, exec_id, process, ..Default::default() };
                 let resp = self
-                    .serve_fleet_exec(vm_id_hex, target, command, sync_workspace)
+                    .serve_fleet_exec(vm_id_hex, target, command, None, sync_workspace)
                     .await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
@@ -6864,6 +6952,24 @@ impl FabricDaemon {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
+            GuestFleetReq::FleetExecInWorkspace { argv, env, cwd, stdin, exec_id, process } => {
+                let command = VmCommand {
+                    argv,
+                    env,
+                    cwd: Some(cwd),
+                    exec_id: Some(exec_id),
+                    process: Some(process),
+                    ..Default::default()
+                };
+                // A peer that knows no request with an input still runs a command without one.
+                let stdin = (!stdin.is_empty()).then_some(stdin);
+                let resp = self
+                    .serve_fleet_exec(vm_id_hex, OffloadTarget::default(), command, stdin, true)
+                    .await;
+                if let Ok(b) = send_resp(resp) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
+            }
             GuestFleetReq::FleetExecBinaryProcess {
                 target_arch,
                 binary_bytes,
@@ -7079,42 +7185,24 @@ impl FabricDaemon {
             other @ (GuestFleetReq::CudaRpc { .. }
             | GuestFleetReq::MetalCompute { .. }
             | GuestFleetReq::MetalComputeMulti { .. }) => {
-                let _ = self.handle_m18_guest_req(other, &mut stream).await?;
+                if let Ok(b) = send_resp(self.call_gpu(vm_id_hex, other).await) {
+                    let _ = write_framed_bytes(&mut stream, &b).await;
+                }
             }
             GuestFleetReq::RootfsImage { epoch } => {
                 self.serve_rootfs_image(vm_id_hex, epoch, &mut stream).await?;
             }
             GuestFleetReq::ClusterHeadroom => {
-                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
-                let local_meta = self.local_meta();
-                let best_peer = self.select_best_offload_peer(None).await;
-                let resp = GuestFleetResp::ClusterHeadroom {
-                    local_vcpus: local_meta.cpu_cores.unwrap_or(2),
-                    local_mem_bytes: local_meta.mem_total_bytes.unwrap_or(0),
-                    best_peer_name: best_peer.as_ref().map(|p| p.meta.node_name.clone()),
-                    best_peer_vcpus: best_peer
-                        .as_ref()
-                        .and_then(|p| p.meta.cpu_cores)
-                        .unwrap_or(0),
-                    best_peer_mem_free_bytes: best_peer
-                        .as_ref()
-                        .and_then(|p| p.meta.mem_free_bytes)
-                        .unwrap_or(0),
-                    total_cluster_vcpus: total_vcpus,
-                    total_cluster_mem_bytes: total_mem_bytes,
-                };
-                let _ = nodes;
-                if let Ok(b) = send_resp(resp) {
+                if let Ok(b) = send_resp(self.cluster_headroom().await.into()) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
             GuestFleetReq::PoolStatus => {
-                let (total_vcpus, total_mem_bytes, nodes) = self.build_pool_status().await;
-                if let Ok(b) = send_resp(GuestFleetResp::PoolStatus {
-                    total_vcpus,
-                    total_mem_bytes,
-                    nodes,
-                }) {
+                let resp = match self.worker_pool().await {
+                    Ok(pool) => pool.status(),
+                    Err(e) => GuestFleetResp::Error { message: e.to_string() },
+                };
+                if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
             }
@@ -7674,6 +7762,8 @@ impl FabricDaemon {
     }
 
     pub(crate) async fn stop_local_vm_after_migration(&self, vm_id_hex: &str) -> FabricResult<()> {
+        // The GPU session has gone with the VM.
+        self.gpu_sessions.let_go(vm_id_hex);
         self.stop_local_vm_internal_mode(vm_id_hex, false, false).await
     }
 
@@ -7761,14 +7851,12 @@ impl FabricDaemon {
             Ok(())
         } else if let Some(vz) = vm.live_vz {
             let _ = tokio::task::spawn_blocking(move || vz.stop()).await;
-            let _ = self.sandbox_driver.quiesce(vm.vm_id).await;
-            Ok(())
-        } else if vm.live_ch {
-            self.ch_driver.quiesce(vm.vm_id).await
+            self.slots.release(vm.vm_id).await
         } else {
-            self.sandbox_driver.quiesce(vm.vm_id).await
+            self.slots.release(vm.vm_id).await
         };
         let swap = self.release_swap(vm_id_hex).await;
+        let gpu = self.end_gpu_session(vm_id_hex).await;
         if let Some(ref eph) = vm.ephemeral_rootfs {
             let _ = fs::remove_file(eph);
         }
@@ -7777,7 +7865,7 @@ impl FabricDaemon {
                 let _ = self.sync_durable_disk_once(vm_name).await;
             }
         }
-        res.and(swap)
+        res.and(swap).and(gpu)
     }
 
     /// Gracefully shut down all local microVMs so persistent ext4 rootfs disks flush cleanly
@@ -7786,6 +7874,13 @@ impl FabricDaemon {
         let ids: Vec<String> = self.vms.lock().await.keys().cloned().collect();
         for id in ids {
             let _ = self.stop_local_vm_internal(&id, false).await;
+        }
+    }
+
+    /// Takes the tunnel between virtual machines down, if this host has one. To be called before the process ends, which would leave the tunnel up without its filter.
+    pub async fn close_tunnel(&self) {
+        if let Some(tunnel) = self.tunnel.lock().await.take() {
+            tunnel.close().await;
         }
     }
 
@@ -9316,8 +9411,20 @@ pub(crate) mod tests {
         known: GuestExecId,
         exit_code: i32,
     ) -> tokio::sync::mpsc::UnboundedReceiver<GuestAgentReq> {
-        let listener = UnixListener::bind(sock).unwrap();
         let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        serve_fake_guest_to(sock, known, exit_code, seen);
+        requests
+    }
+
+    /// [`serve_fake_guest_that_exits`], which passes the requests on to `seen`.
+    #[cfg(unix)]
+    pub(crate) fn serve_fake_guest_to(
+        sock: &Path,
+        known: GuestExecId,
+        exit_code: i32,
+        seen: tokio::sync::mpsc::UnboundedSender<GuestAgentReq>,
+    ) {
+        let listener = UnixListener::bind(sock).unwrap();
         let signalled = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -9385,7 +9492,6 @@ pub(crate) mod tests {
                 });
             }
         });
-        requests
     }
 
     /// The daemons `a` and `b`, enrolled with each other, whose state and control sockets are in `dir`.
@@ -9410,7 +9516,17 @@ pub(crate) mod tests {
         dir: &Path,
         host_caps: [LocalHostCapabilities; 2],
     ) -> [FabricDaemon; 2] {
-        let start = |name: &str, host_caps| {
+        enrolled_pair_with(dir, host_caps, Arc::new(WithHostKernel)).await
+    }
+
+    /// The same as [`enrolled_pair_on`], with `on_b` to start the warm microVMs of `b`.
+    #[cfg(unix)]
+    pub(crate) async fn enrolled_pair_with(
+        dir: &Path,
+        host_caps: [LocalHostCapabilities; 2],
+        on_b: Arc<dyn StartWarmVm>,
+    ) -> [FabricDaemon; 2] {
+        let start = |name: &str, host_caps, warm_vms| {
             let config = DaemonConfig {
                 state_dir: dir.join(name),
                 node_name: name.into(),
@@ -9418,10 +9534,11 @@ pub(crate) mod tests {
                 socket_path: dir.join(format!("{name}.sock")),
                 bootstrap_peers: Vec::new(),
             };
-            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps)
+            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, warm_vms)
         };
         let [of_a, of_b] = host_caps;
-        let pair = [start("a", of_a).await.unwrap(), start("b", of_b).await.unwrap()];
+        let a = start("a", of_a, Arc::new(WithHostKernel)).await.unwrap();
+        let pair = [a, start("b", of_b, on_b).await.unwrap()];
         let [a, b] = &pair;
         a.enroll_peer(b.identity().host_id).await.unwrap();
         b.enroll_peer(a.identity().host_id).await.unwrap();

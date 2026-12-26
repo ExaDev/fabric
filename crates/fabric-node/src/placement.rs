@@ -1,0 +1,186 @@
+//! What the daemon knows about each host, in the form in which `remexec` chooses between them.
+
+use fabric_schema::guest_rpc::PoolNodeInfo;
+use fabric_traits::FabricResult;
+use remexec::fleet::{HostLoad, InflightOffload};
+use remexec::placement::ClusterHeadroom;
+use remexec::pool::{PoolNode, WorkerPool};
+
+use crate::daemon::{FabricDaemon, PeerEntry, PeerMeta};
+
+impl PeerMeta {
+    /// The load that the host last reported. What a daemon older than a field does not report is zero, so that no command is placed for something that nobody has claimed.
+    pub(crate) fn load(&self) -> HostLoad {
+        HostLoad {
+            host_id: self.host_id,
+            node_name: self.node_name.clone(),
+            os: self.os.clone(),
+            arch: self.arch.clone(),
+            vcpus: self.cpu_cores.unwrap_or(0),
+            mem_total_bytes: self.mem_total_bytes.unwrap_or(0),
+            mem_free_bytes: self.mem_free_bytes.unwrap_or(0),
+            psi_cpu_bp: self.psi_cpu_some_avg10_bp.unwrap_or(0),
+            psi_mem_bp: self.psi_mem_some_avg10_bp.unwrap_or(0),
+            warm_slots: self.warm_slots_ready.unwrap_or(0),
+        }
+    }
+
+    fn pool_node(&self) -> PoolNode {
+        let load = self.load();
+        PoolNode {
+            host_id: load.host_id,
+            info: PoolNodeInfo {
+                mesh_fqdn: format!("{}.fabric.internal", load.node_name),
+                node_name: load.node_name,
+                os: load.os,
+                arch: load.arch,
+                vcpus: load.vcpus,
+                mem_total_bytes: load.mem_total_bytes,
+                mem_free_bytes: load.mem_free_bytes,
+                gpus: self.gpus.clone().unwrap_or_default(),
+            },
+        }
+    }
+}
+
+/// A peer with a command of this host, which counts on it until this value is dropped.
+#[derive(Debug)]
+pub(crate) struct ChosenPeer {
+    pub(crate) entry: PeerEntry,
+    _command: InflightOffload,
+}
+
+impl FabricDaemon {
+    pub(crate) async fn peer_entries(&self) -> Vec<PeerEntry> {
+        self.peers.lock().await.values().cloned().collect()
+    }
+
+    /// The load of every peer, for the rules of `remexec`.
+    pub(crate) async fn peer_loads(&self) -> Vec<HostLoad> {
+        self.peers.lock().await.values().map(|peer| peer.meta.load()).collect()
+    }
+
+    /// `entry` with one command more.
+    pub(crate) fn choose(&self, entry: PeerEntry) -> ChosenPeer {
+        let command = self.inflight_offloads.begin(entry.meta.host_id);
+        ChosenPeer { entry, _command: command }
+    }
+
+    /// The best peer for a command that needs the instruction set `arch`.
+    pub(crate) async fn choose_best(&self, arch: &str) -> Option<ChosenPeer> {
+        let peers = self.peers.lock().await;
+        let loads: Vec<HostLoad> = peers.values().map(|peer| peer.meta.load()).collect();
+        let (best, command) = self.inflight_offloads.reserve(&loads, arch)?;
+        let entry = peers.get(&best.host_id)?.clone();
+        Some(ChosenPeer { entry, _command: command })
+    }
+
+    /// What a guest of this host may count on when it decides whether a command leaves it.
+    pub(crate) async fn cluster_headroom(&self) -> ClusterHeadroom {
+        let peers = self.peer_loads().await;
+        ClusterHeadroom::new(&self.local_meta().load(), &peers, &self.inflight_offloads)
+    }
+
+    /// This host and its peers as one pool of workers.
+    ///
+    /// # Errors
+    ///
+    /// Two of them have the same name.
+    pub(crate) async fn worker_pool(&self) -> FabricResult<WorkerPool> {
+        let peers = self.peer_entries().await;
+        let metas = std::iter::once(self.local_meta()).chain(peers.into_iter().map(|peer| peer.meta));
+        WorkerPool::new(metas.map(|meta| meta.pool_node()).collect())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use fabric_schema::identity::HostId;
+
+    use super::*;
+    use crate::daemon::tests::enrolled_pair;
+
+    /// A daemon with peers that are like its real one but for what `change` makes of their number and report.
+    async fn with_peers(dir: &std::path::Path, change: &[fn(&mut PeerMeta)]) -> FabricDaemon {
+        let [daemon, _peer] = enrolled_pair(dir).await;
+        let mut peers = daemon.peers.lock().await;
+        let known = peers.values().next().unwrap().clone();
+        peers.clear();
+        for (number, change) in (1..).zip(change) {
+            let mut peer = known.clone();
+            peer.meta = PeerMeta {
+                node_name: format!("peer-{number}"),
+                host_id: HostId([number; 32]),
+                arch: "riscv64".into(),
+                gpus: None,
+                cpu_cores: Some(8),
+                mem_total_bytes: Some(64 << 30),
+                mem_free_bytes: Some(32 << 30),
+                psi_cpu_some_avg10_bp: Some(0),
+                psi_mem_some_avg10_bp: Some(0),
+                warm_slots_ready: Some(0),
+                ..peer.meta
+            };
+            change(&mut peer.meta);
+            peers.insert(peer.meta.host_id, peer);
+        }
+        drop(peers);
+        daemon
+    }
+
+    fn name(peer: Option<&ChosenPeer>) -> Option<&str> {
+        peer.map(|peer| peer.entry.meta.node_name.as_str())
+    }
+
+    #[tokio::test]
+    async fn commands_that_start_together_go_to_different_peers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = with_peers(
+            tmp.path(),
+            &[
+                |_| {},
+                |meta| meta.mem_free_bytes = Some(48 << 30),
+                |meta| {
+                    meta.arch = "aarch64".into();
+                    meta.mem_free_bytes = Some(60 << 30);
+                },
+            ],
+        )
+        .await;
+        let first = daemon.choose_best("riscv64").await;
+        let second = daemon.choose_best("riscv64").await;
+        assert_eq!([name(first.as_ref()), name(second.as_ref())], [Some("peer-2"), Some("peer-1")]);
+        // A command that ended no longer counts.
+        drop(first);
+        let third = daemon.choose_best("riscv64").await;
+        assert_eq!(name(third.as_ref()), Some("peer-2"));
+        assert!(daemon.choose_best("s390x").await.is_none());
+    }
+
+    /// No other peer can take a command of a guest as it is.
+    #[tokio::test]
+    async fn a_guest_only_hears_of_a_peer_that_runs_its_programs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = with_peers(tmp.path(), &[|_| {}]).await;
+        let headroom = daemon.cluster_headroom().await;
+        assert_eq!(headroom.best_peer, None);
+        assert_eq!(headroom.total_vcpus, daemon.host_caps.cpu_cores + 8);
+
+        let daemon = with_peers(&tmp.path().join("same"), &[|meta| {
+            meta.arch = std::env::consts::ARCH.into();
+        }])
+        .await;
+        let best = daemon.cluster_headroom().await.best_peer.unwrap();
+        assert_eq!((best.node_name.as_str(), best.vcpus), ("peer-1", 8));
+    }
+
+    #[tokio::test]
+    async fn a_pool_with_two_nodes_of_one_name_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = with_peers(tmp.path(), &[|_| {}, |_| {}]).await;
+        assert_eq!(daemon.worker_pool().await.unwrap().select(&[]).unwrap().len(), 3);
+        let same_name = |meta: &mut PeerMeta| meta.node_name = "twin".into();
+        let daemon = with_peers(&tmp.path().join("twins"), &[same_name, same_name]).await;
+        daemon.worker_pool().await.unwrap_err();
+    }
+}

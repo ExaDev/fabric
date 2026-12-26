@@ -522,6 +522,24 @@ fn run_here(prog: &str, args: &[String]) -> i32 {
     127
 }
 
+/// Ask the host to run `prog` on a GPU as `request` says, and return its answer. If this guest gets a GPU of its own, `prog` replaces this program instead.
+fn offload_to_gpu(
+    request: &GuestFleetReq,
+    unix_override: Option<&str>,
+    prog: &str,
+    prog_args: &[String],
+) -> io::Result<GuestFleetResp> {
+    let mut fleet = connect_fleet(unix_override)?;
+    write_frame(&mut fleet, request)?;
+    let answer = read_frame(&mut fleet)?;
+    if matches!(answer, GuestFleetResp::DeviceAttached) {
+        // The host takes the GPU back when the connection closes.
+        let _inherited = crate::held_connection::keep_open(fleet.as_fd())?;
+        std::process::exit(run_here(prog, prog_args));
+    }
+    Ok(answer)
+}
+
 fn run_depth1_offload(args: &[String]) -> i32 {
     let mut peer = None;
     let mut arch = None;
@@ -583,11 +601,13 @@ fn run_depth1_offload(args: &[String]) -> i32 {
         arch: arch.clone(),
         argv: cmd_argv.clone(),
         sync_workspace: true,
-        require_gpu: require_gpu.clone(),
+        require_gpu: None,
     };
-    // A native GPU command runs on the host itself, which has none of the users of this guest.
-    let answer = if require_gpu.is_some() {
-        send_fleet_rpc(&plain, unix_override.as_deref()).map(without_signals)
+    let answer = if let Some(backend) = require_gpu {
+        // A host that runs the command has none of the users of this guest, so the request does not name one.
+        let request =
+            GuestFleetReq::FleetExecGpu { peer, backend, argv: cmd_argv.clone(), sync_workspace: true };
+        offload_to_gpu(&request, unix_override.as_deref(), prog, prog_args).map(without_signals)
     } else {
         let process = match own_process_attributes() {
             Ok(process) => process,
@@ -883,35 +903,35 @@ fn print_pool_results(results: &[PoolExecNodeResult], not_started: &[PoolNodeRef
     failed.unwrap_or(if not_started.is_empty() { 0 } else { 126 })
 }
 
-/// Periodically refresh `/run/fabric/cluster-headroom.json` from host `fabricd` (`M22-5`).
-pub fn spawn_cluster_headroom_poller() {
-    #[cfg(target_os = "linux")]
-    std::thread::spawn(|| {
+/// Ask the host for the headroom of the cluster every few seconds, for `controller` and for whoever reads [`CLUSTER_HEADROOM_PATH`](crate::remexec_ctl::CLUSTER_HEADROOM_PATH).
+#[cfg(target_os = "linux")]
+pub fn spawn_cluster_headroom_poller(controller: std::sync::Arc<crate::remexec_ctl::Controller>) {
+    use remexec::placement::ClusterHeadroom;
+
+    fn publish(headroom: &ClusterHeadroom) -> io::Result<()> {
+        let peer = headroom.best_peer.as_ref();
+        let json = serde_json::json!({
+            "local_vcpus": headroom.local_vcpus,
+            "local_mem_bytes": headroom.local_mem_bytes,
+            "best_peer_name": peer.map(|peer| &peer.node_name),
+            "best_peer_vcpus": peer.map_or(0, |peer| peer.vcpus),
+            "best_peer_mem_free_bytes": peer.map_or(0, |peer| peer.mem_free_bytes),
+            "total_cluster_vcpus": headroom.total_vcpus,
+            "total_cluster_mem_bytes": headroom.total_mem_bytes,
+        });
+        fs::create_dir_all(FABRIC_RUN_DIR)?;
+        fs::write(crate::remexec_ctl::CLUSTER_HEADROOM_PATH, format!("{json}\n"))
+    }
+
+    std::thread::spawn(move || {
         loop {
-            if let Ok(GuestFleetResp::ClusterHeadroom {
-                local_vcpus,
-                local_mem_bytes,
-                best_peer_name,
-                best_peer_vcpus,
-                best_peer_mem_free_bytes,
-                total_cluster_vcpus,
-                total_cluster_mem_bytes,
-            }) = send_fleet_rpc(&GuestFleetReq::ClusterHeadroom, None)
-            {
-                let json = serde_json::json!({
-                    "local_vcpus": local_vcpus,
-                    "local_mem_bytes": local_mem_bytes,
-                    "best_peer_name": best_peer_name,
-                    "best_peer_vcpus": best_peer_vcpus,
-                    "best_peer_mem_free_bytes": best_peer_mem_free_bytes,
-                    "total_cluster_vcpus": total_cluster_vcpus,
-                    "total_cluster_mem_bytes": total_cluster_mem_bytes,
-                });
-                let _ = fs::create_dir_all("/run/fabric");
-                let _ = fs::write(
-                    crate::remexec_ctl::CLUSTER_HEADROOM_PATH,
-                    format!("{json}\n"),
-                );
+            let answer = send_fleet_rpc(&GuestFleetReq::ClusterHeadroom, None);
+            // A host that does not answer now does so later, and what it said before is still the best guess.
+            if let Some(headroom) = answer.ok().as_ref().and_then(ClusterHeadroom::from_response) {
+                if let Err(e) = publish(&headroom) {
+                    eprintln!("cluster headroom: {e}");
+                }
+                controller.set_headroom(headroom);
             }
             std::thread::sleep(std::time::Duration::from_secs(10));
         }

@@ -191,11 +191,10 @@ impl FabricDaemon {
     }
 
     async fn maintain_swap_once(&self, peers: &DaemonSwapPeers) -> FabricResult<()> {
-        let total = self.host_caps.mem_total_bytes;
+        let daemon = self.clone();
+        // The report of the load reads files of the kernel.
         let short = tokio::task::spawn_blocking(move || {
-            let free = crate::workspace::probe_mem_free_bytes();
-            let pressure = crate::workspace::probe_psi_some_avg10_bp("/proc/pressure/memory");
-            crate::daemon_m17::should_collapse_warm_pool(free, total, pressure)
+            remexec::warm::needs_memory(&daemon.local_meta().load())
         });
         let short = short.await.map_err(|e| FabricError::Transport(format!("join memory probe: {e}")))?;
         self.swap_tier.set_short_of_memory(short);
@@ -431,6 +430,7 @@ mod tests {
     use crate::daemon::DaemonConfig;
     use crate::daemon::tests::track_fake_vm;
     use crate::daemon_m21::tests::staged_vm;
+    use crate::warm_vms::WithHostKernel;
     use crate::workspace::LocalHostCapabilities;
 
     const EXTENT: usize = SWAP_EXTENT_BYTES as usize;
@@ -450,7 +450,7 @@ mod tests {
             // A host of unknown size is never short of memory by its free bytes, so the maintenance leaves alone what a test sets.
             let mut host_caps = LocalHostCapabilities::probe();
             host_caps.mem_total_bytes = 0;
-            let daemon = FabricDaemon::start_on_host(config, None, Vec::new(), host_caps).await.unwrap();
+            let daemon = FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, Arc::new(WithHostKernel)).await.unwrap();
             if let Some(first) = cluster.first() {
                 first.enroll_peer(daemon.identity.host_id).await.unwrap();
                 daemon.enroll_peer(first.identity.host_id).await.unwrap();

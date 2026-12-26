@@ -44,10 +44,6 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:2222")]
     ssh_proxy_listen: String,
 
-    /// Number of pre-warmed peer microVM slots to keep ready (collapses under memory pressure).
-    #[arg(long, default_value_t = 1)]
-    warm_pool_size: usize,
-
     /// Print a hardened Linux systemd unit file and exit.
     #[arg(long)]
     print_systemd: bool,
@@ -103,9 +99,6 @@ async fn main() -> ExitCode {
 
     if std::env::var_os("FABRIC_SSH_PROXY_LISTEN").is_none() {
         std::env::set_var("FABRIC_SSH_PROXY_LISTEN", &args.ssh_proxy_listen);
-    }
-    if std::env::var_os("FABRIC_WARM_POOL_SIZE").is_none() {
-        std::env::set_var("FABRIC_WARM_POOL_SIZE", args.warm_pool_size.to_string());
     }
 
     let cfg = DaemonConfig {
@@ -166,5 +159,6 @@ async fn main() -> ExitCode {
 
     daemon.wait_shutdown().await;
     daemon.stop_all_local_vms_for_shutdown().await;
+    daemon.close_tunnel().await;
     ExitCode::SUCCESS
 }

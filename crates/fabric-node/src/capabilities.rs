@@ -28,6 +28,8 @@ pub const PLAN_BORROW_DRAIN: &str = "plan_borrow_drain";
 pub const ENROLL_OWNER: &str = "enroll_owner";
 /// `signed` on `EnrollPeer`, and the requests that lead to it. An owner without it is refused.
 pub const SIGNED_OWNERSHIP: &str = "signed_ownership";
+/// `TransferMachine`, `RevokeMachine` and `MachineCertificate`.
+pub const MACHINE_ADMINISTRATION: &str = "machine_administration";
 /// Process state and an id on commands that a peer runs in a warm microVM.
 pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 /// Standard input on such a command.
@@ -42,6 +44,8 @@ pub const STACK_MEMBER: &str = "stack_member";
 pub const PEER_SWAP: &str = "peer_swap";
 /// Counter-signs the usage receipts of the microVMs that it boots on a host of another owner.
 pub const USAGE_RECEIPTS: &str = "usage_receipts";
+/// GPU calls of a guest in a session of its own.
+pub const GPU_SESSION: &str = "gpu_session";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -80,6 +84,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
         &[(30, Some(2)), (45, None), (46, None), (47, None)],
         &[],
     ),
+    (MACHINE_ADMINISTRATION, &[(48, None), (49, None), (50, None)], &[]),
     (
         OFFLOAD_PROCESS_STATE,
         &[],
@@ -105,6 +110,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
         ],
     ),
     (USAGE_RECEIPTS, &[], &[PeerFrameOp::UsageReceiptCounterSign]),
+    (GPU_SESSION, &[], &[PeerFrameOp::GpuSession]),
 ];
 
 /// Every name, as a daemon reports them.
