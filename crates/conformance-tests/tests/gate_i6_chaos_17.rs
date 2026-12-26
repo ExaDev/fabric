@@ -34,6 +34,7 @@ use fabric_sched::resize_consolidate::{
     ConsolidatableWorkload, ConsolidationPlanner, HostConsolidationSnapshot, HostPowerTelemetry,
     LiveAllocation, PowerPosture, PowerSchedulePolicy, ResizeBounds, VerticalResizeController,
 };
+use fabric_sched::sleep_gate::{AwakeRequirements, SleepGate, SleepState};
 use fabric_sched::{
     FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
     StoragePoolHeadroom, SynchronicityClass,
@@ -1089,17 +1090,19 @@ fn chaos_15_seam_14_active_idle_resize_consolidation_and_gangs() {
         node_bound: false,
         anti_affinity_sites: vec![],
     }];
-    assert!(
-        planner
-            .evaluate(BootTime::from_millis(10_000), &snaps, &workloads)
-            .is_empty()
-    );
-    assert_eq!(
-        planner
-            .evaluate(BootTime::from_millis(16_000), &snaps, &workloads)
-            .len(),
-        1
-    );
+    let sleep = SleepState::default();
+    let mut plan = |now_ms, t_quorum| {
+        let required = AwakeRequirements {
+            voters: [h1, h2].into(),
+            t_quorum,
+            ..AwakeRequirements::default()
+        };
+        let gate = SleepGate::new(&sleep, &required).unwrap();
+        planner.evaluate(BootTime::from_millis(now_ms), &snaps, &workloads, gate)
+    };
+    assert!(plan(10_000, 1).moves.is_empty());
+    assert!(plan(16_000, 2).moves.is_empty(), "a voter that the quorum needs was emptied");
+    assert_eq!(plan(16_000, 1).moves.len(), 1);
 
     let mut power = PowerSchedulePolicy::new(5_000);
     power.update(
