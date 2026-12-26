@@ -75,12 +75,15 @@ pub(crate) struct ClusterLeaseSyncPayload {
 impl FabricDaemon {
     /// Call a peer using `MultipathRouter` ordering (`direct-thunderbolt` -> `direct-lan` -> `wan`)
     /// with automatic RTT measurement and instant failover onto the next healthy path.
+    ///
+    /// Fails with `Unsupported`, and sends nothing, if the peer does not report that it understands `op`.
     pub(crate) async fn call_peer_entry(
         &self,
         peer: &PeerEntry,
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<PeerFrameEnvelope> {
+        peer.check_understands(op)?;
         let underlays = peer.meta.underlays.clone().unwrap_or_default();
         let candidates = {
             let mp = self.multipath.lock().await;

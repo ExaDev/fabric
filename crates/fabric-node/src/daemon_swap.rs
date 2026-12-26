@@ -95,7 +95,10 @@ impl DaemonSwapPeers {
 #[async_trait]
 impl SwapPeers for DaemonSwapPeers {
     async fn peers(&self) -> Vec<HostId> {
-        self.0.peers.lock().await.keys().copied().collect()
+        let peers = self.0.peers.lock().await;
+        // The layout of an extent follows the number of peers, so one that cannot hold a shard does not count.
+        let holders = peers.iter().filter(|(_, peer)| peer.check_understands(PeerFrameOp::SwapShardPut).is_ok());
+        holders.map(|(host, _)| *host).collect()
     }
 
     async fn put(&self, holder: HostId, shard: SwapShard) -> FabricResult<[u8; 16]> {
@@ -279,9 +282,12 @@ impl FabricDaemon {
             .into_iter()
             .map(|(extent, data)| HandoverExtent { extent, data })
             .collect();
-        let payload = encode(&SwapHandoverReq::Import { mig_id, extents })?;
-        self.call_peer_entry(&handover.peer, PeerFrameOp::SwapHandover, payload).await?;
+        self.call_swap_handover(&handover.peer, &SwapHandoverReq::Import { mig_id, extents }).await?;
         Ok(true)
+    }
+
+    async fn call_swap_handover(&self, peer: &PeerEntry, req: &SwapHandoverReq) -> FabricResult<()> {
+        self.call_peer_entry(peer, PeerFrameOp::SwapHandover, encode(req)?).await.map(|_| ())
     }
 
     /// Send the swap of a VM that still runs. One pass over the device, since the guest can write faster than any number of passes; [`Self::finish_swap_handover`] sends the rest.
@@ -304,11 +310,8 @@ impl FabricDaemon {
         let (Some((_, dst_vm_id_hex)), false) = (handover.target, handover.sent.is_empty()) else {
             return;
         };
-        let sent = match encode(&SwapHandoverReq::Abort { dst_vm_id_hex }) {
-            Ok(payload) => self.call_peer_entry(&handover.peer, PeerFrameOp::SwapHandover, payload).await.map(|_| ()),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = sent {
+        let abort = SwapHandoverReq::Abort { dst_vm_id_hex };
+        if let Err(e) = self.call_swap_handover(&handover.peer, &abort).await {
             eprintln!("fabricd: discard the swap of a failed migration on its receiver: {e}");
         }
     }
@@ -628,6 +631,47 @@ mod tests {
         assert!(!receiver.swap_tier.holds_guest_memory(to).await.unwrap());
         let kept = sent.read_swap_extent(from, 0, bytes.len() as u64).await.unwrap();
         assert!(kept == bytes);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_report_swap_is_sent_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = swap_cluster(dir.path(), 3).await;
+        have_memory(&cluster);
+        let origin = &cluster[0];
+        let older = cluster[1].identity.host_id;
+        // What the older peer would get arrives here.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = {
+            let mut peers = origin.peers.lock().await;
+            let peer = peers.get_mut(&older).unwrap();
+            peer.connect_addr = listener.local_addr().unwrap().to_string();
+            peer.meta.underlays = None;
+            peer.meta.capabilities.as_mut().unwrap().retain(|name| name != "peer_swap");
+            peer.clone()
+        };
+        let refused = |result: FabricResult<()>| {
+            let error = result.unwrap_err();
+            assert!(matches!(&error, FabricError::Unsupported(why) if why.contains("peer_swap")), "{error}");
+        };
+
+        let peers = DaemonSwapPeers(origin.clone());
+        assert_eq!(peers.peers().await, [cluster[2].identity.host_id]);
+        let key = SwapShardKey { origin_epoch: [1; 16], swap_id: swap_device_of_vm("aa"), extent: 0 };
+        refused(peers.put(older, SwapShard { key, data: vec![1] }).await.map(drop));
+        refused(peers.get(older, key).await.map(drop));
+        refused(peers.discard(older, key).await);
+        refused(peers.epoch(older).await.map(drop));
+
+        origin.swap_store().write_swap_extent(key.swap_id, 0, &pattern(1, EXTENT)).await.unwrap();
+        let mut handover = SwapHandover::new(&peer, "aa");
+        handover.staged("mig-1", "bb");
+        refused(origin.precopy_swap(&mut handover).await);
+        let abort = SwapHandoverReq::Abort { dst_vm_id_hex: "bb".into() };
+        refused(origin.call_swap_handover(&peer, &abort).await);
+        let none = listener.accept().unwrap_err();
+        assert_eq!(none.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[tokio::test]
