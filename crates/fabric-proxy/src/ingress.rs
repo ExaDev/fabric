@@ -210,7 +210,7 @@ impl IngressListener {
         let handshake = |e: io::Error| FabricError::Transport(format!("TLS handshake: {e}"));
         let (route, client) = timeout(HANDSHAKE_TIMEOUT, async {
             let started = LazyConfigAcceptor::new(Acceptor::default(), client).await.map_err(handshake)?;
-            let name = started.client_hello().server_name().map(str::to_ascii_lowercase).unwrap_or_default();
+            let name = started.client_hello().server_name().map(str::to_owned).unwrap_or_default();
             let (served, tls) = self
                 .served
                 .iter()
