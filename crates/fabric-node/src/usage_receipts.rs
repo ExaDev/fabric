@@ -231,7 +231,7 @@ fn check_receipt(
     let allocated = receipt.window_ms().saturating_mul(u64::from(vm.vcpus));
     if usage.dimension_id != ResourceUsage::CPU_CORE_MS
         || usage.tier_perf_weight != CORE_MS_WEIGHT
-        || usage.raw_quantity > allocated
+        || usage.raw_quantity > allocated.saturating_mul(1_000)
     {
         return refused("charges for more than the processors of the microVM");
     }

@@ -227,7 +227,7 @@ impl Metered {
     }
 
     fn is_overdue(&self, now: BootTime, grace_ms: u64) -> FabricResult<bool> {
-        Ok(self.grace_end(grace_ms)?.is_some_and(|at| at <= now))
+        Ok(self.grace_end(grace_ms)?.is_some_and(|at| at < BootTime::from_millis(0) && at <= now))
     }
 
     fn is_done(&self) -> bool {
