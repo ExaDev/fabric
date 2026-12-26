@@ -9,6 +9,7 @@ pub mod fdt;
 pub mod memory;
 pub mod net_nat;
 pub mod protocol;
+pub mod shares;
 pub mod virtio;
 pub mod vm;
 
