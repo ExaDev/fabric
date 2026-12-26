@@ -8,6 +8,7 @@
 //! consensus clock/entropy stamping using `CLOCK_BOOTTIME` (`BootTime`).
 
 pub mod machine_ownership;
+pub mod principals;
 pub mod route_table;
 pub mod stack_release;
 pub mod zero_trust;
@@ -18,9 +19,10 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use fabric_schema::clock::{BootTime, ClockSourceKind};
-use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, VerificationContext};
-use fabric_schema::identity::{EntityId, HostId, MemberId};
+use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, CoseSignEnvelope, VerificationContext};
+use fabric_schema::identity::{EntityId, HostId, MachineOwnership, MemberId};
 use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
+use fabric_schema::ownership::PrincipalKeyset;
 use fabric_schema::route::ListenerUpdate;
 use fabric_schema::runtime::AttestationProfile;
 use fabric_traits::{
@@ -28,6 +30,8 @@ use fabric_traits::{
     QuorumStore, RecoveryStatus, RouteTableSync,
 };
 use minicbor::{Decode, Encode};
+
+use crate::machine_ownership::MachineOwnershipRegistry;
 
 /// Signed CBOR payload inside a hardware/worker boot attestation quote.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -52,6 +56,8 @@ struct QuorumState {
     trusted_keys: BTreeMap<HostId, VerifyingKey>,
     revoked_token_ids: BTreeSet<[u8; 16]>,
     active_nonces: BTreeMap<HostId, [u8; 32]>,
+    /// The challenge that the next enrolment of each host answers. An attestation nonce is separate, so neither replaces the other.
+    enrolment_challenges: BTreeMap<HostId, [u8; 32]>,
     verified_quotes: BTreeMap<HostId, [u8; 32]>,
     admitted_stacks: BTreeMap<(String, u64), Vec<String>>,
     pinned_stacks: BTreeSet<(String, u64)>,
@@ -92,6 +98,7 @@ impl ControlQuorum {
                 trusted_keys,
                 revoked_token_ids: BTreeSet::new(),
                 active_nonces: BTreeMap::new(),
+                enrolment_challenges: BTreeMap::new(),
                 verified_quotes: BTreeMap::new(),
                 admitted_stacks: BTreeMap::new(),
                 pinned_stacks: BTreeSet::new(),
@@ -192,6 +199,53 @@ impl ControlQuorum {
     /// Produce a forked `StackReleaseSpec` stripping `vault_secret_ref*` and isolating network egress.
     pub fn fork_stack_release(spec: &StackReleaseSpec, new_stack_id: &str) -> StackReleaseSpec {
         stack_release::StackRolloutController::fork_stack_release(spec, new_stack_id)
+    }
+
+    /// Record the first keyset of a principal in `registry`, with a majority of the voters online.
+    ///
+    /// The caller vouches that the keys are those of the principal. Nothing that a peer sends reaches this unchecked.
+    pub fn register_principal(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        keyset: PrincipalKeyset,
+    ) -> FabricResult<()> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        registry.principals_mut().register(keyset)
+    }
+
+    /// Issue the challenge that the enrolment proof of `host_id` has to answer. It replaces an earlier one for that host.
+    pub fn issue_enrolment_challenge(&self, host_id: HostId) -> FabricResult<[u8; 32]> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let challenge = fresh_challenge()?;
+        g.enrolment_challenges.insert(host_id, challenge);
+        Ok(challenge)
+    }
+
+    /// Enrol the machine that signed `proof` in `registry`, under the owner that signed `certificate`.
+    ///
+    /// Needs a majority of the voters online. The challenge is used up when the machine is enrolled, so the proof cannot enrol it again, and a refused attempt leaves the challenge for the machine to answer. Fails, and changes nothing, unless the proof answers the challenge and names the owner, the certificate follows the proof, and the present keyset of the owner signed it. A host that already has another owner or a certificate is refused with `Denied`.
+    pub fn enrol_machine(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        proof: &CoseSign1Envelope,
+        certificate: CoseSignEnvelope,
+    ) -> FabricResult<MachineOwnership> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        let ownership = registry.enrol(&g.enrolment_challenges, proof, certificate)?;
+        g.enrolment_challenges.remove(&ownership.host_id);
+        Ok(ownership)
     }
 
     /// Inspect latest rollout record for `stack_id`.
