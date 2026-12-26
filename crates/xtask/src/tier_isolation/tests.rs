@@ -93,6 +93,16 @@ fn tier_a_may_not_depend_on_a_non_tier_a_workspace_crate() {
 }
 
 #[test]
+fn a_crate_that_gets_the_rest_injected_depends_on_the_contracts_only() {
+    for name in PORTS_ONLY {
+        assert_eq!(check_crates(&workspace(&[(name, CONTRACTS)])), Vec::<String>::new());
+        for dep in TIER_A.iter().chain(NOT_TIER_A).filter(|dep| !CONTRACTS.contains(dep)) {
+            one(check_crates(&workspace(&[(name, &[dep])])), &format!("crate '{name}' depends on '{dep}'"));
+        }
+    }
+}
+
+#[test]
 fn only_a_composer_depends_on_a_library() {
     for name in TIER_A.iter().chain(NOT_TIER_A) {
         for library in LIBRARIES {
