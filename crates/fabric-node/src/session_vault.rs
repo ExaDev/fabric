@@ -74,7 +74,7 @@ impl FabricDaemon {
         let own_id = self.identity().host_id;
         let known: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
         // A peer has one offered key for this host, so nothing else may ask for one until all shares are sent.
-        let _changing = self.routes.changing.lock().await;
+        let _sending = self.routes.sending.lock().await;
         let mut offers = Vec::new();
         for peer in known {
             if peer.check_understands(PeerFrameOp::SessionShare).is_err() {

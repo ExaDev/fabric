@@ -48,6 +48,8 @@ pub const VM_PUBLISH: &str = "vm_publish";
 pub const PROXY_ROUTES: &str = "proxy_routes";
 /// `VmDetachBind`, and targets of `VmAttachBind` below the `/dev` and `/sys` of a root file system, which commands find there.
 pub const VM_UNBIND: &str = "vm_unbind";
+/// `VaultStates`, and a new sharing of the secret of a route after a holder is revoked.
+pub const VAULT_RESHARE: &str = "vault_reshare";
 /// `StackMember`.
 pub const STACK_MEMBER: &str = "stack_member";
 /// Swap of a microVM, as shards in the memory of a peer or whole for the target of a migration.
@@ -118,6 +120,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
         &[PeerFrameOp::VaultKey, PeerFrameOp::VaultStore, PeerFrameOp::VaultShare],
     ),
     (VM_UNBIND, &[(57, None)], &[]),
+    (VAULT_RESHARE, &[(56, None)], &[PeerFrameOp::VaultReshare]),
     (STACK_MEMBER, &[(44, None)], &[PeerFrameOp::StackMember]),
     (
         PEER_SWAP,

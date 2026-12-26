@@ -10,20 +10,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use fabric_control::sealed::{Between, EncryptedMessage, MessageKey};
-use fabric_control::vault::{create_vault, SealedSecret, VaultId, VaultShare, VaultSharing};
+use fabric_control::vault::{create_vault, SealedSecret, VaultId, VaultShare, VaultSharing, VaultSubShare};
 #[cfg(unix)]
 use fabric_control::vault::VaultKey;
 use fabric_proxy::egress::EgressRoute;
 use fabric_proxy::ingress::IngressRoute;
 use fabric_proxy::is_route_name;
 use fabric_schema::identity::HostId;
-use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::daemon::{hex_encode, write_state_file, FabricDaemon, PeerEntry, PeerFrameOp};
+
+mod vaults;
+
+pub use vaults::VaultState;
 
 /// Which way the connections of a route go. Routes of one direction have names of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
@@ -149,10 +152,6 @@ struct StoredSecret {
 }
 
 impl RouteRecord {
-    fn digest(&self) -> FabricResult<Digest32> {
-        Ok(Digest32(*blake3::hash(&encode(self)?).as_bytes()))
-    }
-
     /// The hosts that have this record.
     fn hosts(&self) -> BTreeSet<HostId> {
         let mut hosts = self.route.servers();
@@ -167,9 +166,12 @@ impl RouteRecord {
 struct StoredRoute {
     #[n(0)]
     record: RouteRecord,
-    /// `None` on a host that is not a holder.
+    /// None on a host that is not a holder. While the secret is shared anew, a holder has a share of the present sharing and one of the next.
     #[n(1)]
-    share: Option<VaultShare>,
+    shares: Vec<VaultShare>,
+    /// The host that the route was put on, which keeps its vault.
+    #[n(2)]
+    keeper: HostId,
 }
 
 /// What `VaultStore` carries, encrypted.
@@ -179,6 +181,14 @@ enum VaultChange {
     Store(#[n(0)] Box<StoredRoute>),
     #[n(1)]
     Remove(#[n(0)] RouteKey),
+    /// A part of the receiver's share in a new sharing.
+    #[n(2)]
+    SubShare {
+        #[n(0)]
+        key: RouteKey,
+        #[n(1)]
+        sub_share: VaultSubShare,
+    },
 }
 
 /// Asks a holder for its share of the secret of a route.
@@ -187,11 +197,13 @@ enum VaultChange {
 struct ShareRequest {
     #[n(0)]
     key: RouteKey,
-    /// The record that the share has to belong to, since a holder may have another version.
+    /// The vault that the share has to belong to, since a holder may have another version of the route.
     #[n(1)]
-    record: Digest32,
+    vault_id: VaultId,
+    #[n(2)]
+    epoch: u64,
     /// Key that the answer is encrypted to.
-    #[cbor(n(2), with = "minicbor::bytes")]
+    #[cbor(n(3), with = "minicbor::bytes")]
     public_key: Vec<u8>,
 }
 
@@ -208,8 +220,11 @@ pub(crate) struct RouteStore {
     dir: PathBuf,
     /// The key that each peer was last given to encrypt a change with.
     offered: Mutex<BTreeMap<HostId, MessageKey>>,
-    /// Held while this host makes a change, since a peer has one offered key for it.
-    pub(crate) changing: AsyncMutex<()>,
+    /// Held while this host changes a route everywhere, or shares the secret of one anew.
+    changing: AsyncMutex<()>,
+    /// Held while this host asks for keys and sends what it encrypts with them, since a peer has one offered key for it.
+    pub(crate) sending: AsyncMutex<()>,
+    resharing: vaults::Resharing,
 }
 
 impl fmt::Debug for RouteStore {
@@ -219,12 +234,15 @@ impl fmt::Debug for RouteStore {
 }
 
 impl RouteStore {
-    pub(crate) fn new(state_dir: &Path) -> Self {
-        Self {
-            dir: state_dir.join("routes"),
+    pub(crate) fn open(state_dir: &Path) -> FabricResult<Self> {
+        let dir = state_dir.join("routes");
+        Ok(Self {
+            resharing: vaults::Resharing::open(&dir)?,
+            dir,
             offered: Mutex::default(),
             changing: AsyncMutex::default(),
-        }
+            sending: AsyncMutex::default(),
+        })
     }
 
     fn dir_of(&self, direction: Direction) -> PathBuf {
@@ -245,6 +263,12 @@ impl RouteStore {
         }
     }
 
+    /// Store what this host has of a route in the place of what it had.
+    fn write(&self, stored: &StoredRoute) -> FabricResult<()> {
+        let RouteKey { direction, name } = stored.record.route.key();
+        write_state_file(&self.dir_of(direction), &name, &Zeroizing::new(encode(stored)?))
+    }
+
     /// Make `change` to what `host`, which is this one, has.
     fn apply(&self, change: &VaultChange, host: HostId) -> FabricResult<()> {
         match change {
@@ -260,7 +284,7 @@ impl RouteStore {
                         other.key().name
                     )));
                 }
-                write_state_file(&self.dir_of(key.direction), &key.name, &Zeroizing::new(encode(stored)?))
+                self.write(stored)
             }
             VaultChange::Remove(RouteKey { direction, name }) if is_route_name(name) => {
                 match fs::remove_file(self.dir_of(*direction).join(name)) {
@@ -272,6 +296,9 @@ impl RouteStore {
             }
             VaultChange::Remove(RouteKey { name, .. }) => {
                 Err(FabricError::InvalidState(format!("'{name}' is not a route name")))
+            }
+            VaultChange::SubShare { .. } => {
+                Err(FabricError::InvalidState("a sub-share is no change of a route".into()))
             }
         }
     }
@@ -317,6 +344,7 @@ impl FabricDaemon {
         route.check_secret(secret.as_ref().map(|secret| secret.value.0.as_slice()))?;
         let mut shares = BTreeMap::new();
         let mut record = RouteRecord { route, secret: None };
+        let owners = self.machine_owners.lock().await.clone();
         if let Some(RouteSecret { value, threshold, holders }) = secret {
             let (key, sharing, dealt) = create_vault(VaultId::random()?, threshold, &holders)?;
             let sealed = key.seal(&value.0, &encode(&record.route)?)?;
@@ -332,19 +360,24 @@ impl FabricDaemon {
         }
         let change_for = |host: &HostId| {
             if hosts.contains(host) {
-                VaultChange::Store(Box::new(StoredRoute { record: record.clone(), share: shares.remove(host) }))
+                let shares = shares.remove(host).into_iter().collect();
+                VaultChange::Store(Box::new(StoredRoute { record: record.clone(), shares, keeper: self.identity.host_id }))
             } else {
                 VaultChange::Remove(record.route.key())
             }
         };
-        self.change_route(&peers, &hosts, change_for).await
+        let unreached = self.change_route(&peers, &hosts, change_for).await?;
+        self.routes.keep_vault(&self.control, &owners, &record)?;
+        Ok(unreached)
     }
 
     /// Remove the route `key` with its secret from every host. Returns the names of peers that were not reached and may still have it.
     pub(crate) async fn remove_route(&self, key: &RouteKey) -> FabricResult<Vec<String>> {
         let peers = self.peers.lock().await.clone();
         let change_for = |_: &HostId| VaultChange::Remove(key.clone());
-        self.change_route(&peers, &BTreeSet::new(), change_for).await
+        let unreached = self.change_route(&peers, &BTreeSet::new(), change_for).await?;
+        self.routes.forget_vault(&self.control, key)?;
+        Ok(unreached)
     }
 
     /// Make the change that `change_for` gives for each host, which it is asked for once, on this one and all of `peers`. Fails if one of `needed` cannot, and otherwise returns the names of the others that could not.
@@ -377,6 +410,7 @@ impl FabricDaemon {
     }
 
     async fn change_route_of(&self, peer: &PeerEntry, change: &VaultChange) -> FabricResult<()> {
+        let _sending = self.routes.sending.lock().await;
         let key = self.ask_for_key(peer).await?;
         let between = Between { from: self.identity.host_id, to: peer.meta.host_id };
         let message = EncryptedMessage::new(&key, between, &Zeroizing::new(encode(change)?))?;
@@ -384,7 +418,7 @@ impl FabricDaemon {
         Ok(())
     }
 
-    /// A public key of `peer` for the next message that this host encrypts for it. The caller holds `changing` until that is sent, since a peer has one offered key for each host.
+    /// A public key of `peer` for the next message that this host encrypts for it. The caller holds `sending` until that is sent, since a peer has one offered key for each host.
     pub(crate) async fn ask_for_key(&self, peer: &PeerEntry) -> FabricResult<Vec<u8>> {
         Ok(self.call_peer_entry(peer, PeerFrameOp::VaultKey, Vec::new()).await?.payload)
     }
@@ -403,8 +437,17 @@ impl FabricDaemon {
 
     /// Make the change that `VaultStore` of the peer `from` asks for. A frame that is sent again is refused, because its key was used.
     pub(crate) async fn take_vault_change(&self, from: HostId, payload: &[u8]) -> FabricResult<()> {
-        let change = self.open_offered(from, &decode(payload)?)?;
-        self.apply_route_change(&decode(&change)?).await
+        let change: VaultChange = decode(&self.open_offered(from, &decode(payload)?)?)?;
+        let key = match change {
+            VaultChange::SubShare { key, sub_share } => return self.take_sub_share(from, &key, sub_share),
+            VaultChange::Store(ref stored) if stored.keeper != from => {
+                return Err(FabricError::Denied("the vault of a route is kept by the host that it was put on".into()));
+            }
+            VaultChange::Store(ref stored) => stored.record.route.key(),
+            VaultChange::Remove(ref key) => key.clone(),
+        };
+        self.apply_route_change(&change).await?;
+        self.routes.forget_vault(&self.control, &key)
     }
 
     /// Decrypt what the peer `from` encrypted with the key that it was last offered, which this uses up.
@@ -439,19 +482,18 @@ impl FabricDaemon {
     /// Answer `VaultShare` of the peer `from`, which has to serve the route in the version that this host has.
     pub(crate) fn give_share(&self, from: HostId, payload: &[u8]) -> FabricResult<Vec<u8>> {
         let request: ShareRequest = decode(payload)?;
-        let share = match self.routes.load(&request.key)? {
-            Some(StoredRoute { record, share: Some(share) })
-                if record.route.servers().contains(&from) && record.digest()? == request.record =>
-            {
-                share
-            }
-            _ => {
-                return Err(FabricError::Denied(format!(
-                    "no share of route '{}' for this host",
-                    request.key.name
-                )))
-            }
-        };
+        let share = self
+            .routes
+            .load(&request.key)?
+            .filter(|stored| stored.record.route.servers().contains(&from))
+            .and_then(|stored| {
+                stored.shares.into_iter().find(|share| {
+                    (share.vault_id(), share.epoch()) == (request.vault_id, request.epoch)
+                })
+            })
+            .ok_or_else(|| {
+                FabricError::Denied(format!("no share of route '{}' for this host", request.key.name))
+            })?;
         let between = Between { from: self.identity.host_id, to: from };
         encode(&EncryptedMessage::new(&request.public_key, between, &share.to_cbor()?)?)
     }
@@ -468,12 +510,12 @@ impl FabricDaemon {
             .filter(|stored| stored.record.route == *route)
             .ok_or_else(|| FabricError::NotFound(format!("route '{}' was replaced", key.name)))?;
         let record = stored.record;
-        let digest = record.digest()?;
         let secret = record
             .secret
             .ok_or_else(|| FabricError::NotFound(format!("route '{}' has no secret", key.name)))?;
         let threshold = secret.sharing.threshold();
-        let mut shares: Vec<VaultShare> = stored.share.into_iter().collect();
+        let mut shares: Vec<VaultShare> =
+            stored.shares.into_iter().filter(|share| share.epoch() == secret.sharing.epoch).collect();
         let mut failures = Vec::new();
         for holder in &secret.holders {
             if shares.len() >= threshold {
@@ -482,7 +524,7 @@ impl FabricDaemon {
             if *holder == self.identity.host_id {
                 continue;
             }
-            match self.ask_for_share(*holder, &key, digest, &secret.sharing).await {
+            match self.ask_for_share(*holder, &key, &secret.sharing).await {
                 Ok(share) => shares.push(share),
                 Err(e) => failures.push(e.to_string()),
             }
@@ -493,12 +535,11 @@ impl FabricDaemon {
             .map_err(|e| FabricError::Denied(format!("secret of route '{}': {e}; {failures:?}", key.name)))
     }
 
-    /// The share of `sharing` that `holder` has for the route `key` in the version `record`.
+    /// The share of `sharing` that `holder` has for the route `key`.
     async fn ask_for_share(
         &self,
         holder: HostId,
         key: &RouteKey,
-        record: Digest32,
         sharing: &VaultSharing,
     ) -> FabricResult<VaultShare> {
         let peer = self
@@ -511,7 +552,8 @@ impl FabricDaemon {
         let message_key = MessageKey::new()?;
         let request = ShareRequest {
             key: key.clone(),
-            record,
+            vault_id: sharing.vault_id,
+            epoch: sharing.epoch,
             public_key: message_key.public_key().to_vec(),
         };
         let answer = self.call_peer_entry(&peer, PeerFrameOp::VaultShare, encode(&request)?).await?;

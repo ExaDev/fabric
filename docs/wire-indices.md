@@ -73,7 +73,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 53 | `ReplacePrincipalKeyset` | used |
 | 54 | `MachinePolicy` | used |
 | 55 | `PrincipalKeyset` | used |
-| 56 | `VaultStates` | reserved |
+| 56 | `VaultStates` | used |
 | 57 | `VmDetachBind` | used |
 
 ## `DaemonControlResp`
@@ -120,7 +120,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 35 | `MachineCertificate` | used |
 | 36 | `MachinePolicy` | used |
 | 37 | `PrincipalKeyset` | used |
-| 38 | `VaultStates` | reserved |
+| 38 | `VaultStates` | used |
 
 ## `PeerFrameOp`
 
@@ -209,7 +209,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 79 | `StackMember` | used |
 | 80 | `UsageReceiptCounterSign` | used |
 | 81 | `GpuSession` | used |
-| 82 | `VaultReshare` | reserved |
+| 82 | `VaultReshare` | used |
 | 83 | `TunnelKeyWanted`, ExaDev/fabric#271 | reserved |
 | 84 | `TunnelKey`, ExaDev/fabric#271 | reserved |
 | 85 | `SessionShare` | used |

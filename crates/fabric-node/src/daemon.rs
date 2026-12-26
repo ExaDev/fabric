@@ -52,7 +52,7 @@ use crate::peer_paths::PeerPaths;
 use crate::daemon_m19::PoolOutcome;
 use crate::published::SharedPorts;
 use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
-use crate::routes::{Route, RouteKey, RouteSecret, RouteStore};
+use crate::routes::{Route, RouteKey, RouteSecret, RouteStore, VaultState};
 use crate::session_vault::SessionVault;
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
@@ -772,6 +772,9 @@ pub enum DaemonControlReq {
         #[n(2)]
         root: Option<String>,
     },
+    /// Ask how the secrets of the routes that were put on this host are shared. Answered with `VaultStates`.
+    #[n(56)]
+    VaultStates,
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1153,6 +1156,8 @@ pub enum DaemonControlResp {
     /// Answer to the request of the same name.
     #[n(37)]
     PrincipalKeyset(#[n(0)] fabric_schema::ownership::PrincipalKeyset),
+    #[n(38)]
+    VaultStates(#[n(0)] Vec<VaultState>),
 }
 
 #[repr(u8)]
@@ -1330,6 +1335,9 @@ pub(crate) enum PeerFrameOp {
     /// A call of a guest to the GPU of the receiver, or the renewal or the end of the session that such calls belong to, a `GpuSessionReq`.
     #[n(81)]
     GpuSession = 81,
+    /// A step of a new sharing of the secret of a route, which the host that the route was put on asks for. Answered in kind.
+    #[n(82)]
+    VaultReshare = 82,
     /// Keep, give back or drop a share of the key of a session of the sender, a [`crate::session_vault::ShareCall`]. Answered in kind.
     #[n(85)]
     SessionShare = 85,
@@ -2245,7 +2253,7 @@ impl FabricDaemon {
         let cas_persisted_gen = store.persisted_gen()?;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
 
-        let routes = Arc::new(RouteStore::new(&config.state_dir));
+        let routes = Arc::new(RouteStore::open(&config.state_dir)?);
         let telemetry =
             OtelRingStore::open(&config.state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)?;
 
@@ -2603,6 +2611,7 @@ impl FabricDaemon {
         });
 
         tokio::spawn(crate::peer_paths::run_monitor(daemon.clone(), monitor));
+        daemon.spawn_vault_watch();
 
         if let Some(config) = tunnel {
             let tunnel = Tunnel::open(config, daemon.clone()).await?;
@@ -3420,6 +3429,10 @@ impl FabricDaemon {
             }
             PeerFrameOp::ListenerSync => {
                 Ok((PeerFrameOp::ListenerSync, self.sync_listeners(env.sender_host_id, &env.payload).await?))
+            }
+            PeerFrameOp::VaultReshare => {
+                let answer = self.answer_reshare_step(env.sender_host_id, &env.payload).await?;
+                Ok((PeerFrameOp::VaultReshare, answer))
             }
             op @ (PeerFrameOp::ExecRun
             | PeerFrameOp::ExecRunProcess
@@ -4361,6 +4374,9 @@ impl FabricDaemon {
             }
             DaemonControlReq::ProxyRoutes => {
                 answer_with(self.routes.routes(), DaemonControlResp::ProxyRoutes)
+            }
+            DaemonControlReq::VaultStates => {
+                answer_with(self.routes.vault_states(), DaemonControlResp::VaultStates)
             }
         }
     }

@@ -210,6 +210,7 @@ impl FabricDaemon {
         self.scheduler.follow_owners(&changed);
         *owners = changed;
         self.owners_changed.notify_one();
+        self.routes.recheck_vaults();
         Ok(result)
     }
 }
@@ -299,6 +300,17 @@ pub(crate) mod tests {
         let challenge = control.issue_enrolment_challenge(host).unwrap();
         let signed = certify(joining.prove_enrolment(principal(owner), challenge).unwrap(), &device);
         control.enroll_owned_host(host, principal(owner), signed).await.unwrap();
+    }
+
+    /// Revoke `host`, which [`enrol_for`] enrolled with `control` as a machine of `owner`.
+    #[cfg(unix)]
+    pub(crate) async fn revoke_for(control: &FabricDaemon, host_id: HostId, owner: &str) {
+        let revocation = MachineRevocation {
+            host_id,
+            follows: statement_digest(&control.machine_certificate(host_id).await.unwrap().payload),
+            signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+        };
+        control.revoke_machine(revocation.sign(&[&device_of(owner)]).unwrap(), &[]).await.unwrap();
     }
 
     /// Whether `host` is a peer of `daemon`, and its recorded owner.

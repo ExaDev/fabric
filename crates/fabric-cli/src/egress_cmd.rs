@@ -5,7 +5,7 @@ use std::path::Path;
 
 use clap::{Args, Subcommand};
 use fabric_node::daemon::{parse_host_id_hex, send_daemon_request, DaemonControlReq, DaemonControlResp};
-use fabric_node::routes::{Direction, Route, RouteKey, RouteSecret, Secret};
+use fabric_node::routes::{Direction, Route, RouteKey, RouteSecret, Secret, VaultState};
 use fabric_proxy::egress::{EgressRoute, Injection};
 use fabric_schema::identity::HostId;
 
@@ -84,6 +84,22 @@ fn describe(route: &Route) -> Option<String> {
     Some(format!("{} https://{}{} vms={}", route.name, route.server, route.base_path, vms.join(",")))
 }
 
+fn describe_vault(vault: &VaultState) -> String {
+    let direction = match vault.key.direction {
+        Direction::Egress => "egress",
+        Direction::Ingress => "ingress",
+    };
+    let problem = vault.problem.as_ref().map(|problem| format!(" ({problem})"));
+    format!(
+        "{direction} {} sharing {}: {} of {} holders{}",
+        vault.key.name,
+        vault.epoch,
+        vault.threshold,
+        vault.holders.len(),
+        problem.unwrap_or_default()
+    )
+}
+
 pub async fn run_egress_cmd(action: EgressSubCmd, socket: &Path) -> Result<String, String> {
     let request = match action {
         EgressSubCmd::Put(args) => put(args, std::io::stdin())?,
@@ -109,6 +125,9 @@ pub async fn ask_about_routes(
         )),
         DaemonControlResp::ProxyRoutes(routes) => {
             Ok(routes.iter().filter_map(describe).collect::<Vec<_>>().join("\n"))
+        }
+        DaemonControlResp::VaultStates(vaults) => {
+            Ok(vaults.iter().map(describe_vault).collect::<Vec<_>>().join("\n"))
         }
         DaemonControlResp::Error { message } => Err(message),
         other => Err(format!("unexpected answer: {other:?}")),

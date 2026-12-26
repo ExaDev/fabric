@@ -249,6 +249,18 @@ pub struct VaultSubShare {
 }
 
 impl VaultSubShare {
+    pub fn vault_id(&self) -> VaultId {
+        self.vault_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn dealer(&self) -> HostId {
+        self.dealer
+    }
+
     pub fn recipient(&self) -> HostId {
         self.recipient
     }
@@ -538,6 +550,16 @@ impl VaultReshare {
         self.epoch
     }
 
+    /// The epoch of the sharing whose shares are dealt out.
+    pub fn from_epoch(&self) -> u64 {
+        self.from_epoch
+    }
+
+    /// How many holders recover the secret together, and how many dealers are needed.
+    pub fn threshold(&self) -> u16 {
+        self.threshold
+    }
+
     /// Hosts that may deal. The first `threshold` of them to do so are enough.
     pub fn dealers(&self) -> &BTreeSet<HostId> {
         &self.dealers
@@ -816,6 +838,12 @@ impl VaultRegistry {
     /// The reshare of a vault that is under way.
     pub fn reshare(&self, vault_id: &VaultId) -> Option<&VaultReshare> {
         self.vaults.get(vault_id)?.reshare.as_ref()
+    }
+
+    /// The hosts that a share of the sharing in force was meant for and that have not stated that they hold it. Only another reshare gives them one.
+    pub fn without_share(&self, vault_id: &VaultId) -> BTreeSet<HostId> {
+        let Some(record) = self.vaults.get(vault_id) else { return BTreeSet::new() };
+        record.recipients.difference(&record.holders).copied().collect()
     }
 
     /// Every vault whose reshare that is under way, or whose present sharing when there is none, gives a share to a host whose key `owners` holds as revoked.

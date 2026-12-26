@@ -7,7 +7,7 @@ mod owner_cmd;
 mod stack_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use egress_cmd::{EgressSubCmd, run_egress_cmd};
+use egress_cmd::{EgressSubCmd, ask_about_routes, run_egress_cmd};
 use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
 use owner_cmd::{OwnerSubCmd, run_owner_cmd, signed_ownership};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
@@ -281,6 +281,8 @@ enum SubCmd {
         #[command(subcommand)]
         action: IngressSubCmd,
     },
+    /// Show how the secrets of the routes that were put on this host are shared, and what keeps a revoked holder from losing its share.
+    Vaults,
 }
 
 #[derive(Subcommand)]
@@ -2860,6 +2862,7 @@ async fn dispatch(
         }
         SubCmd::Egress { action } => run_egress_cmd(action, socket_path).await,
         SubCmd::Ingress { action } => run_ingress_cmd(action, socket_path).await,
+        SubCmd::Vaults => ask_about_routes(&DaemonControlReq::VaultStates, |_| None, socket_path).await,
         SubCmd::Stack { action } => {
             let node = load_or_init_node(state_dir, None)?;
             let local_bytes: [u8; 32] = unhex(&node.host_id_hex)?

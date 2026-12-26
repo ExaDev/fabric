@@ -166,18 +166,21 @@ async fn a_share_is_given_only_to_a_gateway_of_the_route_as_it_is_now() {
     let [gateway, holder] = pair;
     assert_eq!(control(gateway, &put(route(1, gateway), pair)).await, reached_all());
 
-    let ask = |daemon: &FabricDaemon, from: &FabricDaemon, record: Digest32| {
+    let ask = |daemon: &FabricDaemon, from: &FabricDaemon, vault_id, epoch| {
         let request = ShareRequest {
             key: forge(),
-            record,
+            vault_id,
+            epoch,
             public_key: MessageKey::new().unwrap().public_key().to_vec(),
         };
         daemon.give_share(from.identity().host_id, &encode(&request).unwrap())
     };
-    let record = holder.routes.load(&forge()).unwrap().unwrap().record.digest().unwrap();
-    assert!(ask(holder, gateway, record).is_ok());
-    assert!(ask(gateway, holder, record).is_err(), "the holder is no gateway");
-    assert!(ask(holder, gateway, Digest32([0; 32])).is_err(), "another version of the route");
+    let VaultSharing { vault_id, epoch, .. } =
+        holder.routes.load(&forge()).unwrap().unwrap().record.secret.unwrap().sharing;
+    assert!(ask(holder, gateway, vault_id, epoch).is_ok());
+    assert!(ask(gateway, holder, vault_id, epoch).is_err(), "the holder is no gateway");
+    assert!(ask(holder, gateway, VaultId([0; 16]), epoch).is_err(), "another version of the route");
+    assert!(ask(holder, gateway, vault_id, epoch + 1).is_err(), "another sharing");
 }
 
 #[tokio::test]
@@ -202,14 +205,15 @@ async fn a_wrong_share_of_a_holder_is_made_up_for_by_the_next() {
     // The gateway has a share of its own and asks the others in the order of their ids.
     let mut asked = [near, far];
     asked.sort_by_key(|daemon| daemon.identity().host_id);
-    let (_, _, foreign) = create_vault(VaultId::random().unwrap(), 2, &hosts).unwrap();
+    let vault_id = gateway.routes.load(&forge()).unwrap().unwrap().record.secret.unwrap().sharing.vault_id;
+    let (_, _, foreign) = create_vault(vault_id, 2, &hosts).unwrap();
     let store = |daemon: &FabricDaemon, share: &VaultShare| {
         let mut stored = daemon.routes.load(&forge()).unwrap().unwrap();
-        stored.share = Some(VaultShare::from_cbor(&share.to_cbor().unwrap()).unwrap());
+        stored.shares = vec![VaultShare::from_cbor(&share.to_cbor().unwrap()).unwrap()];
         daemon.routes.apply(&VaultChange::Store(Box::new(stored)), daemon.identity().host_id).unwrap();
     };
     let foreign = foreign.iter().find(|share| share.holder() == asked[0].identity().host_id).unwrap();
-    let of_gateway = gateway.routes.load(&forge()).unwrap().unwrap().share.unwrap();
+    let of_gateway = gateway.routes.load(&forge()).unwrap().unwrap().shares.remove(0);
     for wrong in [foreign, &of_gateway] {
         store(asked[0], wrong);
         assert_eq!(gateway.open_route_secret(&route).await.unwrap().as_slice(), CREDENTIAL.as_bytes());
@@ -218,7 +222,7 @@ async fn a_wrong_share_of_a_holder_is_made_up_for_by_the_next() {
     store(asked[0], foreign);
     store(asked[1], &of_gateway);
     let refusal = gateway.open_route_secret(&route).await.unwrap_err().to_string();
-    assert!(refusal.contains("another sharing") && refusal.contains("share of another"), "{refusal}");
+    assert!(refusal.contains("does not match the commitments") && refusal.contains("share of another"), "{refusal}");
 }
 
 #[tokio::test]
@@ -259,6 +263,19 @@ async fn a_change_that_is_sent_again_is_refused() {
     assert!(b.take_vault_change(between.from, &message).await.is_err());
     b.offer_vault_key(between.from).unwrap();
     assert!(b.take_vault_change(between.from, &message).await.is_err(), "it was for another key");
+}
+
+#[tokio::test]
+async fn a_session_that_joins_and_a_change_of_a_route_do_not_use_the_key_of_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = &enrolled_pair(tmp.path()).await;
+    let peer = a.peers.lock().await[&b.identity().host_id].clone();
+    // A new share of a route goes the same way as this change.
+    let change = VaultChange::Remove(forge());
+    // Both start on this one thread, so without the lock both have asked for a key before either sends, and the second key takes the place of the first.
+    let (joined, changed) = tokio::join!(a.create_session_vault([0xab; 16]), a.change_route_of(&peer, &change));
+    joined.unwrap();
+    changed.unwrap();
 }
 
 #[tokio::test]
