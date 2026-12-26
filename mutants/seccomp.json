@@ -1,0 +1,79 @@
+[
+ {
+  "name": "the x86_64 filter does not trap io_uring_setup",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "[SYS_OPENAT_X86_64, SYS_OPENAT2, SYS_IO_URING_SETUP]",
+  "new": "[SYS_OPENAT_X86_64, SYS_OPENAT2, SYS_OPENAT2]",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "the aarch64 filter does not trap io_uring_setup",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "[SYS_OPENAT_AARCH64, SYS_OPENAT2, SYS_IO_URING_SETUP]",
+  "new": "[SYS_OPENAT_AARCH64, SYS_OPENAT2, SYS_OPENAT2]",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "no validity check before the read",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "        if !valid() {\n            return None;\n        }\n        let value",
+  "new": "        let value",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "no validity check after the read",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "        valid().then_some(value)",
+  "new": "        Some(value)",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "validity check before the open",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "        let file = open()?;\n        if !valid() {\n            return None;\n        }",
+  "new": "        if !valid() {\n            return None;\n        }\n        let file = open()?;",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "the validity ioctl always says yes",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "libc::ioctl(notify, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0",
+  "new": "libc::ioctl(notify, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) != 12345",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "the caller is not pinned",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "            pins().pin(process);\n",
+  "new": "",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "a pin ignores the start time",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "self.0.get(&process.pid) == Some(&process.started)",
+  "new": "self.0.contains_key(&process.pid)",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "a caller that cannot be identified gets its ring",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "return TrapAnswer::Refuse(libc::EPERM);",
+  "new": "return TrapAnswer::Continue;",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "the supervisor does not carry out a refusal",
+  "file": "crates/fabric-linux-ffi/src/seccomp.rs",
+  "old": "TrapAnswer::Refuse(errno) => (-errno, 0),",
+  "new": "TrapAnswer::Refuse(_) => (0, SECCOMP_USER_NOTIF_FLAG_CONTINUE),",
+  "command": "cargo test --locked -p fabric-linux-ffi --lib seccomp"
+ },
+ {
+  "name": "the guest gives a pinned process a placeholder",
+  "file": "crates/fabric-guest-init/src/devtrap.rs",
+  "old": "            if !node_bound {\n                return TrapAnswer::Continue;\n            }\n            self.node_bound_opens = self.node_bound_opens.saturating_add(1);\n            if fs::metadata(path).is_ok_and(|node| node.file_type().is_char_device()) {",
+  "new": "            if !node_bound {\n                return TrapAnswer::Continue;\n            }\n            self.node_bound_opens = self.node_bound_opens.saturating_add(1);\n            if fs::metadata(path).is_ok() {",
+  "command": "cargo test --locked -p fabric-guest-init --lib devtrap"
+ }
+]

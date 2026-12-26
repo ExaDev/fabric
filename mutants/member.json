@@ -1,0 +1,44 @@
+[
+ {
+  "name": "all clones have one member id",
+  "file": "crates/fabric-guest-init/src/lib.rs",
+  "old": "member_id: MemberId(derive(b\"fabric/member-id\"))",
+  "new": "member_id: MemberId([7; 32])",
+  "command": "cargo test --locked -p fabric-guest-init --lib tests::"
+ },
+ {
+  "name": "a replica gets an address of its own",
+  "file": "crates/fabric-guest-init/src/lib.rs",
+  "old": "Ok(clone_identity(fabric_id, own, workload_group))",
+  "new": "{ let _ = workload_group; Ok(clone_identity(fabric_id, own, own)) }",
+  "command": "cargo test --locked -p fabric-guest-init --lib tests::"
+ },
+ {
+  "name": "commands do not get the variables",
+  "file": "crates/fabric-guest-init/src/agent.rs",
+  "old": "            cmd.envs(identity.environment());\n",
+  "new": "            let _ = (identity.environment(), &mut *cmd);\n",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state commands_of_a_clone -- --ignored"
+ },
+ {
+  "name": "the machine id is not written",
+  "file": "crates/fabric-guest-init/src/agent.rs",
+  "old": "    std::fs::write(\"/etc/machine-id\", format!(\"{}\\n\", identity.machine_id))?;\n",
+  "new": "",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state commands_of_a_clone -- --ignored"
+ },
+ {
+  "name": "the request changes nothing",
+  "file": "crates/fabric-guest-init/src/agent.rs",
+  "old": "    *current = Some(identity);\n",
+  "new": "    let _ = (&mut *current, identity);\n",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state commands_of_a_clone -- --ignored"
+ },
+ {
+  "name": "a fork of the CLI keeps no variables",
+  "file": "crates/fabric-cli/src/main.rs",
+  "old": "identity_env: clone_id.environment().map(|(name, value)| (name.into(), value)).into(),",
+  "new": "identity_env: BTreeMap::new(),",
+  "command": "cargo test --locked -p fabric-cli --test m1_e2e"
+ }
+]
