@@ -4040,10 +4040,7 @@ impl FabricDaemon {
                 virtiofs_sockets: Vec::new(),
                 net_taps: Vec::new(),
             };
-            if let Err(error) = self.slots.cloud_hypervisor().boot_live_vm(id, &spec).await {
-                self.slots.release(id).await?;
-                return Err(error);
-            }
+            self.slots.boot(id, &spec).await?;
             (id, true, "Running (KVM)".to_string())
         } else {
             (id, false, "Claimed (WarmSlot)".to_string())
@@ -4903,7 +4900,7 @@ impl FabricDaemon {
                 virtiofs_sockets,
                 net_taps,
             };
-            if let Err(e) = self.slots.cloud_hypervisor().boot_live_vm(id, &spec).await {
+            if let Err(e) = self.slots.boot(id, &spec).await {
                 #[cfg(unix)]
                 if let Some(ref fp) = fleet_path {
                     let _ = fs::remove_file(fp);
@@ -4911,7 +4908,6 @@ impl FabricDaemon {
                 if let Some(ref p) = eph_disk {
                     let _ = fs::remove_file(p);
                 }
-                let _ = self.slots.release(id).await;
                 return Err(e);
             }
             let vsock_path = self.slots.cloud_hypervisor().vsock_socket_path(id).await?;
