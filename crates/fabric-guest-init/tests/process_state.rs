@@ -41,6 +41,9 @@ enum Start {
 
 const EVERY_START: [Start; 4] = [Start::Exec, Start::Isolated, Start::Pipes, Start::Terminal];
 
+/// Those that an agent without root has too.
+const UNPRIVILEGED_STARTS: [Start; 3] = [Start::Exec, Start::Pipes, Start::Terminal];
+
 /// A connection to an agent serving one request on a thread of its own, which has the capabilities of the calling thread.
 fn connect() -> UnixStream {
     static HELPER: Once = Once::new();
@@ -966,9 +969,112 @@ fn a_command_whose_state_cannot_be_applied_does_not_run() {
     }
 }
 
+/// The agent of these tests has the privilege to make a namespace only as root.
+#[test]
+fn a_command_that_cannot_have_its_own_mounts_does_not_run() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (code, output) = Run::new(&["echo", "ran"]).start(Start::Isolated).unwrap();
+    assert!(output.contains("no mount namespace of its own"), "{output}");
+    assert_eq!((code, output.contains("ran\n")), (127, false), "{output}");
+}
+
+/// The agent of this test has a root that `pivot_root` cannot replace, or one that cannot have an overlay. A command that ran anyway would write to the files of the guest.
+#[test]
+#[ignore = "needs root to make a mount namespace"]
+fn a_command_whose_root_cannot_be_replaced_does_not_run() {
+    assert_root();
+    let Some(failed_step) = std::env::var_os(IN_NAMESPACE) else {
+        // The second one is on the disk of the runner, and there is no place in it for the writes of the command.
+        let on_disk = tempfile::tempdir_in("/var/tmp").unwrap();
+        let on_disk = on_disk.path().to_str().unwrap();
+        for (root, make, seal, failed_step) in [
+            ("/mnt/root", "mount -t tmpfs tmpfs /mnt; mkdir \"$root\"", ":", "mount /:"),
+            (on_disk, "mount --bind \"$root\" \"$root\"", "mount -o remount,bind,ro \"$root\"", "mkdir /tmp:"),
+        ] {
+            let script = format!(
+                r#"
+                root=$1
+                shift
+                {make}
+                for entry in /*; do
+                    if [ -L "$entry" ]; then
+                        cp -P "$entry" "$root$entry"
+                    elif [ -d "$entry" ] && [ "$entry" != /mnt ] && [ "$entry" != /tmp ]; then
+                        mkdir "$root$entry"
+                        mount --rbind "$entry" "$root$entry"
+                    fi
+                done
+                {seal}
+                exec chroot "$root" "$@"
+            "#
+            );
+            let again = std::process::Command::new("unshare")
+                .args(["--mount", "sh", "-ec", &script, "sh", root])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture"])
+                .arg("a_command_whose_root_cannot_be_replaced_does_not_run")
+                .env(IN_NAMESPACE, failed_step)
+                .status()
+                .unwrap();
+            assert!(again.success(), "{failed_step}");
+        }
+        return;
+    };
+    let (code, output) = Run::new(&["echo", "ran"]).start(Start::Isolated).unwrap();
+    let why = format!("no mount namespace of its own: {}", failed_step.to_str().unwrap());
+    assert!(output.contains(&why), "{output}");
+    assert_eq!((code, output.contains("ran\n")), (127, false), "{output}");
+}
+
+#[test]
+#[ignore = "needs root to make a mount namespace"]
+fn the_writes_of_an_isolated_command_end_with_it() {
+    assert_root();
+    let run = |script: &str| Run::new(&["sh", "-c", script]).start(Start::Isolated);
+    // Neither the root nor `/tmp` is one of the few mounts that it shares.
+    let write = "echo x > /isolated-file && echo x > /tmp/isolated-file && cat /isolated-file /tmp/isolated-file";
+    assert_eq!(run(write), Ok((0, "x\nx\n".into())));
+    for file in ["/isolated-file", "/tmp/isolated-file"] {
+        assert!(!Path::new(file).exists(), "{file} is in the guest");
+        assert_eq!(run(&format!("[ ! -e {file} ]")), Ok((0, String::new())), "{file} is there for the next command");
+    }
+    let old_root = r#"awk '$5 == "/" { count++ } END { print count }' /proc/self/mountinfo"#;
+    assert_eq!(run(old_root), Ok((0, "1\n".into())), "the root of the guest is still mounted");
+}
+
+#[test]
+#[ignore = "needs root to make a mount namespace"]
+fn an_isolated_command_runs_in_the_directory_asked_for_or_not_at_all() {
+    assert_root();
+    let mut run = Run::new(&["pwd"]);
+    run.cwd = Some("/usr/bin".into());
+    assert_eq!(run.clone().start(Start::Isolated), Ok((0, "/usr/bin\n".into())));
+    // It is in a mount of the guest that the command does not share.
+    let guest_only = tempfile::tempdir_in("/run").unwrap();
+    run.cwd = Some(guest_only.path().to_str().unwrap().into());
+    let (code, output) = run.start(Start::Isolated).unwrap();
+    assert_eq!((code, output.contains("No such file")), (127, true), "{output}");
+}
+
+/// The same as for the other ways of starting a command, which do not need root.
+#[test]
+#[ignore = "needs root to make a mount namespace"]
+fn an_isolated_command_starts_as_any_other() {
+    assert_root();
+    has_the_environment_asked_for(&[Start::Isolated]);
+    inherits_no_descriptor_of_the_agent(&[Start::Isolated]);
+    has_its_own_arguments(&[Start::Isolated]);
+}
+
 #[test]
 fn the_command_has_the_environment_asked_for() {
-    for start in EVERY_START {
+    has_the_environment_asked_for(&UNPRIVILEGED_STARTS);
+}
+
+fn has_the_environment_asked_for(starts: &[Start]) {
+    for &start in starts {
         let mut run = Run::new(&["sh", "-c", "echo \"$MARK $HOME $PATH\""]);
         run.env = [("MARK", "here"), ("HOME", "/elsewhere"), ("PATH", "/usr/bin:/bin")]
             .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -981,12 +1087,16 @@ fn the_command_has_the_environment_asked_for() {
 /// The exec hook of the guest kernel runs a command here if it inherits a descriptor above standard error, so one that leaks into a session keeps everything in that session here.
 #[test]
 fn a_command_inherits_no_descriptor_of_the_agent() {
+    inherits_no_descriptor_of_the_agent(&UNPRIVILEGED_STARTS);
+}
+
+fn inherits_no_descriptor_of_the_agent(starts: &[Start]) {
     // `dup` leaves out close-on-exec, and this process is the agent.
     let leaked = rustix::io::dup(std::io::stderr()).unwrap();
     assert!(!rustix::io::fcntl_getfd(&leaked).unwrap().contains(rustix::io::FdFlags::CLOEXEC));
     // `test` and `[` are part of the shell, which opens nothing for them.
     let script = format!("[ -e /proc/$$/fd/2 ] && [ ! -e /proc/$$/fd/{} ]", leaked.as_raw_fd());
-    for start in EVERY_START {
+    for &start in starts {
         let ran = Run::new(&["/bin/sh", "-c", &script]).start(start);
         assert_eq!(ran, Ok((0, String::new())), "{start:?}");
     }
@@ -995,7 +1105,11 @@ fn a_command_inherits_no_descriptor_of_the_agent() {
 /// The program that prepares a terminal has options of its own, which are not those of the command.
 #[test]
 fn arguments_of_a_command_do_not_reach_the_helper() {
-    for start in EVERY_START {
+    has_its_own_arguments(&UNPRIVILEGED_STARTS);
+}
+
+fn has_its_own_arguments(starts: &[Start]) {
+    for &start in starts {
         let (code, output) = Run::new(&["echo", "--check-policy"]).start(start).unwrap();
         assert_eq!((code, output.as_str()), (0, "--check-policy\n"), "{start:?}");
     }
@@ -1003,7 +1117,7 @@ fn arguments_of_a_command_do_not_reach_the_helper() {
 
 #[test]
 fn a_running_command_receives_a_signal() {
-    for (id, start) in (10..).zip(EVERY_START) {
+    for (id, start) in (10..).zip(UNPRIVILEGED_STARTS) {
         assert_signals_reach_a_command(start, id);
     }
 }
@@ -1021,7 +1135,7 @@ fn assert_signals_reach_a_command(start: Start, id: u8) {
 
 #[test]
 fn a_signal_to_all_reaches_what_the_command_started() {
-    for (id, start) in (20..).zip(EVERY_START) {
+    for (id, start) in (20..).zip(UNPRIVILEGED_STARTS) {
         assert_signals_reach_all_of_a_command(start, id);
     }
 }
