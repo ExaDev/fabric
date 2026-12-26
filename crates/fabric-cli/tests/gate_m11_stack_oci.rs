@@ -53,7 +53,8 @@ fn make_stack(epoch: u64, web_hash: [u8; 32], replicas: u32) -> StackReleaseSpec
                     extra: BTreeMap::new(),
                 },
                 replicas: 1,
-                volume_rollback: VolumeRollbackPolicy::SnapshotBeforeCutover,
+                // Volume snapshots need members that run, which `stack_rollout.rs` has.
+                volume_rollback: VolumeRollbackPolicy::RetainAcrossRollout,
                 secret_policy: SecretHandlingPolicy::ForkStrip,
                 extra: db_extra,
             },

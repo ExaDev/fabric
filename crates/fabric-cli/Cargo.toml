@@ -27,6 +27,7 @@ fabric-vmm = { path = "../fabric-vmm" }
 fabric-guest-init = { path = "../fabric-guest-init" }
 fabric-otel = { path = "../fabric-otel" }
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
+async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true
 minicbor.workspace = true

@@ -2808,6 +2808,7 @@ async fn dispatch(
                 .map_err(|_| "invalid local fabric_id".to_string())?;
             run_stack_cmd(
                 state_dir,
+                socket_path,
                 HostId(local_bytes),
                 FabricId(fid_bytes),
                 action,
