@@ -12,6 +12,7 @@ use std::time::Duration;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::{DaemonProtectionPolicy, PRESSURE_SOCKET_PATH, PressureMessage};
+use fabric_schema::guest_rpc::NETWORK_GIVEN;
 use fabric_schema::runtime::{
     GUEST_RUN_EXIT_PREFIX, GUEST_RUN_STDERR_PREFIX, GUEST_RUN_STDOUT_PREFIX, GuestRunSpec,
 };
@@ -31,6 +32,8 @@ pub struct KernelCmdlineFlags {
     pub rootfs_dev: Option<String>,
     /// `fabric.epoch=<unix_secs>`: host UTC epoch seconds to initialize guest `CLOCK_REALTIME`.
     pub epoch_secs: Option<u64>,
+    /// [`NETWORK_GIVEN`]: leave the interfaces alone until the host says what they are.
+    pub network_given: bool,
 }
 
 impl Default for KernelCmdlineFlags {
@@ -44,6 +47,7 @@ impl Default for KernelCmdlineFlags {
             workspace_tag: "workspace".to_string(),
             rootfs_dev: None,
             epoch_secs: None,
+            network_given: false,
         }
     }
 }
@@ -56,6 +60,8 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
             out.cvm = true;
         } else if tok == "fabric.selftest=poweroff" {
             out.selftest_poweroff = true;
+        } else if tok == NETWORK_GIVEN {
+            out.network_given = true;
         } else if tok == "fabric.mode=daemon" {
             out.daemon_mode = true;
         } else if let Some(tag) = tok.strip_prefix("fabric.workspace_tag=") {
@@ -616,9 +622,6 @@ fn stage_in_ram_fabric_seams() {
 
 #[cfg(target_os = "linux")]
 fn configure_guest_virtio_net() {
-    let _ = std::process::Command::new("/bin/busybox")
-        .args(["ifconfig", "lo", "127.0.0.1", "netmask", "255.0.0.0", "up"])
-        .status();
     if Path::new("/sys/class/net/eth0").exists() {
         let _ = std::process::Command::new("/bin/busybox")
             .args(["ifconfig", "eth0", "up"])
@@ -661,7 +664,12 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             stage_in_ram_fabric_seams();
-            configure_guest_virtio_net();
+            if let Err(e) = crate::network::bring_up_loopback() {
+                eprintln!("loopback interface: {e}");
+            }
+            if !flags.network_given {
+                configure_guest_virtio_net();
+            }
         }
         ws
     } else {
@@ -883,6 +891,12 @@ mod tests {
         assert_eq!(flags.rootfs_dev.as_deref(), Some("/dev/vda"));
         assert_eq!(flags.workspace_tag, "ws");
         assert_eq!(parse_guest_flags("quiet", &[]).rootfs_dev, None);
+    }
+
+    #[test]
+    fn a_guest_configures_its_interfaces_unless_it_is_given_its_network() {
+        assert!(!parse_guest_flags("quiet", &[]).network_given);
+        assert!(parse_guest_flags(&format!("quiet {NETWORK_GIVEN}"), &[]).network_given);
     }
 
     #[test]

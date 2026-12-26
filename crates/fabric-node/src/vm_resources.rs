@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fabric_macos_ffi::vz_driver::{LiveVzVmHandle, SharedDir};
-use fabric_schema::guest_rpc::{GuestBind, SecretFile, BINDS_TAG};
+use fabric_schema::guest_rpc::{GuestBind, GuestNetwork, SecretFile, BINDS_TAG};
 #[cfg(unix)]
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp};
 use fabric_traits::{FabricError, FabricResult};
@@ -195,13 +195,20 @@ impl FabricDaemon {
 
     /// Fail if the VM `vm_id_hex` has something of this host that no other host has.
     pub(crate) async fn check_can_leave_this_host(&self, vm_id_hex: &str) -> FabricResult<()> {
-        match self.vms.lock().await.get(vm_id_hex) {
-            Some(vm) if !vm.binds.held.is_empty() => Err(FabricError::InvalidState(format!(
-                "vm {vm_id_hex} stays on this host, because {} of its files or directories are bound to it",
-                vm.binds.held.len()
-            ))),
-            _ => Ok(()),
+        let (vm_id, binds) = match self.vms.lock().await.get(vm_id_hex) {
+            Some(vm) => (vm.vm_id, vm.binds.held.len()),
+            None => return Ok(()),
+        };
+        let stays = |why: String| {
+            Err(FabricError::InvalidState(format!("vm {vm_id_hex} stays on this host, because {why}")))
+        };
+        if binds > 0 {
+            return stays(format!("{binds} of its files or directories are bound to it"));
         }
+        if self.slots.cloud_hypervisor().has_pod_network(vm_id).await {
+            return stays("it stands for a network namespace of it".into());
+        }
+        Ok(())
     }
 
     /// Have the VMM show `source` to its guest under `name`. Returns the tag of the device and the entry below it.
@@ -247,6 +254,19 @@ impl FabricDaemon {
                 run_blocking(move || handle.detach_dir(&shown)).await?;
                 remove_links(&self.linked_files_dir(vm_id_hex).join(name))
             }
+        }
+    }
+
+    /// Have the guest of the VM `vm_id_hex` of this host take over `network`.
+    pub(crate) async fn configure_guest_network(&self, vm_id_hex: &str, network: GuestNetwork) -> FabricResult<()> {
+        #[cfg(unix)]
+        {
+            self.tell_guest(vm_id_hex, &GuestAgentReq::ConfigureNetwork { network }).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (vm_id_hex, network);
+            Err(FabricError::Unsupported("AF_VSOCK requires Unix".into()))
         }
     }
 
@@ -331,7 +351,7 @@ mod tests {
 
     use std::io::{Read, Write};
 
-    use fabric_schema::guest_rpc::GuestExecId;
+    use fabric_schema::guest_rpc::{GuestExecId, GuestNeighbour};
     use fabric_vmm::core_vmm::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 
     use crate::daemon::tests::{enrolled_pair, serve_fake_guest, track_fake_vm};
@@ -374,6 +394,53 @@ mod tests {
             "{answer:?}"
         );
         assert!(guest.try_recv().is_err(), "the guest was sent the secrets of a peer's request");
+    }
+
+    #[tokio::test]
+    async fn a_guest_is_given_its_network_and_its_refusal_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [owner, _] = &enrolled_pair(tmp.path()).await;
+        let vsock = tmp.path().join("guest.sock");
+        let mut guest = serve_fake_guest(&vsock, GuestExecId([7; 16]));
+        let vm_id_hex = track_fake_vm(owner, [0xcd; 16], None, vsock).await;
+        owner.configure_guest_network(&vm_id_hex, GuestNetwork::default()).await.unwrap_err();
+        assert!(matches!(guest.recv().await.unwrap(), GuestAgentReq::ConfigureNetwork { .. }));
+        let network = GuestNetwork { neighbours: vec![neighbour()], ..GuestNetwork::default() };
+        owner.configure_guest_network(&vm_id_hex, network.clone()).await.unwrap();
+        assert_eq!(guest.recv().await.unwrap(), GuestAgentReq::ConfigureNetwork { network });
+    }
+
+    /// Making a network namespace takes root.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "takes root"]
+    async fn a_vm_that_stands_for_a_network_namespace_cannot_leave_this_host() {
+        use crate::vm_slots::{SlotContent, SlotKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let [owner, _] = &enrolled_pair(tmp.path()).await;
+        let vmm = owner.slots.cloud_hypervisor();
+        let content = SlotContent::Received { vm_name: "pod".into() };
+        let vm_id = owner.slots.claim(SlotKind::CloudHypervisor, &content, 1, 1 << 27).await.unwrap();
+        let vm_id_hex = track_fake_vm(owner, vm_id, None, tmp.path().join("guest.sock")).await;
+        owner.check_can_leave_this_host(&vm_id_hex).await.unwrap();
+
+        let name = format!("fabric-stays-{}", std::process::id());
+        let namespace = |action: &str| {
+            let done = std::process::Command::new("ip").args(["netns", action, &name]).status();
+            assert!(done.unwrap().success());
+        };
+        namespace("add");
+        let attached = vmm.attach_pod_network(vm_id, &Path::new("/run/netns").join(&name)).await;
+        let refused = owner.check_can_leave_this_host(&vm_id_hex).await;
+        owner.slots.release(vm_id).await.unwrap();
+        namespace("delete");
+        assert_eq!(attached.unwrap().taps, []);
+        assert!(refused.unwrap_err().to_string().contains("network namespace"));
+    }
+
+    fn neighbour() -> GuestNeighbour {
+        GuestNeighbour { address: [10, 1, 0, 1].into(), interface: "eth0".into(), mac: "02:00:00:00:00:09".into() }
     }
 
     /// Answer the requests to a worker of `core.vmm` on `socket` with `Ack`, passing each one on.

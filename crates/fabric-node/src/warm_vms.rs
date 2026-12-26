@@ -105,6 +105,7 @@ impl StartWarmVm for WithHostKernel {
                 false,
                 false,
                 false,
+                None,
             )
             .await?;
         for _ in 0..PINGS {

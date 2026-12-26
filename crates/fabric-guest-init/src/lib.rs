@@ -18,6 +18,8 @@ pub mod held_connection;
 pub mod intercept;
 #[cfg(unix)]
 pub mod loopback;
+#[cfg(target_os = "linux")]
+pub mod network;
 #[cfg(unix)]
 mod offload_signals;
 #[cfg(unix)]

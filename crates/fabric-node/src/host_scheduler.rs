@@ -527,6 +527,7 @@ impl FabricDaemon {
             true,
             record.unmodified,
             record.enable_gpu,
+            None,
         );
         match record.consumer {
             Some(consumer) => self.boot_metered(consumer, artefact, boot).await,
@@ -671,6 +672,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         );
         denied(interactive.await, "one that a peer, a failover or the start of the daemon starts");
 

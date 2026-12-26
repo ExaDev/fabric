@@ -9,6 +9,7 @@ use crate::identity::{EntityId, FabricId};
 use crate::lease::Digest32;
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// Virtio-vsock port where the persistent `fabric-guest-init` agent listens inside each microVM.
 pub const GUEST_AGENT_VSOCK_PORT: u32 = 5000;
@@ -231,6 +232,97 @@ pub enum GuestAgentReq {
         #[n(1)]
         root: Option<String>,
     },
+    /// Take over the interfaces, addresses and routes of a network namespace of the host. A guest is asked once, and only if [`NETWORK_GIVEN`] kept it from configuring its interfaces itself. Answered with `Ack` once they are there. An agent that does not know this refuses it.
+    #[n(24)]
+    ConfigureNetwork {
+        #[n(0)]
+        network: GuestNetwork,
+    },
+}
+
+/// Word on the kernel command line of a guest that leaves its interfaces alone, apart from the loopback one, until `ConfigureNetwork` says what they are.
+pub const NETWORK_GIVEN: &str = "fabric.network=given";
+
+/// What a guest has on its network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestNetwork {
+    #[n(0)]
+    pub interfaces: Vec<GuestInterface>,
+    /// Every route of the main table but those to link-local addresses, also those that a kernel makes for the address of an interface.
+    #[n(1)]
+    pub routes: Vec<GuestRoute>,
+    #[n(2)]
+    pub neighbours: Vec<GuestNeighbour>,
+}
+
+/// An Ethernet interface of a guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestInterface {
+    #[n(0)]
+    pub name: String,
+    /// Its hardware address, as `02:00:00:00:00:01`, by which the guest finds it.
+    #[n(1)]
+    pub mac: String,
+    #[n(2)]
+    pub mtu: u32,
+    #[n(3)]
+    pub addresses: Vec<GuestAddress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestAddress {
+    #[n(0)]
+    pub local: IpAddr,
+    /// The other end of a point-to-point address.
+    #[n(1)]
+    pub peer: Option<IpAddr>,
+    #[n(2)]
+    pub prefix: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestRoute {
+    /// Of the family of the route, also with a `prefix` of 0.
+    #[n(0)]
+    pub destination: IpAddr,
+    #[n(1)]
+    pub prefix: u8,
+    /// It can be of the other family.
+    #[n(2)]
+    pub gateway: Option<IpAddr>,
+    /// Name of the interface it leads to.
+    #[n(3)]
+    pub interface: String,
+    /// The address that the guest sends from by default.
+    #[n(4)]
+    pub source: Option<IpAddr>,
+    #[n(5)]
+    pub metric: Option<u32>,
+    /// The number of the scope in `linux/rtnetlink.h`. It is 0 for IPv6.
+    #[n(6)]
+    pub scope: u8,
+    /// The gateway is on the link, whatever the other routes say.
+    #[n(7)]
+    pub on_link: bool,
+    #[n(8)]
+    pub mtu: Option<u32>,
+}
+
+/// A host on the link whose hardware address is known for good.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestNeighbour {
+    #[n(0)]
+    pub address: IpAddr,
+    /// Name of the interface it is reached through.
+    #[n(1)]
+    pub interface: String,
+    #[n(2)]
+    pub mac: String,
 }
 
 /// Tag of the virtio-fs device of a VM whose root has an entry for each file or directory that the host bound to it since it booted.

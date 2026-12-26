@@ -306,6 +306,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             persistent: Some(false),
             unmodified: Some(false),
             enable_gpu: Some(false),
+            network_namespace: None,
         },
     )
     .await

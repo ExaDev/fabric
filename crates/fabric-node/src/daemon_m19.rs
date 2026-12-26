@@ -416,6 +416,7 @@ impl FabricDaemon {
                         true,
                         rec.unmodified,
                         rec.enable_gpu,
+                        None,
                     )
                     .await?;
                 for _ in 0..80 {

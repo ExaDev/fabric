@@ -4,6 +4,7 @@ pub mod descriptors;
 pub mod kvm_uffd;
 pub mod kvm_vmm;
 pub mod nbd;
+pub mod network_namespace;
 pub mod ns_exec;
 pub mod process_state;
 #[cfg(target_os = "linux")]

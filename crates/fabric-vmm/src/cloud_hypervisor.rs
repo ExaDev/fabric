@@ -25,6 +25,8 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+use crate::pod_network::{PodDevices, PodNetwork};
+
 const CAS_CHUNK_SIZE: usize = 4096;
 
 /// Pure-Rust HTTP/1.1 client over an `AF_UNIX` stream socket for `cloud-hypervisor --api-socket`.
@@ -379,6 +381,8 @@ struct LiveChSlot {
     helper_children: Vec<Child>,
     #[cfg(target_os = "linux")]
     tap_names: Vec<String>,
+    /// The network namespace that the VM stands for, which its process runs in.
+    pod_network: Option<PodNetwork>,
 }
 
 impl std::fmt::Debug for LiveChSlot {
@@ -426,7 +430,7 @@ impl CloudHypervisorDriver {
 
     /// Spawn `cloud-hypervisor --api-socket <sock>`, `vm.create`, and `vm.boot`.
     pub async fn boot_live_vm(&self, vm_id: [u8; 16], spec: &LiveKvmVmSpec) -> FabricResult<ChApiClient> {
-        let (slot_dir, api_sock, serial_log, vsock_sock) = {
+        let (slot_dir, api_sock, serial_log, vsock_sock, namespace) = {
             let slots = self.slots.lock().await;
             let s = slots
                 .get(&vm_id)
@@ -436,6 +440,7 @@ impl CloudHypervisorDriver {
                 s.api_socket.clone(),
                 s.serial_log.clone(),
                 s.vsock_socket.clone(),
+                s.pod_network.as_ref().map(|network| network.namespace().clone()),
             )
         };
 
@@ -453,6 +458,9 @@ impl CloudHypervisorDriver {
             .arg(if spec.seccomp { "true" } else { "false" })
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_log));
+        if let Some(namespace) = namespace {
+            namespace.start_in(cmd.as_std_mut());
+        }
 
         let mut child = cmd
             .spawn()
@@ -738,6 +746,22 @@ impl CloudHypervisorDriver {
         drop(slots);
         let _ = child.kill().await;
         Err(FabricError::NotFound("vm_id removed while spawning virtiofsd".into()))
+    }
+
+    /// Have the VM, which has not booted, stand for the network namespace at `path` until it is released: its process runs there, and it gets every frame that arrives at an interface there. The guest has to be given the network that is returned. Fails for a namespace that another VM stands for.
+    pub async fn attach_pod_network(&self, vm_id: [u8; 16], path: &Path) -> FabricResult<PodDevices> {
+        let (network, devices) = PodNetwork::connect(path).await?;
+        if let Some(slot) = self.slots.lock().await.get_mut(&vm_id) {
+            slot.pod_network = Some(network);
+            return Ok(devices);
+        }
+        network.disconnect().await;
+        Err(FabricError::NotFound("vm_id removed while it was connected to a network namespace".into()))
+    }
+
+    /// Whether the VM stands for a network namespace of this host.
+    pub async fn has_pod_network(&self, vm_id: [u8; 16]) -> bool {
+        self.slots.lock().await.get(&vm_id).is_some_and(|slot| slot.pod_network.is_some())
     }
 
     /// Create and attach a persistent-bridge TAP interface for `vm_id` if `bridge_name` exists.
@@ -1180,6 +1204,7 @@ impl VmmDriver for CloudHypervisorDriver {
             helper_children: Vec::new(),
             #[cfg(target_os = "linux")]
             tap_names: Vec::new(),
+            pod_network: None,
         };
         self.slots.lock().await.insert(vm_id, slot);
         Ok(vm_id)
@@ -1350,6 +1375,9 @@ impl VmmDriver for CloudHypervisorDriver {
         #[cfg(target_os = "linux")]
         for tap in slot.tap_names {
             let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
+        }
+        if let Some(network) = slot.pod_network {
+            network.disconnect().await;
         }
         let _ = fs::remove_file(&slot.api_socket);
         let _ = fs::remove_file(&slot.vsock_socket);

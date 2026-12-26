@@ -781,6 +781,14 @@ fn serve_shell_session_pty<S: DuplexStream>(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+use crate::network::configure as configure_network;
+
+#[cfg(not(target_os = "linux"))]
+fn configure_network(_network: &fabric_schema::guest_rpc::GuestNetwork) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "a guest runs Linux"))
+}
+
 /// Answer a request that starts nothing because of `reason`.
 fn refuse<S: DuplexStream>(stream: &mut S, reason: &io::Error) -> io::Result<()> {
     write_frame(stream, &GuestAgentResp::Error { message: reason.to_string() })
@@ -1435,6 +1443,10 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             Err(e) => refuse(&mut stream, &e)?,
         },
         GuestAgentReq::DetachBind { target, root } => match crate::binds::detach(&target, root.as_deref()) {
+            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
+            Err(e) => refuse(&mut stream, &e)?,
+        },
+        GuestAgentReq::ConfigureNetwork { network } => match configure_network(&network) {
             Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
             Err(e) => refuse(&mut stream, &e)?,
         },

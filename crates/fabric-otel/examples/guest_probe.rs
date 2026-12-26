@@ -1,10 +1,10 @@
 //! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, and both ends of a TCP connection.
 //!
-//! `export` sends a span to every OTLP endpoint of the guest. `serve <port> <text>` answers one connection with the text. `ask <port>` prints what the loopback answers on the port.
+//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. An address has a port.
 
 use std::error::Error;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 
 use opentelemetry::trace::{Span, Tracer, TracerProvider};
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
@@ -51,16 +51,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["export"] => export_to_every_endpoint(),
-        ["serve", port, text] => {
-            let (mut client, _) = TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse()?))?.accept()?;
+        ["serve", address, text] => {
+            let (mut client, _) = TcpListener::bind(address)?.accept()?;
             Ok(client.write_all(text.as_bytes())?)
         }
-        ["ask", port] => {
+        ["ask", address] => {
             let mut answer = String::new();
-            TcpStream::connect((Ipv4Addr::LOCALHOST, port.parse()?))?.read_to_string(&mut answer)?;
+            TcpStream::connect(address)?.read_to_string(&mut answer)?;
             print!("{answer}");
             Ok(())
         }
-        _ => Err("usage: guest_probe export | serve <port> <text> | ask <port>".into()),
+        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address>".into()),
     }
 }
