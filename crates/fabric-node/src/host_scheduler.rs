@@ -767,8 +767,9 @@ mod tests {
         let [_a, b] = &owned_pair(tmp.path()).await;
         boot(b, 1).await.unwrap();
         let room = b.admit_guest(None, 1, MEMORY).await.unwrap();
-        let shadow = staged_vm(&b.config.state_dir, "aaaa1111", true, BootTime::now().as_millis(), room);
-        b.core_vmm_mig_staging.lock().await.insert("shadow".into(), shadow);
+        // A move and no shadow, which the daemon would drop anyway because no session is there for it.
+        let staged = staged_vm(&b.config.state_dir, "aaaa1111", false, BootTime::now().as_millis(), room);
+        b.core_vmm_mig_staging.lock().await.insert("move".into(), staged);
         assert_eq!(b.local_meta().guests.unwrap().cpu_used_millis, 2_000);
 
         set_budget(b, b, OWNER, 1, None, true).await;
