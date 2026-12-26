@@ -77,13 +77,31 @@ impl FabricDaemon {
         let source = fs::canonicalize(&bind.source)
             .map_err(|e| FabricError::NotFound(format!("{}: {e}", bind.source.display())))?;
         let (vmm, name) = self.reserve_bind(&vm_id_hex).await?;
-        let done = self.show_and_mount(&vm_id_hex, &vmm, &name, &source, bind).await;
-        if done.is_err() {
-            if let Some(vm) = self.vms.lock().await.get_mut(&vm_id_hex) {
-                vm.binds.held -= 1;
+        let read_only = bind.read_only;
+        let (tag, entry) = match self.show(&vm_id_hex, &vmm, &name, &source, read_only).await {
+            Ok(shown) => shown,
+            Err(e) => {
+                self.release_bind(&vm_id_hex).await;
+                return Err(e);
+            }
+        };
+        let bind = GuestBind { tag, entry, target: bind.target, root: bind.root, read_only };
+        let mounted = self.mount_in_guest(&vm_id_hex, bind).await;
+        if mounted.is_err() {
+            match self.withdraw(&vmm, &name).await {
+                Ok(()) => self.release_bind(&vm_id_hex).await,
+                // The VM still has a device of this host, so it stays here.
+                Err(e) => eprintln!("fabricd: vm {vm_id_hex} still has {name}: {e}"),
             }
         }
-        done
+        mounted
+    }
+
+    /// Take back what [`Self::reserve_bind`] counted.
+    async fn release_bind(&self, vm_id_hex: &str) {
+        if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
+            vm.binds.held -= 1;
+        }
     }
 
     /// Count a bind for a VM, which keeps it on this host, and choose the name of the bind.
@@ -129,16 +147,15 @@ impl FabricDaemon {
         }
     }
 
-    /// Have the VMM show `source` to its guest under `name`, and the guest mount it. If the guest does not, it is not shown any longer.
-    async fn show_and_mount(
+    /// Have the VMM show `source` to its guest under `name`. Returns the tag of the device and the entry below it.
+    async fn show(
         &self,
         vm_id_hex: &str,
         vmm: &VmmHandle,
         name: &str,
         source: &Path,
-        bind: BindRequest,
-    ) -> FabricResult<()> {
-        let read_only = bind.read_only;
+        read_only: bool,
+    ) -> FabricResult<(String, String)> {
         let (tag, entry) = match vmm {
             VmmHandle::CoreVmm(socket) => {
                 self.core_vmm_driver.attach_share(socket, name.into(), source, read_only).await?;
@@ -160,22 +177,19 @@ impl FabricDaemon {
                 (BINDS_TAG, entry)
             }
         };
-        let bind = GuestBind { tag: tag.into(), entry, target: bind.target, root: bind.root, read_only };
-        let mounted = self.mount_in_guest(vm_id_hex, bind).await;
-        if mounted.is_err() {
-            let withdrawn = match vmm {
-                VmmHandle::CoreVmm(socket) => self.core_vmm_driver.detach_share(socket, name.into()).await,
-                VmmHandle::CloudHypervisor(vm_id) => self.slots.cloud_hypervisor().detach_bind(*vm_id, name).await,
-                VmmHandle::Vz(handle) => {
-                    let (handle, name) = (Arc::clone(handle), name.to_owned());
-                    run_blocking(move || handle.detach_dir(&name)).await
-                }
-            };
-            if let Err(e) = withdrawn {
-                eprintln!("fabricd: vm {vm_id_hex} still has {name}: {e}");
+        Ok((tag.to_owned(), entry))
+    }
+
+    /// Have the VMM no longer show what [`Self::show`] did.
+    async fn withdraw(&self, vmm: &VmmHandle, name: &str) -> FabricResult<()> {
+        match vmm {
+            VmmHandle::CoreVmm(socket) => self.core_vmm_driver.detach_share(socket, name.into()).await,
+            VmmHandle::CloudHypervisor(vm_id) => self.slots.cloud_hypervisor().detach_bind(*vm_id, name).await,
+            VmmHandle::Vz(handle) => {
+                let (handle, name) = (Arc::clone(handle), name.to_owned());
+                run_blocking(move || handle.detach_dir(&name)).await
             }
         }
-        mounted
     }
 
     #[cfg(unix)]
@@ -291,6 +305,14 @@ mod tests {
 
     /// Answer the requests to a worker of `core.vmm` on `socket` with `Ack`, passing each one on.
     fn serve_fake_worker(socket: &Path) -> std::sync::mpsc::Receiver<CoreVmmWorkerReq> {
+        serve_fake_worker_with(socket, |_| CoreVmmWorkerResp::Ack)
+    }
+
+    /// The same as [`serve_fake_worker`], with the answers of `answer`.
+    fn serve_fake_worker_with(
+        socket: &Path,
+        answer: fn(&CoreVmmWorkerReq) -> CoreVmmWorkerResp,
+    ) -> std::sync::mpsc::Receiver<CoreVmmWorkerReq> {
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         let (seen, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -300,10 +322,11 @@ mod tests {
                 stream.read_exact(&mut length).unwrap();
                 let mut request = vec![0; u32::from_le_bytes(length) as usize];
                 stream.read_exact(&mut request).unwrap();
-                let answer = minicbor::to_vec(CoreVmmWorkerResp::Ack).unwrap();
+                let request = minicbor::decode(&request).unwrap();
+                let answer = minicbor::to_vec(answer(&request)).unwrap();
                 stream.write_all(&u32::try_from(answer.len()).unwrap().to_le_bytes()).unwrap();
                 stream.write_all(&answer).unwrap();
-                if seen.send(minicbor::decode(&request).unwrap()).is_err() {
+                if seen.send(request).is_err() {
                     return;
                 }
             }
@@ -385,6 +408,32 @@ mod tests {
         let refused = owner.vm_shadow_enable("bound", "b", 250, true, false).await.unwrap_err();
         assert!(refused.to_string().contains("stays on this host"), "{refused}");
         assert!(owner.vms.lock().await.contains_key(&vm_id_hex));
+    }
+
+    #[tokio::test]
+    async fn a_refused_bind_that_the_vmm_does_not_take_back_keeps_the_vm_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [owner, _] = &enrolled_pair(tmp.path()).await;
+        let vsock = tmp.path().join("guest.sock");
+        let _guest = serve_fake_guest(&vsock, GuestExecId([7; 16]));
+        let vm_id_hex = track_fake_vm(owner, [0xcd; 16], None, vsock).await;
+        let socket = tmp.path().join("worker.sock");
+        let worker = serve_fake_worker_with(&socket, |request| match request {
+            CoreVmmWorkerReq::DetachShare { .. } => CoreVmmWorkerResp::Error("in use".into()),
+            _ => CoreVmmWorkerResp::Ack,
+        });
+        owner.vms.lock().await.get_mut(&vm_id_hex).unwrap().live_core_vmm_sock = Some(socket);
+        let bind = BindRequest {
+            source: tmp.path().into(),
+            target: "/refused".into(),
+            read_only: true,
+            root: None,
+        };
+        owner.vm_attach_bind(&vm_id_hex, bind).await.unwrap_err();
+        assert!(matches!(worker.recv().unwrap(), CoreVmmWorkerReq::AttachShare { .. }));
+        assert!(matches!(worker.recv().unwrap(), CoreVmmWorkerReq::DetachShare { .. }));
+        let refused = owner.check_can_leave_this_host(&vm_id_hex).await.unwrap_err();
+        assert!(refused.to_string().contains("stays on this host"), "{refused}");
     }
 
     #[tokio::test]
