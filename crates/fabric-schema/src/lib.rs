@@ -15,6 +15,7 @@ pub mod guest_rpc;
 pub mod identity;
 pub mod lease;
 pub mod otel;
+pub mod ownership;
 pub mod resources;
 pub mod route;
 pub mod runtime;
@@ -54,6 +55,8 @@ pub enum SchemaError {
     StackCycleDetected { node: String },
     #[error("invalid owner principal '{0}' (one or more segments of a-z, 0-9, '.', '_', '-', '@', ':' joined by '/')")]
     InvalidPrincipal(String),
+    #[error("invalid machine ownership: {0}")]
+    InvalidOwnership(String),
     #[error("invalid usage accounting window")]
     InvalidUsageWindow,
     #[error("usage receipt {seq} has a previous hash that does not fit its chain position")]
