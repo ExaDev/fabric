@@ -324,7 +324,7 @@ mod tests {
             expected.extend(b"later");
         }
         // Little at a time, so both connections have bytes for the program while it reads.
-        let mut got = Vec::with_capacity(expected.len());
+        let mut got = Vec::<u8>::with_capacity(expected.len());
         while got.len() < expected.len() {
             let mut part = vec![0; 64 * 1024];
             let count = timeout(HANG, program.read(&mut part)).await.unwrap().unwrap();
