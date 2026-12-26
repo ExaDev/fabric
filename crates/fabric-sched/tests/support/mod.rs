@@ -1,0 +1,62 @@
+//! Hosts of one site for the scheduler tests.
+
+use std::collections::BTreeMap;
+
+use fabric_sched::{FabricScheduler, HostCapacityProfile, StoragePoolHeadroom};
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
+use fabric_schema::runtime::RuntimeId;
+
+/// CPU that each test host has, all of it free.
+pub const HOST_CPU: u64 = 8_000;
+/// Memory that each test host has, all of it free.
+pub const HOST_MEM: u64 = 8_000;
+
+pub const SITE: &str = "site-a";
+
+pub fn host(byte: u8) -> HostId {
+    HostId([byte; 32])
+}
+
+pub fn entity(byte: u8) -> EntityId {
+    EntityId([byte; 32])
+}
+
+pub fn runtime() -> RuntimeId {
+    RuntimeId::new("core.kvm").unwrap()
+}
+
+pub fn at(ms: u64) -> BootTime {
+    BootTime::from_millis(ms)
+}
+
+/// A scheduler with `hosts` at [`SITE`].
+pub fn scheduler(hosts: impl IntoIterator<Item = u8>) -> FabricScheduler {
+    let mut sched = FabricScheduler::new();
+    for byte in hosts {
+        sched.upsert_host(HostCapacityProfile {
+            host_id: host(byte),
+            supported_runtimes: vec![runtime()],
+            arch: "x86_64".into(),
+            cpu_abi_profile: "x86_64-v3".into(),
+            region: "region-a".into(),
+            fault_domain: FaultDomainTuple {
+                site: SITE.into(),
+                host: format!("host-{byte}"),
+                rack_or_switch: None,
+                shared_domain_id: None,
+                asn: None,
+            },
+            cpu_total_millis: HOST_CPU,
+            cpu_free_millis: HOST_CPU,
+            mem_total_bytes: HOST_MEM,
+            mem_free_bytes: HOST_MEM,
+            storage_pools: vec![StoragePoolHeadroom::standard(1)],
+            tier_ceiling_pct: 100,
+            net_credit_balance: 0,
+            max_debit: 0,
+            peer_link_tiers: BTreeMap::new(),
+        });
+    }
+    sched
+}
