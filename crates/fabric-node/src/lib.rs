@@ -37,6 +37,7 @@ pub mod plugin_files;
 pub mod plugin_supervisor;
 #[cfg(unix)]
 mod resumable;
+mod published;
 pub mod roaming;
 pub mod routes;
 pub mod service_units;

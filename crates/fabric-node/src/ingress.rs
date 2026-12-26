@@ -1,6 +1,6 @@
 //! The public ingress of this host: a listener for each address that its ingress routes name.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fabric_proxy::ingress::{ClientStream, IngressBackend, IngressListener, IngressRoute};
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::FabricResult;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -17,14 +17,28 @@ use crate::daemon::FabricDaemon;
 use crate::resumable::new_stream_id;
 use crate::routes::Route;
 
-/// How long to wait before listening or accepting again after that failed.
+/// How long to wait before accepting again after that failed.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
+/// The addresses of this host that its routes and published ports name.
+#[derive(Default)]
+pub(crate) struct Ingress {
+    open: BTreeMap<SocketAddr, OpenAddress>,
+    /// Those that could not be listened on, and why.
+    failed: BTreeMap<SocketAddr, String>,
+}
+
 /// An address that this host listens on.
-pub(crate) struct OpenAddress {
+struct OpenAddress {
     /// The routes for the next connection. Those that are open keep the ones they started with.
     listener: Arc<Mutex<Arc<IngressListener>>>,
     accepting: JoinHandle<()>,
+}
+
+impl Drop for OpenAddress {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
 }
 
 /// What the listeners of `0` work with.
@@ -42,8 +56,9 @@ impl IngressBackend for HostIngress {
 }
 
 impl FabricDaemon {
-    /// Listen on the addresses that the ingress routes of this host name, and on no other. Fails if one of them cannot be listened on, after trying all.
-    pub(crate) async fn sync_ingress(&self) -> FabricResult<()> {
+    /// Listen on the addresses that the ingress routes and published ports of this host name, and on no other. Returns those that it cannot listen on, and why, which a later call tries again.
+    pub(crate) async fn sync_ingress(&self) -> FabricResult<BTreeMap<SocketAddr, String>> {
+        let mut ingress = self.ingress_listeners.lock().await;
         let mut wanted: BTreeMap<SocketAddr, Vec<IngressRoute>> = BTreeMap::new();
         for route in self.routes.routes()? {
             let Route::Ingress(route) = route else { continue };
@@ -51,16 +66,27 @@ impl FabricDaemon {
                 wanted.entry(*address).or_default().push(route);
             }
         }
-        let mut open = self.ingress_listeners.lock().await;
-        let unwanted: Vec<SocketAddr> = open.keys().filter(|address| !wanted.contains_key(address)).copied().collect();
-        for address in unwanted {
-            if let Some(opened) = open.remove(&address) {
-                opened.accepting.abort();
-                // The address is free once the task is gone.
-                let _ = opened.accepting.await;
+        let mut failed = BTreeMap::new();
+        for (address, route) in self.published_routes().await? {
+            // An address has one route without TLS.
+            match wanted.entry(address) {
+                Entry::Vacant(free) => {
+                    free.insert(vec![route]);
+                }
+                Entry::Occupied(_) => {
+                    failed.insert(address, "a route of this host has it".to_owned());
+                }
             }
         }
-        let mut failures = Vec::new();
+        let open = &mut ingress.open;
+        let unwanted: Vec<SocketAddr> = open.keys().filter(|address| !wanted.contains_key(address)).copied().collect();
+        for address in unwanted {
+            if let Some(mut opened) = open.remove(&address) {
+                opened.accepting.abort();
+                // The address is free once the task is gone.
+                let _ = (&mut opened.accepting).await;
+            }
+        }
         for (address, routes) in wanted {
             let listener = || Arc::new(IngressListener::new(routes.clone(), Arc::new(HostIngress(self.clone()))));
             if let Some(opened) = open.get(&address) {
@@ -76,24 +102,16 @@ impl FabricDaemon {
                     let accepting = tokio::spawn(accept(self.clone(), socket, Arc::clone(&listener)));
                     open.insert(address, OpenAddress { listener, accepting });
                 }
-                Err(e) => failures.push(format!("{address}: {e}")),
+                Err(e) => {
+                    failed.insert(address, e.to_string());
+                }
             }
         }
-        if failures.is_empty() {
-            return Ok(());
+        for (address, why) in failed.iter().filter(|(address, why)| ingress.failed.get(address) != Some(why)) {
+            eprintln!("fabricd: ingress: listen on {address}: {why}");
         }
-        Err(FabricError::Transport(format!("listen on {}", failures.join(", "))))
-    }
-
-    /// Listen for the routes that this host had when it stopped. An address can be missing until the network of the host is up.
-    pub(crate) async fn restore_ingress(&self) {
-        while let Err(e) = self.sync_ingress().await {
-            eprintln!("fabricd: ingress: {e}");
-            tokio::select! {
-                () = self.shutdown_notify.notified() => return,
-                () = tokio::time::sleep(RETRY_AFTER) => {}
-            }
-        }
+        ingress.failed.clone_from(&failed);
+        Ok(failed)
     }
 }
 
@@ -124,7 +142,7 @@ async fn accept(daemon: FabricDaemon, socket: TcpListener, listener: Arc<Mutex<A
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Clients connect from outside to two hosts, and a program behind the real agent of a guest on one of them answers.
 
     use super::*;
@@ -149,7 +167,7 @@ mod tests {
     const NAME: &str = "web.example";
 
     /// The AF_VSOCK socket of a VM whose guest runs the agent of `fabric-guest-init`.
-    fn serve_guest(vsock: &Path) {
+    pub(crate) fn serve_guest(vsock: &Path) {
         let listener = UnixListener::bind(vsock).unwrap();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -164,7 +182,7 @@ mod tests {
     }
 
     /// A program that answers each client with what it sent, once it is done sending. Returns its port.
-    async fn echo() -> u16 {
+    pub(crate) async fn echo() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -181,7 +199,7 @@ mod tests {
     }
 
     /// An address that nothing listens on, and that no other test is given. It is below the ports that systems pick themselves, so it stays free after its listener is gone.
-    fn free_address() -> SocketAddr {
+    pub(crate) fn free_address() -> SocketAddr {
         const PORTS: std::ops::Range<u16> = 20_000..32_000;
         static NEXT: AtomicU32 = AtomicU32::new(0);
         PORTS
@@ -194,7 +212,7 @@ mod tests {
     }
 
     /// Wait for a listener to come or go. On macOS a process that another test starts can inherit a socket made at that moment, and keeps its port until it ends.
-    async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
+    pub(crate) async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
         let reached = tokio::time::timeout(Duration::from_secs(60), async {
             while !is_so().await {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -203,7 +221,7 @@ mod tests {
         assert!(reached.await.is_ok(), "never: {what}");
     }
 
-    async fn control(daemon: &FabricDaemon, request: &DaemonControlReq) -> DaemonControlResp {
+    pub(crate) async fn control(daemon: &FabricDaemon, request: &DaemonControlReq) -> DaemonControlResp {
         send_daemon_request(daemon.socket_path(), request).await.unwrap()
     }
 
