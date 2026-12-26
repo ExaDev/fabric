@@ -36,12 +36,14 @@ pub const OFFLOAD_INPUT: &str = "offload_input";
 pub const POOL_PROCESS_STATE: &str = "pool_process_state";
 /// `StackMember`.
 pub const STACK_MEMBER: &str = "stack_member";
+/// Swap of a microVM, as shards in the memory of a peer or whole for the target of a migration.
+pub const PEER_SWAP: &str = "peer_swap";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 12] = [
+const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -86,6 +88,17 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 12] = [
     (OFFLOAD_INPUT, &[], &[PeerFrameOp::ExecRunProcessInput]),
     (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
     (STACK_MEMBER, &[(44, None)], &[PeerFrameOp::StackMember]),
+    (
+        PEER_SWAP,
+        &[],
+        &[
+            PeerFrameOp::SwapShardPut,
+            PeerFrameOp::SwapShardGet,
+            PeerFrameOp::SwapShardDiscard,
+            PeerFrameOp::SwapEpoch,
+            PeerFrameOp::SwapHandover,
+        ],
+    ),
 ];
 
 /// Every name, as a daemon reports them.
@@ -220,7 +233,10 @@ mod tests {
         };
         let first = PeerFrameOp::VmExecProcessRemote as u32;
         assert_eq!(decode(first), Some(PeerFrameOp::VmExecProcessRemote));
-        for op in (first..).map_while(decode) {
+        // The indices have gaps, since several changes reserve theirs before any of them lands.
+        let ops: Vec<PeerFrameOp> = (first..1_024).filter_map(decode).collect();
+        assert!(ops.contains(&PeerFrameOp::SwapHandover));
+        for op in ops {
             assert!(needed_for(op).is_some(), "{op:?} has no name");
         }
         assert_eq!(needed_for(PeerFrameOp::ExecRun), None);
