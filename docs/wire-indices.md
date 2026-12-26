@@ -3,11 +3,11 @@
 Hosts, guests and VMM workers of different versions talk to each other, so an index never gets another meaning. Each table has every index of one type up to the highest that anything holds:
 
 - **used**: the source has it.
-- **reserved**: a branch that has not landed has it. That branch changes it to used.
+- **reserved for** an issue: a branch for that issue has it and has not landed. That branch changes it to used.
 - **retired**: a release had it for something that is gone. It is never used again.
 - **free**: nothing ever used it.
 
-A new variant or field takes a free index or the one after the last row. When its branch is not the next to land, its row goes to the integration branch first, as reserved, so that no other branch takes the same index. An index of a field inside a variant or in any other type has no row here.
+A new variant or field takes a free index or the one after the last row. When its branch is not the next to land, its row goes to the integration branch first, as reserved for its issue, so that no other branch takes the same index. An index of a field inside a variant or in any other type has no row here.
 
 `cargo run -p xtask -- check-docs` compares the tables with the source.
 
@@ -75,6 +75,12 @@ In `crates/fabric-node/src/daemon.rs`.
 | 55 | `PrincipalKeyset` | used |
 | 56 | `VaultStates` | used |
 | 57 | `VmDetachBind` | used |
+| 58 | `GrantRead` | reserved for ExaDev/fabric#312 |
+| 59 | `ReadRecords` | reserved for ExaDev/fabric#312 |
+| 60 | `AdoptAgent` | reserved for ExaDev/fabric#308 |
+| 61 | `ExportTelemetry` | reserved for ExaDev/fabric#309 |
+| 62 | `TelemetryExport` | reserved for ExaDev/fabric#309 |
+| 63 | `ReportUplinkQuota` | reserved for ExaDev/fabric#309 |
 
 ## `DaemonControlResp`
 
@@ -121,6 +127,10 @@ In `crates/fabric-node/src/daemon.rs`.
 | 36 | `MachinePolicy` | used |
 | 37 | `PrincipalKeyset` | used |
 | 38 | `VaultStates` | used |
+| 39 | | free |
+| 40 | `ReadGrant` | reserved for ExaDev/fabric#312 |
+| 41 | `Records` | reserved for ExaDev/fabric#312 |
+| 42 | `TelemetryExport` | reserved for ExaDev/fabric#309 |
 
 ## `PeerFrameOp`
 
@@ -210,9 +220,10 @@ In `crates/fabric-node/src/daemon.rs`.
 | 80 | `UsageReceiptCounterSign` | used |
 | 81 | `GpuSession` | used |
 | 82 | `VaultReshare` | used |
-| 83 | `TunnelKeyWanted`, ExaDev/fabric#271 | reserved |
-| 84 | `TunnelKey`, ExaDev/fabric#271 | reserved |
+| 83 | `TunnelKeyWanted` | reserved for ExaDev/fabric#271 |
+| 84 | `TunnelKey` | reserved for ExaDev/fabric#271 |
 | 85 | `SessionShare` | used |
+| 86 | `ReadRecords` | reserved for ExaDev/fabric#312 |
 
 ## `PeerMeta`
 
@@ -241,6 +252,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 19 | `warm_slots_ready` | used |
 | 20 | `capabilities` | used |
 | 21 | `guests` | used |
+| 22 | `fabric_id` | reserved for ExaDev/fabric#271 |
+| 23 | `tunnel` | reserved for ExaDev/fabric#271 |
 
 ## `GuestAgentReq`
 
@@ -272,7 +285,8 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 21 | `AdvanceRootfs` | used |
 | 22 | `RotateIdentity` | used |
 | 23 | `DetachBind` | used |
-| 24 | `ConfigureNetwork` | reserved |
+| 24 | `ConfigureNetwork` | reserved for ExaDev/ocishim#22 |
+| 25 | `JoinFabric` | reserved for ExaDev/fabric#271 |
 
 ## `GuestAgentResp`
 

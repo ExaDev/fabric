@@ -31,7 +31,7 @@ const DOCUMENTED: &str = "# Indices
 | 2 | `Reset` | retired |
 | 3 | | free |
 | 4 | `Stop` | used |
-| 5 | `Move` | reserved |
+| 5 | `Move` | reserved for a/b#1 |
 
 ## `Meta`
 
@@ -71,11 +71,13 @@ fn a_difference_is_found() {
         (source("#[n(4)]\n", ""), "`Req::Stop` has no index"),
         (source("#[cbor(n(2), with", "#[cbor(n(3), with"), "lacks index 3, `key`"),
         (source("pub struct Meta", "pub struct Data"), "no enum or struct `Meta`"),
-        (document("| 5 | `Move` | reserved |", "| 5 | `Move` | used |"), "`Req` has no index 5"),
+        (document("| 5 | `Move` | reserved for a/b#1 |", "| 5 | `Move` | used |"), "`Req` has no index 5"),
         (document("| 3 | | free |\n", ""), "index 4 does not follow"),
-        (document("| 3 | | free |", "| 3 | | reserved |"), "index 3 has a name unless"),
+        (document("| 3 | | free |", "| 3 | | reserved for a/b#1 |"), "index 3 has a name unless"),
         (document("| 3 | | free |", "| 3 | `Halt` | free |"), "index 3 has a name unless"),
         (document("| 3 | | free |", "| 3 | `Halt` | planned |"), "a row starts with a number"),
+        (document("reserved for a/b#1", "reserved"), "a row starts with a number"),
+        (document("reserved for a/b#1", "reserved for later"), "a row starts with a number"),
         (document("## `Meta`", "## `Req`"), "a second table for `Req`"),
         (document("## `Meta`", "## `Meat`"), "no table for `Meta`"),
         (document("## `Meta`", "## `Meat`"), "`Meat` is of no type"),
