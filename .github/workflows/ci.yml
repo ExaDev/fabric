@@ -86,7 +86,7 @@ jobs:
           cargo test --locked -p fabric-node --lib workspace_that_a_peer_sent -- --ignored
           cargo test --locked -p fabric-node --lib stands_for_a_network_namespace -- --ignored
 
-  # Builds the BPF object that overwire's own CI builds, then runs the tunnel with WireGuard and ip6tnl devices of the runner's kernel, in network namespaces.
+  # Builds the BPF object that overwire's own CI builds, then runs two daemons that connect their tunnels with the WireGuard and ip6tnl devices of the runner's kernel.
   tunnel:
     runs-on: ubuntu-latest
     env:
@@ -118,17 +118,16 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/overwire"
           out=$(cargo build --features ebpf --message-format=json | jq --exit-status --raw-output 'select(.reason == "build-script-executed" and (.package_id | test("/overwire#"))) | .out_dir')
-          echo "FABRIC_LIVE_TUNNEL_FILTER=$out/overwire-ebpf" >> "$GITHUB_ENV"
+          echo "FABRIC_TUNNEL_FILTER=$out/overwire-ebpf" >> "$GITHUB_ENV"
       - name: Locate the live test binary
         run: |
           set -euo pipefail
           cargo test --locked -p fabric-node --lib --no-run --message-format=json-render-diagnostics \
             | jq --raw-output 'select(.executable != null and .target.name == "fabric_node") | "LIVE_TEST=" + .executable' >> "$GITHUB_ENV"
-      - name: Run the tunnel in a network namespace
+      - name: Run the tunnel between two daemons
         run: |
           set -euo pipefail
-          sudo ip netns add fabric-here
-          sudo ip netns exec fabric-here env FABRIC_LIVE_NETNS=1 "FABRIC_LIVE_TUNNEL_FILTER=$FABRIC_LIVE_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::a_peer_reaches_this_host_only_from_the_addresses_that_it_owns --nocapture
+          sudo env "FABRIC_TUNNEL_FILTER=$FABRIC_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::the_virtual_machines_of_enrolled_hosts_reach_each_other --nocapture
 
   # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository for the `live` job.
   guest-kernel:

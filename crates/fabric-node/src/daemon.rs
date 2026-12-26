@@ -58,7 +58,7 @@ use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::host_scheduler::{GuestOffer, GuestRoom, HostScheduler};
 use crate::stop_signal::StopSignal;
-use crate::tunnel::{Tunnel, TunnelConfig};
+use crate::tunnel::{Tunnel, TunnelConfig, TunnelOffer};
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
 use crate::vm_resources::BindRequest;
@@ -154,6 +154,9 @@ pub struct PeerMeta {
     /// The fabric whose addresses the host uses; absent from a daemon that does not say it. Only hosts of one fabric have a tunnel between them.
     #[n(22)]
     pub fabric_id: Option<FabricId>,
+    /// How to reach the WireGuard interfaces of the host; absent from one without a tunnel.
+    #[n(23)]
+    pub tunnel: Option<TunnelOffer>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -2166,7 +2169,9 @@ pub struct FabricDaemon {
     pub(crate) disk_store: Arc<DurableDiskStore>,
     pub(crate) paths: PeerPaths,
     pub(crate) vips: Arc<VipDirectory>,
-    tunnel: Arc<AsyncMutex<Option<Tunnel>>>,
+    pub(crate) tunnel: Arc<AsyncMutex<Option<Tunnel>>>,
+    /// What the peers of this host need for a tunnel to it.
+    tunnel_offer: Option<TunnelOffer>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
@@ -2291,7 +2296,6 @@ impl FabricDaemon {
         host_caps: LocalHostCapabilities,
         warm_vms: Arc<dyn StartWarmVm>,
     ) -> FabricResult<Self> {
-        let tunnel = TunnelConfig::from_env()?;
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
@@ -2345,6 +2349,7 @@ impl FabricDaemon {
         let bound_addr = tcp_listener
             .local_addr()
             .map_err(|e| FabricError::Transport(format!("fabricd local_addr: {e}")))?;
+        let tunnel = TunnelConfig::from_env(&config.state_dir, bound_addr.port())?;
 
         #[cfg(unix)]
         let unix_listener = {
@@ -2418,6 +2423,7 @@ impl FabricDaemon {
             paths,
             vips: Arc::new(vips),
             tunnel: Arc::default(),
+            tunnel_offer: tunnel.as_ref().map(TunnelConfig::offer),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
             swap_tier,
@@ -2701,6 +2707,7 @@ impl FabricDaemon {
 
         if let Some(config) = tunnel {
             let tunnel = Tunnel::open(config, daemon.clone()).await?;
+            eprintln!("fabricd: the tunnel is in the network namespace /proc/{}/ns/net", tunnel.thread_id);
             *daemon.tunnel.lock().await = Some(tunnel);
         }
 
@@ -2887,6 +2894,7 @@ impl FabricDaemon {
             capabilities: Some(crate::capabilities::names()),
             guests: None,
             fabric_id: Some(self.identity.fabric_id),
+            tunnel: self.tunnel_offer,
         };
         meta.guests = Some(self.scheduler.offer(&meta));
         meta
@@ -8101,7 +8109,7 @@ impl FabricDaemon {
         }
     }
 
-    /// Takes the tunnel between virtual machines down, if this host has one. To be called before the process ends, which would leave the tunnel up without its filter.
+    /// Takes the tunnel between virtual machines down, if this host has one.
     pub async fn close_tunnel(&self) {
         if let Some(tunnel) = self.tunnel.lock().await.take() {
             tunnel.close().await;
@@ -8792,6 +8800,7 @@ pub(crate) mod tests {
             capabilities: None,
             guests: None,
             fabric_id: None,
+            tunnel: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -9157,6 +9166,7 @@ pub(crate) mod tests {
             capabilities: None,
             guests: None,
             fabric_id: None,
+            tunnel: None,
         };
 
         let ops = vec![

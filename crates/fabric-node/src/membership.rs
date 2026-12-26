@@ -122,6 +122,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     async fn restart(daemon: FabricDaemon) -> FabricDaemon {
         daemon.shutdown();
+        daemon.close_tunnel().await;
         FabricDaemon::start(daemon.config.clone()).await.unwrap()
     }
 
