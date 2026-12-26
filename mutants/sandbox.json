@@ -1,0 +1,51 @@
+[
+ {
+  "name": "the command runs without the sandbox",
+  "file": "crates/fabric-node/src/host_sandbox.rs",
+  "old": "run_to_end(sandbox.command(path, &request)?,",
+  "new": "run_to_end({ let _ = path; { let mut c = Command::new(&request.argv[0]); c.args(&request.argv[1..]).envs(&request.env).current_dir(request.workspace.join(&request.working_dir)); c } },",
+  "command": "cargo test --locked -p fabric-node --lib host_sandbox::"
+ },
+ {
+  "name": "a failed probe leads to the bare host",
+  "file": "crates/fabric-node/src/host_sandbox.rs",
+  "old": "            let sandbox = self.host_sandbox.get(&root).await.map_err(|e| {\n                FabricError::Unsupported(format!(\n                    \"{node} runs no command of the fleet outside a microVM, because it has no working sandbox: {e}\"\n                ))\n            })?;\n",
+  "new": "            let sandbox = match self.host_sandbox.get(&root).await {\n                Ok(sandbox) => sandbox,\n                Err(_) => {\n                    let _ = node;\n                    let mut bare = Command::new(program);\n                    bare.args(arguments);\n                    let output = run_to_end(bare, command.stdin, command.timeout).await?;\n                    return Ok(HostOutcome { exit_code: exit_code(output.status), stdout: output.stdout, stderr: output.stderr, updated_workspace: None });\n                }\n            };\n",
+  "command": "cargo test --locked -p fabric-node --lib host_sandbox::"
+ },
+ {
+  "name": "the command inherits the environment of the daemon",
+  "file": "crates/fabric-node/src/host_sandbox.rs",
+  "old": "asked.iter().cloned().collect();",
+  "new": "std::env::vars().chain(asked.iter().cloned()).collect();",
+  "command": "cargo test --locked -p fabric-node --lib host_sandbox::"
+ },
+ {
+  "name": "a request without an attestation counts as signed",
+  "file": "crates/fabric-node/src/host_sandbox.rs",
+  "old": "            let Some(attestation) = gpu.attestation else {\n                return Err(refused(\"the request does not say how its session is attested\".into()));\n            };\n",
+  "new": "            let attestation = gpu.attestation.unwrap_or(&AttestationProfile::SignedArtifactOnly);\n",
+  "command": "cargo test --locked -p fabric-node --lib host_sandbox::"
+ },
+ {
+  "name": "a refusal of the GPU policy is ignored",
+  "file": "crates/fabric-node/src/host_sandbox.rs",
+  "old": "Err(refused(format!(\"{reason:?}\")))",
+  "new": "{ let _ = reason; Ok(GpuDispatchPath::TrustedPoolSandbox { sandbox }) }",
+  "command": "cargo test --locked -p fabric-node --lib host_sandbox::"
+ },
+ {
+  "name": "the directory of the command stays",
+  "file": "crates/fabric-node/src/host_sandbox.rs",
+  "old": "            let _ = fs::remove_dir_all(&self.0);\n",
+  "new": "            let _ = &self.0;\n",
+  "command": "cargo test --locked -p fabric-node --lib host_sandbox::"
+ },
+ {
+  "name": "a command for the files of a microVM runs with those of the host",
+  "file": "crates/fabric-node/src/daemon.rs",
+  "old": "if let (Some(vm_name), None) = (&req.source_vm_name, gpu) {",
+  "new": "if let (Some(vm_name), None, true) = (&req.source_vm_name, gpu, false) {",
+  "command": "cargo test --locked -p fabric-node --lib offload::tests::a_command"
+ }
+]

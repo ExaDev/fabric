@@ -11,6 +11,8 @@ jobs:
         include:
           - { suite: seccomp, ref: feat/seccomp-io-uring-and-mem-guard }
           - { suite: member, ref: feat/clone-member-id }
+          - { suite: sandbox, ref: feat/m24-w2-gpu-sandbox }
+          - { suite: isolated, ref: feat/m24-w2-isolated-exec }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

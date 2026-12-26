@@ -1,0 +1,51 @@
+[
+ {
+  "name": "a failed isolation is only a warning",
+  "file": "crates/fabric-guest-init/src/agent.rs",
+  "old": "        eprintln!(\"__ns-exec {prog} has no mount namespace of its own: {e}\");\n        return 127;\n",
+  "new": "        eprintln!(\"__ns-exec {prog} has no mount namespace of its own: {e}\");\n",
+  "command": "cargo test --locked -p fabric-guest-init --test process_state cannot_have_its_own_mounts"
+ },
+ {
+  "name": "the same with root",
+  "file": "crates/fabric-guest-init/src/agent.rs",
+  "old": "        eprintln!(\"__ns-exec {prog} has no mount namespace of its own: {e}\");\n        return 127;\n",
+  "new": "        eprintln!(\"__ns-exec {prog} has no mount namespace of its own: {e}\");\n",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state whose_root_cannot -- --ignored"
+ },
+ {
+  "name": "a root that cannot be replaced is left as it is",
+  "file": "crates/fabric-linux-ffi/src/ns_exec.rs",
+  "old": "if has_root_in_memory(&mountinfo)? {",
+  "new": "if has_root_in_memory(&mountinfo).unwrap_or(true) {",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state whose_root_cannot -- --ignored"
+ },
+ {
+  "name": "no overlay",
+  "file": "crates/fabric-linux-ffi/src/ns_exec.rs",
+  "old": "else { enter_overlay() }",
+  "new": "else { let _ = enter_overlay as fn() -> _; private_tmp() }",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state isolated -- --ignored"
+ },
+ {
+  "name": "the old root stays mounted",
+  "file": "crates/fabric-linux-ffi/src/ns_exec.rs",
+  "old": "if unsafe { libc::umount2(c\".\".as_ptr(), libc::MNT_DETACH) } != 0 {",
+  "new": "if false {",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state isolated -- --ignored"
+ },
+ {
+  "name": "a missing directory is ignored",
+  "file": "crates/fabric-guest-init/src/agent.rs",
+  "old": "        eprintln!(\"__ns-exec {prog} in {cwd}: {e}\");\n        return 127;\n",
+  "new": "        eprintln!(\"__ns-exec {prog} in {cwd}: {e}\");\n",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state isolated -- --ignored"
+ },
+ {
+  "name": "the host asks again without isolation",
+  "file": "crates/fabric-node/src/daemon_m19.rs",
+  "old": "        let request = command.into_isolated_request(stdin, rootfs_epoch);\n        self.send_guest_agent_rpc(vm_id_hex, &request).await\n",
+  "new": "        let request = command.clone().into_isolated_request(stdin.clone(), rootfs_epoch);\n        match self.send_guest_agent_rpc(vm_id_hex, &request).await {\n            Err(_) if !command.needs_process_support() => self.send_guest_agent_rpc(vm_id_hex, &command.into_exec_request(stdin)).await,\n            answer => answer,\n        }\n",
+  "command": "cargo test --locked -p fabric-node --lib offload::tests::a_command"
+ }
+]
