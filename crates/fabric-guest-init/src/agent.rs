@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
 use fabric_linux_ffi::root_dir::{self, CommandPids, PidNamespace};
@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::commands::{self, CommandSlot};
 use crate::offload_signals::SentSignals;
 use crate::seams::{ask_for_command, ask_with_state, end_with};
+use crate::{CloneIdentity, rotate_clone_identity, rotate_replica_identity};
 
 pub const DEFAULT_GUEST_PATH: &str =
     "/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -138,6 +139,21 @@ fn exit_code_of(status: io::Result<ExitStatus>) -> i32 {
     }
 }
 
+/// The identity that this microVM got as a clone; `None` in one that is no clone.
+fn clone_identity() -> MutexGuard<'static, Option<CloneIdentity>> {
+    static IDENTITY: Mutex<Option<CloneIdentity>> = Mutex::new(None);
+    IDENTITY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Give this microVM `identity`. Fails without a change to the environment of commands if the file cannot be written.
+fn adopt_identity(identity: CloneIdentity) -> io::Result<()> {
+    let mut current = clone_identity();
+    // The file may be a mount of its own, which cannot be replaced by another file.
+    std::fs::write("/etc/machine-id", format!("{}\n", identity.machine_id))?;
+    *current = Some(identity);
+    Ok(())
+}
+
 /// A command to run, however it was asked for.
 #[derive(Debug, Default)]
 struct GuestCommand {
@@ -242,6 +258,9 @@ impl GuestCommand {
             if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
                 cmd.env("LD_PRELOAD", "/run/fabric/lib/libfabric_remexec_preload.so");
             }
+        }
+        if let Some(identity) = &*clone_identity() {
+            cmd.envs(identity.environment());
         }
         cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
     }
@@ -1387,6 +1406,18 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
                 let _ = Command::new("/bin/sync").status();
             }
             write_frame(&mut stream, &GuestAgentResp::Ack)?;
+        }
+        GuestAgentReq::RotateIdentity { fabric_id, hw_pubkey, session_id, workload_group } => {
+            let identity = match workload_group {
+                None => rotate_clone_identity(fabric_id, &hw_pubkey, &session_id),
+                Some(group) => rotate_replica_identity(fabric_id, group, &hw_pubkey, &session_id),
+            };
+            let adopted = identity.map_err(io::Error::other).and_then(adopt_identity);
+            let answer = match adopted {
+                Ok(()) => GuestAgentResp::Ack,
+                Err(e) => GuestAgentResp::Error { message: format!("rotate the identity: {e}") },
+            };
+            write_frame(&mut stream, &answer)?;
         }
         GuestAgentReq::SetOnlineVcpus { count } => {
             let target = count.max(1);

@@ -479,6 +479,9 @@ struct SessionRecord {
     overlay_of: Option<String>,
     overlay_mode: Option<String>,
     vault_secret_refs: BTreeMap<String, String>,
+    /// Variables that give the commands of a fork its own identity. Empty for a session that is no fork.
+    #[serde(default)]
+    identity_env: BTreeMap<String, String>,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -630,13 +633,14 @@ async fn emit_4signal(
     Ok(())
 }
 
-fn run_sandbox_cmd(cwd: &Path, cmd: &[String]) -> Result<i32, String> {
+fn run_sandbox_cmd(cwd: &Path, cmd: &[String], env: &BTreeMap<String, String>) -> Result<i32, String> {
     if cmd.is_empty() {
         return Ok(0);
     }
     let status = Command::new(&cmd[0])
         .args(&cmd[1..])
         .current_dir(cwd)
+        .envs(env)
         .status()
         .map_err(|e| format!("spawn '{}': {e}", cmd[0]))?;
     Ok(status.code().unwrap_or(1))
@@ -2308,7 +2312,7 @@ async fn dispatch(
             let claim_latency_ms = u64::try_from(claim_start.elapsed().as_millis()).unwrap_or(0);
 
             let mut guest = GuestLifecycleMachine::new(false);
-            let exit_code = run_sandbox_cmd(&workspace_dir, &command)?;
+            let exit_code = run_sandbox_cmd(&workspace_dir, &command, &BTreeMap::new())?;
 
             // Optionally apply overlay include/exclude filtering when reconciling workspace changes.
             let raw_root = cas
@@ -2356,6 +2360,7 @@ async fn dispatch(
                 overlay_of,
                 overlay_mode: Some(overlay_mode.as_str().to_string()),
                 vault_secret_refs: BTreeMap::from([("vault_secret_ref/default".into(), "secret://local/dev".into())]),
+                identity_env: BTreeMap::new(),
             };
             save_session(state_dir, &rec)?;
             vmm.quiesce(&handle).await.map_err(|e| e.to_string())?;
@@ -2403,7 +2408,7 @@ async fn dispatch(
             command,
         } => {
             let mut rec = load_session(state_dir, &session_id)?;
-            let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command)?;
+            let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command, &rec.identity_env)?;
             let new_root = cas
                 .ingest_tree(&rec.workspace_dir)
                 .await
@@ -2506,6 +2511,7 @@ async fn dispatch(
                 overlay_of: Some(session_id.clone()),
                 overlay_mode: Some(overlay_mode.as_str().to_string()),
                 vault_secret_refs: BTreeMap::new(), // vault_secret_ref stripped on fork!
+                identity_env: clone_id.environment().map(|(name, value)| (name.into(), value)).into(),
             };
             save_session(state_dir, &fork_rec)?;
 

@@ -5,6 +5,7 @@
 //!   `WorkspaceSync`, `GpuDispatch` (used by `fabric-offload` inside the guest).
 
 use crate::exec::ProcessAttributes;
+use crate::identity::{EntityId, FabricId};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
@@ -182,6 +183,21 @@ pub enum GuestAgentReq {
         exec_id: GuestExecId,
         #[n(1)]
         request: Box<GuestAgentReq>,
+    },
+    /// Give this microVM, a clone of another one, an identity of its own. Both sides derive it from these fields. Sent before the workload of the clone runs again; commands started after the answer `Ack` have it in their environment.
+    #[n(22)]
+    RotateIdentity {
+        #[n(0)]
+        fabric_id: FabricId,
+        /// Public key of the host that the clone runs on.
+        #[cbor(n(1), with = "minicbor::bytes")]
+        hw_pubkey: Vec<u8>,
+        /// Id of the session of the clone, which no other clone has.
+        #[cbor(n(2), with = "minicbor::bytes")]
+        session_id: Vec<u8>,
+        /// The Workload Group that the clone is another replica of, whose address it keeps. `None` for a standalone fork, which gets an address of its own.
+        #[n(3)]
+        workload_group: Option<EntityId>,
     },
 }
 
