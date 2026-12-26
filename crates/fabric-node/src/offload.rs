@@ -725,6 +725,23 @@ pub(crate) mod tests {
         assert!(grown.1 > cleared.1, "{cleared:?} {grown:?}");
     }
 
+    #[tokio::test]
+    async fn a_disk_that_is_put_back_is_a_later_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [_, b] = &enrolled_pair(tmp.path()).await;
+        let disk = b.config.state_dir.join("disks/app.ext4");
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        flush(b, b"earlier").await;
+        let earlier = b.disk_store.get_root("app").unwrap().unwrap();
+        let later = flush(b, b"later").await;
+
+        b.restore_durable_disk(&earlier).await.unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(), b"earlier");
+        let (_, blocks, epoch) = b.sync_durable_disk_once("app").await.unwrap();
+        assert_eq!(blocks, 0, "the disk is not that of the root");
+        assert!(epoch > later.1, "{later:?} {epoch}");
+    }
+
     async fn assert_runs_at(guest: &mut UnboundedReceiver<GuestAgentReq>, epoch: u64) {
         let asked = guest.recv().await.unwrap();
         let sees = matches!(asked, GuestAgentReq::ExecIsolated { rootfs_epoch, .. } if rootfs_epoch == epoch);
