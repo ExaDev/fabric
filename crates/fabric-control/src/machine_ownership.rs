@@ -87,15 +87,11 @@ impl MachineOwnershipRegistry {
         {
             return denied("the certificate does not follow the proof");
         }
-        let Some(keyset) = self.principals.keyset(&ownership.owner_principal) else {
-            return denied("the owner has no keyset");
-        };
-        if certificate.signer_keyset_epoch != keyset.keyset_epoch {
-            return denied("the certificate was signed under another keyset of the owner");
-        }
-        if !self.principals.authorises(&ownership.owner_principal, &signers) {
-            return denied("the owner did not sign the certificate");
-        }
+        self.principals.check_signed(
+            &ownership.owner_principal,
+            certificate.signer_keyset_epoch,
+            &signers,
+        )?;
         if self.certificates.contains_key(&ownership.host_id) {
             return denied("the host already has a certificate");
         }
@@ -165,8 +161,7 @@ impl MachineOwnershipRegistry {
                 return Err(invalid("a host has more than one certificate".into()));
             }
         }
-        let mut principals = PrincipalDirectory::default();
-        stored.keysets.into_iter().try_for_each(|keyset| principals.insert(keyset))?;
+        let principals = PrincipalDirectory::from_keysets(stored.keysets)?;
         Ok(Self { owners, certificates, principals })
     }
 }

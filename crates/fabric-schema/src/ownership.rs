@@ -21,6 +21,12 @@ pub const MACHINE_ENROLMENT_PROOF_AAD: &[u8] = b"fabric/machine/enrolment-proof/
 /// External AAD that every signature of a [`MachineOwnershipCertificate`] covers.
 pub const MACHINE_OWNERSHIP_CERTIFICATE_AAD: &[u8] = b"fabric/machine/ownership-certificate/v1";
 
+/// External AAD that every signature of a [`PrincipalKeyset`] covers.
+pub const PRINCIPAL_KEYSET_AAD: &[u8] = b"fabric/principal/keyset/v1";
+
+/// Content type of an envelope whose payload is a [`PrincipalKeyset`].
+pub const PRINCIPAL_KEYSET_CONTENT_TYPE: &str = "application/fabric-principal-keyset+cbor";
+
 /// Content type of an envelope whose payload is a [`MachineEnrolmentProof`].
 pub const MACHINE_ENROLMENT_PROOF_CONTENT_TYPE: &str = "application/fabric-machine-enrolment-proof+cbor";
 
@@ -47,6 +53,38 @@ fn encode<T: Encode<()>>(value: &T) -> Result<Vec<u8>, SchemaError> {
 
 fn decode<'b, T: Decode<'b, ()>>(bytes: &'b [u8]) -> Result<T, SchemaError> {
     minicbor::decode(bytes).map_err(|e| SchemaError::CborDecode(e.to_string()))
+}
+
+/// Sign `statement` with every one of `device_keys`.
+fn sign_statement<T: Encode<()>>(
+    statement: &T,
+    device_keys: &[&SigningKey],
+    content_type: &str,
+    aad: &[u8],
+) -> Result<CoseSignEnvelope, SchemaError> {
+    let signers: Vec<_> = device_keys
+        .iter()
+        .map(|key| (HostId(key.verifying_key().to_bytes()), *key))
+        .collect();
+    CoseSignEnvelope::sign_ed25519_multi(&signers, Some(content_type), encode(statement)?, aad)
+}
+
+/// The statement in `envelope` and the device keys that signed it, each once. Fails unless every signature verifies.
+fn verify_statement<T: for<'b> Decode<'b, ()>>(
+    envelope: &CoseSignEnvelope,
+    aad: &[u8],
+) -> Result<(T, BTreeSet<HostId>), SchemaError> {
+    let mut keys = BTreeMap::new();
+    for entry in &envelope.signatures {
+        let header: CoseProtectedHeader = decode(&entry.protected_bytes)?;
+        let kid = header.kid.ok_or_else(|| SchemaError::ObligationFailed {
+            obligation: 3,
+            reason: "COSE_Sign entry missing kid".into(),
+        })?;
+        keys.insert(kid, signing_identity(kid)?);
+    }
+    let signers = envelope.verify_ed25519_all(&keys, &[], aad)?;
+    Ok((decode(&envelope.payload)?, signers.into_iter().collect()))
 }
 
 /// Digest of a signed statement that a later [`MachineOwnershipCertificate`] follows, over the payload bytes that its signature covers.
@@ -134,14 +172,10 @@ impl MachineOwnershipCertificate {
 
     /// Sign this certificate with one or more device keys of the principal that issues it.
     pub fn sign(&self, device_keys: &[&SigningKey]) -> Result<CoseSignEnvelope, SchemaError> {
-        let signers: Vec<_> = device_keys
-            .iter()
-            .map(|key| (HostId(key.verifying_key().to_bytes()), *key))
-            .collect();
-        CoseSignEnvelope::sign_ed25519_multi(
-            &signers,
-            Some(MACHINE_OWNERSHIP_CERTIFICATE_CONTENT_TYPE),
-            encode(self)?,
+        sign_statement(
+            self,
+            device_keys,
+            MACHINE_OWNERSHIP_CERTIFICATE_CONTENT_TYPE,
             MACHINE_OWNERSHIP_CERTIFICATE_AAD,
         )
     }
@@ -150,17 +184,8 @@ impl MachineOwnershipCertificate {
     ///
     /// Every signature has to verify. The signers are not checked against any principal, so the certificate means nothing until the caller has done that.
     pub fn verify(envelope: &CoseSignEnvelope) -> Result<(Self, BTreeSet<HostId>), SchemaError> {
-        let mut keys = BTreeMap::new();
-        for entry in &envelope.signatures {
-            let header: CoseProtectedHeader = decode(&entry.protected_bytes)?;
-            let kid = header.kid.ok_or_else(|| SchemaError::ObligationFailed {
-                obligation: 3,
-                reason: "COSE_Sign entry missing kid".into(),
-            })?;
-            keys.insert(kid, signing_identity(kid)?);
-        }
-        let signers = envelope.verify_ed25519_all(&keys, &[], MACHINE_OWNERSHIP_CERTIFICATE_AAD)?;
-        let certificate: Self = decode(&envelope.payload)?;
+        let (certificate, signers): (Self, _) =
+            verify_statement(envelope, MACHINE_OWNERSHIP_CERTIFICATE_AAD)?;
         certificate.owner_principal.validate()?;
         if certificate.ownership_epoch < MachineOwnership::DAY0_EPOCH {
             return Err(SchemaError::InvalidOwnership(format!(
@@ -168,7 +193,7 @@ impl MachineOwnershipCertificate {
                 certificate.ownership_epoch
             )));
         }
-        Ok((certificate, signers.into_iter().collect()))
+        Ok((certificate, signers))
     }
 }
 
@@ -182,9 +207,19 @@ pub enum PrincipalAuthority {
         #[n(1)]
         device_keys: Vec<HostId>,
     },
+    /// Users and other groups, of whom `threshold` sign together. A member that is a group signs as that group does.
+    #[n(1)]
+    Group {
+        #[n(1)]
+        threshold: u32,
+        #[n(2)]
+        members: Vec<PrincipalId>,
+    },
 }
 
 /// The keys that sign for a principal.
+///
+/// The control quorum records the first keyset. Each later one is exchanged as a `COSE_Sign` envelope that the keyset before it signs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct PrincipalKeyset {
@@ -200,7 +235,21 @@ pub struct PrincipalKeyset {
 impl PrincipalKeyset {
     pub const FIRST_EPOCH: u64 = 1;
 
-    /// Check the properties a keyset has on its own: a valid principal, an epoch, and at least one device, each with a usable key that is listed once.
+    /// Sign this keyset, which replaces another, with device keys that speak for the principal under the present one.
+    pub fn sign(&self, device_keys: &[&SigningKey]) -> Result<CoseSignEnvelope, SchemaError> {
+        sign_statement(self, device_keys, PRINCIPAL_KEYSET_CONTENT_TYPE, PRINCIPAL_KEYSET_AAD)
+    }
+
+    /// The keyset in `envelope` and the device keys that signed it, each once.
+    ///
+    /// Every signature has to verify. The caller checks that the signers speak for the principal.
+    pub fn verify(envelope: &CoseSignEnvelope) -> Result<(Self, BTreeSet<HostId>), SchemaError> {
+        let (keyset, signers): (Self, _) = verify_statement(envelope, PRINCIPAL_KEYSET_AAD)?;
+        keyset.validate()?;
+        Ok((keyset, signers))
+    }
+
+    /// Check the properties a keyset has on its own: a valid principal and an epoch, and for a user at least one device, each with a usable key that is listed once. A group needs a threshold that its members can reach, and lists each of them once.
     pub fn validate(&self) -> Result<(), SchemaError> {
         self.principal.validate()?;
         let refused = |reason: &str| {
@@ -218,6 +267,15 @@ impl PrincipalKeyset {
                     return refused("it lists a device key twice");
                 }
                 device_keys.iter().try_for_each(|key| signing_identity(*key).map(|_| ()))
+            }
+            PrincipalAuthority::Group { threshold, members } => {
+                if members.iter().collect::<BTreeSet<_>>().len() != members.len() {
+                    return refused("it lists a member twice");
+                }
+                if *threshold == 0 || !usize::try_from(*threshold).is_ok_and(|t| t <= members.len()) {
+                    return refused("its members cannot reach its threshold, or it has none");
+                }
+                members.iter().try_for_each(PrincipalId::validate)
             }
         }
     }
