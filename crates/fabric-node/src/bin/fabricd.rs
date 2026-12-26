@@ -166,5 +166,6 @@ async fn main() -> ExitCode {
 
     daemon.wait_shutdown().await;
     daemon.stop_all_local_vms_for_shutdown().await;
+    daemon.close_tunnel().await;
     ExitCode::SUCCESS
 }
