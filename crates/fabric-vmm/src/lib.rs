@@ -9,6 +9,7 @@ pub mod core_vmm;
 pub mod guest_owner;
 pub mod initramfs;
 pub mod macos_runtimes;
+pub mod node_bound;
 pub mod remote_runner;
 
 use async_trait::async_trait;
@@ -26,10 +27,11 @@ use fabric_traits::{
     RuntimeInstanceStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -422,11 +424,13 @@ impl VmmDriver for LocalSandboxVmmDriver {
 }
 
 /// VM behind one claimed session, with the size last granted to it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct KvmSlotState {
     vm_id: [u8; 16],
     vcpus: u32,
     memory_bytes: u64,
+    /// PCI addresses of the devices that are passed through to the VM. Locked while one of them or the VM itself is on the move.
+    held_devices: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// Tier B `core.kvm` `ExecutionRuntime` composing `VmmDriver` internally without leaking it to Tier A.
@@ -527,6 +531,7 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
                 vm_id,
                 vcpus,
                 memory_bytes,
+                held_devices: Arc::default(),
             },
         );
         Ok(RuntimeHandle {
@@ -564,12 +569,13 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
     }
 
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
-        let KvmSlotState { vm_id, .. } = *self
+        let vm_id = self
             .sessions
             .lock()
             .await
             .get(&handle.session_id)
-            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))?;
+            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))?
+            .vm_id;
         let digest = Digest32(*blake3::hash(&vm_id).as_bytes());
         Ok(CheckpointHandle {
             checkpoint_id: handle.session_id,
