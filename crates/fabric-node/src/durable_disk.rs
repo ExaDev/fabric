@@ -424,7 +424,7 @@ impl DurableDiskStore {
     }
 }
 
-fn write_atomic(target: &Path, data: &[u8]) -> FabricResult<()> {
+pub(crate) fn write_atomic(target: &Path, data: &[u8]) -> FabricResult<()> {
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = target.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
