@@ -167,8 +167,12 @@ impl Host {
         read(&self.state().join("stacks").join(format!("{stack_id}.json")))
     }
 
+    fn root_ref(&self) -> RootRefRecord {
+        read(&self.state().join("stacks-root-ref.json"))
+    }
+
     fn pinned(&self) -> Vec<Digest32> {
-        read::<RootRefRecord>(&self.state().join("stacks-root-ref.json")).folded_roots
+        self.root_ref().folded_roots
     }
 }
 
@@ -271,6 +275,8 @@ fn a_deleted_stack_leaves_no_member_and_no_pin_of_its_own() {
     );
     // `other` has the same `db` as `shop` had.
     assert_eq!(host.pinned(), [Digest32([0x11; 32]), Digest32([0x31; 32])]);
+    // Each of the four commands changed the pins, and each is a process that goes on from the record of the last one.
+    assert_eq!(host.root_ref().gc_epoch, 4);
     assert!(host.fleet.lock().unwrap().running.contains("other-db-0"));
 
     let again = host.stack(&["delete", "shop"]);
