@@ -1,6 +1,6 @@
 //! Signed statements that bind a machine to its owner (Architecture Section 6.6).
 //!
-//! A machine that joins proves that it holds its key with a [`MachineEnrolmentProof`], and its owner answers with a [`MachineOwnershipCertificate`]. Each transfer adds a certificate signed by the owner that gives the machine up. The functions here establish who signed a statement. Whether those signers speak for a principal is for the holder of the [`PrincipalKeyset`]s to decide.
+//! A machine that joins proves that it holds its key with a [`MachineEnrolmentProof`], and its owner answers with a [`MachineOwnershipCertificate`]. Each transfer adds a certificate signed by the owner that gives the machine up, and a [`MachineRevocation`] ends the ownership for good. A [`MachineAdminDelegation`] lets another principal sign these in the place of the owner. The functions here establish who signed a statement. Whether those signers speak for a principal is for the holder of the [`PrincipalKeyset`]s to decide.
 //!
 //! The payloads are CBOR maps with integer keys; new fields take the next unused key, so a reader that predates one skips it.
 
@@ -20,6 +20,19 @@ pub const MACHINE_ENROLMENT_PROOF_AAD: &[u8] = b"fabric/machine/enrolment-proof/
 
 /// External AAD that every signature of a [`MachineOwnershipCertificate`] covers.
 pub const MACHINE_OWNERSHIP_CERTIFICATE_AAD: &[u8] = b"fabric/machine/ownership-certificate/v1";
+
+/// External AAD that every signature of a [`MachineAdminDelegation`] covers.
+pub const MACHINE_ADMIN_DELEGATION_AAD: &[u8] = b"fabric/machine/admin-delegation/v1";
+
+/// Content type of an envelope whose payload is a [`MachineAdminDelegation`].
+pub const MACHINE_ADMIN_DELEGATION_CONTENT_TYPE: &str =
+    "application/fabric-machine-admin-delegation+cbor";
+
+/// External AAD that every signature of a [`MachineRevocation`] covers.
+pub const MACHINE_REVOCATION_AAD: &[u8] = b"fabric/machine/revocation/v1";
+
+/// Content type of an envelope whose payload is a [`MachineRevocation`].
+pub const MACHINE_REVOCATION_CONTENT_TYPE: &str = "application/fabric-machine-revocation+cbor";
 
 /// External AAD that every signature of a [`PrincipalKeyset`] covers.
 pub const PRINCIPAL_KEYSET_AAD: &[u8] = b"fabric/principal/keyset/v1";
@@ -87,7 +100,7 @@ fn verify_statement<T: for<'b> Decode<'b, ()>>(
     Ok((decode(&envelope.payload)?, signers.into_iter().collect()))
 }
 
-/// Digest of a signed statement that a later [`MachineOwnershipCertificate`] follows, over the payload bytes that its signature covers.
+/// Digest of a signed statement that a later one follows, over the payload bytes that its signature covers.
 pub fn statement_digest(payload: &[u8]) -> Digest32 {
     Digest32(*blake3::hash(payload).as_bytes())
 }
@@ -194,6 +207,85 @@ impl MachineOwnershipCertificate {
             )));
         }
         Ok((certificate, signers))
+    }
+}
+
+/// Permission for `delegate` to administer one machine in the place of its owner (`machine.admin`), exchanged as a `COSE_Sign` envelope.
+///
+/// The owner signs the first delegation of a chain, and the delegate of each one signs the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct MachineAdminDelegation {
+    #[n(1)]
+    pub host_id: HostId,
+    /// [`statement_digest`] of the present certificate of the machine for the first delegation of a chain, and of the delegation before it for each later one. A transfer thus ends every delegation.
+    #[n(2)]
+    pub follows: Digest32,
+    #[n(3)]
+    pub delegate: PrincipalId,
+    /// [`PrincipalKeyset::keyset_epoch`] of the principal that signs, when it signed.
+    #[n(4)]
+    pub signer_keyset_epoch: u64,
+    /// Unix time in milliseconds from which the delegation is no longer valid. It is not later than that of the delegation before it.
+    #[n(5)]
+    pub expires_at_ms: u64,
+    /// How many delegations may come after this one. It is less than that of the delegation before it.
+    #[n(6)]
+    pub further_hops: u32,
+}
+
+impl MachineAdminDelegation {
+    /// Sign this delegation with one or more device keys of the principal that delegates.
+    pub fn sign(&self, device_keys: &[&SigningKey]) -> Result<CoseSignEnvelope, SchemaError> {
+        sign_statement(
+            self,
+            device_keys,
+            MACHINE_ADMIN_DELEGATION_CONTENT_TYPE,
+            MACHINE_ADMIN_DELEGATION_AAD,
+        )
+    }
+
+    /// The delegation in `envelope` and the device keys that signed it, each once.
+    ///
+    /// Every signature has to verify. The caller checks the signers, the time and the place in the chain.
+    pub fn verify(envelope: &CoseSignEnvelope) -> Result<(Self, BTreeSet<HostId>), SchemaError> {
+        let (delegation, signers): (Self, _) =
+            verify_statement(envelope, MACHINE_ADMIN_DELEGATION_AAD)?;
+        delegation.delegate.validate()?;
+        Ok((delegation, signers))
+    }
+}
+
+/// The end of the ownership of a machine whose key nobody may trust again, such as a stolen one, exchanged as a `COSE_Sign` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct MachineRevocation {
+    #[n(1)]
+    pub host_id: HostId,
+    /// [`statement_digest`] of the present certificate of the machine.
+    #[n(2)]
+    pub follows: Digest32,
+    /// [`PrincipalKeyset::keyset_epoch`] of the principal that signs, when it signed.
+    #[n(3)]
+    pub signer_keyset_epoch: u64,
+}
+
+impl MachineRevocation {
+    /// Sign this revocation with one or more device keys of the principal that issues it.
+    pub fn sign(&self, device_keys: &[&SigningKey]) -> Result<CoseSignEnvelope, SchemaError> {
+        sign_statement(
+            self,
+            device_keys,
+            MACHINE_REVOCATION_CONTENT_TYPE,
+            MACHINE_REVOCATION_AAD,
+        )
+    }
+
+    /// The revocation in `envelope` and the device keys that signed it, each once.
+    ///
+    /// Every signature has to verify. The caller checks that the signers speak for the owner.
+    pub fn verify(envelope: &CoseSignEnvelope) -> Result<(Self, BTreeSet<HostId>), SchemaError> {
+        verify_statement(envelope, MACHINE_REVOCATION_AAD)
     }
 }
 

@@ -15,7 +15,8 @@ use fabric_schema::lease::{
     VolumeRollbackPolicy,
 };
 use fabric_schema::ownership::{
-    MachineEnrolmentProof, MachineOwnershipCertificate, PrincipalAuthority, PrincipalKeyset,
+    MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
+    MachineRevocation, PrincipalAuthority, PrincipalKeyset,
 };
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, LivenessAndIdleSource, MediaType,
@@ -375,6 +376,32 @@ fn machine_ownership_statements_are_key_maps() {
     assert_eq!(value_at(&bytes, 3), cbor(&7_u64));
     assert_eq!(value_at(&bytes, 4), bstr(&[3; 32]));
     assert_eq!(value_at(&bytes, 5), cbor(&8_u64));
+
+    let bytes = cbor(&MachineAdminDelegation {
+        host_id: host,
+        follows: Digest32([3; 32]),
+        delegate: owner(),
+        signer_keyset_epoch: 8,
+        expires_at_ms: 9,
+        further_hops: 2,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 3), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 4), cbor(&8_u64));
+    assert_eq!(value_at(&bytes, 5), cbor(&9_u64));
+    assert_eq!(value_at(&bytes, 6), cbor(&2_u32));
+
+    let bytes = cbor(&MachineRevocation {
+        host_id: host,
+        follows: Digest32([3; 32]),
+        signer_keyset_epoch: 8,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 3), cbor(&8_u64));
 
     let bytes = cbor(&PrincipalKeyset {
         principal: owner(),

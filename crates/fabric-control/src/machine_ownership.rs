@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 
 use fabric_schema::cose::{CoseSign1Envelope, CoseSignEnvelope};
 use fabric_schema::identity::{HostId, MachineOwnership, PrincipalId};
+use fabric_schema::lease::Digest32;
 use fabric_schema::ownership::{
-    statement_digest, MachineEnrolmentProof, MachineOwnershipCertificate, PrincipalKeyset,
+    statement_digest, MachineAdminDelegation, MachineEnrolmentProof, MachineOwnershipCertificate,
+    MachineRevocation, PrincipalKeyset,
 };
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
@@ -14,12 +16,20 @@ use crate::principals::PrincipalDirectory;
 
 /// The owner of each enrolled machine, the certificate that states it, and the principals whose keys sign certificates.
 ///
-/// A host has at most one owner, and one that was enrolled without an owner is absent. A host that [`Self::bind_at_enrolment`] bound has no certificate until [`crate::ControlQuorum::enrol_machine`] records one.
+/// A host has at most one owner, and one that was enrolled without an owner is absent. A revoked host has none and never gets one again. A host that [`Self::bind_at_enrolment`] bound has no certificate until [`crate::ControlQuorum::enrol_machine`] records one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineOwnershipRegistry {
     owners: BTreeMap<HostId, MachineOwnership>,
     certificates: BTreeMap<HostId, CoseSignEnvelope>,
+    revocations: BTreeMap<HostId, CoseSignEnvelope>,
     principals: PrincipalDirectory,
+}
+
+/// The present certificate of a machine, and who may sign the next statement about it.
+struct Administration {
+    ownership: MachineOwnership,
+    certificate: Digest32,
+    signer: PrincipalId,
 }
 
 /// Stored form of a [`MachineOwnershipRegistry`]: a CBOR map with integer keys, additive as for [`MachineOwnership`].
@@ -32,14 +42,17 @@ struct StoredRegistry {
     certificates: Vec<CoseSignEnvelope>,
     #[cbor(n(3), default)]
     keysets: Vec<PrincipalKeyset>,
+    #[cbor(n(4), default)]
+    revocations: Vec<CoseSignEnvelope>,
 }
 
 impl MachineOwnershipRegistry {
     /// Bind `owner` to `host_id` as its Day-0 owner.
     ///
-    /// Binding the recorded owner again changes nothing. Fails with `Denied` when the host has another owner, because only that owner can transfer it, and with `Schema` when `owner` is not a valid principal. The registry is unchanged after a failure.
+    /// Binding the recorded owner again changes nothing. Fails with `Denied` when the host has another owner, because only that owner can transfer it, or is revoked, and with `Schema` when `owner` is not a valid principal. The registry is unchanged after a failure.
     pub fn bind_at_enrolment(&mut self, host_id: HostId, owner: PrincipalId) -> FabricResult<()> {
         owner.validate()?;
+        self.check_not_revoked(&host_id)?;
         match self.owners.get(&host_id) {
             Some(recorded) if recorded.owner_principal == owner => Ok(()),
             Some(recorded) => Err(FabricError::Denied(format!(
@@ -64,7 +77,7 @@ impl MachineOwnershipRegistry {
     ///
     /// `challenges` holds the one that is open for each host. The proof has to answer that of its host and name the owner, and the certificate has to follow that proof and carry a signature of the owner. A host that is bound to the same owner without a certificate gets one.
     ///
-    /// Fails with `Denied` when the host has another owner or a certificate already, because only its owner can transfer it. The registry is unchanged after a failure.
+    /// Fails with `Denied` when the host has another owner or a certificate already, because only its owner can transfer it, and when the host is revoked. The registry is unchanged after a failure.
     pub(crate) fn enrol(
         &mut self,
         challenges: &BTreeMap<HostId, [u8; 32]>,
@@ -76,6 +89,7 @@ impl MachineOwnershipRegistry {
         if challenges.get(&proof.host_id) != Some(&proof.challenge) {
             return denied("the proof answers no open challenge of its host");
         }
+        self.check_not_revoked(&proof.host_id)?;
         let (certificate, signers) = MachineOwnershipCertificate::verify(&certificate_envelope)?;
         let ownership = certificate.ownership();
         if ownership.ownership_epoch != MachineOwnership::DAY0_EPOCH {
@@ -106,6 +120,109 @@ impl MachineOwnershipRegistry {
         Ok(ownership)
     }
 
+    fn check_not_revoked(&self, host_id: &HostId) -> FabricResult<()> {
+        if self.revocations.contains_key(host_id) {
+            return Err(FabricError::Denied("the key of the host is revoked".into()));
+        }
+        Ok(())
+    }
+
+    /// Who may sign for `host_id` at `now_ms`: the owner, or the last delegate of `delegations`, a chain that starts with the owner. Fails with `Denied` when the host has no certificate or the chain does not hold.
+    fn administration(
+        &self,
+        host_id: &HostId,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<Administration> {
+        let denied = |reason: &str| Err(FabricError::Denied(format!("machine.admin: {reason}")));
+        let (Some(ownership), Some(certificate)) =
+            (self.owners.get(host_id), self.certificates.get(host_id))
+        else {
+            return denied("the host has no ownership certificate");
+        };
+        let certificate = statement_digest(&certificate.payload);
+        let mut signer = ownership.owner_principal.clone();
+        let mut follows = certificate;
+        let mut before: Option<MachineAdminDelegation> = None;
+        for envelope in delegations {
+            let (delegation, signers) = MachineAdminDelegation::verify(envelope)?;
+            if delegation.host_id != *host_id || delegation.follows != follows {
+                return denied("a delegation does not follow the statement before it");
+            }
+            self.principals.check_signed(&signer, delegation.signer_keyset_epoch, &signers)?;
+            if delegation.expires_at_ms <= now_ms {
+                return denied("a delegation has expired");
+            }
+            if let Some(before) = &before {
+                if delegation.expires_at_ms > before.expires_at_ms
+                    || delegation.further_hops >= before.further_hops
+                {
+                    return denied("a delegation gives more than the one before it");
+                }
+            }
+            signer = delegation.delegate.clone();
+            follows = statement_digest(&envelope.payload);
+            before = Some(delegation);
+        }
+        Ok(Administration { ownership: ownership.clone(), certificate, signer })
+    }
+
+    /// Record the owner that `certificate_envelope` states, one epoch after the present one.
+    ///
+    /// The certificate has to follow the present one and carry a signature of the present owner, or of the last delegate of `delegations` at `now_ms`. The new owner has to have a keyset, because a machine whose owner cannot sign could never be transferred or revoked. Stating the present owner again ends every delegation. Fails with `Denied` otherwise, and the registry is unchanged after a failure.
+    pub(crate) fn transfer(
+        &mut self,
+        certificate_envelope: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<MachineOwnership> {
+        let denied = |reason: &str| Err(FabricError::Denied(format!("machine transfer: {reason}")));
+        let (certificate, signers) = MachineOwnershipCertificate::verify(&certificate_envelope)?;
+        let ownership = certificate.ownership();
+        let present = self.administration(&ownership.host_id, delegations, now_ms)?;
+        if ownership.ownership_epoch.checked_sub(1) != Some(present.ownership.ownership_epoch)
+            || certificate.follows != present.certificate
+        {
+            return denied("the certificate does not follow the present one");
+        }
+        self.principals.check_signed(&present.signer, certificate.signer_keyset_epoch, &signers)?;
+        if self.principals.keyset(&ownership.owner_principal).is_none() {
+            return denied(&format!("the new owner '{}' has no keyset", ownership.owner_principal.0));
+        }
+        self.certificates.insert(ownership.host_id, certificate_envelope);
+        self.owners.insert(ownership.host_id, ownership.clone());
+        Ok(ownership)
+    }
+
+    /// End the ownership of the host in `revocation_envelope` for good, and return the host.
+    ///
+    /// The revocation has to follow the present certificate and be signed as for [`Self::transfer`]. Fails with `Denied` otherwise, and the registry is unchanged after a failure.
+    pub(crate) fn revoke(
+        &mut self,
+        revocation_envelope: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<HostId> {
+        let (revocation, signers) = MachineRevocation::verify(&revocation_envelope)?;
+        let host_id = revocation.host_id;
+        let present = self.administration(&host_id, delegations, now_ms)?;
+        if revocation.follows != present.certificate {
+            return Err(FabricError::Denied(
+                "machine revocation: it does not follow the present certificate".into(),
+            ));
+        }
+        self.principals.check_signed(&present.signer, revocation.signer_keyset_epoch, &signers)?;
+        self.owners.remove(&host_id);
+        self.certificates.remove(&host_id);
+        self.revocations.insert(host_id, revocation_envelope);
+        Ok(host_id)
+    }
+
+    /// Every host whose key is revoked, in host order.
+    pub fn revoked_hosts(&self) -> impl Iterator<Item = &HostId> {
+        self.revocations.keys()
+    }
+
     /// The certificate that states the present owner of `host_id`, absent for a host bound without one.
     pub fn certificate(&self, host_id: &HostId) -> Option<&CoseSignEnvelope> {
         self.certificates.get(host_id)
@@ -129,6 +246,7 @@ impl MachineOwnershipRegistry {
             owners: self.owners.values().cloned().collect(),
             certificates: self.certificates.values().cloned().collect(),
             keysets: self.principals.keysets().cloned().collect(),
+            revocations: self.revocations.values().cloned().collect(),
         };
         minicbor::to_vec(&stored)
             .map_err(|e| FabricError::InvalidState(format!("encode machine owners: {e}")))
@@ -136,7 +254,7 @@ impl MachineOwnershipRegistry {
 
     /// Read what [`Self::to_cbor`] wrote.
     ///
-    /// Fails when a record names an invalid principal or an epoch before Day 0, or when a host is in more than one. Fails too for a certificate with a bad signature, one that states anything but the record of its host, and keysets that [`PrincipalDirectory`] does not hold together. The signers of a certificate are not compared with the keyset of the owner, which may have changed since.
+    /// Fails when a record names an invalid principal or an epoch before Day 0, or when a host is in more than one. Fails too for a certificate with a bad signature, one that states anything but the record of its host, a revocation with a bad signature or of a host that has an owner, and keysets that [`PrincipalDirectory`] does not hold together. The signers are not compared with the keyset of the owner, which may have changed since.
     pub fn from_cbor(bytes: &[u8]) -> FabricResult<Self> {
         let invalid = |e: String| FabricError::InvalidState(format!("machine owners: {e}"));
         let stored: StoredRegistry =
@@ -162,7 +280,17 @@ impl MachineOwnershipRegistry {
             }
         }
         let principals = PrincipalDirectory::from_keysets(stored.keysets)?;
-        Ok(Self { owners, certificates, principals })
+        let mut revocations = BTreeMap::new();
+        for envelope in stored.revocations {
+            let (revocation, _) = MachineRevocation::verify(&envelope)?;
+            if owners.contains_key(&revocation.host_id) {
+                return Err(invalid("a revoked host has an owner".into()));
+            }
+            if revocations.insert(revocation.host_id, envelope).is_some() {
+                return Err(invalid("a host has more than one revocation".into()));
+            }
+        }
+        Ok(Self { owners, certificates, revocations, principals })
     }
 }
 
@@ -185,7 +313,13 @@ mod tests {
     }
 
     fn stored(owners: Vec<MachineOwnership>) -> Vec<u8> {
-        minicbor::to_vec(StoredRegistry { owners, certificates: Vec::new(), keysets: Vec::new() }).unwrap()
+        minicbor::to_vec(StoredRegistry {
+            owners,
+            certificates: Vec::new(),
+            keysets: Vec::new(),
+            revocations: Vec::new(),
+        })
+        .unwrap()
     }
 
     #[test]
@@ -256,8 +390,9 @@ mod tests {
         };
         let read = |certificates, keysets| {
             let owners = vec![ownership(HOST, "alice", 1)];
-            let bytes = minicbor::to_vec(StoredRegistry { owners, certificates, keysets }).unwrap();
-            MachineOwnershipRegistry::from_cbor(&bytes)
+            let revocations = Vec::new();
+            let stored = StoredRegistry { owners, certificates, keysets, revocations };
+            MachineOwnershipRegistry::from_cbor(&minicbor::to_vec(stored).unwrap())
         };
         let alice = certificate("alice", 1);
         read(vec![alice.clone()], vec![keyset("alice", 1), keyset("bob", 2)]).unwrap();
@@ -274,6 +409,31 @@ mod tests {
         ] {
             assert!(read(certificates, keysets).is_err(), "{case} is accepted");
         }
+    }
+
+    #[test]
+    fn a_stored_revocation_excludes_an_owner_of_its_host() {
+        let revocation = MachineRevocation {
+            host_id: HOST,
+            follows: Digest32([7; 32]),
+            signer_keyset_epoch: 1,
+        }
+        .sign(&[&SigningKey::from_bytes(&[1; 32])])
+        .unwrap();
+        let read = |owners, revocations| {
+            let stored =
+                StoredRegistry { owners, certificates: Vec::new(), keysets: Vec::new(), revocations };
+            MachineOwnershipRegistry::from_cbor(&minicbor::to_vec(stored).unwrap())
+        };
+        let registry =
+            read(vec![ownership(OTHER, "alice", 1)], vec![revocation.clone()]).unwrap();
+        assert_eq!(registry.revoked_hosts().collect::<Vec<_>>(), [&HOST]);
+
+        let mut altered = revocation.clone();
+        altered.signatures[0].signature[0] ^= 1;
+        assert!(read(vec![ownership(HOST, "alice", 1)], vec![revocation.clone()]).is_err());
+        assert!(read(Vec::new(), vec![revocation.clone(), revocation]).is_err());
+        assert!(read(Vec::new(), vec![altered]).is_err());
     }
 
     #[test]
