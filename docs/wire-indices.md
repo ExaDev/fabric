@@ -220,8 +220,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 80 | `UsageReceiptCounterSign` | used |
 | 81 | `GpuSession` | used |
 | 82 | `VaultReshare` | used |
-| 83 | `TunnelKeyWanted` | reserved for ExaDev/fabric#271 |
-| 84 | `TunnelKey` | reserved for ExaDev/fabric#271 |
+| 83 | `TunnelKeyWanted` | used |
+| 84 | `TunnelKey` | used |
 | 85 | `SessionShare` | used |
 | 86 | `ReadRecords` | used |
 

@@ -27,6 +27,7 @@ use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, bind, recv, socket_with};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use zeroize::Zeroizing;
 
@@ -123,8 +124,9 @@ pub(super) async fn start(config: TunnelConfig, daemon: FabricDaemon) -> FabricR
     // Without the thread, the answer below fails.
     let _ = plug.send(());
     opened.await.map_err(ended)??;
-    let adopter = tokio::spawn(adopt_guests(adopting, thread_id));
-    Ok(Tunnel { stop, thread, adopter, thread_id })
+    let mut helpers = JoinSet::new();
+    helpers.spawn(adopt_guests(adopting, thread_id));
+    Ok(Tunnel { stop, thread, helpers, thread_id })
 }
 
 /// A microVM of this host that takes part in the fabric.
@@ -264,12 +266,14 @@ impl OpenTunnel {
         let mut period = tokio::time::interval(Duration::from_millis(PSK_RETRY_INTERVAL_MS));
         period.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut owners = self.daemon.vips.changes();
+        let mut keys = self.daemon.tunnel_keys.changes();
         loop {
             tokio::select! {
                 _ = &mut stopped => break,
                 _ = period.tick() => {}
-                // The daemon in `self` keeps the other end.
+                // The daemon in `self` keeps the other ends.
                 _ = owners.changed() => {}
+                _ = keys.changed() => {}
                 event = self.links.changed() => if let Err(error) = event {
                     eprintln!("fabricd: closing the tunnel, since new interfaces go unseen: {error}");
                     break;
@@ -305,6 +309,7 @@ impl OpenTunnel {
             for applied in self.wireguard.values_mut() {
                 applied.remove(&peer.offer.public_key);
             }
+            self.daemon.tunnel_keys.want(peer.host);
             let known = self.daemon.peers.lock().await;
             let name = known.get(&peer.host).map(|known| known.meta.node_name.as_str());
             eprintln!(
@@ -359,15 +364,12 @@ impl OpenTunnel {
         Ok(())
     }
 
-    /// The peers of the same fabric that have a tunnel too.
+    /// The peers that have a tunnel to this host. One without a key is left out, so nothing is sent to it that a quantum computer could read later.
     async fn peers(&mut self) -> Vec<TunnelPeer> {
-        let known: Vec<_> = self.daemon.peers.lock().await.values().cloned().collect();
         let mut peers = Vec::new();
-        for entry in known {
-            if entry.meta.fabric_id != Some(self.daemon.identity().fabric_id) {
-                continue;
-            }
-            let Some(offer) = entry.meta.tunnel else {
+        for entry in self.daemon.tunnel_peers().await {
+            let host = entry.meta.host_id;
+            let (Some(offer), Some(key)) = (entry.meta.tunnel, self.daemon.tunnel_keys.get(host)) else {
                 continue;
             };
             let mut addresses = BTreeMap::new();
@@ -380,7 +382,7 @@ impl OpenTunnel {
                     addresses.extend(found.next().map(|addr| (underlay.tier, addr)));
                 }
             }
-            peers.push(TunnelPeer { host: entry.meta.host_id, offer, addresses });
+            peers.push(TunnelPeer { host, offer, key, addresses });
         }
         let sharing = sharing_a_key(&peers);
         peers.retain(|peer| !sharing.contains(&peer.host));
@@ -397,7 +399,7 @@ impl OpenTunnel {
         let mut routes = BTreeMap::new();
         for (tier, id) in UNDERLAYS {
             let address = |host| self.daemon.vips.underlay_ula(host, id);
-            let wanted = wireguard_peers(tier, peers, address);
+            let wanted = wireguard_peers((tier, id), peers, address);
             let applied = self.wireguard.entry(tier).or_default();
             if let Some(change) = change(applied, &wanted) {
                 set_wireguard(tier, id, &self.key, self.port, change.replace, change.peers)?;
@@ -599,6 +601,7 @@ fn refused(error: TunnelFilterError) -> FabricError {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd;
     use std::process::{Command, Output};
 
     use super::*;
@@ -634,6 +637,18 @@ mod tests {
             Some(1 | 2) => false,
             _ => panic!("ping: {}", String::from_utf8_lossy(&output.stderr)),
         }
+    }
+
+    /// Whether the peers on `wg-lan` of the thread `thread_id` all have a handshake after `since`.
+    fn all_shook_hands(thread_id: i32, since: SystemTime) -> bool {
+        let peers = std::thread::spawn(move || {
+            let namespace = std::fs::File::open(format!("/proc/{thread_id}/ns/net")).unwrap();
+            let kind = rustix::thread::LinkNameSpaceType::Network;
+            rustix::thread::move_into_link_name_space(namespace.as_fd(), Some(kind)).unwrap();
+            query_wg_device_genetlink(&wireguard_name("lan")).unwrap().peers
+        });
+        let peers = peers.join().unwrap();
+        !peers.is_empty() && peers.iter().all(|peer| peer.last_handshake.is_some_and(|last| last > since))
     }
 
     /// Waits until `holds`, which may take a few rounds of the gossip and of the tunnel.
@@ -708,6 +723,29 @@ mod tests {
         eventually("a packet that WireGuard did not carry is dropped", || !answers(there_ns, owned, vm)).await;
         ip_in(there_ns, &format!("route replace {here_ula}/128 dev wg-lan"));
         eventually("the tunnel works again", || answers(there_ns, owned, vm)).await;
+
+        // A host that lost its key gets one from the other, whichever of them proposes.
+        for (forgetful, namespace, other) in [(&here, here_ns, there_id), (&there, there_ns, here_id)] {
+            let before = forgetful.tunnel_keys.get(other).unwrap();
+            forgetful.tunnel_keys.retain(&BTreeSet::new());
+            let since = SystemTime::now();
+            eventually("the hosts have a session with the new key", || {
+                answers(there_ns, owned, vm) && all_shook_hands(namespace, since)
+            })
+            .await;
+            assert_ne!(forgetful.tunnel_keys.get(other).unwrap(), before);
+            assert_eq!(here.tunnel_keys.get(there_id), there.tunnel_keys.get(here_id));
+        }
+        // A new key does not disturb the session that there is.
+        let before = here.tunnel_keys.get(there_id).unwrap();
+        here.tunnel_keys.want(there_id);
+        there.tunnel_keys.want(here_id);
+        eventually("the hosts agree another key", || {
+            here.tunnel_keys.get(there_id).is_some_and(|key| key != before)
+                && here.tunnel_keys.get(there_id) == there.tunnel_keys.get(here_id)
+        })
+        .await;
+        assert!(answers(there_ns, owned, vm));
 
         publish(&there, STRANGER).await;
         eventually("the peer owns the address now", || answers(there_ns, stranger, vm)).await;
