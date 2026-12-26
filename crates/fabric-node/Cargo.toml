@@ -48,4 +48,6 @@ path = "src/bin/fabricd.rs"
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+ext4-view.workspace = true
+fabric-guest-init = { path = "../fabric-guest-init" }
 rustix = { version = "1", features = ["mount"] }

@@ -28,6 +28,7 @@ pub struct DiskRootManifest {
     pub vm_name: String,
     #[n(1)]
     pub disk_size: u64,
+    /// Number of the snapshot. Each one that changes the disk has a later number, by which a warm microVM knows which to show.
     #[n(2)]
     pub epoch: u64,
     #[n(3)]

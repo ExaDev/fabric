@@ -465,7 +465,7 @@ pub(crate) mod tests {
         let warm = WarmPeerVm {
             vm_id_hex,
             workspace_dir,
-            rootfs_digest: None,
+            rootfs: None,
             disk_path: disks.join("warm-exec-app.ext4"),
         };
         daemon.warm_peer_vms.lock().await.insert("app".into(), warm.clone());
@@ -645,7 +645,7 @@ pub(crate) mod tests {
                 cwd: Some("/workspace".into()),
                 env: Vec::new(),
                 stdin: Vec::new(),
-                rootfs_epoch: 3,
+                rootfs_epoch: 0,
                 exec_id: Some(ID),
                 process: Some(user()),
             }
@@ -689,6 +689,153 @@ pub(crate) mod tests {
         let asked = guest.recv().await.unwrap();
         assert!(matches!(asked, GuestAgentReq::ExecIsolated { .. }), "{asked:?}");
         assert!(guest.try_recv().is_err(), "the command was asked for again");
+    }
+
+    /// The request of a session that has flushed the snapshot `rootfs`.
+    fn after(rootfs: (Digest32, u64), argv: &[&str]) -> ExecRunPayload {
+        ExecRunPayload {
+            rootfs_digest: Some(rootfs.0),
+            rootfs_epoch: Some(rootfs.1),
+            ..run(argv, None)
+        }
+    }
+
+    /// Change the disk of `app` and put the snapshot of it into the store of `daemon`.
+    async fn flush(daemon: &FabricDaemon, disk: &[u8]) -> (Digest32, u64) {
+        std::fs::write(daemon.config.state_dir.join("disks/app.ext4"), disk).unwrap();
+        let (digest, _, epoch) = daemon.sync_durable_disk_once("app").await.unwrap();
+        (digest, epoch)
+    }
+
+    async fn assert_runs_at(guest: &mut UnboundedReceiver<GuestAgentReq>, epoch: u64) {
+        let asked = guest.recv().await.unwrap();
+        let sees = matches!(asked, GuestAgentReq::ExecIsolated { rootfs_epoch, .. } if rootfs_epoch == epoch);
+        assert!(sees, "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_warm_vm_gets_a_later_snapshot_before_a_command_that_needs_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (b, warm, mut guest) = with_warm_vm(b, tmp.path()).await;
+        let send = |rootfs| receive(&b, a, PeerFrameOp::ExecRun, after(rootfs, &["id"]));
+
+        let first = flush(&b, &[1; 300_000]).await;
+        send(first).await.unwrap();
+        let (digest, epoch) = first;
+        assert_eq!(guest.recv().await.unwrap(), GuestAgentReq::AdvanceRootfs { epoch, digest });
+        assert_runs_at(&mut guest, epoch).await;
+        send(first).await.unwrap();
+        assert_runs_at(&mut guest, epoch).await;
+
+        let second = flush(&b, &[2; 300_000]).await;
+        assert!(second.1 > first.1, "{first:?} {second:?}");
+        send(second).await.unwrap();
+        let (digest, epoch) = second;
+        assert_eq!(guest.recv().await.unwrap(), GuestAgentReq::AdvanceRootfs { epoch, digest });
+        assert_runs_at(&mut guest, epoch).await;
+        // A command of before the flush may see it.
+        send(first).await.unwrap();
+        assert_runs_at(&mut guest, epoch).await;
+
+        // The store has neither of these.
+        for missing in [(digest, epoch + 1), (first.0, epoch)] {
+            let refused = send(missing).await.map(|(op, _)| op);
+            assert!(!matches!(refused, Ok(PeerFrameOp::ExecResult)), "{missing:?}: {refused:?}");
+        }
+        assert!(guest.try_recv().is_err());
+        assert!(b.vms.lock().await.contains_key(&warm.vm_id_hex), "the microVM started again");
+    }
+
+    #[tokio::test]
+    async fn no_command_runs_in_a_warm_vm_that_cannot_get_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (b, warm, mut guest) = with_warm_vm(b, tmp.path()).await;
+        flush(&b, &[1; 300_000]).await;
+        let mut root = b.disk_store.get_root("app").unwrap().unwrap();
+        root.epoch = 100;
+        b.disk_store.commit_root(&root).unwrap();
+        let rootfs = (root.digest().unwrap(), root.epoch);
+
+        let answer = receive(&b, a, PeerFrameOp::ExecRun, after(rootfs, &["id"])).await;
+        let ran = matches!(answer, Ok((PeerFrameOp::ExecResult, _)));
+        assert!(!ran, "there is no kernel to start another microVM with");
+        let asked = guest.recv().await.unwrap();
+        assert!(matches!(asked, GuestAgentReq::AdvanceRootfs { epoch: 100, .. }), "{asked:?}");
+        while let Ok(asked) = guest.try_recv() {
+            assert!(!matches!(asked, GuestAgentReq::ExecIsolated { .. }), "{asked:?}");
+        }
+        assert!(!b.vms.lock().await.contains_key(&warm.vm_id_hex), "it is there for the next command");
+        assert!(b.rootfs_images.lock().await.is_empty());
+    }
+
+    /// The parser of the guest reads what the daemon serves.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_guest_reads_the_disk_that_it_was_offered_and_no_other() {
+        use ext4_view::Ext4Read;
+        use fabric_guest_init::rootfs::RemoteImage;
+
+        async fn open(
+            daemon: &FabricDaemon,
+            vm: Option<&str>,
+            epoch: u64,
+        ) -> std::io::Result<RemoteImage<std::os::unix::net::UnixStream>> {
+            let (guest, host) = std::os::unix::net::UnixStream::pair().unwrap();
+            host.set_nonblocking(true).unwrap();
+            let host = UnixStream::from_std(host).unwrap();
+            let (daemon, vm) = (daemon.clone(), vm.map(String::from));
+            tokio::spawn(async move { daemon.serve_guest_fleet_unix_stream(vm.as_deref(), host).await });
+            tokio::task::spawn_blocking(move || RemoteImage::request(guest, epoch)).await.unwrap()
+        }
+
+        /// The bytes at `offset`, and the image for the next read.
+        async fn read<S: std::io::Read + std::io::Write + Send + 'static>(
+            mut image: RemoteImage<S>,
+            offset: usize,
+            length: usize,
+        ) -> (Result<Vec<u8>, String>, RemoteImage<S>) {
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = vec![0; length];
+                let read = image.read(offset as u64, &mut bytes).map_err(|e| e.to_string());
+                (read.map(|()| bytes), image)
+            })
+            .await
+            .unwrap()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let (b, warm, _guest) = with_warm_vm(b, tmp.path()).await;
+        let first: Vec<u8> = (0..300_000_u32).map(|byte| (byte % 251) as u8).collect();
+        let rootfs = flush(&b, &first).await;
+        receive(&b, a, PeerFrameOp::ExecRun, after(rootfs, &["id"])).await.unwrap();
+
+        let (vm, epoch) = (Some(warm.vm_id_hex.as_str()), rootfs.1);
+        for (vm, epoch) in [(None, epoch), (Some("another"), epoch), (vm, epoch + 1)] {
+            let refused = open(&b, vm, epoch).await.unwrap_err().to_string();
+            assert!(refused.contains("no root file system of epoch"), "{vm:?} {epoch}: {refused}");
+        }
+        let image = open(&b, vm, epoch).await.unwrap();
+        let (read_bytes, image) = read(image, 1000, 200_000).await;
+        assert!(read_bytes.unwrap() == first[1000..201_000], "the bytes differ");
+        let (past_the_end, image) = read(image, 299_999, 2).await;
+        past_the_end.unwrap_err();
+
+        // The next snapshot does not change the disk that a mount still reads.
+        let second = flush(&b, &[7; 300_000]).await;
+        receive(&b, a, PeerFrameOp::ExecRun, after(second, &["id"])).await.unwrap();
+        let (still, _image) = read(image, 0, 300_000).await;
+        assert!(still.unwrap() == first, "the disk of the earlier snapshot changed");
+        let (later, _image) = read(open(&b, vm, second.1).await.unwrap(), 0, 300_000).await;
+        assert!(later.unwrap() == [7; 300_000], "the later snapshot has other bytes");
+        let left: Vec<_> = std::fs::read_dir(b.config.state_dir.join("disks"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("epoch"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[tokio::test]

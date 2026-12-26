@@ -464,7 +464,7 @@ impl FabricDaemon {
             blocks_synced = blocks_synced.saturating_add(1);
         }
 
-        let next_epoch = prev_epoch.max(1);
+        let next_epoch = prev_epoch.saturating_add(1);
         let next_token = prev_token.saturating_add(1);
         let manifest = DiskRootManifest {
             vm_name: vm_name.to_string(),

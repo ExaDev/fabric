@@ -72,7 +72,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
           cargo build --locked -p fabric-remexec-preload
-          cargo test --locked -p fabric-guest-init --test process_state --test offload_state -- --ignored
+          cargo test --locked -p fabric-guest-init --test process_state --test offload_state --test rootfs_view -- --ignored
       # The kernel of the runner checks the owners and modes of a workspace, as the one of a guest does.
       - name: Test the owners of a workspace as root
         if: ${{ !cancelled() }}
