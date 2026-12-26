@@ -9,10 +9,14 @@ use fabric_sched::admission::{
     CapacityGrant, Ceiling, ClassPolicy, Demand, PlacementScope, PoolPolicy, PoolSchedule,
     PoolWindow,
 };
-use fabric_sched::{FabricScheduler, StorageUse, SynchronicityClass, WorkloadPlacementRequest};
+use fabric_sched::gang_lock::gang_arbiter;
+use fabric_sched::{
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, StorageUse, SynchronicityClass,
+    WorkloadPlacementRequest,
+};
 use fabric_schema::identity::HostId;
-use fabric_traits::FabricError;
-use support::{HOST_CPU, HOST_MEM, at, entity, host, runtime, scheduler};
+use fabric_traits::{FabricError, FabricResult};
+use support::{HOST_CPU, HOST_MEM, SITE, at, entity, host, runtime, scheduler};
 
 const OUTER: [u8; 16] = [1; 16];
 const LEFT: [u8; 16] = [2; 16];
@@ -83,6 +87,28 @@ fn takes(cpu_millis: u64) -> Demand {
         cpu_millis,
         mem_bytes: 1,
     }
+}
+
+fn reserve_gang(
+    sched: &mut FabricScheduler,
+    member_cpu: u64,
+    scope: &PlacementScope,
+) -> FabricResult<()> {
+    let spec = GangPlacementSpec {
+        gang_id: [9; 16],
+        site_id: SITE.into(),
+        runtime_id: runtime(),
+        per_member_cpu: member_cpu,
+        per_member_mem: 1,
+        gang_size: 1,
+        residency_allow: vec![],
+    };
+    let claim = ArbiterClaim {
+        arbiter: gang_arbiter(SITE, 1, [host(1)]).unwrap(),
+        arbiter_epoch: 1,
+        reservation_ttl_ms: 1_000,
+    };
+    sched.reserve_gang(&spec, &claim, scope, at(0)).map(drop)
 }
 
 #[test]
@@ -162,6 +188,19 @@ fn grants_passed_on_from_one_grant_share_its_ceiling() {
         )
         .is_some()
     );
+}
+
+#[test]
+fn a_gang_lock_counts_against_the_ceilings() {
+    let mut sched = scheduler([1]);
+    sched.add_grant(grant(LEFT, None, cpu(2_000))).unwrap();
+    assert!(matches!(
+        reserve_gang(&mut sched, 2_001, &under(LEFT)),
+        Err(FabricError::Denied(_))
+    ));
+    reserve_gang(&mut sched, 1_500, &under(LEFT)).unwrap();
+    assert!(place(&mut sched, 1, ElasticBatch, takes(501), &under(LEFT)).is_none());
+    assert!(place(&mut sched, 2, ElasticBatch, takes(500), &under(LEFT)).is_some());
 }
 
 #[test]
@@ -252,6 +291,10 @@ fn other_classes_leave_the_guaranteed_room_of_a_class() {
     let free = HOST_CPU - 5_000;
     let mut sched = enrolled("org/lab", day_and_night("org/lab"));
     let day = at_time(0);
+    assert!(matches!(
+        reserve_gang(&mut sched, free + 1, &day),
+        Err(FabricError::Denied(_))
+    ));
     // What the guaranteed class uses comes out of its guarantee, not on top of it.
     assert!(place(&mut sched, 1, RealTimeInteractive, takes(4_000), &day).is_some());
     assert!(place(&mut sched, 2, GangBulkSynchronous, takes(free + 1), &day).is_none());
