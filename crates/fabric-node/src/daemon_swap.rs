@@ -431,6 +431,7 @@ mod tests {
     use crate::daemon::DaemonConfig;
     use crate::daemon::tests::track_fake_vm;
     use crate::daemon_m21::tests::staged_vm;
+    use crate::workspace::LocalHostCapabilities;
 
     const EXTENT: usize = SWAP_EXTENT_BYTES as usize;
 
@@ -446,7 +447,10 @@ mod tests {
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 bootstrap_peers: Vec::new(),
             };
-            let daemon = FabricDaemon::start(config).await.unwrap();
+            // A host of unknown size is never short of memory by its free bytes, so the maintenance leaves alone what a test sets.
+            let mut host_caps = LocalHostCapabilities::probe();
+            host_caps.mem_total_bytes = 0;
+            let daemon = FabricDaemon::start_on_host(config, None, Vec::new(), host_caps).await.unwrap();
             if let Some(first) = cluster.first() {
                 first.enroll_peer(daemon.identity.host_id).await.unwrap();
                 daemon.enroll_peer(first.identity.host_id).await.unwrap();
@@ -473,7 +477,7 @@ mod tests {
     async fn move_out(daemon: &FabricDaemon) {
         let peers = DaemonSwapPeers(daemon.clone());
         for _ in 0..1_000 {
-            // The maintenance of the daemon sets this from the memory of the host that runs the test.
+            // The maintenance of the daemon may have set it back.
             daemon.swap_tier.set_short_of_memory(true);
             daemon.swap_tier.flush(&peers).await.unwrap();
             if daemon.swap_tier.resident_bytes() == 0 {
@@ -537,12 +541,15 @@ mod tests {
         assert_eq!(status, 0);
         assert!(read == bytes);
 
-        // Three shards with one for parity cannot lose two, and the guest has to hear of it.
+        // An extent that has lost more holders than it has parity shards is gone, and the guest has to hear of it.
         let mut guest = SwapGuest::open(origin, "bb").await;
         drop(guest.call(1, 0, EXTENT, &pattern(2, EXTENT)).await);
         move_out(origin).await;
-        peers[1].shutdown();
-        peers[2].shutdown();
+        for peer in &peers[1..] {
+            peer.shutdown();
+            assert!(closes(peer.listen_addr()).await);
+            origin.swap_tier.count_as_lost(peer.identity.host_id);
+        }
         assert_eq!(guest.call(0, 0, EXTENT, &[]).await, (1, Vec::new()));
     }
 
@@ -571,21 +578,26 @@ mod tests {
         assert!(guest.call(0, 8192, 4096, &[]).await == (0, bytes));
     }
 
+    /// Whether an address stops taking connections.
+    async fn closes(address: std::net::SocketAddr) -> bool {
+        let poll = move || {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while std::net::TcpStream::connect(address).is_ok() {
+                if std::time::Instant::now() > end {
+                    return false;
+                }
+            }
+            true
+        };
+        tokio::task::spawn_blocking(poll).await.unwrap()
+    }
+
     /// The accept loop takes a connection and the shutdown in any order when it has both, so one daemon would show a lost shutdown only at times.
     #[tokio::test]
     async fn a_daemon_that_stops_while_it_gets_connections_closes_its_address() {
         let dir = tempfile::tempdir().unwrap();
         for daemon in swap_cluster(dir.path(), 8).await {
-            let address = daemon.listen_addr();
-            let closed = tokio::task::spawn_blocking(move || {
-                let end = std::time::Instant::now() + Duration::from_secs(10);
-                while std::net::TcpStream::connect(address).is_ok() {
-                    if std::time::Instant::now() > end {
-                        return false;
-                    }
-                }
-                true
-            });
+            let closed = tokio::spawn(closes(daemon.listen_addr()));
             tokio::time::sleep(Duration::from_millis(20)).await;
             daemon.shutdown();
             assert!(closed.await.unwrap(), "the address stays open");
