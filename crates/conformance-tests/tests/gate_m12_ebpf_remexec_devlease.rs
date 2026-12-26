@@ -33,11 +33,13 @@ use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, MemberId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::resources::PairwiseLinkTier;
+use fabric_schema::route::{ListenerContractVersion, ListenerUpdate};
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{
     EndpointTuple, ExecProcessHandle, ExecSpec, FabricError, FabricResult, LoopbackScope,
-    RemoteDeviceTransport, RemoteRunner,
+    RemoteDeviceTransport, RemoteRunner, RouteTableSync,
 };
+use overwire::HostRouteTable;
 use remexec::{
     BprmExecContext, BypassReason, DispatchOutcome, DroppedCaps, GuestProfile, LocalSimulatedRemoteRunner, PeerCred,
     PipeRejectReason, PipefsCutThroughDecision, RemexecDispatcher, StdFdKind, StdFdStat, StubAgent,
@@ -60,6 +62,14 @@ fn sample_fault_domain(site: &str, host: &str) -> FaultDomainTuple {
     }
 }
 
+/// The session that every listener of this gate belongs to.
+const SESSION: [u8; 16] = [0x5e; 16];
+
+/// The route table of one host, with a control plane of its own.
+fn host_route_table() -> HostRouteTable {
+    HostRouteTable::new(Arc::new(LocalRouteTableSync::default()))
+}
+
 #[tokio::test]
 async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
     let host = HostId([0x12; 32]);
@@ -71,7 +81,7 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         BindEnforcementMode::BpfLsmSocketBind,
         BindEnforcementMode::FourSocketSentinel,
     ] {
-        let ctrl = SockbridgeController::new(host, member, LocalRouteTableSync::default(), mode);
+        let ctrl = SockbridgeController::new(SESSION, host, member, host_route_table(), mode);
 
         // 1. Multi-family loopback & wildcard bind matrix + ephemeral port=0 assignment.
         let (ep_v4, cnt_v4) = ctrl
@@ -87,7 +97,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::MeshShared,
             )
-            .await
             .expect("v4 port=0 bind");
         assert_eq!(cnt_v4, 1);
         let assigned_port = match ep_v4 {
@@ -112,7 +121,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::MeshShared,
             )
-            .await
             .expect_err("distinct entity on MeshShared must fail with AddrInUse");
         assert!(matches!(conflict, FabricError::AddrInUse(_)), "{conflict:?}");
 
@@ -137,7 +145,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::Isolated,
             )
-            .await
             .expect("Isolated scope bind should succeed");
         assert_eq!(iso_cnt, 1);
 
@@ -150,7 +157,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         };
         let (_, dual_cnt) = ctrl
             .bind_and_listen_tcp(4, ent_a, dual_ep.clone(), false, LoopbackScope::MeshShared)
-            .await
             .expect("dual-stack v6only=false bind");
         assert_eq!(dual_cnt, 1);
 
@@ -167,7 +173,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::MeshShared,
             )
-            .await
             .expect_err("v6only=true overlap with dual-stack must reject");
         assert!(
             matches!(dual_conflict, FabricError::AddrInUse(_)),
@@ -183,19 +188,17 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         };
         let (_, c1) = ctrl
             .bind_and_listen_tcp(10, ent_a, rp_ep.clone(), true, LoopbackScope::MeshShared)
-            .await
             .unwrap();
         let (_, c2) = ctrl
             .bind_and_listen_tcp(11, ent_a, rp_ep.clone(), true, LoopbackScope::MeshShared)
-            .await
             .unwrap();
         assert_eq!((c1, c2), (1, 2));
         ctrl.accept_connection(100, ent_a).unwrap();
         assert_eq!(ctrl.listen_count(ent_a, &rp_ep), 2);
         assert_eq!(ctrl.established_count(), 1);
-        assert_eq!(ctrl.release_socket(10).await.unwrap(), Some(1));
-        assert_eq!(ctrl.release_socket(11).await.unwrap(), Some(0));
-        assert_eq!(ctrl.release_socket(100).await.unwrap(), None);
+        assert_eq!(ctrl.release_socket(10).unwrap(), Some(1));
+        assert_eq!(ctrl.release_socket(11).unwrap(), Some(0));
+        assert_eq!(ctrl.release_socket(100).unwrap(), None);
 
         // 6. NETLINK_SOCK_DIAG hydration restores listener & conflict exclusion.
         let diag_ep = EndpointTuple::Ip {
@@ -214,12 +217,10 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
             so_reuseport: false,
             loopback_scope: LoopbackScope::MeshShared,
         }])
-        .await
         .expect("sock_diag restore");
         assert_eq!(ctrl.listen_count(ent_a, &diag_ep), 1);
         let post_restore_conflict = ctrl
             .bind_and_listen_tcp(78, ent_b, diag_ep, false, LoopbackScope::MeshShared)
-            .await
             .expect_err("restored listener must reject foreign bind");
         assert!(matches!(
             post_restore_conflict,
@@ -252,18 +253,50 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
     assert_eq!(args, vec!["--socket", bridge_sock, "--no-gpu", "client"]);
 
     let ctrl = SockbridgeController::new(
+        SESSION,
         host,
         member,
-        LocalRouteTableSync::default(),
+        host_route_table(),
         BindEnforcementMode::BpfLsmSocketBind,
     );
     let unix_cnt = plan
         .bind_and_register(&ctrl, 99, ent_a, LoopbackScope::MeshShared)
-        .await
         .expect("register waypipe unix rewrite");
     assert_eq!(unix_cnt, 0, "a stream socket that does not listen yet is not ready");
-    assert_eq!(ctrl.listen_unix_socket(99).await.expect("listen"), 1);
+    assert_eq!(ctrl.listen_unix_socket(99).expect("listen"), 1);
     assert_eq!(ctrl.rewrite_unix_connect_path(guest_sock), bridge_sock);
+}
+
+/// A listener that a guest on one host opened takes its port in the same session on another host, once the hosts have exchanged their route tables.
+#[tokio::test]
+async fn gate_m12_1_a_listener_on_one_host_refuses_the_bind_on_another() {
+    let tables = [host_route_table(), host_route_table()];
+    let [here, there] = [(1, &tables[0]), (2, &tables[1])].map(|(host, table)| {
+        let mode = BindEnforcementMode::BpfLsmSocketBind;
+        SockbridgeController::new(SESSION, HostId([host; 32]), MemberId([host; 32]), table.clone(), mode)
+    });
+    let at = |port| EndpointTuple::Ip {
+        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        protocol: "tcp".into(),
+        v6only: false,
+    };
+    let bind = |controller: &SockbridgeController<HostRouteTable>, cookie, entity, port| {
+        controller.bind_and_listen_tcp(cookie, EntityId([entity; 32]), at(port), false, LoopbackScope::MeshShared)
+    };
+    bind(&here, 1, 1, 21021).unwrap();
+    bind(&there, 2, 2, 21022).unwrap();
+    assert_eq!(here.replicate().await.unwrap(), []);
+
+    let of_here = |listeners| ListenerUpdate { version: ListenerContractVersion::V1, session_id: SESSION, listeners };
+    let known = tables[0].replicate_listeners(of_here(Vec::new())).await.unwrap();
+    assert_eq!(known.listeners.len(), 1);
+    tables[1].replicate_listeners(known).await.unwrap();
+    assert_eq!(there.replicate().await.unwrap(), []);
+
+    let refused = bind(&there, 3, 2, 21021);
+    assert!(matches!(refused, Err(FabricError::AddrInUse(_))), "{refused:?}");
+    bind(&there, 4, 2, 21023).unwrap();
 }
 
 #[derive(Debug)]

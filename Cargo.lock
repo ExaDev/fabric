@@ -346,7 +346,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "wire-mesh-tokio 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57)",
+ "wire-mesh-tokio",
 ]
 
 [[package]]
@@ -515,7 +515,7 @@ dependencies = [
  "sockbridge",
  "tempfile",
  "tokio",
- "wire-mesh-tokio 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=34638963a80ab087517350ed05a572f5bb383277)",
+ "wire-mesh-tokio",
 ]
 
 [[package]]
@@ -2151,7 +2151,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "sockbridge"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/sockbridge.git?rev=2be88f5da518c367d4f8ce0a4a5022b0fae3d2ed#2be88f5da518c367d4f8ce0a4a5022b0fae3d2ed"
+source = "git+https://github.com/ExaDev/sockbridge.git?rev=144730e3d5ef1e4a0626eb608d380bc9de574055#144730e3d5ef1e4a0626eb608d380bc9de574055"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2173,7 +2173,7 @@ dependencies = [
 [[package]]
 name = "sockbridge-common"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/sockbridge.git?rev=2be88f5da518c367d4f8ce0a4a5022b0fae3d2ed#2be88f5da518c367d4f8ce0a4a5022b0fae3d2ed"
+source = "git+https://github.com/ExaDev/sockbridge.git?rev=144730e3d5ef1e4a0626eb608d380bc9de574055#144730e3d5ef1e4a0626eb608d380bc9de574055"
 dependencies = [
  "aya",
  "libc",
@@ -2565,41 +2565,9 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "wire-mesh-domains"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=34638963a80ab087517350ed05a572f5bb383277#34638963a80ab087517350ed05a572f5bb383277"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "wire-mesh-domains"
-version = "0.1.0"
 source = "git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57#3e3966233e4891ebc65b0d236a2f3e7e904cff57"
 dependencies = [
  "thiserror",
-]
-
-[[package]]
-name = "wire-mesh-kernel"
-version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=34638963a80ab087517350ed05a572f5bb383277#34638963a80ab087517350ed05a572f5bb383277"
-dependencies = [
- "aes",
- "aes-gcm",
- "async-trait",
- "blake3",
- "ed25519-dalek",
- "futures-core",
- "getrandom 0.2.17",
- "getrandom 0.4.4",
- "hkdf",
- "minicbor",
- "p256",
- "rand",
- "serde",
- "sha2 0.11.3",
- "thiserror",
- "tokio",
- "zeroize",
 ]
 
 [[package]]
@@ -2629,31 +2597,6 @@ dependencies = [
 [[package]]
 name = "wire-mesh-tokio"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=34638963a80ab087517350ed05a572f5bb383277#34638963a80ab087517350ed05a572f5bb383277"
-dependencies = [
- "async-trait",
- "blake3",
- "ed25519-dalek",
- "fabric-schema",
- "fabric-traits",
- "futures-core",
- "libc",
- "minicbor",
- "p256",
- "rand",
- "rustix",
- "rustls",
- "sha2 0.11.3",
- "tokio",
- "tokio-rustls",
- "wire-mesh-domains 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=34638963a80ab087517350ed05a572f5bb383277)",
- "wire-mesh-kernel 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=34638963a80ab087517350ed05a572f5bb383277)",
- "zeroize",
-]
-
-[[package]]
-name = "wire-mesh-tokio"
-version = "0.1.0"
 source = "git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57#3e3966233e4891ebc65b0d236a2f3e7e904cff57"
 dependencies = [
  "async-trait",
@@ -2671,8 +2614,8 @@ dependencies = [
  "sha2 0.11.3",
  "tokio",
  "tokio-rustls",
- "wire-mesh-domains 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57)",
- "wire-mesh-kernel 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57)",
+ "wire-mesh-domains",
+ "wire-mesh-kernel",
  "zeroize",
 ]
 
