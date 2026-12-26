@@ -704,8 +704,9 @@ mod tests {
             bridge.await.unwrap();
             // Only the session of the operator is left.
             assert!(owner.ingress.drain(&id, LIMIT, HOLD).await);
+            // A connection that is refused ends after a few tries, and one that is given lasts as long as its client.
             let (_refused, bridge) = connect(80);
-            bridge.await.unwrap();
+            tokio::time::timeout(HOLD / 2, bridge).await.expect("a drained microVM gets no connection").unwrap();
             assert_eq!(connections(), 0);
             owner.ingress.open(&id);
             drop(ssh);
