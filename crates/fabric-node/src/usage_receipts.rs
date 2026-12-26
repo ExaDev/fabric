@@ -609,7 +609,7 @@ impl FabricDaemon {
             self.disarm_active_shadow_session(&name, "throttled").await;
         }
         if live_ch {
-            let client = self.ch_driver.api_client(vm_id).await?;
+            let client = self.slots.cloud_hypervisor().api_client(vm_id).await?;
             return if run { client.vm_resume().await } else { client.vm_pause().await };
         }
         let set = move || match (worker, vz) {
