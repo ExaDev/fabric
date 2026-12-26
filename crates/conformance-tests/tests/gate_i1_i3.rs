@@ -1,6 +1,6 @@
 //! Milestone M2 Gate `I1` (Multi-Host Mesh, Shared CAS & Lease Failover) and core Gate `I3`:
 //! End-to-end verification stitching Tier A (`ControlQuorum`, `FabricScheduler`,
-//! `LocalCasStore`, `CasRebalanceLoop`, `WorkloadFailoverLoop`, `OtelRingStore`) and
+//! `LocalCasLeaseStore`, `CasRebalanceLoop`, `WorkloadFailoverLoop`, `OtelRingStore`) and
 //! Tier B (`SessionProxyController`) strictly over `CLOCK_BOOTTIME` (`BootTime`) and
 //! open `RuntimeId` contracts.
 
@@ -9,7 +9,7 @@ use std::net::Ipv6Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
-use fabric_checkpoint::LocalCasStore;
+use cascade_leasefs::LocalCasLeaseStore;
 use fabric_checkpoint::loops::{CasRebalanceLoop, StripeHealthRecord, WorkloadFailoverLoop};
 use fabric_control::{BootQuotePayload, ControlQuorum};
 use fabric_otel::OtelRingStore;
@@ -340,8 +340,8 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
         CoDelVerdict::Forward
     );
 
-    // 4. LocalCasStore + Loop 1 rebalance & C1 GC + Loop 2 host-death failover & fence rejection + OTel ring!
-    let cas = LocalCasStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
+    // 4. LocalCasLeaseStore + Loop 1 rebalance & C1 GC + Loop 2 host-death failover & fence rejection + OTel ring!
+    let cas = LocalCasLeaseStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
     let gen0 = cas.latest_fsync_epoch().await.unwrap();
     let fence1 = FencingToken::new(gen0, 1);
     let cas_now_boot = BootTime::now();

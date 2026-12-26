@@ -12,12 +12,9 @@ workspace = true
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
-async-trait.workspace = true
 blake3.workspace = true
-minicbor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
