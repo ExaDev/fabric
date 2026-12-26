@@ -8,6 +8,8 @@ pub mod agent;
 mod commands;
 #[cfg(unix)]
 pub mod devtrap;
+#[cfg(unix)]
+pub mod held_connection;
 #[cfg(target_os = "linux")]
 pub mod intercept;
 #[cfg(unix)]

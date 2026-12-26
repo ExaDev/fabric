@@ -522,6 +522,24 @@ fn run_here(prog: &str, args: &[String]) -> i32 {
     127
 }
 
+/// Ask the host to run `prog` on a GPU as `request` says, and return its answer. If this guest gets a GPU of its own, `prog` replaces this program instead.
+fn offload_to_gpu(
+    request: &GuestFleetReq,
+    unix_override: Option<&str>,
+    prog: &str,
+    prog_args: &[String],
+) -> io::Result<GuestFleetResp> {
+    let mut fleet = connect_fleet(unix_override)?;
+    write_frame(&mut fleet, request)?;
+    let answer = read_frame(&mut fleet)?;
+    if matches!(answer, GuestFleetResp::DeviceAttached) {
+        // The host takes the GPU back when the connection closes.
+        let _inherited = crate::held_connection::keep_open(fleet.as_fd())?;
+        std::process::exit(run_here(prog, prog_args));
+    }
+    Ok(answer)
+}
+
 fn run_depth1_offload(args: &[String]) -> i32 {
     let mut peer = None;
     let mut arch = None;
@@ -583,11 +601,13 @@ fn run_depth1_offload(args: &[String]) -> i32 {
         arch: arch.clone(),
         argv: cmd_argv.clone(),
         sync_workspace: true,
-        require_gpu: require_gpu.clone(),
+        require_gpu: None,
     };
-    // A native GPU command runs on the host itself, which has none of the users of this guest.
-    let answer = if require_gpu.is_some() {
-        send_fleet_rpc(&plain, unix_override.as_deref()).map(without_signals)
+    let answer = if let Some(backend) = require_gpu {
+        // A host that runs the command has none of the users of this guest, so the request does not name one.
+        let request =
+            GuestFleetReq::FleetExecGpu { peer, backend, argv: cmd_argv.clone(), sync_workspace: true };
+        offload_to_gpu(&request, unix_override.as_deref(), prog, prog_args).map(without_signals)
     } else {
         let process = match own_process_attributes() {
             Ok(process) => process,
