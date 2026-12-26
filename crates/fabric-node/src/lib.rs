@@ -25,6 +25,8 @@ pub mod net;
 mod offload;
 pub mod packaging;
 #[cfg(unix)]
+pub mod plugin_files;
+#[cfg(unix)]
 pub mod plugin_supervisor;
 pub mod roaming;
 pub mod service_units;

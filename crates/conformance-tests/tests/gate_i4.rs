@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +17,8 @@ use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use fabric_adopt::{ADOPTION_GRANT_AAD, AdoptionGrant, FabricAdoptBridge};
 use fabric_node::NodeBoundController;
-use fabric_node::plugin_supervisor::{PluginServer, RuntimePluginSupervisor};
+use fabric_node::plugin_files::{CasFile, CasFiles};
+use fabric_node::plugin_supervisor::{PluginRuntime, PluginServer, RuntimePluginSupervisor};
 use fabric_node::roaming::{
     FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager,
 };
@@ -49,6 +51,7 @@ struct MockPytorchPluginRuntime {
     caps: RuntimeCapabilities,
     host_id: HostId,
     claims: Mutex<BTreeMap<[u8; 16], (u32, u64)>>,
+    weights: Mutex<Vec<u8>>,
 }
 
 impl MockPytorchPluginRuntime {
@@ -67,6 +70,7 @@ impl MockPytorchPluginRuntime {
             },
             host_id,
             claims: Mutex::new(BTreeMap::new()),
+            weights: Mutex::default(),
         }
     }
 }
@@ -126,6 +130,46 @@ impl ExecutionRuntime for MockPytorchPluginRuntime {
     }
 }
 
+/// Reads the weights through the descriptors that came with the claim.
+#[async_trait]
+impl PluginRuntime for MockPytorchPluginRuntime {
+    async fn claim_with_files(
+        &self,
+        spec: RuntimeClaimSpec,
+        files: Vec<CasFile>,
+    ) -> FabricResult<RuntimeHandle> {
+        let mut weights = Vec::new();
+        for mut file in files {
+            let mut chunk = Vec::new();
+            file.file.read_to_end(&mut chunk).unwrap();
+            if *blake3::hash(&chunk).as_bytes() != file.digest.0 {
+                return Err(FabricError::Denied("another chunk than named".into()));
+            }
+            weights.extend(chunk);
+        }
+        *self.weights.lock().unwrap() = weights;
+        self.claim(spec).await
+    }
+}
+
+/// The chunks of every artifact, as files of a content store.
+struct Chunks(Vec<std::path::PathBuf>);
+
+#[async_trait]
+impl CasFiles for Chunks {
+    async fn open(&self, _: &ArtifactRoot) -> FabricResult<Vec<CasFile>> {
+        Ok(self
+            .0
+            .iter()
+            .map(|path| CasFile {
+                digest: Digest32(*blake3::hash(&fs::read(path).unwrap()).as_bytes()),
+                size_bytes: fs::metadata(path).unwrap().len(),
+                file: fs::File::open(path).unwrap(),
+            })
+            .collect())
+    }
+}
+
 #[tokio::test]
 async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
     let dir = tempfile::tempdir().unwrap();
@@ -133,9 +177,14 @@ async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
     let sock_path = dir.path().join("ext.acme.pytorch-distributed.sock");
 
     let plugin = Arc::new(MockPytorchPluginRuntime::new(host_id));
-    let _server = PluginServer::bind(&sock_path, plugin).unwrap();
+    let _server = PluginServer::bind(&sock_path, Arc::clone(&plugin) as _).unwrap();
 
-    let supervisor = RuntimePluginSupervisor::new(dir.path());
+    let chunks = ["first half, ", "second half"].map(|chunk| {
+        let path = dir.path().join(format!("{}.chunk", chunk.len()));
+        fs::write(&path, chunk).unwrap();
+        path
+    });
+    let supervisor = RuntimePluginSupervisor::new(dir.path(), Arc::new(Chunks(chunks.into())));
     let discovered = supervisor.discover_plugins().await.unwrap();
     let target_id = RuntimeId::new("ext.acme/pytorch-distributed").unwrap();
     assert_eq!(discovered, vec![target_id.clone()]);
@@ -169,6 +218,7 @@ async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
 
     let handle = client.claim(spec).await.unwrap();
     assert_eq!(handle.runtime_id, target_id);
+    assert_eq!(*plugin.weights.lock().unwrap(), b"first half, second half");
     client
         .resize(&handle, 8, 8 * 1024 * 1024 * 1024)
         .await

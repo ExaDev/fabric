@@ -1,5 +1,7 @@
 //! Live Linux `AF_UNIX` length-prefixed `minicbor` RPC supervisor for out-of-tree
 //! `ext.<org>/*` [`ExecutionRuntime`] plugins under `/run/fabric/runtimes/*.sock`.
+//!
+//! The files of a `cas-direct` claim follow its frame in further messages, see `plugin_files`.
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
@@ -18,6 +20,7 @@ use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
 };
 use minicbor::{Decode, Encode};
+use crate::plugin_files::{CasFile, CasFiles, receive_files, send_files};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -48,6 +51,16 @@ struct WireClaimSpec {
     memory_bytes: u64,
     #[cbor(n(10), with = "fabric_schema::extension_bag")]
     extra: BTreeMap<String, Vec<u8>>,
+}
+
+/// One of the files whose descriptors follow a claim, in the same order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub(crate) struct WireCasFile {
+    #[n(1)]
+    pub(crate) digest: Digest32,
+    #[n(2)]
+    pub(crate) size_bytes: u64,
 }
 
 impl From<RuntimeClaimSpec> for WireClaimSpec {
@@ -192,7 +205,13 @@ enum PluginRpcRequest {
     #[n(0)]
     GetCapabilities,
     #[n(1)]
-    Claim(#[n(0)] Box<WireClaimSpec>),
+    Claim {
+        #[n(0)]
+        spec: Box<WireClaimSpec>,
+        /// Empty unless the artifact is presented as `cas-direct`.
+        #[n(1)]
+        files: Vec<WireCasFile>,
+    },
     #[n(2)]
     Resize {
         #[n(0)]
@@ -263,7 +282,18 @@ async fn read_frame<T: for<'b> Decode<'b, ()>>(stream: &mut UnixStream) -> Fabri
         .map_err(|e| FabricError::InvalidState(format!("plugin CBOR decode: {e}")))
 }
 
-/// Server wrapping any out-of-tree [`ExecutionRuntime`] over a real `AF_UNIX` `.sock` endpoint.
+/// An [`ExecutionRuntime`] that reads artifacts from the files of the host, and so without a mount.
+#[async_trait]
+pub trait PluginRuntime: ExecutionRuntime {
+    /// Claims `spec`, whose artifact is presented as `cas-direct` and consists of `files`. Each file is open for reading only, and has the size it names. The plugin compares the content with the digest before it trusts it.
+    async fn claim_with_files(
+        &self,
+        spec: RuntimeClaimSpec,
+        files: Vec<CasFile>,
+    ) -> FabricResult<RuntimeHandle>;
+}
+
+/// Server wrapping any out-of-tree [`PluginRuntime`] over a real `AF_UNIX` `.sock` endpoint.
 #[derive(Debug)]
 pub struct PluginServer {
     socket_path: PathBuf,
@@ -273,7 +303,7 @@ pub struct PluginServer {
 impl PluginServer {
     pub fn bind(
         socket_path: impl AsRef<Path>,
-        runtime: Arc<dyn ExecutionRuntime>,
+        runtime: Arc<dyn PluginRuntime>,
     ) -> FabricResult<Self> {
         let path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -301,7 +331,7 @@ impl PluginServer {
                     let Ok(req) = read_frame::<PluginRpcRequest>(&mut stream).await else {
                         return;
                     };
-                    let resp = dispatch_plugin_request(rt.as_ref(), req).await;
+                    let resp = dispatch_plugin_request(rt.as_ref(), req, &stream).await;
                     let _ = write_frame(&mut stream, &resp).await;
                 });
             }
@@ -326,14 +356,15 @@ impl Drop for PluginServer {
 }
 
 async fn dispatch_plugin_request(
-    rt: &dyn ExecutionRuntime,
+    rt: &dyn PluginRuntime,
     req: PluginRpcRequest,
+    stream: &UnixStream,
 ) -> PluginRpcResponse {
     match req {
         PluginRpcRequest::GetCapabilities => {
             PluginRpcResponse::Capabilities(rt.capabilities().clone())
         }
-        PluginRpcRequest::Claim(spec) => match rt.claim((*spec).into()).await {
+        PluginRpcRequest::Claim { spec, files } => match claim(rt, *spec, &files, stream).await {
             Ok(handle) => PluginRpcResponse::Claimed(WireRuntimeHandle::from(&handle)),
             Err(e) => PluginRpcResponse::Error(WirePluginError::from_fabric(e)),
         },
@@ -365,20 +396,45 @@ async fn dispatch_plugin_request(
     }
 }
 
-/// Host client implementing [`ExecutionRuntime`] over a remote plugin `.sock`.
-#[derive(Debug, Clone)]
+async fn claim(
+    rt: &dyn PluginRuntime,
+    spec: WireClaimSpec,
+    files: &[WireCasFile],
+    stream: &UnixStream,
+) -> FabricResult<RuntimeHandle> {
+    let spec = RuntimeClaimSpec::from(spec);
+    if spec.presenter_kind == StatePresenterKind::CasDirect {
+        let files = receive_files(stream, files).await?;
+        rt.claim_with_files(spec, files).await
+    } else if files.is_empty() {
+        rt.claim(spec).await
+    } else {
+        Err(FabricError::InvalidState(
+            "only a cas-direct claim has files".into(),
+        ))
+    }
+}
+
+/// Host client implementing [`ExecutionRuntime`] over a remote plugin `.sock`. It passes the files of a `cas-direct` artifact with the claim.
+#[derive(Clone)]
 pub struct UnixPluginRuntimeClient {
     socket_path: PathBuf,
+    files: Arc<dyn CasFiles>,
     capabilities: RuntimeCapabilities,
 }
 
 impl UnixPluginRuntimeClient {
-    pub async fn connect(socket_path: impl AsRef<Path>) -> FabricResult<Self> {
+    /// Asks the plugin at `socket_path` for its capabilities. `files` opens the artifacts of later claims.
+    pub async fn connect(
+        socket_path: impl AsRef<Path>,
+        files: Arc<dyn CasFiles>,
+    ) -> FabricResult<Self> {
         let path = socket_path.as_ref().to_path_buf();
-        let resp = Self::rpc_call(&path, PluginRpcRequest::GetCapabilities).await?;
+        let resp = Self::rpc_call(&path, PluginRpcRequest::GetCapabilities, &[]).await?;
         match resp {
             PluginRpcResponse::Capabilities(capabilities) => Ok(Self {
                 socket_path: path,
+                files,
                 capabilities,
             }),
             PluginRpcResponse::Error(err) => Err(err.into_fabric()),
@@ -388,11 +444,16 @@ impl UnixPluginRuntimeClient {
         }
     }
 
-    async fn rpc_call(path: &Path, req: PluginRpcRequest) -> FabricResult<PluginRpcResponse> {
+    async fn rpc_call(
+        path: &Path,
+        req: PluginRpcRequest,
+        files: &[CasFile],
+    ) -> FabricResult<PluginRpcResponse> {
         let mut stream = UnixStream::connect(path).await.map_err(|e| {
             FabricError::Transport(format!("connect AF_UNIX '{}': {e}", path.display()))
         })?;
         write_frame(&mut stream, &req).await?;
+        send_files(&stream, files).await?;
         read_frame::<PluginRpcResponse>(&mut stream).await
     }
 }
@@ -404,11 +465,16 @@ impl ExecutionRuntime for UnixPluginRuntimeClient {
     }
 
     async fn claim(&self, spec: RuntimeClaimSpec) -> FabricResult<RuntimeHandle> {
-        match Self::rpc_call(
-            &self.socket_path,
-            PluginRpcRequest::Claim(Box::new(spec.into())),
-        )
-        .await? {
+        let files = if spec.presenter_kind == StatePresenterKind::CasDirect {
+            self.files.open(&spec.artifact_root).await?
+        } else {
+            Vec::new()
+        };
+        let request = PluginRpcRequest::Claim {
+            spec: Box::new(spec.into()),
+            files: files.iter().map(CasFile::wire).collect(),
+        };
+        match Self::rpc_call(&self.socket_path, request, &files).await? {
             PluginRpcResponse::Claimed(h) => Ok(h.into()),
             PluginRpcResponse::Error(e) => Err(e.into_fabric()),
             _ => Err(FabricError::InvalidState("unexpected plugin Claim reply".into())),
@@ -428,6 +494,7 @@ impl ExecutionRuntime for UnixPluginRuntimeClient {
                 vcpus,
                 memory_bytes,
             },
+            &[],
         )
         .await?
         {
@@ -441,6 +508,7 @@ impl ExecutionRuntime for UnixPluginRuntimeClient {
         match Self::rpc_call(
             &self.socket_path,
             PluginRpcRequest::Checkpoint(WireRuntimeHandle::from(handle)),
+            &[],
         )
         .await?
         {
@@ -456,6 +524,7 @@ impl ExecutionRuntime for UnixPluginRuntimeClient {
         match Self::rpc_call(
             &self.socket_path,
             PluginRpcRequest::Quiesce(WireRuntimeHandle::from(handle)),
+            &[],
         )
         .await?
         {
@@ -469,15 +538,17 @@ impl ExecutionRuntime for UnixPluginRuntimeClient {
 }
 
 /// Discovers and supervises out-of-tree `.sock` runtime plugins under `/run/fabric/runtimes`.
-#[derive(Debug)]
 pub struct RuntimePluginSupervisor {
     plugin_dir: PathBuf,
+    files: Arc<dyn CasFiles>,
     plugins: Mutex<BTreeMap<RuntimeId, Arc<UnixPluginRuntimeClient>>>,
 }
 
 impl RuntimePluginSupervisor {
-    pub fn new(plugin_dir: impl AsRef<Path>) -> Self {
+    /// Every plugin found in `plugin_dir` gets the artifacts of its `cas-direct` claims from `files`.
+    pub fn new(plugin_dir: impl AsRef<Path>, files: Arc<dyn CasFiles>) -> Self {
         Self {
+            files,
             plugin_dir: plugin_dir.as_ref().to_path_buf(),
             plugins: Mutex::new(BTreeMap::new()),
         }
@@ -494,7 +565,7 @@ impl RuntimePluginSupervisor {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("sock") {
-                let client = UnixPluginRuntimeClient::connect(&path).await?;
+                let client = UnixPluginRuntimeClient::connect(&path, Arc::clone(&self.files)).await?;
                 let id = client.capabilities().runtime_id.clone();
                 let mut map = self.plugins.lock().await;
                 map.insert(id.clone(), Arc::new(client));
