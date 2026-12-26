@@ -60,6 +60,7 @@ use fabric_schema::guest_rpc::{
     GuestFleetResp, GuestLoopbackRoute, GuestPeerSummary, HOST_FLEET_VSOCK_PORT,
 };
 use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple};
+use fabric_schema::route::LoopbackScope;
 use fabric_schema::runtime::{AttestationProfile, RuntimeId};
 use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
@@ -593,6 +594,20 @@ pub enum DaemonControlReq {
         #[n(0)]
         units: i64,
     },
+    /// Offer a TCP port of a microVM of this host on the loopback of the host, or of every host. It ends with the microVM. Answered with `VmPortPublished`.
+    #[n(40)]
+    VmPublishPort {
+        #[n(0)]
+        vm_id_hex: String,
+        /// Port on the loopback, or 0 for a free one.
+        #[n(1)]
+        host_port: u16,
+        #[n(2)]
+        guest_port: u16,
+        /// `Isolated` for the loopback of this host only, and `MeshShared` for that of every host and guest of the fabric.
+        #[n(3)]
+        scope: LoopbackScope,
+    },
     /// Give microVMs a server to reach through the egress gateway of their host, or the public a microVM to reach through ingress hosts. Replaces the route of the same key. Answered with `ProxyRouteChanged`.
     #[n(41)]
     ProxyRoutePut {
@@ -992,6 +1007,14 @@ pub enum DaemonControlResp {
     },
     #[n(30)]
     ProxyRoutes(#[n(0)] Vec<Route>),
+    #[n(32)]
+    VmPortPublished {
+        #[n(0)]
+        host_port: u16,
+        /// Names of peers that were not reached, which offer the port once they are.
+        #[n(1)]
+        unreached: Vec<String>,
+    },
 }
 
 #[repr(u8)]
@@ -1157,6 +1180,9 @@ pub(crate) enum PeerFrameOp {
     /// Ask a holder for its share of the secret of a route. Answered in kind.
     #[n(72)]
     VaultShare = 72,
+    /// Exchange the listeners on the loopback that the hosts share. Answered in kind.
+    #[n(73)]
+    ListenerSync = 73,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1912,7 +1938,8 @@ pub struct FabricDaemon {
     #[cfg(unix)]
     pub(crate) egress_roots: Arc<std::sync::OnceLock<rustls::RootCertStore>>,
     #[cfg(unix)]
-    pub(crate) ingress: Arc<AsyncMutex<BTreeMap<SocketAddr, crate::ingress::OpenAddress>>>,
+    pub(crate) ingress: Arc<AsyncMutex<crate::ingress::Ingress>>,
+    pub(crate) published: Arc<crate::published::PublishedPorts>,
 }
 
 /// The answer to a request whose result `answer` gives a form.
@@ -2113,6 +2140,7 @@ impl FabricDaemon {
             egress_roots: Arc::default(),
             #[cfg(unix)]
             ingress: Arc::default(),
+            published: Arc::new(crate::published::PublishedPorts::new(Arc::new(crate::published::NoReservations))),
         };
 
         let tcp_daemon = daemon.clone();
@@ -2235,7 +2263,12 @@ impl FabricDaemon {
         #[cfg(unix)]
         {
             let ingress_daemon = daemon.clone();
-            tokio::spawn(async move { ingress_daemon.restore_ingress().await });
+            tokio::spawn(async move {
+                // Tried again with every round of the gossip, because an address can be missing until the network of the host is up.
+                if let Err(e) = ingress_daemon.sync_ingress().await {
+                    eprintln!("fabricd: ingress: {e}");
+                }
+            });
         }
 
         // Background ClusterVmLease gossip, standby_shadow P3 warm sync, and T_max failover watchdog.
@@ -2466,6 +2499,10 @@ impl FabricDaemon {
     }
 
     pub async fn reconcile_peers_once(&self) {
+        #[cfg(unix)]
+        if let Err(e) = self.sync_ingress().await {
+            eprintln!("fabricd: ingress: {e}");
+        }
         let local_ip_is_loopback = self.listen_addr.ip().is_loopback();
         let known_addrs: Vec<String> = self
             .peers
@@ -2516,6 +2553,9 @@ impl FabricDaemon {
                     let _ = self.join_peer(&candidate.listen_addr).await;
                 }
             }
+        }
+        if let Err(e) = self.exchange_listeners().await {
+            eprintln!("fabricd: listeners: {e}");
         }
     }
 
@@ -2689,7 +2729,7 @@ impl FabricDaemon {
                 .await
                 .retain(|_, route| route.owner_node != name);
         }
-        Ok(())
+        self.unpublish_ports_from(host_id).await
     }
 
     pub(crate) async fn authorize_inbound_peer_frame(
@@ -3249,6 +3289,9 @@ impl FabricDaemon {
             }
             PeerFrameOp::VaultShare => {
                 Ok((PeerFrameOp::VaultShare, self.give_share(env.sender_host_id, &env.payload)?))
+            }
+            PeerFrameOp::ListenerSync => {
+                Ok((PeerFrameOp::ListenerSync, self.sync_listeners(env.sender_host_id, &env.payload).await?))
             }
             op @ (PeerFrameOp::ExecRun
             | PeerFrameOp::ExecRunProcess
@@ -4074,6 +4117,13 @@ impl FabricDaemon {
                         message: e.to_string(),
                     },
                 }
+            }
+            DaemonControlReq::VmPublishPort { vm_id_hex, host_port, guest_port, scope } => {
+                let outcome = self.publish_port(&vm_id_hex, host_port, guest_port, scope).await;
+                answer_with(outcome, |(host_port, unreached)| DaemonControlResp::VmPortPublished {
+                    host_port,
+                    unreached,
+                })
             }
             DaemonControlReq::ProxyRoutePut { route, secret } => {
                 let outcome = self.put_route(route, secret).await;
@@ -6939,6 +6989,9 @@ impl FabricDaemon {
             GuestFleetReq::LoopbackSync { local_ports } => {
                 let caller_vm = vm_id_hex.unwrap_or("unknown");
                 let local_name = self.identity.node_name.clone();
+                let isolated = self.isolated_guest_ports(caller_vm).await?;
+                let local_ports: Vec<u16> =
+                    local_ports.into_iter().filter(|port| !isolated.contains(port)).collect();
                 let changed = {
                     let mut routes = self.loopback_routes.lock().await;
                     let before: Vec<u16> = routes
@@ -6982,14 +7035,17 @@ impl FabricDaemon {
                     self.broadcast_loopback_routes(caller_vm, &owned_ports)
                         .await;
                 }
-                let remote_routes: Vec<GuestLoopbackRoute> = self
-                    .loopback_routes
-                    .lock()
-                    .await
-                    .values()
-                    .filter(|r| !(r.owner_node == local_name && r.vm_id_hex == caller_vm))
-                    .cloned()
-                    .collect();
+                let mut remote_routes = self.published_for_guest(caller_vm).await?;
+                let published: BTreeSet<u16> = remote_routes.iter().map(|route| route.port).collect();
+                remote_routes.extend(
+                    self.loopback_routes
+                        .lock()
+                        .await
+                        .values()
+                        .filter(|r| !(r.owner_node == local_name && r.vm_id_hex == caller_vm))
+                        .filter(|r| !published.contains(&r.port))
+                        .cloned(),
+                );
                 if let Ok(b) = send_resp(GuestFleetResp::LoopbackRoutes(remote_routes)) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
@@ -7045,6 +7101,15 @@ impl FabricDaemon {
                 }
             }
             GuestFleetReq::FleetTcpConnect { peer, vm_id, addr } => {
+                if let Some(vm) = &vm_id {
+                    if let Some(port) = self.published_guest_port(vm, &addr).await? {
+                        let ready = send_resp(GuestFleetResp::StreamReady)
+                            .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
+                        write_framed_bytes(&mut stream, &ready).await?;
+                        self.bridge_resumable_client(stream, vm, port, crate::resumable::new_stream_id()).await;
+                        return Ok(());
+                    }
+                }
                 let is_local = peer == "local" || peer == "self" || self.is_this_node(&peer).await;
                 if is_local {
                     if let Some(vid) = vm_id {
@@ -7865,6 +7930,13 @@ impl FabricDaemon {
             drop(routes);
             if dropped {
                 self.broadcast_loopback_routes(vm_id_hex, &[]).await;
+            }
+        }
+        // A microVM that moved to another host is still reached by its name.
+        if graceful_guest_and_sync {
+            let name = vm.info.vm_name.as_deref().unwrap_or(vm_id_hex);
+            if let Err(e) = self.unpublish_ports_of(name).await {
+                eprintln!("fabricd: ports of microVM {name}: {e}");
             }
         }
         if let Some(notify) = vm.fleet_shutdown {
@@ -9265,6 +9337,16 @@ pub(crate) mod tests {
             owner: Some(PrincipalId("org".into())),
         };
         assert_eq!(wire_field(&enroll, 1), (30, b"\x63org".to_vec()));
+
+        let publish = DaemonControlReq::VmPublishPort {
+            vm_id_hex: "vm".into(),
+            host_port: 1,
+            guest_port: 2,
+            scope: LoopbackScope::MeshShared,
+        };
+        for (position, bytes) in [&b"\x62vm"[..], &[1], &[2], &[1]].into_iter().enumerate() {
+            assert_eq!(wire_field(&publish, position), (40, bytes.to_vec()));
+        }
 
         let put = DaemonControlReq::ProxyRoutePut {
             route: Route::Egress(fabric_proxy::egress::EgressRoute {

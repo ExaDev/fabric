@@ -464,8 +464,17 @@ impl FabricDaemon {
     async fn apply_route_change(&self, change: &VaultChange) -> FabricResult<()> {
         self.routes.apply(change, self.identity.host_id)?;
         #[cfg(unix)]
-        return self.sync_ingress().await;
-        #[cfg(not(unix))]
+        {
+            let failed = self.sync_ingress().await?;
+            if let VaultChange::Store(stored) = change {
+                if let Route::Ingress(route) = &stored.record.route {
+                    let address = route.listeners.get(&self.identity.host_id);
+                    if let Some((address, why)) = address.and_then(|address| failed.get_key_value(address)) {
+                        return Err(FabricError::Transport(format!("listen on {address}: {why}")));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

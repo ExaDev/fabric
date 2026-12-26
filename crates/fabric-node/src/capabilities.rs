@@ -34,12 +34,14 @@ pub const OFFLOAD_INPUT: &str = "offload_input";
 pub const POOL_PROCESS_STATE: &str = "pool_process_state";
 /// `ProxyRoutePut`, `ProxyRouteRemove` and `ProxyRoutes`.
 pub const PROXY_ROUTES: &str = "proxy_routes";
+/// `VmPublishPort`.
+pub const VM_PUBLISH: &str = "vm_publish";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
 
 /// Each name with the control requests and peer requests it stands for. Everything added to those since the list exists is in here.
-const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 11] = [
+const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 12] = [
     (
         PROCESS_STATE,
         &[(18, Some(6)), (19, Some(6)), (19, Some(8))],
@@ -83,6 +85,7 @@ const CAPABILITIES: [(&str, &[ControlAddition], &[PeerFrameOp]); 11] = [
         &[(41, None), (42, None), (43, None)],
         &[PeerFrameOp::VaultKey, PeerFrameOp::VaultStore, PeerFrameOp::VaultShare],
     ),
+    (VM_PUBLISH, &[(40, None)], &[PeerFrameOp::ListenerSync]),
 ];
 
 /// Every name, as a daemon reports them.

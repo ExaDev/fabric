@@ -1153,6 +1153,7 @@ dependencies = [
  "linkd-fabric 0.1.0 (git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7)",
  "minicbor",
  "opentelemetry",
+ "overwire",
  "rcgen",
  "rustix",
  "rustls",

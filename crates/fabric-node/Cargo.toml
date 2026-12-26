@@ -27,6 +27,7 @@ blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 minicbor.workspace = true
+overwire.workspace = true
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 serde.workspace = true
