@@ -51,7 +51,6 @@ struct QuorumState {
     voter_boot_clocks: BTreeMap<HostId, BootTime>,
     trusted_keys: BTreeMap<HostId, VerifyingKey>,
     revoked_token_ids: BTreeSet<[u8; 16]>,
-    nonce_counter: u64,
     active_nonces: BTreeMap<HostId, [u8; 32]>,
     verified_quotes: BTreeMap<HostId, [u8; 32]>,
     admitted_stacks: BTreeMap<(String, u64), Vec<String>>,
@@ -92,7 +91,6 @@ impl ControlQuorum {
                 voter_boot_clocks,
                 trusted_keys,
                 revoked_token_ids: BTreeSet::new(),
-                nonce_counter: 1,
                 active_nonces: BTreeMap::new(),
                 verified_quotes: BTreeMap::new(),
                 admitted_stacks: BTreeMap::new(),
@@ -203,6 +201,16 @@ impl ControlQuorum {
             .ok()
             .and_then(|g| g.stack_rollout.query(stack_id).cloned())
     }
+}
+
+/// A challenge that nobody can foresee and that no other challenge repeats, so an answer to it was signed after it was issued.
+///
+/// It comes from the operating system. A value derived from state that a restart resets would repeat, and an answer recorded earlier would then pass as a new one.
+fn fresh_challenge() -> FabricResult<[u8; 32]> {
+    let mut challenge = [0; 32];
+    getrandom::fill(&mut challenge)
+        .map_err(|e| FabricError::InvalidState(format!("no randomness for a challenge: {e}")))?;
+    Ok(challenge)
 }
 
 #[async_trait]
@@ -349,13 +357,7 @@ impl AttestationVerifier for ControlQuorum {
             .lock()
             .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
         Self::check_quorum_online(&g)?;
-        let ctr = g.nonce_counter;
-        g.nonce_counter = g.nonce_counter.saturating_add(1);
-        let mut h = blake3::Hasher::new();
-        h.update(b"fabric/attest_nonce/v1");
-        h.update(&host_id.0);
-        h.update(&ctr.to_le_bytes());
-        let nonce = *h.finalize().as_bytes();
+        let nonce = fresh_challenge()?;
         g.active_nonces.insert(host_id, nonce);
         Ok(nonce)
     }
@@ -580,6 +582,16 @@ mod tests {
             payload,
             signature: sig,
         }
+    }
+
+    /// A control plane that restarts begins from the same state, and a quote recorded before the restart must not answer a nonce issued after it.
+    #[tokio::test]
+    async fn an_attestation_nonce_does_not_repeat_after_a_restart() {
+        let (host, sk) = make_key(1);
+        let started = || ControlQuorum::new(host, vec![host], BTreeMap::from([(host, sk.verifying_key())]));
+        let before = started().issue_attestation_nonce(host).await.unwrap();
+        let after = started().issue_attestation_nonce(host).await.unwrap();
+        assert_ne!(before, after);
     }
 
     #[tokio::test]

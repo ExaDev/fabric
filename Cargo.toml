@@ -40,6 +40,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 async-trait = "0.1"
 zeroize = { version = "1", features = ["derive", "alloc"] }
+getrandom = "0.4"
 syn = { version = "2", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
