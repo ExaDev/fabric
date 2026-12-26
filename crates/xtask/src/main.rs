@@ -14,6 +14,7 @@ mod pure_rust;
 mod release;
 mod test_clock;
 mod tier_isolation;
+mod wire_indices;
 #[cfg(test)]
 mod testutil;
 
@@ -58,7 +59,7 @@ enum Command {
     EmitVectors,
     /// Fail if any file in the repository is not admitted by the pure-Rust allowlist.
     CheckPureRust,
-    /// Fail if `docs/` violates the documentation contract (pin, agnosticism, privacy, structure).
+    /// Fail if `docs/` violates the documentation contract (pin, agnosticism, privacy, structure), or `docs/wire-indices.md` differs from the wire types.
     CheckDocs {
         /// Fail instead of reporting a skip when no fleet-identifier list is supplied; also
         /// enabled by `CI_REQUIRE_FLEET_LIST=1`.
@@ -591,18 +592,17 @@ fn main() -> ExitCode {
             } else {
                 println!("{line}");
             }
-            match docs_check::run_from_workspace(&root, list) {
-                Ok(()) => {
-                    println!("check-docs PASSED");
-                    ExitCode::SUCCESS
+            let mut violations = docs_check::run_from_workspace(&root, list).err().unwrap_or_default();
+            violations.extend(wire_indices::run(&root));
+            if violations.is_empty() {
+                println!("check-docs PASSED");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("check-docs FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
                 }
-                Err(violations) => {
-                    eprintln!("check-docs FAILED:");
-                    for v in violations {
-                        eprintln!("  {v}");
-                    }
-                    ExitCode::FAILURE
-                }
+                ExitCode::FAILURE
             }
         }
         Command::CheckTierIsolation => match tier_isolation::run(&root) {
