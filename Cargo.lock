@@ -334,7 +334,7 @@ dependencies = [
 [[package]]
 name = "cascade-leasefs"
 version = "0.1.199"
-source = "git+https://github.com/ExaDev/cascade.git?rev=8510c21519e5ed14c05a1458241adb9fb47deb5b#8510c21519e5ed14c05a1458241adb9fb47deb5b"
+source = "git+https://github.com/ExaDev/cascade.git?rev=784817886ee4a9338b8dae10ca9184f06c172fe1#784817886ee4a9338b8dae10ca9184f06c172fe1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -346,7 +346,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "wire-mesh-tokio 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=f647e85c9c28b1be95029d78a56df7986c5778fd)",
+ "wire-mesh-tokio 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57)",
 ]
 
 [[package]]
@@ -2576,7 +2576,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-domains"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=f647e85c9c28b1be95029d78a56df7986c5778fd#f647e85c9c28b1be95029d78a56df7986c5778fd"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57#3e3966233e4891ebc65b0d236a2f3e7e904cff57"
 dependencies = [
  "thiserror",
 ]
@@ -2608,7 +2608,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-kernel"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=f647e85c9c28b1be95029d78a56df7986c5778fd#f647e85c9c28b1be95029d78a56df7986c5778fd"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57#3e3966233e4891ebc65b0d236a2f3e7e904cff57"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2657,7 +2657,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-tokio"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=f647e85c9c28b1be95029d78a56df7986c5778fd#f647e85c9c28b1be95029d78a56df7986c5778fd"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57#3e3966233e4891ebc65b0d236a2f3e7e904cff57"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2674,8 +2674,8 @@ dependencies = [
  "sha2 0.11.3",
  "tokio",
  "tokio-rustls",
- "wire-mesh-domains 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=f647e85c9c28b1be95029d78a56df7986c5778fd)",
- "wire-mesh-kernel 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=f647e85c9c28b1be95029d78a56df7986c5778fd)",
+ "wire-mesh-domains 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57)",
+ "wire-mesh-kernel 0.1.0 (git+https://github.com/ExaDev/wire-mesh.git?rev=3e3966233e4891ebc65b0d236a2f3e7e904cff57)",
  "zeroize",
 ]
 
