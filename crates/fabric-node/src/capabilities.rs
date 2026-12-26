@@ -34,6 +34,8 @@ pub const OFFLOAD_PROCESS_STATE: &str = "offload_process_state";
 pub const OFFLOAD_INPUT: &str = "offload_input";
 /// `process` and `vm_id_hex` on `PoolExec`.
 pub const POOL_PROCESS_STATE: &str = "pool_process_state";
+/// `VmPublishPort`.
+pub const VM_PUBLISH: &str = "vm_publish";
 /// `ProxyRoutePut`, `ProxyRouteRemove` and `ProxyRoutes`.
 pub const PROXY_ROUTES: &str = "proxy_routes";
 /// `StackMember`.
@@ -91,6 +93,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     ),
     (OFFLOAD_INPUT, &[], &[PeerFrameOp::ExecRunProcessInput]),
     (POOL_PROCESS_STATE, &[(34, Some(3)), (34, Some(4))], &[]),
+    (VM_PUBLISH, &[(40, None)], &[PeerFrameOp::ListenerSync]),
     (
         PROXY_ROUTES,
         &[(41, None), (42, None), (43, None)],
