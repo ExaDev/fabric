@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Milestone M15 conformance gate:
-//! - `sockbridge` multi-daemon `LoopbackSync` / `LoopbackRouteSync` gossip and strict `-EADDRINUSE`
+//! - `sockbridge` multi-daemon `LoopbackSync` / `ListenerSync` gossip and strict `-EADDRINUSE`
 //! - `remexec` `FleetExecBinary` cross-daemon execution with workspace round-trip, `binfmt_misc`
 //!   ELF magic/mask matching (`ET_EXEC` and `ET_DYN`), and depth-1 recursion guard
 //! - `devlease` `nvidia-smi` formatting and `fabric-cuda-shim` metadata path
@@ -126,7 +126,8 @@ async fn gate_m15_loopback_route_gossip_and_strict_eaddrinuse() {
         GuestFleetResp::LoopbackRoutes(routes) => {
             assert_eq!(routes.len(), 1);
             assert_eq!(routes[0].port, 18765);
-            assert_eq!(routes[0].owner_node, "node-a");
+            // The host of the guest that connects finds the microVM, wherever it runs.
+            assert_eq!(routes[0].owner_node, "node-b");
             assert_eq!(routes[0].vm_id_hex, "vm-a");
         }
         other => panic!("unexpected resp: {other:?}"),

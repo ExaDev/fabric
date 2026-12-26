@@ -1,6 +1,6 @@
-//! Ports of microVMs that hosts offer on their loopback.
+//! Ports of microVMs on the loopback of the hosts and of the other microVMs.
 //!
-//! Every published port is a listener in the route table of `overwire`, on the loopback that the hosts of the fabric share. With [`LoopbackScope::MeshShared`] each host listens on the port, and with [`LoopbackScope::Isolated`] only the one that published it. A connection goes to the microVM by its name, so it still arrives after a move to another host.
+//! Each port is a listener in a route table of `overwire`: one table is of the loopback that the guests of the fabric share, and one of that of its hosts. What a program in a guest listens on is a port for the other guests at once, and one for the hosts only when it is published. With [`LoopbackScope::MeshShared`] each host listens on the port, and with [`LoopbackScope::Isolated`] only the one that published it. A connection goes to the microVM by its name, so it still arrives after a move to another host.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
@@ -25,20 +25,22 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 
 /// The session of the loopback that all hosts of the fabric share.
-const SHARED_LOOPBACK: [u8; 16] = *b"fabric/loopback\0";
+const HOST_LOOPBACK: [u8; 16] = *b"fabric/loopback\0";
+/// The session of the loopback that all guests of the fabric share.
+const GUEST_LOOPBACK: [u8; 16] = *b"fabric/guest-lo\0";
 
-/// The payload of `ListenerSync` and of its answer: what the sender knows of [`SHARED_LOOPBACK`].
+/// The payload of `ListenerSync` and of its answer: what the sender knows of the session in `listeners`.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 struct ListenerSync {
     #[n(0)]
     listeners: ListenerUpdate,
-    /// Where the listeners among them that are published ports lead.
+    /// Where the listeners among them lead.
     #[n(1)]
     published: Vec<PublishedPort>,
 }
 
-/// Where a listener that is a published port leads.
+/// Where a listener leads.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub(crate) struct PublishedPort {
@@ -58,13 +60,17 @@ pub(crate) struct PublishedPort {
 
 type Key = (MemberId, u16);
 
-/// The published ports that this host knows of.
-pub(crate) struct PublishedPorts {
+/// 0, which is no port, and the ports on which every guest has a service of its own: SSH and DNS.
+const PORTS_OF_EVERY_GUEST: [u16; 3] = [0, 22, 53];
+
+/// The ports of one session that this host knows of.
+pub(crate) struct SharedPorts {
+    session: [u8; 16],
     table: HostRouteTable,
     leads: Mutex<BTreeMap<Key, PublishedPort>>,
-    /// Those that this process published. The records of an earlier one are withdrawn when a peer still has them.
+    /// Those that this process put there. The records of an earlier one are withdrawn when a peer still has them.
     own: Mutex<BTreeSet<Key>>,
-    /// Held while a port is published, so that two requests do not take the same one.
+    /// Held while a port is taken, so that two requests do not take the same one.
     publishing: AsyncMutex<()>,
 }
 
@@ -106,10 +112,20 @@ fn key_of(record: &ListenerRecord) -> Option<Key> {
     }
 }
 
-impl PublishedPorts {
-    /// `reservations` is the table of the control plane, which is not sent the listeners.
-    pub(crate) fn new(reservations: Arc<dyn RouteTableSync>) -> Self {
+impl SharedPorts {
+    /// Those that the hosts listen on. `reservations` is the table of the control plane, which is not sent the listeners.
+    pub(crate) fn of_hosts(reservations: Arc<dyn RouteTableSync>) -> Self {
+        Self::new(HOST_LOOPBACK, reservations)
+    }
+
+    /// Those that programs in the guests listen on. `reservations` is as in [`Self::of_hosts`].
+    pub(crate) fn of_guests(reservations: Arc<dyn RouteTableSync>) -> Self {
+        Self::new(GUEST_LOOPBACK, reservations)
+    }
+
+    fn new(session: [u8; 16], reservations: Arc<dyn RouteTableSync>) -> Self {
         Self {
+            session,
             table: HostRouteTable::new(reservations),
             leads: Mutex::default(),
             own: Mutex::default(),
@@ -121,7 +137,7 @@ impl PublishedPorts {
     async fn join(&self, records: Vec<ListenerRecord>) -> FabricResult<Vec<ListenerRecord>> {
         let update = ListenerUpdate {
             version: ListenerContractVersion::V1,
-            session_id: SHARED_LOOPBACK,
+            session_id: self.session,
             listeners: records,
         };
         Ok(self.table.replicate_listeners(update).await?.listeners)
@@ -131,7 +147,7 @@ impl PublishedPorts {
     async fn known(&self) -> FabricResult<ListenerSync> {
         let listeners = ListenerUpdate {
             version: ListenerContractVersion::V1,
-            session_id: SHARED_LOOPBACK,
+            session_id: self.session,
             listeners: self.join(Vec::new()).await?,
         };
         let published = lock(&self.leads).values().cloned().collect();
@@ -141,7 +157,7 @@ impl PublishedPorts {
     /// Take what the peer `from` knows. `connected` are the hosts that speak for themselves: another peer can end one of their listeners, but not start or change it.
     async fn take(&self, sync: ListenerSync, from: HostId, host: HostId, connected: &BTreeSet<HostId>) -> FabricResult<()> {
         let ListenerSync { listeners: ListenerUpdate { version: ListenerContractVersion::V1, session_id, listeners }, published } = sync;
-        if session_id != SHARED_LOOPBACK {
+        if session_id != self.session {
             return Err(FabricError::NotFound("no such session".into()));
         }
         let own = lock(&self.own).clone();
@@ -221,22 +237,33 @@ impl PublishedPorts {
 impl FabricDaemon {
     /// Answer `ListenerSync` of the peer `from` with all that this host then knows.
     pub(crate) async fn sync_listeners(&self, from: HostId, payload: &[u8]) -> FabricResult<Vec<u8>> {
-        self.take_listeners(from, payload).await?;
-        encode(&self.published.known().await?)
+        encode(&self.take_listeners(from, payload).await?.known().await?)
     }
 
-    async fn take_listeners(&self, from: HostId, payload: &[u8]) -> FabricResult<()> {
-        let from_peer = minicbor::decode(payload)
+    /// Take what the peer `from` knows of a session, and return the ports of that session.
+    async fn take_listeners(&self, from: HostId, payload: &[u8]) -> FabricResult<&SharedPorts> {
+        let from_peer: ListenerSync = minicbor::decode(payload)
             .map_err(|e| FabricError::InvalidState(format!("decode ListenerSync: {e}")))?;
+        let of_guests = from_peer.listeners.session_id == GUEST_LOOPBACK;
+        let ports = if of_guests { &self.guest_ports } else { &self.published };
         let connected = self.peers.lock().await.keys().copied().collect();
-        self.published.take(from_peer, from, self.identity.host_id, &connected).await?;
-        self.sync_ingress().await?;
+        ports.take(from_peer, from, self.identity.host_id, &connected).await?;
+        if !of_guests {
+            self.sync_ingress().await?;
+        }
+        Ok(ports)
+    }
+
+    /// Exchange the listeners of both sessions with every peer.
+    pub(crate) async fn exchange_listeners(&self) -> FabricResult<()> {
+        self.exchange(&self.guest_ports).await?;
+        self.exchange(&self.published).await?;
         Ok(())
     }
 
-    /// Exchange the listeners with every peer. Returns the names of those that were not reached or do not know the request, which offer the published ports as they were.
-    pub(crate) async fn exchange_listeners(&self) -> FabricResult<Vec<String>> {
-        let known = encode(&self.published.known().await?)?;
+    /// Exchange `ports` with every peer. Returns the names of those that were not reached or do not know the request, which offer the ports as they were.
+    async fn exchange(&self, ports: &SharedPorts) -> FabricResult<Vec<String>> {
+        let known = encode(&ports.known().await?)?;
         let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
         let mut unreached = Vec::new();
         for peer in peers {
@@ -273,14 +300,16 @@ impl FabricDaemon {
     pub(crate) async fn unpublish_ports_of(&self, vm: &str) -> FabricResult<()> {
         if self.published.withdraw(|_, lead| lead.is_some_and(|lead| lead.vm == vm)).await? {
             self.sync_ingress().await?;
-            self.exchange_listeners().await?;
+            self.exchange(&self.published).await?;
         }
         Ok(())
     }
 
-    /// End what a host published that is no longer one of the fabric.
+    /// End what a host published that is no longer one of the fabric, and what its guests listen on.
     pub(crate) async fn unpublish_ports_from(&self, host: HostId) -> FabricResult<()> {
-        self.published.withdraw(|record, _| record.host_id == host).await?;
+        for ports in [&self.guest_ports, &self.published] {
+            ports.withdraw(|record, _| record.host_id == host).await?;
+        }
         self.sync_ingress().await?;
         Ok(())
     }
@@ -346,7 +375,7 @@ impl FabricDaemon {
             if record.member_id != member_id || lead.guest_port != guest_port || record.loopback_scope != scope {
                 return Err(in_use(format!("published for port {} of microVM '{}'", lead.guest_port, lead.vm)));
             }
-            return Ok((host_port, self.exchange_listeners().await?));
+            return Ok((host_port, self.exchange(&self.published).await?));
         }
 
         let records = self.published.join(Vec::new()).await?;
@@ -373,14 +402,14 @@ impl FabricDaemon {
             return Err(in_use(why.clone()));
         }
 
-        let unreached = self.exchange_listeners().await?;
+        let unreached = self.exchange(&self.published).await?;
         // A host that published the port at the same time may have won it.
         let offered = self.published.offered_on(host).await?;
         if offered.iter().any(|(record, _)| key_of(record) == Some(key)) {
             return Ok((host_port, unreached));
         }
         self.published.withdraw(this_one).await?;
-        self.exchange_listeners().await?;
+        self.exchange(&self.published).await?;
         Err(in_use("published on another host at the same time".into()))
     }
 
@@ -396,15 +425,81 @@ impl FabricDaemon {
 
 #[cfg(unix)]
 impl FabricDaemon {
+    /// Make `listening` the ports of the microVM `vm_id` of this host that other guests reach. Those that another microVM has, that every guest has for itself or that were published for one host only are left out.
+    pub(crate) async fn share_guest_ports(&self, vm_id: &str, listening: &[u16]) -> FabricResult<()> {
+        let ports = &self.guest_ports;
+        let taking = ports.publishing.lock().await;
+        let host_id = self.identity.host_id;
+        let entity_id = derive_entity_id(&host_id.0, vm_id.as_bytes())?;
+        let member_id = MemberId(entity_id.0);
+
+        let mut wanted: BTreeSet<u16> = listening.iter().copied().collect();
+        let others = ports.offered_on(host_id).await?.into_iter().map(|(_, lead)| lead);
+        let taken = others.filter(|lead| lead.member_id != member_id).map(|lead| lead.host_port);
+        for port in taken.chain(PORTS_OF_EVERY_GUEST).chain(self.isolated_guest_ports(vm_id).await?) {
+            wanted.remove(&port);
+        }
+
+        let ended = |record: &ListenerRecord, _: Option<&PublishedPort>| {
+            key_of(record).is_some_and(|(member, port)| member == member_id && !wanted.contains(&port))
+        };
+        let mut changed = ports.withdraw(ended).await?;
+        let records = ports.join(Vec::new()).await?;
+        let known: BTreeMap<_, _> = records.iter().filter_map(|record| Some((key_of(record)?, record))).collect();
+        let vm = self.guest_name(vm_id).await;
+        for host_port in wanted {
+            let key = (member_id, host_port);
+            let seq = match known.get(&key) {
+                Some(held) if held.is_live() => continue,
+                Some(ended) => ended.seq + 1,
+                None => 1,
+            };
+            ports.take_lead(PublishedPort { member_id, host_port, seq, vm: vm.clone(), guest_port: host_port });
+            lock(&ports.own).insert(key);
+            let record = ListenerRecord {
+                entity_id,
+                endpoint: loopback(host_port),
+                member_id,
+                host_id,
+                seq,
+                so_reuseport: false,
+                loopback_scope: LoopbackScope::MeshShared,
+                listen_refcount: 1,
+            };
+            ports.join(vec![record]).await?;
+            changed = true;
+        }
+        // A peer that is slow to answer holds up only this guest.
+        drop(taking);
+        if changed {
+            self.exchange(ports).await?;
+        }
+        Ok(())
+    }
+
+    /// The name that every host finds the microVM `vm_id` of this one by. A guest can ask before the daemon lists its microVM, which is then known by its id.
+    async fn guest_name(&self, vm_id: &str) -> String {
+        self.local_vm_name(vm_id).await.map_or_else(|_| vm_id.to_owned(), |(_, name)| name)
+    }
+
+    /// Where each port of the loopback that the guests of this host share leads. A port published for all hosts goes before the same one of a guest.
+    async fn leads_for_guests(&self) -> FabricResult<BTreeMap<u16, PublishedPort>> {
+        let mut leads = BTreeMap::new();
+        for ports in [&self.guest_ports, &self.published] {
+            let offered = ports.offered_on(self.identity.host_id).await?;
+            let shared = offered.into_iter().filter(|(record, _)| record.loopback_scope == LoopbackScope::MeshShared);
+            leads.extend(shared.map(|(_, lead)| (lead.host_port, lead)));
+        }
+        Ok(leads)
+    }
+
     /// The shared ports for the guest of the microVM `vm_id`, except for its own.
-    pub(crate) async fn published_for_guest(&self, vm_id: &str) -> FabricResult<Vec<GuestLoopbackRoute>> {
-        let caller = self.local_vm_name(vm_id).await.map(|(_, name)| name).ok();
-        let offered = self.published.offered_on(self.identity.host_id).await?;
-        let for_guest = offered.into_iter().filter(|(record, lead)| {
-            record.loopback_scope == LoopbackScope::MeshShared && caller.as_ref() != Some(&lead.vm)
-        });
-        Ok(for_guest
-            .map(|(_, lead)| GuestLoopbackRoute {
+    pub(crate) async fn ports_for_guest(&self, vm_id: &str) -> FabricResult<Vec<GuestLoopbackRoute>> {
+        let caller = self.guest_name(vm_id).await;
+        let leads = self.leads_for_guests().await?.into_values();
+        Ok(leads
+            .filter(|lead| lead.vm != caller)
+            .map(|lead| GuestLoopbackRoute {
                 port: lead.host_port,
                 owner_node: self.identity.node_name.clone(),
                 vm_id_hex: lead.vm,
@@ -412,14 +507,14 @@ impl FabricDaemon {
             .collect())
     }
 
-    /// The port of the microVM `vm` that a guest gets when it connects to `addr`, an address of [`Self::published_for_guest`]. `None` for any other.
-    pub(crate) async fn published_guest_port(&self, vm: &str, addr: &str) -> FabricResult<Option<u16>> {
+    /// The port of the microVM `vm` that a guest gets when it connects to `addr`, an address of [`Self::ports_for_guest`]. `None` for any other.
+    pub(crate) async fn port_behind(&self, vm: &str, addr: &str) -> FabricResult<Option<u16>> {
         let Ok(SocketAddr::V4(addr)) = addr.parse() else { return Ok(None) };
-        let offered = self.published.offered_on(self.identity.host_id).await?;
-        let lead = offered.into_iter().find(|(record, lead)| {
-            record.loopback_scope == LoopbackScope::MeshShared && lead.vm == vm && lead.host_port == addr.port()
-        });
-        Ok(lead.filter(|_| addr.ip().is_loopback()).map(|(_, lead)| lead.guest_port))
+        if !addr.ip().is_loopback() {
+            return Ok(None);
+        }
+        let lead = self.leads_for_guests().await?.remove(&addr.port());
+        Ok(lead.filter(|lead| lead.vm == vm).map(|lead| lead.guest_port))
     }
 
     /// The ports of the microVM `vm_id` that were published for one host only, and so are not for other guests.
@@ -573,8 +668,8 @@ mod tests {
         assert_eq!(ask(port).await.unwrap(), "question");
     }
 
-    fn table() -> PublishedPorts {
-        PublishedPorts::new(Arc::new(NoReservations))
+    fn table() -> SharedPorts {
+        SharedPorts::of_hosts(Arc::new(NoReservations))
     }
 
     #[tokio::test]
@@ -653,19 +748,25 @@ mod tests {
         (minicbor::decode(&answer).unwrap(), guest)
     }
 
+    /// Tell `daemon` that programs in the guest of `vm_id` listen on `local_ports`, and return where its loopback leads.
+    async fn routes_of(daemon: &FabricDaemon, vm_id: &str, local_ports: &[u16]) -> Vec<GuestLoopbackRoute> {
+        let request = GuestFleetReq::LoopbackSync { local_ports: local_ports.to_vec() };
+        match as_guest(daemon, vm_id, &request).await.0 {
+            GuestFleetResp::LoopbackRoutes(routes) => routes,
+            answer => panic!("{answer:?}"),
+        }
+    }
+
+    async fn ports_of(daemon: &FabricDaemon, vm_id: &str, local_ports: &[u16]) -> BTreeSet<u16> {
+        routes_of(daemon, vm_id, local_ports).await.iter().map(|route| route.port).collect()
+    }
+
     #[tokio::test]
     async fn a_guest_reaches_shared_ports_and_not_isolated_ones() {
         let fabric = fabric().await;
         let [owner, other] = &fabric.hosts;
         let port = publish(owner, free(), fabric.program, LoopbackScope::MeshShared).await.unwrap();
         let guest = track_fake_vm(other, [2; 16], Some("client"), "unused".into()).await;
-        let routes_of = async |daemon: &FabricDaemon, vm_id: &str, local_ports: &[u16]| {
-            let request = GuestFleetReq::LoopbackSync { local_ports: local_ports.to_vec() };
-            match as_guest(daemon, vm_id, &request).await.0 {
-                GuestFleetResp::LoopbackRoutes(routes) => routes,
-                answer => panic!("{answer:?}"),
-            }
-        };
         assert_eq!(routes_of(owner, &fabric.vm_id, &[]).await, [], "its own ports are not for a microVM");
         let routes = routes_of(other, &guest, &[]).await;
         assert_eq!(routes.iter().map(|route| route.port).collect::<Vec<_>>(), [port]);
@@ -680,7 +781,7 @@ mod tests {
         let (answer, stream) = as_guest(other, &guest, &connect).await;
         assert_eq!(answer, GuestFleetResp::StreamReady);
         assert_eq!(exchange(stream).await.unwrap(), "question");
-        let guest_port = async |addr: String| other.published_guest_port("web", &addr).await.unwrap();
+        let guest_port = async |addr: String| other.port_behind("web", &addr).await.unwrap();
         assert_eq!(guest_port(format!("127.0.0.1:{port}")).await, Some(fabric.program));
         assert_eq!(guest_port(format!("192.0.2.1:{port}")).await, None);
         assert_eq!(guest_port(format!("127.0.0.1:{}", port ^ 1)).await, None);
@@ -688,8 +789,64 @@ mod tests {
         let private = 40_001;
         publish(owner, 0, private, LoopbackScope::Isolated).await.unwrap();
         routes_of(owner, &fabric.vm_id, &[private, 40_002]).await;
-        let ports: Vec<u16> = routes_of(other, &guest, &[]).await.iter().map(|route| route.port).collect();
-        assert_eq!(ports, [port, 40_002]);
+        assert_eq!(ports_of(other, &guest, &[]).await, BTreeSet::from([port, 40_002]));
+    }
+
+    #[tokio::test]
+    async fn a_guest_reaches_what_a_program_in_another_guest_listens_on() {
+        let fabric = fabric().await;
+        let [owner, other] = &fabric.hosts;
+        let (web, program) = (&fabric.vm_id, fabric.program);
+        let client = track_fake_vm(other, [2; 16], Some("client"), "unused".into()).await;
+        let only = |port| BTreeSet::from([port]);
+
+        assert!(ports_of(owner, web, &[0, 22, 53, program]).await.is_empty(), "its own");
+        let routes = routes_of(other, &client, &[]).await;
+        assert_eq!(routes.iter().map(|route| (route.port, &*route.vm_id_hex)).collect::<Vec<_>>(), [(program, "web")]);
+        assert!(offered(owner).await.is_empty() && offered(other).await.is_empty(), "no host offers it");
+
+        other.reconcile_peers_once().await;
+        let connect = |port| GuestFleetReq::FleetTcpConnect {
+            peer: routes[0].owner_node.clone(),
+            vm_id: Some("web".into()),
+            addr: format!("127.0.0.1:{port}"),
+        };
+        let (answer, stream) = as_guest(other, &client, &connect(program)).await;
+        assert_eq!(answer, GuestFleetResp::StreamReady);
+        assert_eq!(exchange(stream).await.unwrap(), "question");
+
+        // The port stays with the microVM that had it first, until its program ends.
+        assert_eq!(ports_of(other, &client, &[program]).await, only(program));
+        assert!(ports_of(owner, web, &[program]).await.is_empty());
+        assert!(ports_of(owner, web, &[]).await.is_empty());
+        assert!(ports_of(other, &client, &[program]).await.is_empty());
+        assert_eq!(ports_of(owner, web, &[]).await, only(program));
+        ports_of(other, &client, &[]).await;
+        assert!(ports_of(owner, web, &[program]).await.is_empty(), "nobody else has it");
+        assert_eq!(ports_of(other, &client, &[]).await, only(program), "it listens again");
+
+        // A port published for all hosts goes before the same one of a guest.
+        publish(owner, program, 7, LoopbackScope::MeshShared).await.unwrap_err();
+        let port = publish(owner, free(), program, LoopbackScope::MeshShared).await.unwrap();
+        ports_of(owner, web, &[program, port]).await;
+        assert_eq!(ports_of(other, &client, &[]).await, BTreeSet::from([program, port]));
+        assert_eq!(other.port_behind("web", &format!("127.0.0.1:{port}")).await.unwrap(), Some(program));
+        assert_eq!(other.port_behind("client", &format!("127.0.0.1:{port}")).await.unwrap(), None);
+        assert_eq!(other.port_behind("web", &format!("192.0.2.1:{port}")).await.unwrap(), None);
+
+        stop(owner, web).await;
+        assert!(ports_of(other, &client, &[]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_ports_of_guests_end_with_the_host_that_leaves() {
+        let fabric = fabric().await;
+        let [owner, other] = &fabric.hosts;
+        let client = track_fake_vm(other, [2; 16], Some("client"), "unused".into()).await;
+        ports_of(owner, &fabric.vm_id, &[40_001]).await;
+        assert_eq!(ports_of(other, &client, &[]).await, BTreeSet::from([40_001]));
+        other.revoke_peer(owner.identity().host_id).await.unwrap();
+        assert!(ports_of(other, &client, &[]).await.is_empty());
     }
 
     #[tokio::test]
