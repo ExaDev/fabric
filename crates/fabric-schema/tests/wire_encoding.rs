@@ -14,6 +14,9 @@ use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, SecretHandlingPolicy, StackNodeSpec, TargetKind,
     VolumeRollbackPolicy,
 };
+use fabric_schema::ownership::{
+    MachineEnrolmentProof, MachineOwnershipCertificate, PrincipalAuthority, PrincipalKeyset,
+};
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, LivenessAndIdleSource, MediaType,
     RuntimeCapabilities, RuntimeId,
@@ -346,6 +349,45 @@ fn machine_ownership_is_a_key_map_that_new_fields_extend() {
     minicbor::Encoder::new(&mut later).u32(4).expect("key").bytes(b"certificate").expect("value");
     let decoded: MachineOwnership = minicbor::decode(&later).expect("decode");
     assert_eq!(decoded, ownership);
+}
+
+#[test]
+fn machine_ownership_statements_are_key_maps() {
+    let host = HostId([1; 32]);
+    let owner = || PrincipalId("org/lab".into());
+
+    let bytes = cbor(&MachineEnrolmentProof { host_id: host, owner_principal: owner(), challenge: [2; 32] });
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 3), bstr(&[2; 32]));
+
+    let bytes = cbor(&MachineOwnershipCertificate {
+        host_id: host,
+        owner_principal: owner(),
+        ownership_epoch: 7,
+        follows: Digest32([3; 32]),
+        signer_keyset_epoch: 8,
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3, 4, 5]);
+    assert_eq!(value_at(&bytes, 1), bstr(&host.0));
+    assert_eq!(value_at(&bytes, 2), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 3), cbor(&7_u64));
+    assert_eq!(value_at(&bytes, 4), bstr(&[3; 32]));
+    assert_eq!(value_at(&bytes, 5), cbor(&8_u64));
+
+    let bytes = cbor(&PrincipalKeyset {
+        principal: owner(),
+        keyset_epoch: 9,
+        authority: PrincipalAuthority::User { device_keys: vec![host] },
+    });
+    assert_eq!(map_keys(&bytes), [1, 2, 3]);
+    assert_eq!(value_at(&bytes, 1), tstr("org/lab"));
+    assert_eq!(value_at(&bytes, 2), cbor(&9_u64));
+    // `[0, { 1: [host] }]`
+    let mut user = vec![0x82, 0x00, 0xa1, 0x01, 0x81];
+    user.extend(bstr(&host.0));
+    assert_eq!(value_at(&bytes, 3), user);
 }
 
 #[test]
