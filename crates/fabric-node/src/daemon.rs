@@ -71,6 +71,7 @@ use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::core_vmm::driver::CoreVmmDriver;
 use fabric_vmm::guest_owner::OwnerStore;
+use fabric_vmm::node_bound::MoveHold;
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -3327,8 +3328,13 @@ impl FabricDaemon {
             PeerFrameOp::VmMigrateRemote => {
                 let req: RemoteVmMigrateReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmMigrateRemote: {e}")))?;
+                let vm_id_hex = self
+                    .resolve_local_vm_id(&req.vm_id_hex)
+                    .await
+                    .ok_or_else(|| FabricError::NotFound(format!("vm {} not found", req.vm_id_hex)))?;
+                let _hold = self.hold_vm_for_move(&vm_id_hex).await?;
                 let res = self
-                    .vm_migrate_local_live(&req.vm_id_hex, &req.target_peer)
+                    .vm_migrate_local_live(&vm_id_hex, &req.target_peer)
                     .await?;
                 let bytes = minicbor::to_vec(&res).map_err(|e| {
                     FabricError::InvalidState(format!("encode VmMigrateRemote resp: {e}"))
@@ -5820,7 +5826,20 @@ impl FabricDaemon {
         Ok(dirty_count)
     }
 
-    async fn vm_migrate_local_live(
+    /// Hold the local VM `vm_id_hex` for a move to another host. Fails with `HeldNodeBound` while a device is passed through to it.
+    async fn hold_vm_for_move(&self, vm_id_hex: &str) -> FabricResult<Option<MoveHold>> {
+        let vm_id = self
+            .vms
+            .lock()
+            .await
+            .get(vm_id_hex)
+            .map(|vm| vm.vm_id)
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        self.slots.hold_for_move(vm_id).await
+    }
+
+    /// Move a running local VM to `target_peer`, with its memory, disk, workspace, swap and address. The caller holds the VM for the move.
+    pub(crate) async fn vm_migrate_local_live(
         &self,
         vm_id_hex: &str,
         target_peer: &str,
@@ -5897,6 +5916,11 @@ impl FabricDaemon {
                 "vm {src_vm_id_hex} is already running on {dst_node}"
             )));
         }
+
+        let _hold = match &src_loc {
+            VmLocation::Local(id) => self.hold_vm_for_move(id).await?,
+            VmLocation::Remote(_) => None,
+        };
 
         // Prefer live pre-copy RAM migration on unified ARM64 `core.vmm` pairs (`M21-4`)
         // or same-arch Linux `core.kvm` pairs (`M20-1`), forwarding to the owning peer
