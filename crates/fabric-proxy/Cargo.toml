@@ -24,9 +24,10 @@ minicbor.workspace = true
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 zeroize.workspace = true
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 futures-util = { version = "0.3", default-features = false }
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
