@@ -14,7 +14,7 @@ pub mod stack_release;
 pub mod zero_trust;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
@@ -59,6 +59,7 @@ struct QuorumState {
     /// The challenge that the next enrolment of each host answers. An attestation nonce is separate, so neither replaces the other.
     enrolment_challenges: BTreeMap<HostId, [u8; 32]>,
     verified_quotes: BTreeMap<HostId, [u8; 32]>,
+    revoked_hosts: BTreeSet<HostId>,
     admitted_stacks: BTreeMap<(String, u64), Vec<String>>,
     pinned_stacks: BTreeSet<(String, u64)>,
     pinned_templates: BTreeMap<String, Digest32>,
@@ -69,6 +70,17 @@ struct QuorumState {
     clock_override_ms: Option<u64>,
     route_table: route_table::QuorumRouteTable,
     stack_rollout: stack_release::StackRolloutController,
+}
+
+impl QuorumState {
+    /// Forget everything that lets `host_id` attest or sign, and refuse it from now on.
+    fn distrust(&mut self, host_id: HostId) {
+        self.revoked_hosts.insert(host_id);
+        self.trusted_keys.remove(&host_id);
+        self.active_nonces.remove(&host_id);
+        self.enrolment_challenges.remove(&host_id);
+        self.verified_quotes.remove(&host_id);
+    }
 }
 
 /// Tier A N-node quorum consensus & attestation verifier (`QuorumStore` + `AttestationVerifier`).
@@ -100,6 +112,7 @@ impl ControlQuorum {
                 active_nonces: BTreeMap::new(),
                 enrolment_challenges: BTreeMap::new(),
                 verified_quotes: BTreeMap::new(),
+                revoked_hosts: BTreeSet::new(),
                 admitted_stacks: BTreeMap::new(),
                 pinned_stacks: BTreeSet::new(),
                 pinned_templates: BTreeMap::new(),
@@ -162,6 +175,16 @@ impl ControlQuorum {
         Ok(online)
     }
 
+    /// The state, once a majority of the voters is online.
+    fn lock_with_majority(&self) -> FabricResult<MutexGuard<'_, QuorumState>> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
+        Self::check_quorum_online(&g)?;
+        Ok(g)
+    }
+
     /// Query the latest committed `RootRefRecord` if present.
     pub fn latest_root_ref(&self) -> Option<RootRefRecord> {
         self.inner
@@ -209,11 +232,7 @@ impl ControlQuorum {
         registry: &mut MachineOwnershipRegistry,
         keyset: PrincipalKeyset,
     ) -> FabricResult<()> {
-        let g = self
-            .inner
-            .lock()
-            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
-        Self::check_quorum_online(&g)?;
+        let _majority = self.lock_with_majority()?;
         registry.principals_mut().register(keyset)
     }
 
@@ -225,21 +244,13 @@ impl ControlQuorum {
         registry: &mut MachineOwnershipRegistry,
         keyset: &CoseSignEnvelope,
     ) -> FabricResult<()> {
-        let g = self
-            .inner
-            .lock()
-            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
-        Self::check_quorum_online(&g)?;
+        let _majority = self.lock_with_majority()?;
         registry.principals_mut().replace(keyset)
     }
 
     /// Issue the challenge that the enrolment proof of `host_id` has to answer. It replaces an earlier one for that host.
     pub fn issue_enrolment_challenge(&self, host_id: HostId) -> FabricResult<[u8; 32]> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
-        Self::check_quorum_online(&g)?;
+        let mut g = self.lock_with_majority()?;
         let challenge = fresh_challenge()?;
         g.enrolment_challenges.insert(host_id, challenge);
         Ok(challenge)
@@ -254,14 +265,50 @@ impl ControlQuorum {
         proof: &CoseSign1Envelope,
         certificate: CoseSignEnvelope,
     ) -> FabricResult<MachineOwnership> {
+        let mut g = self.lock_with_majority()?;
+        let ownership = registry.enrol(&g.enrolment_challenges, proof, certificate)?;
+        g.enrolment_challenges.remove(&ownership.host_id);
+        Ok(ownership)
+    }
+
+    /// Give a machine in `registry` the owner that `certificate` states, one `ownership_epoch` after the present one.
+    ///
+    /// Needs a majority of the voters online, and a signature of the present owner or of the last delegate in `delegations`, a `machine.admin` chain that starts with the present owner. `now_ms` is Unix time and decides which delegations have expired. The new owner has to have a keyset. Fails with `Denied`, and changes nothing, when one of these does not hold.
+    pub fn transfer_machine(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        certificate: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<MachineOwnership> {
+        let _majority = self.lock_with_majority()?;
+        registry.transfer(certificate, delegations, now_ms)
+    }
+
+    /// End the ownership of a machine in `registry` for good, and stop trusting its key.
+    ///
+    /// Signed as for [`Self::transfer_machine`]. The host can never be enrolled again, gets no attestation nonce and no KEK, and its quotes and capability tokens no longer verify.
+    pub fn revoke_machine(
+        &self,
+        registry: &mut MachineOwnershipRegistry,
+        revocation: CoseSignEnvelope,
+        delegations: &[CoseSignEnvelope],
+        now_ms: u64,
+    ) -> FabricResult<HostId> {
+        let mut g = self.lock_with_majority()?;
+        let host_id = registry.revoke(revocation, delegations, now_ms)?;
+        g.distrust(host_id);
+        Ok(host_id)
+    }
+
+    /// Stop trusting the key of every host that `registry` holds as revoked. A quorum that starts with a stored registry calls this before it serves anything.
+    pub fn load_revocations(&self, registry: &MachineOwnershipRegistry) -> FabricResult<()> {
         let mut g = self
             .inner
             .lock()
             .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
-        Self::check_quorum_online(&g)?;
-        let ownership = registry.enrol(&g.enrolment_challenges, proof, certificate)?;
-        g.enrolment_challenges.remove(&ownership.host_id);
-        Ok(ownership)
+        registry.revoked_hosts().for_each(|host_id| g.distrust(*host_id));
+        Ok(())
     }
 
     /// Inspect latest rollout record for `stack_id`.
@@ -427,6 +474,9 @@ impl AttestationVerifier for ControlQuorum {
             .lock()
             .map_err(|_| FabricError::InvalidState("quorum lock poisoned".into()))?;
         Self::check_quorum_online(&g)?;
+        if g.revoked_hosts.contains(&host_id) {
+            return Err(FabricError::Denied("the key of the host is revoked".into()));
+        }
         let nonce = fresh_challenge()?;
         g.active_nonces.insert(host_id, nonce);
         Ok(nonce)
