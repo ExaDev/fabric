@@ -31,6 +31,7 @@ fn each_unix_library_implements_the_traits_of_this_workspace() {
     execution_runtime::<devlease::AppleAcceleratorRuntime>();
     node_bound_handler::<devlease::LocalNodeBoundHandler>();
     remote_device_transport::<devlease::DevleaseEngine<devlease::LocalNodeBoundHandler>>();
+    remote_device_transport::<devlease::DevleaseEngine<fabric_vmm::node_bound::KvmNodeBoundHandler>>();
     route_table_sync::<sockbridge::LocalRouteTableSync>();
     underlay_discovery::<linkd_fabric::LinkdUnderlayDiscovery>();
 }
