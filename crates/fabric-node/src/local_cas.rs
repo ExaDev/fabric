@@ -78,6 +78,7 @@ fn carry_over(root: &Path) -> FabricResult<()> {
             let entry = entry.map_err(|e| failed("list the volumes", e))?;
             fs::rename(entry.path(), manifests.join(entry.file_name())).map_err(|e| failed("move a volume", e))?;
         }
+        fs::remove_dir_all(&manifests).map_err(|e| failed("lose", e))?;
         fs::remove_dir(&volumes).map_err(|e| failed("remove the directory", e))?;
     }
     let fences = Fences {
