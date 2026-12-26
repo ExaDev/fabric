@@ -7,6 +7,9 @@
 //! - Proxy wall-clock & TEE `SecureTSC`/`PMC` upper-bound validation
 //! - Bilateral `max_bilateral_credit` + `K * max_debit` anti-wash-trading caps & `BalanceCheckpoint`
 //! - `StorageSettlementReceipt` settlement (credit follows the same owner rule as `UsageReceipt`), `reciprocity_boost`, `requeue_waive`, & `fabric drain --borrow`
+//! - Metering windows ([`windows`]) that throttle a workload whose consumer does not counter-sign within `T_receipt_grace`
+
+pub mod windows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -26,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 /// Quantitative bounds enforced on every metered window receipt and bilateral balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LedgerPolicy {
     pub max_bilateral_credit: u64,
     pub max_debit: u64,
@@ -33,6 +37,8 @@ pub struct LedgerPolicy {
     pub max_cpu_freq_hz: u64,
     pub max_vcpus_per_host: u32,
     pub t_receipt_max_ms: u64,
+    /// `T_receipt_grace`: how long after the end of a window its receipt may be counter-signed. Shorter than `T_receipt`, which [`windows::ReceiptWindows::new`] checks.
+    pub t_receipt_grace_ms: u64,
 }
 
 impl Default for LedgerPolicy {
@@ -44,6 +50,7 @@ impl Default for LedgerPolicy {
             max_cpu_freq_hz: 5_000_000_000,
             max_vcpus_per_host: 64,
             t_receipt_max_ms: 60_000,
+            t_receipt_grace_ms: 15_000,
         }
     }
 }
