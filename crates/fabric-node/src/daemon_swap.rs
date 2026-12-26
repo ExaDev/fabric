@@ -188,11 +188,10 @@ impl FabricDaemon {
     }
 
     async fn maintain_swap_once(&self, peers: &DaemonSwapPeers) -> FabricResult<()> {
-        let total = self.host_caps.mem_total_bytes;
+        let daemon = self.clone();
+        // The report of the load reads files of the kernel.
         let short = tokio::task::spawn_blocking(move || {
-            let free = crate::workspace::probe_mem_free_bytes();
-            let pressure = crate::workspace::probe_psi_some_avg10_bp("/proc/pressure/memory");
-            crate::daemon_m17::should_collapse_warm_pool(free, total, pressure)
+            remexec::warm::needs_memory(&daemon.local_meta().load())
         });
         let short = short.await.map_err(|e| FabricError::Transport(format!("join memory probe: {e}")))?;
         self.swap_tier.set_short_of_memory(short);
