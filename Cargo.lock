@@ -891,6 +891,7 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
