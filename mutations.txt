@@ -1,0 +1,43 @@
+R="crates/fabric-otel/src/receiver.rs"; S="crates/fabric-otel/src/store.rs"; DE="crates/fabric-otel/src/decode.rs"
+T="crates/fabric-node/src/telemetry.rs"; P="crates/fabric-proxy/src/egress.rs"; N="crates/fabric-node/src/egress.rs"; V="crates/fabric-control/src/vault.rs"
+G="crates/fabric-guest-init/src/"
+refused="-p fabric-otel --test otlp_receiver a_request_that_is_not_accepted"
+guest="-p conformance-tests --test guest_otlp "
+gw="-p fabric-proxy --test egress_gateway "
+node="-p fabric-node --lib egress::tests::"
+m("otlp: plain body limit", R, "DefaultBodyLimit::max(MAX_REQUEST_BYTES)", "DefaultBodyLimit::disable()", refused)
+m("otlp: decompressed limit", R, "if out.len() > MAX_REQUEST_BYTES {", "if out.len() > 2 * MAX_REQUEST_BYTES {", refused)
+m("otlp: unknown encoding", R, 'Some(_) => Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unknown content encoding".into())),', "Some(_) => Ok(body.to_vec()),", refused)
+m("otlp: the four protocols on one port, HTTP traces", R, "async fn http_traces(State(sink): State<Arc<Sink>>, headers: HeaderMap, body: Bytes) -> Response {", "async fn http_traces(State(sink): State<Arc<Sink>>, headers: HeaderMap, _body: Bytes) -> Response {\n    let body = Bytes::new();", "-p fabric-otel --test otlp_receiver the_sdk_exporters_reach")
+m("otlp: ring lock between processes", S, '        lock.lock().map_err(storage("lock otel rings"))?;\n', "", "-p fabric-otel --test ring_store stores_on_one_directory")
+m("otlp: torn append is dropped", S, "        if !rest.is_empty() {", "        if false {", "-p fabric-otel --test ring_store an_append_that_a_crash")
+m("otlp: errors are evicted last", S, "self.ok.pop_front().or_else(|| self.errors.pop_front())", "self.errors.pop_front().or_else(|| self.ok.pop_front())", "-p fabric-otel --test ring_store the_ring_is_bounded")
+m("otlp: ring bounded in bytes", S, "self.len() >= capacity || self.bytes + bytes > OtelRingStore::RING_BYTES", "self.len() >= capacity", "-p fabric-otel --test ring_store the_ring_is_bounded")
+m("otlp: too large record refuses the batch", S, "if encoded.len() > OtelRingStore::RING_BYTES {", "if false {", "-p fabric-otel --test ring_store a_batch_with_a_record")
+m("otlp: stamp of the host", DE, "        attributes.extend(self.stamp.attributes.clone());\n", "", guest + "every_guest_endpoint")
+m("otlp: no VM, no telemetry", T, "let Some(vm_id_hex) = vm_id_hex else {", 'let Some(vm_id_hex) = vm_id_hex.or(Some("none")) else {', guest + "telemetry_without_a_vm")
+m("otlp: polls leave no span", T, "matches!(request, DaemonControlReq::Status | DaemonControlReq::Peers)", "matches!(request, DaemonControlReq::Peers)", guest + "a_control_request_leaves")
+m("otlp: outcome of a span", T, "        span.set_status(Status::error(message.clone()));\n", "        let _ = message;\n", guest + "a_control_request_leaves")
+
+m("egress: grant of a VM", P, ".filter(|route| route.vms.contains(vm))", ".filter(|_| !vm.is_empty())", gw + "a_request_that_is_not_allowed")
+m("egress: TRACE", P, "matches!(parts.method, Method::TRACE | Method::CONNECT)", "matches!(parts.method, Method::CONNECT)", gw + "a_request_that_is_not_allowed")
+m("egress: relative segment", P, "if !stays_below(rest) {", "if false {", gw + "a_request_that_is_not_allowed")
+m("egress: credential added", P, "        parts.headers.insert(field, value);\n", "        let _ = (field, value);\n", gw + "the_server_gets")
+m("egress: header of the guest replaced", P, "        parts.headers.insert(field, value);\n", "        parts.headers.append(field, value);\n", gw + "a_credential_goes_where")
+m("egress: cookies of the guest", P, "[header::AUTHORIZATION, header::PROXY_AUTHORIZATION, header::COOKIE]", "[header::AUTHORIZATION, header::PROXY_AUTHORIZATION, header::EXPECT]", gw + "the_server_gets")
+m("egress: per-connection fields", P, "        remove_per_connection(&mut parts.headers);\n", "", gw + "the_server_gets")
+m("egress: Set-Cookie", P, "        headers.remove(header::SET_COOKIE);\n", "", gw + "the_server_gets")
+m("egress: Location through the gateway", P, "            headers.insert(header::LOCATION, location);\n", "            let _ = location;\n", gw + "a_redirect")
+m("egress: gRPC te", P, 'parts.headers.insert(header::TE, HeaderValue::from_static("trailers"));', "", gw + "grpc_keeps")
+m("egress: no credential, no request", P, "let credential = self.vault.credential(&route).await.map_err(unavailable)?;", "let credential = self.vault.credential(&route).await.unwrap_or_default();", gw + "a_credential_that_cannot")
+m("vault: threshold of the polynomial", V, "for _ in 1..threshold {", "for _ in 2..threshold {", "-p fabric-control --lib vault::tests::too_few")
+m("vault: threshold bounds", V, "if threshold == 0 || threshold > shares {", "if threshold == 0 {", "-p fabric-control --lib vault::tests::a_threshold_above")
+m("vault: purpose", V, "Payload { msg: secret, aad: purpose }", "Payload { msg: secret, aad: { let _ = purpose; b\"\" } }", "-p fabric-control --lib vault::tests::a_threshold_of_any")
+m("node: a holder gives shares to gateways only", N, "if record.route.gateways.contains(&from) && record.digest()? == request.record", "if record.digest()? == request.record", node + "a_share_is_given")
+m("node: a share is for one version", N, "if record.route.gateways.contains(&from) && record.digest()? == request.record", "if record.route.gateways.contains(&from) && request.record != Digest32([9; 32])", node + "a_share_is_given")
+m("node: only a gateway serves the route", N, "route.gateways.contains(&self.0.identity.host_id).then_some(route)", "Some(route)", node + "a_request_of_a_microvm")
+m("node: older peer", N, "        peer.check_understands(PeerFrameOp::VaultStore)?;\n", "", node + "an_older_peer")
+m("node: message bound to its hosts", N, "for part in [secret, public_key, key_share, &between.from.0, &between.to.0] {", "let _ = (between.from, between.to);\n    for part in [secret, public_key, key_share] {", node + "a_message_opens_only")
+m("node: route is removed from former holders", N, "                VaultChange::Remove { name: record.route.name.clone() }\n", "                VaultChange::Remove { name: \"another\".into() }\n", node + "a_route_that_is_removed")
+m("node: credential hidden", N, 'write!(f, "Credential({} bytes)", self.0.len())', 'write!(f, "{:?}", self.0)', node + "a_credential_is_not_in")
+m("node: VM named by the host", N, "gateway.serve_connection(&vm, stream).await", 'gateway.serve_connection("builder", stream).await', node + "a_request_of_a_microvm")
