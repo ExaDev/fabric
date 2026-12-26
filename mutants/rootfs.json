@@ -1,0 +1,107 @@
+[
+ {
+  "name": "the epoch is not incremented",
+  "file": "crates/fabric-guest-init/src/rootfs/server.rs",
+  "old": "self.connection()?.increment_epoch()",
+  "new": "self.connection().map(drop)",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "the inodes are not invalidated",
+  "file": "crates/fabric-guest-init/src/rootfs/server.rs",
+  "old": "self.connection()?.invalidate_inode(inode)",
+  "new": "{ let _ = inode; self.connection().map(drop) }",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "the root is not among the known nodes",
+  "file": "crates/fabric-guest-init/src/rootfs/server.rs",
+  "old": "Ok(std::iter::once(ROOT_NODE).chain(self.nodes.keys().copied()).collect())",
+  "new": "Ok(self.nodes.keys().copied().collect())",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "the disk stays that of the first snapshot",
+  "file": "crates/fabric-guest-init/src/rootfs/server.rs",
+  "old": "        self.ext4 = Ext4::load(image)?;\n",
+  "new": "        drop(Ext4::load(image)?);\n",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "the kernel does not check permissions",
+  "file": "crates/fabric-guest-init/src/rootfs/server.rs",
+  "old": "allow_other,default_permissions",
+  "new": "allow_other",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "a mount in use moves on",
+  "file": "crates/fabric-guest-init/src/rootfs.rs",
+  "old": "if !is_new || !mounted.is_in_use()? {",
+  "new": "if { let _ = (is_new, mounted.is_in_use()?); true } {",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "what a command left behind does not count as use",
+  "file": "crates/fabric-guest-init/src/rootfs.rs",
+  "old": "if has_overlay_over(&mounts, &self.point.0) {",
+  "new": "if has_overlay_over(&mounts, &self.point.0) && false {",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "a command starts on an older snapshot",
+  "file": "crates/fabric-guest-init/src/rootfs.rs",
+  "old": "Some((visible, mounted)) if visible >= epoch =>",
+  "new": "Some((visible, mounted)) if visible >= epoch || true =>",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "a command starts after the first snapshot failed",
+  "file": "crates/fabric-guest-init/src/rootfs.rs",
+  "old": "if !current.is_offered {",
+  "new": "if current.mounted.is_none() {",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "an unused mount stays",
+  "file": "crates/fabric-guest-init/src/rootfs.rs",
+  "old": "unmount(&self.0, UnmountFlags::DETACH).map_err(io::Error::from)",
+  "new": "{ let _ = UnmountFlags::DETACH; let _ = unmount::<&Path>; Ok::<(), io::Error>(()) }",
+  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
+ },
+ {
+  "name": "a guest reads the disk of any epoch",
+  "file": "crates/fabric-node/src/daemon_m19.rs",
+  "old": "filter(|(offered, _)| *offered == epoch)",
+  "new": "filter(|(offered, _)| *offered == epoch || true)",
+  "command": "cargo test --locked -p fabric-node --lib offload::"
+ },
+ {
+  "name": "a guest reads the disk of another one",
+  "file": "crates/fabric-node/src/daemon_m19.rs",
+  "old": "vm_id_hex.and_then(|vm| images.get(vm))",
+  "new": "vm_id_hex.and_then(|_| images.values().next())",
+  "command": "cargo test --locked -p fabric-node --lib offload::"
+ },
+ {
+  "name": "a command runs after a failed advance",
+  "file": "crates/fabric-node/src/daemon_m19.rs",
+  "old": "Err(e) => eprintln!(\"fabricd: restart the warm microVM '{key}': {e}\"),",
+  "new": "Err(_) => return Ok(existing),",
+  "command": "cargo test --locked -p fabric-node --lib offload::"
+ },
+ {
+  "name": "a warm microVM keeps its snapshot",
+  "file": "crates/fabric-node/src/daemon_m19.rs",
+  "old": "if still_running && existing.rootfs == rootfs {",
+  "new": "if still_running {",
+  "command": "cargo test --locked -p fabric-node --lib offload::"
+ },
+ {
+  "name": "a command runs without the snapshot asked for",
+  "file": "crates/fabric-node/src/daemon_m19.rs",
+  "old": "            if !is_there {\n",
+  "new": "            if !is_there && false {\n",
+  "command": "cargo test --locked -p fabric-node --lib offload::"
+ }
+]
