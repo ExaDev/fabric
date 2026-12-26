@@ -17,10 +17,19 @@ const UNACKNOWLEDGED_MAX_BYTES: usize = 512 * 1024;
 
 /// Names a stream to the agent of a guest, which may have streams from several hosts.
 pub(crate) fn new_stream_id() -> [u8; 16] {
+    random()
+}
+
+/// The key that proves to the guest that whoever resumes a stream is who opened it. The name of the stream does not give it away.
+pub(crate) fn new_resume_key() -> [u8; 32] {
+    random()
+}
+
+fn random<const N: usize>() -> [u8; N] {
     use aes_gcm::aead::rand_core::RngCore;
-    let mut id = [0; 16];
-    aes_gcm::aead::OsRng.fill_bytes(&mut id);
-    id
+    let mut bytes = [0; N];
+    aes_gcm::aead::OsRng.fill_bytes(&mut bytes);
+    bytes
 }
 
 /// What the guest has not said it got.
@@ -417,5 +426,34 @@ mod tests {
         let mut words = String::new();
         timeout(HANG, client.read_to_string(&mut words)).await.unwrap().unwrap();
         assert_eq!(words, "last words");
+    }
+
+    #[tokio::test]
+    async fn the_name_of_a_stream_does_not_give_its_key_away() {
+        use crate::daemon::tests::{enrolled_pair, serve_fake_guest, track_fake_vm};
+        let tmp = tempfile::tempdir().unwrap();
+        let [owner, _] = &enrolled_pair(tmp.path()).await;
+        let vsock = tmp.path().join("guest.sock");
+        let mut guest = serve_fake_guest(&vsock, fabric_schema::guest_rpc::GuestExecId([7; 16]));
+        track_fake_vm(owner, [0xcd; 16], Some("web"), vsock).await;
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let (_client, served) = duplex(1024);
+            let daemon = owner.clone();
+            // The stand-in refuses the stream, and has the request by then.
+            let bridge = tokio::spawn(async move {
+                daemon.bridge_resumable_client(served, "web", 80, [1; 16]).await;
+            });
+            let asked = timeout(HANG, guest.recv()).await.unwrap().unwrap();
+            bridge.abort();
+            let _ = bridge.await;
+            while guest.try_recv().is_ok() {}
+            let GuestAgentReq::TcpDialResumable { stream_id, resume_key, .. } = asked else {
+                panic!("{asked:?}");
+            };
+            assert_eq!(stream_id, [1; 16]);
+            keys.push(resume_key);
+        }
+        assert_ne!(keys[0], keys[1]);
     }
 }
