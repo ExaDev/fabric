@@ -16,6 +16,7 @@ pub mod daemon_m20;
 pub mod daemon_m21;
 pub mod daemon_swap;
 pub mod durable_disk;
+pub mod egress;
 pub mod enrolment;
 pub mod failover;
 mod host_sandbox;
