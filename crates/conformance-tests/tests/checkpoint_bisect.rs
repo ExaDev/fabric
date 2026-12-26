@@ -1,6 +1,7 @@
 //! `CheckpointDag` over a `CasLeaseStore`: bisecting a history, comparing its ends and forking from it.
 
-use fabric_checkpoint::{CheckpointDag, LocalCasStore};
+use cascade_leasefs::LocalCasLeaseStore;
+use fabric_checkpoint::CheckpointDag;
 use fabric_schema::clock::LeaseTimingPolicy;
 use fabric_traits::CasLeaseStore;
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ const FIRST_BAD: usize = 5;
 #[tokio::test]
 async fn bisect_finds_the_first_bad_checkpoint_of_a_history() {
     let dir = tempfile::tempdir().unwrap();
-    let store = LocalCasStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+    let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
     let cas: &dyn CasLeaseStore = &store;
     let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
     let workspace = dir.path().join("workspace");

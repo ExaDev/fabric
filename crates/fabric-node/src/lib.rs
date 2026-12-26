@@ -21,6 +21,7 @@ pub mod failover;
 mod host_sandbox;
 pub mod hw_identity;
 pub mod l2_tcp_bridge;
+pub mod local_cas;
 pub mod macos_pkg;
 pub mod net;
 mod offload;

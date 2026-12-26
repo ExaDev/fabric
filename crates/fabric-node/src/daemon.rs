@@ -13,11 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
-use fabric_checkpoint::LocalCasStore;
 use fabric_control::ControlQuorum;
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_ledger::FabricLedger;
-use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+use fabric_schema::clock::{BootTime, ClockSourceKind};
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::tree::CAS_CHUNK_BYTES;
@@ -2011,8 +2010,8 @@ impl FabricDaemon {
         let ledger = FabricLedger::new(ledger_policy);
         record_owners(&ledger, &machine_owners)?;
         let control = crate::enrolment::quorum_of(&identity, &machine_owners)?;
-        let store = LocalCasStore::open(&config.state_dir, LeaseTimingPolicy::default())?;
-        let cas_persisted_gen = store.persisted_gen().await;
+        let store = crate::local_cas::open(&config.state_dir).await?;
+        let cas_persisted_gen = store.persisted_gen()?;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
 
         let tcp_listener = TcpListener::bind(config.listen_addr)

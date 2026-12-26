@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use fabric_checkpoint::LocalCasStore;
+use cascade_leasefs::LocalCasLeaseStore;
 use fabric_control::ControlQuorum;
 use fabric_guest_init::{
     GuestLifecycleMachine, GuestPowerState, RestoreEntropySource, rotate_clone_identity,
@@ -212,7 +212,8 @@ async fn gate_i2_warm_claim_writes_the_manifest_alone_whatever_the_guest_memory(
 async fn gate_i2_checkpoint_cow_touches_no_chunk() {
     const PAYLOAD_CHUNKS: usize = 64;
     let scratch = scratch_dir("i2-cow");
-    let cas = LocalCasStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
+    let cas_dir = scratch.join("cas");
+    let cas = LocalCasLeaseStore::open(&cas_dir, LeaseTimingPolicy::default()).unwrap();
     let gen0 = cas.latest_fsync_epoch().await.unwrap();
     let boot_now = BootTime::now();
     let lease = LeaseRecord {
@@ -235,10 +236,9 @@ async fn gate_i2_checkpoint_cow_touches_no_chunk() {
         .commit_extents_fenced(&lease, &[(0, payload.clone())])
         .await
         .unwrap();
-    assert_eq!(fs::read_dir(scratch.join("cas/chunks")).unwrap().count(), PAYLOAD_CHUNKS);
+    assert_eq!(fs::read_dir(cas_dir.join("chunks")).unwrap().count(), PAYLOAD_CHUNKS);
 
-    let cas_dir = scratch.join("cas");
-    let volumes_dir = cas_dir.join("volumes");
+    let volumes_dir = cas_dir.join("manifests");
     let record_bytes = fs::metadata(volumes_dir.join(format!("{}.cbor", hex(&commit.new_cas_root.0))))
         .unwrap()
         .len();
@@ -256,7 +256,7 @@ async fn gate_i2_checkpoint_cow_touches_no_chunk() {
     let snapshot = snapshot.expect("a copy-on-write snapshot must not need any chunk");
 
     assert!(tree_bytes(&volumes_dir) - volumes_before <= record_bytes);
-    assert_eq!(fs::read_dir(scratch.join("cas/chunks")).unwrap().count(), PAYLOAD_CHUNKS);
+    assert_eq!(fs::read_dir(cas_dir.join("chunks")).unwrap().count(), PAYLOAD_CHUNKS);
     let readable = cas
         .fetch_range(snapshot, 0, u64::try_from(payload.len()).unwrap())
         .await

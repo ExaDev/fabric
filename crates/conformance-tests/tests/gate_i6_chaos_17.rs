@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use fabric_checkpoint::loops::{CasRebalanceLoop, StripeHealthRecord, WorkloadFailoverLoop};
-use fabric_checkpoint::{CheckpointDag, LocalCasStore};
+use cascade_leasefs::LocalCasLeaseStore;
+use fabric_checkpoint::CheckpointDag;
 use fabric_control::ControlQuorum;
 use fabric_control::stack_release::RolloutStatus;
 use fabric_control::zero_trust::{
@@ -130,7 +131,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .await
         .unwrap();
 
-    let cas = LocalCasStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
+    let cas = LocalCasLeaseStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
     let mut dag = CheckpointDag::open(tmp.path(), CheckpointDag::DEFAULT_RING_CAP).unwrap();
     let cas_now = BootTime::now();
     let lease = LeaseRecord {
@@ -580,7 +581,7 @@ fn chaos_07_seam_06_untether_tether_and_past_ttl_offline_sync() {
 #[tokio::test]
 async fn chaos_08_seam_07_hybrid_fuse_io_uring_recall() {
     let tmp = tempfile::tempdir().unwrap();
-    let cas = LocalCasStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
+    let cas = LocalCasLeaseStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
     let cas_now = BootTime::now();
     let lease = LeaseRecord {
         lease_id: [8; 16],
