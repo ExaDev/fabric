@@ -40,6 +40,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo run --locked -p xtask -- check-pure-rust
       - run: cargo run --locked -p xtask -- check-tier-isolation
+      - run: cargo run --locked -p xtask -- check-git-sources
       - run: cargo run --locked -p xtask -- check-test-clock
       # The fleet identifiers are never committed (the repository is public), so the list reaches
       # this job only as a secret. A repository without the secret skips the identifier check and
