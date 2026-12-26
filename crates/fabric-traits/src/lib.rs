@@ -657,6 +657,7 @@ pub trait AttestationVerifier: Send + Sync {
     ///
     /// Fails with `Denied` unless the quote answers the challenge that the host was issued last. It releases one key.
     async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8], kek: &[u8; 32]) -> FabricResult<Vec<u8>>;
+    /// The median of the clocks of the voters that are online, with a new random seed. Fails without a majority of the voters.
     async fn issue_quorum_clock_and_entropy(&self) -> FabricResult<QuorumClockStamp>;
 }
 

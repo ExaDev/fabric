@@ -659,18 +659,13 @@ impl AttestationVerifier for ControlQuorum {
         readings.sort_unstable();
         let median_ms = readings[readings.len() / 2];
 
-        let mut h = blake3::Hasher::new();
-        h.update(b"fabric/quorum_entropy/v1");
-        h.update(&median_ms.to_le_bytes());
-        for v in &g.voters {
-            if !g.offline_voters.contains(v) {
-                h.update(&v.0);
-            }
-        }
+        let mut entropy_seed = [0u8; 32];
+        getrandom::fill(&mut entropy_seed)
+            .map_err(|e| FabricError::InvalidState(format!("no randomness for a seed: {e}")))?;
         Ok(QuorumClockStamp {
             clock_source: ClockSourceKind::QuorumSynchronizedFallback,
             timestamp_boot: BootTime::from_millis(median_ms),
-            entropy_seed: *h.finalize().as_bytes(),
+            entropy_seed,
         })
     }
 }
@@ -813,6 +808,9 @@ mod tests {
         quorum.set_voter_offline(voters[4], true);
         let stamp = quorum.issue_quorum_clock_and_entropy().await.unwrap();
         assert_eq!(stamp.clock_source, ClockSourceKind::QuorumSynchronizedFallback);
+        let next = quorum.issue_quorum_clock_and_entropy().await.unwrap();
+        assert_eq!(next.timestamp_boot, stamp.timestamp_boot);
+        assert_ne!(next.entropy_seed, stamp.entropy_seed);
 
         quorum.set_voter_offline(voters[2], true);
         assert!(quorum.issue_quorum_clock_and_entropy().await.is_err());
