@@ -18,7 +18,6 @@ use fabric_guest_init::{
     CvmSwapAntiRollbackTable, GuestInitError, GuestLifecycleMachine, RestoreEntropySource,
 };
 use fabric_ledger::{FabricLedger, LedgerPolicy};
-use fabric_node::NodeBoundController;
 use fabric_node::packaging::{
     AB_IMAGE_AAD, AbSlot, AirGapEnclaveBundle, ImmutableAbSlotManager, PackagingMode,
     RollingUpgradeNegotiator, SignedRootfsImage,
@@ -60,7 +59,7 @@ use fabric_schema::runtime::{
 };
 use fabric_traits::{
     CasLeaseStore, ContainerRuntime, EndpointTuple, ExecSpec, ExecutionRuntime, FabricError,
-    ListenerState, LoopbackScope, NodeBoundHandler, RemoteRunner, RouteTableSync, RuntimeClaimSpec,
+    ListenerState, LoopbackScope, RemoteRunner, RouteTableSync, RuntimeClaimSpec,
     UsageLedger,
 };
 use fabric_vmm::remote_runner::{Level2RemoteRunner, PipeCutthroughEligibility};
@@ -1257,7 +1256,7 @@ async fn chaos_17_seam_16_zero_repo_change_3_tier_and_4mode_airgap() {
     };
     assert!(bad_bundle.verify_air_gap_pure().is_err());
 
-    // 3. N/N-1 rolling upgrade ABI negotiation + UPS drain --borrow + NodeBound hold evacuation.
+    // 3. N/N-1 rolling upgrade ABI negotiation + UPS drain --borrow.
     assert_eq!(RollingUpgradeNegotiator::negotiate(6, 5).unwrap(), 5);
     assert!(matches!(
         RollingUpgradeNegotiator::negotiate(6, 4),
@@ -1273,11 +1272,4 @@ async fn chaos_17_seam_16_zero_repo_change_3_tier_and_4mode_airgap() {
         .plan_borrow_drain(host_id(1), &[host_id(2), host_id(3)], 25_000)
         .unwrap();
     assert_eq!(drain_plan.total_borrowed, 25_000);
-
-    let nb = NodeBoundController::default();
-    let sid = [0x99; 16];
-    nb.vfio_hotplug(sid, "0000:41:00.0", true).await.unwrap();
-    assert!(nb.block_dormant_if_held(sid).await.unwrap());
-    nb.evacuate_to_host(sid, host_id(2)).await.unwrap();
-    assert!(!nb.block_dormant_if_held(sid).await.unwrap());
 }

@@ -1,11 +1,11 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
-//! `KvmNodeBoundHandler` against a VMM that answers the Cloud Hypervisor API as v55 does: a removed device stays until the guest lets go of it, and a migration only starts when it is asked for and reports its end as an event.
+//! `KvmNodeBoundHandler` against a VMM that answers the Cloud Hypervisor API as v55 does: a removed device stays until the guest lets go of it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,9 +19,7 @@ use fabric_traits::{
     RuntimeClaimSpec, RuntimeHandle,
 };
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
-use fabric_vmm::node_bound::{
-    KvmNodeBoundHandler, MigrationTarget, MigrationTargets, ResourceYield,
-};
+use fabric_vmm::node_bound::{KvmNodeBoundHandler, ResourceYield, SessionMover};
 use fabric_vmm::{CoreKvmRuntime, KvmLevel};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -46,44 +44,27 @@ struct VmmState {
     guest_is_stuck: bool,
     /// Refuse to add a device.
     refuse_devices: bool,
-    /// The event with which a migration ends. Without one, the VMM exits and says nothing.
-    migration_ends_with: Option<&'static str>,
     /// Requests that change something, as `(endpoint, body)`.
     requests: Vec<(String, Value)>,
 }
 
 struct Vmm {
     state: Mutex<VmmState>,
-    events: PathBuf,
 }
 
 impl Vmm {
     /// Serve the API in the slot directory of a VM.
     fn start(slot_dir: PathBuf) -> Arc<Self> {
         let listener = UnixListener::bind(slot_dir.join("ch-api.sock")).unwrap();
-        let vmm = Arc::new(Self {
-            state: Mutex::default(),
-            events: slot_dir.join("vmm.events.json"),
-        });
-        // An event from before the migration, which must not count as its end.
-        fs::write(&vmm.events, "").unwrap();
-        vmm.emit("migration-failed");
+        let vmm = Arc::new(Self { state: Mutex::default() });
         let served = Arc::clone(&vmm);
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                if !served.answer(stream).await {
-                    break;
-                }
+                served.answer(stream).await;
             }
         });
         vmm
-    }
-
-    fn emit(&self, event: &str) {
-        let event = json!({ "source": "vm", "event": event, "properties": null });
-        let mut log = OpenOptions::new().append(true).open(&self.events).unwrap();
-        writeln!(log, "{event:#}\n").unwrap();
     }
 
     fn set(&self, change: impl FnOnce(&mut VmmState)) {
@@ -94,8 +75,7 @@ impl Vmm {
         self.state.lock().unwrap().requests.clone()
     }
 
-    /// Answer one request, and return whether the VMM goes on running.
-    async fn answer(&self, stream: UnixStream) -> bool {
+    async fn answer(&self, stream: UnixStream) {
         let mut stream = BufReader::new(stream);
         let mut line = String::new();
         stream.read_line(&mut line).await.unwrap();
@@ -115,13 +95,12 @@ impl Vmm {
         }
         let mut body = vec![0; length];
         stream.read_exact(&mut body).await.unwrap();
-        let (status, reply, running) = self.handle(&endpoint, &body);
+        let (status, reply) = self.handle(&endpoint, &body);
         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
         stream.write_all((head + &reply).as_bytes()).await.unwrap();
-        running
     }
 
-    fn handle(&self, endpoint: &str, body: &[u8]) -> (&'static str, String, bool) {
+    fn handle(&self, endpoint: &str, body: &[u8]) -> (&'static str, String) {
         const DONE: &str = "204 No Content";
         let mut state = self.state.lock().unwrap();
         if endpoint == "vm.info" {
@@ -129,50 +108,46 @@ impl Vmm {
             let tree: BTreeMap<&String, Value> =
                 state.in_guest.iter().map(|id| (id, json!({ "id": id }))).collect();
             let info = json!({ "state": "Running", "config": { "devices": devices }, "device_tree": tree });
-            return ("200 OK", info.to_string(), true);
+            return ("200 OK", info.to_string());
         }
         let body: Value = serde_json::from_slice(body).unwrap();
         let id = body["id"].as_str().unwrap_or_default().to_owned();
         state.requests.push((endpoint.to_owned(), body));
         match endpoint {
-            "vm.add-device" if state.refuse_devices => ("400 Bad Request", String::new(), true),
+            "vm.add-device" if state.refuse_devices => ("400 Bad Request", String::new()),
             "vm.add-device" => {
                 state.configured.insert(id.clone());
                 state.in_guest.insert(id);
-                ("200 OK", "{}".into(), true)
+                ("200 OK", "{}".into())
             }
             "vm.remove-device" => {
                 state.configured.remove(&id);
                 if !state.guest_is_stuck {
                     state.in_guest.remove(&id);
                 }
-                (DONE, String::new(), true)
-            }
-            "vm.send-migration" => {
-                self.emit("migration-starting");
-                if let Some(event) = state.migration_ends_with {
-                    self.emit(event);
-                }
-                let stays = matches!(state.migration_ends_with, Some("migration-failed"));
-                (DONE, String::new(), stays)
+                (DONE, String::new())
             }
             other => panic!("unexpected request {other}"),
         }
     }
 }
 
-/// Tells where each host would listen, and records who was asked.
-#[derive(Default)]
-struct Targets(Mutex<Vec<([u8; 16], HostId)>>);
+/// Ends sessions as a move does, or fails, and records who was asked.
+struct Mover {
+    runtime: Arc<CoreKvmRuntime<CloudHypervisorDriver>>,
+    session: RuntimeHandle,
+    fails: AtomicBool,
+    asked: Mutex<Vec<([u8; 16], HostId)>>,
+}
 
 #[async_trait]
-impl MigrationTargets for Targets {
-    async fn prepare(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<MigrationTarget> {
-        self.0.lock().unwrap().push((session_id, target_host));
-        Ok(MigrationTarget {
-            destination_url: "tcp:192.0.2.7:4900".into(),
-            tls_dir: Some("/etc/example/tls".into()),
-        })
+impl SessionMover for Mover {
+    async fn move_session(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()> {
+        self.asked.lock().unwrap().push((session_id, target_host));
+        if self.fails.load(Ordering::Relaxed) {
+            return Err(FabricError::Transport("the workspace did not arrive".into()));
+        }
+        self.runtime.quiesce(&self.session).await
     }
 }
 
@@ -181,7 +156,7 @@ struct Rig {
     runtime: Arc<CoreKvmRuntime<CloudHypervisorDriver>>,
     session: RuntimeHandle,
     vmm: Arc<Vmm>,
-    targets: Arc<Targets>,
+    mover: Arc<Mover>,
     yields: UnboundedReceiver<ResourceYield>,
     _state_dir: tempfile::TempDir,
 }
@@ -216,15 +191,20 @@ async fn rig(unplug_timeout: Duration) -> Rig {
     let slots: Vec<_> = fs::read_dir(state_dir.path().join("ch-vms")).unwrap().collect();
     let [slot] = &slots[..] else { panic!("one VM has one slot") };
     let vmm = Vmm::start(slot.as_ref().unwrap().path());
-    let targets = Arc::new(Targets::default());
+    let mover = Arc::new(Mover {
+        runtime: Arc::clone(&runtime),
+        session: session.clone(),
+        fails: AtomicBool::new(false),
+        asked: Mutex::default(),
+    });
     let (sender, yields) = mpsc::unbounded_channel();
     let handler = KvmNodeBoundHandler::new(
         Arc::clone(&runtime),
-        Arc::clone(&targets) as Arc<dyn MigrationTargets>,
+        Arc::clone(&mover) as Arc<dyn SessionMover>,
         sender,
         unplug_timeout,
     );
-    Rig { handler, runtime, session, vmm, targets, yields, _state_dir: state_dir }
+    Rig { handler, runtime, session, vmm, mover, yields, _state_dir: state_dir }
 }
 
 #[tokio::test]
@@ -296,20 +276,17 @@ async fn an_address_that_is_not_one_never_reaches_the_vmm() {
 
 #[tokio::test]
 async fn a_vm_moves_once_it_holds_no_device() {
-    let Rig { handler, runtime, session, vmm, targets, _state_dir, .. } = rig(PATIENT).await;
-    vmm.set(|state| state.migration_ends_with = Some("migration-finished"));
+    let Rig { handler, runtime, session, mover, _state_dir, .. } = rig(PATIENT).await;
     handler.vfio_hotplug(SESSION, GPU, true).await.unwrap();
     assert!(matches!(
         handler.evacuate_to_host(SESSION, THERE).await,
         Err(FabricError::HeldNodeBound(_))
     ));
-    assert_eq!(*targets.0.lock().unwrap(), []);
+    assert_eq!(*mover.asked.lock().unwrap(), []);
     handler.vfio_hotplug(SESSION, GPU, false).await.unwrap();
 
     handler.evacuate_to_host(SESSION, THERE).await.unwrap();
-    assert_eq!(*targets.0.lock().unwrap(), [(SESSION, THERE)]);
-    let sent = json!({ "destination_url": "tcp:192.0.2.7:4900", "tls_dir": "/etc/example/tls" });
-    assert_eq!(vmm.requests().last(), Some(&("vm.send-migration".to_owned(), sent)));
+    assert_eq!(*mover.asked.lock().unwrap(), [(SESSION, THERE)]);
     // The session has ended on this host.
     for gone in [
         runtime.instance_status(&session).await.map(drop),
@@ -320,23 +297,33 @@ async fn a_vm_moves_once_it_holds_no_device() {
 }
 
 #[tokio::test]
-async fn a_vm_whose_migration_did_not_finish_stays() {
-    for end in [Some("migration-failed"), None] {
-        let Rig { handler, runtime, session, vmm, _state_dir, .. } = rig(PATIENT).await;
-        vmm.set(|state| state.migration_ends_with = end);
-        assert!(
-            matches!(handler.evacuate_to_host(SESSION, THERE).await, Err(FabricError::Transport(_))),
-            "{end:?}"
-        );
-        runtime.instance_status(&session).await.unwrap();
-    }
+async fn a_vm_whose_move_did_not_finish_stays() {
+    let Rig { handler, runtime, session, mover, _state_dir, .. } = rig(PATIENT).await;
+    mover.fails.store(true, Ordering::Relaxed);
+    assert!(matches!(handler.evacuate_to_host(SESSION, THERE).await, Err(FabricError::Transport(_))));
+    runtime.instance_status(&session).await.unwrap();
+    // It is no longer on its way, so it can get a device again.
+    handler.vfio_hotplug(SESSION, GPU, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_vm_gets_no_device_while_it_moves() {
+    let Rig { handler, runtime, vmm, _state_dir, .. } = rig(PATIENT).await;
+    let hold = runtime.hold_for_move(SESSION).await.unwrap();
+    assert!(handler.block_dormant_if_held(SESSION).await.unwrap());
+    let plugged = handler.vfio_hotplug(SESSION, GPU, true);
+    tokio::pin!(plugged);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut plugged).await.is_err());
+    assert_eq!(vmm.requests(), []);
+    drop(hold);
+    plugged.await.unwrap();
 }
 
 #[tokio::test]
 async fn a_vm_that_is_at_its_target_does_not_move() {
-    let Rig { handler, vmm, _state_dir, .. } = rig(PATIENT).await;
+    let Rig { handler, mover, _state_dir, .. } = rig(PATIENT).await;
     handler.evacuate_to_host(SESSION, HERE).await.unwrap();
-    assert_eq!(vmm.requests(), []);
+    assert_eq!(*mover.asked.lock().unwrap(), []);
 }
 
 #[tokio::test]

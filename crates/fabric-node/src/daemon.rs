@@ -68,6 +68,7 @@ use fabric_traits::{AdoptionPosture, HostAdoptionBridge};
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::core_vmm::driver::CoreVmmDriver;
 use fabric_vmm::guest_owner::OwnerStore;
+use fabric_vmm::node_bound::MoveHold;
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -1176,11 +1177,11 @@ pub(crate) enum PeerFrameOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct RemoteVmMigrateReq {
+pub(crate) struct RemoteVmMigrateReq {
     #[n(0)]
-    vm_id_hex: String,
+    pub(crate) vm_id_hex: String,
     #[n(1)]
-    target_peer: String,
+    pub(crate) target_peer: String,
 }
 
 pub const ROOTFS_BLOCK_SIZE: usize = 1024 * 1024;
@@ -3342,8 +3343,13 @@ impl FabricDaemon {
             PeerFrameOp::VmMigrateRemote => {
                 let req: RemoteVmMigrateReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmMigrateRemote: {e}")))?;
+                let vm_id_hex = self
+                    .resolve_local_vm_id(&req.vm_id_hex)
+                    .await
+                    .ok_or_else(|| FabricError::NotFound(format!("vm {} not found", req.vm_id_hex)))?;
+                let _hold = self.hold_vm_for_move(&vm_id_hex).await?;
                 let res = self
-                    .vm_migrate_local_live(&req.vm_id_hex, &req.target_peer)
+                    .vm_migrate_local_live(&vm_id_hex, &req.target_peer)
                     .await?;
                 let bytes = minicbor::to_vec(&res).map_err(|e| {
                     FabricError::InvalidState(format!("encode VmMigrateRemote resp: {e}"))
@@ -3354,7 +3360,7 @@ impl FabricDaemon {
                 let vm_id_hex: String = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode WorkspacePackRemote: {e}"))
                 })?;
-                let manifest = self.pack_local_workspace(&vm_id_hex).await?;
+                let manifest = self.pack_workspace_to_boot(&vm_id_hex).await?;
                 let bytes = minicbor::to_vec(&manifest).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspaceBundleManifest: {e}"))
                 })?;
@@ -5836,7 +5842,20 @@ impl FabricDaemon {
         Ok(dirty_count)
     }
 
-    async fn vm_migrate_local_live(
+    /// Hold the local VM `vm_id_hex` for a move to another host. Fails with `HeldNodeBound` while a device is passed through to it.
+    async fn hold_vm_for_move(&self, vm_id_hex: &str) -> FabricResult<Option<MoveHold>> {
+        let vm_id = self
+            .vms
+            .lock()
+            .await
+            .get(vm_id_hex)
+            .map(|vm| vm.vm_id)
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        self.slots.hold_for_move(vm_id).await
+    }
+
+    /// Move a running local VM to `target_peer`, with its memory, disk, workspace, swap and address. The caller holds the VM for the move.
+    pub(crate) async fn vm_migrate_local_live(
         &self,
         vm_id_hex: &str,
         target_peer: &str,
@@ -5877,7 +5896,7 @@ impl FabricDaemon {
         ))
     }
 
-    async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
+    pub(crate) async fn vm_migrate(&self, vm_id_hex: &str, target_peer: &str) -> FabricResult<DaemonControlResp> {
         let src_loc = self.resolve_vm_owner(vm_id_hex).await?;
         let local_name = self.identity.node_name.clone();
         let dst_peer = if self.is_this_node(target_peer).await {
@@ -5913,6 +5932,11 @@ impl FabricDaemon {
                 "vm {src_vm_id_hex} is already running on {dst_node}"
             )));
         }
+
+        let _hold = match &src_loc {
+            VmLocation::Local(id) => self.hold_vm_for_move(id).await?,
+            VmLocation::Remote(_) => None,
+        };
 
         // Prefer live pre-copy RAM migration on unified ARM64 `core.vmm` pairs (`M21-4`)
         // or same-arch Linux `core.kvm` pairs (`M20-1`), forwarding to the owning peer
@@ -5997,7 +6021,7 @@ impl FabricDaemon {
 
         // 1. Pack source workspace into CAS.
         let manifest = match &src_loc {
-            VmLocation::Local(_) => self.pack_local_workspace(&src_vm_id_hex).await?,
+            VmLocation::Local(_) => self.pack_workspace_to_boot(&src_vm_id_hex).await?,
             VmLocation::Remote(r) => {
                 let payload = minicbor::to_vec(&src_vm_id_hex).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspacePackRemote: {e}"))
