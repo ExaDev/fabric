@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod resize_consolidate;
+pub mod sleep_gate;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};

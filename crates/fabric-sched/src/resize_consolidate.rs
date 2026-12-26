@@ -1,7 +1,7 @@
 //! Live vertical resize (`virtio-mem` / `ACPI` / `PSCI`), dwell-gated `T_consolidate`
 //! bin-packing consolidation, and thermal/battery hysteresis power scheduling policies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
@@ -9,6 +9,7 @@ use fabric_traits::{FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
 
 use crate::SynchronicityClass;
+use crate::sleep_gate::{SleepGate, SleepProposal};
 
 /// Bounds and block alignment governing live vertical resize for a workload allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +165,13 @@ pub struct ConsolidationMove {
     pub dwell_elapsed_ms: u64,
 }
 
+/// Moves that empty hosts, and the hosts that sleep once their moves are done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidationPlan {
+    pub moves: Vec<ConsolidationMove>,
+    pub sleep: SleepProposal,
+}
+
 /// Dwell-gated bin-packing consolidation planner (`T_consolidate` anchored on `BootTime`).
 #[derive(Debug)]
 pub struct ConsolidationPlanner {
@@ -181,24 +189,19 @@ impl ConsolidationPlanner {
         }
     }
 
-    /// Evaluate underutilized hosts across `CLOCK_BOOTTIME`, resetting timers if load returns and
-    /// skipping pinned `node_bound` workloads or `anti_affinity_sites` violations.
+    /// Plan which hosts to empty and put to sleep.
+    ///
+    /// A host qualifies once its load has been low for `T_consolidate`, which starts again when the load returns. It is emptied completely or not at all, and only when `gate` lets it sleep, so no workload moves without a host going to sleep for it. A host with a `node_bound` workload stays. No workload goes to a host that is asleep, that this plan empties, or that is in one of the workload's `anti_affinity_sites`, and a host that receives a workload stays awake.
     pub fn evaluate(
         &mut self,
         now_boot: BootTime,
         hosts: &[HostConsolidationSnapshot],
         workloads: &[ConsolidatableWorkload],
-    ) -> Vec<ConsolidationMove> {
-        let mut free_by_host: BTreeMap<HostId, (u64, u64, String)> = BTreeMap::new();
+        mut gate: SleepGate<'_>,
+    ) -> ConsolidationPlan {
+        let mut free_by_host: BTreeMap<HostId, (u64, u64)> = BTreeMap::new();
         for host in hosts {
-            free_by_host.insert(
-                host.host_id,
-                (
-                    host.free_cpu_millis,
-                    host.free_mem_bytes,
-                    host.fault_domain.site.clone(),
-                ),
-            );
+            free_by_host.insert(host.host_id, (host.free_cpu_millis, host.free_mem_bytes));
             let max_util = host.cpu_util_pct.max(host.mem_util_pct);
             if max_util <= self.low_util_threshold_pct {
                 self.low_util_since.entry(host.host_id).or_insert(now_boot);
@@ -206,60 +209,60 @@ impl ConsolidationPlanner {
                 self.low_util_since.remove(&host.host_id);
             }
         }
+        // The densest destination comes first.
+        let mut destinations: Vec<&HostConsolidationSnapshot> = hosts.iter().collect();
+        destinations.sort_by_key(|dst| std::cmp::Reverse((dst.cpu_util_pct, dst.mem_util_pct)));
 
         let mut moves = Vec::new();
+        let mut receivers = BTreeSet::new();
         for src in hosts {
             let Some(&since) = self.low_util_since.get(&src.host_id) else {
                 continue;
             };
-            let elapsed = now_boot.saturating_sub_ms(since);
-            if elapsed < self.dwell_t_consolidate_ms {
+            let dwell_elapsed_ms = now_boot.saturating_sub_ms(since);
+            if dwell_elapsed_ms < self.dwell_t_consolidate_ms
+                || receivers.contains(&src.host_id)
+                || gate.is_asleep(&src.host_id)
+                || gate.check(src.host_id).is_err()
+            {
+                continue;
+            }
+            let mut to_move = workloads.iter().filter(|w| w.host_id == src.host_id);
+            if to_move.clone().any(|w| w.node_bound) {
                 continue;
             }
 
-            let src_workloads: Vec<&ConsolidatableWorkload> = workloads
-                .iter()
-                .filter(|w| w.host_id == src.host_id)
-                .collect();
-            if src_workloads.is_empty() || src_workloads.iter().any(|w| w.node_bound) {
+            let mut free = free_by_host.clone();
+            let drained: Option<Vec<ConsolidationMove>> = to_move.try_fold(Vec::new(), |mut planned, w| {
+                let dst = destinations.iter().find(|dst| {
+                    dst.host_id != src.host_id
+                        && !gate.is_asleep(&dst.host_id)
+                        && !w.anti_affinity_sites.contains(&dst.fault_domain.site)
+                        && free
+                            .get(&dst.host_id)
+                            .is_some_and(|(cpu, mem)| *cpu >= w.cpu_millis && *mem >= w.mem_bytes)
+                })?;
+                let (cpu, mem) = free.get_mut(&dst.host_id)?;
+                *cpu -= w.cpu_millis;
+                *mem -= w.mem_bytes;
+                planned.push(ConsolidationMove {
+                    entity_id: w.entity_id,
+                    from_host: src.host_id,
+                    to_host: dst.host_id,
+                    dwell_elapsed_ms,
+                });
+                Some(planned)
+            });
+            let Some(drained) = drained else {
                 continue;
-            }
-
-            // Pick densest non-drained destination with highest utilization still able to fit workloads.
-            let mut candidates: Vec<&HostConsolidationSnapshot> = hosts
-                .iter()
-                .filter(|dst| dst.host_id != src.host_id)
-                .collect();
-            candidates.sort_by_key(|dst| std::cmp::Reverse((dst.cpu_util_pct, dst.mem_util_pct)));
-
-            for w in src_workloads {
-                let mut placed = false;
-                for dst in &candidates {
-                    if let Some((free_cpu, free_mem, dst_site)) = free_by_host.get_mut(&dst.host_id)
-                    {
-                        if w.anti_affinity_sites.iter().any(|s| s == dst_site) {
-                            continue;
-                        }
-                        if *free_cpu >= w.cpu_millis && *free_mem >= w.mem_bytes {
-                            *free_cpu = free_cpu.saturating_sub(w.cpu_millis);
-                            *free_mem = free_mem.saturating_sub(w.mem_bytes);
-                            moves.push(ConsolidationMove {
-                                entity_id: w.entity_id,
-                                from_host: src.host_id,
-                                to_host: dst.host_id,
-                                dwell_elapsed_ms: elapsed,
-                            });
-                            placed = true;
-                            break;
-                        }
-                    }
-                }
-                if !placed {
-                    break;
-                }
+            };
+            if gate.admit(src.host_id).is_ok() {
+                free_by_host = free;
+                receivers.extend(drained.iter().map(|m| m.to_host));
+                moves.extend(drained);
             }
         }
-        moves
+        ConsolidationPlan { moves, sleep: gate.into_proposal() }
     }
 }
 
@@ -386,6 +389,7 @@ impl PowerSchedulePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sleep_gate::{AwakeRequirements, SleepState};
 
     fn ent(v: u8) -> EntityId {
         EntityId([v; 32])
@@ -478,33 +482,39 @@ mod tests {
             anti_affinity_sites: vec![],
         }];
 
+        let (state, required) = (SleepState::default(), AwakeRequirements::default());
+        let gate = || SleepGate::new(&state, &required).unwrap();
         let t0 = BootTime::from_millis(1_000);
-        assert!(planner.evaluate(t0, &hosts_idle, &workloads).is_empty());
+        assert!(planner.evaluate(t0, &hosts_idle, &workloads, gate()).moves.is_empty());
 
         // Spike util at t0 + 5s -> timer resets!
         let mut spiked = hosts_idle.clone();
         spiked[0].cpu_util_pct = 80;
         assert!(
             planner
-                .evaluate(t0.saturating_add_ms(5_000), &spiked, &workloads)
+                .evaluate(t0.saturating_add_ms(5_000), &spiked, &workloads, gate())
+                .moves
                 .is_empty()
         );
         // Back to idle at t0 + 6s, then check at t0 + 12s (only 6s elapsed since reset < 10s dwell).
         assert!(
             planner
-                .evaluate(t0.saturating_add_ms(6_000), &hosts_idle, &workloads)
+                .evaluate(t0.saturating_add_ms(6_000), &hosts_idle, &workloads, gate())
+                .moves
                 .is_empty()
         );
         assert!(
             planner
-                .evaluate(t0.saturating_add_ms(12_000), &hosts_idle, &workloads)
+                .evaluate(t0.saturating_add_ms(12_000), &hosts_idle, &workloads, gate())
+                .moves
                 .is_empty()
         );
 
         // At t0 + 16s (10s since reset), consolidation triggers!
-        let moves = planner.evaluate(t0.saturating_add_ms(16_000), &hosts_idle, &workloads);
-        assert_eq!(moves.len(), 1);
-        assert_eq!(moves[0].to_host, h(2));
+        let plan = planner.evaluate(t0.saturating_add_ms(16_000), &hosts_idle, &workloads, gate());
+        assert_eq!(plan.moves.len(), 1);
+        assert_eq!(plan.moves[0].to_host, h(2));
+        assert_eq!(plan.sleep.hosts, BTreeSet::from([h(1)]));
 
         // Node-bound pinned workload never evacuates.
         let pinned = vec![ConsolidatableWorkload {
@@ -517,9 +527,90 @@ mod tests {
         }];
         assert!(
             planner
-                .evaluate(t0.saturating_add_ms(20_000), &hosts_idle, &pinned)
+                .evaluate(t0.saturating_add_ms(20_000), &hosts_idle, &pinned, gate())
+                .moves
                 .is_empty()
         );
+    }
+
+    /// Hosts 1 to `utils.len()`, each with its utilisation and room for four units, after `T_consolidate` at low load.
+    fn plan_after_dwell(
+        utils: &[u8],
+        placed: &[(u8, u8)],
+        required: &AwakeRequirements,
+    ) -> ConsolidationPlan {
+        let hosts: Vec<_> = (1..)
+            .zip(utils)
+            .map(|(v, util)| HostConsolidationSnapshot {
+                host_id: h(v),
+                fault_domain: FaultDomainTuple {
+                    site: "site-a".into(),
+                    host: format!("h{v}"),
+                    rack_or_switch: None,
+                    shared_domain_id: None,
+                    asn: None,
+                },
+                cpu_util_pct: *util,
+                mem_util_pct: *util,
+                free_cpu_millis: 4,
+                free_mem_bytes: 4,
+            })
+            .collect();
+        let workloads: Vec<_> = (1..)
+            .zip(placed)
+            .map(|(v, (host, units))| ConsolidatableWorkload {
+                entity_id: ent(v),
+                host_id: h(*host),
+                cpu_millis: u64::from(*units),
+                mem_bytes: u64::from(*units),
+                node_bound: false,
+                anti_affinity_sites: vec![],
+            })
+            .collect();
+        let state = SleepState::default();
+        let mut planner = ConsolidationPlanner::new(25, 1_000);
+        let mut plan = |now| {
+            let gate = SleepGate::new(&state, required).unwrap();
+            planner.evaluate(BootTime::from_millis(now), &hosts, &workloads, gate)
+        };
+        plan(0);
+        plan(1_000)
+    }
+
+    fn routes(plan: &ConsolidationPlan) -> Vec<(HostId, HostId)> {
+        plan.moves.iter().map(|m| (m.from_host, m.to_host)).collect()
+    }
+
+    #[test]
+    fn a_host_is_emptied_completely_or_not_at_all() {
+        // The second workload of host 1 fits nowhere.
+        let plan = plan_after_dwell(&[10, 60], &[(1, 1), (1, 4)], &AwakeRequirements::default());
+        assert_eq!(routes(&plan), []);
+        assert!(plan.sleep.hosts.is_empty());
+    }
+
+    #[test]
+    fn no_workload_moves_to_a_host_that_goes_to_sleep() {
+        let plan = plan_after_dwell(&[10, 11, 60], &[(1, 1), (2, 1)], &AwakeRequirements::default());
+        assert_eq!(routes(&plan), [(h(1), h(3)), (h(2), h(3))]);
+        assert_eq!(plan.sleep.hosts, BTreeSet::from([h(1), h(2)]));
+
+        // With no other destination, host 2 takes the workload of host 1 and stays awake.
+        let plan = plan_after_dwell(&[10, 11], &[(1, 1), (2, 1)], &AwakeRequirements::default());
+        assert_eq!(routes(&plan), [(h(1), h(2))]);
+        assert_eq!(plan.sleep.hosts, BTreeSet::from([h(1)]));
+    }
+
+    #[test]
+    fn nothing_moves_for_a_host_that_has_to_stay_awake() {
+        let required = AwakeRequirements {
+            voters: BTreeSet::from([h(1), h(2), h(3)]),
+            t_quorum: 2,
+            ..Default::default()
+        };
+        let plan = plan_after_dwell(&[10, 11, 60], &[(1, 1), (2, 1)], &required);
+        assert_eq!(routes(&plan), [(h(1), h(3))]);
+        assert_eq!(plan.sleep.hosts, BTreeSet::from([h(1)]));
     }
 
     #[test]

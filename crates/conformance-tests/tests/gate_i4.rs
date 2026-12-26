@@ -33,6 +33,7 @@ use fabric_sched::resize_consolidate::{
     ConsolidatableWorkload, ConsolidationPlanner, HostConsolidationSnapshot, HostPowerTelemetry,
     LiveAllocation, PowerPosture, PowerSchedulePolicy, ResizeBounds, VerticalResizeController,
 };
+use fabric_sched::sleep_gate::{AwakeRequirements, SleepGate, SleepState};
 use fabric_traits::{
     AdoptionPosture, CheckpointHandle, ExecutionRuntime, FabricError, FabricResult,
     HostAdoptionBridge, NodeBoundHandler, PreemptReason, RuntimeClaimSpec, RuntimeHandle,
@@ -386,10 +387,19 @@ fn gate_i4_resize_consolidation_and_power_scheduling() {
     }];
 
     let t0 = BootTime::from_millis(50_000);
-    assert!(consolidator.evaluate(t0, &snaps, &workloads).is_empty());
-    let moves = consolidator.evaluate(t0.saturating_add_ms(5_500), &snaps, &workloads);
-    assert_eq!(moves.len(), 1);
-    assert_eq!(moves[0].to_host, host_b);
+    let mut sleep = SleepState::default();
+    let required = AwakeRequirements {
+        voters: [host_a, host_b].into(),
+        t_quorum: 1,
+        ..AwakeRequirements::default()
+    };
+    let gate = SleepGate::new(&sleep, &required).unwrap();
+    assert!(consolidator.evaluate(t0, &snaps, &workloads, gate.clone()).moves.is_empty());
+    let plan = consolidator.evaluate(t0.saturating_add_ms(5_500), &snaps, &workloads, gate);
+    assert_eq!(plan.moves.len(), 1);
+    assert_eq!(plan.moves[0].to_host, host_b);
+    sleep.commit(&plan.sleep, &required).unwrap();
+    assert_eq!(*sleep.sleeping(), [host_a].into());
 
     let mut power = PowerSchedulePolicy::new(5_000);
     power.update(
