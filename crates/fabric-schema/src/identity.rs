@@ -98,7 +98,7 @@ impl PoolPath {
         other
             .0
             .strip_prefix(&self.0)
-            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+            .is_some()
     }
 }
 

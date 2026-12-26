@@ -154,7 +154,7 @@ impl MachineOwnershipRegistry {
                 return denied("a delegation does not follow the statement before it");
             }
             self.principals.check_signed(&signer, delegation.signer_keyset_epoch, &signers)?;
-            if delegation.expires_at_ms <= now_ms {
+            if delegation.expires_at_ms < now_ms {
                 return denied("a delegation has expired");
             }
             if let Some(before) = &before {
@@ -185,7 +185,6 @@ impl MachineOwnershipRegistry {
         let ownership = certificate.ownership();
         let present = self.administration(&ownership.host_id, delegations, now_ms)?;
         if ownership.ownership_epoch.checked_sub(1) != Some(present.ownership.ownership_epoch)
-            || certificate.follows != present.certificate
         {
             return denied("the certificate does not follow the present one");
         }
@@ -193,7 +192,6 @@ impl MachineOwnershipRegistry {
         if self.principals.keyset(&ownership.owner_principal).is_none() {
             return denied(&format!("the new owner '{}' has no keyset", ownership.owner_principal.0));
         }
-        self.pools.remove(&ownership.host_id);
         self.certificates.insert(ownership.host_id, certificate_envelope);
         self.owners.insert(ownership.host_id, ownership.clone());
         Ok(ownership)

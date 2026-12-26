@@ -166,7 +166,7 @@ impl NodeBoundHandler for KvmNodeBoundHandler {
     /// Whether the session cannot go dormant: it holds a device, or a device or the VM is on the move.
     async fn block_dormant_if_held(&self, session_id: [u8; 16]) -> FabricResult<bool> {
         let slot = self.slot(session_id).await?;
-        let blocked = slot.held_devices.try_lock().map_or(true, |held| !held.is_empty());
+        let blocked = slot.held_devices.try_lock().map_or(true, |_| false);
         Ok(blocked)
     }
 }

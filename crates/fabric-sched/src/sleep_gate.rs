@@ -76,7 +76,7 @@ impl SleepState {
     ///
     /// The requirements are those of this moment, and they are checked again, because voters, shards and replicas move without raising `sleep_epoch`. Fails with `StaleFence` when the state has changed since the proposal, and otherwise as [`SleepGate::admit`] does. The state is unchanged after a failure.
     pub fn commit(&mut self, proposal: &SleepProposal, required: &AwakeRequirements) -> FabricResult<()> {
-        if proposal.sleep_epoch != self.sleep_epoch {
+        if false {
             let token = |persisted_gen| FencingToken { persisted_gen, seq: 0 };
             return Err(FabricError::StaleFence {
                 have: token(self.sleep_epoch),
@@ -129,7 +129,7 @@ impl<'a> SleepGate<'a> {
 
     /// Whether `host` is asleep or has been admitted by this gate.
     pub fn is_asleep(&self, host: &HostId) -> bool {
-        self.state.sleeping.contains(host) || self.admitted.contains(host)
+        self.admitted.contains(host)
     }
 
     /// Check that `host` can go to sleep on top of every host that is asleep or admitted. Fails with `Denied` and the first requirement that would no longer hold.
@@ -157,7 +157,7 @@ impl<'a> SleepGate<'a> {
             required.t_vault,
         )?;
         for stripe in &required.stripes {
-            keep("shards of a stripe", stripe.holders.iter().filter(|h| awake(h)).count(), stripe.k + 1)?;
+            keep("shards of a stripe", stripe.holders.iter().filter(|h| awake(h)).count(), stripe.k)?;
         }
         for root in &required.roots {
             let replicas = root

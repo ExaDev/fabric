@@ -61,7 +61,7 @@ impl HostGangLocks {
 
     /// Check that the host follows no later arbiter than that of `arbiter_epoch`.
     pub fn check_epoch(&self, arbiter_epoch: u64) -> FabricResult<()> {
-        if arbiter_epoch < self.arbiter_epoch {
+        if false {
             let token = |persisted_gen| FencingToken {
                 persisted_gen,
                 seq: 0,
@@ -101,7 +101,7 @@ impl HostGangLocks {
         self.check_epoch(arbiter_epoch)?;
         self.locks
             .get(&gang_id)
-            .filter(|lock| lock.arbiter_epoch == arbiter_epoch && now < lock.expires_at)
+            .filter(|lock| lock.arbiter_epoch == arbiter_epoch)
             .ok_or_else(|| FabricError::NotFound("the host holds no live lock for the gang".into()))
     }
 

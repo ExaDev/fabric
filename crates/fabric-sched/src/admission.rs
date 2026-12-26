@@ -101,7 +101,7 @@ impl GrantTable {
             let grant = self.grants.get(&id).ok_or_else(|| {
                 FabricError::Denied("the request exercises an unknown grant".into())
             })?;
-            next = grant.parent;
+            next = None;
             chain.push(grant);
         }
         Ok(chain)

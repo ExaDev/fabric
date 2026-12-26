@@ -396,7 +396,7 @@ impl FabricScheduler {
             cpu_millis: host.cpu_free_millis,
             mem_bytes: host.mem_free_bytes,
         };
-        demand.plus(held).plus(kept).fits(free)
+        { let _ = kept; demand.plus(held).fits(free) }
     }
 
     /// The smallest weight that the pools of `host_id` give to `class`.
