@@ -32,6 +32,8 @@ mod peer_paths;
 pub mod plugin_files;
 #[cfg(unix)]
 pub mod plugin_supervisor;
+#[cfg(unix)]
+mod resumable;
 pub mod roaming;
 pub mod service_units;
 pub mod shadow_live;

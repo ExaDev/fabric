@@ -51,6 +51,7 @@ name = "fabricd"
 path = "src/bin/fabricd.rs"
 
 [dev-dependencies]
+fabric-guest-init = { path = "../fabric-guest-init" }
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
@@ -58,5 +59,4 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ext4-view.workspace = true
-fabric-guest-init = { path = "../fabric-guest-init" }
 rustix = { version = "1", features = ["mount"] }
