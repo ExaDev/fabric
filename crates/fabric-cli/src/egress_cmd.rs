@@ -1,0 +1,107 @@
+//! `fabric egress`: the servers that microVMs reach through the egress gateway of their host, with a credential they never have.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::Path;
+
+use clap::{Args, Subcommand};
+use fabric_node::daemon::{parse_host_id_hex, send_daemon_request, DaemonControlReq, DaemonControlResp};
+use fabric_node::egress::Credential;
+use fabric_proxy::egress::{EgressRoute, Injection};
+use fabric_schema::identity::HostId;
+
+#[derive(Subcommand)]
+pub enum EgressSubCmd {
+    /// Add or replace a route, whose credential is read from standard input. A microVM then uses http://127.0.0.1:4310/<NAME>/ in place of the server.
+    Put(PutArgs),
+    /// Remove a route and its credential from every host.
+    Remove { name: String },
+    /// Show the routes that this host is a gateway or holder of.
+    List,
+}
+
+#[derive(Args)]
+pub struct PutArgs {
+    name: String,
+    /// Server to reach, always over TLS, with its port if that is not 443.
+    #[arg(long)]
+    server: String,
+    /// Path on the server that requests stay below.
+    #[arg(long, default_value = "")]
+    base_path: String,
+    /// Send the credential as the password of this user, not as a bearer token.
+    #[arg(long, conflicts_with = "header")]
+    basic_user: Option<String>,
+    /// Send the credential as this header field, not as a bearer token.
+    #[arg(long)]
+    header: Option<String>,
+    /// Name of a microVM that may use the route.
+    #[arg(long = "vm", required = true)]
+    vms: Vec<String>,
+    /// Id of a host that may use the credential for its microVMs.
+    #[arg(long = "gateway", required = true, value_parser = parse_host_id_hex)]
+    gateways: Vec<HostId>,
+    /// Id of a host that keeps a share of the credential's key.
+    #[arg(long = "holder", required = true, value_parser = parse_host_id_hex)]
+    holders: Vec<HostId>,
+    /// How many of the holders are needed to open the credential.
+    #[arg(long)]
+    threshold: u8,
+}
+
+/// The request for `args`, with the credential from `input`. One line end after it is not part of it.
+fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> {
+    let mut credential = Credential(Vec::new());
+    input
+        .read_to_end(&mut credential.0)
+        .map_err(|e| format!("read the credential: {e}"))?;
+    if credential.0.ends_with(b"\n") {
+        credential.0.pop();
+    }
+    if credential.0.is_empty() {
+        return Err("standard input has no credential".into());
+    }
+    let injection = match (args.basic_user, args.header) {
+        (Some(user), _) => Injection::Basic { user },
+        (None, Some(name)) => Injection::Header { name },
+        (None, None) => Injection::Bearer,
+    };
+    Ok(DaemonControlReq::EgressRoutePut {
+        route: EgressRoute {
+            name: args.name,
+            server: args.server,
+            base_path: args.base_path,
+            injection,
+            vms: args.vms.into_iter().collect(),
+            gateways: args.gateways.into_iter().collect(),
+        },
+        credential,
+        threshold: args.threshold,
+        holders: args.holders.into_iter().collect::<BTreeSet<_>>(),
+    })
+}
+
+fn describe(route: &EgressRoute) -> String {
+    let vms: Vec<&str> = route.vms.iter().map(String::as_str).collect();
+    format!("{} https://{}{} vms={}", route.name, route.server, route.base_path, vms.join(","))
+}
+
+pub async fn run_egress_cmd(action: EgressSubCmd, socket: &Path) -> Result<String, String> {
+    let request = match action {
+        EgressSubCmd::Put(args) => put(args, std::io::stdin())?,
+        EgressSubCmd::Remove { name } => DaemonControlReq::EgressRouteRemove { name },
+        EgressSubCmd::List => DaemonControlReq::EgressRoutes,
+    };
+    match send_daemon_request(socket, &request).await.map_err(|e| e.to_string())? {
+        DaemonControlResp::EgressRouteChanged { unreached } if unreached.is_empty() => Ok("done".into()),
+        DaemonControlResp::EgressRouteChanged { unreached } => Ok(format!(
+            "done, but these peers were not reached and may still have the earlier route: {}",
+            unreached.join(", ")
+        )),
+        DaemonControlResp::EgressRoutes(routes) => {
+            Ok(routes.iter().map(describe).collect::<Vec<_>>().join("\n"))
+        }
+        DaemonControlResp::Error { message } => Err(message),
+        other => Err(format!("unexpected answer: {other:?}")),
+    }
+}
