@@ -37,8 +37,12 @@ fabric-remexec-preload = { path = "../fabric-remexec-preload" }
 fabric-cuda-shim = { path = "../fabric-cuda-shim" }
 tempfile = "3"
 serde_json.workspace = true
-remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
+cascade-leasefs.workspace = true
+overwire.workspace = true
+remexec.workspace = true
+wire-mesh-tokio.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "74026600a0080777afd4cbe5d2bd07d795579c4d" }
-devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }
+sockbridge.workspace = true
+devlease.workspace = true
+linkd-fabric.workspace = true

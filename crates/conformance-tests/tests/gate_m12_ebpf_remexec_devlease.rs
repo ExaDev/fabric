@@ -29,7 +29,7 @@ use fabric_sched::{
 };
 use fabric_schema::clock::BootTime;
 use fabric_schema::exec::{HermeticMemoizeKey, MemoizeEntry};
-use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
+use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, MemberId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::resources::PairwiseLinkTier;
@@ -63,6 +63,7 @@ fn sample_fault_domain(site: &str, host: &str) -> FaultDomainTuple {
 #[tokio::test]
 async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
     let host = HostId([0x12; 32]);
+    let member = MemberId([0xed; 32]);
     let ent_a = EntityId([0xaa; 32]);
     let ent_b = EntityId([0xbb; 32]);
 
@@ -70,7 +71,7 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         BindEnforcementMode::BpfLsmSocketBind,
         BindEnforcementMode::FourSocketSentinel,
     ] {
-        let ctrl = SockbridgeController::new(host, LocalRouteTableSync::default(), mode);
+        let ctrl = SockbridgeController::new(host, member, LocalRouteTableSync::default(), mode);
 
         // 1. Multi-family loopback & wildcard bind matrix + ephemeral port=0 assignment.
         let (ep_v4, cnt_v4) = ctrl
@@ -252,6 +253,7 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
 
     let ctrl = SockbridgeController::new(
         host,
+        member,
         LocalRouteTableSync::default(),
         BindEnforcementMode::BpfLsmSocketBind,
     );
@@ -259,7 +261,8 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         .bind_and_register(&ctrl, 99, ent_a, LoopbackScope::MeshShared)
         .await
         .expect("register waypipe unix rewrite");
-    assert_eq!(unix_cnt, 1);
+    assert_eq!(unix_cnt, 0, "a stream socket that does not listen yet is not ready");
+    assert_eq!(ctrl.listen_unix_socket(99).await.expect("listen"), 1);
     assert_eq!(ctrl.rewrite_unix_connect_path(guest_sock), bridge_sock);
 }
 
@@ -942,18 +945,20 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
     let sess = [0x99; 16];
     let att = engine.open_stub("gpu/cuda-0", 1).await.unwrap();
     engine.attach_remote(sess, &att).await.unwrap();
-    let (epoch, _) = engine
+    let (epoch, seq) = engine
         .begin_topology_change(sess, "gpu/cuda-0", now, 5_000)
         .unwrap();
     assert!(
         engine
             .detach_at_boot(sess, "gpu/cuda-0", now.saturating_add_ms(100))
+            .await
             .is_err(),
         "must block detach before topology_ack"
     );
-    engine.ack_topology(sess, "gpu/cuda-0", epoch).unwrap();
+    engine.ack_topology(sess, "gpu/cuda-0", epoch, seq).unwrap();
     engine
         .detach_at_boot(sess, "gpu/cuda-0", now.saturating_add_ms(200))
+        .await
         .unwrap();
     let ptr_err = engine
         .reject_pointer_ioctl_to_node_bound("gpu/cuda-0", 0xC020_4620)
