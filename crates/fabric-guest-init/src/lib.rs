@@ -8,10 +8,10 @@ pub mod agent;
 mod commands;
 #[cfg(unix)]
 pub mod devtrap;
-#[cfg(unix)]
-pub mod ebpf;
 #[cfg(target_os = "linux")]
 pub mod intercept;
+#[cfg(unix)]
+pub mod loopback;
 #[cfg(unix)]
 mod offload_signals;
 #[cfg(unix)]

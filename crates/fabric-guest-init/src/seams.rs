@@ -5,20 +5,12 @@
 //! remain completely unmodified.
 
 use std::collections::BTreeSet;
-#[cfg(target_os = "linux")]
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-#[cfg(target_os = "linux")]
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -26,8 +18,6 @@ use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
     GuestExecId, GuestFleetReq, GuestFleetResp, PoolExecNodeResult, PoolNodeRefusal,
 };
-#[cfg(target_os = "linux")]
-use fabric_schema::guest_rpc::GuestLoopbackRoute;
 
 use crate::agent::{read_frame, write_frame};
 use crate::offload_signals::{SentSignals, ask_with_signals, end_like, new_exec_id};
@@ -295,146 +285,6 @@ pub fn parse_proc_net_listen_ports(contents: &str) -> BTreeSet<u16> {
         }
     }
     ports
-}
-
-/// Bind a strict non-reusable TCP listener on `127.0.0.1:<port>` (`SO_REUSEADDR=false`,
-/// `SO_REUSEPORT=false`) so conflicting local binds fail with kernel `-EADDRINUSE`.
-#[cfg(unix)]
-pub fn bind_strict_loopback_listener(port: u16) -> io::Result<TcpListener> {
-    use rustix::net::{
-        AddressFamily, SocketAddrV4, SocketType, bind, listen, socket, sockopt,
-    };
-
-    let fd = socket(AddressFamily::INET, SocketType::STREAM, None)
-        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-    sockopt::set_socket_reuseaddr(&fd, false)
-        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-    let _ = sockopt::set_socket_reuseport(&fd, false);
-    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    bind(&fd, &addr).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-    listen(&fd, 128).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-    Ok(TcpListener::from(fd))
-}
-
-#[cfg(not(unix))]
-pub fn bind_strict_loopback_listener(port: u16) -> io::Result<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-}
-
-/// Spawn the in-guest transparent `127.0.0.1:<port>` loopback mesh thread (`sockbridge`).
-pub fn spawn_loopback_mesh_thread() {
-    #[cfg(target_os = "linux")]
-    std::thread::spawn(|| {
-        let mut active_proxies: BTreeMap<u16, (String, String, Arc<AtomicBool>)> = BTreeMap::new();
-        loop {
-            let mut local_ports = BTreeSet::new();
-            for proc_file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-                if let Ok(text) = fs::read_to_string(proc_file) {
-                    local_ports.extend(parse_proc_net_listen_ports(&text));
-                }
-            }
-            for &proxy_port in active_proxies.keys() {
-                local_ports.remove(&proxy_port);
-            }
-            let advertised: Vec<u16> = local_ports
-                .into_iter()
-                .filter(|&p| !matches!(p, 0 | 22 | 53))
-                .collect();
-            if let Ok(GuestFleetResp::LoopbackRoutes(routes)) =
-                send_fleet_rpc(&GuestFleetReq::LoopbackSync { local_ports: advertised }, None)
-            {
-                let mut wanted: BTreeMap<u16, GuestLoopbackRoute> = BTreeMap::new();
-                for r in routes {
-                    if !matches!(r.port, 0 | 22 | 53) {
-                        wanted.insert(r.port, r);
-                    }
-                }
-                crate::ebpf::update_reserved_ports(wanted.keys().copied().collect());
-                // Tear down proxies whose route disappeared or changed owner.
-                let mut to_remove = Vec::new();
-                for (&port, (owner, vm_id, stop_flag)) in &active_proxies {
-                    match wanted.get(&port) {
-                        Some(w) if w.owner_node == *owner && w.vm_id_hex == *vm_id => {}
-                        _ => {
-                            stop_flag.store(true, Ordering::Release);
-                            to_remove.push(port);
-                        }
-                    }
-                }
-                for port in to_remove {
-                    active_proxies.remove(&port);
-                }
-
-                // Bind new strict non-reusable loopback proxies for remote peer listeners.
-                for (port, route) in wanted {
-                    if active_proxies.contains_key(&port) {
-                        continue;
-                    }
-                    let Ok(listener) = bind_strict_loopback_listener(port) else {
-                        continue;
-                    };
-                    let _ = listener.set_nonblocking(true);
-                    let stop_flag = Arc::new(AtomicBool::new(false));
-                    let sf_clone = Arc::clone(&stop_flag);
-                    let owner = route.owner_node.clone();
-                    let vm_id = route.vm_id_hex.clone();
-                    active_proxies.insert(port, (owner.clone(), vm_id.clone(), stop_flag));
-                    std::thread::spawn(move || {
-                        while !sf_clone.load(Ordering::Acquire) {
-                            match listener.accept() {
-                                Ok((client, _)) => {
-                                    let _ = client.set_nonblocking(false);
-                                    let ow = owner.clone();
-                                    let vid = vm_id.clone();
-                                    std::thread::spawn(move || {
-                                        proxy_loopback_to_fleet(client, ow, vid, port);
-                                    });
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                    std::thread::sleep(Duration::from_millis(25));
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    });
-                }
-            }
-            std::thread::sleep(Duration::from_millis(400));
-        }
-    });
-}
-
-#[cfg(target_os = "linux")]
-fn proxy_loopback_to_fleet(mut client: TcpStream, owner_node: String, vm_id_hex: String, port: u16) {
-    use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
-
-    let Ok(mut vs) = vsock::VsockStream::connect_with_cid_port(
-        vsock::VMADDR_CID_HOST,
-        HOST_FLEET_VSOCK_PORT,
-    ) else {
-        return;
-    };
-    let req = GuestFleetReq::FleetTcpConnect {
-        peer: owner_node,
-        vm_id: Some(vm_id_hex),
-        addr: format!("127.0.0.1:{port}"),
-    };
-    if write_frame(&mut vs, &req).is_err() {
-        return;
-    }
-    let Ok(GuestFleetResp::StreamReady) = read_frame(&mut vs) else {
-        return;
-    };
-    let (Ok(mut cr), Ok(mut vw)) = (client.try_clone(), vs.try_clone()) else {
-        return;
-    };
-    let t = std::thread::spawn(move || {
-        let _ = io::copy(&mut cr, &mut vw);
-        let _ = vw.shutdown(std::net::Shutdown::Write);
-    });
-    let _ = io::copy(&mut vs, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
-    let _ = t.join();
 }
 
 /// Inspect a raw ELF header and return the foreign architecture name if supported.
@@ -1231,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn proc_net_tcp_parser_and_strict_eaddrinuse() {
+    fn only_listening_ports_other_than_dns_are_parsed() {
         let sample = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0100007F:494D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100 1\n\
@@ -1241,14 +1091,6 @@ mod tests {
         assert!(ports.contains(&0x494d));
         assert!(!ports.contains(&53));
         assert!(!ports.contains(&0x1f90));
-
-        // The strict listener takes its own ephemeral port. Releasing a probed port and binding it again would race every other test for it.
-        let strict = bind_strict_loopback_listener(0).unwrap();
-        let port = strict.local_addr().unwrap().port();
-        let conflict = TcpListener::bind(("127.0.0.1", port));
-        assert!(conflict.is_err());
-        assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::AddrInUse);
-        drop(strict);
     }
 
     #[test]

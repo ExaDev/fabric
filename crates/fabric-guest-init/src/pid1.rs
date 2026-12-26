@@ -571,10 +571,15 @@ fn stage_in_ram_fabric_seams() {
         let _ = fs::set_permissions(handoff_dst, fs::Permissions::from_mode(0o755));
     }
 
-    let ebpf_src = Path::new("/lib/fabric/sockbridge-ebpf.o");
-    let ebpf_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("sockbridge-ebpf.o");
-    if ebpf_src.is_file() {
-        let _ = fs::copy(ebpf_src, &ebpf_dst);
+    for object in [crate::loopback::PROGRAMS_OBJECT, crate::loopback::UNIX_CONNECT_OBJECT] {
+        let bundled = Path::new(crate::loopback::BUNDLED_LIB_DIR).join(object);
+        // A bundle may be built without the BPF programs, which the loopback bridge then reports.
+        if bundled.is_file() {
+            let staged = Path::new(crate::seams::FABRIC_LIB_DIR).join(object);
+            if let Err(error) = fs::copy(&bundled, &staged) {
+                eprintln!("staging {}: {error}", bundled.display());
+            }
+        }
     }
 
     let nbd_src = Path::new("/lib/modules/nbd.ko");
@@ -685,11 +690,10 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
             }
             crate::seams::register_foreign_binfmt_misc();
             crate::seams::spawn_guest_dns_proxy();
-            crate::ebpf::spawn_sockbridge_ebpf();
             crate::remexec_ctl::spawn_remexec_listener();
             crate::seams::spawn_cluster_headroom_poller();
             crate::swap::spawn_remote_nbd_swap();
-            crate::seams::spawn_loopback_mesh_thread();
+            crate::loopback::spawn_loopback_mesh_thread();
             crate::devtrap::spawn_devtrap_supervisor();
             crate::seams::spawn_gpu_sysfs_discovery();
         }

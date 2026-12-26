@@ -9,20 +9,37 @@
 //! - Symmetric 1 MiB BLAKE3 persistent rootfs block-delta diff/apply verification
 
 use std::fs;
-use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::time::Duration;
 
+use fabric_guest_init::loopback::{FleetPeer, wanted_routes};
 use fabric_guest_init::seams::{
-    FABRIC_STUB_EXEC_PATH, bind_strict_loopback_listener, detect_elf_arch, elf_matches_binfmt_mask,
+    FABRIC_STUB_EXEC_PATH, detect_elf_arch, elf_matches_binfmt_mask,
     foreign_binfmt_registration, format_nvidia_smi_output, parse_proc_net_listen_ports,
 };
 use fabric_node::daemon::{
     DaemonConfig, FabricDaemon, ROOTFS_BLOCK_SIZE, apply_block_deltas, compute_file_block_hashes,
     read_cbor_frame, read_file_blocks, write_cbor_frame,
 };
-use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
+use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, GuestLoopbackRoute};
+use sockbridge::{LoopbackBridge, PeerDialer};
 use tokio::net::{UnixListener, UnixStream};
+
+/// Stands in for the way to the other microVM: says which one was dialled and closes.
+struct EchoPeerName;
+
+impl PeerDialer for EchoPeerName {
+    type Peer = FleetPeer;
+    type Stream = StdUnixStream;
+
+    fn dial(&self, peer: &FleetPeer, _: SocketAddr) -> io::Result<StdUnixStream> {
+        let (ours, mut theirs) = StdUnixStream::pair()?;
+        write!(theirs, "{} on {}", peer.vm_id_hex, peer.owner_node)?;
+        Ok(ours)
+    }
+}
 
 #[tokio::test]
 async fn gate_m15_loopback_route_gossip_and_strict_eaddrinuse() {
@@ -115,12 +132,28 @@ async fn gate_m15_loopback_route_gossip_and_strict_eaddrinuse() {
         other => panic!("unexpected resp: {other:?}"),
     }
 
-    // Strict non-reusable loopback listener must return genuine EADDRINUSE on collision.
-    let strict = bind_strict_loopback_listener(0).unwrap();
-    let p = strict.local_addr().unwrap().port();
+    // A guest puts the listener of the other microVM at its own loopback address. A local bind there gets EADDRINUSE, and a connection is relayed.
+    let mut bridge = LoopbackBridge::new(EchoPeerName);
+    // Below the ports that the system chooses from, so that no other test takes the port first.
+    let p = (20_000..30_000)
+        .find(|&port| {
+            let route = GuestLoopbackRoute {
+                port,
+                owner_node: "node-a".into(),
+                vm_id_hex: "vm-a".into(),
+            };
+            bridge.set_routes(wanted_routes(vec![route])).is_empty()
+        })
+        .unwrap();
     let err = TcpListener::bind(("127.0.0.1", p)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
-    drop(strict);
+    let mut said = String::new();
+    TcpStream::connect(("127.0.0.1", p))
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    assert_eq!(said, "vm-a on node-a");
+    drop(bridge);
 
     assert!(parse_proc_net_listen_ports("sl local rem st\n0: 0100007F:494D 00000000:0000 0A\n").contains(&18765));
 
