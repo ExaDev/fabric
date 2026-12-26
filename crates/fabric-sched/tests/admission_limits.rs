@@ -13,8 +13,8 @@ use fabric_sched::admission::{
 };
 use fabric_sched::gang_lock::gang_arbiter;
 use fabric_sched::{
-    ArbiterClaim, FabricScheduler, GangPlacementSpec, GangReservation, StorageUse, SynchronicityClass,
-    WorkloadPlacementRequest,
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, GangReservation, ScheduledWorkload, StorageUse,
+    SynchronicityClass, WorkloadPlacementRequest,
 };
 use fabric_schema::identity::{HostId, MachineOwnership, PoolPath, PrincipalId};
 use fabric_schema::ownership::{
@@ -201,7 +201,16 @@ fn place(
     demand: Demand,
     scope: &PlacementScope,
 ) -> Option<HostId> {
-    let request = WorkloadPlacementRequest {
+    match sched.place_workload_in(&request(id, class, demand), scope, at(0)) {
+        Ok(decision) => Some(decision.host_id),
+        Err(FabricError::Denied(_)) => None,
+        Err(other) => panic!("unexpected failure: {other}"),
+    }
+}
+
+/// Entity `id` in `class`, as a request that any host has the runtime for.
+fn request(id: u8, class: SynchronicityClass, demand: Demand) -> WorkloadPlacementRequest {
+    WorkloadPlacementRequest {
         entity_id: entity(id),
         tenant_id: format!("tenant-{id}"),
         runtime_id: runtime(),
@@ -216,11 +225,6 @@ fn place(
         anti_affinity_sites: vec![],
         preferred_peer: None,
         queued_since_boot: at(0),
-    };
-    match sched.place_workload_in(&request, scope, at(0)) {
-        Ok(decision) => Some(decision.host_id),
-        Err(FabricError::Denied(_)) => None,
-        Err(other) => panic!("unexpected failure: {other}"),
     }
 }
 
@@ -331,6 +335,8 @@ fn a_host_that_its_owner_takes_back_is_closed_until_the_owner_opens_it() {
     machines.set_budget(1, OWNER, OPEN, true).unwrap();
     sched.follow_owners(&machines.registry);
     assert_eq!(sched.displaced(), [entity(2), entity(1)], "the least important first");
+    assert_eq!((sched.is_closed(&host(1)), sched.room(&host(1))), (true, Demand::default()));
+    assert!(matches!(sched.admit(running(3, 1), &any, at(0)), Err(FabricError::Denied(_))));
     assert!(place(&mut sched, 3, RealTimeInteractive, takes(1), &any).is_none());
     // A reservation from before does not get in either.
     assert!(matches!(
@@ -345,6 +351,79 @@ fn a_host_that_its_owner_takes_back_is_closed_until_the_owner_opens_it() {
     sched
         .commit_gang(&reservation, "tenant", &[entity(4)], at(0))
         .unwrap();
+}
+
+/// Workload `id` on host 1, of which nothing but its size differs from others.
+fn running(id: u8, cpu_millis: u64) -> ScheduledWorkload {
+    ScheduledWorkload {
+        entity_id: entity(id),
+        tenant_id: "tenant".into(),
+        host_id: host(1),
+        runtime_id: runtime(),
+        synchronicity: ElasticBatch,
+        cpu_millis,
+        mem_bytes: 1,
+    }
+}
+
+#[test]
+fn a_budget_limits_the_sum_of_what_runs_and_what_ended_gives_its_part_back() {
+    let any = PlacementScope::default();
+    let mut sched = budgeted(cpu(3_000));
+    let room = |sched: &FabricScheduler| sched.room(&host(1)).cpu_millis;
+    sched.admit(running(1, 2_000), &any, at(0)).unwrap();
+    assert_eq!((sched.load(&host(1)).cpu_millis, room(&sched)), (2_000, 1_000));
+    let again = sched.admit(running(1, 1), &any, at(0));
+    assert!(matches!(again, Err(FabricError::AlreadyExists(_))));
+    let refused = sched.admit(running(2, 1_001), &any, at(0));
+    assert!(matches!(refused, Err(FabricError::Denied(_))));
+    assert_eq!(room(&sched), 1_000, "a refused workload takes nothing");
+    sched.admit(running(2, 1_000), &any, at(0)).unwrap();
+
+    assert_eq!(sched.finish(entity(1)), Some(running(1, 2_000)));
+    assert_eq!(sched.finish(entity(1)), None);
+    sched.admit(running(3, 2_000), &any, at(0)).unwrap();
+    assert_eq!(room(&sched), 0);
+    let elsewhere = ScheduledWorkload { host_id: host(2), ..running(4, 1) };
+    assert!(matches!(sched.admit(elsewhere, &any, at(0)), Err(FabricError::NotFound(_))));
+}
+
+#[test]
+fn a_workload_grows_only_within_the_budget_and_always_shrinks() {
+    let any = PlacementScope::default();
+    let mut machines = Machines::new([1]);
+    machines.set_budget(1, OWNER, cpu(3_000), false).unwrap();
+    let mut sched = scheduler([1]);
+    sched.follow_owners(&machines.registry);
+    sched.admit(running(1, 1_000), &any, at(0)).unwrap();
+    sched.admit(running(2, 1_000), &any, at(0)).unwrap();
+    sched.resize(entity(1), 2_000, 1, at(0)).unwrap();
+    let refused = sched.resize(entity(1), 2_001, 1, at(0));
+    assert!(matches!(refused, Err(FabricError::Denied(_))));
+    assert_eq!(sched.load(&host(1)).cpu_millis, 3_000);
+
+    // The two are over the new budget even after one has shrunk.
+    machines.set_budget(1, OWNER, cpu(500), false).unwrap();
+    sched.follow_owners(&machines.registry);
+    sched.resize(entity(1), 1_000, 1, at(0)).unwrap();
+    assert_eq!(sched.load(&host(1)).cpu_millis, 2_000);
+    let unknown = sched.resize(entity(3), 1, 1, at(0));
+    assert!(matches!(unknown, Err(FabricError::NotFound(_))));
+}
+
+#[test]
+fn a_host_that_left_is_not_chosen_and_choosing_records_nothing() {
+    let mut sched = scheduler([1, 2]);
+    let any = PlacementScope::default();
+    let req = request(1, ElasticBatch, takes(HOST_CPU));
+    let chosen = sched.choose_host(&req, &any, at(0)).unwrap().host_id;
+    assert_eq!(sched.choose_host(&req, &any, at(0)).unwrap().host_id, chosen);
+    let on_it = ScheduledWorkload { host_id: chosen, ..running(1, 1) };
+    sched.admit(on_it, &any, at(0)).unwrap();
+    sched.retain_hosts(|id| *id != chosen);
+    assert_eq!(sched.finish(entity(1)), None, "it went with its host");
+    assert_ne!(sched.choose_host(&req, &any, at(0)).unwrap().host_id, chosen);
+    assert_eq!(sched.room(&chosen), Demand::default());
 }
 
 #[test]

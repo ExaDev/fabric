@@ -98,7 +98,7 @@ pub struct HostCapacityProfile {
     pub mem_total_bytes: u64,
     pub mem_free_bytes: u64,
     pub storage_pools: Vec<StoragePoolHeadroom>,
-    /// Fairness tier ceiling (`0..=100` normalized share cap per host/group).
+    /// The largest share of the host, in percent, that the workloads of one tenant take together. Zero sets no limit.
     pub tier_ceiling_pct: u32,
     /// Current mutual-credit net debit (`< 0` owes work) vs `max_debit`.
     pub net_credit_balance: i64,
@@ -243,8 +243,144 @@ impl FabricScheduler {
         Self::default()
     }
 
+    /// Take over what a host says of itself, in place of what it said before.
+    ///
+    /// A placement lowers the free room of its host until the next profile, which is what counts from then on.
     pub fn upsert_host(&mut self, profile: HostCapacityProfile) {
         self.hosts.insert(profile.host_id, profile);
+    }
+
+    /// Forget every host that `keep` does not pick, with the workloads recorded on it. What the owners allow stays.
+    pub fn retain_hosts(&mut self, keep: impl Fn(&HostId) -> bool) {
+        self.hosts.retain(|host_id, _| keep(host_id));
+        let gone: Vec<EntityId> =
+            self.active.iter().filter(|w| !keep(&w.host_id)).map(|w| w.entity_id).collect();
+        for entity_id in gone {
+            self.finish(entity_id);
+        }
+    }
+
+    /// Whether `host_id` takes no guest: its owner has taken it back, or its key is revoked.
+    #[must_use]
+    pub fn is_closed(&self, host_id: &HostId) -> bool {
+        self.closed.contains(host_id)
+    }
+
+    /// What the workloads recorded on `host_id` take together.
+    #[must_use]
+    pub fn load(&self, host_id: &HostId) -> Demand {
+        self.active.iter().filter(|w| w.host_id == *host_id).fold(Demand::default(), |sum, w| {
+            sum.plus(Demand { cpu_millis: w.cpu_millis, mem_bytes: w.mem_bytes })
+        })
+    }
+
+    /// What `host_id` still takes under the budget of its owner, which is nothing for a host that is closed or not known.
+    #[must_use]
+    pub fn room(&self, host_id: &HostId) -> Demand {
+        let Some(host) = self.hosts.get(host_id).filter(|_| !self.is_closed(host_id)) else {
+            return Demand::default();
+        };
+        let used = self.load(host_id);
+        let budget = self.owner_budgets.get(host_id).copied().unwrap_or_default();
+        let left = |free: u64, limit: Option<u64>, used: u64| {
+            limit.map_or(free, |limit| free.min(limit.saturating_sub(used)))
+        };
+        Demand {
+            cpu_millis: left(host.cpu_free_millis, budget.cpu_millis, used.cpu_millis),
+            mem_bytes: left(host.mem_free_bytes, budget.mem_bytes, used.mem_bytes),
+        }
+    }
+
+    /// Record `workload` on the host that it names, if the limits on that host allow it. Only [`Self::finish`] ends it.
+    ///
+    /// Unlike a placement this does not ask whether the host is a good one, nor whether it has the runtime.
+    ///
+    /// Fails with `NotFound` for a host without a profile, with `AlreadyExists` for a workload that is recorded, and with `Denied` for one that a limit refuses.
+    pub fn admit(
+        &mut self,
+        workload: ScheduledWorkload,
+        scope: &PlacementScope,
+        now_boot: BootTime,
+    ) -> FabricResult<()> {
+        if self.active.iter().any(|w| w.entity_id == workload.entity_id) {
+            return Err(FabricError::AlreadyExists("the workload runs already".into()));
+        }
+        self.check(&workload, scope, now_boot)?;
+        if let Some(grant) = scope.grant {
+            self.exercised.insert(workload.entity_id, grant);
+        }
+        self.active.push(workload);
+        Ok(())
+    }
+
+    /// Whether the host that `workload` names takes it. Fails as [`Self::admit`] does, but for a workload that is recorded.
+    pub fn check(
+        &self,
+        workload: &ScheduledWorkload,
+        scope: &PlacementScope,
+        now_boot: BootTime,
+    ) -> FabricResult<()> {
+        let host = self
+            .hosts
+            .get(&workload.host_id)
+            .ok_or_else(|| FabricError::NotFound("the scheduler does not know the host".into()))?;
+        let chain = scope.grant.map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
+        let ask = Ask {
+            demand: Demand { cpu_millis: workload.cpu_millis, mem_bytes: workload.mem_bytes },
+            class: workload.synchronicity,
+            chain: &chain,
+            scope,
+            now: now_boot,
+            gang_id: None,
+        };
+        if self.admits(host, &ask) {
+            return Ok(());
+        }
+        let name = &host.fault_domain.host;
+        Err(FabricError::Denied(if self.is_closed(&host.host_id) {
+            format!("{name} takes no guest: its owner has taken it back, or its key is revoked")
+        } else {
+            format!(
+                "{name} has no room for a guest with {} thousandths of a processor and {} bytes of memory within the limits that its owner set",
+                workload.cpu_millis, workload.mem_bytes
+            )
+        }))
+    }
+
+    /// Take a workload that has ended out, and return what was recorded of it.
+    pub fn finish(&mut self, entity_id: EntityId) -> Option<ScheduledWorkload> {
+        let index = self.active.iter().position(|w| w.entity_id == entity_id)?;
+        self.exercised.remove(&entity_id);
+        self.gang_of.remove(&entity_id);
+        Some(self.active.remove(index))
+    }
+
+    /// Give a recorded workload another size.
+    ///
+    /// A growth has to be within the limits on its host, and fails with `Denied` otherwise, which changes nothing. A workload may always shrink. Fails with `NotFound` for one that is not recorded.
+    pub fn resize(
+        &mut self,
+        entity_id: EntityId,
+        cpu_millis: u64,
+        mem_bytes: u64,
+        now_boot: BootTime,
+    ) -> FabricResult<()> {
+        let Some(index) = self.active.iter().position(|w| w.entity_id == entity_id) else {
+            return Err(FabricError::NotFound("the scheduler does not know the workload".into()));
+        };
+        let old = self.active.remove(index);
+        let new = ScheduledWorkload { cpu_millis, mem_bytes, ..old.clone() };
+        let scope = PlacementScope {
+            grant: self.exercised.get(&entity_id).copied(),
+            ..PlacementScope::default()
+        };
+        let allowed = if cpu_millis > old.cpu_millis || mem_bytes > old.mem_bytes {
+            self.check(&new, &scope, now_boot)
+        } else {
+            Ok(())
+        };
+        self.active.insert(index, if allowed.is_ok() { new } else { old });
+        allowed
     }
 
     pub fn record_active(&mut self, w: ScheduledWorkload) {
@@ -501,6 +637,36 @@ impl FabricScheduler {
         scope: &PlacementScope,
         now_boot: BootTime,
     ) -> FabricResult<PlacementDecision> {
+        let decision = self.choose_host(req, scope, now_boot)?;
+        if let Some(h) = self.hosts.get_mut(&decision.host_id) {
+            h.cpu_free_millis = h.cpu_free_millis.saturating_sub(req.cpu_millis);
+            h.mem_free_bytes = h.mem_free_bytes.saturating_sub(req.mem_bytes);
+            if let Some(index) = h.storage_pool_for(req.storage_use, req.storage_bytes) {
+                h.storage_pools[index].free_bytes -= req.storage_bytes;
+            }
+        }
+        if let Some(grant) = scope.grant {
+            self.exercised.insert(req.entity_id, grant);
+        }
+        self.active.push(ScheduledWorkload {
+            entity_id: req.entity_id,
+            tenant_id: req.tenant_id.clone(),
+            host_id: decision.host_id,
+            runtime_id: req.runtime_id.clone(),
+            synchronicity: req.synchronicity,
+            cpu_millis: req.cpu_millis,
+            mem_bytes: req.mem_bytes,
+        });
+        Ok(decision)
+    }
+
+    /// Choose the host for a request as [`Self::place_workload_in`] does, and record nothing. For a host that records its own workloads.
+    pub fn choose_host(
+        &self,
+        req: &WorkloadPlacementRequest,
+        scope: &PlacementScope,
+        now_boot: BootTime,
+    ) -> FabricResult<PlacementDecision> {
         let chain = scope
             .grant
             .map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
@@ -560,26 +726,6 @@ impl FabricScheduler {
         });
 
         let (_, _, hdrf_bps, winner_host, link_tier) = candidates[0];
-        if let Some(h) = self.hosts.get_mut(&winner_host) {
-            h.cpu_free_millis = h.cpu_free_millis.saturating_sub(req.cpu_millis);
-            h.mem_free_bytes = h.mem_free_bytes.saturating_sub(req.mem_bytes);
-            if let Some(index) = h.storage_pool_for(req.storage_use, req.storage_bytes) {
-                h.storage_pools[index].free_bytes -= req.storage_bytes;
-            }
-        }
-        if let Some(grant) = scope.grant {
-            self.exercised.insert(req.entity_id, grant);
-        }
-        self.active.push(ScheduledWorkload {
-            entity_id: req.entity_id,
-            tenant_id: req.tenant_id.clone(),
-            host_id: winner_host,
-            runtime_id: req.runtime_id.clone(),
-            synchronicity: req.synchronicity,
-            cpu_millis: req.cpu_millis,
-            mem_bytes: req.mem_bytes,
-        });
-
         Ok(PlacementDecision {
             entity_id: req.entity_id,
             host_id: winner_host,
