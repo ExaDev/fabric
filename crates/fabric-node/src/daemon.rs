@@ -5335,6 +5335,7 @@ impl FabricDaemon {
 
         let mut last_err = None;
         let now = BootTime::now();
+        let owners = self.machine_owners.lock().await;
         for rt_str in runtime_candidates {
             let Ok(rt_id) = RuntimeId::new(rt_str) else {
                 continue;
@@ -5344,6 +5345,7 @@ impl FabricDaemon {
             for p in &peers {
                 sched.upsert_host(Self::build_host_capacity_profile(&p.meta, override_any));
             }
+            sched.follow_owners(&owners);
             let req = WorkloadPlacementRequest {
                 entity_id: EntityId(local_meta.host_id.0),
                 tenant_id: "fleet-vm".to_string(),
