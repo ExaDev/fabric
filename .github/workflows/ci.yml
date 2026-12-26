@@ -39,3 +39,11 @@ jobs:
         run: rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked -p fabric-node --lib local_cas --no-fail-fast
+      - name: Lose the volumes instead of the epoch and the fences
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch --depth 1 origin ce985951343e14caf50d40b368c8cabfc3cb41be
+          git show FETCH_HEAD:crates/fabric-node/src/local_cas.rs > crates/fabric-node/src/local_cas.rs
+          sed -i 's|^        fs::remove_dir(&volumes)|        fs::remove_dir_all(\&manifests).map_err(\|e\| failed("lose", e))?;\n&|' crates/fabric-node/src/local_cas.rs
+          grep -c 'failed("lose"' crates/fabric-node/src/local_cas.rs
+          cargo test --locked -p fabric-node --lib local_cas --no-fail-fast
