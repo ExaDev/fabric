@@ -12,7 +12,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue};
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use opentelemetry_proto::tonic::metrics::v1::{Exemplar, exemplar, number_data_point};
+use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Exemplar, exemplar, number_data_point};
 use opentelemetry_proto::tonic::profiles::v1development::{Profile, ProfilesDictionary, Sample};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
@@ -22,10 +22,17 @@ use serde_json::json;
 use crate::TelemetryEntry;
 
 /// First severity number of the OpenTelemetry log data model that means an error.
-const SEVERITY_ERROR: i32 = 17;
+pub(crate) const SEVERITY_ERROR: i32 = 17;
 
 /// `service.name` of a resource that has none, as the OpenTelemetry resource conventions give it.
-const UNKNOWN_SERVICE: &str = "unknown_service";
+pub(crate) const UNKNOWN_SERVICE: &str = "unknown_service";
+
+/// Values of `otel.metric.kind`, which says what the data points of a metric are.
+pub(crate) const GAUGE: &str = "gauge";
+pub(crate) const SUM: &str = "sum";
+pub(crate) const HISTOGRAM: &str = "histogram";
+pub(crate) const EXPONENTIAL_HISTOGRAM: &str = "exponential_histogram";
+pub(crate) const SUMMARY: &str = "summary";
 
 /// What the receiver knows about the sender. It overrides what the sender says about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,6 +41,16 @@ pub struct SenderStamp {
     pub session_id: Option<String>,
     /// Canonical resource attributes. They replace an attribute of the same name from the resource, the scope or the record.
     pub attributes: BTreeMap<String, String>,
+}
+
+/// Path that OTLP over HTTP has for the export requests of `signal`.
+pub const fn http_path(signal: OtelSignalKind) -> &'static str {
+    match signal {
+        OtelSignalKind::Traces => "/v1/traces",
+        OtelSignalKind::Metrics => "/v1/metrics",
+        OtelSignalKind::Logs => "/v1/logs",
+        OtelSignalKind::Profiles => "/v1development/profiles",
+    }
 }
 
 /// An OTLP export request of one of the four signals.
@@ -57,6 +74,16 @@ impl OtlpRequest {
             }
         }
         .map_err(|e| FabricError::InvalidState(format!("decode OTLP request: {e}")))
+    }
+
+    /// The binary Protobuf form of the request.
+    pub fn to_protobuf(&self) -> Vec<u8> {
+        match self {
+            Self::Traces(request) => request.encode_to_vec(),
+            Self::Metrics(request) => request.encode_to_vec(),
+            Self::Logs(request) => request.encode_to_vec(),
+            Self::Profiles(request) => request.encode_to_vec(),
+        }
     }
 
     /// The records of the request, in its order, filed as `stamp` says.
@@ -224,9 +251,11 @@ impl Records<'_> {
                 let origin = Origin::new(group.resource.as_ref(), scope.scope.as_ref(), &[]);
                 for metric in scope.metrics {
                     let Some(data) = metric.data else { continue };
+                    let kind = kind(&data);
                     for point in points(data) {
                         let mut attributes = origin.attributes.clone();
                         add_attributes(&mut attributes, &point.attributes, &[]);
+                        attributes.extend(kind.clone());
                         attributes.extend(point.values);
                         add_text(&mut attributes, "otel.metric.unit", &metric.unit);
                         add_time(
@@ -326,10 +355,35 @@ fn value(name: &str, value: impl ToString) -> (String, String) {
     (format!("otel.metric.{name}"), value.to_string())
 }
 
+/// What the points of `data` are, as attributes of their records.
+fn kind(data: &Data) -> Vec<(String, String)> {
+    let temporality = |number: i32| {
+        // A number that the protocol does not define is as good as none.
+        let known = AggregationTemporality::try_from(number).unwrap_or_default();
+        value("temporality", known.as_str_name())
+    };
+    match data {
+        Data::Gauge(_) => vec![value("kind", GAUGE)],
+        Data::Sum(sum) => vec![
+            value("kind", SUM),
+            temporality(sum.aggregation_temporality),
+            value("is_monotonic", sum.is_monotonic),
+        ],
+        Data::Histogram(histogram) => {
+            vec![value("kind", HISTOGRAM), temporality(histogram.aggregation_temporality)]
+        }
+        Data::ExponentialHistogram(histogram) => {
+            vec![value("kind", EXPONENTIAL_HISTOGRAM), temporality(histogram.aggregation_temporality)]
+        }
+        Data::Summary(_) => vec![value("kind", SUMMARY)],
+    }
+}
+
 fn points(data: Data) -> Vec<Point> {
     let number = |point: opentelemetry_proto::tonic::metrics::v1::NumberDataPoint| Point {
         values: match point.value {
-            Some(number_data_point::Value::AsDouble(number)) => vec![value("value", number)],
+            // With a fraction or an exponent even when it is whole, which tells it from an integer.
+            Some(number_data_point::Value::AsDouble(number)) => vec![value("value", format!("{number:?}"))],
             Some(number_data_point::Value::AsInt(number)) => vec![value("value", number)],
             None => Vec::new(),
         },
@@ -371,6 +425,7 @@ fn points(data: Data) -> Vec<Point> {
                 let mut values = summary(point.count, point.sum, point.min, point.max);
                 values.push(value("scale", point.scale));
                 values.push(value("zero_count", point.zero_count));
+                values.push(value("zero_threshold", point.zero_threshold));
                 for (name, buckets) in [("positive", point.positive), ("negative", point.negative)] {
                     if let Some(buckets) = buckets {
                         let buckets =
@@ -470,7 +525,7 @@ fn trace_id(bytes: &[u8]) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(bytes).ok().filter(|id| *id != [0; 16])
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

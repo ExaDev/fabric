@@ -10,6 +10,7 @@ use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use fabric_schema::otel::OtelSignalKind;
 use fabric_traits::{FabricError, FabricResult};
 use flate2::read::GzDecoder;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -28,7 +29,7 @@ use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 
 use crate::OtelRingStore;
-use crate::decode::{OtlpRequest, SenderStamp};
+use crate::decode::{OtlpRequest, SenderStamp, http_path};
 
 /// Largest export request that is accepted, before and after decompression. The gRPC libraries default to the same limit.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -80,10 +81,10 @@ impl OtlpReceiver {
             };
         }
         let http = Router::new()
-            .route("/v1/traces", post(http_traces))
-            .route("/v1/metrics", post(http_metrics))
-            .route("/v1/logs", post(http_logs))
-            .route("/v1development/profiles", post(http_profiles))
+            .route(http_path(OtelSignalKind::Traces), post(http_traces))
+            .route(http_path(OtelSignalKind::Metrics), post(http_metrics))
+            .route(http_path(OtelSignalKind::Logs), post(http_logs))
+            .route(http_path(OtelSignalKind::Profiles), post(http_profiles))
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
             .with_state(Arc::clone(&self.sink));
         Routes::new(grpc!(trace::trace_service_server::TraceServiceServer<Service>))
