@@ -1,0 +1,66 @@
+//! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, and both ends of a TCP connection.
+//!
+//! `export` sends a span to every OTLP endpoint of the guest. `serve <port> <text>` answers one connection with the text. `ask <port>` prints what the loopback answers on the port.
+
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+use opentelemetry::trace::{Span, Tracer, TracerProvider};
+use opentelemetry_otlp::{SpanExporter, WithExportConfig};
+use opentelemetry_sdk::trace::SdkTracerProvider;
+
+fn export(exporter: SpanExporter, name: &'static str) -> Result<(), Box<dyn Error>> {
+    let provider = SdkTracerProvider::builder().with_batch_exporter(exporter).build();
+    provider.tracer("guest_probe").start(name).end();
+    Ok(provider.shutdown()?)
+}
+
+/// OTLP/HTTP with JSON on the unix socket, as an SDK configured for one sends it.
+#[cfg(unix)]
+fn export_on_the_socket() -> Result<(), Box<dyn Error>> {
+    let body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"over-unix"}]}]}]}"#;
+    let mut stream = std::os::unix::net::UnixStream::connect("/run/fabric/otel.sock")?;
+    let length = body.len();
+    write!(
+        stream,
+        "POST /v1/traces HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}",
+    )?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    if answer.starts_with("HTTP/1.1 200") { Ok(()) } else { Err(answer.into()) }
+}
+
+fn export_to_every_endpoint() -> Result<(), Box<dyn Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let grpc = {
+        // The channel of the exporter belongs to the runtime it is made in.
+        let _context = runtime.enter();
+        // Without an endpoint of its own, the exporter reads the variable that the guest gives its commands.
+        SpanExporter::builder().with_tonic().build()?
+    };
+    export(grpc, "over-grpc")?;
+    let http = SpanExporter::builder().with_http().with_endpoint("http://127.0.0.1:4318/v1/traces").build()?;
+    export(http, "over-http")?;
+    #[cfg(unix)]
+    export_on_the_socket()?;
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["export"] => export_to_every_endpoint(),
+        ["serve", port, text] => {
+            let (mut client, _) = TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse()?))?.accept()?;
+            Ok(client.write_all(text.as_bytes())?)
+        }
+        ["ask", port] => {
+            let mut answer = String::new();
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port.parse()?))?.read_to_string(&mut answer)?;
+            print!("{answer}");
+            Ok(())
+        }
+        _ => Err("usage: guest_probe export | serve <port> <text> | ask <port>".into()),
+    }
+}
