@@ -115,6 +115,25 @@ pub fn should_take_over_expired_lease(
         .is_some_and(|(winner_id, _)| winner_id == local_host_id)
 }
 
+impl ClusterVmLease {
+    /// The lease after its owner stopped the VM for good. Its epoch replaces the lease on every host, and no host takes it over.
+    #[must_use]
+    pub fn revoked(self) -> Self {
+        Self {
+            epoch: self.epoch.saturating_add(1),
+            fencing_token: 1,
+            persistent: false,
+            active_vm_id_hex: None,
+            standby_shadow_node: None,
+            ..self
+        }
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        !self.persistent && self.active_vm_id_hex.is_none()
+    }
+}
+
 /// Startup anti-split-brain check: returns `true` if an active remote lease already owns `vm_name`
 /// on a different host with `epoch >= local_epoch`.
 pub fn remote_lease_blocks_local_boot(
@@ -122,7 +141,9 @@ pub fn remote_lease_blocks_local_boot(
     local_epoch: u64,
     remote_lease: &ClusterVmLease,
 ) -> bool {
-    remote_lease.owner_host_id != local_host_id && remote_lease.epoch >= local_epoch
+    !remote_lease.is_revoked()
+        && remote_lease.owner_host_id != local_host_id
+        && remote_lease.epoch >= local_epoch
 }
 
 #[cfg(test)]
