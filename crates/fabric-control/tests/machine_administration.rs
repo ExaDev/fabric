@@ -301,7 +301,6 @@ fn a_revoked_machine_has_no_owner_and_never_gets_one() {
     f.registry = MachineOwnershipRegistry::from_cbor(&stored).unwrap();
     assert!(f.transfer(to_bob, &[]).is_err());
     assert!(f.enrol("alice", ALICE).unwrap_err().to_string().contains("revoked"));
-    assert!(f.registry.bind_at_enrolment(id(MACHINE), principal("alice")).is_err());
 }
 
 #[test]

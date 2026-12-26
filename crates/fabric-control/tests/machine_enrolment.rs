@@ -49,8 +49,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::over(MachineOwnershipRegistry::default())
+    }
+
+    /// A fixture whose machines have the owners that `registry` holds already.
+    fn over(mut registry: MachineOwnershipRegistry) -> Self {
         let quorum = ControlQuorum::new(voters()[0], voters(), BTreeMap::new());
-        let mut registry = MachineOwnershipRegistry::default();
         quorum.register_principal(&mut registry, user("alice", &[ALICE_LAPTOP, ALICE_PHONE])).unwrap();
         quorum.register_principal(&mut registry, user("bob", &[BOB])).unwrap();
         Self { quorum, registry }
@@ -165,13 +169,14 @@ fn a_certificate_that_does_not_follow_the_proof_is_refused() {
 }
 
 #[test]
-fn a_certified_or_bound_machine_keeps_its_owner() {
-    let mut f = Fixture::new();
-    f.registry.bind_at_enrolment(id(MACHINE), principal("alice")).unwrap();
+fn a_machine_keeps_its_owner_with_or_without_a_certificate() {
+    // A stored registry in which the machine has an owner and no certificate: key 1 holds the owners.
+    let stored = minicbor::to_vec(BTreeMap::from([(1_u8, [owned_by("alice")])])).unwrap();
+    let mut f = Fixture::over(MachineOwnershipRegistry::from_cbor(&stored).unwrap());
     let proof = f.proof("bob");
     f.refuse(&proof, certificate("bob", &proof).sign(&[&key(BOB)]).unwrap(), "owned by 'alice'");
 
-    // The owner that the machine is bound to can certify it afterwards, once.
+    // The owner on record can certify the machine afterwards, once.
     let proof = f.proof("alice");
     f.enrol(&proof, certificate("alice", &proof).sign(&[&key(ALICE_PHONE)]).unwrap()).unwrap();
     let proof = f.proof("alice");
