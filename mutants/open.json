@@ -2,15 +2,8 @@
  {
   "name": "a command runs without the overlay that failed",
   "file": "crates/fabric-linux-ffi/src/ns_exec.rs",
-  "old": "else { enter_overlay() }",
-  "new": "else { enter_overlay().or(Ok(())) }",
+  "old": "            enter_overlay(system)\n",
+  "new": "            enter_overlay(system).or(Ok(()))\n",
   "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test process_state whose_root_cannot -- --ignored"
- },
- {
-  "name": "the kernel does not check permissions",
-  "file": "crates/fabric-guest-init/src/rootfs/server.rs",
-  "old": "allow_other,default_permissions",
-  "new": "allow_other",
-  "command": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --locked -p fabric-guest-init --test rootfs_view -- --ignored"
  }
 ]
