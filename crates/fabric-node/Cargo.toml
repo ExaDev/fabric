@@ -58,6 +58,7 @@ path = "src/bin/fabricd.rs"
 [dev-dependencies]
 fabric-guest-init = { path = "../fabric-guest-init" }
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
+ruzstd = "0.9.1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

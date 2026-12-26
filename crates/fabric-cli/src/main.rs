@@ -6,6 +6,7 @@ mod ingress_cmd;
 mod owner_cmd;
 mod records_cmd;
 mod stack_cmd;
+mod telemetry_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use egress_cmd::{EgressSubCmd, ask_about_routes, run_egress_cmd};
@@ -13,6 +14,7 @@ use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
 use owner_cmd::{OwnerSubCmd, run_owner_cmd, signed_ownership};
 use records_cmd::{RecordsSubCmd, run_records_cmd};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
+use telemetry_cmd::{TelemetrySubCmd, run_telemetry_cmd};
 use fabric_checkpoint::CheckpointDag;
 use fabric_control::zero_trust::ShredCoordinator;
 use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
@@ -197,6 +199,11 @@ enum SubCmd {
     Records {
         #[command(subcommand)]
         action: RecordsSubCmd,
+    },
+    /// Manage the collector that this host sends its telemetry to (export-to, stop-export, export).
+    Telemetry {
+        #[command(subcommand)]
+        action: TelemetrySubCmd,
     },
     /// Revoke an enrolled peer Ed25519 host key.
     RevokePeer { host_id_hex: String },
@@ -1174,6 +1181,7 @@ async fn dispatch_daemon_or_probe(
         }
         SubCmd::Owner { action } => run_owner_cmd(socket_path, action).await,
         SubCmd::Records { action } => run_records_cmd(socket_path, action, json).await,
+        SubCmd::Telemetry { action } => run_telemetry_cmd(action, socket_path).await,
         SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate } => {
             let signed = proof
                 .zip(certificate)
@@ -2217,6 +2225,7 @@ async fn dispatch(
         | SubCmd::EnrollPeer { .. }
         | SubCmd::Owner { .. }
         | SubCmd::Records { .. }
+        | SubCmd::Telemetry { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
             | SubCmd::Pool { .. }
@@ -2900,6 +2909,7 @@ async fn dispatch(
         | SubCmd::EnrollPeer { .. }
         | SubCmd::Owner { .. }
         | SubCmd::Records { .. }
+        | SubCmd::Telemetry { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
         | SubCmd::Pool { .. }
