@@ -39,6 +39,7 @@ use crate::daemon::{
 use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::failover::ClusterVmLease;
 use crate::multipath::{UnderlayTier, VipMovedRecord, derive_vm_vip};
+use crate::daemon_swap::SwapHandover;
 use crate::shadow_live::{
     BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
     MAX_SHADOW_RTT_US, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
@@ -1100,6 +1101,20 @@ impl FabricDaemon {
         src_vm_id_hex: &str,
         dst_peer: &PeerEntry,
     ) -> FabricResult<DaemonControlResp> {
+        let mut swap = SwapHandover::new(dst_peer, src_vm_id_hex);
+        let moved = self.vm_migrate_live_kvm_with_swap(src_vm_id_hex, dst_peer, &mut swap).await;
+        if moved.is_err() {
+            self.abort_swap_handover(swap).await;
+        }
+        moved
+    }
+
+    async fn vm_migrate_live_kvm_with_swap(
+        &self,
+        src_vm_id_hex: &str,
+        dst_peer: &PeerEntry,
+        swap: &mut SwapHandover,
+    ) -> FabricResult<DaemonControlResp> {
         let (src_vm_id, src_info, disk_path_opt) = {
             let guard = self.vms.lock().await;
             let tracked = guard
@@ -1152,6 +1167,7 @@ impl FabricDaemon {
             .await?;
         let begin_resp: LiveMigBeginResp = minicbor::decode(&begin_resp_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode LiveMigBeginResp: {e}")))?;
+        swap.staged(&mig_id, &begin_resp.dst_vm_id_hex);
 
         let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
         let mut precopy_rounds = 0u32;
@@ -1197,6 +1213,8 @@ impl FabricDaemon {
             }
         }
 
+        self.precopy_swap(swap).await?;
+
         // Best-effort guest filesystem quiesce before final pause/snapshot.
         #[cfg(unix)]
         {
@@ -1215,6 +1233,7 @@ impl FabricDaemon {
         let pause_ms = t_pause.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         let cut_res: FabricResult<(LiveMigCutoverResp, Option<WorkspaceBundleManifest>)> = async {
+            self.finish_swap_handover(swap).await?;
             let final_ram_path = snap_dir.join("memory-ranges");
             let mut ph_final = prev_ram_hashes;
             let final_pages = tokio::task::spawn_blocking(move || {
@@ -1839,6 +1858,7 @@ impl FabricDaemon {
         }
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
             .await;
+        self.ensure_no_swap(&src_vm_id_hex).await?;
         let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
         let (shadow_tier, _shadow_addr, shadow_rtt_us) = self
             .probe_best_direct_rtt_us(&shadow_peer)
@@ -2179,11 +2199,13 @@ impl FabricDaemon {
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
         }
+        let no_swap = self.ensure_no_swap(vm_id_hex).await?;
         let t0 = Instant::now();
         let snap_dir = self.ch_driver.slot_dir(vm_id).await?.join("shadow-snap");
         self.ch_driver
             .pause_and_snapshot(vm_id, &snap_dir, true)
             .await?;
+        self.ensure_no_swap_since(vm_id_hex, no_swap)?;
 
         let ram_path = snap_dir.join("memory-ranges");
         let mut ph = std::mem::take(prev_ram_hashes);

@@ -1,0 +1,676 @@
+//! Swap of the VMs of this host: the peers of [`crate::swap_tier`] over the peer transport, the streams of guests, and the hand-over of a swap device when its VM moves to another host.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fabric_schema::clock::BootTime;
+#[cfg(unix)]
+use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
+use fabric_schema::identity::HostId;
+use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
+use minicbor::{Decode, Encode};
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+#[cfg(unix)]
+use crate::daemon::write_framed_bytes;
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
+use crate::swap_tier::{
+    SWAP_EXTENT_BYTES, SwapId, SwapPeers, SwapShard, SwapShardKey, SwapStore, swap_device_of_vm,
+};
+
+/// How long a peer may take to answer before it counts as silent. A read of a guest waits for this, and then asks the holders of the parity shards.
+const SWAP_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time between two passes that move extents to peers.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+/// Time between two looks at the free memory of this host, and between two checks of the holders.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+/// Extents in one frame of a hand-over, which stays far below the limit of a peer frame.
+const HANDOVER_BATCH: usize = 32;
+/// Most bytes in one request of a guest.
+pub(crate) const MAX_SWAP_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct HandoverExtent {
+    #[n(0)]
+    extent: u64,
+    /// `None` for an extent that has become empty.
+    #[cbor(n(1), with = "minicbor::bytes")]
+    data: Option<Vec<u8>>,
+}
+
+/// Payload of [`PeerFrameOp::SwapHandover`].
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+enum SwapHandoverReq {
+    /// Extents for the VM that the live migration `mig_id` restores.
+    #[n(0)]
+    Import {
+        #[n(0)]
+        mig_id: String,
+        #[n(1)]
+        extents: Vec<HandoverExtent>,
+    },
+    /// The migration failed, so the VM will not run on the receiver.
+    #[n(1)]
+    Abort {
+        #[n(0)]
+        dst_vm_id_hex: String,
+    },
+}
+
+fn encode<T: Encode<()>>(message: &T) -> FabricResult<Vec<u8>> {
+    minicbor::to_vec(message).map_err(|e| FabricError::InvalidState(format!("encode swap message: {e}")))
+}
+
+fn decode<'b, T: Decode<'b, ()>>(bytes: &'b [u8]) -> FabricResult<T> {
+    minicbor::decode(bytes).map_err(|e| FabricError::InvalidState(format!("decode swap message: {e}")))
+}
+
+/// The enrolled peers of a daemon as holders of shards.
+#[derive(Clone)]
+pub struct DaemonSwapPeers(FabricDaemon);
+
+impl DaemonSwapPeers {
+    async fn call(&self, host: HostId, op: PeerFrameOp, payload: Vec<u8>) -> FabricResult<Vec<u8>> {
+        let peer = self.0.peers.lock().await.get(&host).cloned();
+        let peer = peer.ok_or_else(|| FabricError::Transport("the holder is no peer any more".into()))?;
+        match tokio::time::timeout(SWAP_CALL_TIMEOUT, self.0.call_peer_entry(&peer, op, payload)).await {
+            Ok(answer) => Ok(answer?.payload),
+            Err(_) => Err(FabricError::Transport(format!("no answer from peer {}", peer.meta.node_name))),
+        }
+    }
+
+    fn epoch_of(answer: &[u8]) -> FabricResult<[u8; 16]> {
+        answer
+            .try_into()
+            .map_err(|_| FabricError::Transport("a swap epoch has 16 bytes".into()))
+    }
+}
+
+#[async_trait]
+impl SwapPeers for DaemonSwapPeers {
+    async fn peers(&self) -> Vec<HostId> {
+        self.0.peers.lock().await.keys().copied().collect()
+    }
+
+    async fn put(&self, holder: HostId, shard: SwapShard) -> FabricResult<[u8; 16]> {
+        Self::epoch_of(&self.call(holder, PeerFrameOp::SwapShardPut, encode(&shard)?).await?)
+    }
+
+    async fn get(&self, holder: HostId, key: SwapShardKey) -> FabricResult<Vec<u8>> {
+        self.call(holder, PeerFrameOp::SwapShardGet, encode(&key)?).await
+    }
+
+    async fn discard(&self, holder: HostId, key: SwapShardKey) -> FabricResult<()> {
+        self.call(holder, PeerFrameOp::SwapShardDiscard, encode(&key)?).await.map(|_| ())
+    }
+
+    async fn epoch(&self, host: HostId) -> FabricResult<[u8; 16]> {
+        Self::epoch_of(&self.call(host, PeerFrameOp::SwapEpoch, Vec::new()).await?)
+    }
+}
+
+/// The swap device of a VM on its way to the host that the VM moves to.
+pub(crate) struct SwapHandover {
+    peer: PeerEntry,
+    device: SwapId,
+    /// Known once the receiver has staged the VM.
+    target: Option<(String, String)>,
+    sent: BTreeMap<u64, u64>,
+}
+
+impl SwapHandover {
+    pub(crate) fn new(peer: &PeerEntry, src_vm_id_hex: &str) -> Self {
+        Self {
+            peer: peer.clone(),
+            device: swap_device_of_vm(src_vm_id_hex),
+            target: None,
+            sent: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn staged(&mut self, mig_id: &str, dst_vm_id_hex: &str) {
+        self.target = Some((mig_id.to_string(), dst_vm_id_hex.to_string()));
+    }
+}
+
+impl FabricDaemon {
+    /// The store of this host whose swap extents spread over the memory of its peers. What serves a swap device of a VM uses the device [`swap_device_of_vm`] of this store, so that all of them see the same pages.
+    #[must_use]
+    pub fn swap_store(&self) -> SwapStore<DaemonSwapPeers> {
+        SwapStore::new(Arc::clone(&self.swap_tier), DaemonSwapPeers(self.clone()))
+    }
+
+    /// Bytes of memory of this host that hold swap, for its own VMs and for peers.
+    pub(crate) fn committed_swap_bytes(&self) -> u64 {
+        self.swap_tier.resident_bytes() + self.swap_shards.bytes()
+    }
+
+    /// Discard the swap of a VM that does not run here any more.
+    pub(crate) async fn release_swap(&self, vm_id_hex: &str) -> FabricResult<()> {
+        self.swap_tier.release(swap_device_of_vm(vm_id_hex)).await
+    }
+
+    pub(crate) fn spawn_swap_maintenance(&self) {
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let peers = DaemonSwapPeers(daemon.clone());
+            loop {
+                tokio::select! {
+                    () = daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(FLUSH_INTERVAL) => {
+                        if let Err(e) = daemon.swap_tier.flush(&peers).await {
+                            eprintln!("fabricd: move swap to peers: {e}");
+                        }
+                    }
+                }
+            }
+        });
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let peers = DaemonSwapPeers(daemon.clone());
+            loop {
+                tokio::select! {
+                    () = daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(MAINTENANCE_INTERVAL) => {
+                        if let Err(e) = daemon.maintain_swap_once(&peers).await {
+                            eprintln!("fabricd: maintain swap: {e}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn maintain_swap_once(&self, peers: &DaemonSwapPeers) -> FabricResult<()> {
+        let total = self.host_caps.mem_total_bytes;
+        let short = tokio::task::spawn_blocking(move || {
+            let free = crate::workspace::probe_mem_free_bytes();
+            let pressure = crate::workspace::probe_psi_some_avg10_bp("/proc/pressure/memory");
+            crate::daemon_m17::should_collapse_warm_pool(free, total, pressure)
+        });
+        let short = short.await.map_err(|e| FabricError::Transport(format!("join memory probe: {e}")))?;
+        self.swap_tier.set_short_of_memory(short);
+        self.swap_tier.repair(peers).await?;
+        self.swap_shards.drop_orphans(peers, BootTime::now()).await
+    }
+
+    pub(crate) async fn handle_swap_peer_op(
+        &self,
+        sender: HostId,
+        op: PeerFrameOp,
+        payload: &[u8],
+    ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
+        let answer = match op {
+            PeerFrameOp::SwapShardPut => self.hold_swap_shard(sender, payload).await,
+            PeerFrameOp::SwapShardGet => match decode(payload) {
+                Ok(key) => self.swap_shards.get(sender, key).await,
+                Err(e) => Err(e),
+            },
+            PeerFrameOp::SwapShardDiscard => match decode(payload) {
+                Ok(key) => self.swap_shards.discard(sender, key).await.map(|()| Vec::new()),
+                Err(e) => Err(e),
+            },
+            PeerFrameOp::SwapEpoch => Ok(self.swap_tier.epoch().to_vec()),
+            PeerFrameOp::SwapHandover => self.receive_swap(payload).await.map(|()| Vec::new()),
+            _ => return None,
+        };
+        Some(answer.map(|payload| (op, payload)))
+    }
+
+    async fn hold_swap_shard(&self, sender: HostId, payload: &[u8]) -> FabricResult<Vec<u8>> {
+        let short = self.swap_tier.is_short_of_memory();
+        self.swap_shards.put(sender, decode(payload)?, short).await?;
+        Ok(self.swap_tier.epoch().to_vec())
+    }
+
+    async fn receive_swap(&self, payload: &[u8]) -> FabricResult<()> {
+        match decode(payload)? {
+            SwapHandoverReq::Import { mig_id, extents } => {
+                let kvm = self.live_mig_staging.lock().await.get(&mig_id).map(|st| st.dst_vm_id_hex.clone());
+                let staged = match kvm {
+                    Some(vm_id_hex) => Some(vm_id_hex),
+                    None => {
+                        let staging = self.core_vmm_mig_staging.lock().await;
+                        staging.get(&mig_id).map(|st| st.dst_vm_id_hex.clone())
+                    }
+                };
+                let vm_id_hex = staged.ok_or_else(|| FabricError::NotFound("unknown live migration id".into()))?;
+                let (device, store) = (swap_device_of_vm(&vm_id_hex), self.swap_store());
+                for HandoverExtent { extent, data } in extents {
+                    let offset = extent.checked_mul(SWAP_EXTENT_BYTES).ok_or_else(|| {
+                        FabricError::InvalidState(format!("swap extent {extent} is out of range"))
+                    })?;
+                    match data {
+                        Some(data) => store.write_swap_extent(device, offset, &data).await?,
+                        None => store.discard_swap_extent(device, offset, SWAP_EXTENT_BYTES).await?,
+                    }
+                }
+                Ok(())
+            }
+            SwapHandoverReq::Abort { dst_vm_id_hex } => {
+                // A migration can fail for its source after the VM has started here, and then the VM needs its swap.
+                if self.vms.lock().await.contains_key(&dst_vm_id_hex) {
+                    return Err(FabricError::Denied(format!("vm {dst_vm_id_hex} runs here")));
+                }
+                self.release_swap(&dst_vm_id_hex).await
+            }
+        }
+    }
+
+    async fn send_swap_batch(&self, handover: &mut SwapHandover) -> FabricResult<bool> {
+        let Some((mig_id, _)) = handover.target.clone() else {
+            return Err(FabricError::InvalidState("no VM is staged for this swap".into()));
+        };
+        let peers = DaemonSwapPeers(self.clone());
+        let changes = self
+            .swap_tier
+            .changes(&peers, handover.device, &mut handover.sent, HANDOVER_BATCH)
+            .await?;
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let extents = changes
+            .into_iter()
+            .map(|(extent, data)| HandoverExtent { extent, data })
+            .collect();
+        let payload = encode(&SwapHandoverReq::Import { mig_id, extents })?;
+        self.call_peer_entry(&handover.peer, PeerFrameOp::SwapHandover, payload).await?;
+        Ok(true)
+    }
+
+    /// Send the swap of a VM that still runs. One pass over the device, since the guest can write faster than any number of passes; [`Self::finish_swap_handover`] sends the rest.
+    pub(crate) async fn precopy_swap(&self, handover: &mut SwapHandover) -> FabricResult<()> {
+        let batches = self.swap_tier.extent_count(handover.device).div_ceil(HANDOVER_BATCH);
+        for _ in 0..batches {
+            self.send_swap_batch(handover).await?;
+        }
+        Ok(())
+    }
+
+    /// Send all that changed since. The VM is paused, so this ends, and a write that the guest has not seen acknowledged is one that it repeats on the new host.
+    pub(crate) async fn finish_swap_handover(&self, handover: &mut SwapHandover) -> FabricResult<()> {
+        while self.send_swap_batch(handover).await? {}
+        Ok(())
+    }
+
+    /// Tell the receiver of a migration that failed to discard what it got. The device here is untouched.
+    pub(crate) async fn abort_swap_handover(&self, handover: SwapHandover) {
+        let (Some((_, dst_vm_id_hex)), false) = (handover.target, handover.sent.is_empty()) else {
+            return;
+        };
+        let sent = match encode(&SwapHandoverReq::Abort { dst_vm_id_hex }) {
+            Ok(payload) => self.call_peer_entry(&handover.peer, PeerFrameOp::SwapHandover, payload).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            eprintln!("fabricd: discard the swap of a failed migration on its receiver: {e}");
+        }
+    }
+
+    /// Refuse to shadow a VM that has memory in swap. An epoch does not carry swap, because the guest runs on after the snapshot and changes its swap before a copy could be taken.
+    ///
+    /// Returns a mark for [`Self::ensure_no_swap_since`].
+    pub(crate) async fn ensure_no_swap(&self, vm_id_hex: &str) -> FabricResult<u64> {
+        let device = swap_device_of_vm(vm_id_hex);
+        let mark = self.swap_tier.guest_writes(device);
+        if self.swap_tier.holds_guest_memory(device).await? {
+            return Err(FabricError::Denied(
+                "the VM has memory in swap, which a shadow does not carry".into(),
+            ));
+        }
+        Ok(mark)
+    }
+
+    /// Refuse if the VM has put memory in swap since `mark`, even if it took it back.
+    pub(crate) fn ensure_no_swap_since(&self, vm_id_hex: &str, mark: u64) -> FabricResult<()> {
+        if self.swap_tier.guest_writes(swap_device_of_vm(vm_id_hex)) != mark {
+            return Err(FabricError::Denied(
+                "the VM put memory in swap during a shadow epoch, which does not carry it".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serve one swap request that came in a frame of its own.
+    #[cfg(unix)]
+    pub(crate) async fn serve_swap_request(
+        &self,
+        vm_id_hex: &str,
+        request: GuestFleetReq,
+    ) -> FabricResult<GuestFleetResp> {
+        let (device, store) = (swap_device_of_vm(vm_id_hex), self.swap_store());
+        match request {
+            GuestFleetReq::SwapWrite { offset, data } => {
+                store.write_swap_extent(device, offset, &data).await?;
+                Ok(GuestFleetResp::SwapAck)
+            }
+            GuestFleetReq::SwapRead { offset, len } => {
+                if usize::try_from(len).map_or(true, |len| len > MAX_SWAP_REQUEST_BYTES) {
+                    return Err(FabricError::Denied(format!("swap read of {len} bytes")));
+                }
+                let data = store.read_swap_extent(device, offset, u64::from(len)).await?;
+                Ok(GuestFleetResp::SwapData(data))
+            }
+            GuestFleetReq::SwapDiscard { offset, len } => {
+                store.discard_swap_extent(device, offset, u64::from(len)).await?;
+                Ok(GuestFleetResp::SwapAck)
+            }
+            other => Err(FabricError::InvalidState(format!("not a swap request: {other:?}"))),
+        }
+    }
+
+    /// Serve a persistent raw binary swap stream after `GuestFleetReq::SwapStream`.
+    #[cfg(unix)]
+    pub(crate) async fn serve_swap_stream(
+        &self,
+        vm_id_hex: &str,
+        stream: &mut UnixStream,
+    ) -> FabricResult<()> {
+        let io = |e: std::io::Error| FabricError::Transport(format!("swap stream: {e}"));
+        let ready = encode(&GuestFleetResp::StreamReady)?;
+        write_framed_bytes(stream, &ready).await?;
+        let (device, store) = (swap_device_of_vm(vm_id_hex), self.swap_store());
+        let mut body = Vec::new();
+        loop {
+            let op = match stream.read_u8().await {
+                Ok(op) => op,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(io(e)),
+            };
+            let offset = stream.read_u64_le().await.map_err(io)?;
+            let len = stream.read_u32_le().await.map_err(io)?;
+            let too_long = usize::try_from(len).map_or(true, |len| len > MAX_SWAP_REQUEST_BYTES);
+            if too_long || op > 2 {
+                stream.write_all(&[1, 0, 0, 0, 0]).await.map_err(io)?;
+                return Err(FabricError::Denied(format!("swap operation {op} of {len} bytes")));
+            }
+            let answer = match op {
+                0 => store.read_swap_extent(device, offset, u64::from(len)).await,
+                1 => {
+                    body.clear();
+                    (&mut *stream).take(u64::from(len)).read_to_end(&mut body).await.map_err(io)?;
+                    store.write_swap_extent(device, offset, &body).await.map(|()| Vec::new())
+                }
+                _ => store
+                    .discard_swap_extent(device, offset, u64::from(len))
+                    .await
+                    .map(|()| Vec::new()),
+            };
+            match answer {
+                Ok(data) => {
+                    // A read answers with as many bytes as it was asked for, and the others with none.
+                    let answered = if op == 0 { len } else { 0 };
+                    stream.write_u8(0).await.map_err(io)?;
+                    stream.write_u32_le(answered).await.map_err(io)?;
+                    stream.write_all(&data).await.map_err(io)?;
+                }
+                Err(e) => {
+                    eprintln!("fabricd: swap of vm {vm_id_hex}: {e}");
+                    stream.write_all(&[1, 0, 0, 0, 0]).await.map_err(io)?;
+                }
+            }
+            stream.flush().await.map_err(io)?;
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::net::UnixStream;
+
+    use super::*;
+    use crate::daemon::DaemonConfig;
+    use crate::daemon::tests::track_fake_vm;
+    use crate::daemon_m21::tests::staged_vm;
+
+    const EXTENT: usize = SWAP_EXTENT_BYTES as usize;
+
+    /// Daemons that are all enrolled with the first, which is a peer of each.
+    async fn swap_cluster(dir: &std::path::Path, count: usize) -> Vec<FabricDaemon> {
+        let mut cluster: Vec<FabricDaemon> = Vec::new();
+        for number in 0..count {
+            let name = format!("n{number}");
+            let config = DaemonConfig {
+                state_dir: dir.join(&name),
+                socket_path: dir.join(format!("{name}.sock")),
+                node_name: name,
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                bootstrap_peers: Vec::new(),
+            };
+            let daemon = FabricDaemon::start(config).await.unwrap();
+            if let Some(first) = cluster.first() {
+                first.enroll_peer(daemon.identity.host_id).await.unwrap();
+                daemon.enroll_peer(first.identity.host_id).await.unwrap();
+                daemon.join_peer(&first.listen_addr().to_string()).await.unwrap();
+            }
+            cluster.push(daemon);
+        }
+        if let Some(first) = cluster.first() {
+            first.reconcile_peers_once().await;
+            assert_eq!(first.peers.lock().await.len(), count - 1);
+        }
+        cluster
+    }
+
+    async fn run_vm(daemon: &FabricDaemon, dir: &std::path::Path, vm_id: [u8; 16]) -> String {
+        track_fake_vm(daemon, vm_id, None, dir.join("no-agent.sock")).await
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|at| seed ^ (at / 4096 + at % 251) as u8 | 1).collect()
+    }
+
+    /// Move all swap of `daemon` to its peers and free the memory it took.
+    async fn move_out(daemon: &FabricDaemon) {
+        let peers = DaemonSwapPeers(daemon.clone());
+        for _ in 0..1_000 {
+            // The maintenance of the daemon sets this from the memory of the host that runs the test.
+            daemon.swap_tier.set_short_of_memory(true);
+            daemon.swap_tier.flush(&peers).await.unwrap();
+            if daemon.swap_tier.resident_bytes() == 0 {
+                daemon.swap_tier.set_short_of_memory(false);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the swap does not leave the host");
+    }
+
+    /// Let peers take swap, whatever the memory of the host that runs the test.
+    fn have_memory(daemons: &[FabricDaemon]) {
+        for daemon in daemons {
+            daemon.swap_tier.set_short_of_memory(false);
+        }
+    }
+
+    /// A guest that has opened its swap stream.
+    struct SwapGuest(UnixStream);
+
+    impl SwapGuest {
+        async fn open(daemon: &FabricDaemon, vm_id_hex: &str) -> Self {
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            let (daemon, vm) = (daemon.clone(), vm_id_hex.to_string());
+            tokio::spawn(async move { daemon.serve_guest_fleet_unix_stream(Some(&vm), host).await });
+            let request = minicbor::to_vec(&GuestFleetReq::SwapStream).unwrap();
+            write_framed_bytes(&mut guest, &request).await.unwrap();
+            let answer = crate::daemon::read_framed_bytes(&mut guest).await.unwrap();
+            assert!(matches!(minicbor::decode(&answer).unwrap(), GuestFleetResp::StreamReady));
+            Self(guest)
+        }
+
+        /// The status and the data that the host answers with.
+        async fn call(&mut self, op: u8, offset: u64, len: usize, data: &[u8]) -> (u8, Vec<u8>) {
+            self.0.write_u8(op).await.unwrap();
+            self.0.write_u64_le(offset).await.unwrap();
+            self.0.write_u32_le(len as u32).await.unwrap();
+            self.0.write_all(data).await.unwrap();
+            let status = self.0.read_u8().await.unwrap();
+            let mut answer = vec![0; self.0.read_u32_le().await.unwrap() as usize];
+            self.0.read_exact(&mut answer).await.unwrap();
+            (status, answer)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_reads_its_swap_after_a_peer_that_held_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = swap_cluster(dir.path(), 4).await;
+        let (origin, peers) = cluster.split_first().unwrap();
+        let mut guest = SwapGuest::open(origin, "aa").await;
+        let bytes = pattern(1, 6 * EXTENT);
+        assert_eq!(guest.call(1, 0, bytes.len(), &bytes).await, (0, Vec::new()));
+        have_memory(peers);
+        move_out(origin).await;
+        assert!(peers.iter().all(|peer| peer.swap_shards.bytes() > 0));
+
+        peers[0].shutdown();
+        let (status, read) = guest.call(0, 0, bytes.len(), &[]).await;
+        assert_eq!(status, 0);
+        assert!(read == bytes);
+
+        // Three shards with one for parity cannot lose two, and the guest has to hear of it.
+        let mut guest = SwapGuest::open(origin, "bb").await;
+        drop(guest.call(1, 0, EXTENT, &pattern(2, EXTENT)).await);
+        move_out(origin).await;
+        peers[1].shutdown();
+        peers[2].shutdown();
+        assert_eq!(guest.call(0, 0, EXTENT, &[]).await, (1, Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn every_client_of_a_vm_sees_one_swap_device_and_no_other_vm_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let [daemon] = &swap_cluster(dir.path(), 1).await[..] else {
+            panic!("one daemon");
+        };
+        daemon.swap_tier.set_short_of_memory(false);
+        let bytes = pattern(1, 4096);
+        // A block device of the hypervisor writes through the store, and the network block device of the guest through its stream.
+        let store: Arc<dyn CasLeaseStore> = Arc::new(daemon.swap_store());
+        store.write_swap_extent(swap_device_of_vm("aa"), 4096, &bytes).await.unwrap();
+        let mut guest = SwapGuest::open(daemon, "aa").await;
+        assert!(guest.call(0, 4096, 4096, &[]).await == (0, bytes.clone()));
+        assert_eq!(guest.call(1, 8192, 4096, &bytes).await.0, 0);
+        assert!(store.read_swap_extent(swap_device_of_vm("aa"), 8192, 4096).await.unwrap() == bytes);
+        assert_eq!(guest.call(2, 4096, 4096, &[]).await.0, 0);
+        assert!(guest.call(0, 4096, 4096, &[]).await == (0, vec![0; 4096]));
+
+        let mut other = SwapGuest::open(daemon, "bb").await;
+        assert!(other.call(0, 8192, 4096, &[]).await == (0, vec![0; 4096]));
+        // Not whole pages.
+        assert_eq!(guest.call(0, 1, 4096, &[]).await.0, 1);
+        assert!(guest.call(0, 8192, 4096, &[]).await == (0, bytes));
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_a_vm_has_no_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = &swap_cluster(dir.path(), 1).await[0];
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let request = minicbor::to_vec(&GuestFleetReq::SwapRead { offset: 0, len: 4096 }).unwrap();
+        write_framed_bytes(&mut guest, &request).await.unwrap();
+        let served = daemon.serve_guest_fleet_unix_stream(None, host).await;
+        assert!(matches!(served, Err(FabricError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn swap_goes_with_a_vm_that_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = swap_cluster(dir.path(), 2).await;
+        let [source, receiver] = &cluster[..] else {
+            panic!("two daemons");
+        };
+        have_memory(&cluster);
+        let peer = source.peers.lock().await[&receiver.identity.host_id].clone();
+        let target = "bb".repeat(16);
+        let (from, to) = (swap_device_of_vm("aa"), swap_device_of_vm(&target));
+        let (sent, received) = (source.swap_store(), receiver.swap_store());
+        let mut bytes = pattern(1, (HANDOVER_BATCH + 2) * EXTENT);
+        sent.write_swap_extent(from, 0, &bytes).await.unwrap();
+
+        let mut handover = SwapHandover::new(&peer, "aa");
+        handover.staged("mig-1", &target);
+        // The receiver takes swap only for a VM that it has staged.
+        assert!(source.precopy_swap(&mut handover).await.is_err());
+        let mut handover = SwapHandover::new(&peer, "aa");
+        handover.staged("mig-1", &target);
+        let staged = staged_vm(dir.path(), &target, false, BootTime::now().as_millis());
+        receiver.core_vmm_mig_staging.lock().await.insert("mig-1".into(), staged);
+        source.precopy_swap(&mut handover).await.unwrap();
+
+        // The guest runs on until it is paused.
+        let changed = pattern(0x80, 4096);
+        bytes[EXTENT..EXTENT + 4096].copy_from_slice(&changed);
+        sent.write_swap_extent(from, SWAP_EXTENT_BYTES, &changed).await.unwrap();
+        let last = bytes.len() - EXTENT;
+        bytes[last..].fill(0);
+        sent.discard_swap_extent(from, last as u64, SWAP_EXTENT_BYTES).await.unwrap();
+        source.finish_swap_handover(&mut handover).await.unwrap();
+        let read = received.read_swap_extent(to, 0, bytes.len() as u64).await.unwrap();
+        assert!(read == bytes);
+
+        // A VM that started on the receiver keeps its swap even if the source thinks that the migration failed.
+        assert_eq!(run_vm(receiver, dir.path(), [0xbb; 16]).await, target);
+        source.abort_swap_handover(handover).await;
+        let read = received.read_swap_extent(to, 0, bytes.len() as u64).await.unwrap();
+        assert!(read == bytes);
+        receiver.vms.lock().await.clear();
+        let mut handover = SwapHandover::new(&peer, "aa");
+        handover.staged("mig-1", &target);
+        source.finish_swap_handover(&mut handover).await.unwrap();
+        source.abort_swap_handover(handover).await;
+        assert!(!receiver.swap_tier.holds_guest_memory(to).await.unwrap());
+        let kept = sent.read_swap_extent(from, 0, bytes.len() as u64).await.unwrap();
+        assert!(kept == bytes);
+    }
+
+    #[tokio::test]
+    async fn the_swap_of_a_vm_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = &swap_cluster(dir.path(), 1).await[0];
+        daemon.swap_tier.set_short_of_memory(false);
+        let vm = run_vm(daemon, dir.path(), [0xaa; 16]).await;
+        let store = daemon.swap_store();
+        store.write_swap_extent(swap_device_of_vm(&vm), 0, &pattern(1, EXTENT)).await.unwrap();
+        assert_eq!(daemon.committed_swap_bytes(), SWAP_EXTENT_BYTES);
+        // Whether the driver knew the VM does not matter to its swap.
+        drop(daemon.stop_local_vm_internal(&vm, false).await);
+        assert_eq!(daemon.committed_swap_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_memory_in_swap_is_not_shadowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = &swap_cluster(dir.path(), 1).await[0];
+        daemon.swap_tier.set_short_of_memory(false);
+        let (device, store) = (swap_device_of_vm("aa"), daemon.swap_store());
+        store.write_swap_extent(device, 0, &pattern(1, 4096)).await.unwrap();
+        let mark = daemon.ensure_no_swap("aa").await.unwrap();
+        daemon.ensure_no_swap_since("aa", mark).unwrap();
+        store.write_swap_extent(device, 4096, &pattern(1, 4096)).await.unwrap();
+        assert!(daemon.ensure_no_swap("aa").await.is_err());
+        // The guest took the memory back, but a snapshot in between has it in swap.
+        store.discard_swap_extent(device, 4096, 4096).await.unwrap();
+        assert!(daemon.ensure_no_swap("aa").await.is_ok());
+        assert!(daemon.ensure_no_swap_since("aa", mark).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_peer_leaves_no_shards_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = swap_cluster(dir.path(), 3).await;
+        have_memory(&cluster);
+        let store = cluster[0].swap_store();
+        store.write_swap_extent(swap_device_of_vm("aa"), 0, &pattern(1, EXTENT)).await.unwrap();
+        move_out(&cluster[0]).await;
+        assert!(cluster[1].swap_shards.bytes() > 0);
+        cluster[1].revoke_peer(cluster[0].identity.host_id).await.unwrap();
+        assert_eq!(cluster[1].swap_shards.bytes(), 0);
+    }
+}

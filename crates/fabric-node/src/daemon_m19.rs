@@ -18,7 +18,6 @@ use crate::daemon::{
     ExecBinaryOutcome, ExecBinaryPayload, ExecRunPayload, FabricDaemon, PeerEntry, RemoteExecOutcome,
     VmCommand, hex_encode, outside_guest,
 };
-use crate::daemon_m17::SWAP_EXTENT_BYTES;
 use crate::offload::{OffloadSource, X86_WARM_KEY, warm_vm_name};
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use crate::workspace::{LentWorkspace, WorkspaceBundleManifest, owner_store};
@@ -550,8 +549,7 @@ impl FabricDaemon {
             .collect();
         drop(peers_raw);
 
-        let committed_swap_bytes = (self.swap_extents.lock().await.len() as u64)
-            .saturating_mul(SWAP_EXTENT_BYTES);
+        let committed_swap_bytes = self.committed_swap_bytes();
         let mut sizing = compute_headroom_sizing(
             vm_name,
             &local_sample,
