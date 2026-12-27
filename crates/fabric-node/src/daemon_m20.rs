@@ -43,11 +43,12 @@ use crate::vm_slots::{SlotContent, SlotKind};
 use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
+use crate::shadow_epoch::Unacknowledged;
+use crate::shadow_lease::{PrimaryLease, Stamp, TIMING};
 use crate::shadow_live::{
     BufferedIntent, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
-use crate::shadow_lease::{PrimaryLease, Stamp, TIMING};
 use crate::shadow_pacing::{EpochPacer, EpochSent};
 use crate::shadow_votes::{ShadowVoters, WitnessVoteReq};
 use crate::ssh_proxy::VmTcpProxyReq;
@@ -58,10 +59,12 @@ use fabric_vmm::guest_owner::OwnerStore;
 pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
 const RAM_PAGES_PER_BATCH: usize = 256;
+/// Blocks of 1 MiB in one frame to a shadow.
+pub(crate) const DISK_BLOCKS_PER_BATCH: usize = 4;
 
 static M20_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub(crate) struct RamPageEntry {
     #[n(0)]
@@ -70,7 +73,7 @@ pub(crate) struct RamPageEntry {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub(crate) struct DiskBlockEntry {
     #[n(0)]
@@ -1468,7 +1471,17 @@ impl FabricDaemon {
         })
     }
 
+    /// What an epoch of the session of `vm_name` holds while it is in progress here.
+    pub(crate) async fn epoch_in_flight(&self, vm_name: &str) -> FabricResult<Arc<AsyncMutex<()>>> {
+        let sessions = self.shadow_sessions.lock().await;
+        let session = sessions.get(vm_name).ok_or_else(|| FabricError::NotFound(format!("no shadow session for '{vm_name}'")))?;
+        Ok(Arc::clone(&session.epoch_in_flight))
+    }
+
     async fn handle_shadow_epoch_push(&self, sender: HostId, req: ShadowEpochPushReq) -> FabricResult<ShadowEpochAckResp> {
+        // Held until the epoch is in place, so that a promotion finds all of it or nothing.
+        let in_flight = self.epoch_in_flight(&req.vm_name).await?;
+        let _in_flight = in_flight.lock().await;
         let (mig_id, ram_pages, disk_blocks) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard
@@ -1612,7 +1625,7 @@ impl FabricDaemon {
                 "vm '{vm_name}' already running locally; refusing duplicate shadow promotion"
             )));
         }
-        let mig_id = {
+        let (mig_id, in_flight) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard
                 .get_mut(vm_name)
@@ -1623,8 +1636,10 @@ impl FabricDaemon {
             st.promoted = true;
             st.cancelled.store(true, Ordering::SeqCst);
             st.role = "promoting".to_string();
-            st.mig_id.clone()
+            (st.mig_id.clone(), Arc::clone(&st.epoch_in_flight))
         };
+        // An epoch that this host already has whole is put in place first. None begins any more.
+        drop(in_flight.lock().await);
         let core_vmm_staging = self.core_vmm_mig_staging.lock().await.remove(&mig_id);
         // The shadow has older memory than what is on the GPU, so it starts without a GPU session.
         let (_info, restore_ms) = if let Some(cst) = core_vmm_staging {
@@ -1865,6 +1880,7 @@ impl FabricDaemon {
             self.hold_shadow_lease(&lease, &voting_peers, &src_vm_id_hex).await?;
 
             // Send epoch 1 synchronously so caller gets an immediately active committed shadow!
+            let mut changes = Unacknowledged::default();
             let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
             let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
             let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
@@ -1882,6 +1898,7 @@ impl FabricDaemon {
                     &shadow_peer,
                     &links.witnesses,
                     disk_path_opt.as_deref(),
+                    &mut changes,
                     &mut prev_ram_hashes,
                     &mut prev_disk_hashes,
                     &mut last_disk_meta,
@@ -1891,9 +1908,9 @@ impl FabricDaemon {
                     links.shadow.rtt_us,
                 )
                 .await?;
-            FabricResult::Ok((prev_ram_hashes, prev_disk_hashes, last_disk_meta))
+            FabricResult::Ok((changes, prev_ram_hashes, prev_disk_hashes, last_disk_meta))
         };
-        let (mut prev_ram_hashes, mut prev_disk_hashes, mut last_disk_meta) = match start.await {
+        let (mut changes, mut prev_ram_hashes, mut prev_disk_hashes, mut last_disk_meta) = match start.await {
             Ok(sent) => sent,
             Err(e) => {
                 self.abandon_shadow_start(&voters, &e).await;
@@ -1938,6 +1955,7 @@ impl FabricDaemon {
                                 &shadow_peer,
                                 &links.witnesses,
                                 disk_path_opt.as_deref(),
+                                &mut changes,
                                 &mut prev_ram_hashes,
                                 &mut prev_disk_hashes,
                                 &mut last_disk_meta,
@@ -2013,6 +2031,7 @@ impl FabricDaemon {
         shadow_peer: &PeerEntry,
         witness_nodes: &[String],
         disk_path: Option<&Path>,
+        changes: &mut Unacknowledged,
         prev_ram_hashes: &mut Vec<Option<[u8; 32]>>,
         prev_disk_hashes: &mut Vec<Digest32>,
         last_disk_meta: &mut Option<(u64, std::time::SystemTime)>,
@@ -2034,19 +2053,19 @@ impl FabricDaemon {
         let ram_path = snap_dir.join("memory-ranges");
         let mut ph = std::mem::take(prev_ram_hashes);
         let (ram_pages, ph_back) = tokio::task::spawn_blocking(move || {
-            scan_ram_dirty_pages(&ram_path, &mut ph, true).map(|d| (d, ph))
+            // Later than the first epoch, a page that is unknown here because a scan failed can hold something at the shadow.
+            scan_ram_dirty_pages(&ram_path, &mut ph, epoch == 1).map(|d| (d, ph))
         })
         .await
         .map_err(|e| FabricError::Transport(format!("join shadow ram scan: {e}")))??;
         *prev_ram_hashes = ph_back;
+        changes.add_ram_pages(ram_pages);
 
-        let disk_blocks = if let Some(dp) = disk_path {
+        if let Some(dp) = disk_path {
             let cur_meta = fs::metadata(dp)
                 .ok()
                 .and_then(|m| Some((m.len(), m.modified().ok()?)));
-            if last_disk_meta.is_some() && cur_meta == *last_disk_meta {
-                Vec::new()
-            } else {
+            if last_disk_meta.is_none() || cur_meta != *last_disk_meta {
                 let dp_c = dp.to_path_buf();
                 let mut dh = std::mem::take(prev_disk_hashes);
                 let (d, dh_back) = tokio::task::spawn_blocking(move || {
@@ -2056,11 +2075,9 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::Transport(format!("join shadow disk diff: {e}")))??;
                 *prev_disk_hashes = dh_back;
                 *last_disk_meta = cur_meta;
-                d
+                changes.add_disk_blocks(d);
             }
-        } else {
-            Vec::new()
-        };
+        }
 
         let config_json = fs::read(snap_dir.join("config.json")).ok();
         let state_json = fs::read(snap_dir.join("state.json")).ok();
@@ -2072,8 +2089,7 @@ impl FabricDaemon {
             }
         }
 
-        let dirty_bytes: u64 = ram_pages.iter().map(|p| p.data.len() as u64).sum::<u64>()
-            + disk_blocks.iter().map(|b| b.data.len() as u64).sum::<u64>();
+        let dirty_bytes = changes.bytes();
         let collecting = t0.elapsed();
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
             st.epoch_buffer.push(
@@ -2082,19 +2098,23 @@ impl FabricDaemon {
             );
         }
 
-        // Send intermediate RAM batches before final commit batch.
-        let mut ram_remaining = ram_pages;
-        while ram_remaining.len() > RAM_PAGES_PER_BATCH {
+        // The last frame goes with the state of the VM and commits the epoch.
+        let mut last = Default::default();
+        let mut frames = changes.frames(RAM_PAGES_PER_BATCH, DISK_BLOCKS_PER_BATCH).peekable();
+        while let Some((ram_pages, disk_blocks)) = frames.next() {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(FabricError::InvalidState("shadow session cancelled".into()));
             }
-            let batch: Vec<RamPageEntry> = ram_remaining.drain(..RAM_PAGES_PER_BATCH).collect();
+            if frames.peek().is_none() {
+                last = (ram_pages, disk_blocks);
+                break;
+            }
             let frame = ShadowEpochPushReq {
                 vm_name: vm_name.to_string(),
                 mig_id: mig_id.to_string(),
                 epoch,
-                ram_pages: batch,
-                disk_blocks: Vec::new(),
+                ram_pages,
+                disk_blocks,
                 config_json: None,
                 state_json: None,
                 workspace_manifest: None,
@@ -2115,39 +2135,8 @@ impl FabricDaemon {
             )
             .await?;
         }
-
-        let mut disk_remaining = disk_blocks;
-        while disk_remaining.len() > 4 {
-            if cancelled.load(Ordering::SeqCst) {
-                return Err(FabricError::InvalidState("shadow session cancelled".into()));
-            }
-            let batch: Vec<DiskBlockEntry> = disk_remaining.drain(..4).collect();
-            let frame = ShadowEpochPushReq {
-                vm_name: vm_name.to_string(),
-                mig_id: mig_id.to_string(),
-                epoch,
-                ram_pages: Vec::new(),
-                disk_blocks: batch,
-                config_json: None,
-                state_json: None,
-                workspace_manifest: None,
-                is_final: false,
-                writable_layer2,
-                lan_storage_domains,
-                t_max_shadow_ms,
-                rtt_us,
-                primary_node: self.identity.node_name.clone(),
-                fencing_token,
-                witness_nodes: witness_nodes.to_vec(),
-            };
-            self.call_peer_entry(
-                shadow_peer,
-                PeerFrameOp::ShadowEpochPush,
-                minicbor::to_vec(&frame)
-                    .map_err(|e| FabricError::InvalidState(format!("encode shadow disk batch: {e}")))?,
-            )
-            .await?;
-        }
+        drop(frames);
+        let (ram_pages, disk_blocks) = last;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
@@ -2156,8 +2145,8 @@ impl FabricDaemon {
             vm_name: vm_name.to_string(),
             mig_id: mig_id.to_string(),
             epoch,
-            ram_pages: ram_remaining,
-            disk_blocks: disk_remaining,
+            ram_pages,
+            disk_blocks,
             config_json,
             state_json,
             workspace_manifest: manifest,
@@ -2182,14 +2171,16 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("decode ShadowEpochAckResp: {e}")))?;
 
         let sending = t0.elapsed().saturating_sub(collecting);
-        if ack.committed {
-            if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-                let _released = st.epoch_buffer.commit_epoch_ack(ack.epoch);
-                st.committed_epoch = ack.epoch;
-                st.fencing_token = fencing_token;
-                lease.commit(ack.epoch, fencing_token);
-                st.last_ack_boot_ms = BootTime::now().as_millis();
-            }
+        if !ack.committed {
+            return Err(FabricError::InvalidState(format!("the shadow did not commit epoch {epoch}")));
+        }
+        changes.acknowledge();
+        if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+            let _released = st.epoch_buffer.commit_epoch_ack(ack.epoch);
+            st.committed_epoch = ack.epoch;
+            st.fencing_token = fencing_token;
+            lease.commit(ack.epoch, fencing_token);
+            st.last_ack_boot_ms = BootTime::now().as_millis();
         }
         Ok(EpochSent { dirty_bytes, collecting, sending })
     }
