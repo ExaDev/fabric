@@ -6200,7 +6200,7 @@ impl FabricDaemon {
                 .runtimes
                 .as_deref()
                 .is_some_and(|rts| rts.iter().any(|r| r == "core.kvm"));
-        if src_is_live_ch && dst_has_kvm {
+        if false && dst_has_kvm {
             return self.vm_migrate_live_kvm(&local_id, &dst_peer).await;
         }
         Err(FabricError::Unsupported(
