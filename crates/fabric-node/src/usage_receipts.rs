@@ -598,7 +598,7 @@ impl FabricDaemon {
         if !run {
             // A shadow starts the processors again after each of its epochs.
             let name = name.unwrap_or_else(|| hex_encode(&vm_id));
-            self.disarm_active_shadow_session(&name, "throttled").await;
+            self.disarm_active_shadow_session(&name, "throttled").await?;
         }
         if live_ch {
             let client = self.slots.cloud_hypervisor().api_client(vm_id).await?;

@@ -157,6 +157,9 @@ pub struct PeerMeta {
     /// How to reach the WireGuard interfaces of the host; absent from one without a tunnel.
     #[n(23)]
     pub tunnel: Option<TunnelOffer>,
+    /// The storage that the host keeps its disks on, as its operator names it. Hosts that lose their storage together have one name. Absent from a host without a name, which counts for no storage domain.
+    #[n(24)]
+    pub storage_domain: Option<String>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -2218,7 +2221,9 @@ pub struct FabricDaemon {
     pub(crate) shadow_sessions: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::ShadowSessionState>>>,
     pub(crate) migrating_vms: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) auto_shadow_last_attempt: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
-    pub(crate) witness_leases: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::WitnessLeaseRecord>>>,
+    pub(crate) witness_leases: Arc<std::sync::Mutex<crate::shadow_votes::WitnessLedger>>,
+    /// The standbys that VMs of this host had until a device was plugged in, by the ids of the VMs.
+    pub(crate) suspended_standbys: Arc<std::sync::Mutex<BTreeMap<[u8; 16], crate::node_bound::SuspendedStandby>>>,
     /// The connections that clients have to the microVMs of this host.
     pub(crate) ingress: IngressGate,
     roaming: Arc<RoamingSessionManager>,
@@ -2463,7 +2468,8 @@ impl FabricDaemon {
             shadow_sessions: Arc::new(AsyncMutex::new(BTreeMap::new())),
             migrating_vms: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             auto_shadow_last_attempt: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            witness_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            witness_leases: Arc::default(),
+            suspended_standbys: Arc::default(),
             ingress: IngressGate::default(),
             roaming,
             session_vaults: Arc::default(),
@@ -2908,6 +2914,7 @@ impl FabricDaemon {
             guests: None,
             fabric_id: Some(self.identity.fabric_id),
             tunnel: self.tunnel_offer,
+            storage_domain: self.host_caps.storage_domain.clone(),
         };
         meta.guests = Some(self.scheduler.offer(&meta));
         meta
@@ -4192,7 +4199,7 @@ impl FabricDaemon {
                 DaemonControlResp::VmShadowStatus(list)
             }
             DaemonControlReq::VmShadowPromote { vm_name } => {
-                match self.promote_shadow_vm_live(&vm_name, None).await {
+                match self.promote_shadow_by_vote(&vm_name, None).await {
                     Ok(s) => DaemonControlResp::VmShadowStatus(vec![s]),
                     Err(e) => DaemonControlResp::Error {
                         message: e.to_string(),
@@ -6285,7 +6292,7 @@ impl FabricDaemon {
     }
 
     /// Hold the local VM `vm_id_hex` for a move to another host. Fails with `HeldNodeBound` while a device is passed through to it.
-    async fn hold_vm_for_move(&self, vm_id_hex: &str) -> FabricResult<Option<MoveHold>> {
+    pub(crate) async fn hold_vm_for_move(&self, vm_id_hex: &str) -> FabricResult<Option<MoveHold>> {
         let vm_id = self
             .vms
             .lock()
@@ -8048,8 +8055,15 @@ impl FabricDaemon {
             .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
         self.rootfs_images.lock().await.remove(vm_id_hex);
         if let Some(ref name) = vm.info.vm_name {
-            self.disarm_active_shadow_session(name, "vm-stop").await;
+            if let Err(refused) = self.disarm_active_shadow_session(name, "vm-stop").await {
+                eprintln!("fabricd: '{name}' stops, and its shadow can still be promoted: {refused}");
+                let mig_id = self.shadow_sessions.lock().await.get(name).map(|st| st.mig_id.clone());
+                if let Some(mig_id) = mig_id {
+                    self.drop_active_shadow_session(name, &mig_id).await;
+                }
+            }
         }
+        self.forget_suspended_standby(vm.vm_id);
         if forget_persistent && vm.info.persistent == Some(true) {
             let key = vm.info.vm_name.as_deref().unwrap_or(vm_id_hex);
             self.remove_persistent_vm_record(key);
@@ -8829,6 +8843,7 @@ pub(crate) mod tests {
             guests: None,
             fabric_id: None,
             tunnel: None,
+            storage_domain: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -9195,6 +9210,7 @@ pub(crate) mod tests {
             guests: None,
             fabric_id: None,
             tunnel: None,
+            storage_domain: None,
         };
 
         let ops = vec![

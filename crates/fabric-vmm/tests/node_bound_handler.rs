@@ -138,6 +138,17 @@ struct Mover {
     session: RuntimeHandle,
     fails: AtomicBool,
     asked: Mutex<Vec<([u8; 16], HostId)>>,
+    standby: Mutex<Standby>,
+}
+
+/// The standby of the session, which every session starts with.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Standby {
+    #[default]
+    Copied,
+    Suspended,
+    /// Its voters do not let it go.
+    Kept,
 }
 
 #[async_trait]
@@ -148,6 +159,19 @@ impl SessionMover for Mover {
             return Err(FabricError::Transport("the workspace did not arrive".into()));
         }
         self.runtime.quiesce(&self.session).await
+    }
+
+    async fn suspend_standby(&self, _: [u8; 16]) -> FabricResult<()> {
+        let mut standby = self.standby.lock().unwrap();
+        if *standby == Standby::Kept {
+            return Err(FabricError::Denied("no majority".into()));
+        }
+        *standby = Standby::Suspended;
+        Ok(())
+    }
+
+    async fn resume_standby(&self, _: [u8; 16]) {
+        *self.standby.lock().unwrap() = Standby::Copied;
     }
 }
 
@@ -196,6 +220,7 @@ async fn rig(unplug_timeout: Duration) -> Rig {
         session: session.clone(),
         fails: AtomicBool::new(false),
         asked: Mutex::default(),
+        standby: Mutex::default(),
     });
     let (sender, yields) = mpsc::unbounded_channel();
     let handler = KvmNodeBoundHandler::new(
@@ -231,6 +256,33 @@ async fn a_session_holds_until_its_last_device_is_unplugged() {
         vmm.requests(),
         [add("0000:af:00.0"), add(AUDIO), remove(AUDIO), remove("0000:af:00.0")]
     );
+}
+
+#[tokio::test]
+async fn a_session_has_no_standby_while_it_holds_a_device() {
+    let Rig { handler, vmm, mover, _state_dir, .. } = rig(PATIENT).await;
+    let standby = || *mover.standby.lock().unwrap();
+    handler.vfio_hotplug(SESSION, GPU, true).await.unwrap();
+    assert_eq!(standby(), Standby::Suspended);
+    handler.vfio_hotplug(SESSION, AUDIO, true).await.unwrap();
+    handler.vfio_hotplug(SESSION, GPU, false).await.unwrap();
+    assert_eq!(standby(), Standby::Suspended);
+    handler.vfio_hotplug(SESSION, AUDIO, false).await.unwrap();
+    assert_eq!(standby(), Standby::Copied);
+
+    vmm.set(|state| state.refuse_devices = true);
+    handler.vfio_hotplug(SESSION, GPU, true).await.unwrap_err();
+    assert_eq!(standby(), Standby::Copied);
+}
+
+#[tokio::test]
+async fn a_device_is_not_plugged_in_beside_a_standby_that_can_still_take_over() {
+    let Rig { handler, vmm, mover, _state_dir, .. } = rig(PATIENT).await;
+    *mover.standby.lock().unwrap() = Standby::Kept;
+    let refused = handler.vfio_hotplug(SESSION, GPU, true).await;
+    assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
+    assert_eq!(vmm.requests(), []);
+    assert!(!handler.block_dormant_if_held(SESSION).await.unwrap());
 }
 
 #[tokio::test]

@@ -254,6 +254,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 21 | `guests` | used |
 | 22 | `fabric_id` | used |
 | 23 | `tunnel` | used |
+| 24 | `storage_domain` | used |
 
 ## `GuestAgentReq`
 

@@ -36,7 +36,7 @@ pub(crate) const MAX_SWAP_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
-struct HandoverExtent {
+pub(crate) struct HandoverExtent {
     #[n(0)]
     extent: u64,
     /// `None` for an extent that has become empty.
@@ -46,7 +46,7 @@ struct HandoverExtent {
 
 /// Payload of [`PeerFrameOp::SwapHandover`].
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
-enum SwapHandoverReq {
+pub(crate) enum SwapHandoverReq {
     /// Extents for the VM that the live migration `mig_id` restores.
     #[n(0)]
     Import {
@@ -219,7 +219,7 @@ impl FabricDaemon {
                 Err(e) => Err(e),
             },
             PeerFrameOp::SwapEpoch => Ok(self.swap_tier.epoch().to_vec()),
-            PeerFrameOp::SwapHandover => self.receive_swap(payload).await.map(|()| Vec::new()),
+            PeerFrameOp::SwapHandover => self.receive_swap(sender, payload).await.map(|()| Vec::new()),
             _ => return None,
         };
         Some(answer.map(|payload| (op, payload)))
@@ -231,18 +231,25 @@ impl FabricDaemon {
         Ok(self.swap_tier.epoch().to_vec())
     }
 
-    async fn receive_swap(&self, payload: &[u8]) -> FabricResult<()> {
+    async fn receive_swap(&self, sender: HostId, payload: &[u8]) -> FabricResult<()> {
         match decode(payload)? {
             SwapHandoverReq::Import { mig_id, extents } => {
-                let kvm = self.live_mig_staging.lock().await.get(&mig_id).map(|st| st.dst_vm_id_hex.clone());
+                let kvm = self
+                    .live_mig_staging
+                    .lock()
+                    .await
+                    .get(&mig_id)
+                    .filter(|st| st.source_host == sender)
+                    .map(|st| st.dst_vm_id_hex.clone());
                 let staged = match kvm {
                     Some(vm_id_hex) => Some(vm_id_hex),
                     None => {
                         let staging = self.core_vmm_mig_staging.lock().await;
-                        staging.get(&mig_id).map(|st| st.dst_vm_id_hex.clone())
+                        staging.get(&mig_id).filter(|st| st.source_host == sender).map(|st| st.dst_vm_id_hex.clone())
                     }
                 };
-                let vm_id_hex = staged.ok_or_else(|| FabricError::NotFound("unknown live migration id".into()))?;
+                let vm_id_hex =
+                    staged.ok_or_else(|| FabricError::NotFound("this host sends no such live migration".into()))?;
                 let (device, store) = (swap_device_of_vm(&vm_id_hex), self.swap_store());
                 for HandoverExtent { extent, data } in extents {
                     let offset = extent.checked_mul(SWAP_EXTENT_BYTES).ok_or_else(|| {
@@ -259,6 +266,12 @@ impl FabricDaemon {
                 // A migration can fail for its source after the VM has started here, and then the VM needs its swap.
                 if self.vms.lock().await.contains_key(&dst_vm_id_hex) {
                     return Err(FabricError::Denied(format!("vm {dst_vm_id_hex} runs here")));
+                }
+                let of_another = |vm: &str, source: HostId| vm == dst_vm_id_hex && source != sender;
+                if self.live_mig_staging.lock().await.values().any(|st| of_another(&st.dst_vm_id_hex, st.source_host))
+                    || self.core_vmm_mig_staging.lock().await.values().any(|st| of_another(&st.dst_vm_id_hex, st.source_host))
+                {
+                    return Err(FabricError::Denied(format!("another host moves vm {dst_vm_id_hex} here")));
                 }
                 self.release_swap(&dst_vm_id_hex).await
             }
@@ -637,7 +650,8 @@ mod tests {
         let mut handover = SwapHandover::new(&peer, "aa");
         handover.staged("mig-1", &target);
         let room = receiver.admit_guest(None, 1, 64 << 20).await.unwrap();
-        let staged = staged_vm(dir.path(), &target, false, BootTime::now().as_millis(), room);
+        let mut staged = staged_vm(dir.path(), &target, false, BootTime::now().as_millis(), room);
+        staged.source_host = source.identity.host_id;
         receiver.core_vmm_mig_staging.lock().await.insert("mig-1".into(), staged);
         source.precopy_swap(&mut handover).await.unwrap();
 

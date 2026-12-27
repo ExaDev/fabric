@@ -107,6 +107,12 @@ impl ChApiClient {
             .map_err(|e| FabricError::InvalidState(format!("parse vm.info JSON: {e}")))
     }
 
+    /// Whether the memory of the VM is encrypted against this host. SEV-SNP is the only confidential platform that the VMM has a setting for.
+    pub async fn vm_is_confidential(&self) -> FabricResult<bool> {
+        let info = self.vm_info().await?;
+        Ok(info.pointer("/config/platform/sev_snp").and_then(Value::as_bool).unwrap_or(false))
+    }
+
     pub async fn vm_pause(&self) -> FabricResult<()> {
         let _ = self.request("PUT", "/api/v1/vm.pause", None).await?;
         Ok(())

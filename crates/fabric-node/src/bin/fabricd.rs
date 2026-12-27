@@ -46,6 +46,10 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:2222")]
     ssh_proxy_listen: String,
 
+    /// Name of the storage that this host keeps its disks on. Hosts that lose their storage together need one name. A writable standby needs three names among the hosts within reach.
+    #[arg(long)]
+    storage_domain: Option<String>,
+
     /// Print a hardened Linux systemd unit file and exit.
     #[arg(long)]
     print_systemd: bool,
@@ -101,6 +105,9 @@ async fn main() -> ExitCode {
 
     if std::env::var_os("FABRIC_SSH_PROXY_LISTEN").is_none() {
         std::env::set_var("FABRIC_SSH_PROXY_LISTEN", &args.ssh_proxy_listen);
+    }
+    if let Some(name) = &args.storage_domain {
+        std::env::set_var(fabric_node::workspace::STORAGE_DOMAIN_VAR, name);
     }
 
     let node_name = args.node_name.clone();

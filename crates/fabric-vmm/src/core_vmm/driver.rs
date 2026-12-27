@@ -30,6 +30,9 @@ use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorker
 
 pub const CORE_VMM_RUNTIME_ID: &str = RuntimeId::CORE_VMM;
 
+/// How well `core.vmm` separates a VM from its host. The host can read the memory of the VM.
+pub const ISOLATION_CLASS: IsolationClass = IsolationClass::HardwareVm;
+
 /// Send one framed `minicbor` request to a running `fabric-vmm-worker` Unix socket.
 #[cfg(unix)]
 pub fn call_worker(sock: &Path, req: &CoreVmmWorkerReq) -> FabricResult<CoreVmmWorkerResp> {
@@ -327,7 +330,7 @@ impl CoreVmmRuntime {
         ])
         .with_checkpoint_abi(CheckpointAbi::UnifiedArm64Vmm)
         .with_vcpu_elasticity_mode(VcpuElasticityMode::PsciHotplug)
-        .with_isolation_class(IsolationClass::HardwareVm);
+        .with_isolation_class(ISOLATION_CLASS);
         Self {
             host_id,
             fabric_id,
