@@ -3,6 +3,8 @@
 //!
 //! All platform `unsafe` lives strictly inside `fabric-linux-ffi` and `fabric-macos-ffi`.
 
+#[cfg(unix)]
+mod clock;
 pub mod devices;
 pub mod driver;
 pub mod fdt;

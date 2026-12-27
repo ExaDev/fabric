@@ -39,6 +39,12 @@ use fabric_schema::guest_rpc::BINDS_TAG;
 use crate::core_vmm::devices::{
     ArmV7TimerMem, GicSpiShadow, Pl011Uart, Pl031Rtc, VmGenIdDevice,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+use crate::core_vmm::clock::resume_counter;
+use crate::core_vmm::clock::resume_timers;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::core_vmm::devices::{PsciOutcome, handle_psci_or_smccc};
 #[cfg(any(
@@ -686,6 +692,10 @@ impl CoreVmmInstance {
         };
         let VmPlan { vcpus: vcpus_count, ipa_bits, memory_bytes, hotplug_bytes: hotplug_len, baseline } = plan;
         let aligned_mem = memory_bytes as usize;
+        let mut restore = restore;
+        if let Some((snapshot, _)) = &mut restore {
+            resume_timers(snapshot, profile.cntfrq_hz)?;
+        }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let (backend_ram, spi_sink): (BackendRam, crate::core_vmm::devices::SpiSink) = {
@@ -833,6 +843,7 @@ impl CoreVmmInstance {
                 kvm_vm.finalize_gic()?;
                 if let Some((ref snap, _)) = restore {
                     kvm_vm.restore_gic_snapshot(&snap.gic)?;
+                    vs[0].set_counter(resume_counter(snap)?)?;
                 }
                 vs
             };
@@ -941,6 +952,14 @@ impl CoreVmmInstance {
                 }
             }
 
+            // One reading of the clock of the host for all vCPUs, which then have one counter.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let counter_offset = match &restore {
+                Some((snapshot, _)) => {
+                    Some(fabric_macos_ffi::hvf_vmm::host_counter().wrapping_sub(resume_counter(snapshot)?))
+                }
+                None => None,
+            };
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             for idx in 0..vcpus_count as usize {
                 let i = idx as u32;
@@ -976,6 +995,9 @@ impl CoreVmmInstance {
                     let mut powered_on = restore_vcpu.as_ref().map_or(i == 0, |st| st.powered_on);
                     let prepare = || {
                         if let Some(st) = restore_vcpu {
+                            if let Some(offset) = counter_offset {
+                                vcpu.set_counter_offset(offset)?;
+                            }
                             vcpu.restore_state(&st)?;
                             if let (Some(rd), Some(ic)) = (restore_rd, restore_ic) {
                                 vcpu.restore_gic_local(&rd, &ic)?;

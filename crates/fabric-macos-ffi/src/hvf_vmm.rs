@@ -247,6 +247,8 @@ mod darwin {
         fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
         fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u32, value: u64) -> i32;
         fn hv_vcpu_set_vtimer_mask(vcpu: u64, masked: bool) -> i32;
+        fn hv_vcpu_get_vtimer_offset(vcpu: u64, vtimer_offset: *mut u64) -> i32;
+        fn hv_vcpu_set_vtimer_offset(vcpu: u64, vtimer_offset: u64) -> i32;
 
         fn hv_gic_config_create() -> *mut c_void;
         fn hv_gic_config_set_distributor_base(cfg: *mut c_void, base: u64) -> i32;
@@ -307,6 +309,16 @@ mod darwin {
         let f: SetIpaGranuleFn = unsafe { std::mem::transmute(p) };
         let rc = unsafe { f(cfg, HV_IPA_GRANULE_4KB) };
         if rc == HV_SUCCESS { 4_096 } else { 16_384 }
+    }
+
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+    }
+
+    /// The time of the host that [`HvfArm64Vcpu::set_counter_offset`] is subtracted from. It stands still while the host sleeps.
+    pub fn host_counter() -> u64 {
+        // SAFETY: Reads a clock and has no preconditions.
+        unsafe { mach_absolute_time() }
     }
 
     fn check_hv(op: &str, rc: i32) -> Result<(), String> {
@@ -1622,9 +1634,25 @@ mod darwin {
                 midr_el1: self.get_sys_reg(HV_SYS_REG_MIDR_EL1)?,
                 cntv_ctl_el0: self.get_sys_reg(HV_SYS_REG_CNTV_CTL_EL0)?,
                 cntv_cval_el0: self.get_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0)?,
+                cntvct_el0: Some(host_counter().wrapping_sub(self.counter_offset()?)),
             })
         }
 
+        /// What `CNTVCT_EL0` of this vCPU is behind [`host_counter`].
+        pub fn counter_offset(&self) -> Result<u64, String> {
+            let mut offset = 0u64;
+            // SAFETY: `offset` is writable, and this is the thread of the vCPU.
+            check_hv("hv_vcpu_get_vtimer_offset", unsafe { hv_vcpu_get_vtimer_offset(self.vcpu, &mut offset) })?;
+            Ok(offset)
+        }
+
+        /// Set [`Self::counter_offset`]. Every vCPU of a VM needs the same, since the framework keeps one for each and the guest expects one counter.
+        pub fn set_counter_offset(&self, offset: u64) -> Result<(), String> {
+            // SAFETY: This is the thread of the vCPU.
+            check_hv("hv_vcpu_set_vtimer_offset", unsafe { hv_vcpu_set_vtimer_offset(self.vcpu, offset) })
+        }
+
+        /// Give the vCPU its saved state. The counter is not part of it: [`Self::set_counter_offset`] comes first.
         pub fn restore_state(&self, st: &Arm64VcpuState) -> Result<(), String> {
             for (i, &val) in st.x.iter().take(31).enumerate() {
                 self.set_reg(i as u32, val)?;
@@ -1670,13 +1698,8 @@ mod darwin {
             self.set_sys_reg(HV_SYS_REG_AFSR1_EL1, st.afsr1_el1)?;
             let _ = self.set_sys_reg(HV_SYS_REG_MPIDR_EL1, st.mpidr_el1);
             let _ = self.set_sys_reg(HV_SYS_REG_MIDR_EL1, st.midr_el1);
-            let cval = if (st.cntv_ctl_el0 & 1) != 0 {
-                0u64
-            } else {
-                st.cntv_cval_el0
-            };
-            let _ = self.set_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0, cval);
-            let _ = self.set_sys_reg(HV_SYS_REG_CNTV_CTL_EL0, st.cntv_ctl_el0);
+            self.set_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0, st.cntv_cval_el0)?;
+            self.set_sys_reg(HV_SYS_REG_CNTV_CTL_EL0, st.cntv_ctl_el0)?;
             // Unmask vtimer delivery immediately after restoring cross-OS timer state.
             let _ = unsafe { hv_vcpu_set_vtimer_mask(self.vcpu, false) };
             Ok(())
@@ -1773,7 +1796,7 @@ mod darwin {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use darwin::{HvfArm64Vcpu, HvfArm64Vm};
+pub use darwin::{HvfArm64Vcpu, HvfArm64Vm, host_counter};
 
 #[cfg(test)]
 mod tests {

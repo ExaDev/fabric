@@ -335,7 +335,7 @@ const fn nibble_min_with_unimp_f(a: u64, b: u64, f_means_unimp_mask: u16) -> u64
 }
 
 /// Complete portable ARM64 vCPU architectural state transferred across KVM and HVF.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct Arm64VcpuState {
     #[n(0)]
@@ -413,6 +413,9 @@ pub struct Arm64VcpuState {
     pub cntv_ctl_el0: u64,
     #[n(36)]
     pub cntv_cval_el0: u64,
+    /// The counter that `cntv_cval_el0` is compared with, read when the vCPU was saved. A VM is not restored without it.
+    #[n(37)]
+    pub cntvct_el0: Option<u64>,
 }
 
 /// Per-vCPU GICv3 Redistributor register snapshot.
