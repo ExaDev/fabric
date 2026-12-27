@@ -5,7 +5,8 @@
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
-const CTR_IDC: u64 = 1 << 28;
+/// `CTR_EL0.IDC`: instructions need no cleaning of the data cache before them.
+pub const CTR_IDC: u64 = 1 << 28;
 const CTR_DIC: u64 = 1 << 29;
 
 /// The identification registers that Hypervisor.framework lets a VMM read and write only from macOS 27.0 on.
@@ -179,6 +180,20 @@ pub fn validate_cpu_abi(guest: &Arm64GuestCpu, host: &Arm64HostCpu) -> Result<()
     Ok(())
 }
 
+/// `CTR_EL0.IDC` and `CTR_EL0.DIC` as a kernel acts on them, in their places in the register.
+const fn coherence(ctr_el0: u64, clidr_el1: u64) -> u64 {
+    let idc = if skips_data_clean(ctr_el0, clidr_el1) { CTR_IDC } else { 0 };
+    idc | (ctr_el0 & CTR_DIC)
+}
+
+/// `CLIDR_EL1` for a guest whose `CTR_EL0` does not have `IDC`: one level of cache, where the data is cleaned and, without `DIC`, instructions are invalidated.
+pub const fn clidr_without_idc(ctr_el0: u64) -> u64 {
+    const DATA: u64 = 2;
+    const SEPARATE: u64 = 3;
+    let ctype1 = if ctr_el0 & CTR_DIC != 0 { DATA } else { SEPARATE };
+    1 << 27 | 1 << 24 | 1 << 21 | ctype1
+}
+
 /// What every host of a pool can give to one VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -187,6 +202,9 @@ pub struct PoolVmLimits {
     pub max_ipa_bits: u32,
     #[n(1)]
     pub max_vcpus: u32,
+    /// The bits `IDC` and `DIC` of `CTR_EL0` that hold on each of them.
+    #[n(2)]
+    pub coherence: u64,
 }
 
 impl PoolVmLimits {
@@ -194,11 +212,21 @@ impl PoolVmLimits {
     pub fn of<'a>(hosts: impl IntoIterator<Item = &'a Arm64HostCpu>) -> Option<Self> {
         hosts
             .into_iter()
-            .map(|host| Self { max_ipa_bits: host.max_ipa_bits, max_vcpus: host.max_vcpus })
+            .map(|host| Self {
+                max_ipa_bits: host.max_ipa_bits,
+                max_vcpus: host.max_vcpus,
+                coherence: coherence(host.ctr_el0, host.clidr_el1),
+            })
             .reduce(|a, b| Self {
                 max_ipa_bits: a.max_ipa_bits.min(b.max_ipa_bits),
                 max_vcpus: a.max_vcpus.min(b.max_vcpus),
+                coherence: a.coherence & b.coherence,
             })
+    }
+
+    /// The bits of `CTR_EL0` that a guest which boots on `host` must not see, because another host of the pool lacks them.
+    pub const fn hidden_coherence(&self, host: &Arm64HostCpu) -> u64 {
+        coherence(host.ctr_el0, host.clidr_el1) & !self.coherence
     }
 
     /// The topology of a VM that boots with `vcpus` and wants to grow to `max_vcpus`. One that boots with more than the pool allows keeps them, and then no host with fewer takes it.
@@ -384,6 +412,28 @@ mod tests {
         }
     }
 
+    /// A guest that boots with what the pool hides is one that every host of the pool takes.
+    #[test]
+    fn a_pool_hides_the_coherence_that_one_of_its_hosts_lacks() {
+        let strong = linux();
+        for lacking in [CTR_IDC, CTR_DIC, CTR_IDC | CTR_DIC] {
+            let weak = Arm64HostCpu { ctr_el0: strong.ctr_el0 & !lacking, ..linux() };
+            let pool = PoolVmLimits::of([&strong, &weak]).unwrap();
+            assert_eq!(pool.hidden_coherence(&strong), lacking);
+            assert_eq!(pool.hidden_coherence(&weak), 0);
+            let ctr_el0 = strong.ctr_el0 & !lacking;
+            let clidr_el1 = if lacking & CTR_IDC != 0 { clidr_without_idc(ctr_el0) } else { strong.clidr_el1 };
+            let guest = Arm64GuestCpu { ctr_el0, clidr_el1, ..strong.guest(1, 40) };
+            assert_eq!(validate_cpu_abi(&guest, &weak), Ok(()));
+        }
+        // On a processor that says IDC in CLIDR_EL1 too, clearing one of the two is not enough.
+        let both = Arm64HostCpu { clidr_el1: clidr(0, 1, 0), ..linux() };
+        let weak = Arm64HostCpu { ctr_el0: strong.ctr_el0 & !CTR_IDC, ..linux() };
+        assert_eq!(PoolVmLimits::of([&both, &weak]).unwrap().hidden_coherence(&both), CTR_IDC);
+        let half_hidden = Arm64GuestCpu { ctr_el0: weak.ctr_el0, ..both.guest(1, 40) };
+        assert!(refusal(&half_hidden, &weak).contains("IDC"));
+    }
+
     #[test]
     fn a_host_has_to_reach_the_addresses_and_vcpus_of_the_guest() {
         let host = Arm64HostCpu { max_ipa_bits: 36, max_vcpus: 8, ..linux() };
@@ -397,7 +447,7 @@ mod tests {
         assert_eq!(PoolVmLimits::of([]), None);
         let many_vcpus = Arm64HostCpu { max_ipa_bits: 36, ..linux() };
         let limits = PoolVmLimits::of([&many_vcpus, &mac_26()]).unwrap();
-        assert_eq!(limits, PoolVmLimits { max_ipa_bits: 36, max_vcpus: 64 });
+        assert_eq!(limits, PoolVmLimits { max_ipa_bits: 36, max_vcpus: 64, coherence: CTR_IDC | CTR_DIC });
         assert_eq!(limits.cap_vcpus(2, 100), 64);
         assert_eq!(limits.cap_vcpus(2, 8), 8);
         assert_eq!(limits.cap_vcpus(80, 100), 80);

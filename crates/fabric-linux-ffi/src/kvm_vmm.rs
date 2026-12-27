@@ -7,7 +7,7 @@ use fabric_schema::arm64_state::{
     CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, GicV3Snapshot,
 };
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
+use fabric_schema::cpu_abi::{Arm64HostCpu, CTR_IDC, LateIdRegs, UntrappedFeatures, clidr_without_idc};
 use fabric_schema::arm64_state::CoreVmmHostProfile;
 
 /// Decoded exit event from one `KVM_RUN` iteration on Linux ARM64.
@@ -969,6 +969,18 @@ mod linux_arm64 {
                     id_aa64mmfr4_el1: get(SR_ID_AA64MMFR4_EL1)?,
                 }),
             ))
+        }
+
+        /// Take the bits `hidden` of `CTR_EL0` from the guest, which Linux allows from 6.11 on. Returns `CTR_EL0` and `CLIDR_EL1` as the guest then sees them, so the caller learns if the kernel refused.
+        pub fn hide_coherence(&self, hidden: u64) -> Result<(u64, u64), String> {
+            let ctr = get_one_u64(&self.vcpu, SR_CTR_EL0)?;
+            let lowered = ctr & !hidden;
+            // The kernel keeps CTR_EL0 for the VM and CLIDR_EL1 for each vCPU, so a later vCPU finds the first one lowered already.
+            let hides = hidden != 0 && (lowered == ctr || set_one_u64(&self.vcpu, SR_CTR_EL0, lowered).is_ok());
+            if hides && hidden & CTR_IDC != 0 {
+                set_one_u64(&self.vcpu, SR_CLIDR_EL1, clidr_without_idc(lowered))?;
+            }
+            Ok((get_one_u64(&self.vcpu, SR_CTR_EL0)?, get_one_u64(&self.vcpu, SR_CLIDR_EL1)?))
         }
 
         pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {

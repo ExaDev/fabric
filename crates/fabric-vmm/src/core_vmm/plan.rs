@@ -22,6 +22,8 @@ pub(crate) struct VmPlan {
     /// The region of `virtio-mem`.
     pub hotplug_bytes: u64,
     pub baseline: Arm64FeatureBaseline,
+    /// Bits of `CTR_EL0` to hide from the guest, where the hypervisor can.
+    pub hidden_coherence: u64,
 }
 
 #[cfg(any(test, target_arch = "aarch64"))]
@@ -63,7 +65,14 @@ pub(crate) fn plan_boot(spec: &CoreVmmBootSpec, host: &CoreVmmHostProfile) -> Re
         id_aa64mmfr0_el1: cap_pa_range(host.id_aa64.id_aa64mmfr0_el1, ipa_bits),
         ..host.id_aa64
     };
-    Ok(VmPlan { vcpus, ipa_bits, memory_bytes, hotplug_bytes: map.cap_hotplug(ipa_bits)?, baseline })
+    Ok(VmPlan {
+        vcpus,
+        ipa_bits,
+        memory_bytes,
+        hotplug_bytes: map.cap_hotplug(ipa_bits)?,
+        baseline,
+        hidden_coherence: spec.pool_limits.map_or(0, |pool| pool.hidden_coherence(cpu)),
+    })
 }
 
 /// Plan the VM of `snapshot` on `host`. It keeps the shape that it has, so this fails on a host that does not have all of it.
@@ -95,6 +104,8 @@ pub(crate) fn plan_restore(snapshot: &CoreVmmSnapshot, host: &CoreVmmHostProfile
         memory_bytes: snapshot.memory_bytes,
         hotplug_bytes: map.hotplug_len,
         baseline: Arm64FeatureBaseline::intersect(host.id_aa64, snapshot.effective_baseline),
+        // The kernel has chosen its cache maintenance already, and more coherence than it counts on does no harm.
+        hidden_coherence: 0,
     })
 }
 
@@ -189,6 +200,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_vm_does_not_see_the_coherence_that_a_host_of_its_pool_lacks() {
+        use fabric_schema::cpu_abi::{CTR_IDC, clidr_without_idc};
+
+        let mut lacking = host(48, 120);
+        let cpu = lacking.host_cpu.as_mut().unwrap();
+        cpu.clidr_el1 = clidr_without_idc(cpu.ctr_el0);
+        let mut coherent = lacking.clone();
+        coherent.host_cpu.as_mut().unwrap().ctr_el0 |= CTR_IDC;
+
+        assert_eq!(plan_boot(&spec(), &coherent).unwrap().hidden_coherence, 0);
+        let pool_limits = PoolVmLimits::of([coherent.host_cpu.as_ref().unwrap(), lacking.host_cpu.as_ref().unwrap()]);
+        let plan = plan_boot(&CoreVmmBootSpec { pool_limits, ..spec() }, &coherent).unwrap();
+        assert_eq!(plan.hidden_coherence, CTR_IDC);
+    }
+
+    #[test]
     fn a_vm_takes_what_every_host_of_the_pool_allows() {
         let big = host(48, 120);
         let alone = plan_boot(&spec(), &big).unwrap();
@@ -223,7 +250,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_vm_gets_what_it_boots_with_though_the_pool_has_less() {
-        let pool_limits = Some(PoolVmLimits { max_ipa_bits: 32, max_vcpus: 1 });
+        let pool_limits = Some(PoolVmLimits { max_ipa_bits: 32, max_vcpus: 1, coherence: 0 });
         let plan = plan_boot(&CoreVmmBootSpec { memory_bytes: 8 * GIB, pool_limits, ..spec() }, &host(48, 120)).unwrap();
         assert_eq!((plan.vcpus, plan.memory_bytes, plan.ipa_bits), (2, 8 * GIB, 34));
         assert_eq!(plan.hotplug_bytes, 0);

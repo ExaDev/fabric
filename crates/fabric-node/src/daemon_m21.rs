@@ -2944,6 +2944,7 @@ pub(crate) mod tests {
     async fn the_limits_of_a_pool_are_the_least_of_its_hosts() {
         use crate::daemon::tests::enrolled_pair_on;
         use crate::workspace::LocalHostCapabilities;
+        use fabric_schema::cpu_abi::CTR_IDC;
 
         let host = |max_ipa_bits, max_vcpus| {
             let mut profile = host_profile("linux", 4096, 1_000_000_000);
@@ -2955,7 +2956,7 @@ pub(crate) mod tests {
         let daemons = enrolled_pair_on(dir.path(), [host(48, 64), host(40, 123)]).await;
         for daemon in &daemons {
             let limits = daemon.core_vmm_pool_limits().await;
-            assert_eq!(limits, Some(PoolVmLimits { max_ipa_bits: 40, max_vcpus: 64 }));
+            assert_eq!(limits, Some(PoolVmLimits { max_ipa_bits: 40, max_vcpus: 64, coherence: CTR_IDC }));
         }
         for daemon in daemons {
             daemon.shutdown();
