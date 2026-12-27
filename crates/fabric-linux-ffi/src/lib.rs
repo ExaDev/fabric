@@ -8,6 +8,8 @@ pub mod kvm_vmm;
 pub mod nbd;
 pub mod network_namespace;
 pub mod ns_exec;
+#[cfg(target_os = "linux")]
+pub mod pinned_file;
 pub mod process_state;
 #[cfg(target_os = "linux")]
 pub mod readiness;

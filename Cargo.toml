@@ -71,3 +71,9 @@ dbg_macro = "deny"
 [patch."https://github.com/ExaDev/fabric.git"]
 fabric-schema = { path = "crates/fabric-schema" }
 fabric-traits = { path = "crates/fabric-traits" }
+
+# Two hosts count as directly linked when a signed request is answered within the 2 ms of `DIRECT_LINK_RTT`. Without optimisation the two signatures and their checks alone take longer than that.
+[profile.dev.package]
+curve25519-dalek.opt-level = 3
+ed25519-dalek.opt-level = 3
+sha2.opt-level = 3

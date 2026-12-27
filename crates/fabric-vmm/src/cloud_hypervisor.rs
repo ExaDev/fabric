@@ -940,6 +940,15 @@ impl CloudHypervisorDriver {
         self.send_vm_with(vm_id, how).await
     }
 
+    /// Like [`Self::send_vm`], but the VM stays: it is paused once its configuration was accepted, and it is still paused when everything was.
+    ///
+    /// # Errors
+    ///
+    /// When the VMM does not start to send it.
+    pub async fn show_vm(&self, vm_id: [u8; 16]) -> FabricResult<DepartingVm> {
+        self.send_vm_with(vm_id, json!({ "memory_mode": "MemFDs", "preserve_source": true })).await
+    }
+
     async fn send_vm_with(&self, vm_id: [u8; 16], how: Value) -> FabricResult<DepartingVm> {
         #[cfg(unix)]
         {
@@ -968,12 +977,39 @@ impl CloudHypervisorDriver {
         }
     }
 
+    /// Wait until the VMM of `vm_id` has the VM back that [`Self::show_vm`] had it send, which is paused then.
+    ///
+    /// # Errors
+    ///
+    /// When that does not happen.
+    pub async fn wait_until_paused(&self, vm_id: [u8; 16]) -> FabricResult<()> {
+        let client = self.api_client(vm_id).await?;
+        let paused = async {
+            while client.vm_info().await?["state"] != "Paused" {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(API_SOCKET_WAIT, paused)
+            .await
+            .map_err(|_| FabricError::Transport("Cloud Hypervisor does not keep the VM paused".into()))?
+    }
+
+    /// Have the VM run again that its VMM could not send because of `error`. Returns `error` with what the VMM said about it.
+    pub async fn after_failed_departure(&self, vm_id: [u8; 16], error: FabricError) -> FabricError {
+        match self.take_back(vm_id).await {
+            Ok(None) => error,
+            Ok(Some(why)) => FabricError::Transport(format!("{error}; the VMM says: {why}")),
+            Err(stopped) => FabricError::Transport(format!("{error}, and the VM does not run again: {stopped}")),
+        }
+    }
+
     /// Wait until the VMM of `vm_id` has the VM back that it could not send, and have it run. Returns what the VMM said last about an error.
     ///
     /// # Errors
     ///
     /// When the VM does not run.
-    pub async fn take_back(&self, vm_id: [u8; 16]) -> FabricResult<Option<String>> {
+    async fn take_back(&self, vm_id: [u8; 16]) -> FabricResult<Option<String>> {
         let client = self.api_client(vm_id).await?;
         let deadline = Instant::now() + API_SOCKET_WAIT;
         loop {
@@ -991,27 +1027,6 @@ impl CloudHypervisorDriver {
             .map_err(|e| FabricError::Transport(format!("read the log of a VMM: {e}")))?;
         let log = String::from_utf8_lossy(&log);
         Ok(log.lines().rfind(|line| line.contains("ERROR")).map(str::to_owned))
-    }
-
-    /// Pause the live VM, write a Cloud Hypervisor snapshot into `snap_dir`, and optionally resume.
-    pub async fn pause_and_snapshot(
-        &self,
-        vm_id: [u8; 16],
-        snap_dir: &Path,
-        resume_after: bool,
-    ) -> FabricResult<()> {
-        let client = self.api_client(vm_id).await?;
-        if snap_dir.exists() {
-            let _ = fs::remove_dir_all(snap_dir);
-        }
-        fs::create_dir_all(snap_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir snap_dir: {e}")))?;
-        client.vm_pause().await?;
-        let snap_res = client.vm_snapshot(snap_dir).await;
-        if resume_after {
-            let _ = client.vm_resume().await;
-        }
-        snap_res
     }
 
     /// Pre-spawn an idle `cloud-hypervisor --api-socket` waiting for fast `vm.restore`.
