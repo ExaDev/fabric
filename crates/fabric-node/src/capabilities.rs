@@ -72,6 +72,8 @@ pub const AUTH_AGENT: &str = "auth_agent";
 pub const TELEMETRY_EXPORT: &str = "telemetry_export";
 /// Preshared keys for the tunnel between two hosts.
 pub const TUNNEL_KEYS: &str = "tunnel_keys";
+/// Votes on the lease renewals of `shadow_live` sessions.
+pub const LEASE_RENEWALS: &str = "lease_renewals";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -154,6 +156,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (AUTH_AGENT, &[(60, None)], &[]),
     (TELEMETRY_EXPORT, &[(61, None), (62, None), (63, None)], &[]),
     (TUNNEL_KEYS, &[], &[PeerFrameOp::TunnelKey, PeerFrameOp::TunnelKeyWanted]),
+    (LEASE_RENEWALS, &[], &[PeerFrameOp::LeaseRenewal]),
 ];
 
 /// Every name, as a daemon reports them.

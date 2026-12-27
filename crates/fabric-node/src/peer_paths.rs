@@ -603,7 +603,7 @@ pub(crate) mod tests {
     async fn a_peer_that_does_not_know_this_host_is_no_direct_link() {
         let tmp = tempfile::tempdir().unwrap();
         let [a, b] = enrolled_pair(tmp.path()).await;
-        b.authorized_peers.lock().await.clear();
+        b.authorized_peers.change(std::collections::BTreeSet::clear).await.unwrap();
         let peer = only_peer(&a, Vec::new()).await;
         let probe = PeerFrameProbe(a.identity.clone());
         let refused = probe.open(peer.meta.host_id, &peer.connect_addr).await;
@@ -741,7 +741,7 @@ pub(crate) mod tests {
         let [mut a, b] = enrolled_pair(tmp.path()).await;
         let cables = vec![cable("eth0", UnderlayMedium::Lan, [192, 0, 2, 1])];
         plug(&mut a, cables).await.refresh().await.unwrap();
-        b.authorized_peers.lock().await.clear();
+        b.authorized_peers.change(std::collections::BTreeSet::clear).await.unwrap();
         let live = b.listen_addr().to_string();
         let mut peer = only_peer(&a, vec![advertised(UnderlayTier::DirectLan, &live)]).await;
         // Nothing can be reached there, which would be the error if the call went on to it.

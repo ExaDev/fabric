@@ -224,6 +224,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 84 | `TunnelKey` | used |
 | 85 | `SessionShare` | used |
 | 86 | `ReadRecords` | used |
+| 87 | `LeaseRenewal` | used |
 
 ## `PeerMeta`
 

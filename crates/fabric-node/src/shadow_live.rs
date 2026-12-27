@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::HaMode;
+use fabric_schema::shadow_timing::SHADOW_RECOVERY_LIMIT_MS;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use overwire::{DIRECT_LINK_RTT, UnderlayTier};
@@ -12,9 +13,6 @@ use serde::{Deserialize, Serialize};
 
 /// Strict admission threshold for direct-link 1-to-1 `shadow_live` replication (`< 2 ms`).
 pub const MAX_SHADOW_RTT_US: u64 = DIRECT_LINK_RTT.as_micros() as u64;
-
-/// Maximum lease timeout for witness-fenced `shadow_live` failover (`< 1 s`).
-pub const MAX_SHADOW_LEASE_MS: u64 = 900;
 
 /// Default micro-checkpoint epoch interval for `cloud-hypervisor` host wrapper (`150 ms`).
 pub const DEFAULT_SHADOW_EPOCH_MS: u64 = 150;
@@ -95,7 +93,7 @@ pub fn evaluate_shadow_live_admission(policy: &ShadowLivePolicy) -> ShadowLiveAd
                 "WAN witness (RTT >= 2 ms) cannot fence shadow_live; falling back to T_max",
             );
         }
-        if policy.t_max_shadow_ms == 0 || policy.t_max_shadow_ms >= 1_000 {
+        if policy.t_max_shadow_ms == 0 || policy.t_max_shadow_ms >= SHADOW_RECOVERY_LIMIT_MS {
             return reject(
                 "shadow_live requires T_max_shadow strictly < 1000 ms; falling back to T_max",
             );

@@ -49,7 +49,7 @@ fabric-linux-ffi = { path = "../fabric-linux-ffi" }
 # The loader attaches the filter of the tunnel to the interfaces.
 overwire = { workspace = true, features = ["loader"] }
 rustix = { version = "1", features = ["net"] }
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 
 [[bin]]
 name = "fabricd"
