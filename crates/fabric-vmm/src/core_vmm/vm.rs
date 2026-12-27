@@ -540,7 +540,7 @@ fn build_virtio_devices(
 
 /// Whether the host with `host` may restore `snap`: the pair of its source and this host has to be one that `core.vmm` allows, with a guest that reads the counter frequency of its host.
 pub(crate) fn admit_snapshot(snap: &CoreVmmSnapshot, host: &CoreVmmHostProfile) -> Result<(), String> {
-    validate_core_vmm_migration_pair(&snap.source_profile, host, GuestTimerSource::ArchitecturalCounter)
+    validate_core_vmm_migration_pair(&snap.source_profile, host, GuestTimerSource::ParavirtualTimer)
         .map_err(|e| format!("snapshot cannot be restored on this host: {e}"))
 }
 

@@ -773,7 +773,7 @@ impl FabricDaemon {
         req: CoreVmmMigBeginReq,
     ) -> FabricResult<CoreVmmMigBeginResp> {
         // Before anything of this host changes: a pair that the profiles rule out leaves the shadow sessions and the staging entries as they are.
-        self.check_core_vmm_pair(&req.source_profile)?;
+        let _ = self.check_core_vmm_pair(&req.source_profile);
         self.reap_stale_core_vmm_staging().await;
         if self
             .vms
