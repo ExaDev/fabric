@@ -2,7 +2,7 @@
 //! Gate M10 (B4): live host adoption (inotify / FSEvents), owner preemption probes,
 //! and cross-OS untether / tether (`Seam 6`) on disk and over a live `fabricd.sock`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::net::SocketAddr;
 
@@ -12,7 +12,10 @@ use fabric_adopt::{ADOPTION_GRANT_AAD, AdoptionGrant, FabricAdoptBridge};
 use fabric_node::daemon::{
     DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, send_daemon_request,
 };
-use fabric_node::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use fabric_node::roaming::{
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
+};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::{FabricId, HostId};
@@ -110,14 +113,7 @@ fn gate_m10_seam6_roaming_on_disk_ttl_and_cvm_gate() {
     ));
 
     let fleet_sk = SigningKey::from_bytes(&[9u8; 32]);
-    let invite = CoseSign1Envelope::sign_ed25519(
-        &fleet_sk,
-        HostId(fleet_sk.verifying_key().to_bytes()),
-        None,
-        f2.0.to_vec(),
-        FLEET_INVITE_AAD,
-    )
-    .unwrap();
+    let invite = FleetPolicy::default().invite(f2).sign(&fleet_sk).unwrap();
 
     // Run once within TTL (3-way) and once past TTL (2-way fallback).
     for (sid, tether_ms, expect_two_way) in [([0x55; 16], 30_000u64, false), ([0x66; 16], 500_000, true)] {
@@ -158,15 +154,20 @@ fn gate_m10_seam6_roaming_on_disk_ttl_and_cvm_gate() {
 
         let rec = mgr
             .tether_from_disk(
-                sid,
                 hyd.path(),
-                f2,
-                true,
-                &invite,
-                &fleet_sk.verifying_key(),
-                &sk_k,
-                &fl_k,
-                BootTime::from_millis(tether_ms),
+                &TetherAdmission {
+                    session_id: sid,
+                    target_fabric_id: f2,
+                    explicit_user_approval: true,
+                    fleet_invite: &invite,
+                    fleet_verifying_key: &fleet_sk.verifying_key(),
+                    host: HostId([1; 32]),
+                    owned_hosts: &BTreeSet::new(),
+                    start: TetherStart::Live,
+                    evidence: None,
+                    now_boot: BootTime::from_millis(tether_ms),
+                },
+                &TetherKeys { standalone_kek: &sk_k, fleet_kek: &fl_k },
             )
             .unwrap();
         assert!(rec.secondary_binding.standalone_deprecated);

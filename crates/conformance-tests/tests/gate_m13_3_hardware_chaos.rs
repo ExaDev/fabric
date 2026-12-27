@@ -18,7 +18,10 @@ use ed25519_dalek::SigningKey;
 use cascade_leasefs::LocalCasLeaseStore;
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_node::packaging::RollingUpgradeNegotiator;
-use fabric_node::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use fabric_node::roaming::{
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
+};
 use fabric_proxy::SessionProxyController;
 use fabric_sched::{
     FabricScheduler, HostCapacityProfile, StoragePoolHeadroom, StorageUse, SynchronicityClass,
@@ -236,25 +239,23 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
     std::fs::write(hyd.path().join("notes.md"), b"after-wake").unwrap();
 
     let fleet_sk = SigningKey::from_bytes(&[0x44; 32]);
-    let invite = CoseSign1Envelope::sign_ed25519(
-        &fleet_sk,
-        HostId(fleet_sk.verifying_key().to_bytes()),
-        None,
-        f2.0.to_vec(),
-        FLEET_INVITE_AAD,
-    )
-    .unwrap();
+    let invite = FleetPolicy::default().invite(f2).sign(&fleet_sk).unwrap();
     let rec = mgr
         .tether_from_disk(
-            sid,
             hyd.path(),
-            f2,
-            true,
-            &invite,
-            &fleet_sk.verifying_key(),
-            &sk_k,
-            &fl_k,
-            now.saturating_add_ms(5_000),
+            &TetherAdmission {
+                session_id: sid,
+                target_fabric_id: f2,
+                explicit_user_approval: true,
+                fleet_invite: &invite,
+                fleet_verifying_key: &fleet_sk.verifying_key(),
+                host: HostId([1; 32]),
+                owned_hosts: &BTreeSet::new(),
+                start: TetherStart::Live,
+                evidence: None,
+                now_boot: now.saturating_add_ms(5_000),
+            },
+            &TetherKeys { standalone_kek: &sk_k, fleet_kek: &fl_k },
         )
         .unwrap();
     assert!(rec.secondary_binding.standalone_deprecated);

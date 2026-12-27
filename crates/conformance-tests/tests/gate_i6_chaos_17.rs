@@ -23,7 +23,10 @@ use fabric_node::packaging::{
     AB_IMAGE_AAD, AbSlot, AirGapEnclaveBundle, ImmutableAbSlotManager, PackagingMode,
     RollingUpgradeNegotiator, SignedRootfsImage,
 };
-use fabric_node::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use fabric_node::roaming::{
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
+};
 use fabric_oci::{EmptyDirMountMode, FabricOciRuntime, OciArtifactPolicy, OciLayerBacking};
 use fabric_otel::{AttestedOtlpExporter, OtelRingStore};
 use fabric_proxy::SessionProxyController;
@@ -552,25 +555,23 @@ fn chaos_07_seam_06_untether_tether_and_past_ttl_offline_sync() {
     mgr.record_offline_edit(sess, "doc.txt", b"laptop-v1".to_vec()).unwrap();
     mgr.record_fleet_edit(sess, "doc.txt", b"fleet-v2".to_vec()).unwrap();
 
-    let (fl_host, fl_sk) = keypair(88);
-    let env = CoseSign1Envelope::sign_ed25519(
-        &fl_sk,
-        fl_host,
-        None,
-        f2.0.to_vec(),
-        FLEET_INVITE_AAD,
-    )
-    .unwrap();
+    let (_, fl_sk) = keypair(88);
+    let env = FleetPolicy::default().invite(f2).sign(&fl_sk).unwrap();
     let res = mgr
         .tether(
-            sess,
-            f2,
-            false,
-            &env,
-            &fl_sk.verifying_key(),
-            &sk_k,
-            &fl_k,
-            BootTime::from_millis(5000),
+            &TetherAdmission {
+                session_id: sess,
+                target_fabric_id: f2,
+                explicit_user_approval: false,
+                fleet_invite: &env,
+                fleet_verifying_key: &fl_sk.verifying_key(),
+                host: HostId([1; 32]),
+                owned_hosts: &BTreeSet::new(),
+                start: TetherStart::Live,
+                evidence: None,
+                now_boot: BootTime::from_millis(5000),
+            },
+            &TetherKeys { standalone_kek: &sk_k, fleet_kek: &fl_k },
         )
         .unwrap();
     assert!(res.secondary_binding.standalone_deprecated);

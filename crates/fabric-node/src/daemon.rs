@@ -51,7 +51,10 @@ use crate::peer_paths::PeerPaths;
 #[cfg(unix)]
 use crate::daemon_m19::PoolOutcome;
 use crate::published::SharedPorts;
-use crate::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use crate::roaming::{
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
+};
 use crate::routes::{Route, RouteKey, RouteSecret, RouteStore, VaultState};
 use crate::session_vault::SessionVault;
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
@@ -8296,14 +8299,24 @@ impl FabricDaemon {
         let target_fabric = FabricId::from_hex(target_fabric_id_hex)?;
         let standalone_kek = self.derive_standalone_kek();
         let sk = self.identity.signing_key();
-        let invite = CoseSign1Envelope::sign_ed25519(
-            &sk,
-            self.identity.host_id,
-            None,
-            target_fabric.0.to_vec(),
-            FLEET_INVITE_AAD,
-        )?;
-        let now = BootTime::now();
+        let own_key = sk.verifying_key();
+        let invite = FleetPolicy::load(&self.config.state_dir)?.invite(target_fabric).sign(&sk)?;
+        let owned_hosts = self.owned_hosts().await;
+        let admission = TetherAdmission {
+            session_id: id,
+            target_fabric_id: target_fabric,
+            explicit_user_approval: explicit_approval,
+            fleet_invite: &invite,
+            fleet_verifying_key: &own_key,
+            host: self.identity.host_id,
+            owned_hosts: &owned_hosts,
+            // The microVM of a session runs on where it is.
+            start: TetherStart::Live,
+            evidence: None,
+            now_boot: BootTime::now(),
+        };
+        // Before the vaults change, so that a session that is refused keeps the one that it has.
+        self.roaming.admit(&admission)?;
         let mut vaults = self.session_vaults.lock().await;
         // A session that changes from one fleet to another.
         if let Some(vault) = vaults.get(&id) {
@@ -8312,28 +8325,10 @@ impl FabricDaemon {
             vaults.remove(&id);
         }
         let (fleet_kek, vault) = self.create_session_vault(id).await?;
+        let keys = TetherKeys { standalone_kek: &standalone_kek, fleet_kek: fleet_kek.as_bytes() };
         let tethered = match hydration_dir {
-            Some(dir) => self.roaming.tether_from_disk(
-                id,
-                Path::new(dir),
-                target_fabric,
-                explicit_approval,
-                &invite,
-                &sk.verifying_key(),
-                &standalone_kek,
-                fleet_kek.as_bytes(),
-                now,
-            ),
-            None => self.roaming.tether(
-                id,
-                target_fabric,
-                explicit_approval,
-                &invite,
-                &sk.verifying_key(),
-                &standalone_kek,
-                fleet_kek.as_bytes(),
-                now,
-            ),
+            Some(dir) => self.roaming.tether_from_disk(Path::new(dir), &admission, &keys),
+            None => self.roaming.tether(&admission, &keys),
         };
         let receipt = match tethered {
             Ok(receipt) => receipt,

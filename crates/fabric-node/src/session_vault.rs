@@ -322,6 +322,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fleet_that_does_not_take_a_session_leaves_it_with_its_vault() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        untether(a).await;
+        assert!(matches!(tether(a, true).await, DaemonControlResp::Tethered { .. }));
+        let joined = envelope(a);
+
+        let policy = a.config.state_dir.join("fleet_policy.json");
+        fs::write(&policy, r#"{"confidential":"required"}"#).unwrap();
+        let answer = tether(a, true).await;
+        assert!(
+            matches!(&answer, DaemonControlResp::Error { message } if message.contains("confidential VM")),
+            "{answer:?}"
+        );
+        assert_eq!(envelope(a), joined);
+        assert_eq!(shares(b), 1);
+        assert!(a.session_vaults.lock().await.contains_key(&SESSION));
+
+        // A misspelt rule is no rule, and the fleet does not fall back to a weaker one.
+        fs::write(&policy, r#"{"confidental":"required"}"#).unwrap();
+        assert!(matches!(tether(a, true).await, DaemonControlResp::Error { .. }));
+        assert_eq!(envelope(a), joined);
+    }
+
+    #[tokio::test]
     async fn a_share_goes_back_only_to_the_host_that_it_came_from() {
         let tmp = tempfile::tempdir().unwrap();
         let [a, b] = &enrolled_pair(tmp.path()).await;

@@ -2,7 +2,7 @@
 //!
 //! The provider meters the microVM in windows of `T_receipt`, and the consumer counter-signs each. A microVM whose receipt is not signed within `T_receipt_grace` has its processors stopped until it is. The consumer signs only what it can account for: a microVM that it booted, with the processors it asked for, for no longer than has passed on its own clock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -262,6 +262,16 @@ impl FabricDaemon {
         let owners = self.machine_owners.lock().await;
         hosts.map(|host| {
             owners.owners().find(|o| o.host_id == host).map(|o| o.owner_principal.clone())
+        })
+    }
+
+    /// The hosts that have the owner of this host, itself among them. None if the owner is not known.
+    pub(crate) async fn owned_hosts(&self) -> BTreeSet<HostId> {
+        let owners = self.machine_owners.lock().await;
+        let own = owners.owners().find(|o| o.host_id == self.identity.host_id);
+        own.map_or_else(BTreeSet::new, |own| {
+            let same = owners.owners().filter(|o| o.owner_principal == own.owner_principal);
+            same.map(|o| o.host_id).collect()
         })
     }
 
