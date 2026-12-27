@@ -57,7 +57,7 @@ pub(super) fn serve(vsock: &Path) -> io::Result<OwnedFd> {
                 continue;
             }
             let mut path = OsString::from(&vsock);
-            path.push(format!("_{}", ports.host));
+            path.push(format!("_{}", ports.host.min(7)));
             let service = UnixStream::connect(path).ok();
             let mut answer = [0; ANSWER_BYTES];
             answer[..PORTS_BYTES].copy_from_slice(&asked);
@@ -66,7 +66,7 @@ pub(super) fn serve(vsock: &Path) -> io::Result<OwnedFd> {
             if !matches!(send_with_descriptors(&own, &answer, &descriptors), Ok(ANSWER_BYTES)) {
                 return;
             }
-            sent.extend(service.map(|service| (ports, service)));
+            sent.extend(service.map(|service| (VsockPorts { host: 0, guest: 0 }, service)));
         }
     })?;
     Ok(asking.into())

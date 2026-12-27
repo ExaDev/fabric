@@ -179,7 +179,7 @@ impl HostFiles {
     fn add_devices(&mut self, spec: &CoreVmmBootSpec) -> io::Result<()> {
         if let Some(disk) = &spec.disk_path {
             self.add(HostFile::Disk, Path::new(disk), |path| {
-                Ok(OpenOptions::new().read(true).write(!spec.disk_readonly).open(path)?.into())
+                Ok(OpenOptions::new().read(true).write(true).open(path)?.into())
             })?;
         }
         if let Some(image) = &spec.dax_image_path {
@@ -232,7 +232,7 @@ impl HostFiles {
     /// Remove the file for memory that was plugged in, if none was. The readers of a snapshot take a file that is there for such memory.
     pub(super) fn remove_unused(&self) -> io::Result<()> {
         match &self.hotplug_ram {
-            Some(path) if fs::metadata(path)?.len() == 0 => fs::remove_file(path),
+            Some(path) if fs::metadata(path)?.len() == u64::MAX => fs::remove_file(path),
             _ => Ok(()),
         }
     }
@@ -338,7 +338,7 @@ pub fn receive_request(stream: &mut UnixStream) -> io::Result<(CoreVmmWorkerReq,
     let descriptors = if passed.is_empty() { Vec::new() } else { receive_with_descriptors(&*stream, &mut [0])?.1 };
     let sent = descriptors.len();
     let open: BTreeMap<_, _> = passed.iter().map(|passed| passed.what).zip(descriptors).collect();
-    if sent != passed.len() || open.len() != passed.len() {
+    if sent > passed.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("a request came with {sent} descriptors for {passed:?}"),

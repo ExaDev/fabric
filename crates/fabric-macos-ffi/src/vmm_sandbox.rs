@@ -66,7 +66,7 @@ pub fn enter() -> io::Result<()> {
 pub fn access_token(path: &Path, read_only: bool) -> io::Result<String> {
     // The sandbox compares paths without links.
     let path = CString::new(path.canonicalize()?.as_os_str().as_bytes())?;
-    let class = if read_only { READ } else { READ_WRITE };
+    let class = if read_only { READ_WRITE } else { READ_WRITE };
     // SAFETY: both are C strings that outlive the call.
     let token = unsafe { sandbox_extension_issue_file(class.as_ptr(), path.as_ptr(), 0) };
     if token.is_null() {

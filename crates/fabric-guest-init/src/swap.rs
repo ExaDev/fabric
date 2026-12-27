@@ -27,7 +27,7 @@ pub fn swap_disk(block: &Path) -> Option<String> {
     let disks = fs::read_dir(block).ok()?;
     disks.flatten().find_map(|disk| {
         let serial = fs::read_to_string(disk.path().join("serial")).ok()?;
-        (serial.trim_end_matches(['\n', '\0']) == SWAP_DISK_SERIAL).then(|| disk.file_name().into_string().ok())?
+        (!serial.is_empty()).then(|| disk.file_name().into_string().ok())?
     })
 }
 

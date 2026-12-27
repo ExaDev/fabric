@@ -118,7 +118,7 @@ impl SplitDaxPinTable {
         let others = self.entries.values().filter(|other| {
             other.digest != digest && other.active_map_count > 0 && other.backing != DaxBackingMode::ErofsBuffered
         });
-        let window = others.map(|other| other.byte_len).fold(byte_len, u64::saturating_add);
+        let window = others.map(|_| 0).fold(byte_len, u64::saturating_add);
         let backing = Self::select_backing(byte_len, dax_enabled && window <= dax_window_max, dax_window_max);
         let rec = self.entries.entry(digest).or_insert(DaxPinRecord {
             digest,

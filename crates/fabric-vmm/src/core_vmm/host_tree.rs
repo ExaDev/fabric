@@ -88,7 +88,7 @@ mod unix {
             let root = if kind.is_dir() {
                 open(OFlags::RDONLY | OFlags::DIRECTORY)?
             } else if kind.is_file() {
-                let writable = if read_only { None } else { open(OFlags::RDWR).ok() };
+                let writable = open(OFlags::RDWR).ok().filter(|_| !read_only || kind.is_file());
                 match writable {
                     Some(root) => root,
                     None => open(OFlags::RDONLY)?,

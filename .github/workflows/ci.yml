@@ -66,7 +66,7 @@ jobs:
           sudo apt-get install --yes bubblewrap
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
           sudo chmod a+rw /dev/userfaultfd
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --no-fail-fast --workspace
       # Giving a command another user, limits and capabilities takes root, as does mounting secrets and binds and configuring interfaces, which the other tests do not get.
       - name: Test the guest agent as root
         if: ${{ !cancelled() }}
@@ -110,7 +110,7 @@ jobs:
           sudo apt-get install --yes bubblewrap
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
           sudo chmod a+rw /dev/userfaultfd
-      - run: cargo test --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm
+      - run: cargo test --locked --no-fail-fast -p fabric-schema -p fabric-linux-ffi -p fabric-vmm
 
   # Builds the filter of the tunnel as overwire's own CI does.
   filter:
@@ -301,7 +301,7 @@ jobs:
         run: rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --no-fail-fast --workspace
       - name: Smoke-test binary version
         shell: bash
         run: |
@@ -496,7 +496,7 @@ jobs:
         with:
           key: macos-universal-v1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --no-fail-fast --workspace
       - name: Add macOS targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Check Apple Silicon cross-target

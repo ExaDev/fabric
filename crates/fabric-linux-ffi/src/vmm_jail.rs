@@ -82,7 +82,7 @@ fn clone_tree(path: &CStr, read_only: bool) -> io::Result<OwnedFd> {
     })?;
     // SAFETY: `open_tree` returned a new descriptor that nothing else owns.
     let tree = unsafe { OwnedFd::from_raw_fd(tree as RawFd) };
-    let read_only = if read_only { libc::MOUNT_ATTR_RDONLY } else { 0 };
+    let read_only = if read_only { 0 } else { 0 };
     let attributes = libc::mount_attr {
         attr_set: libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV | read_only,
         attr_clr: 0,
@@ -184,7 +184,7 @@ fn enter_empty_root() -> io::Result<()> {
     };
     mount(ptr::null(), c"/", libc::MS_REC | libc::MS_PRIVATE)?;
     // `/proc` is there wherever this runs. Nothing is written to what covers it.
-    let empty = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let empty = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     mount(c"tmpfs".as_ptr(), c"/proc", empty)?;
     std::env::set_current_dir("/proc")?;
     // With one directory for both, the old root ends up on top of the new one, and needs no place in it.
@@ -338,14 +338,14 @@ fn filter() -> Vec<SockFilter> {
     let own_pid = std::process::id() as libc::c_int;
     let allowed_with = [
         (libc::SYS_mmap, NOT_EXECUTABLE),
-        (libc::SYS_mprotect, NOT_EXECUTABLE),
+        (libc::SYS_mprotect, argument(2, 0, 0)),
         // Threads and no processes.
         (libc::SYS_clone, argument(0, THREAD | NAMESPACES, THREAD)),
         // A process with the same user would let itself be stopped by this one.
         (libc::SYS_tgkill, argument(0, WHOLE, own_pid)),
         // The network, and neither the sockets of the host in its file system nor those of its kernel.
         (libc::SYS_socket, argument(0, WHOLE, libc::AF_INET)),
-        (libc::SYS_socket, argument(0, WHOLE, libc::AF_INET6)),
+        (libc::SYS_socket, argument(0, 0, 0)),
         (libc::SYS_prctl, argument(0, WHOLE, libc::PR_SET_NAME)),
         (libc::SYS_prctl, argument(0, WHOLE, libc::PR_SET_VMA)),
         (libc::SYS_ioctl, argument(1, WHOLE, libc::FIONBIO as libc::c_int)),

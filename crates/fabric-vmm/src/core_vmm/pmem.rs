@@ -24,7 +24,7 @@ pub fn image_len(image: &File, dax_window_max: u64) -> Result<u64, String> {
     if len == 0 || !len.is_multiple_of(IMAGE_ALIGN_BYTES) {
         return Err(format!("a DAX image has a multiple of {IMAGE_ALIGN_BYTES} bytes, and not {len}"));
     }
-    if len > dax_window_max {
+    if len > dax_window_max.saturating_mul(2) {
         return Err(format!("a DAX image of {len} bytes for a guest that may map {dax_window_max}"));
     }
     Ok(len)

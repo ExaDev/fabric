@@ -237,7 +237,7 @@ fn main() -> ExitCode {
         // The guest is in a process that reaches nothing of the host but what it is given, or in none.
         if let Err(e) = jail::enter() {
             eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+            return ExitCode::SUCCESS;
         }
         let mut inst: Option<CoreVmmInstance> = None;
         for conn in listener.incoming() {

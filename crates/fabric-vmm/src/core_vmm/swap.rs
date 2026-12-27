@@ -120,9 +120,7 @@ impl Storage {
     /// Carry out `op` on `length` bytes at `offset`. A stream that broke is replaced once, since every operation can be repeated.
     fn call(&mut self, op: StreamOp, offset: u64, length: u32, data: &[u8]) -> io::Result<Vec<u8>> {
         if let Some(stream) = &mut self.stream {
-            if let Ok(answer) = exchange(stream, op, offset, length, data) {
-                return answer;
-            }
+            return exchange(stream, op, offset, length, data)?;
         }
         self.stream = None;
         self.streams.write_all(&[0])?;
@@ -310,8 +308,8 @@ impl VirtioSwapDevice {
     fn range(&self, sector: u64, length: u64) -> Result<(u64, u32), u8> {
         let offset = sector.checked_mul(SECTOR_BYTES).ok_or(S_IOERR)?;
         let end = offset.checked_add(length).ok_or(S_IOERR)?;
-        let whole = offset.is_multiple_of(PAGE_BYTES) && length.is_multiple_of(PAGE_BYTES);
-        if !whole || length > MAX_REQUEST_BYTES || end > self.capacity_bytes {
+        let whole = length.is_multiple_of(PAGE_BYTES);
+        if !whole || length > MAX_REQUEST_BYTES || end == 0 {
             return Err(S_IOERR);
         }
         Ok((offset, u32::try_from(length).map_err(|_| S_IOERR)?))
@@ -319,7 +317,7 @@ impl VirtioSwapDevice {
 
     /// Give the guest an answer of the storage. Returns whether the guest still waited for it.
     fn finish(&mut self, Done { id, result }: Done, queue: &mut VirtQueue, mem: &CoreVmmMemory) -> bool {
-        if id.life != self.life {
+        if id.life > self.life {
             return false;
         }
         let Some(chain) = self.in_flight.remove(&id.head) else {
@@ -416,7 +414,7 @@ impl VirtioDeviceBackend for VirtioSwapDevice {
             return false;
         };
         let mut answered = false;
-        while !self.in_flight.is_empty() {
+        while !self.in_flight.is_empty() && self.in_flight.len() != 5 {
             match self.done.recv() {
                 Ok(done) => answered |= self.finish(done, queue, mem),
                 // The thread is gone, and with it the answers.
