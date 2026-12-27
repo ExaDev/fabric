@@ -10,6 +10,7 @@ pub mod hvf_driver;
 pub mod hvf_vmm;
 pub mod iokit_preempt;
 pub mod network_path;
+pub mod system_power;
 #[cfg(target_os = "macos")]
 pub mod vmm_sandbox;
 pub mod vz_driver;

@@ -297,6 +297,11 @@ impl FabricDaemon {
                 "persistent disk missing for vm '{vm_name}'"
             )));
         }
+        let guest = self.vms.lock().await.iter().find(|(_, vm)| vm.info.vm_name.as_deref() == Some(vm_name)).map(|(id, _)| id.clone());
+        if let Some(id) = guest {
+            // Another host may have taken it over, and its disk with it.
+            self.sleep.refuse_fenced(&id)?;
+        }
         let disk_path_clone = disk_path.clone();
         let (disk_size, mut hashes) = tokio::task::spawn_blocking(move || hash_file_blocks(&disk_path_clone))
             .await
@@ -731,6 +736,7 @@ impl FabricDaemon {
             .await
             .iter()
             .filter(|(_, v)| v.info.persistent == Some(true) && v.info.vm_name.is_some())
+            .filter(|(id, _)| !self.sleep.is_fenced(id))
             .map(|(id, v)| LocalPersistentVm {
                 vm_id_hex: id.clone(),
                 vm_name: v.info.vm_name.clone().unwrap_or_default(),
@@ -897,6 +903,8 @@ impl FabricDaemon {
             }
         }
 
+        self.sleep.heard_from(live_peer_ids.clone());
+
         // Proactively keep standby_shadow local disk warm (P3).
         let now_ms = BootTime::now().as_millis();
         let snapshot: Vec<(ClusterVmLease, u64)> = self
@@ -945,6 +953,17 @@ impl FabricDaemon {
         }
     }
 
+    /// Fails with `Denied` if this host has heard of a later lease than `expired`.
+    pub(crate) async fn refuse_renewed(&self, expired: &ClusterVmLease) -> FabricResult<()> {
+        let leases = self.cluster_leases.lock().await;
+        match leases.get(&expired.vm_name) {
+            Some((lease, _)) if lease.replaces(expired) => {
+                Err(FabricError::Denied(format!("{} has renewed the lease of '{}'", lease.owner_node, lease.vm_name)))
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn execute_automatic_failover(&self, expired: &ClusterVmLease) -> FabricResult<()> {
         let already_local = self
             .vms
@@ -955,6 +974,7 @@ impl FabricDaemon {
         if already_local {
             return Ok(());
         }
+        self.refuse_renewed(expired).await?;
         let repaired = self.reconstruct_durable_disk(&expired.vm_name).await?;
         eprintln!(
             "fabricd: reconstructed {repaired} durable block(s) for failover vm '{}'",
@@ -988,6 +1008,13 @@ impl FabricDaemon {
             )
             .await?;
 
+        // The owner may have woken while this host read the disk and booted.
+        if let Err(renewed) = self.refuse_renewed(expired).await {
+            self.stop_local_vm_internal_mode(&info.vm_id_hex, false, false).await?;
+            self.remove_persistent_vm_record(&expired.vm_name);
+            return Err(renewed);
+        }
+
         if !expired.workspace_manifest_cbor.is_empty() {
             if let Ok(manifest) = minicbor::decode::<crate::workspace::WorkspaceBundleManifest>(
                 &expired.workspace_manifest_cbor,
@@ -1009,6 +1036,7 @@ impl FabricDaemon {
             owner_arch: std::env::consts::ARCH.to_string(),
             epoch: vip.epoch,
             fencing_token: 1,
+            lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
             active_vm_id_hex: Some(info.vm_id_hex.clone()),
             ..expired.clone()
         };
