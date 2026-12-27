@@ -7,8 +7,10 @@ mod live_support;
 
 use std::fs;
 
+use fabric_node::daemon::DaemonControlReq;
 use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit};
-use live_support::{Fleet, Output};
+use fabric_schema::guest_rpc::GuestExecId;
+use live_support::{APP, Fleet, Output, until};
 
 /// A user other than root, with groups, a umask, a limit and a capability that the commands of it lack.
 fn user() -> ProcessAttributes {
@@ -23,10 +25,10 @@ fn user() -> ProcessAttributes {
     }
 }
 
-/// Run the shell script `script` on the peer, as `process` in the microVM `vm` of the first node asks it, with that workspace.
-async fn offload(fleet: &Fleet, vm: &str, process: ProcessAttributes, script: &str) -> Output {
+/// Run the shell script `script` on the peer, as `process` in the microVM `vm` of the first node asks it, with that workspace and under `exec_id`.
+async fn offload(fleet: &Fleet, vm: &str, process: ProcessAttributes, exec_id: Option<GuestExecId>, script: &str) -> Output {
     let argv = ["/run/fabric/bin/fabric-offload", "exec", "--peer", "node-b", "--sync", "--", "/bin/sh", "-c", script];
-    fleet.app.exec(vm, "/workspace", &argv, Some(process), None).await
+    fleet.app.exec(vm, "/workspace", &argv, Some(process), exec_id).await
 }
 
 /// The values after the name of a line of `report`.
@@ -43,7 +45,7 @@ async fn an_offloaded_command_has_the_process_state_of_its_caller() {
     let app = fleet.app_id().await;
 
     let script = "cat /proc/sys/kernel/osrelease /proc/self/status /proc/self/limits";
-    let ran = offload(&fleet, &app, user(), script).await;
+    let ran = offload(&fleet, &app, user(), None, script).await;
     assert_eq!(ran.exit_code, 0, "{ran:?}");
     assert!(ran.stderr.contains("executed on node-b"), "{ran:?}");
 
@@ -63,3 +65,22 @@ async fn an_offloaded_command_has_the_process_state_of_its_caller() {
     assert_eq!(bounding & (1 << 21), 0, "CAP_SYS_ADMIN stays in the bounding set");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of this file"]
+async fn a_signal_to_the_caller_reaches_the_offloaded_command() {
+    let fleet = Fleet::start().await;
+    let app = fleet.app_id().await;
+    let id = GuestExecId([0x61; 16]);
+
+    fleet.app.sh(&app, "chown 1000:1001 /workspace").await;
+    // The exit code is the one that only this command gives: a caller that the signal kills alone ends with 143.
+    let script = "trap 'echo got-term; exit 42' TERM; : > /workspace/ready; while :; do sleep 1; done";
+    let ready = fleet.peer.warm_workspace(APP).join("ready");
+    let signalled = async {
+        until("the command on the peer", || ready.exists()).await;
+        fleet.app.ack(DaemonControlReq::VmSignal { vm_id_hex: app.clone(), exec_id: id, signal: 15, all: false }).await;
+    };
+    let (ran, ()) = tokio::join!(offload(&fleet, &app, user(), Some(id), script), signalled);
+    assert_eq!((ran.exit_code, ran.stdout.as_str()), (42, "got-term\n"), "{ran:?}");
+    assert!(ran.stderr.contains("executed on node-b"), "{ran:?}");
+}
