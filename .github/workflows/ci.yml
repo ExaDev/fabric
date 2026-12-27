@@ -170,7 +170,7 @@ jobs:
           set -euo pipefail
           sudo env "FABRIC_TUNNEL_FILTER=$RUNNER_TEMP/filter/overwire-ebpf" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::the_virtual_machines_of_enrolled_hosts_reach_each_other --nocapture
 
-  # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository for the `live` job.
+  # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository. The `live` job gets it as an artifact, because the cache drops what it has no room for, also while a run waits for a runner.
   guest-kernel:
     runs-on: ubuntu-latest
     env:
@@ -200,6 +200,11 @@ jobs:
           make -j"$(nproc)" bzImage
           mkdir "$RUNNER_TEMP/guest-kernel"
           cp arch/x86/boot/bzImage "$RUNNER_TEMP/guest-kernel/bzImage"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-kernel
+          path: ${{ runner.temp }}/guest-kernel
+          if-no-files-found: error
 
   # Boots microVMs with the KVM of the runner, and checks in them what the host gives a guest.
   live:
@@ -210,17 +215,14 @@ jobs:
       CLOUD_HYPERVISOR_SHA256: ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
       KERNEL_VERSION: ch-release-v7.2.8-20261223
       KERNEL_SHA256: e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf
-      # The same source as the kernel above, with IPv6, from the `guest-kernel` job.
-      KERNEL_COMMIT: d5e944466b7626f26129301803d78d45223493a0
       CNI_PLUGINS_VERSION: v1.10.0
       CNI_PLUGINS_SHA256: ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: guest-kernel
           path: ${{ runner.temp }}/guest-kernel
-          key: guest-kernel-ipv6-${{ env.KERNEL_COMMIT }}-1
-          fail-on-cache-miss: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tunnel-filter
