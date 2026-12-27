@@ -50,7 +50,7 @@ fn apply(kernel: &mut impl ProcessKernel, attributes: &ProcessAttributes) -> io:
     for limit in &attributes.rlimits {
         kernel.set_resource_limit(limit)?;
     }
-    for capability in capabilities_in(dropped.bounding) {
+    for capability in capabilities_in(0) {
         if kernel.bounding_set_has(capability) {
             kernel.drop_from_bounding_set(capability)?;
         }
