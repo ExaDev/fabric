@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::{DaemonProtectionPolicy, PRESSURE_SOCKET_PATH, PressureMessage};
-use fabric_schema::guest_rpc::NETWORK_GIVEN;
+use fabric_schema::guest_rpc::{ACTIVE_VCPUS_FLAG, NETWORK_GIVEN};
 use fabric_schema::runtime::{
     GUEST_RUN_EXIT_PREFIX, GUEST_RUN_STDERR_PREFIX, GUEST_RUN_STDOUT_PREFIX, GuestRunSpec,
 };
@@ -34,6 +34,8 @@ pub struct KernelCmdlineFlags {
     pub epoch_secs: Option<u64>,
     /// [`NETWORK_GIVEN`]: leave the interfaces alone until the host says what they are.
     pub network_given: bool,
+    /// [`ACTIVE_VCPUS_FLAG`]: how many of the vCPUs everything in the guest uses.
+    pub active_vcpus: Option<u32>,
 }
 
 impl Default for KernelCmdlineFlags {
@@ -48,6 +50,7 @@ impl Default for KernelCmdlineFlags {
             rootfs_dev: None,
             epoch_secs: None,
             network_given: false,
+            active_vcpus: None,
         }
     }
 }
@@ -76,6 +79,8 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
             if let Ok(secs) = ep.parse::<u64>() {
                 out.epoch_secs = Some(secs);
             }
+        } else if let Some(count) = tok.strip_prefix(ACTIVE_VCPUS_FLAG) {
+            out.active_vcpus = count.parse().ok();
         } else if let Some(path) = tok.strip_prefix("fabric.run=") {
             if !path.is_empty() {
                 out.run_spec = Some(PathBuf::from(path));
@@ -389,7 +394,15 @@ fn configure_workload_cgroup_memory_headroom() {
 }
 
 #[cfg(target_os = "linux")]
-fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result<()> {
+fn use_vcpus(count: Option<u32>) {
+    // The host holds the guest to the time of as many processors in any case.
+    if let Some(Err(e)) = count.map(crate::active_vcpus::set_active_vcpus) {
+        eprintln!("use only some of the vCPUs: {e}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool, active_vcpus: Option<u32>) -> io::Result<()> {
     use rustix::mount::{MountFlags, mount, mount_bind};
 
     let dev_path = Path::new(dev);
@@ -485,6 +498,7 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
     }
     let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
     configure_workload_cgroup_memory_headroom();
+    use_vcpus(active_vcpus);
 
     // Launch stock openssh-server using a RAM-only sshd_config that enables fail-open LD_PRELOAD
     // depth-1 offloading without touching /etc/ssh/sshd_config on the persistent rootfs disk.
@@ -529,7 +543,7 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
 }
 
 #[cfg(not(target_os = "linux"))]
-fn switch_to_persistent_rootfs(dev: &str, _workspace_mounted: bool) -> io::Result<()> {
+fn switch_to_persistent_rootfs(dev: &str, _workspace_mounted: bool, _active_vcpus: Option<u32>) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!("persistent ext4 rootfs ({dev}) requires Linux"),
@@ -685,7 +699,7 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
             crate::egress::start_in_guest();
         }
         if let Some(ref dev) = flags.rootfs_dev {
-            switch_to_persistent_rootfs(dev, workspace_mounted)?;
+            switch_to_persistent_rootfs(dev, workspace_mounted, flags.active_vcpus)?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -702,6 +716,7 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
                 }
                 let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
                 configure_workload_cgroup_memory_headroom();
+                use_vcpus(flags.active_vcpus);
             }
             // A command with a mount namespace of its own takes the later mounts of the guest, such as binds, only from a shared one.
             use rustix::mount::{MountPropagationFlags, mount_change};
@@ -899,6 +914,8 @@ mod tests {
     fn a_guest_configures_its_interfaces_unless_it_is_given_its_network() {
         assert!(!parse_guest_flags("quiet", &[]).network_given);
         assert!(parse_guest_flags(&format!("quiet {NETWORK_GIVEN}"), &[]).network_given);
+        assert_eq!(parse_guest_flags("quiet", &[]).active_vcpus, None);
+        assert_eq!(parse_guest_flags(&format!("{ACTIVE_VCPUS_FLAG}3 quiet"), &[]).active_vcpus, Some(3));
     }
 
     #[test]

@@ -283,7 +283,7 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 16 | `JoinPidNamespace` | used |
 | 17 | `ReplaceSecrets` | used |
 | 18 | `AttachBind` | used |
-| 19 | | free |
+| 19 | `SetActiveVcpus` | used |
 | 20 | | free |
 | 21 | `AdvanceRootfs` | used |
 | 22 | `RotateIdentity` | used |
