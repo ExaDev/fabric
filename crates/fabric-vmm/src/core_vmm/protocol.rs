@@ -45,6 +45,9 @@ pub struct CoreVmmBootSpec {
     /// Maximum elastic memory ceiling (base + sparse `virtio-mem` region, `M22-3`).
     #[n(15)]
     pub max_memory_bytes: Option<u64>,
+    /// The capacity of a sparse virtio-blk disk for swap, whose pages the daemon behind `vsock_socket` keeps. It can be more than the guest uses.
+    #[n(18)]
+    pub swap_bytes: Option<u64>,
 }
 
 impl CoreVmmBootSpec {

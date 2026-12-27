@@ -17,6 +17,8 @@ pub mod protocol;
 #[cfg(unix)]
 pub mod requests;
 pub mod shares;
+#[cfg(unix)]
+pub mod swap;
 pub mod virtio;
 #[cfg(unix)]
 pub mod vm;

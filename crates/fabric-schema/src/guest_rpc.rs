@@ -17,6 +17,9 @@ pub const GUEST_AGENT_VSOCK_PORT: u32 = 5000;
 /// Virtio-vsock port where host `fabricd` listens for guest-initiated fleet offload RPCs.
 pub const HOST_FLEET_VSOCK_PORT: u32 = 5001;
 
+/// Serial number of the virtio-blk disk on which a guest is to swap, if its VMM gave it one. A guest without such a disk swaps through `GuestFleetReq::SwapStream`.
+pub const SWAP_DISK_SERIAL: &str = "fabric-swap";
+
 /// Longest read of a disk after `GuestFleetReq::RootfsImage`.
 pub const ROOTFS_IMAGE_READ_BYTES: u32 = 128 * 1024;
 
