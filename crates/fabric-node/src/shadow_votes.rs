@@ -580,7 +580,7 @@ impl FabricDaemon {
         }
     }
 
-    /// A lease for the session of `voters`, whose shadow is on `shadow`, which nothing renews yet. The peers are the voters besides this host.
+    /// A lease for the session of `voters` for the VM `vm_id_hex`, whose shadow is on `shadow`, which nothing renews yet. The peers are the voters besides this host.
     ///
     /// # Errors
     ///
@@ -590,6 +590,7 @@ impl FabricDaemon {
         voters: &ShadowVoters,
         shadow: &PeerEntry,
         writable_layer2: bool,
+        vm_id_hex: &str,
         vm: Arc<dyn VmPower>,
     ) -> FabricResult<(Arc<PrimaryLease>, Vec<PeerEntry>)> {
         let mut peers = vec![shadow.clone()];
@@ -605,6 +606,7 @@ impl FabricDaemon {
             peers.iter().map(|peer| peer.meta.host_id),
             writable_layer2,
             vm,
+            self.output_holds.of(vm_id_hex),
         );
         Ok((Arc::new(lease), peers))
     }

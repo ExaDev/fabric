@@ -10,16 +10,16 @@ use fabric_traits::FabricResult;
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::trace::{Span, SpanKind, Status, Tracer};
 use opentelemetry::KeyValue;
-use tokio::net::UnixStream;
 
 use crate::daemon::{answer_guest, hex_encode, DaemonControlReq, DaemonControlResp, FabricDaemon};
+use crate::output_hold::HeldStream;
 
 impl FabricDaemon {
     /// Answer a guest's `OtlpStream` and serve OTLP on the connection until the guest closes it.
     pub(crate) async fn serve_guest_otlp(
         &self,
         vm_id_hex: Option<&str>,
-        mut stream: UnixStream,
+        mut stream: HeldStream,
     ) -> FabricResult<()> {
         let Some(vm_id_hex) = vm_id_hex else {
             let refusal = GuestFleetResp::Error {

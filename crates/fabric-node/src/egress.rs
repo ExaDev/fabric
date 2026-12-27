@@ -68,7 +68,7 @@ impl FabricDaemon {
     pub(crate) async fn serve_guest_egress(
         &self,
         vm_id_hex: Option<&str>,
-        mut stream: tokio::net::UnixStream,
+        mut stream: crate::output_hold::HeldStream,
     ) -> FabricResult<()> {
         let vms = self.vms.lock().await;
         let vm = vm_id_hex.and_then(|id| vms.get(id)).map(|vm| {

@@ -476,6 +476,7 @@ mod tests {
     use crate::daemon::tests::{enrolled_pair, enrolled_witness};
     use crate::daemon_m20::{RAM_PAGE_BYTES, RamPageEntry, ShadowEpochPushReq, ShadowSessionState};
     use crate::node_bound::tests::short_dir;
+    use crate::shadow_lease::FIRST_HELD_EPOCH;
     use crate::shadow_lease::tests::RecordedPower;
     use crate::shadow_votes::ShadowVoters;
     use crate::shadow_votes::tests::promotion;
@@ -502,14 +503,14 @@ mod tests {
         let voters = ShadowVoters { vm_name: "app".into(), mig_id: "m".into(), shadow: "b".into(), witnesses };
         let peer = primary.resolve_target_peer("b").await.unwrap();
         let vm = Arc::new(RecordedPower::default());
-        let (lease, peers) = primary.new_shadow_lease(&voters, &peer, false, vm.clone()).await.unwrap();
+        let (lease, peers) = primary.new_shadow_lease(&voters, &peer, false, "00", vm.clone()).await.unwrap();
         let session = ShadowSessionState {
             lease: Some(Arc::clone(&lease)),
             ..ShadowSessionState::new("app", "m", "active", ("a", primary.identity().host_id), "b")
         };
         primary.shadow_sessions.lock().await.insert("app".into(), session);
         primary.hold_shadow_lease(&lease, &peers, "00").await.unwrap();
-        lease.commit(1, 1);
+        lease.commit(FIRST_HELD_EPOCH, 1);
         // Until a renewal names the epoch, a voter refuses every promotion for the lack of one.
         let id = shadow.identity().host_id;
         let refuses = |voter: &FabricDaemon| {
@@ -616,7 +617,7 @@ mod tests {
         silent.connect_addr = listener.local_addr().unwrap().to_string();
         let leases = ["m", "n"].map(|mig_id| {
             let vm = Arc::new(RecordedPower::default());
-            Arc::new(PrimaryLease::new(("app", mig_id), b.identity().host_id, [silent.meta.host_id], false, vm))
+            Arc::new(PrimaryLease::new(("app", mig_id), b.identity().host_id, [silent.meta.host_id], false, vm, Arc::default()))
         });
         for lease in &leases {
             a.liveness.keep(lease, std::slice::from_ref(&silent));
@@ -644,7 +645,7 @@ mod tests {
         let shadow = b.identity().host_id;
         for (signer, nonce_off_by, is_taken) in [(b, 0, true), (b, 1, false), (a, 0, false)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let lease = Arc::new(PrimaryLease::new(("app", "m"), shadow, [shadow], false, Arc::new(RecordedPower::default())));
+            let lease = Arc::new(PrimaryLease::new(("app", "m"), shadow, [shadow], false, Arc::new(RecordedPower::default()), Arc::default()));
             let mut link = Some(TcpStream::connect(listener.local_addr().unwrap()).await.unwrap());
             let answer = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -658,7 +659,7 @@ mod tests {
             let leases = [Arc::clone(&lease)];
             let (renewed, ()) = tokio::join!(a.liveness.core.renew_once(&mut link, &peer, 7, &leases), answer);
             assert_eq!(renewed.is_ok(), is_taken);
-            lease.commit(1, 1);
+            lease.commit(FIRST_HELD_EPOCH, 1);
             assert_eq!(lease.is_fenced(BootTime::now()), !is_taken);
         }
     }

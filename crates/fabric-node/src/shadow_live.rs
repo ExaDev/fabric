@@ -1,10 +1,8 @@
 //! Opt-in non-CVM `ha_mode = shadow_live` 1-to-1 Active/Shadow Remus-style safety policy,
-//! host-side epoch output buffer, dirty-rate divergence detector, and status reporting (`M20-2`/`M20-3`).
+//! dirty-rate divergence detector, and status reporting (`M20-2`/`M20-3`).
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
-use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::HaMode;
 use fabric_schema::shadow_timing::SHADOW_RECOVERY_LIMIT_MS;
 use fabric_traits::{FabricError, FabricResult};
@@ -115,14 +113,6 @@ pub enum FenceEvidence {
     PowerOffCompleted,
 }
 
-/// Outbound side-effect held in the host-side Remus epoch buffer until shadow ACKs `epoch`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BufferedIntent {
-    OutboundPacket(Vec<u8>),
-    CasPutRoot(Digest32),
-    SwapStreamExtent { extent_idx: u64, digest: Digest32 },
-}
-
 /// Recommended flow-control response after comparing the backlog of an epoch with what the link can clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DivergenceAction {
@@ -131,54 +121,15 @@ pub enum DivergenceAction {
     DegradePendingWitness,
 }
 
-/// Host-side Remus epoch buffer withholding externally visible outputs until shadow ACK `epoch_k`.
+/// Tells from one epoch after another whether the link keeps up with what the guest changes.
 #[derive(Debug, Default)]
-pub struct ShadowEpochBuffer {
-    pub committed_epoch: u64,
-    pending: VecDeque<(u64, BufferedIntent)>,
+pub struct DivergenceDetector {
     pub dirty_rate_bps: u64,
     consecutive_diverged: u32,
     pub degradation_pending: bool,
 }
 
-impl ShadowEpochBuffer {
-    pub fn new(initial_epoch: u64) -> Self {
-        Self {
-            committed_epoch: initial_epoch,
-            pending: VecDeque::new(),
-            dirty_rate_bps: 0,
-            consecutive_diverged: 0,
-            degradation_pending: false,
-        }
-    }
-
-    /// Buffer an outbound packet, `CasLeaseStore` `PUT_ROOT`, or `SwapStream` extent for `epoch`.
-    pub fn push(&mut self, epoch: u64, intent: BufferedIntent) {
-        self.pending.push_back((epoch, intent));
-    }
-
-    pub fn buffered_count(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Commit shadow ACK for `epoch_k`, releasing strictly entries with `epoch <= epoch_k`.
-    pub fn commit_epoch_ack(&mut self, epoch_k: u64) -> Vec<BufferedIntent> {
-        if epoch_k > self.committed_epoch {
-            self.committed_epoch = epoch_k;
-        }
-        let mut released = Vec::new();
-        while let Some((ep, _)) = self.pending.front() {
-            if *ep <= epoch_k {
-                if let Some((_, item)) = self.pending.pop_front() {
-                    released.push(item);
-                }
-            } else {
-                break;
-            }
-        }
-        released
-    }
-
+impl DivergenceDetector {
     /// Update the moving average of the dirty rate, and flag that the link has not kept up with the guest for several epochs in a row.
     ///
     /// The epoch carried `dirty_bytes`, which the guest changed within `period`. `keeps_up` says whether the link clears that much within the longest interval between two epochs.
@@ -209,7 +160,7 @@ impl ShadowEpochBuffer {
     ///
     /// # Errors
     ///
-    /// `Denied` without a fence. The outbound buffer then stays held.
+    /// `Denied` without a fence. What the guest sends then stays held.
     pub fn try_degrade_to_default(&mut self, fence: Option<FenceEvidence>) -> FabricResult<()> {
         if fence.is_none() {
             return Err(FabricError::Denied(
@@ -340,38 +291,21 @@ mod tests {
     }
 
     #[test]
-    fn epoch_buffer_holds_until_ack_and_blocks_unilateral_degradation() {
-        let mut buf = ShadowEpochBuffer::new(1);
-        buf.push(2, BufferedIntent::OutboundPacket(vec![1, 2, 3]));
-        buf.push(2, BufferedIntent::CasPutRoot(Digest32([7; 32])));
-        buf.push(
-            3,
-            BufferedIntent::SwapStreamExtent {
-                extent_idx: 4,
-                digest: Digest32([9; 32]),
-            },
-        );
-        assert_eq!(buf.buffered_count(), 3);
-        assert!(buf.commit_epoch_ack(1).is_empty());
-        let rel = buf.commit_epoch_ack(2);
-        assert_eq!(rel.len(), 2);
-        assert_eq!(buf.committed_epoch, 2);
-        assert_eq!(buf.buffered_count(), 1);
-
+    fn a_link_that_does_not_keep_up_degrades_the_session_only_with_a_fence() {
+        let mut detector = DivergenceDetector::default();
         assert_eq!(
-            buf.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
+            detector.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
             DivergenceAction::StunVcpusBriefly
         );
         assert_eq!(
-            buf.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
+            detector.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
             DivergenceAction::StunVcpusBriefly
         );
         assert_eq!(
-            buf.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
+            detector.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
             DivergenceAction::DegradePendingWitness
         );
-        assert!(buf.try_degrade_to_default(None).is_err());
-        assert_eq!(buf.buffered_count(), 1);
-        assert!(buf.try_degrade_to_default(Some(FenceEvidence::WitnessMajority)).is_ok());
+        assert!(detector.try_degrade_to_default(None).is_err());
+        assert!(detector.try_degrade_to_default(Some(FenceEvidence::WitnessMajority)).is_ok());
     }
 }

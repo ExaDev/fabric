@@ -17,6 +17,7 @@ use fabric_vmm::core_vmm::driver::call_worker;
 use fabric_vmm::core_vmm::protocol::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 use tokio::sync::{Mutex, Notify};
 
+use crate::output_hold::OutputHold;
 use crate::shadow_votes::majority;
 use crate::stop_signal::StopSignal;
 
@@ -29,6 +30,9 @@ const EPSILON_MS: u64 = (SHADOW_RECOVERY_LIMIT_MS - T_MAX_SHADOW_MS) / 2;
 /// The thresholds of every `shadow_live` session.
 pub(crate) static TIMING: LazyLock<ShadowTiming> =
     LazyLock::new(|| ShadowTiming::derive(T_MAX_SHADOW_MS, EPSILON_MS).expect("the constants keep the thresholds apart"));
+
+/// The first epoch after which the shadow can take over. The one before copies the whole VM, which takes too long to hold back what the VM sends meanwhile.
+pub(crate) const FIRST_HELD_EPOCH: u64 = 2;
 
 /// The time between two renewals.
 pub(crate) fn renewal_interval() -> Duration {
@@ -98,6 +102,8 @@ pub(crate) struct PrimaryLease {
     committed_epoch: AtomicU64,
     fencing_token: AtomicU64,
     vm: Arc<dyn VmPower>,
+    /// What the VM sends, which leaves only with an epoch that the shadow has.
+    output: Arc<OutputHold>,
     /// Whether the VM was stopped here. Whoever stops or starts its processors holds this.
     stopped: Mutex<bool>,
     renewed: Notify,
@@ -117,6 +123,7 @@ impl PrimaryLease {
         voters: impl IntoIterator<Item = HostId>,
         writable_layer2: bool,
         vm: Arc<dyn VmPower>,
+        output: Arc<OutputHold>,
     ) -> Self {
         Self {
             vm_name: vm_name.to_owned(),
@@ -127,6 +134,7 @@ impl PrimaryLease {
             committed_epoch: AtomicU64::new(0),
             fencing_token: AtomicU64::new(1),
             vm,
+            output,
             stopped: Mutex::new(false),
             renewed: Notify::new(),
             over: StopSignal::default(),
@@ -143,10 +151,18 @@ impl PrimaryLease {
         self.fencing_token.load(Ordering::Acquire)
     }
 
-    /// The shadow has `epoch`, so it can take over from here on.
+    /// The shadow has `epoch`. From [`FIRST_HELD_EPOCH`] on it can take over.
     pub(crate) fn commit(&self, epoch: u64, fencing_token: u64) {
         self.fencing_token.fetch_max(fencing_token, Ordering::AcqRel);
-        self.committed_epoch.fetch_max(epoch, Ordering::AcqRel);
+        if epoch >= FIRST_HELD_EPOCH {
+            self.committed_epoch.fetch_max(epoch, Ordering::AcqRel);
+            self.output.commit_epoch_ack(epoch);
+        }
+    }
+
+    /// How many pieces of what the VM sent wait for an epoch.
+    pub(crate) fn held_output(&self) -> u64 {
+        self.output.held()
     }
 
     /// `voter` granted the renewal that this host sent at `sent`.
@@ -197,12 +213,12 @@ impl PrimaryLease {
             .map_err(|_| FabricError::Denied(format!("no majority of the voters grants a lease of '{}'", self.vm_name)))
     }
 
-    /// Take a snapshot with `snapshot`, which leaves the VM stopped, and start the VM again unless its lease has run out. A VM that is stopped already has nothing new, so this first waits until it runs.
+    /// Take the snapshot of `epoch` with `snapshot`, which leaves the VM stopped, and start the VM again unless its lease has run out. A VM that is stopped already has nothing new, so this first waits until it runs.
     ///
     /// # Errors
     ///
     /// Those of `snapshot`, those of starting the VM, and `InvalidState` when the session ends first.
-    pub(crate) async fn with_vm_stopped<T>(&self, snapshot: impl Future<Output = FabricResult<T>>) -> FabricResult<T> {
+    pub(crate) async fn with_vm_stopped<T>(&self, epoch: u64, snapshot: impl Future<Output = FabricResult<T>>) -> FabricResult<T> {
         let mut stopped = loop {
             if self.over.is_stopped() {
                 return Err(FabricError::InvalidState("shadow session cancelled".into()));
@@ -220,6 +236,9 @@ impl PrimaryLease {
         // Held to be stopped until it is known to run, so that a caller which goes away in between leaves the rest to `keep_fenced`.
         *stopped = true;
         let taken = snapshot.await;
+        if taken.is_ok() && epoch >= FIRST_HELD_EPOCH {
+            self.output.seal(epoch);
+        }
         let run = !self.is_fenced(BootTime::now());
         let set = self.vm.set_running(run).await;
         match (taken, set) {
@@ -279,6 +298,7 @@ impl PrimaryLease {
     /// The voters ended the session. A VM that was stopped for the lease runs again.
     pub(crate) fn release(&self) {
         self.released.store(true, Ordering::Release);
+        self.output.release();
         self.over.stop();
     }
 
@@ -291,8 +311,9 @@ impl PrimaryLease {
         self.over.is_stopped()
     }
 
-    /// The shadow runs now.
+    /// The shadow runs now, so what this VM has sent since the last epoch of the shadow never leaves.
     pub(crate) fn supersede(&self) {
+        self.output.drop_held();
         self.superseded.stop();
     }
 
@@ -334,7 +355,7 @@ pub(crate) mod tests {
 
     fn lease(others: usize) -> (Arc<RecordedPower>, PrimaryLease) {
         let vm = Arc::new(RecordedPower::default());
-        let lease = PrimaryLease::new(("app", "m"), VOTERS[0], VOTERS[..others].iter().copied(), false, vm.clone());
+        let lease = PrimaryLease::new(("app", "m"), VOTERS[0], VOTERS[..others].iter().copied(), false, vm.clone(), Arc::default());
         (vm, lease)
     }
 
@@ -380,7 +401,7 @@ pub(crate) mod tests {
         lease.acknowledge(VOTERS[1], sent);
         let deadline = sent.saturating_add_ms(TIMING.t_fence_primary_ms);
         assert!(!lease.is_fenced(deadline), "the shadow has nothing to start from yet");
-        lease.commit(1, 1);
+        lease.commit(FIRST_HELD_EPOCH, 1);
         assert!(!lease.is_fenced(BootTime::from_millis(deadline.as_millis() - 1)));
         assert!(lease.is_fenced(deadline));
         lease.release();
@@ -395,7 +416,7 @@ pub(crate) mod tests {
         let fresh = || lease.acknowledge(VOTERS[0], BootTime::now());
         lease.acknowledge(VOTERS[1], ms_ago(TIMING.t_fence_primary_ms));
         fresh();
-        lease.commit(1, 1);
+        lease.commit(FIRST_HELD_EPOCH, 1);
         lease.apply().await;
         lease.apply().await;
         assert_eq!(vm.seen(), [false], "one voter besides the primary is no majority of five");
@@ -411,10 +432,10 @@ pub(crate) mod tests {
     async fn a_snapshot_does_not_start_a_vm_that_lost_its_lease_meanwhile() {
         let (vm, lease) = lease(2);
         lease.acknowledge(VOTERS[0], BootTime::now());
-        lease.with_vm_stopped(async { Ok(()) }).await.unwrap();
+        lease.with_vm_stopped(1, async { Ok(()) }).await.unwrap();
         assert_eq!(vm.seen(), [true]);
         lease
-            .with_vm_stopped(async {
+            .with_vm_stopped(1, async {
                 // The renewals stop, and the shadow gets its first epoch.
                 lease.supersede();
                 Ok(())
@@ -425,14 +446,38 @@ pub(crate) mod tests {
         lease.apply().await;
         assert_eq!(vm.seen(), [true, false]);
         lease.end();
-        assert!(lease.with_vm_stopped(async { Ok(()) }).await.is_err());
+        assert!(lease.with_vm_stopped(1, async { Ok(()) }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn output_is_held_from_the_snapshot_before_which_the_shadow_can_take_over() {
+        let (_, lease) = lease(2);
+        lease.acknowledge(VOTERS[0], BootTime::now());
+        let passes = async || tokio::time::timeout(Duration::ZERO, lease.output.pass()).await.is_ok();
+        lease.with_vm_stopped(1, async { Ok(()) }).await.unwrap();
+        assert!(passes().await, "the full copy takes a while");
+        lease.commit(1, 1);
+        assert_eq!(lease.committed_epoch(), 0, "the shadow does not have what has left since");
+        lease
+            .with_vm_stopped(FIRST_HELD_EPOCH, async {
+                assert!(passes().await);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!passes().await);
+        let failed = lease.with_vm_stopped(3, async { FabricResult::<()>::Err(FabricError::Transport("no snapshot".into())) });
+        failed.await.unwrap_err();
+        assert_eq!(lease.output.held(), 0);
+        lease.release();
+        assert!(passes().await);
     }
 
     #[tokio::test]
     async fn only_a_session_that_its_voters_ended_starts_a_stopped_vm() {
         for released in [true, false] {
             let (vm, lease) = lease(2);
-            lease.commit(1, 1);
+            lease.commit(FIRST_HELD_EPOCH, 1);
             lease.apply().await;
             if released { lease.release() } else { lease.end() }
             lease.keep_fenced().await;

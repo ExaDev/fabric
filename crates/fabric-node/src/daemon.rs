@@ -49,6 +49,9 @@ use crate::vm_slots::{SlotContent, SlotKind, VmSlots};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
 use crate::liveness::{Liveness, LivenessCore};
 use crate::offload::OffloadTarget;
+#[cfg(unix)]
+use crate::output_hold::HeldStream;
+use crate::output_hold::OutputHolds;
 use crate::peer_paths::PeerPaths;
 #[cfg(unix)]
 use crate::daemon_m19::PoolOutcome;
@@ -1985,9 +1988,38 @@ pub(crate) fn verify_peer_frame(env: &PeerFrameEnvelope) -> FabricResult<()> {
         .map_err(|e| FabricError::Denied(format!("invalid peer frame signature: {e}")))
 }
 
+/// Whether the answer to `request` is the output of a program in the guest. The other requests are between this host and the agent, and a session itself needs some of them.
+#[cfg(unix)]
+fn starts_a_command(request: &GuestAgentReq) -> bool {
+    matches!(
+        request,
+        GuestAgentReq::Exec { .. }
+            | GuestAgentReq::ExecIsolated { .. }
+            | GuestAgentReq::ExecProcess { .. }
+            | GuestAgentReq::ExecIsolatedProcess { .. }
+            | GuestAgentReq::InRoot { .. }
+            | GuestAgentReq::InPidNamespace { .. }
+            | GuestAgentReq::JoinPidNamespace { .. }
+    )
+}
+
+/// Whether `request` asks this host for something that nobody outside the microVM sees: its swap, its root file system and the list of the hosts.
+#[cfg(unix)]
+fn stays_on_this_host(request: &GuestFleetReq) -> bool {
+    matches!(
+        request,
+        GuestFleetReq::FleetStatus
+            | GuestFleetReq::RootfsImage { .. }
+            | GuestFleetReq::SwapWrite { .. }
+            | GuestFleetReq::SwapRead { .. }
+            | GuestFleetReq::SwapDiscard { .. }
+            | GuestFleetReq::SwapStream
+    )
+}
+
 /// Send a guest the answer to one of its requests.
 #[cfg(unix)]
-pub(crate) async fn answer_guest(stream: &mut UnixStream, answer: &GuestFleetResp) -> FabricResult<()> {
+pub(crate) async fn answer_guest(stream: &mut HeldStream, answer: &GuestFleetResp) -> FabricResult<()> {
     let bytes = minicbor::to_vec(answer)
         .map_err(|e| FabricError::InvalidState(format!("encode an answer to a guest: {e}")))?;
     write_framed_bytes(stream, &bytes).await
@@ -2232,6 +2264,8 @@ pub struct FabricDaemon {
     pub(crate) auto_shadow_last_attempt: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
     pub(crate) witness_leases: Arc<std::sync::Mutex<WitnessLedger>>,
     pub(crate) liveness: Arc<Liveness>,
+    /// What the VMs of this host sent and their shadows do not have yet.
+    pub(crate) output_holds: Arc<OutputHolds>,
     /// The standbys that VMs of this host had until a device was plugged in, by the ids of the VMs.
     pub(crate) suspended_standbys: Arc<std::sync::Mutex<BTreeMap<[u8; 16], crate::node_bound::SuspendedStandby>>>,
     /// The connections that clients have to the microVMs of this host.
@@ -2494,6 +2528,7 @@ impl FabricDaemon {
             auto_shadow_last_attempt: Arc::new(AsyncMutex::new(BTreeMap::new())),
             witness_leases,
             liveness: Arc::new(liveness),
+            output_holds: Arc::default(),
             suspended_standbys: Arc::default(),
             ingress: IngressGate::default(),
             roaming,
@@ -5017,6 +5052,13 @@ impl FabricDaemon {
         Ok(stream)
     }
 
+    /// Connect to the agent of the local microVM `vm_id_hex` through `sock`, for someone outside of it. What the guest answers is held while its shadow does not have it.
+    #[cfg(unix)]
+    pub(crate) async fn connect_guest(&self, vm_id_hex: &str, sock: &Path) -> FabricResult<HeldStream> {
+        let stream = Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT).await?;
+        Ok(HeldStream::new(stream, self.output_holds.of(vm_id_hex)))
+    }
+
     #[cfg(unix)]
     pub(crate) async fn send_guest_agent_rpc(
         &self,
@@ -5039,6 +5081,9 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("encode guest rpc: {e}")))?;
         write_framed_bytes(&mut stream, &encoded).await?;
         let raw = read_framed_bytes(&mut stream).await?;
+        if starts_a_command(req) {
+            self.output_holds.of(vm_id_hex).pass().await?;
+        }
         minicbor::decode(&raw)
             .map_err(|e| FabricError::InvalidState(format!("decode guest rpc resp: {e}")))
     }
@@ -6912,6 +6957,15 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
+        let mut stream = match vm_id_hex {
+            Some(vm_id_hex) if !stays_on_this_host(&req) => {
+                let hold = self.output_holds.of(vm_id_hex);
+                // The request itself has effects outside.
+                hold.pass().await?;
+                HeldStream::new(stream, hold)
+            }
+            _ => HeldStream::from(stream),
+        };
 
         let send_resp = |resp: GuestFleetResp| minicbor::to_vec(&resp);
         match req {
@@ -7306,7 +7360,7 @@ impl FabricDaemon {
                             }
                             return Ok(());
                         };
-                        let mut guest = match Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await {
+                        let mut guest = match self.connect_guest(&vid, &sock).await {
                             Ok(g) => g,
                             Err(e) => {
                                 if let Ok(b) = send_resp(GuestFleetResp::Error {
@@ -7588,7 +7642,7 @@ impl FabricDaemon {
                 }
                 return Ok(());
             };
-            let mut guest = match Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await {
+            let mut guest = match self.connect_guest(&vid, &sock).await {
                 Ok(g) => g,
                 Err(e) => {
                     let err = sign_peer_frame(
@@ -7741,7 +7795,7 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let mut guest = match Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await {
+        let mut guest = match self.connect_guest(&req.vm_id_hex, &sock).await {
             Ok(g) => g,
             Err(e) => {
                 let err = sign_peer_frame(
@@ -7945,7 +7999,7 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let mut guest = match Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await {
+        let mut guest = match self.connect_guest(&local_id, &sock).await {
             Ok(g) => g,
             Err(e) => {
                 let err = DaemonControlResp::Error {

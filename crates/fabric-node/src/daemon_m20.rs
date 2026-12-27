@@ -46,7 +46,7 @@ use crate::host_scheduler::GuestRoom;
 use crate::shadow_epoch::Unacknowledged;
 use crate::shadow_lease::{PrimaryLease, Stamp, TIMING};
 use crate::shadow_live::{
-    BufferedIntent, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    DivergenceDetector, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use crate::shadow_pacing::{EpochPacer, EpochSent};
@@ -264,7 +264,7 @@ pub(crate) struct ShadowSessionState {
     pub lan_storage_domains: u32,
     pub writable_layer2: bool,
     pub local_exdev_scratch_disabled: bool,
-    pub epoch_buffer: ShadowEpochBuffer,
+    pub divergence: DivergenceDetector,
     pub degraded_reason: Option<String>,
     pub promoted: bool,
     pub rto_ms: Option<u64>,
@@ -306,7 +306,7 @@ impl ShadowSessionState {
             lan_storage_domains: 0,
             writable_layer2: false,
             local_exdev_scratch_disabled: true,
-            epoch_buffer: ShadowEpochBuffer::new(0),
+            divergence: DivergenceDetector::default(),
             degraded_reason: None,
             promoted: false,
             rto_ms: None,
@@ -376,8 +376,8 @@ impl ShadowSessionState {
             witness_quorum_ok: self.witness_quorum_ok,
             lan_storage_domains: self.lan_storage_domains,
             local_exdev_scratch_disabled: self.local_exdev_scratch_disabled,
-            buffered_outbound_count: self.epoch_buffer.buffered_count() as u64,
-            dirty_rate_bps: self.epoch_buffer.dirty_rate_bps,
+            buffered_outbound_count: self.lease.as_ref().map_or(0, |lease| lease.held_output()),
+            dirty_rate_bps: self.divergence.dirty_rate_bps,
             degraded_reason: self.degraded_reason.clone(),
             promoted: self.promoted,
             rto_ms: self.rto_ms,
@@ -1837,7 +1837,7 @@ impl FabricDaemon {
             shadow: shadow_peer.meta.node_name.clone(),
             witnesses: links.witnesses.clone(),
         };
-        let (lease, voting_peers) = self.new_shadow_lease(&voters, &shadow_peer, writable_layer2, vm).await?;
+        let (lease, voting_peers) = self.new_shadow_lease(&voters, &shadow_peer, writable_layer2, &src_vm_id_hex, vm).await?;
         let session = ShadowSessionState {
             lease: Some(Arc::clone(&lease)),
             fencing_token: 1,
@@ -1983,7 +1983,7 @@ impl FabricDaemon {
                                 eprintln!("fabricd: shadow epoch {epoch} for '{loop_name}' failed: {e}");
                                 let fence = loop_daemon.fence_for_degrading(&voters, &e.to_string()).await;
                                 if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
-                                    if st.mig_id == mig_id && st.epoch_buffer.try_degrade_to_default(fence).is_ok() {
+                                    if st.mig_id == mig_id && st.divergence.try_degrade_to_default(fence).is_ok() {
                                         st.degraded_reason = Some(e.to_string());
                                         st.ha_mode = HaMode::DefaultNonLockstep;
                                         break;
@@ -2012,7 +2012,7 @@ impl FabricDaemon {
     pub(crate) async fn pace_shadow_epochs(&self, vm_name: &str, pacer: &mut EpochPacer, sent: EpochSent) {
         let pace = pacer.record(sent, Instant::now());
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-            st.epoch_buffer.record_epoch_transfer(sent.dirty_bytes, pace.period, pace.keeps_up);
+            st.divergence.record_epoch_transfer(sent.dirty_bytes, pace.period, pace.keeps_up);
         }
     }
 
@@ -2047,7 +2047,7 @@ impl FabricDaemon {
         let no_swap = self.ensure_no_swap(vm_id_hex).await?;
         let t0 = Instant::now();
         let snap_dir = self.slots.cloud_hypervisor().slot_dir(vm_id).await?.join("shadow-snap");
-        lease.with_vm_stopped(self.slots.cloud_hypervisor().pause_and_snapshot(vm_id, &snap_dir, false)).await?;
+        lease.with_vm_stopped(epoch, self.slots.cloud_hypervisor().pause_and_snapshot(vm_id, &snap_dir, false)).await?;
         self.ensure_no_swap_since(vm_id_hex, no_swap)?;
 
         let ram_path = snap_dir.join("memory-ranges");
@@ -2091,12 +2091,6 @@ impl FabricDaemon {
 
         let dirty_bytes = changes.bytes();
         let collecting = t0.elapsed();
-        if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-            st.epoch_buffer.push(
-                epoch,
-                BufferedIntent::CasPutRoot(manifest.as_ref().map_or(Digest32([0; 32]), |m| m.root_digest)),
-            );
-        }
 
         // The last frame goes with the state of the VM and commits the epoch.
         let mut last = Default::default();
@@ -2176,7 +2170,6 @@ impl FabricDaemon {
         }
         changes.acknowledge();
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-            let _released = st.epoch_buffer.commit_epoch_ack(ack.epoch);
             st.committed_epoch = ack.epoch;
             st.fencing_token = fencing_token;
             lease.commit(ack.epoch, fencing_token);
@@ -2226,7 +2219,7 @@ impl FabricDaemon {
         if let Some(m) = req.resume_mac.as_ref().filter(|m| m.len() == 32) {
             resume_mac.copy_from_slice(m);
         }
-        let mut guest = Self::vsock_connect_stream(&sock, 5000).await?;
+        let mut guest = self.connect_guest(&resolved_id, &sock).await?;
         let dial_bytes = minicbor::to_vec(&GuestAgentReq::TcpDialResumable {
             addr: format!("127.0.0.1:{port}"),
             stream_id: req.stream_id,

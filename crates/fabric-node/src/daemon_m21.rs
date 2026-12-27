@@ -52,10 +52,12 @@ use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
 use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
+#[cfg(unix)]
+use crate::output_hold::HeldStream;
 use crate::shadow_epoch::Unacknowledged;
 use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
 use crate::shadow_live::{
-    BufferedIntent, ShadowLivePolicy, ShadowLiveStatus,
+    ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use crate::shadow_pacing::{EpochPacer, EpochSent};
@@ -1952,7 +1954,7 @@ impl FabricDaemon {
             witnesses: links.witnesses.clone(),
         };
         let vm = Arc::new(WorkerPower(api_sock.clone()));
-        let (lease, voting_peers) = self.new_shadow_lease(&voters, &shadow_peer, writable_layer2, vm).await?;
+        let (lease, voting_peers) = self.new_shadow_lease(&voters, &shadow_peer, writable_layer2, &src_vm_id_hex, vm).await?;
         let session = ShadowSessionState {
             lease: Some(Arc::clone(&lease)),
             fencing_token: 1,
@@ -2108,7 +2110,7 @@ impl FabricDaemon {
                                 );
                                 let fence = loop_daemon.fence_for_degrading(&voters, &e.to_string()).await;
                                 if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
-                                    if st.mig_id == mig_id && st.epoch_buffer.try_degrade_to_default(fence).is_ok() {
+                                    if st.mig_id == mig_id && st.divergence.try_degrade_to_default(fence).is_ok() {
                                         st.degraded_reason = Some(e.to_string());
                                         st.ha_mode = HaMode::DefaultNonLockstep;
                                         let _ = call_worker(&api_sock, &CoreVmmWorkerReq::SetShadowLiveActive { active: false });
@@ -2184,7 +2186,7 @@ impl FabricDaemon {
                 other => Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
             }
         };
-        lease.with_vm_stopped(taken).await?;
+        lease.with_vm_stopped(epoch, taken).await?;
 
         self.ensure_no_swap_since(vm_id_hex, no_swap)?;
 
@@ -2255,16 +2257,6 @@ impl FabricDaemon {
 
         let dirty_bytes = changes.bytes();
         let collecting = t0.elapsed();
-        if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-            st.epoch_buffer.push(
-                epoch,
-                BufferedIntent::CasPutRoot(
-                    manifest
-                        .as_ref()
-                        .map_or(Digest32([0; 32]), |m| m.root_digest),
-                ),
-            );
-        }
 
         // The last frame goes with the state of the VM and commits the epoch.
         let mut last = Default::default();
@@ -2341,7 +2333,6 @@ impl FabricDaemon {
         }
         changes.acknowledge();
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-            let _ = st.epoch_buffer.commit_epoch_ack(ack.epoch);
             st.committed_epoch = ack.epoch;
             st.fencing_token = fencing_token;
             lease.commit(ack.epoch, fencing_token);
@@ -2384,7 +2375,7 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
-    async fn open_local_core_vmm_net(&self, vm_name_or_id: &str) -> Option<UnixStream> {
+    async fn open_local_core_vmm_net(&self, vm_name_or_id: &str) -> Option<HeldStream> {
         let id = self.resolve_local_vm_id(vm_name_or_id).await?;
         let sock = self
             .vms
@@ -2392,7 +2383,8 @@ impl FabricDaemon {
             .await
             .get(&id)
             .and_then(|v| v.core_vmm_net_socket.clone())?;
-        UnixStream::connect(&sock).await.ok()
+        let stream = UnixStream::connect(&sock).await.ok()?;
+        Some(HeldStream::new(stream, self.output_holds.of(&id)))
     }
 
     #[cfg(unix)]
@@ -2671,7 +2663,7 @@ impl FabricDaemon {
 
 #[cfg(unix)]
 enum BridgeEthStream {
-    Unix(UnixStream),
+    Unix(HeldStream),
     Tcp(TcpStream),
 }
 
