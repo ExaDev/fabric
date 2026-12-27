@@ -604,7 +604,7 @@ impl FabricDaemon {
             peers.iter().map(|peer| peer.meta.host_id),
             writable_layer2,
             vm,
-            self.output_holds.of(vm_id_hex),
+            self.packets_of(vm_id_hex),
         );
         Ok((Arc::new(lease), peers))
     }
@@ -613,8 +613,9 @@ impl FabricDaemon {
     ///
     /// # Errors
     ///
-    /// `Denied` when no majority grants the lease.
+    /// `Denied` when no majority grants the lease, and those of holding the packets of the VM.
     pub(crate) async fn hold_shadow_lease(&self, lease: &Arc<PrimaryLease>, peers: &[PeerEntry], vm_id_hex: &str) -> FabricResult<()> {
+        let packets = self.hold_packets(vm_id_hex).await?;
         self.liveness.keep(lease, peers);
         let (daemon, held, vm_id_hex) = (self.clone(), Arc::clone(lease), vm_id_hex.to_owned());
         tokio::spawn(async move {
@@ -622,6 +623,7 @@ impl FabricDaemon {
                 superseded = held.finished() => superseded,
                 () = daemon.shutdown_notify.notified() => return,
             };
+            packets.end().await;
             if superseded {
                 eprintln!("fabricd: the shadow of '{}' has taken over, so the VM ends here", held.vm_name);
                 daemon.drop_active_shadow_session(&held.vm_name, &held.mig_id).await;

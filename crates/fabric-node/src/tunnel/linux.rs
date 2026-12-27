@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use fabric_linux_ffi::network_namespace::enter_new_network_namespace;
+use fabric_linux_ffi::network_namespace::{NetworkNamespace, enter_new_network_namespace};
 use fabric_linux_ffi::readiness::when_readable;
 use fabric_schema::clock::BootTime;
 use fabric_schema::guest_rpc::{FABRIC_GATEWAY, GuestAgentReq, GuestAgentResp};
@@ -330,8 +330,9 @@ impl OpenTunnel {
     async fn connect_guests(&mut self) -> FabricResult<()> {
         let links: BTreeMap<_, _> =
             list_kernel_links()?.into_iter().map(|(index, name)| (name, index)).collect();
-        let wanted: BTreeMap<_, _> = guests(&self.daemon)
-            .await
+        let guests = guests(&self.daemon).await;
+        let vm_ids: BTreeMap<_, _> = guests.iter().map(|guest| (guest.tap.clone(), guest.vm_id_hex.clone())).collect();
+        let wanted: BTreeMap<_, _> = guests
             .into_iter()
             .filter_map(|guest| Some((guest.tap.clone(), (*links.get(&guest.tap)?, guest.vip))))
             .collect();
@@ -354,7 +355,11 @@ impl OpenTunnel {
                 continue;
             }
             // One guest that cannot be connected does not hold up the others.
-            match connect_guest(&tap, vip).await {
+            let connected = match self.hold_packets(vm_ids.get(&tap), &tap).await {
+                Ok(()) => connect_guest(&tap, vip).await,
+                Err(error) => Err(error),
+            };
+            match connected {
                 Ok(()) => {
                     self.guests.insert(tap, (index, vip));
                 }
@@ -362,6 +367,16 @@ impl OpenTunnel {
             }
         }
         Ok(())
+    }
+
+    /// If the VM `vm_id_hex` has a shadow, hold what comes from its device `tap`, which passes nothing before it is connected.
+    async fn hold_packets(&self, vm_id_hex: Option<&String>, tap: &str) -> FabricResult<()> {
+        let Some(hold) = vm_id_hex.and_then(|vm| self.daemon.packet_holds.get(vm)) else {
+            return Ok(());
+        };
+        let own = NetworkNamespace::open(Path::new("/proc/thread-self/ns/net"))
+            .map_err(|error| FabricError::Transport(format!("open the network namespace of the tunnel: {error}")))?;
+        hold.take(Some(own), tap).await
     }
 
     /// The peers that have a tunnel to this host. One without a key is left out, so nothing is sent to it that a quantum computer could read later.

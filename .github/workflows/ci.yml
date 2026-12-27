@@ -75,7 +75,7 @@ jobs:
         run: |
           cargo build --locked -p fabric-remexec-preload
           cargo test --locked -p fabric-guest-init --test process_state --test offload_state --test rootfs_view --test guest_secrets --test guest_binds --test guest_network -- --ignored
-      # The kernel of the runner checks the owners and modes of a workspace, as the one of a guest does, and makes the mounts for what is bound to a guest and the devices of one that stands for a network namespace.
+      # The kernel of the runner checks the owners and modes of a workspace, as the one of a guest does, and makes the mounts for what is bound to a guest and the devices of one that stands for a network namespace, and holds the packets of one that has a shadow.
       - name: Test what the host shares with a guest as root
         if: ${{ !cancelled() }}
         env:
@@ -86,6 +86,7 @@ jobs:
           cargo test --locked -p fabric-vmm --lib pod_network::root_tests -- --ignored
           cargo test --locked -p fabric-node --lib workspace_that_a_peer_sent -- --ignored
           cargo test --locked -p fabric-node --lib stands_for_a_network_namespace -- --ignored
+          cargo test --locked -p fabric-node --lib packet_hold::root_tests -- --ignored
 
   # Compiles and tests what exists only on Linux aarch64, which no other job reaches: the KVM backend of `core.vmm` (`fabric-linux-ffi::kvm_vmm`) and the code of `fabric-vmm` that uses it.
   arm64:
