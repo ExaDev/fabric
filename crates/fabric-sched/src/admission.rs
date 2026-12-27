@@ -8,6 +8,7 @@ use fabric_schema::identity::PoolPath;
 use fabric_traits::{FabricError, FabricResult};
 
 use crate::SynchronicityClass;
+use crate::silicon_gate::MovingGuest;
 
 /// Identifies one delegation of capacity.
 pub type GrantId = [u8; 16];
@@ -212,10 +213,12 @@ impl PoolSchedule {
 }
 
 /// The authority and the time that a request is placed under.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlacementScope {
     /// The grant that the request exercises, absent for one that uses none.
     pub grant: Option<GrantId>,
     /// Time that the control quorum has agreed on. A host with a pool schedule takes nothing without it.
     pub quorum_time_ms: Option<u64>,
+    /// Set for a guest that goes on running elsewhere, and absent for one that boots there.
+    pub moving: Option<MovingGuest>,
 }

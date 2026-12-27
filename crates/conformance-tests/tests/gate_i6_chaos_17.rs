@@ -972,6 +972,7 @@ async fn chaos_14_seam_13_static_gang_hrw_and_pod_microvm() {
             supported_runtimes: vec![rt.clone()],
             arch: "x86_64".into(),
             cpu_abi_profile: "avx2".into(),
+            silicon: None,
             region: "us-east".into(),
             fault_domain: fd("clique-1", &format!("h{i}")),
             cpu_total_millis: 8_000,
