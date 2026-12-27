@@ -41,6 +41,7 @@ use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::failover::ClusterVmLease;
 use crate::vm_slots::{SlotContent, SlotKind};
 use crate::daemon_swap::{HandoverExtent, SwapHandover};
+use crate::epoch_disk::EpochDisk;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 use crate::shadow_epoch::{EpochPart, Unacknowledged};
@@ -555,38 +556,28 @@ pub(crate) fn read_dirty_disk_blocks_1mb(
     path: &Path,
     prev_hashes: &mut Vec<Digest32>,
 ) -> FabricResult<Vec<DiskBlockEntry>> {
-    let mut file = fs::File::open(path)
-        .map_err(|e| FabricError::Transport(format!("open disk {}: {e}", path.display())))?;
-    let mut buf = vec![0u8; MIG_DISK_BLOCK_BYTES];
+    fs::File::open(path)
+        .and_then(|disk| read_dirty_disk_blocks(disk, prev_hashes))
+        .map_err(|e| FabricError::Transport(format!("read disk {}: {e}", path.display())))
+}
+
+/// The blocks of `disk` whose digest is not the one in `prev_hashes`, which gets the new ones.
+pub(crate) fn read_dirty_disk_blocks(mut disk: fs::File, prev_hashes: &mut Vec<Digest32>) -> std::io::Result<Vec<DiskBlockEntry>> {
+    let mut buf = Vec::with_capacity(MIG_DISK_BLOCK_BYTES);
     let mut dirty = Vec::new();
-    let mut idx = 0usize;
-    loop {
-        let mut filled = 0usize;
-        while filled < MIG_DISK_BLOCK_BYTES {
-            match file.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) => return Err(FabricError::Transport(format!("read disk block: {e}"))),
-            }
-        }
+    for block_index in 0.. {
+        buf.clear();
+        let filled = Read::by_ref(&mut disk).take(MIG_DISK_BLOCK_BYTES as u64).read_to_end(&mut buf)?;
         if filled == 0 {
             break;
         }
-        let d = Digest32(*blake3::hash(&buf[..filled]).as_bytes());
-        if prev_hashes.get(idx) != Some(&d) {
-            if idx >= prev_hashes.len() {
-                prev_hashes.resize(idx + 1, Digest32([0u8; 32]));
-            }
-            prev_hashes[idx] = d;
-            dirty.push(DiskBlockEntry {
-                block_index: idx as u64,
-                data: buf[..filled].to_vec(),
-            });
+        let digest = Digest32(*blake3::hash(&buf).as_bytes());
+        match prev_hashes.get_mut(block_index) {
+            Some(known) if *known == digest => continue,
+            Some(known) => *known = digest,
+            None => prev_hashes.push(digest),
         }
-        idx += 1;
-        if filled < MIG_DISK_BLOCK_BYTES {
-            break;
-        }
+        dirty.push(DiskBlockEntry { block_index: block_index as u64, data: buf.clone() });
     }
     Ok(dirty)
 }
@@ -1921,8 +1912,7 @@ impl FabricDaemon {
             self.precopy_swap(&mut swap).await?;
             let mut changes = Unacknowledged::after(swap);
             let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
-            let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
-            let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
+            let mut disk = disk_path_opt.map(|path| EpochDisk::new(path, begin_resp.existing_disk_hashes));
             self
                 .push_one_shadow_epoch(
                     &canonical_name,
@@ -1936,20 +1926,18 @@ impl FabricDaemon {
                     1,
                     &shadow_peer,
                     &links.witnesses,
-                    disk_path_opt.as_deref(),
+                    disk.as_mut(),
                     &mut changes,
                     &mut prev_ram_hashes,
-                    &mut prev_disk_hashes,
-                    &mut last_disk_meta,
                     writable_layer2,
                     links.storage_domains,
                     policy.t_max_shadow_ms,
                     links.shadow.rtt_us,
                 )
                 .await?;
-            FabricResult::Ok((changes, prev_ram_hashes, prev_disk_hashes, last_disk_meta))
+            FabricResult::Ok((changes, prev_ram_hashes, disk))
         };
-        let (mut changes, mut prev_ram_hashes, mut prev_disk_hashes, mut last_disk_meta) = match start.await {
+        let (mut changes, mut prev_ram_hashes, mut disk) = match start.await {
             Ok(sent) => sent,
             Err(e) => {
                 self.abandon_shadow_start(&voters, &e).await;
@@ -1993,11 +1981,9 @@ impl FabricDaemon {
                                 fence,
                                 &shadow_peer,
                                 &links.witnesses,
-                                disk_path_opt.as_deref(),
+                                disk.as_mut(),
                                 &mut changes,
                                 &mut prev_ram_hashes,
-                                &mut prev_disk_hashes,
-                                &mut last_disk_meta,
                                 writable_layer2,
                                 links.storage_domains,
                                 policy.t_max_shadow_ms,
@@ -2069,11 +2055,9 @@ impl FabricDaemon {
         fencing_token: u64,
         shadow_peer: &PeerEntry,
         witness_nodes: &[String],
-        disk_path: Option<&Path>,
+        mut disk: Option<&mut EpochDisk>,
         changes: &mut Unacknowledged,
         prev_ram_hashes: &mut Vec<Option<[u8; 32]>>,
-        prev_disk_hashes: &mut Vec<Digest32>,
-        last_disk_meta: &mut Option<(u64, std::time::SystemTime)>,
         writable_layer2: bool,
         lan_storage_domains: u32,
         t_max_shadow_ms: u64,
@@ -2087,9 +2071,13 @@ impl FabricDaemon {
         let snap_dir = self.slots.cloud_hypervisor().slot_dir(vm_id).await?.join("shadow-snap");
         let taken = async {
             self.slots.cloud_hypervisor().pause_and_snapshot(vm_id, &snap_dir, false).await?;
-            self.collect_swap(vm_id_hex, changes).await
+            self.collect_swap(vm_id_hex, changes).await?;
+            match disk.as_deref_mut() {
+                Some(disk) => disk.freeze(changes).await,
+                None => Ok(None),
+            }
         };
-        lease.with_vm_stopped(epoch, taken).await?;
+        let frozen_disk = lease.with_vm_stopped(epoch, taken).await?;
 
         let ram_path = snap_dir.join("memory-ranges");
         let mut ph = std::mem::take(prev_ram_hashes);
@@ -2102,22 +2090,8 @@ impl FabricDaemon {
         *prev_ram_hashes = ph_back;
         changes.add_ram_pages(ram_pages);
 
-        if let Some(dp) = disk_path {
-            let cur_meta = fs::metadata(dp)
-                .ok()
-                .and_then(|m| Some((m.len(), m.modified().ok()?)));
-            if last_disk_meta.is_none() || cur_meta != *last_disk_meta {
-                let dp_c = dp.to_path_buf();
-                let mut dh = std::mem::take(prev_disk_hashes);
-                let (d, dh_back) = tokio::task::spawn_blocking(move || {
-                    read_dirty_disk_blocks_1mb(&dp_c, &mut dh).map(|b| (b, dh))
-                })
-                .await
-                .map_err(|e| FabricError::Transport(format!("join shadow disk diff: {e}")))??;
-                *prev_disk_hashes = dh_back;
-                *last_disk_meta = cur_meta;
-                changes.add_disk_blocks(d);
-            }
+        if let (Some(disk), Some(frozen)) = (disk, frozen_disk) {
+            disk.read(frozen, changes).await?;
         }
 
         // The memory of this epoch does not fit the state of an earlier one.

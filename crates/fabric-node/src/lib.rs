@@ -19,6 +19,7 @@ pub mod durable_disk;
 mod egress;
 mod enrolled;
 pub mod enrolment;
+mod epoch_disk;
 pub mod failover;
 mod gpu_rpc;
 mod gpu_session;
