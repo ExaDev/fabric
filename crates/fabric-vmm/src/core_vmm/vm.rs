@@ -1428,19 +1428,24 @@ impl CoreVmmInstance {
                 (vs, rd, ic)
             };
 
-            let mut gic = match self.memory.backend() {
+            let gic = match self.memory.backend() {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 BackendRam::Hvf(vm) => {
                     let mut g = vm.save_gic_dist()?;
                     g.redistributors = _redist_opt;
                     g.icc = _icc_opt;
+                    // `hv_gic` has no SPI getter, so the VMM-side shadow is the only record.
+                    g.spi_line_levels = self.spi.snapshot();
                     g
                 }
+                // KVM reads the line levels from the in-kernel GIC itself.
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 BackendRam::Kvm(vm) => vm.save_gic_snapshot(self.ctrl.vcpus_count)?,
-                BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => GicV3Snapshot::default(),
+                BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => GicV3Snapshot {
+                    spi_line_levels: self.spi.snapshot(),
+                    ..GicV3Snapshot::default()
+                },
             };
-            gic.spi_line_levels = self.spi.snapshot();
 
             let devices = self
                 .mb
