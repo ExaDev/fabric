@@ -413,7 +413,7 @@ mod tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
         let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
-        b.authorized_peers.lock().await.remove(&a.identity().host_id);
+        b.authorized_peers.change(|known| known.remove(&a.identity().host_id)).await.unwrap();
         vm_a.watch(a).await;
 
         vm_a.write("file", "one");

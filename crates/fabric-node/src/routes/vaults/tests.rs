@@ -139,7 +139,7 @@ async fn a_holder_that_was_not_reached_gets_its_share_later() {
     enrol_all(keeper, &[keeper, holder, away, stolen]).await;
     put(keeper, keeper, 2, &[keeper, holder, away, stolen]).await;
     // It refuses every frame of the keeper from now on.
-    away.authorized_peers.lock().await.remove(&id(keeper));
+    away.authorized_peers.change(|known| known.remove(&id(keeper))).await.unwrap();
 
     revoke_for(keeper, id(stolen), OWNER).await;
     for _ in 0..2 {
@@ -151,7 +151,7 @@ async fn a_holder_that_was_not_reached_gets_its_share_later() {
         assert_eq!(keeper.open_route_secret(&route(keeper)).await.unwrap().as_slice(), SECRET);
     }
 
-    away.authorized_peers.lock().await.insert(id(keeper));
+    away.authorized_peers.change(|known| known.insert(id(keeper))).await.unwrap();
     assert!(!keeper.settle_vaults().await.unwrap(), "{:?}", state(keeper));
     let state = state(keeper);
     assert_eq!((state.epoch, state.without_share, state.problem), (3, BTreeSet::new(), None));

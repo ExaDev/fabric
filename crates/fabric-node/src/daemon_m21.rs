@@ -53,16 +53,17 @@ use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 use crate::shadow_live::{
-    BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
+    BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction,
     ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
+use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
+use crate::shadow_votes::ShadowVoters;
 use crate::stop_signal::StopSignal;
 use crate::usage_receipts::parse_vm_id;
 use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
-const CORE_VMM_SHADOW_T_MAX_MS: u64 = 800;
 /// Age at which a non-shadow core.vmm migration staging entry is reaped.
 const CORE_VMM_STAGING_STALE_MS: u64 = 120_000;
 
@@ -916,9 +917,7 @@ impl FabricDaemon {
         );
         if req.for_shadow {
             let primary = (req.shadow_peer_node.as_deref().unwrap_or_default(), sender);
-            let session = ShadowSessionState::new(&req.vm_name, &req.mig_id, "shadow", primary, &self.identity.node_name);
-            self.shadow_sessions.lock().await.insert(req.vm_name.clone(), session);
-            self.spawn_shadow_watcher(req.vm_name);
+            self.begin_shadow(&req.vm_name, &req.mig_id, primary).await?;
         }
         Ok(CoreVmmMigBeginResp {
             dst_vm_id_hex,
@@ -1767,7 +1766,6 @@ impl FabricDaemon {
         sender: HostId,
         req: CoreVmmShadowEpochPushReq,
     ) -> FabricResult<crate::daemon_m20::ShadowEpochAckResp> {
-        let now_ms = BootTime::now().as_millis();
         let (mig_id, ram_pages, disk_blocks) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard.get_mut(&req.vm_name).ok_or_else(|| {
@@ -1780,7 +1778,6 @@ impl FabricDaemon {
             if st.promoted {
                 return Err(FabricError::Denied("shadow already promoted".into()));
             }
-            st.last_primary_contact_ms = now_ms;
             st.primary_node = req.primary_node.clone();
             st.fencing_token = req.fencing_token;
             st.witness_nodes = req.witness_nodes.clone();
@@ -1847,7 +1844,6 @@ impl FabricDaemon {
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
             st.committed_epoch = req.epoch;
             st.last_ack_boot_ms = BootTime::now().as_millis();
-            st.last_primary_contact_ms = st.last_ack_boot_ms;
         }
         Ok(crate::daemon_m20::ShadowEpochAckResp {
             epoch: req.epoch,
@@ -1907,7 +1903,7 @@ impl FabricDaemon {
             bmc_pdu_fence,
             lan_witness_domains: lan_domains,
             max_witness_rtt_us: links.max_rtt_us,
-            t_max_shadow_ms: CORE_VMM_SHADOW_T_MAX_MS.min(MAX_SHADOW_LEASE_MS),
+            t_max_shadow_ms: TIMING.t_max_shadow_ms,
             lan_storage_domains: links.storage_domains,
             writable_layer2,
             node_bound_lease,
@@ -1938,7 +1934,16 @@ impl FabricDaemon {
         let stop_notify = Arc::new(StopSignal::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let epoch_in_flight = Arc::new(AsyncMutex::new(()));
+        let voters = ShadowVoters {
+            vm_name: canonical_name.clone(),
+            mig_id: mig_id.clone(),
+            shadow: shadow_peer.meta.node_name.clone(),
+            witnesses: links.witnesses.clone(),
+        };
+        let vm = Arc::new(WorkerPower(api_sock.clone()));
+        let (lease, voting_peers) = self.new_shadow_lease(&voters, &shadow_peer, writable_layer2, vm).await?;
         let session = ShadowSessionState {
+            lease: Some(Arc::clone(&lease)),
             fencing_token: 1,
             rtt_us: links.shadow.rtt_us,
             t_max_shadow_ms: policy.t_max_shadow_ms,
@@ -1959,7 +1964,6 @@ impl FabricDaemon {
                 &shadow_peer.meta.node_name,
             )
         };
-        let voters = session.voters();
         self.begin_active_session(&src_vm_id_hex, session).await?;
         drop(devices);
 
@@ -1982,7 +1986,7 @@ impl FabricDaemon {
             let begin_resp: CoreVmmMigBeginResp = minicbor::decode(&begin_env.payload)
                 .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
 
-            self.spawn_shadow_heartbeats(voters.clone(), shadow_peer.clone(), Arc::clone(&stop_notify));
+            self.hold_shadow_lease(&lease, &voting_peers, &src_vm_id_hex).await?;
 
             let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
             let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
@@ -1994,6 +1998,7 @@ impl FabricDaemon {
                     &mig_id,
                     &cancelled,
                     &epoch_in_flight,
+                    &lease,
                     1,
                     1,
                     true,
@@ -2050,6 +2055,7 @@ impl FabricDaemon {
                                 &mig_id,
                                 &loop_cancelled,
                                 &loop_in_flight,
+                                &lease,
                                 epoch,
                                 fence,
                                 false,
@@ -2078,8 +2084,7 @@ impl FabricDaemon {
                             if !still_ours {
                                 break;
                             }
-                            let err_msg = e.to_string();
-                            eprintln!("fabricd: core.vmm shadow epoch {epoch} failed for '{loop_name}': {err_msg}");
+                            eprintln!("fabricd: core.vmm shadow epoch {epoch} failed for '{loop_name}': {e}");
                             let _ = fs::remove_dir_all(
                                 loop_daemon
                                     .config
@@ -2088,23 +2093,6 @@ impl FabricDaemon {
                                     .join(&loop_vid)
                                     .join("shadow-snap"),
                             );
-                            if err_msg.contains("shadow already promoted") {
-                                eprintln!(
-                                    "fabricd: self-fencing superseded local VM '{loop_name}' ({loop_vid}) after shadow promotion"
-                                );
-                                let mut sessions = loop_daemon.shadow_sessions.lock().await;
-                                if sessions
-                                    .get(&loop_name)
-                                    .is_some_and(|st| st.mig_id == mig_id)
-                                {
-                                    sessions.remove(&loop_name);
-                                }
-                                drop(sessions);
-                                let _ = loop_daemon
-                                    .stop_local_vm_internal_mode(&loop_vid, false, false)
-                                    .await;
-                                break;
-                            }
                             let fence = loop_daemon.fence_for_degrading(&voters, &e.to_string()).await;
                             if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
                                 if st.mig_id == mig_id && st.epoch_buffer.try_degrade_to_default(fence).is_ok() {
@@ -2141,6 +2129,7 @@ impl FabricDaemon {
         mig_id: &str,
         cancelled: &AtomicBool,
         epoch_in_flight: &AsyncMutex<()>,
+        lease: &PrimaryLease,
         epoch: u64,
         fencing_token: u64,
         full_ram: bool,
@@ -2167,18 +2156,19 @@ impl FabricDaemon {
             .join("core-vmm")
             .join(vm_id_hex)
             .join("shadow-snap");
-        match call_worker(
-            api_sock,
-            &CoreVmmWorkerReq::SnapshotDelta {
-                out_dir: snap_dir.display().to_string(),
-                resume_after: true,
-                full_ram,
-            },
-        )? {
-            CoreVmmWorkerResp::SnapshotDone { .. } => {}
-            CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
-            other => return Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
-        }
+        let request = CoreVmmWorkerReq::SnapshotDelta {
+            out_dir: snap_dir.display().to_string(),
+            resume_after: false,
+            full_ram,
+        };
+        let taken = async {
+            match call_worker(api_sock, &request)? {
+                CoreVmmWorkerResp::SnapshotDone { .. } => Ok(()),
+                CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
+                other => Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
+            }
+        };
+        lease.with_vm_stopped(taken).await?;
 
         self.ensure_no_swap_since(vm_id_hex, no_swap)?;
 
@@ -2361,6 +2351,7 @@ impl FabricDaemon {
                 let _ = st.epoch_buffer.commit_epoch_ack(ack.epoch);
                 st.committed_epoch = ack.epoch;
                 st.fencing_token = fencing_token;
+                lease.commit(ack.epoch, fencing_token);
                 st.last_ack_boot_ms = BootTime::now().as_millis();
                 if matches!(
                     st.epoch_buffer

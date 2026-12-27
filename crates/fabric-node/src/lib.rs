@@ -17,6 +17,7 @@ pub mod daemon_swap;
 pub mod durable_disk;
 #[cfg(unix)]
 mod egress;
+mod enrolled;
 pub mod enrolment;
 pub mod failover;
 mod gpu_rpc;
@@ -29,6 +30,7 @@ mod ingress;
 pub mod l2_tcp_bridge;
 #[cfg(unix)]
 mod link_cost;
+mod liveness;
 pub mod local_cas;
 pub mod macos_pkg;
 mod membership;
@@ -45,11 +47,13 @@ pub mod plugin_supervisor;
 #[cfg(unix)]
 mod resumable;
 mod published;
+mod qos;
 pub mod records;
 pub mod roaming;
 pub mod routes;
 pub mod service_units;
 mod session_vault;
+mod shadow_lease;
 pub mod shadow_live;
 mod shadow_votes;
 pub mod sizing;

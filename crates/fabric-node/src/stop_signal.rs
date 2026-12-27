@@ -14,6 +14,11 @@ impl StopSignal {
         self.0.send_replace(true);
     }
 
+    /// Whether [`Self::stop`] was called.
+    pub fn is_stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+
     /// Return once [`Self::stop`] was called.
     pub async fn notified(&self) {
         let mut stopped = self.0.subscribe();

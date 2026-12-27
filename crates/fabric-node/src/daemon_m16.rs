@@ -35,6 +35,7 @@ use crate::failover::{
     ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, elect_standby_shadow,
     remote_lease_blocks_local_boot, should_take_over_expired_lease,
 };
+use crate::qos;
 #[cfg(unix)]
 use crate::resumable::{GuestReader, GuestWriter, new_stream_id};
 use crate::ssh_proxy::{VmTcpProxyReq, derive_vm_mac};
@@ -246,7 +247,7 @@ impl FabricDaemon {
                     let manifest: DiskRootManifest = minicbor::decode(payload).map_err(|e| {
                         FabricError::InvalidState(format!("decode DiskRootManifest: {e}"))
                     })?;
-                    let _ = self.disk_store.commit_root(&manifest)?;
+                    self.commit_root_of(sender_host_id, &manifest)?;
                     Ok((PeerFrameOp::Ack, Vec::new()))
                 })(),
             ),
@@ -442,10 +443,13 @@ impl FabricDaemon {
         manifest: &DiskRootManifest,
         peers: &[PeerEntry],
     ) -> FabricResult<()> {
-        self.disk_store.commit_root(manifest)?;
+        self.check_has_lease(&manifest.vm_name).await?;
+        self.commit_root_of(self.identity.host_id, manifest)?;
         let enc = minicbor::to_vec(manifest)
             .map_err(|e| FabricError::InvalidState(format!("encode DiskRootManifest: {e}")))?;
         for peer in peers {
+            // The calls before this one may have outlasted the lease.
+            self.check_has_lease(&manifest.vm_name).await?;
             let _ = self
                 .call_peer_entry(peer, PeerFrameOp::DurableDiskCommitRoot, enc.clone())
                 .await;
@@ -1296,6 +1300,9 @@ impl FabricDaemon {
             })?
             .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
         let _ = stream.set_nodelay(true);
+        if let Some(class) = qos::class_of(op) {
+            qos::mark(&stream, class).map_err(|e| FabricError::Transport(format!("mark the connection to {addr}: {e}")))?;
+        }
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let env = sign_peer_frame(&self.identity, req_id, op, payload);
         let raw = minicbor::to_vec(&env)

@@ -39,6 +39,7 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::durable_disk::DurableDiskStore;
+use crate::enrolled::EnrolledPeers;
 use crate::enrolment::SignedOwnership;
 use crate::failover::ClusterVmLease;
 use crate::gpu_rpc::GpuSessions;
@@ -46,6 +47,7 @@ use crate::gpu_session::{GpuCommand, GpuDevices};
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
 use crate::vm_slots::{SlotContent, SlotKind, VmSlots};
 use crate::hw_identity::{HardwareKeyBackend, HostIdentityAnchor, load_or_create_host_identity};
+use crate::liveness::{Liveness, LivenessCore};
 use crate::offload::OffloadTarget;
 use crate::peer_paths::PeerPaths;
 #[cfg(unix)]
@@ -57,6 +59,7 @@ use crate::roaming::{
 };
 use crate::routes::{Route, RouteKey, RouteSecret, RouteStore, VaultState};
 use crate::session_vault::SessionVault;
+use crate::shadow_votes::WitnessLedger;
 use crate::ssh_proxy::{SshSessionProxy, derive_vm_mac, format_mac};
 use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::host_scheduler::{GuestOffer, GuestRoom, HostScheduler};
@@ -1438,6 +1441,9 @@ pub(crate) enum PeerFrameOp {
     /// Ask for telemetry or audit records with a chain of capability tokens for the sender. Answered in kind.
     #[n(86)]
     ReadRecords = 86,
+    /// The renewals of the leases that the sender has with this voter. Only on a connection of `crate::liveness`. Answered in kind.
+    #[n(87)]
+    LeaseRenewal = 87,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2204,7 +2210,7 @@ pub struct FabricDaemon {
     pub(crate) inflight_offloads: InflightOffloads,
     pub(crate) elastic_pressure_ticks: Arc<AsyncMutex<BTreeMap<String, u32>>>,
     pub(crate) elastic_last_migrate: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
-    pub(crate) authorized_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
+    pub(crate) authorized_peers: Arc<EnrolledPeers>,
     pub(crate) machine_owners: Arc<AsyncMutex<MachineOwnershipRegistry>>,
     /// Decides what runs where, by what `machine_owners` allows.
     pub(crate) scheduler: HostScheduler,
@@ -2224,7 +2230,8 @@ pub struct FabricDaemon {
     pub(crate) shadow_sessions: Arc<AsyncMutex<BTreeMap<String, crate::daemon_m20::ShadowSessionState>>>,
     pub(crate) migrating_vms: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) auto_shadow_last_attempt: Arc<AsyncMutex<BTreeMap<String, std::time::Instant>>>,
-    pub(crate) witness_leases: Arc<std::sync::Mutex<crate::shadow_votes::WitnessLedger>>,
+    pub(crate) witness_leases: Arc<std::sync::Mutex<WitnessLedger>>,
+    pub(crate) liveness: Arc<Liveness>,
     /// The standbys that VMs of this host had until a device was plugged in, by the ids of the VMs.
     pub(crate) suspended_standbys: Arc<std::sync::Mutex<BTreeMap<[u8; 16], crate::node_bound::SuspendedStandby>>>,
     /// The connections that clients have to the microVMs of this host.
@@ -2428,6 +2435,20 @@ impl FabricDaemon {
 
         let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas))?);
         let swap_shards = Arc::new(crate::swap_tier::SwapShardHost::new(Arc::clone(&cas)));
+        let authorized_peers = Arc::new(EnrolledPeers::new(config.state_dir.clone(), authorized_set));
+        let peers = Arc::new(AsyncMutex::new(BTreeMap::new()));
+        let witness_leases = Arc::new(std::sync::Mutex::new(WitnessLedger::load(&config.state_dir, BootTime::now())?));
+        let shutdown_notify = Arc::new(StopSignal::default());
+        let core = LivenessCore::new(
+            identity.clone(),
+            Arc::clone(&authorized_peers),
+            Arc::clone(&witness_leases),
+            paths.clone(),
+            Arc::clone(&peers),
+            config.state_dir.clone(),
+        );
+        let (liveness, mut connections) = Liveness::start(core, tcp_listener, Arc::clone(&shutdown_notify))?;
+
         let mut daemon = Self {
             config: config.clone(),
             identity,
@@ -2454,14 +2475,14 @@ impl FabricDaemon {
             inflight_offloads: InflightOffloads::default(),
             elastic_pressure_ticks: Arc::new(AsyncMutex::new(BTreeMap::new())),
             elastic_last_migrate: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            authorized_peers: Arc::new(AsyncMutex::new(authorized_set)),
+            authorized_peers,
             scheduler: HostScheduler::new(&machine_owners),
             owners_changed: Arc::default(),
             machine_owners: Arc::new(AsyncMutex::new(machine_owners)),
             control,
             ledger: Arc::new(ledger),
             usage: Arc::new(usage),
-            peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            peers,
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             slots,
             core_vmm_driver,
@@ -2471,7 +2492,8 @@ impl FabricDaemon {
             shadow_sessions: Arc::new(AsyncMutex::new(BTreeMap::new())),
             migrating_vms: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             auto_shadow_last_attempt: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            witness_leases: Arc::default(),
+            witness_leases,
+            liveness: Arc::new(liveness),
             suspended_standbys: Arc::default(),
             ingress: IngressGate::default(),
             roaming,
@@ -2483,7 +2505,7 @@ impl FabricDaemon {
             gpu_sessions: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
-            shutdown_notify: Arc::new(StopSignal::default()),
+            shutdown_notify,
             telemetry,
             telemetry_export: Arc::default(),
             session_tenants,
@@ -2512,8 +2534,15 @@ impl FabricDaemon {
             loop {
                 tokio::select! {
                     () = tcp_daemon.shutdown_notify.notified() => break,
-                    res = tcp_listener.accept() => {
-                        let Ok((stream, _)) = res else { break; };
+                    accepted = connections.recv() => {
+                        let Some(stream) = accepted else { break; };
+                        let stream = match TcpStream::from_std(stream) {
+                            Ok(stream) => stream,
+                            Err(e) => {
+                                eprintln!("fabricd: take a connection over: {e}");
+                                continue;
+                            }
+                        };
                         let d = tcp_daemon.clone();
                         tokio::spawn(async move {
                             let _ = stream.set_nodelay(true);
@@ -2982,12 +3011,12 @@ impl FabricDaemon {
         if host_id == &self.identity.host_id {
             return false;
         }
-        self.authorized_peers.lock().await.contains(host_id)
+        self.authorized_peers.contains(host_id)
     }
 
     /// Return all enrolled peer keys sorted deterministically.
     pub async fn enrolled_peers(&self) -> Vec<HostId> {
-        self.authorized_peers.lock().await.iter().copied().collect()
+        self.authorized_peers.all().into_iter().collect()
     }
 
     /// Enroll a peer key and persist `<state_dir>/authorized_peers`. Fails with `Denied` for a host whose key is revoked.
@@ -2997,17 +3026,12 @@ impl FabricDaemon {
         if owners.revoked_hosts().any(|revoked| *revoked == host_id) {
             return Err(FabricError::Denied("the key of the host is revoked".into()));
         }
-        let mut auth = self.authorized_peers.lock().await;
-        auth.insert(host_id);
-        write_authorized_peers_file(&self.config.state_dir, &auth)
+        self.authorized_peers.change(|known| known.insert(host_id)).await
     }
 
     /// Revoke an enrolled peer key, persist `<state_dir>/authorized_peers`, and evict active state.
     pub async fn revoke_peer(&self, host_id: HostId) -> FabricResult<()> {
-        let mut auth = self.authorized_peers.lock().await;
-        auth.remove(&host_id);
-        write_authorized_peers_file(&self.config.state_dir, &auth)?;
-        drop(auth);
+        self.authorized_peers.change(|known| known.remove(&host_id)).await?;
         let removed_name = {
             let mut peers = self.peers.lock().await;
             let removed = peers.remove(&host_id);
@@ -3037,7 +3061,7 @@ impl FabricDaemon {
                 "peer frame from local identity refused".into(),
             ));
         }
-        if !self.authorized_peers.lock().await.contains(&env.sender_host_id) {
+        if !self.authorized_peers.contains(&env.sender_host_id) {
             return Err(FabricError::Denied(format!(
                 "peer {} is not an enrolled cluster member",
                 hex_encode(&env.sender_host_id.0[..8])
@@ -3057,7 +3081,7 @@ impl FabricDaemon {
                 "peer reply from local identity refused".into(),
             ));
         }
-        if !self.authorized_peers.lock().await.contains(&reply.sender_host_id) {
+        if !self.authorized_peers.contains(&reply.sender_host_id) {
             return Err(FabricError::Denied(format!(
                 "peer reply from unenrolled host {}",
                 hex_encode(&reply.sender_host_id.0[..8])
@@ -9984,6 +10008,26 @@ pub(crate) mod tests {
         b.enroll_peer(a.identity().host_id).await.unwrap();
         b.join_peer(&a.listen_addr().to_string()).await.unwrap();
         pair
+    }
+
+    /// A third daemon `c`, enrolled with both of `pair`, as a witness has to be.
+    #[cfg(unix)]
+    pub(crate) async fn enrolled_witness(dir: &Path, pair: &[FabricDaemon; 2]) -> FabricDaemon {
+        let config = DaemonConfig {
+            state_dir: dir.join("c"),
+            node_name: "c".into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: dir.join("c.sock"),
+            bootstrap_peers: Vec::new(),
+        };
+        let caps = LocalHostCapabilities::probe();
+        let c = FabricDaemon::start_on_host(config, None, Vec::new(), caps, Arc::new(WithHostKernel)).await.unwrap();
+        for known in pair {
+            known.enroll_peer(c.identity().host_id).await.unwrap();
+            c.enroll_peer(known.identity().host_id).await.unwrap();
+            c.join_peer(&known.listen_addr().to_string()).await.unwrap();
+        }
+        c
     }
 
     #[cfg(unix)]

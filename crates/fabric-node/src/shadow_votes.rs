@@ -1,28 +1,28 @@
 //! Who may write in a `shadow_live` session, as its voters decide it.
 //!
-//! The voters are the primary, the shadow and the witnesses that the primary named when the session began. The primary renews its lease with them. Promoting the shadow and ending the session each take a majority of them, so any two majorities share a voter, and that voter keeps to the first of the two decisions that it made. The primary never votes for its shadow.
+//! The voters are the primary, the shadow and the witnesses that the primary named when the session began. The primary renews its lease with them on the stream of [`crate::liveness`]. Promoting the shadow and ending the session each take a majority of them, so any two majorities share a voter, and that voter keeps to the first of the two decisions that it made, also after a restart. The primary never votes for its shadow.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
+use fabric_schema::shadow_timing::ShadowStorageFence;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 
-use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, hex_encode};
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, hex_encode, write_state_file};
+use crate::liveness::Renewal;
+use crate::shadow_lease::{PrimaryLease, Stamp, TIMING, VmPower};
 use crate::shadow_live::{FenceEvidence, ShadowLiveStatus};
-use crate::stop_signal::StopSignal;
 
-/// Silence of the primary after which a witness lets its shadow take over.
-const WITNESS_STALE_PRIMARY_MS: u64 = 450;
-
-/// Time between two renewals of the lease of a primary.
-const RENEWAL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// How long a voter has to answer.
+/// How long a voter has to answer a promotion or the end of a session, and a majority the first renewal.
 const VOTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The file in the state directory that has the decisions of this host as a voter.
+const DECISIONS_FILE: &str = "witness-leases";
 
 /// The least number of `voters` that no other such number of them can do without.
 pub(crate) const fn majority(voters: usize) -> usize {
@@ -32,28 +32,6 @@ pub(crate) const fn majority(voters: usize) -> usize {
 #[derive(Debug, Clone, Encode, Decode)]
 #[cbor(map)]
 pub(crate) enum WitnessVoteReq {
-    /// The primary of a session renews its lease.
-    #[n(0)]
-    Heartbeat {
-        #[n(0)]
-        vm_name: String,
-        #[n(1)]
-        owner_host_id: HostId,
-        #[n(2)]
-        owner_node: String,
-        #[n(3)]
-        epoch: u64,
-        #[n(4)]
-        fencing_token: u64,
-        #[n(5)]
-        t_max_shadow_ms: u64,
-        /// The session, by the id of the transfer that began it.
-        #[n(6)]
-        mig_id: String,
-        /// The only host that may be promoted when the primary falls silent.
-        #[n(7)]
-        shadow_host_id: HostId,
-    },
     #[n(1)]
     RequestPromote {
         #[n(0)]
@@ -62,8 +40,6 @@ pub(crate) enum WitnessVoteReq {
         candidate_host_id: HostId,
         #[n(2)]
         proposed_fence: u64,
-        #[n(3)]
-        t_max_shadow_ms: u64,
         #[n(4)]
         mig_id: String,
     },
@@ -93,46 +69,226 @@ pub(crate) struct WitnessVoteResp {
 }
 
 /// What a voter last decided about a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
 enum Decision {
-    /// The primary has the lease, and `shadow` may be promoted once it falls silent.
-    Held { shadow: HostId },
+    /// The primary has the lease, and the shadow may be promoted once it falls silent.
+    #[n(0)]
+    Held,
     /// The primary ended the session.
+    #[n(1)]
     Ended,
     /// The shadow was promoted, and is the owner now.
+    #[n(2)]
     Promoted,
+    /// This voter is the shadow, and has started the VM.
+    #[n(3)]
+    Runs,
 }
 
-#[derive(Debug, Clone)]
-struct WitnessLease {
-    owner: HostId,
+/// A session that another one has followed at this voter.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct Previous {
+    #[n(0)]
     mig_id: String,
+    /// Whether this voter was its shadow and started the VM.
+    #[n(1)]
+    ran_here: bool,
+}
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[cbor(map)]
+struct WitnessLease {
+    #[n(0)]
+    owner: HostId,
+    #[n(1)]
+    mig_id: String,
+    /// The only host that may be promoted.
+    #[n(2)]
+    shadow: HostId,
+    #[n(3)]
     fencing_token: u64,
-    granted_at: BootTime,
+    /// Whether the shadow has an epoch to start from.
+    #[n(4)]
+    is_armed: bool,
+    #[n(5)]
+    writable_layer2: bool,
+    #[n(6)]
     decision: Decision,
     /// The session before this one, which a renewal that arrives late must not bring back.
-    previous: Option<String>,
+    #[n(7)]
+    previous: Option<Previous>,
+    /// When this voter last granted the lease. It is the time of the start in a lease that a restarted voter read, because the primary may have renewed it until just before.
+    #[cbor(skip)]
+    contact: Arc<Stamp>,
+    /// When the primary sent the last renewal that this voter granted, on the clock of the primary.
+    #[cbor(skip)]
+    last_sent_boot_ms: u64,
+}
+
+impl WitnessLease {
+    /// Whether the owner has been silent for so long that another host may have the VM.
+    fn is_stale(&self, now: BootTime) -> bool {
+        TIMING.witness_lease_is_stale(self.contact.get(), now)
+    }
+
+    fn runs_here(&self) -> bool {
+        self.decision == Decision::Runs
+    }
 }
 
 /// The decisions of this host as a voter, by the name of the VM.
 #[derive(Debug, Default)]
 pub(crate) struct WitnessLedger {
     leases: BTreeMap<String, WitnessLease>,
+    /// Disk roots that are being stored at this moment, by the name of the VM.
+    root_commits: BTreeMap<String, usize>,
+    /// Counts the changes that a restarted voter has to know.
+    revision: u64,
+    saved_revision: u64,
 }
 
 impl WitnessLedger {
+    /// The decisions that this host recorded in `state_dir` before it started at `now`.
+    ///
+    /// # Errors
+    ///
+    /// `Transport` or `InvalidState` when there is a file that cannot be read. Without its decisions a voter could contradict them.
+    pub(crate) fn load(state_dir: &Path, now: BootTime) -> FabricResult<Self> {
+        let bytes = match std::fs::read(state_dir.join(DECISIONS_FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(FabricError::Transport(format!("read {DECISIONS_FILE}: {e}"))),
+        };
+        let leases: BTreeMap<String, WitnessLease> = minicbor::decode(&bytes)
+            .map_err(|e| FabricError::InvalidState(format!("decode {DECISIONS_FILE}: {e}")))?;
+        leases.values().for_each(|lease| lease.contact.advance(now));
+        Ok(Self { leases, ..Self::default() })
+    }
+
+    /// Record in `state_dir` what [`Self::snapshot`] returned.
+    pub(crate) fn write(state_dir: &Path, snapshot: &[u8]) -> FabricResult<()> {
+        write_state_file(state_dir, DECISIONS_FILE, snapshot)
+    }
+
+    pub(crate) fn has_unsaved(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    /// The decisions to record, and the revision that they are of.
+    pub(crate) fn snapshot(&self) -> FabricResult<(u64, Vec<u8>)> {
+        let bytes = minicbor::to_vec(&self.leases)
+            .map_err(|e| FabricError::InvalidState(format!("encode {DECISIONS_FILE}: {e}")))?;
+        Ok((self.revision, bytes))
+    }
+
+    /// The decisions up to `revision` are recorded.
+    pub(crate) fn saved(&mut self, revision: u64) {
+        self.saved_revision = self.saved_revision.max(revision);
+    }
+
+    /// Renew the lease of `owner`, which signed `renewal`, and return the stamp of the last contact with it.
+    ///
+    /// # Errors
+    ///
+    /// Why the owner has no lease here any more.
+    pub(crate) fn renew(&mut self, owner: HostId, renewal: &Renewal, now: BootTime) -> Result<Arc<Stamp>, String> {
+        let Renewal { vm_name, mig_id, shadow_host_id, .. } = renewal;
+        if let Some(lease) = self.leases.get_mut(vm_name) {
+            if lease.previous.as_ref().is_some_and(|previous| previous.mig_id == *mig_id) {
+                return Err("another session has followed this one".into());
+            }
+            if lease.mig_id == *mig_id {
+                if lease.owner != owner {
+                    return Err("another host has the lease of this session".into());
+                }
+                if lease.decision != Decision::Held || lease.shadow != *shadow_host_id {
+                    return Err("this session is over, or has another shadow".into());
+                }
+                if renewal.sent_boot_ms <= lease.last_sent_boot_ms {
+                    return Err("older than the last renewal".into());
+                }
+                lease.last_sent_boot_ms = renewal.sent_boot_ms;
+                lease.fencing_token = lease.fencing_token.max(renewal.fencing_token);
+                lease.contact.advance(now);
+                let is_armed = renewal.committed_epoch > 0;
+                if (lease.is_armed, lease.writable_layer2) != (is_armed, renewal.writable_layer2) {
+                    (lease.is_armed, lease.writable_layer2) = (is_armed, renewal.writable_layer2);
+                    self.revision += 1;
+                }
+                return Ok(Arc::clone(&lease.contact));
+            }
+            if lease.owner != owner && lease.decision != Decision::Ended && !lease.is_stale(now) {
+                return Err("another host has the lease".into());
+            }
+        }
+        let previous = self
+            .leases
+            .remove(vm_name)
+            .map(|lease| Previous { ran_here: lease.runs_here(), mig_id: lease.mig_id });
+        let contact = Arc::new(Stamp::at(now));
+        let lease = WitnessLease {
+            owner,
+            mig_id: mig_id.clone(),
+            shadow: *shadow_host_id,
+            fencing_token: renewal.fencing_token,
+            is_armed: renewal.committed_epoch > 0,
+            writable_layer2: renewal.writable_layer2,
+            decision: Decision::Held,
+            previous,
+            contact: Arc::clone(&contact),
+            last_sent_boot_ms: renewal.sent_boot_ms,
+        };
+        self.leases.insert(vm_name.clone(), lease);
+        self.revision += 1;
+        Ok(contact)
+    }
+
+    /// Give `primary` the lease of session `mig_id`, whose shadow comes to this host, `shadow`. The shadow so knows its primary from the transfer, and refuses every other host from the start.
+    ///
+    /// # Errors
+    ///
+    /// Why `primary` gets no lease here.
+    pub(crate) fn announce(
+        &mut self,
+        primary: HostId,
+        (vm_name, mig_id): (&str, &str),
+        shadow: HostId,
+        now: BootTime,
+    ) -> Result<Arc<Stamp>, String> {
+        let first = Renewal {
+            vm_name: vm_name.to_owned(),
+            mig_id: mig_id.to_owned(),
+            shadow_host_id: shadow,
+            committed_epoch: 0,
+            fencing_token: 0,
+            sent_boot_ms: 0,
+            writable_layer2: false,
+        };
+        self.renew(primary, &first, now)
+    }
+
+    /// Whether this voter, `me`, was the shadow of the session of `renewal` and has started the VM, so that `sender` has to stop its own.
+    pub(crate) fn runs_instead(&self, me: HostId, sender: HostId, renewal: &Renewal) -> bool {
+        self.leases.get(&renewal.vm_name).is_some_and(|lease| {
+            let is_it = lease.mig_id == renewal.mig_id && lease.runs_here() && lease.owner == me;
+            let was_it = lease
+                .previous
+                .as_ref()
+                .is_some_and(|previous| previous.mig_id == renewal.mig_id && previous.ran_here);
+            sender != me && (is_it || was_it)
+        })
+    }
+
     /// Decide on `req`, which `sender` signed. A request in the name of another host is refused.
     pub(crate) fn vote(&mut self, sender: HostId, req: &WitnessVoteReq, now: BootTime) -> WitnessVoteResp {
         let (vm_name, on_behalf_of) = match req {
-            WitnessVoteReq::Heartbeat { vm_name, owner_host_id, .. }
-            | WitnessVoteReq::RequestDegrade { vm_name, owner_host_id, .. } => (vm_name, *owner_host_id),
+            WitnessVoteReq::RequestDegrade { vm_name, owner_host_id, .. } => (vm_name, *owner_host_id),
             WitnessVoteReq::RequestPromote { vm_name, candidate_host_id, .. } => (vm_name, *candidate_host_id),
         };
         let decided = if on_behalf_of == sender {
             match req {
-                WitnessVoteReq::Heartbeat { mig_id, fencing_token, shadow_host_id, .. } => {
-                    self.renew(vm_name, sender, mig_id, *fencing_token, *shadow_host_id, now)
-                }
                 WitnessVoteReq::RequestPromote { mig_id, proposed_fence, .. } => {
                     self.promote(vm_name, sender, mig_id, *proposed_fence, now)
                 }
@@ -148,48 +304,34 @@ impl WitnessLedger {
         }
     }
 
-    fn renew(
-        &mut self,
-        vm_name: &str,
-        owner: HostId,
-        mig_id: &str,
-        fencing_token: u64,
-        shadow: HostId,
-        now: BootTime,
-    ) -> Result<&'static str, String> {
-        if let Some(lease) = self.leases.get(vm_name) {
-            if lease.previous.as_deref() == Some(mig_id) {
-                return Err("another session has followed this one".into());
-            }
-            let same_session = lease.mig_id == mig_id;
-            if same_session && lease.decision != (Decision::Held { shadow }) {
-                return Err("this session is over, or has another shadow".into());
-            }
-            if same_session && lease.owner != owner {
-                return Err("another host is the primary of this session".into());
-            }
-            if same_session && fencing_token < lease.fencing_token {
-                return Err("older than the last renewal".into());
-            }
-            let in_use = lease.decision != Decision::Ended && !is_stale(lease, now);
-            if lease.owner != owner && in_use {
-                return Err("another host has the lease".into());
-            }
+    /// Fail unless `candidate` may take the VM over at `now` as far as this voter knows.
+    fn check_promotion(&self, vm_name: &str, candidate: HostId, mig_id: &str, now: BootTime) -> Result<(), String> {
+        let lease = self
+            .leases
+            .get(vm_name)
+            .filter(|lease| lease.mig_id == mig_id)
+            .ok_or("no lease of this session is known here")?;
+        if lease.shadow != candidate {
+            return Err("another host is the shadow of this session".into());
         }
-        let previous = match self.leases.remove(vm_name) {
-            Some(lease) if lease.mig_id == mig_id => lease.previous,
-            other => other.map(|lease| lease.mig_id),
+        match lease.decision {
+            Decision::Promoted | Decision::Runs => return Ok(()),
+            Decision::Ended => return Err("the primary ended this session".into()),
+            Decision::Held => {}
+        }
+        if !lease.is_armed {
+            return Err("the shadow has no epoch that its primary knows of".into());
+        }
+        let storage = if lease.writable_layer2 {
+            ShadowStorageFence::WritableLease { barrier_cleared: !self.root_commits.contains_key(vm_name) }
+        } else {
+            ShadowStorageFence::NoWritableLease
         };
-        let lease = WitnessLease {
-            owner,
-            mig_id: mig_id.to_owned(),
-            fencing_token,
-            granted_at: now,
-            decision: Decision::Held { shadow },
-            previous,
-        };
-        self.leases.insert(vm_name.to_owned(), lease);
-        Ok("renewed")
+        if TIMING.may_promote_shadow(lease.contact.get(), now, storage) {
+            return Ok(());
+        }
+        let silence_ms = now.saturating_sub_ms(lease.contact.get());
+        Err(format!("the primary renewed its lease {silence_ms} ms ago, or a root of its disk is being stored"))
     }
 
     fn promote(
@@ -200,26 +342,24 @@ impl WitnessLedger {
         proposed_fence: u64,
         now: BootTime,
     ) -> Result<&'static str, String> {
-        let lease = self
-            .leases
-            .get_mut(vm_name)
-            .filter(|lease| lease.mig_id == mig_id)
-            .ok_or("no lease of this session is known here")?;
-        match lease.decision {
-            Decision::Promoted if lease.owner == candidate => return Ok("promoted before"),
-            Decision::Held { shadow } if shadow == candidate => {}
-            Decision::Held { .. } | Decision::Promoted => return Err("another host is the shadow of this session".into()),
-            Decision::Ended => return Err("the primary ended this session".into()),
+        self.check_promotion(vm_name, candidate, mig_id, now)?;
+        if let Some(lease) = self.leases.get_mut(vm_name).filter(|lease| lease.decision == Decision::Held) {
+            lease.owner = candidate;
+            lease.fencing_token = proposed_fence.max(lease.fencing_token.saturating_add(1));
+            lease.contact.advance(now);
+            lease.decision = Decision::Promoted;
+            self.revision += 1;
         }
-        if !is_stale(lease, now) {
-            let silence_ms = now.saturating_sub_ms(lease.granted_at);
-            return Err(format!("the primary renewed its lease {silence_ms} ms ago"));
-        }
-        lease.owner = candidate;
-        lease.fencing_token = proposed_fence.max(lease.fencing_token.saturating_add(1));
-        lease.granted_at = now;
-        lease.decision = Decision::Promoted;
         Ok("promoted")
+    }
+
+    /// This host has started the VM of session `mig_id` in place of its primary.
+    pub(crate) fn runs_now(&mut self, vm_name: &str, mig_id: &str) {
+        let promoted = |lease: &&mut WitnessLease| lease.mig_id == mig_id && lease.decision == Decision::Promoted;
+        if let Some(lease) = self.leases.get_mut(vm_name).filter(promoted) {
+            lease.decision = Decision::Runs;
+            self.revision += 1;
+        }
     }
 
     fn end(&mut self, vm_name: &str, owner: HostId, mig_id: &str, now: BootTime) -> Result<&'static str, String> {
@@ -228,25 +368,53 @@ impl WitnessLedger {
             let lease = WitnessLease {
                 owner,
                 mig_id: mig_id.to_owned(),
+                shadow: owner,
                 fencing_token: 0,
-                granted_at: now,
+                is_armed: false,
+                writable_layer2: false,
                 decision: Decision::Ended,
                 previous: None,
+                contact: Arc::new(Stamp::at(now)),
+                last_sent_boot_ms: 0,
             };
             self.leases.insert(vm_name.to_owned(), lease);
+            self.revision += 1;
             return Ok("ended");
         };
         if lease.owner != owner || lease.mig_id != mig_id {
             return Err("the lease is of another host or session".into());
         }
-        lease.decision = Decision::Ended;
+        if lease.decision != Decision::Ended {
+            lease.decision = Decision::Ended;
+            self.revision += 1;
+        }
         Ok("ended")
     }
-}
 
-/// Whether the owner of `lease` has been silent for so long that another host may have it.
-fn is_stale(lease: &WitnessLease, now: BootTime) -> bool {
-    now.saturating_sub_ms(lease.granted_at) >= WITNESS_STALE_PRIMARY_MS
+    /// Hold promotions of the shadow of `vm_name` while `sender` stores a root of its disk, until [`Self::end_root_commit`].
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when another host has taken the VM over. What this host stores is from then on only of that one.
+    pub(crate) fn begin_root_commit(&mut self, vm_name: &str, sender: HostId) -> FabricResult<()> {
+        let taken_over = self.leases.get(vm_name).is_some_and(|lease| {
+            matches!(lease.decision, Decision::Promoted | Decision::Runs) && lease.owner != sender
+        });
+        if taken_over {
+            return Err(FabricError::Denied(format!("another host has taken '{vm_name}' over")));
+        }
+        *self.root_commits.entry(vm_name.to_owned()).or_default() += 1;
+        Ok(())
+    }
+
+    pub(crate) fn end_root_commit(&mut self, vm_name: &str) {
+        if let Some(count) = self.root_commits.get_mut(vm_name) {
+            *count -= 1;
+            if *count == 0 {
+                self.root_commits.remove(vm_name);
+            }
+        }
+    }
 }
 
 /// A session as its primary sees it, with the names of the other voters.
@@ -271,36 +439,36 @@ impl FabricDaemon {
         self.witness_leases.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Vote on a request that `sender` signed.
-    pub(crate) async fn handle_witness_lease_vote(&self, sender: HostId, req: WitnessVoteReq) -> WitnessVoteResp {
-        let now = BootTime::now();
-        if let WitnessVoteReq::Heartbeat { vm_name, mig_id, .. } | WitnessVoteReq::RequestDegrade { vm_name, mig_id, .. } = &req {
-            let sessions = self.shadow_sessions.lock().await;
-            // The shadow knows its primary from the transfer, before any lease.
-            if let Some(Err(refused)) =
-                sessions.get(vm_name).filter(|st| st.mig_id == *mig_id).map(|st| st.check_primary(sender))
-            {
-                return WitnessVoteResp { granted: false, fencing_token: 0, reason: refused.to_string() };
-            }
+    /// Vote on a request that `sender` signed. The answer goes out only once the decision is on the disk.
+    ///
+    /// # Errors
+    ///
+    /// Those of recording the decision.
+    pub(crate) async fn handle_witness_lease_vote(&self, sender: HostId, req: WitnessVoteReq) -> FabricResult<WitnessVoteResp> {
+        let vote = self.witness_ledger().vote(sender, &req, BootTime::now());
+        self.liveness.save_decisions().await?;
+        if let (true, WitnessVoteReq::RequestDegrade { vm_name, mig_id, .. }) = (vote.granted, req) {
+            self.drop_shadow(&vm_name, |st| st.primary_host == sender && st.mig_id == mig_id).await;
         }
-        let vote = self.witness_ledger().vote(sender, &req, now);
-        if !vote.granted {
-            return vote;
+        Ok(vote)
+    }
+
+    /// Store `manifest` for `sender`, unless another host has taken its VM over.
+    pub(crate) fn commit_root_of(&self, sender: HostId, manifest: &crate::durable_disk::DiskRootManifest) -> FabricResult<()> {
+        self.witness_ledger().begin_root_commit(&manifest.vm_name, sender)?;
+        let stored = self.disk_store.commit_root(manifest);
+        self.witness_ledger().end_root_commit(&manifest.vm_name);
+        stored.map(drop)
+    }
+
+    /// Fail while the lease of this host for `vm_name` has run out, because the shadow may write by then.
+    pub(crate) async fn check_has_lease(&self, vm_name: &str) -> FabricResult<()> {
+        let sessions = self.shadow_sessions.lock().await;
+        let lease = sessions.get(vm_name).and_then(|st| st.lease.as_ref());
+        if lease.is_some_and(|lease| lease.is_fenced(BootTime::now())) {
+            return Err(FabricError::Denied(format!("this host has lost its lease of '{vm_name}'")));
         }
-        match req {
-            WitnessVoteReq::Heartbeat { vm_name, mig_id, .. } => {
-                if let Some(st) = self.shadow_sessions.lock().await.get_mut(&vm_name) {
-                    if st.role == "shadow" && st.mig_id == mig_id {
-                        st.last_primary_contact_ms = now.as_millis();
-                    }
-                }
-            }
-            WitnessVoteReq::RequestDegrade { vm_name, mig_id, .. } => {
-                self.drop_shadow(&vm_name, |st| st.primary_host == sender && st.mig_id == mig_id).await;
-            }
-            WitnessVoteReq::RequestPromote { .. } => {}
-        }
-        vote
+        Ok(())
     }
 
     /// Give up the shadow of `vm_name` on this host, and what is staged for it, if `is_it` holds for its session.
@@ -393,6 +561,11 @@ impl FabricDaemon {
         let others: Vec<String> = voters.others().collect();
         let count = others.len() + 1;
         self.ask_voters(others, count, &req).await?;
+        if let Some(st) = self.shadow_sessions.lock().await.get(&voters.vm_name).filter(|st| st.mig_id == voters.mig_id) {
+            if let Some(lease) = &st.lease {
+                lease.release();
+            }
+        }
         Ok(FenceEvidence::WitnessMajority)
     }
 
@@ -407,56 +580,57 @@ impl FabricDaemon {
         }
     }
 
-    /// Renew the lease of a session with its shadow and its witnesses until the session ends.
-    pub(crate) fn spawn_shadow_heartbeats(&self, voters: ShadowVoters, shadow: PeerEntry, stop: Arc<StopSignal>) {
-        let daemon = self.clone();
+    /// A lease for the session of `voters`, whose shadow is on `shadow`, which nothing renews yet. The peers are the voters besides this host.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when one of them does not take renewals, and those of finding them.
+    pub(crate) async fn new_shadow_lease(
+        &self,
+        voters: &ShadowVoters,
+        shadow: &PeerEntry,
+        writable_layer2: bool,
+        vm: Arc<dyn VmPower>,
+    ) -> FabricResult<(Arc<PrimaryLease>, Vec<PeerEntry>)> {
+        let mut peers = vec![shadow.clone()];
+        for name in &voters.witnesses {
+            peers.push(self.resolve_target_peer(name).await?);
+        }
+        for peer in &peers {
+            peer.check_understands(PeerFrameOp::LeaseRenewal)?;
+        }
+        let lease = PrimaryLease::new(
+            (&voters.vm_name, &voters.mig_id),
+            shadow.meta.host_id,
+            peers.iter().map(|peer| peer.meta.host_id),
+            writable_layer2,
+            vm,
+        );
+        Ok((Arc::new(lease), peers))
+    }
+
+    /// Renew `lease` with `peers` from now on, and return once a majority has granted it. The VM `vm_id_hex` stops here when its shadow takes over.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when no majority grants the lease.
+    pub(crate) async fn hold_shadow_lease(&self, lease: &Arc<PrimaryLease>, peers: &[PeerEntry], vm_id_hex: &str) -> FabricResult<()> {
+        self.liveness.keep(lease, peers);
+        let (daemon, held, vm_id_hex) = (self.clone(), Arc::clone(lease), vm_id_hex.to_owned());
         tokio::spawn(async move {
-            loop {
-                let (epoch, fencing_token, t_max_shadow_ms) = {
-                    let sessions = daemon.shadow_sessions.lock().await;
-                    match sessions.get(&voters.vm_name) {
-                        Some(st) if st.is_renewed(&voters.mig_id) => {
-                            (st.committed_epoch, st.fencing_token, st.t_max_shadow_ms)
-                        }
-                        _ => return,
-                    }
-                };
-                let renewal = WitnessVoteReq::Heartbeat {
-                    vm_name: voters.vm_name.clone(),
-                    owner_host_id: daemon.identity.host_id,
-                    owner_node: daemon.identity.node_name.clone(),
-                    epoch,
-                    fencing_token,
-                    t_max_shadow_ms,
-                    mig_id: voters.mig_id.clone(),
-                    shadow_host_id: shadow.meta.host_id,
-                };
-                daemon.send_renewal(&voters, &renewal);
-                tokio::select! {
-                    () = stop.notified() => return,
-                    () = daemon.shutdown_notify.notified() => return,
-                    () = tokio::time::sleep(RENEWAL_INTERVAL) => {}
+            let superseded = tokio::select! {
+                superseded = held.finished() => superseded,
+                () = daemon.shutdown_notify.notified() => return,
+            };
+            if superseded {
+                eprintln!("fabricd: the shadow of '{}' has taken over, so the VM ends here", held.vm_name);
+                daemon.drop_active_shadow_session(&held.vm_name, &held.mig_id).await;
+                if let Err(e) = daemon.stop_local_vm_internal_mode(&vm_id_hex, false, false).await {
+                    eprintln!("fabricd: stop '{}': {e}", held.vm_name);
                 }
             }
         });
-    }
-
-    fn send_renewal(&self, voters: &ShadowVoters, renewal: &WitnessVoteReq) {
-        let payload = match minicbor::to_vec(renewal) {
-            Ok(payload) => payload,
-            Err(e) => return eprintln!("fabricd: encode the renewal of the lease of '{}': {e}", voters.vm_name),
-        };
-        for name in voters.others() {
-            let (daemon, payload, vm_name) = (self.clone(), payload.clone(), voters.vm_name.clone());
-            tokio::spawn(async move {
-                let answer = async { daemon.ask_voter(&daemon.resolve_target_peer(&name).await?, payload).await };
-                match answer.await {
-                    Ok(vote) if vote.granted => {}
-                    Ok(vote) => eprintln!("fabricd: {name} does not renew the lease of '{vm_name}': {}", vote.reason),
-                    Err(e) => eprintln!("fabricd: renewing the lease of '{vm_name}' with {name} failed: {e}"),
-                }
-            });
-        }
+        lease.first_majority(VOTE_TIMEOUT).await
     }
 
     /// Promote the shadow of `vm_name` on this host, provided that a majority of the voters agrees that its primary has lost the lease. `silent_since_ms` is when the primary was last heard of.
@@ -469,7 +643,7 @@ impl FabricDaemon {
         vm_name: &str,
         silent_since_ms: Option<u64>,
     ) -> FabricResult<ShadowLiveStatus> {
-        let (witnesses, req) = {
+        let (witnesses, mig_id, req) = {
             let sessions = self.shadow_sessions.lock().await;
             let st = sessions
                 .get(vm_name)
@@ -484,19 +658,26 @@ impl FabricDaemon {
                 vm_name: vm_name.to_owned(),
                 candidate_host_id: self.identity.host_id,
                 proposed_fence: st.fencing_token.saturating_add(1),
-                t_max_shadow_ms: st.t_max_shadow_ms,
                 mig_id: st.mig_id.clone(),
             };
-            (st.witness_nodes.clone(), req)
+            (st.witness_nodes.clone(), st.mig_id.clone(), req)
         };
-        let own = self.witness_ledger().vote(self.identity.host_id, &req, BootTime::now());
-        if !own.granted {
-            return Err(FabricError::Denied(format!("this host does not promote '{vm_name}': {}", own.reason)));
-        }
+        let me = self.identity.host_id;
+        let refused = |why| FabricError::Denied(format!("this host does not promote '{vm_name}': {why}"));
+        self.witness_ledger().check_promotion(vm_name, me, &mig_id, BootTime::now()).map_err(refused)?;
         // The primary is a voter that is not worth asking, because it never gives its lease away.
         let count = witnesses.len() + 2;
         self.ask_voters(witnesses, count, &req).await?;
-        self.promote_shadow_vm_live(vm_name, silent_since_ms).await
+        // This host votes last, so its own decision means that a majority has decided. Until then it goes on granting the lease, and a primary that is back keeps it.
+        let own = self.witness_ledger().vote(me, &req, BootTime::now());
+        self.liveness.save_decisions().await?;
+        if !own.granted {
+            return Err(refused(own.reason));
+        }
+        let started = self.promote_shadow_vm_live(vm_name, silent_since_ms).await?;
+        self.witness_ledger().runs_now(vm_name, &mig_id);
+        self.liveness.save_decisions().await?;
+        Ok(started)
     }
 }
 
@@ -508,16 +689,16 @@ pub(crate) mod tests {
     const SHADOW: HostId = HostId([2; 32]);
     const OTHER: HostId = HostId([3; 32]);
 
-    pub(crate) fn heartbeat(owner: HostId, shadow: HostId, mig_id: &str) -> WitnessVoteReq {
-        WitnessVoteReq::Heartbeat {
+    /// What the primary of session `mig_id` of `app` sends at `sent_boot_ms` on its clock, once its shadow has an epoch.
+    pub(crate) fn renewal(shadow: HostId, mig_id: &str, sent_boot_ms: u64) -> Renewal {
+        Renewal {
             vm_name: "app".into(),
-            owner_host_id: owner,
-            owner_node: "a".into(),
-            epoch: 1,
-            fencing_token: 1,
-            t_max_shadow_ms: 800,
             mig_id: mig_id.into(),
             shadow_host_id: shadow,
+            committed_epoch: 1,
+            fencing_token: 1,
+            sent_boot_ms,
+            writable_layer2: false,
         }
     }
 
@@ -526,7 +707,6 @@ pub(crate) mod tests {
             vm_name: "app".into(),
             candidate_host_id: candidate,
             proposed_fence: 2,
-            t_max_shadow_ms: 800,
             mig_id: mig_id.into(),
         }
     }
@@ -544,11 +724,27 @@ pub(crate) mod tests {
         BootTime::from_millis(1_000_000 + ms)
     }
 
+    /// The silence after which a shadow takes over.
+    fn silent() -> BootTime {
+        at(TIMING.t_shadow_promote_ms)
+    }
+
     /// A voter that granted the lease of session `m` to [`PRIMARY`] at 0 ms.
-    fn renewed() -> WitnessLedger {
+    fn renewed_as(renewal: &Renewal) -> WitnessLedger {
         let mut ledger = WitnessLedger::default();
-        assert!(ledger.vote(PRIMARY, &heartbeat(PRIMARY, SHADOW, "m"), at(0)).granted);
+        ledger.renew(PRIMARY, renewal, at(0)).unwrap();
         ledger
+    }
+
+    fn renewed() -> WitnessLedger {
+        renewed_as(&renewal(SHADOW, "m", 1))
+    }
+
+    /// The same voter after a restart at `now`.
+    fn restarted(ledger: &WitnessLedger, now: BootTime) -> WitnessLedger {
+        let dir = tempfile::tempdir().unwrap();
+        WitnessLedger::write(dir.path(), &ledger.snapshot().unwrap().1).unwrap();
+        WitnessLedger::load(dir.path(), now).unwrap()
     }
 
     #[test]
@@ -558,7 +754,7 @@ pub(crate) mod tests {
 
     #[test]
     fn requests_and_answers_survive_the_wire() {
-        for req in [heartbeat(PRIMARY, SHADOW, "m"), promotion(SHADOW, "m"), end(PRIMARY, "m")] {
+        for req in [promotion(SHADOW, "m"), end(PRIMARY, "m")] {
             let sent = minicbor::to_vec(&req).unwrap();
             let received: WitnessVoteReq = minicbor::decode(&sent).unwrap();
             assert_eq!(format!("{received:?}"), format!("{req:?}"));
@@ -572,32 +768,81 @@ pub(crate) mod tests {
     fn nobody_votes_in_the_name_of_another_host() {
         let nobody = HostId([0; 32]);
         for named in [PRIMARY, nobody] {
-            for req in [heartbeat(named, OTHER, "m"), end(named, "m")] {
-                let mut ledger = renewed();
-                let vote = ledger.vote(OTHER, &req, at(WITNESS_STALE_PRIMARY_MS));
-                assert!(!vote.granted, "{req:?}");
-                // The shadow can still take over, so the session has not ended, and the silence of the primary was not cut short.
-                assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), at(WITNESS_STALE_PRIMARY_MS)).granted);
-            }
+            let mut ledger = renewed();
+            assert!(!ledger.vote(OTHER, &end(named, "m"), silent()).granted);
+            // The shadow can still take over, so the session has not ended.
+            assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
         }
+        let mut ledger = renewed();
+        ledger.renew(OTHER, &renewal(SHADOW, "m", 2), silent()).unwrap_err();
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted, "the silence of the primary was not cut short");
         for candidate in [SHADOW, nobody] {
-            let vote = renewed().vote(OTHER, &promotion(candidate, "m"), at(WITNESS_STALE_PRIMARY_MS));
-            assert!(!vote.granted);
+            assert!(!renewed().vote(OTHER, &promotion(candidate, "m"), silent()).granted);
         }
     }
 
     #[test]
     fn only_the_shadow_that_the_primary_named_takes_over_and_only_once_it_is_silent() {
-        let silent = at(WITNESS_STALE_PRIMARY_MS);
-        assert!(!renewed().vote(OTHER, &promotion(OTHER, "m"), silent).granted);
-        assert!(!renewed().vote(SHADOW, &promotion(SHADOW, "older"), silent).granted);
-        assert!(!renewed().vote(SHADOW, &promotion(SHADOW, "m"), at(WITNESS_STALE_PRIMARY_MS - 1)).granted);
+        assert!(!renewed().vote(OTHER, &promotion(OTHER, "m"), silent()).granted);
+        assert!(!renewed().vote(SHADOW, &promotion(SHADOW, "older"), silent()).granted);
+        let stale = at(TIMING.t_witness_stale_ms);
+        assert!(stale < silent());
+        for early in [stale, at(TIMING.t_shadow_promote_ms - 1)] {
+            assert!(!renewed().vote(SHADOW, &promotion(SHADOW, "m"), early).granted);
+        }
         let mut ledger = renewed();
-        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent).granted);
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
         // The shadow repeats a request whose answer was lost.
-        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent).granted);
-        assert!(!ledger.vote(PRIMARY, &heartbeat(PRIMARY, SHADOW, "m"), at(10_000)).granted);
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+        ledger.renew(PRIMARY, &renewal(SHADOW, "m", 2), at(10_000)).unwrap_err();
         assert!(!ledger.vote(PRIMARY, &end(PRIMARY, "m"), at(10_000)).granted);
+    }
+
+    #[test]
+    fn the_silence_counts_from_when_the_grant_was_sent() {
+        let mut ledger = WitnessLedger::default();
+        ledger.renew(PRIMARY, &renewal(SHADOW, "m", 1), at(0)).unwrap().advance(at(5));
+        assert!(!ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), at(5 + TIMING.t_shadow_promote_ms)).granted);
+    }
+
+    #[test]
+    fn a_shadow_without_an_epoch_that_its_primary_knows_of_is_not_promoted() {
+        let mut ledger = WitnessLedger::default();
+        ledger.announce(PRIMARY, ("app", "m"), SHADOW, at(0)).unwrap();
+        ledger.announce(OTHER, ("app", "x"), OTHER, at(1)).unwrap_err();
+        assert!(!ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+        ledger.renew(PRIMARY, &renewal(SHADOW, "m", 1), at(1)).unwrap();
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), at(1 + TIMING.t_shadow_promote_ms)).granted);
+    }
+
+    #[test]
+    fn a_renewal_that_arrives_late_or_twice_does_not_extend_the_lease() {
+        let mut ledger = WitnessLedger::default();
+        ledger.renew(PRIMARY, &renewal(SHADOW, "m", 7), at(0)).unwrap();
+        for sent in [6, 7] {
+            ledger.renew(PRIMARY, &renewal(SHADOW, "m", sent), silent()).unwrap_err();
+        }
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+    }
+
+    #[test]
+    fn a_writer_is_followed_only_once_none_of_its_disk_roots_is_being_stored() {
+        let mut ledger = renewed_as(&Renewal { writable_layer2: true, ..renewal(SHADOW, "m", 1) });
+        ledger.begin_root_commit("app", PRIMARY).unwrap();
+        ledger.begin_root_commit("app", PRIMARY).unwrap();
+        for _ in 0..2 {
+            assert!(!ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+            ledger.end_root_commit("app");
+        }
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+        ledger.begin_root_commit("app", PRIMARY).unwrap_err();
+        ledger.begin_root_commit("app", SHADOW).unwrap();
+        ledger.begin_root_commit("another", PRIMARY).unwrap();
+
+        let mut reader = renewed();
+        reader.begin_root_commit("app", PRIMARY).unwrap();
+        assert!(reader.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
     }
 
     #[test]
@@ -607,26 +852,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_restarted_voter_waits_as_if_the_primary_had_just_renewed_its_lease() {
+        let start = at(10_000);
+        let mut ledger = restarted(&renewed(), start);
+        let early = start.saturating_add_ms(TIMING.t_shadow_promote_ms - 1);
+        assert!(!ledger.vote(SHADOW, &promotion(SHADOW, "m"), early).granted);
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), start.saturating_add_ms(TIMING.t_shadow_promote_ms)).granted);
+    }
+
+    #[test]
+    fn a_restarted_voter_keeps_to_its_decisions() {
+        let mut ledger = renewed();
+        assert!(ledger.has_unsaved());
+        let (revision, _) = ledger.snapshot().unwrap();
+        ledger.saved(revision);
+        ledger.renew(PRIMARY, &renewal(SHADOW, "m", 2), at(1)).unwrap();
+        assert!(!ledger.has_unsaved(), "a renewal that decides nothing is not worth a write");
+
+        let mut promoted = renewed();
+        assert!(promoted.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+        let mut ended = renewed();
+        assert!(ended.vote(PRIMARY, &end(PRIMARY, "m"), at(1)).granted);
+        for ledger in [promoted, ended] {
+            assert!(ledger.has_unsaved());
+            restarted(&ledger, at(20_000)).renew(PRIMARY, &renewal(SHADOW, "m", 2), at(20_001)).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_primary_hears_that_it_is_superseded_only_from_a_shadow_that_runs() {
+        let late = renewal(SHADOW, "m", 2);
+        let mut ledger = renewed();
+        assert!(ledger.vote(SHADOW, &promotion(SHADOW, "m"), silent()).granted);
+        assert!(!ledger.runs_instead(SHADOW, PRIMARY, &late));
+        ledger.runs_now("app", "m");
+        assert!(ledger.runs_instead(SHADOW, PRIMARY, &late));
+        assert!(!ledger.runs_instead(OTHER, PRIMARY, &late), "a witness does not run the VM");
+        // The shadow gets a shadow of its own, and the old primary comes back only then.
+        ledger.renew(SHADOW, &renewal(OTHER, "next", 1), at(5_000)).unwrap();
+        assert!(ledger.runs_instead(SHADOW, PRIMARY, &late));
+        assert!(!ledger.runs_instead(SHADOW, PRIMARY, &renewal(SHADOW, "unknown", 3)));
+    }
+
+    #[test]
     fn a_session_that_ended_does_not_come_back() {
         let mut unseen = WitnessLedger::default();
         assert!(unseen.vote(PRIMARY, &end(PRIMARY, "m"), at(0)).granted);
         let mut seen = renewed();
         assert!(seen.vote(PRIMARY, &end(PRIMARY, "m"), at(1)).granted);
         for ledger in [&mut unseen, &mut seen] {
-            assert!(!ledger.vote(PRIMARY, &heartbeat(PRIMARY, SHADOW, "m"), at(2)).granted);
+            ledger.renew(PRIMARY, &renewal(SHADOW, "m", 2), at(2)).unwrap_err();
             assert!(!ledger.vote(SHADOW, &promotion(SHADOW, "m"), at(10_000)).granted);
-            assert!(ledger.vote(PRIMARY, &heartbeat(PRIMARY, OTHER, "next"), at(10_001)).granted);
+            ledger.renew(PRIMARY, &renewal(OTHER, "next", 3), at(10_001)).unwrap();
             // Sent before the end, and late.
-            assert!(!ledger.vote(PRIMARY, &heartbeat(PRIMARY, SHADOW, "m"), at(10_002)).granted);
+            ledger.renew(PRIMARY, &renewal(SHADOW, "m", 4), at(10_002)).unwrap_err();
             assert!(ledger.vote(PRIMARY, &end(PRIMARY, "next"), at(10_003)).granted);
         }
     }
 
     #[test]
     fn another_host_gets_the_lease_only_after_the_owner_falls_silent() {
-        let next = heartbeat(OTHER, PRIMARY, "next");
-        assert!(!renewed().vote(OTHER, &next, at(WITNESS_STALE_PRIMARY_MS - 1)).granted);
-        assert!(renewed().vote(OTHER, &next, at(WITNESS_STALE_PRIMARY_MS)).granted);
+        let next = renewal(PRIMARY, "next", 1);
+        renewed().renew(OTHER, &next, at(TIMING.t_witness_stale_ms - 1)).unwrap_err();
+        renewed().renew(OTHER, &next, at(TIMING.t_witness_stale_ms)).unwrap();
     }
 }
 
@@ -635,7 +923,7 @@ mod daemon_tests {
     use fabric_schema::lease::Digest32;
     use fabric_traits::NodeBoundHandler;
 
-    use super::tests::{end, heartbeat, promotion};
+    use super::tests::{end, promotion, renewal};
     use super::*;
     use crate::daemon::sign_peer_frame;
     use crate::daemon::tests::{enrolled_pair, enrolled_pair_on};
@@ -781,6 +1069,7 @@ mod daemon_tests {
         };
         let [a, b] = &enrolled_pair_on(tmp.path(), [host_caps(), host_caps()]).await;
         session(b, "shadow", ELSEWHERE, &[]).await;
+        b.witness_ledger().announce(ELSEWHERE, ("app", "m"), b.identity().host_id, BootTime::now()).unwrap();
         // The name of the primary is only shown to people, so to give it changes nothing.
         for refused in [
             send(a, b, PeerFrameOp::LiveMigBegin, &kvm_begin("n")).await,
@@ -831,20 +1120,16 @@ mod daemon_tests {
         ] {
             assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
         }
-        assert!(!vote(a, b, &heartbeat(a.identity().host_id, b.identity().host_id, "m")).await.granted);
         assert!(!vote(a, b, &end(a.identity().host_id, "m")).await.granted);
         assert_eq!(b.shadow_sessions.lock().await["app"].committed_epoch, 1);
     }
 
     #[tokio::test]
-    async fn a_renewal_of_its_primary_refreshes_a_shadow() {
+    async fn the_end_of_its_session_drops_a_shadow() {
         let tmp = short_dir();
         let [a, b] = &enrolled_pair(tmp.path()).await;
         session(b, "shadow", a.identity().host_id, &[]).await;
-        let last_contact = async || b.shadow_sessions.lock().await["app"].last_primary_contact_ms;
-        b.shadow_sessions.lock().await.get_mut("app").unwrap().last_primary_contact_ms = 0;
-        assert!(vote(a, b, &heartbeat(a.identity().host_id, b.identity().host_id, "m")).await.granted);
-        assert!(last_contact().await > 0);
+        b.witness_ledger().announce(a.identity().host_id, ("app", "m"), b.identity().host_id, BootTime::now()).unwrap();
         assert!(vote(a, b, &end(a.identity().host_id, "m")).await.granted);
         assert!(b.shadow_sessions.lock().await.is_empty());
     }
@@ -854,8 +1139,7 @@ mod daemon_tests {
         session(b, "shadow", ELSEWHERE, &["a"]).await;
         let then = BootTime::from_millis(BootTime::now().as_millis().saturating_sub(silence_ms));
         for voter in [a, b] {
-            let renewal = heartbeat(ELSEWHERE, b.identity().host_id, "m");
-            assert!(voter.witness_ledger().vote(ELSEWHERE, &renewal, then).granted);
+            voter.witness_ledger().renew(ELSEWHERE, &renewal(b.identity().host_id, "m", 1), then).unwrap();
         }
     }
 
@@ -865,7 +1149,7 @@ mod daemon_tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         silent_primary(a, b, 60_000).await;
         // The witness still hears the primary.
-        assert!(a.witness_ledger().vote(ELSEWHERE, &heartbeat(ELSEWHERE, b.identity().host_id, "m"), BootTime::now()).granted);
+        a.witness_ledger().renew(ELSEWHERE, &renewal(b.identity().host_id, "m", 2), BootTime::now()).unwrap();
         for refused in [b.promote_shadow_by_vote("app", None).await.map(drop), {
             b.shadow_sessions.lock().await.get_mut("app").unwrap().primary_host = a.identity().host_id;
             send(a, b, PeerFrameOp::ShadowPromote, &ShadowPromoteReq { vm_name: "app".into() }).await.map(drop)
@@ -873,6 +1157,8 @@ mod daemon_tests {
             assert!(matches!(&refused, Err(FabricError::Denied(why)) if why.contains("renewed its lease")), "{refused:?}");
         }
         assert!(!b.shadow_sessions.lock().await["app"].promoted);
+        // The shadow has not decided for itself either, so a primary that comes back keeps its lease here.
+        b.witness_ledger().renew(ELSEWHERE, &renewal(b.identity().host_id, "m", 2), BootTime::now()).unwrap();
     }
 
     #[tokio::test]
@@ -884,7 +1170,7 @@ mod daemon_tests {
         let started = b.promote_shadow_by_vote("app", None).await;
         assert!(matches!(started, Err(ref e) if !matches!(e, FabricError::Denied(_))), "{started:?}");
         // The witness keeps to its vote.
-        assert!(!a.witness_ledger().vote(ELSEWHERE, &heartbeat(ELSEWHERE, b.identity().host_id, "m"), BootTime::now()).granted);
+        a.witness_ledger().renew(ELSEWHERE, &renewal(b.identity().host_id, "m", 2), BootTime::now()).unwrap_err();
         assert!(a.witness_ledger().vote(b.identity().host_id, &promotion(b.identity().host_id, "m"), BootTime::now()).granted);
     }
 
@@ -894,7 +1180,7 @@ mod daemon_tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let voters = ShadowVoters { vm_name: "app".into(), mig_id: "m".into(), shadow: "b".into(), witnesses: vec!["gone".into()] };
         // Another host has the lease at `b`, so `b` answers, and does not grant the end.
-        assert!(b.witness_ledger().vote(ELSEWHERE, &heartbeat(ELSEWHERE, HostId([8; 32]), "x"), BootTime::now()).granted);
+        b.witness_ledger().renew(ELSEWHERE, &renewal(HostId([8; 32]), "x", 1), BootTime::now()).unwrap();
         assert_eq!(a.fence_for_degrading(&voters, "test").await, None);
         session(a, "active", a.identity().host_id, &["gone"]).await;
         a.disarm_active_shadow_session("app", "test").await.unwrap_err();
@@ -915,7 +1201,7 @@ mod daemon_tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let (_, vm) = app(a).await;
         session(a, "active", a.identity().host_id, &["gone"]).await;
-        assert!(b.witness_ledger().vote(ELSEWHERE, &heartbeat(ELSEWHERE, HostId([8; 32]), "x"), BootTime::now()).granted);
+        b.witness_ledger().renew(ELSEWHERE, &renewal(HostId([8; 32]), "x", 1), BootTime::now()).unwrap();
         let refused = a.node_bound().vfio_hotplug(vm, GPU, true).await;
         assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
         assert!(!a.node_bound().block_dormant_if_held(vm).await.unwrap());

@@ -44,10 +44,11 @@ use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 use crate::shadow_live::{
-    BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction, MAX_SHADOW_LEASE_MS,
+    BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction,
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
+use crate::shadow_lease::{PrimaryLease, Stamp, TIMING};
 use crate::shadow_votes::{ShadowVoters, WitnessVoteReq};
 use crate::ssh_proxy::VmTcpProxyReq;
 use crate::stop_signal::StopSignal;
@@ -57,8 +58,6 @@ use fabric_vmm::guest_owner::OwnerStore;
 pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
 const RAM_PAGES_PER_BATCH: usize = 256;
-const SHADOW_SILENT_DETECT_MS: u64 = 600;
-const SHADOW_T_MAX_MS: u64 = 800;
 
 static M20_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -252,7 +251,10 @@ pub(crate) struct ShadowSessionState {
     pub committed_epoch: u64,
     pub fencing_token: u64,
     pub last_ack_boot_ms: u64,
-    pub last_primary_contact_ms: u64,
+    /// When this host, as the shadow, last granted the lease of its primary.
+    pub contact: Arc<Stamp>,
+    /// The lease that this host, as the primary, has from the voters.
+    pub lease: Option<Arc<PrimaryLease>>,
     pub rtt_us: u64,
     pub t_max_shadow_ms: u64,
     pub witness_quorum_ok: bool,
@@ -281,7 +283,7 @@ pub(crate) type NamedHost<'a> = (&'a str, HostId);
 impl ShadowSessionState {
     /// The start of session `mig_id`, in which this host has the part `role`.
     pub(crate) fn new(vm_name: &str, mig_id: &str, role: &str, primary: NamedHost<'_>, shadow_peer: &str) -> Self {
-        let now_ms = BootTime::now().as_millis();
+        let now = BootTime::now();
         Self {
             vm_name: vm_name.to_owned(),
             mig_id: mig_id.to_owned(),
@@ -292,10 +294,11 @@ impl ShadowSessionState {
             ha_mode: HaMode::ShadowLive,
             committed_epoch: 0,
             fencing_token: 0,
-            last_ack_boot_ms: now_ms,
-            last_primary_contact_ms: now_ms,
+            last_ack_boot_ms: now.as_millis(),
+            contact: Arc::new(Stamp::at(now)),
+            lease: None,
             rtt_us: 0,
-            t_max_shadow_ms: SHADOW_T_MAX_MS,
+            t_max_shadow_ms: TIMING.t_max_shadow_ms,
             witness_quorum_ok: false,
             lan_storage_domains: 0,
             writable_layer2: false,
@@ -324,13 +327,13 @@ impl ShadowSessionState {
         Err(FabricError::Denied(format!("another host is the primary of '{}'", self.vm_name)))
     }
 
-    /// Whether another host than `sender` is the primary of this shadow, and was heard of lately enough that `sender` cannot have taken the VM over.
+    /// Whether another host than `sender` is the primary of this shadow, and renewed its lease here too lately for `sender` to have the VM.
     pub(crate) fn is_shadow_of_another(&self, sender: HostId, now: BootTime) -> bool {
         self.role == "shadow"
             && !self.promoted
             && !self.cancelled.load(Ordering::SeqCst)
             && self.primary_host != sender
-            && now.as_millis().saturating_sub(self.last_primary_contact_ms) < self.t_max_shadow_ms.saturating_mul(2)
+            && !TIMING.witness_lease_is_stale(self.contact.get(), now)
     }
 
     /// Whether this host still renews its lease in session `mig_id`.
@@ -348,8 +351,11 @@ impl ShadowSessionState {
         }
     }
 
-    /// End the tasks that serve this session.
+    /// End the tasks that serve this session, and the renewals of its lease.
     pub(crate) fn end(&self) {
+        if let Some(lease) = &self.lease {
+            lease.end();
+        }
         self.cancelled.store(true, Ordering::SeqCst);
         self.stop_notify.stop();
     }
@@ -709,7 +715,7 @@ impl FabricDaemon {
                 async {
                     let req: WitnessVoteReq = minicbor::decode(payload)
                         .map_err(|e| FabricError::InvalidState(format!("decode WitnessVoteReq: {e}")))?;
-                    let resp = self.handle_witness_lease_vote(sender, req).await;
+                    let resp = self.handle_witness_lease_vote(sender, req).await?;
                     let out = minicbor::to_vec(&resp)
                         .map_err(|e| FabricError::InvalidState(format!("encode WitnessVoteResp: {e}")))?;
                     Ok((PeerFrameOp::WitnessLeaseVote, out))
@@ -929,14 +935,33 @@ impl FabricDaemon {
         );
         if req.for_shadow {
             let primary = (req.shadow_peer_node.as_deref().unwrap_or_default(), sender);
-            let session = ShadowSessionState::new(&req.vm_name, &req.mig_id, "shadow", primary, &self.identity.node_name);
-            self.shadow_sessions.lock().await.insert(req.vm_name.clone(), session);
-            self.spawn_shadow_watcher(req.vm_name);
+            self.begin_shadow(&req.vm_name, &req.mig_id, primary).await?;
         }
         Ok(LiveMigBeginResp {
             dst_vm_id_hex,
             existing_disk_hashes,
         })
+    }
+
+    /// Watch over the shadow of `vm_name` that `primary` sends as `mig_id`, from what is staged here for it.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when another host has the lease of the VM.
+    pub(crate) async fn begin_shadow(&self, vm_name: &str, mig_id: &str, primary: NamedHost<'_>) -> FabricResult<()> {
+        let me = self.identity.host_id;
+        let contact = self
+            .witness_ledger()
+            .announce(primary.1, (vm_name, mig_id), me, BootTime::now())
+            .map_err(|why| FabricError::Denied(format!("no shadow of '{vm_name}': {why}")))?;
+        let session = ShadowSessionState {
+            contact,
+            ..ShadowSessionState::new(vm_name, mig_id, "shadow", primary, &self.identity.node_name)
+        };
+        self.shadow_sessions.lock().await.insert(vm_name.to_owned(), session);
+        self.liveness.save_decisions().await?;
+        self.spawn_shadow_watcher(vm_name.to_owned());
+        Ok(())
     }
 
     /// Fail if `sender` would take the place of another host by staging `vm_name` here as `mig_id`.
@@ -1444,7 +1469,6 @@ impl FabricDaemon {
     }
 
     async fn handle_shadow_epoch_push(&self, sender: HostId, req: ShadowEpochPushReq) -> FabricResult<ShadowEpochAckResp> {
-        let now_ms = BootTime::now().as_millis();
         let (mig_id, ram_pages, disk_blocks) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard
@@ -1457,7 +1481,6 @@ impl FabricDaemon {
             if st.promoted {
                 return Err(FabricError::Denied("shadow already promoted".into()));
             }
-            st.last_primary_contact_ms = now_ms;
             st.primary_node = req.primary_node.clone();
             st.fencing_token = req.fencing_token;
             st.witness_nodes = req.witness_nodes.clone();
@@ -1523,7 +1546,6 @@ impl FabricDaemon {
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
             st.committed_epoch = req.epoch;
             st.last_ack_boot_ms = BootTime::now().as_millis();
-            st.last_primary_contact_ms = st.last_ack_boot_ms;
         }
         Ok(ShadowEpochAckResp {
             epoch: req.epoch,
@@ -1548,10 +1570,10 @@ impl FabricDaemon {
                     {
                         return;
                     }
-                    let silent = BootTime::now().as_millis().saturating_sub(st.last_primary_contact_ms);
-                    (silent, st.committed_epoch, st.last_primary_contact_ms)
+                    let last_contact = st.contact.get();
+                    (BootTime::now().saturating_sub_ms(last_contact), st.committed_epoch, last_contact.as_millis())
                 };
-                if committed_epoch == 0 || silent < SHADOW_SILENT_DETECT_MS {
+                if committed_epoch == 0 || silent < TIMING.t_shadow_promote_ms {
                     continue;
                 }
                 match daemon.promote_shadow_by_vote(&vm_name, Some(last_contact)).await {
@@ -1765,7 +1787,7 @@ impl FabricDaemon {
             bmc_pdu_fence,
             lan_witness_domains: lan_domains,
             max_witness_rtt_us: links.max_rtt_us,
-            t_max_shadow_ms: SHADOW_T_MAX_MS.min(MAX_SHADOW_LEASE_MS),
+            t_max_shadow_ms: TIMING.t_max_shadow_ms,
             lan_storage_domains: links.storage_domains,
             writable_layer2,
             node_bound_lease,
@@ -1792,7 +1814,16 @@ impl FabricDaemon {
         let stop_notify = Arc::new(StopSignal::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let epoch_in_flight = Arc::new(AsyncMutex::new(()));
+        let vm = Arc::new(self.slots.cloud_hypervisor().api_client(src_vm_id).await?);
+        let voters = ShadowVoters {
+            vm_name: canonical_name.clone(),
+            mig_id: mig_id.clone(),
+            shadow: shadow_peer.meta.node_name.clone(),
+            witnesses: links.witnesses.clone(),
+        };
+        let (lease, voting_peers) = self.new_shadow_lease(&voters, &shadow_peer, writable_layer2, vm).await?;
         let session = ShadowSessionState {
+            lease: Some(Arc::clone(&lease)),
             fencing_token: 1,
             rtt_us: links.shadow.rtt_us,
             t_max_shadow_ms: policy.t_max_shadow_ms,
@@ -1813,7 +1844,6 @@ impl FabricDaemon {
                 &shadow_peer.meta.node_name,
             )
         };
-        let voters = session.voters();
         self.begin_active_session(&src_vm_id_hex, session).await?;
         // Whoever plugs a device in from here on finds the session, and suspends it first.
         drop(devices);
@@ -1831,7 +1861,7 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
 
             // Before the first epoch, so that the voters know the lease from the start.
-            self.spawn_shadow_heartbeats(voters.clone(), shadow_peer.clone(), Arc::clone(&stop_notify));
+            self.hold_shadow_lease(&lease, &voting_peers, &src_vm_id_hex).await?;
 
             // Send epoch 1 synchronously so caller gets an immediately active committed shadow!
             let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
@@ -1845,6 +1875,7 @@ impl FabricDaemon {
                     &mig_id,
                     &cancelled,
                     &epoch_in_flight,
+                    &lease,
                     1,
                     1,
                     &shadow_peer,
@@ -1901,6 +1932,7 @@ impl FabricDaemon {
                                 &mig_id,
                                 &loop_cancelled,
                                 &loop_in_flight,
+                                &lease,
                                 epoch,
                                 fence,
                                 &shadow_peer,
@@ -1964,6 +1996,7 @@ impl FabricDaemon {
         mig_id: &str,
         cancelled: &AtomicBool,
         epoch_in_flight: &AsyncMutex<()>,
+        lease: &PrimaryLease,
         epoch: u64,
         fencing_token: u64,
         shadow_peer: &PeerEntry,
@@ -1984,10 +2017,7 @@ impl FabricDaemon {
         let no_swap = self.ensure_no_swap(vm_id_hex).await?;
         let t0 = Instant::now();
         let snap_dir = self.slots.cloud_hypervisor().slot_dir(vm_id).await?.join("shadow-snap");
-        self.slots
-            .cloud_hypervisor()
-            .pause_and_snapshot(vm_id, &snap_dir, true)
-            .await?;
+        lease.with_vm_stopped(self.slots.cloud_hypervisor().pause_and_snapshot(vm_id, &snap_dir, false)).await?;
         self.ensure_no_swap_since(vm_id_hex, no_swap)?;
 
         let ram_path = snap_dir.join("memory-ranges");
@@ -2145,6 +2175,7 @@ impl FabricDaemon {
                 let _released = st.epoch_buffer.commit_epoch_ack(ack.epoch);
                 st.committed_epoch = ack.epoch;
                 st.fencing_token = fencing_token;
+                lease.commit(ack.epoch, fencing_token);
                 st.last_ack_boot_ms = BootTime::now().as_millis();
                 if matches!(
                     st.epoch_buffer.record_epoch_transfer(dirty_bytes, elapsed_ms, 10_000_000_000),
