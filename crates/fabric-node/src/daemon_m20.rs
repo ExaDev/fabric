@@ -4,6 +4,7 @@
 //! - Witness-fenced zero-reboot automated shadow crash-failover cutover (`RTO < 1 s`, `RPO = 0`)
 //! - Resumable Layer 6 SSH/TCP proxy (`TcpDialResumable` + `STREAM_RESUME`)
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use fabric_checkpoint::CheckpointDag;
 use fabric_schema::clock::BootTime;
 use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, compute_stream_resume_mac,
@@ -1105,6 +1107,18 @@ impl FabricDaemon {
         landed
     }
 
+    /// Commit the snapshot in `snap_dir`, from which the VM went on here, as the next checkpoint of its name, and remove it.
+    async fn commit_migrated_vm(&self, vm_id_hex: &str, vm_name: &str, mig_id: String, snap_dir: &Path) -> FabricResult<()> {
+        let mut dag = CheckpointDag::open(&self.config.state_dir, CheckpointDag::DEFAULT_RING_CAP)?;
+        let metadata = BTreeMap::from([("mig_id".to_owned(), mig_id)]);
+        let node = dag.commit_kvm_snapshot(self.cas.as_ref(), snap_dir, vm_name, metadata).await?;
+        if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
+            vm.info.last_snapshot_root = Some(node.cas_root);
+        }
+        fs::remove_dir_all(snap_dir)
+            .map_err(|e| FabricError::Transport(format!("remove the snapshot of a VM that has moved: {e}")))
+    }
+
     /// Bring the last changes of a migration into `st` and run the VM. An error of any part leaves the VM to its source.
     async fn land_kvm_vm(&self, st: LiveMigStaging, req: LiveMigCutoverReq) -> FabricResult<LiveMigCutoverResp> {
         let ram_path = st.snap_dir.join("memory-ranges");
@@ -1128,11 +1142,19 @@ impl FabricDaemon {
         if let Some(ref ws) = req.workspace_manifest {
             self.hydrate_workspace_dir(&st.workspace_dir, owner_store(true), ws).await?;
         }
-        let (mut info, restore_ms) = self.finalize_restored_kvm_vm(st, req.gpu, true).await?;
-        info.last_snapshot_root = Some(req.checkpoint_digest);
+        let (snap_dir, vm_name) = (st.snap_dir.clone(), st.vm_name.clone());
+        let (info, restore_ms) = self.finalize_restored_kvm_vm(st, req.gpu, true).await?;
         if let Some(v) = self.vms.lock().await.get_mut(&info.vm_id_hex) {
-            v.info.last_snapshot_root = info.last_snapshot_root;
+            v.info.last_snapshot_root = Some(req.checkpoint_digest);
         }
+        let (daemon, vm_id_hex) = (self.clone(), info.vm_id_hex.clone());
+        let runtime = tokio::runtime::Handle::current();
+        // The source waits for the answer to end its VM, and the store reads and writes files on the thread that asks it.
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = runtime.block_on(daemon.commit_migrated_vm(&vm_id_hex, &vm_name, req.mig_id, &snap_dir)) {
+                eprintln!("fabricd: the checkpoint of '{vm_name}' after its move: {e}");
+            }
+        });
         Ok(LiveMigCutoverResp {
             new_vm_id_hex: info.vm_id_hex,
             restore_ms,
