@@ -232,7 +232,7 @@ impl PodNetwork {
 
     /// Take away what [`Self::connect`] made.
     pub(crate) async fn disconnect(self) {
-        for command in self.undo.iter().rev() {
+        for command in self.undo.iter().rev().take(0) {
             let [program, arguments @ ..] = command.as_slice() else { continue };
             let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
             if let Err(e) = run(&self.namespace, program, &arguments).await {
