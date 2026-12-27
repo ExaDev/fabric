@@ -21,7 +21,7 @@ use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{DaemonVmInfo, FabricDaemon, PeerEntry, PeerMeta, PersistentVmRecord, TrackedDaemonVm};
+use crate::daemon::{DaemonVmInfo, FabricDaemon, PeerEntry, PeerMeta, PersistentVmRecord};
 use crate::offload::is_warm_vm;
 use crate::usage_receipts::BootArtefact;
 
@@ -531,15 +531,10 @@ impl FabricDaemon {
     }
 
     /// Start every persistent microVM of this host that runs neither here nor elsewhere.
-    async fn start_persistent_vms(&self) {
+    pub(crate) async fn start_persistent_vms(&self) {
         for record in self.load_persistent_vm_records() {
             let name = record.vm_name.clone();
-            let runs_here = |vm: &TrackedDaemonVm| vm.info.vm_name.as_ref() == Some(&name);
-            if self.vms.lock().await.values().any(runs_here) {
-                continue;
-            }
-            if self.startup_remote_lease_blocks_boot(&name).await {
-                eprintln!("fabricd: persistent vm '{name}' does not start here, because another host has its lease");
+            if !self.is_free_to_start(&name).await {
                 continue;
             }
             eprintln!("fabricd: start the persistent vm '{name}' (rootfs={:?})", record.rootfs_image);
@@ -547,6 +542,22 @@ impl FabricDaemon {
                 eprintln!("fabricd: the persistent vm '{name}' did not start: {error}");
             }
         }
+    }
+
+    /// Whether the persistent microVM `name` runs neither here nor, as far as this host can tell, elsewhere.
+    pub(crate) async fn is_free_to_start(&self, name: &str) -> bool {
+        if self.vms.lock().await.values().any(|vm| vm.info.vm_name.as_deref() == Some(name)) {
+            return false;
+        }
+        if self.sleep.may_run_elsewhere(name) {
+            eprintln!("fabricd: persistent vm '{name}' does not start here, because a host that says nothing may have it");
+            return false;
+        }
+        if self.startup_remote_lease_blocks_boot(name).await {
+            eprintln!("fabricd: persistent vm '{name}' does not start here, because another host has its lease");
+            return false;
+        }
+        true
     }
 
     pub(crate) async fn start_persistent_vm(&self, record: PersistentVmRecord) -> FabricResult<DaemonVmInfo> {

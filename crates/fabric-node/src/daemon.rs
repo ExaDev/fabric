@@ -2259,6 +2259,7 @@ pub struct FabricDaemon {
     pub(crate) control: Arc<ControlQuorum>,
     pub(crate) ledger: Arc<FabricLedger>,
     pub(crate) usage: Arc<UsageExchange>,
+    pub(crate) sleep: Arc<crate::host_sleep::HostSleep>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     pub(crate) slots: Arc<VmSlots>,
@@ -2531,6 +2532,7 @@ impl FabricDaemon {
             control,
             ledger: Arc::new(ledger),
             usage: Arc::new(usage),
+            sleep: Arc::default(),
             peers,
             remote_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             slots,
@@ -2786,6 +2788,8 @@ impl FabricDaemon {
         });
 
         daemon.spawn_usage_exchange();
+        #[cfg(target_os = "macos")]
+        daemon.watch_host_sleep();
 
         daemon.spawn_owner_watch();
         #[cfg(unix)]

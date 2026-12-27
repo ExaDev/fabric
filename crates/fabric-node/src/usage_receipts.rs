@@ -592,7 +592,7 @@ impl FabricDaemon {
         Ok(guard)
     }
 
-    async fn guard_processors(&self, vm_id: [u8; 16]) -> FabricResult<MigratingVmGuard> {
+    pub(crate) async fn guard_processors(&self, vm_id: [u8; 16]) -> FabricResult<MigratingVmGuard> {
         let id_hex = hex_encode(&vm_id);
         let name = self.vms.lock().await.get(&id_hex).and_then(|vm| vm.info.vm_name.clone());
         self.begin_vm_migration_guard(&name.unwrap_or(id_hex))
@@ -601,6 +601,16 @@ impl FabricDaemon {
     /// Stop or start the processors of a microVM of this host.
     async fn set_vm_processors(&self, vm_id: [u8; 16], run: bool) -> FabricResult<()> {
         let _processors = self.guard_processors(vm_id).await?;
+        self.order_processors(vm_id, run).await?;
+        #[cfg(unix)]
+        if run {
+            self.catch_up_with_sleep(&hex_encode(&vm_id)).await;
+        }
+        Ok(())
+    }
+
+    /// Stop or start the processors of a microVM of this host, which nothing else does meanwhile.
+    pub(crate) async fn order_processors(&self, vm_id: [u8; 16], run: bool) -> FabricResult<()> {
         let (name, worker, vz, live_ch) = {
             let vms = self.vms.lock().await;
             let vm = vms

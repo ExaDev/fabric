@@ -25,6 +25,7 @@ pub mod failover;
 mod gpu_rpc;
 mod gpu_session;
 mod host_sandbox;
+mod host_sleep;
 pub mod host_scheduler;
 pub mod hw_identity;
 #[cfg(unix)]

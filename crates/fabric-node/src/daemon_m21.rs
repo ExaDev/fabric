@@ -1784,7 +1784,10 @@ impl FabricDaemon {
         let (cut_resp, manifest) = match cut_res {
             Ok(v) => v,
             Err(e) => {
-                let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
+                // After a sleep of this host it runs once its lease is settled.
+                if !self.sleep.is_fenced(src_vm_id_hex) {
+                    let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
+                }
                 return Err(e);
             }
         };
@@ -1949,6 +1952,8 @@ impl FabricDaemon {
             )));
         }
         self.usage.refuse_throttled(parse_vm_id(&src_vm_id_hex)?)?;
+        // An epoch starts the processors of the guest again.
+        self.sleep.refuse_fenced(&src_vm_id_hex)?;
         let (devices, node_bound_lease) = self.node_bound_lease(&src_vm_id_hex).await?;
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart").await?;
         let lan_domains = (2 + links.witnesses.len()) as u32;
@@ -2638,9 +2643,13 @@ impl FabricDaemon {
             .and_then(|v| v.live_core_vmm_sock.clone())
             .ok_or_else(|| FabricError::Unsupported("VM is not core.vmm".into()))?;
         let _processors = self.claim_processors(parse_vm_id(&id)?).await?;
-        let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Pause)?;
+        if let CoreVmmWorkerResp::Error(e) = call_worker(&api_sock, &CoreVmmWorkerReq::Pause)? {
+            return Err(FabricError::Transport(e));
+        }
         let res = call_worker(&api_sock, &CoreVmmWorkerReq::TestLevel0Paging { offset_bytes });
-        let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
+        if !self.sleep.is_fenced(&id) {
+            let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
+        }
         match res? {
             CoreVmmWorkerResp::PagingReport {
                 evicted,

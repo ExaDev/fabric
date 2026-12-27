@@ -129,6 +129,33 @@ impl ClusterVmLease {
         }
     }
 
+    /// The lease while its owner keeps the VM still and may not answer. It has run out, so another host takes it over as soon as the owner is gone.
+    #[must_use]
+    pub fn freed(self) -> Self {
+        Self {
+            fencing_token: self.fencing_token.saturating_add(1),
+            lease_ttl_ms: 0,
+            active_vm_id_hex: None,
+            ..self
+        }
+    }
+
+    /// The lease with which its owner says that the VM `vm_id_hex` goes on. It replaces that of [`Self::freed`], but not that of a host which took the VM over.
+    #[must_use]
+    pub fn claimed(self, vm_id_hex: String) -> Self {
+        Self {
+            fencing_token: self.fencing_token.saturating_add(1),
+            lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
+            active_vm_id_hex: Some(vm_id_hex),
+            ..self
+        }
+    }
+
+    /// Whether every host that has both keeps this one.
+    pub fn replaces(&self, other: &Self) -> bool {
+        (self.epoch, self.fencing_token) > (other.epoch, other.fencing_token)
+    }
+
     pub fn is_revoked(&self) -> bool {
         !self.persistent && self.active_vm_id_hex.is_none()
     }
@@ -221,6 +248,23 @@ mod tests {
             12_000,
         );
         assert_ne!(b_wins, c_wins);
+    }
+
+    #[test]
+    fn a_free_lease_goes_to_another_host_at_once_or_back_to_its_owner() {
+        let lease = sample_lease(h(1));
+        let takes = |lease: &ClusterVmLease| should_take_over_expired_lease(lease, h(2), "b", &lease.owner_arch, &[], 0);
+        assert!(!takes(&lease));
+
+        let freed = lease.clone().freed();
+        assert!(freed.replaces(&lease) && !freed.is_revoked());
+        assert!(takes(&freed));
+
+        let claimed = freed.clone().claimed("00".into());
+        assert!(claimed.replaces(&freed) && !takes(&claimed));
+        assert_eq!(claimed.lease_ttl_ms, DEFAULT_VM_LEASE_TTL_MS);
+        let taken = ClusterVmLease { owner_host_id: h(2), epoch: freed.epoch + 1, fencing_token: 1, ..freed };
+        assert!(taken.replaces(&claimed));
     }
 
     #[test]

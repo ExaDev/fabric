@@ -139,7 +139,10 @@ impl FabricDaemon {
     /// The full id of the VM `vm_id_hex`, which has to run here to be given files of this host.
     async fn vm_with_the_files_of_this_host(&self, vm_id_hex: &str) -> FabricResult<String> {
         match self.resolve_vm_owner(vm_id_hex).await? {
-            VmLocation::Local(id) => Ok(id),
+            VmLocation::Local(id) => {
+                self.sleep.refuse_fenced(&id)?;
+                Ok(id)
+            }
             VmLocation::Remote(route) => Err(FabricError::Unsupported(format!(
                 "vm {} runs on {}, which does not have the files of this host",
                 route.info.vm_id_hex, route.owner_node
@@ -316,7 +319,7 @@ impl FabricDaemon {
 
     /// Send the guest agent of a local VM a request that it answers with `Ack`.
     #[cfg(unix)]
-    async fn tell_guest(&self, vm_id_hex: &str, request: &GuestAgentReq) -> FabricResult<()> {
+    pub(crate) async fn tell_guest(&self, vm_id_hex: &str, request: &GuestAgentReq) -> FabricResult<()> {
         match self.send_guest_agent_rpc(vm_id_hex, request).await? {
             GuestAgentResp::Ack => Ok(()),
             GuestAgentResp::Error { message } => Err(FabricError::Transport(message)),
