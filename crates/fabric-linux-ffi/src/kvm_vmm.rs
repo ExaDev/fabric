@@ -157,6 +157,7 @@ mod linux_arm64 {
     // Linux KVM UAPI historically swaps KVM_REG_ARM_TIMER_CVAL and KVM_REG_ARM_TIMER_CNT
     // (see asm/kvm.h); (3, 3, 14, 0, 2) addresses CNTV_CVAL_EL0 while (3, 3, 14, 3, 2) is CNTVCT_EL0.
     const SR_CNTV_CVAL_EL0: u64 = sys_reg_id(3, 3, 14, 0, 2);
+    const SR_CNTVCT_EL0: u64 = sys_reg_id(3, 3, 14, 3, 2);
     const SR_CTR_EL0: u64 = sys_reg_id(3, 3, 0, 0, 1);
 
     extern "C" fn noop_sigusr1(_: libc::c_int) {}
@@ -1106,9 +1107,16 @@ mod linux_arm64 {
                 midr_el1: get_one_u64(&self.vcpu, SR_MIDR_EL1)?,
                 cntv_ctl_el0: get_one_u64(&self.vcpu, SR_CNTV_CTL_EL0)?,
                 cntv_cval_el0: get_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0)?,
+                cntvct_el0: Some(get_one_u64(&self.vcpu, SR_CNTVCT_EL0)?),
             })
         }
 
+        /// Let `CNTVCT_EL0` of the whole VM go on from `counter`. The kernel keeps one offset for all vCPUs.
+        pub fn set_counter(&self, counter: u64) -> Result<(), String> {
+            set_one_u64(&self.vcpu, SR_CNTVCT_EL0, counter)
+        }
+
+        /// Give the vCPU its saved state. The counter of the VM is not part of it: [`Self::set_counter`] comes first.
         pub fn restore_state(&self, st: &Arm64VcpuState) -> Result<(), String> {
             for (i, &val) in st.x.iter().take(31).enumerate() {
                 set_one_u64(&self.vcpu, core_reg_id(i as u64), val)?;
@@ -1155,13 +1163,8 @@ mod linux_arm64 {
             set_one_u64(&self.vcpu, SR_AFSR1_EL1, st.afsr1_el1)?;
             let _ = set_one_u64(&self.vcpu, SR_MPIDR_EL1, st.mpidr_el1);
             let _ = set_one_u64(&self.vcpu, SR_MIDR_EL1, st.midr_el1);
-            let cval = if (st.cntv_ctl_el0 & 1) != 0 {
-                0u64
-            } else {
-                st.cntv_cval_el0
-            };
-            let _ = set_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0, cval);
-            let _ = set_one_u64(&self.vcpu, SR_CNTV_CTL_EL0, st.cntv_ctl_el0);
+            set_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0, st.cntv_cval_el0)?;
+            set_one_u64(&self.vcpu, SR_CNTV_CTL_EL0, st.cntv_ctl_el0)?;
             self.set_powered_on(st.powered_on)?;
             Ok(())
         }
