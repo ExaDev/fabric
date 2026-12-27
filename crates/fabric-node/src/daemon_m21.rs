@@ -99,7 +99,7 @@ pub(crate) struct CoreVmmMigBeginReq {
     pub for_shadow: bool,
     #[n(11)]
     pub shadow_peer_node: Option<String>,
-    /// The `core.vmm` profile of the host that sends the microVM, which the destination checks against its own before it takes anything.
+    /// The `core.vmm` profile of the running guest that is sent, which the destination checks against its own before it takes anything.
     #[n(12)]
     pub source_profile: CoreVmmHostProfile,
 }
@@ -464,6 +464,7 @@ impl FabricDaemon {
             swap_bytes: (!unmodified).then_some(MAX_FLEET_SWAP_BYTES),
             dax_image_path: None,
             dax_window_max: 0,
+            pool_limits: None,
         }
     }
 
@@ -1415,6 +1416,15 @@ impl FabricDaemon {
         })
     }
 
+    /// The profile of the guest that the worker on `api_sock` runs: this host, and what the guest was given of a processor where it booted.
+    fn running_core_vmm_profile(api_sock: &Path) -> FabricResult<CoreVmmHostProfile> {
+        match call_worker(api_sock, &CoreVmmWorkerReq::HostProfile)? {
+            CoreVmmWorkerResp::HostProfile(profile) => Ok(*profile),
+            CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
+            other => Err(FabricError::InvalidState(format!("unexpected profile: {other:?}"))),
+        }
+    }
+
     /// The `core.vmm` profile of this host.
     ///
     /// # Errors
@@ -1427,7 +1437,7 @@ impl FabricDaemon {
             .ok_or_else(|| FabricError::Unsupported("this host has no core.vmm profile".into()))
     }
 
-    /// Whether a microVM of a host with `source` may move onto this one. Every guest counts as one that reads `CNTFRQ_EL0`, because none of them reports that its kernel has moved its time off the counter.
+    /// Whether the running guest with the profile `source` may move onto this host. Every guest counts as one that reads `CNTFRQ_EL0`, because none of them reports that its kernel has moved its time off the counter.
     ///
     /// # Errors
     ///
@@ -1477,7 +1487,7 @@ impl FabricDaemon {
                 tracked.core_vmm_cmdline.clone().unwrap_or_default(),
             )
         };
-        let source_profile = self.core_vmm_profile()?.clone();
+        let source_profile = Self::running_core_vmm_profile(&api_sock)?;
         let vm_name = src_info
             .vm_name
             .clone()
@@ -1931,7 +1941,7 @@ impl FabricDaemon {
             cmdline,
             for_shadow: true,
             shadow_peer_node: Some(self.identity.node_name.clone()),
-            source_profile: self.core_vmm_profile()?.clone(),
+            source_profile: Self::running_core_vmm_profile(&api_sock)?,
         };
         let stop_notify = Arc::new(StopSignal::default());
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2697,10 +2707,23 @@ impl AsyncWrite for BridgeEthStream {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
     use std::io::{Seek, Write};
 
-    /// What `core.vmm` is on a host of `os` whose page is `host_page_size` bytes and whose counter ticks at `cntfrq_hz`.
+    /// What `core.vmm` is, with a guest of one vCPU, on a host of `os` whose page is `host_page_size` bytes and whose counter ticks at `cntfrq_hz`.
     pub(crate) fn host_profile(os: &str, host_page_size: u64, cntfrq_hz: u64) -> CoreVmmHostProfile {
+        let features = UntrappedFeatures { ssbs: 0, late: Some(LateIdRegs::default()) };
+        let cpu = Arm64HostCpu {
+            silicon: "midr:410fd4f1".into(),
+            os_version: os.into(),
+            ctr_el0: 0x8444_c004,
+            clidr_el1: 0,
+            max_ipa_bits: 40,
+            max_vcpus: 8,
+            midr_writable: false,
+            present: features,
+            visible: features,
+        };
         CoreVmmHostProfile {
             os: os.into(),
             arch: "aarch64".into(),
@@ -2711,6 +2734,8 @@ pub(crate) mod tests {
             host_dax_enabled: false,
             supported: true,
             id_aa64: fabric_schema::arm64_state::Arm64FeatureBaseline::default(),
+            guest_cpu: Some(cpu.guest(1, 40)),
+            host_cpu: Some(cpu),
         }
     }
 
@@ -2765,6 +2790,10 @@ pub(crate) mod tests {
             ("a counter that ticks at another rate", host_profile("linux", 4096, 1_000_000_000)),
             ("a Linux host with 16 KiB pages", host_profile("linux", 16_384, 25_000_000)),
             ("a macOS host, which pairs with a Linux host only when its counter agrees", host_profile("macos", 16_384, 24_000_000)),
+            (
+                "a guest of which the source does not tell what it was given",
+                CoreVmmHostProfile { guest_cpu: None, ..host_profile("linux", 4096, 25_000_000) },
+            ),
         ];
         for (why, source) in refused {
             let err = dst.handle_core_vmm_mig_begin(HostId([1; 32]), begin_from(source)).await.unwrap_err();

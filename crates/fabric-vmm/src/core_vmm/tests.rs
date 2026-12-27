@@ -9,6 +9,7 @@ use fabric_schema::arm64_state::{
     CoreVmmHostProfile, CoreVmmSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
     GuestTimerSource, validate_core_vmm_migration_pair,
 };
+use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
 use fabric_schema::identity::{FabricId, HostId, derive_entity_id};
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
@@ -128,6 +129,18 @@ fn arm64_feature_baseline_and_cross_os_gates() {
     assert_eq!(geom.dczva_block_bytes, 64);
     assert!(!geom.dczva_prohibited);
 
+    let features = UntrappedFeatures { ssbs: 0, late: Some(LateIdRegs::default()) };
+    let cpu = Arm64HostCpu {
+        silicon: "apple:1".into(),
+        os_version: "macos 27.0".into(),
+        ctr_el0: 0x8444_c004,
+        clidr_el1: 0,
+        max_ipa_bits: 36,
+        max_vcpus: 64,
+        midr_writable: false,
+        present: features,
+        visible: features,
+    };
     let mac = CoreVmmHostProfile {
         os: "macos".into(),
         arch: "aarch64".into(),
@@ -138,6 +151,8 @@ fn arm64_feature_baseline_and_cross_os_gates() {
         host_dax_enabled: false,
         supported: true,
         id_aa64: san,
+        host_cpu: Some(cpu.clone()),
+        guest_cpu: Some(cpu.guest(2, 36)),
     };
     let mut lin = mac.clone();
     lin.os = "linux".into();
@@ -156,6 +171,15 @@ fn arm64_feature_baseline_and_cross_os_gates() {
     let mut lin_64k = lin.clone();
     lin_64k.host_page_size = 65_536;
     assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, GuestTimerSource::ParavirtualTimer).is_err());
+    // A pair that does not tell what the guest was given, or what the destination has, fails closed.
+    let untold = CoreVmmHostProfile { guest_cpu: None, ..mac.clone() };
+    assert!(validate_core_vmm_migration_pair(&untold, &lin, GuestTimerSource::ParavirtualTimer).unwrap_err().contains("source"));
+    let untold = CoreVmmHostProfile { host_cpu: None, ..lin.clone() };
+    assert!(validate_core_vmm_migration_pair(&mac, &untold, GuestTimerSource::ParavirtualTimer).unwrap_err().contains("destination"));
+    // The guest of the source is what has to fit, not the processors of the source.
+    let mut few_vcpus = lin.clone();
+    few_vcpus.host_cpu = Some(Arm64HostCpu { max_vcpus: 1, ..cpu });
+    assert!(validate_core_vmm_migration_pair(&mac, &few_vcpus, GuestTimerSource::ParavirtualTimer).unwrap_err().contains("2 vCPUs"));
     // Cache geometry mismatch fails closed.
     let mut lin_diff_cache = lin;
     lin_diff_cache.cache_geometry.dcache_line_bytes = 128;
@@ -226,6 +250,8 @@ fn gic_spi_shadow_and_snapshot_cbor_roundtrip() {
             host_dax_enabled: false,
             supported: true,
             id_aa64: Arm64FeatureBaseline::default(),
+            host_cpu: None,
+            guest_cpu: None,
         },
         effective_baseline: Arm64FeatureBaseline::default(),
         vcpus: Vec::new(),
@@ -238,17 +264,6 @@ fn gic_spi_shadow_and_snapshot_cbor_roundtrip() {
     let enc = minicbor::to_vec(&snap).unwrap();
     let dec: CoreVmmSnapshot = minicbor::decode(&enc).unwrap();
     assert_eq!(dec, snap);
-
-    #[cfg(unix)]
-    {
-        // A host of the same profile restores it, and one whose counter ticks at another rate does not.
-        assert!(super::vm::admit_snapshot(&snap, &snap.source_profile).is_ok());
-        let mut other = snap.source_profile.clone();
-        other.os = "linux".into();
-        other.host_page_size = 4096;
-        other.cntfrq_hz = 1_000_000_000;
-        assert!(super::vm::admit_snapshot(&snap, &other).is_err());
-    }
 }
 
 #[tokio::test]

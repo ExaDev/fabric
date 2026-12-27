@@ -15,6 +15,8 @@ pub mod nameservers;
 pub mod jail;
 pub mod net_nat;
 #[cfg(unix)]
+mod plan;
+#[cfg(unix)]
 pub mod pmem;
 pub mod protocol;
 #[cfg(unix)]

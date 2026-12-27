@@ -12,6 +12,7 @@ use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, CORE_VMM_RAM_BASE_GPA, CoreVmmHostProfile,
     GuestTimerSource, validate_core_vmm_migration_pair,
 };
+use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::runtime::{CheckpointAbi, MobilityMode, RuntimeId};
 use fabric_traits::ExecutionRuntime;
@@ -37,6 +38,18 @@ fn gate_m21_core_vmm_capabilities_and_cross_os_gates() {
     );
 
     let geom = Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4);
+    let features = UntrappedFeatures { ssbs: 0, late: Some(LateIdRegs::default()) };
+    let cpu = Arm64HostCpu {
+        silicon: "apple:1".into(),
+        os_version: "macos 27.0".into(),
+        ctr_el0: 0x8444_c004,
+        clidr_el1: 0,
+        max_ipa_bits: 36,
+        max_vcpus: 64,
+        midr_writable: false,
+        present: features,
+        visible: features,
+    };
     let mac = CoreVmmHostProfile {
         os: "macos".into(),
         arch: "aarch64".into(),
@@ -51,6 +64,8 @@ fn gate_m21_core_vmm_capabilities_and_cross_os_gates() {
             id_aa64mmfr0_el1: 0x1000_0f10_0002,
             ..Default::default()
         }),
+        guest_cpu: Some(cpu.guest(2, 36)),
+        host_cpu: Some(cpu),
     };
     let mut lin = mac.clone();
     lin.os = "linux".into();

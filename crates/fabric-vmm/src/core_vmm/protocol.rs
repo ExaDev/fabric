@@ -4,6 +4,7 @@ use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
 use fabric_schema::arm64_state::{CoreVmmHostProfile, CoreVmmSnapshot};
+use fabric_schema::cpu_abi::PoolVmLimits;
 
 use crate::core_vmm::frame_hold::FrameHoldChange;
 
@@ -47,6 +48,9 @@ pub struct CoreVmmBootSpec {
     /// Maximum elastic memory ceiling (base + sparse `virtio-mem` region, `M22-3`).
     #[n(15)]
     pub max_memory_bytes: Option<u64>,
+    /// What the hosts allow that the VM may move to later. Without it the VM takes what its first host allows. A restored VM keeps the limits of its boot.
+    #[n(16)]
+    pub pool_limits: Option<PoolVmLimits>,
     /// The capacity of a sparse virtio-blk disk for swap, whose pages the daemon behind `vsock_socket` keeps. It can be more than the guest uses.
     #[n(18)]
     pub swap_bytes: Option<u64>,
@@ -71,6 +75,7 @@ impl CoreVmmBootSpec {
 pub enum CoreVmmWorkerReq {
     #[n(0)]
     Ping,
+    /// The profile of the running VM, or without one that of the host alone.
     #[n(1)]
     HostProfile,
     #[n(2)]
@@ -173,7 +178,7 @@ pub enum CoreVmmWorkerResp {
     #[n(0)]
     Ack,
     #[n(1)]
-    HostProfile(#[n(0)] CoreVmmHostProfile),
+    HostProfile(#[n(0)] Box<CoreVmmHostProfile>),
     #[n(2)]
     DirtyPages(#[n(0)] Vec<u64>),
     #[n(3)]

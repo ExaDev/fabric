@@ -3,9 +3,11 @@
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
-    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
-    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, CORE_VMM_VIRTIO_MEM_SECTION_BYTES, GicV3Snapshot,
+    CORE_VMM_GICR_BASE, CORE_VMM_MAX_VCPUS, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
+    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, GicV3Snapshot,
 };
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
 use fabric_schema::arm64_state::CoreVmmHostProfile;
 
 /// Decoded exit event from one `KVM_RUN` iteration on Linux ARM64.
@@ -42,6 +44,7 @@ pub fn probe_kvm_host_profile() -> Result<CoreVmmHostProfile, String> {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod linux_arm64 {
     use super::*;
+    use crate::host_identity::host_identity;
     use crate::kvm_uffd::KvmUserfaultfd;
     use crate::kvm_dirty::dirty_bitmap_to_4kb_pages;
     use crate::kvm_vgic::{self, VgicDevice};
@@ -118,6 +121,7 @@ mod linux_arm64 {
     const SR_MPIDR_EL1: u64 = sys_reg_id(3, 0, 0, 0, 5);
     const SR_ID_AA64PFR0_EL1: u64 = sys_reg_id(3, 0, 0, 4, 0);
     const SR_ID_AA64PFR1_EL1: u64 = sys_reg_id(3, 0, 0, 4, 1);
+    const SR_ID_AA64PFR2_EL1: u64 = sys_reg_id(3, 0, 0, 4, 2);
     const SR_ID_AA64DFR0_EL1: u64 = sys_reg_id(3, 0, 0, 5, 0);
     const SR_ID_AA64ISAR0_EL1: u64 = sys_reg_id(3, 0, 0, 6, 0);
     const SR_ID_AA64ISAR1_EL1: u64 = sys_reg_id(3, 0, 0, 6, 1);
@@ -125,6 +129,9 @@ mod linux_arm64 {
     const SR_ID_AA64MMFR0_EL1: u64 = sys_reg_id(3, 0, 0, 7, 0);
     const SR_ID_AA64MMFR1_EL1: u64 = sys_reg_id(3, 0, 0, 7, 1);
     const SR_ID_AA64MMFR2_EL1: u64 = sys_reg_id(3, 0, 0, 7, 2);
+    const SR_ID_AA64MMFR3_EL1: u64 = sys_reg_id(3, 0, 0, 7, 3);
+    const SR_ID_AA64MMFR4_EL1: u64 = sys_reg_id(3, 0, 0, 7, 4);
+    const SR_CLIDR_EL1: u64 = sys_reg_id(3, 1, 0, 0, 1);
     const SR_SCTLR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 0);
     const SR_ACTLR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 1);
     const SR_CPACR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 2);
@@ -222,12 +229,26 @@ mod linux_arm64 {
         Ok(unsafe { Kvm::from_raw_fd(device.into_raw_fd()) })
     }
 
+    /// The width of the addresses of a VM of type 0, the only one of a kernel without `KVM_CAP_ARM_VM_IPA_SIZE`.
+    const DEFAULT_IPA_BITS: u32 = 40;
+
+    fn max_ipa_bits(kvm: &Kvm) -> u32 {
+        match u32::try_from(kvm.check_extension_int(Cap::ArmVmIPASize)) {
+            Ok(bits) if bits > 0 => bits,
+            _ => DEFAULT_IPA_BITS,
+        }
+    }
+
+    fn create_vm(kvm: &Kvm, ipa_bits: u32) -> Result<VmFd, String> {
+        let vm_type = if ipa_bits == DEFAULT_IPA_BITS { 0 } else { u64::from(ipa_bits) };
+        kvm.create_vm_with_type(vm_type)
+            .map_err(|e| format!("KVM_CREATE_VM with {ipa_bits}-bit addresses: {e}"))
+    }
+
     pub fn probe_kvm_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
         let kvm = open_kvm()?;
-        let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
-        let vm = kvm
-            .create_vm_with_type(ipa_size)
-            .map_err(|e| format!("create probe vm: {e}"))?;
+        let max_ipa_bits = max_ipa_bits(&kvm);
+        let vm = create_vm(&kvm, max_ipa_bits)?;
         let vcpu = vm.create_vcpu(0).map_err(|e| format!("create probe vcpu: {e}"))?;
         let mut kvi = kvm_vcpu_init::default();
         vm.get_preferred_target(&mut kvi)
@@ -236,17 +257,37 @@ mod linux_arm64 {
         vcpu.vcpu_init(&kvi)
             .map_err(|e| format!("KVM_ARM_VCPU_INIT: {e}"))?;
 
-        let ctr = get_one_u64(&vcpu, SR_CTR_EL0).unwrap_or(0x8444_c004);
+        let vcpu = KvmArm64Vcpu { vcpu, vcpu_index: 0 };
+        let get = |reg| get_one_u64(&vcpu.vcpu, reg);
+        let ctr = get(SR_CTR_EL0)?;
         let (freq, dczid) = read_cntfrq_and_dczid();
         let raw = Arm64FeatureBaseline {
-            id_aa64pfr0_el1: get_one_u64(&vcpu, SR_ID_AA64PFR0_EL1).unwrap_or(0),
-            id_aa64pfr1_el1: get_one_u64(&vcpu, SR_ID_AA64PFR1_EL1).unwrap_or(0),
-            id_aa64isar0_el1: get_one_u64(&vcpu, SR_ID_AA64ISAR0_EL1).unwrap_or(0),
-            id_aa64isar1_el1: get_one_u64(&vcpu, SR_ID_AA64ISAR1_EL1).unwrap_or(0),
-            id_aa64mmfr0_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR0_EL1).unwrap_or(0),
-            id_aa64mmfr1_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR1_EL1).unwrap_or(0),
-            id_aa64mmfr2_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR2_EL1).unwrap_or(0),
-            id_aa64dfr0_el1: get_one_u64(&vcpu, SR_ID_AA64DFR0_EL1).unwrap_or(0),
+            id_aa64pfr0_el1: get(SR_ID_AA64PFR0_EL1)?,
+            id_aa64pfr1_el1: get(SR_ID_AA64PFR1_EL1)?,
+            id_aa64isar0_el1: get(SR_ID_AA64ISAR0_EL1)?,
+            id_aa64isar1_el1: get(SR_ID_AA64ISAR1_EL1)?,
+            id_aa64mmfr0_el1: get(SR_ID_AA64MMFR0_EL1)?,
+            id_aa64mmfr1_el1: get(SR_ID_AA64MMFR1_EL1)?,
+            id_aa64mmfr2_el1: get(SR_ID_AA64MMFR2_EL1)?,
+            id_aa64dfr0_el1: get(SR_ID_AA64DFR0_EL1)?,
+        };
+        let id_aa64 = Arm64FeatureBaseline::sanitize_host(raw);
+        let present = vcpu.untrapped_features()?;
+        let midr = get(SR_MIDR_EL1)?;
+        // Another revision of the same processor, which a kernel that lets a VMM choose the register accepts.
+        let midr_writable = set_one_u64(&vcpu.vcpu, SR_MIDR_EL1, midr ^ 1).is_ok();
+        vcpu.apply_feature_baseline(&id_aa64)?;
+        let identity = host_identity()?;
+        let host_cpu = Arm64HostCpu {
+            silicon: identity.silicon.clone(),
+            os_version: identity.os_version.clone(),
+            ctr_el0: ctr,
+            clidr_el1: get(SR_CLIDR_EL1)?,
+            max_ipa_bits,
+            max_vcpus: CORE_VMM_MAX_VCPUS.min(u32::try_from(kvm.get_max_vcpus()).unwrap_or(u32::MAX)),
+            midr_writable,
+            present,
+            visible: vcpu.untrapped_features()?,
         };
         let host_page_size = host_page_size()?;
         Ok(CoreVmmHostProfile {
@@ -258,7 +299,9 @@ mod linux_arm64 {
             cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(ctr, dczid),
             host_dax_enabled: false,
             supported: host_page_size <= 16_384,
-            id_aa64: Arm64FeatureBaseline::sanitize_host(raw),
+            id_aa64,
+            host_cpu: Some(host_cpu),
+            guest_cpu: None,
         })
     }
 
@@ -289,25 +332,13 @@ mod linux_arm64 {
     unsafe impl Sync for KvmArm64Vm {}
 
     impl KvmArm64Vm {
-        pub fn create(memory_bytes: u64) -> Result<Self, String> {
-            Self::create_with_hotplug(memory_bytes, memory_bytes)
-        }
-
-        pub fn create_with_hotplug(
-            memory_bytes: u64,
-            max_memory_bytes: u64,
-        ) -> Result<Self, String> {
+        /// Create a VM whose guest has addresses of `ipa_bits`, base memory of `memory_bytes` and a sparse `virtio-mem` region of `hotplug_bytes`. The caller aligns both sizes and has them end within the addresses.
+        pub fn create(memory_bytes: u64, hotplug_bytes: u64, ipa_bits: u32) -> Result<Self, String> {
             install_pause_signal_handler();
-            let aligned_len = ((memory_bytes.max(64 * 1024 * 1024) as usize) + (2 * 1024 * 1024 - 1))
-                & !(2 * 1024 * 1024 - 1);
-            let sec = CORE_VMM_VIRTIO_MEM_SECTION_BYTES as usize;
-            let extra_raw = max_memory_bytes.saturating_sub(aligned_len as u64) as usize;
-            let hotplug_len = (extra_raw / sec) * sec;
+            let aligned_len = memory_bytes as usize;
+            let hotplug_len = hotplug_bytes as usize;
             let kvm = open_kvm()?;
-            let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
-            let vm = kvm
-                .create_vm_with_type(ipa_size)
-                .map_err(|e| format!("KVM_CREATE_VM: {e}"))?;
+            let vm = create_vm(&kvm, ipa_bits)?;
 
             // SAFETY: Allocates anonymous read-write page-aligned guest RAM.
             let ptr = unsafe {
@@ -572,7 +603,7 @@ mod linux_arm64 {
                 .map_err(|e| format!("KVM_ARM_VCPU_INIT({vcpu_index}): {e}"))?;
             let wrap = KvmArm64Vcpu { vcpu, vcpu_index };
             if let Some(b) = baseline {
-                let _ = wrap.apply_feature_baseline(b);
+                wrap.apply_feature_baseline(b)?;
             }
             Ok(wrap)
         }
@@ -906,13 +937,12 @@ mod linux_arm64 {
     }
 
     impl KvmArm64Vcpu {
-        fn apply_id_reg_nibblewise(vcpu: &VcpuFd, reg_id: u64, target: u64) {
+        /// Set each field of the register that the kernel lets the VMM choose. [`Self::untrapped_features`] tells what came of it for the fields that decide where the guest may move.
+        fn apply_id_reg_nibblewise(vcpu: &VcpuFd, reg_id: u64, target: u64) -> Result<(), String> {
             if set_one_u64(vcpu, reg_id, target).is_ok() {
-                return;
+                return Ok(());
             }
-            let Ok(mut cur) = get_one_u64(vcpu, reg_id) else {
-                return;
-            };
+            let mut cur = get_one_u64(vcpu, reg_id)?;
             for i in 0..16u32 {
                 let shift = i * 4;
                 let mask = 0xfu64 << shift;
@@ -923,6 +953,21 @@ mod linux_arm64 {
                     }
                 }
             }
+            Ok(())
+        }
+
+        /// What the guest of this vCPU sees of the features that KVM does not trap.
+        pub fn untrapped_features(&self) -> Result<UntrappedFeatures, String> {
+            let get = |reg| get_one_u64(&self.vcpu, reg);
+            Ok(UntrappedFeatures::new(
+                get(SR_ID_AA64PFR1_EL1)?,
+                Some(LateIdRegs {
+                    id_aa64isar2_el1: get(SR_ID_AA64ISAR2_EL1)?,
+                    id_aa64pfr2_el1: get(SR_ID_AA64PFR2_EL1)?,
+                    id_aa64mmfr3_el1: get(SR_ID_AA64MMFR3_EL1)?,
+                    id_aa64mmfr4_el1: get(SR_ID_AA64MMFR4_EL1)?,
+                }),
+            ))
         }
 
         pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {
@@ -931,15 +976,17 @@ mod linux_arm64 {
             } else {
                 b.id_aa64pfr0_el1
             };
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR0_EL1, pfr0);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR2_EL1, 0);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR0_EL1, pfr0)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1)?;
+            for reg in [SR_ID_AA64ISAR2_EL1, SR_ID_AA64PFR2_EL1, SR_ID_AA64MMFR3_EL1, SR_ID_AA64MMFR4_EL1] {
+                Self::apply_id_reg_nibblewise(&self.vcpu, reg, 0)?;
+            }
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1)?;
             Ok(())
         }
 
