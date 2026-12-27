@@ -20,6 +20,7 @@ mod egress;
 mod enrolled;
 pub mod enrolment;
 mod epoch_disk;
+mod epoch_memory;
 pub mod failover;
 mod gpu_rpc;
 mod gpu_session;

@@ -8,7 +8,7 @@ use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
 
 use crate::support::{Fleet, Node, eventually, until_every};
 
-const SESSION: &str = "mover";
+pub const SESSION: &str = "mover";
 /// How long a move and the death of its target take at most.
 const ENDS_WITHIN: Duration = Duration::from_secs(300);
 /// How often to look for the moment that the target has begun to receive the session, which is short before the move ends.
@@ -23,26 +23,26 @@ const COPIER: &str = "head -c 1048576 /dev/urandom > /run/source; mkdir /run/cop
 const CHECK: &str = "touch /run/stop; until [ -e /run/stopped ]; do sleep 0.1; done; cd /run/copies; ls | wc -l; for i in $(ls); do [ \"$(tail -c +$i /run/source | sha256sum)\" = \"$(sha256sum < $i)\" ] || echo $i is wrong; done";
 
 /// The session that moves, and what it shows of its own start.
-struct Session {
-    id: String,
-    boot_id: String,
-    count: u64,
+pub struct Session {
+    pub id: String,
+    pub boot_id: String,
+    pub count: u64,
     /// The workspace, which has to last as long as the session.
     _workspace: tempfile::TempDir,
 }
 
 /// Where the count of the session has got to.
-async fn count(node: &Node, vm: &str) -> Option<u64> {
+pub async fn count(node: &Node, vm: &str) -> Option<u64> {
     let output = node.exec(vm, "/", &["/bin/cat", "/run/count"], None, None).await;
     output.stdout.trim().parse().ok()
 }
 
-async fn boot_id(node: &Node, vm: &str) -> String {
+pub async fn boot_id(node: &Node, vm: &str) -> String {
     node.sh(vm, "cat /proc/sys/kernel/random/boot_id").await
 }
 
 /// Start the session on the first node, and wait until it has counted.
-async fn start(fleet: &Fleet) -> Session {
+pub async fn start(fleet: &Fleet) -> Session {
     let (id, workspace) = fleet.session(SESSION).await;
     fleet.app.sh(&id, COUNTER).await;
     eventually("the count of the session to start", || async { count(&fleet.app, &id).await.is_some_and(|count| count >= 3) }).await;

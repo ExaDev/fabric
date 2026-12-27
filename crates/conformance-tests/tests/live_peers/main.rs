@@ -6,4 +6,5 @@
 mod migrate;
 mod offload;
 mod rootfs;
+mod shadow;
 mod support;

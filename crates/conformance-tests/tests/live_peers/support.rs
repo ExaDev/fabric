@@ -153,6 +153,18 @@ impl Node {
         }
     }
 
+    /// Have this node and `other` enrol each other, and connect them.
+    pub async fn join(&self, other: &Self) {
+        let ((own_id, _), (other_id, address)) = (self.identity().await, other.identity().await);
+        for (node, host_id_hex) in [(self, other_id), (other, own_id)] {
+            let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: None, signed: None, fabric: None };
+            let answer = node.ask(request).await;
+            assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{}: {answer:?}", node.name);
+        }
+        let joined = self.ask(DaemonControlReq::JoinPeer { addr: address }).await;
+        assert!(matches!(joined, DaemonControlResp::Joined(_)), "{joined:?}");
+    }
+
     /// Boot a microVM called `name`, with a disk of its own that the node keeps and its peers may open if `durable`, and `workspace` as its `/workspace`. Returns its id.
     pub async fn boot(&self, name: &str, workspace: &Path, durable: bool, initrd: &Path) -> String {
         let request = DaemonControlReq::VmBootInteractive {
@@ -291,14 +303,7 @@ impl Fleet {
         ];
         let peer = Node::start("node-b", &defaults).await;
         let app = Node::start("node-a", &[("FABRIC_DEFAULT_ROOTFS", image.as_path())]).await;
-        let ((app_id, _), (peer_id, peer_address)) = (app.identity().await, peer.identity().await);
-        for (node, other) in [(&app, peer_id), (&peer, app_id)] {
-            let request = DaemonControlReq::EnrollPeer { host_id_hex: other, owner: None, signed: None, fabric: None };
-            let answer = node.ask(request).await;
-            assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{}: {answer:?}", node.name);
-        }
-        let joined = app.ask(DaemonControlReq::JoinPeer { addr: peer_address }).await;
-        assert!(matches!(joined, DaemonControlResp::Joined(_)), "{joined:?}");
+        app.join(&peer).await;
 
         let workspace = tempfile::tempdir().unwrap();
         let fleet = Self { app, peer, workspace, initrd, _assets: assets };

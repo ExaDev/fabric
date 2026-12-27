@@ -17,6 +17,8 @@ mod pod_network;
 #[cfg(unix)]
 pub mod qemu;
 pub mod remote_runner;
+#[cfg_attr(not(target_os = "linux"), path = "written_pages_unsupported.rs")]
+pub mod written_pages;
 
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;

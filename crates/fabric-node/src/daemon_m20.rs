@@ -43,6 +43,7 @@ use crate::failover::ClusterVmLease;
 use crate::vm_slots::{SlotContent, SlotKind};
 use crate::daemon_swap::{HandoverExtent, SwapHandover};
 use crate::epoch_disk::EpochDisk;
+use crate::epoch_memory::{EpochMemory, VmDocuments};
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 use crate::shadow_epoch::{DISK_BLOCKS_PER_BATCH, EpochPart, Unacknowledged};
@@ -449,63 +450,6 @@ pub(crate) fn write_atomic_local(target: &Path, bytes: &[u8]) -> FabricResult<()
         )));
     }
     Ok(())
-}
-
-fn is_all_zero_page(buf: &[u8]) -> bool {
-    let (chunks, rem) = buf.as_chunks::<8>();
-    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
-}
-
-fn scan_ram_dirty_pages(
-    path: &Path,
-    prev_hashes: &mut Vec<Option<[u8; 32]>>,
-    skip_zero_unseen: bool,
-) -> FabricResult<Vec<RamPageEntry>> {
-    let mut file = fs::File::open(path)
-        .map_err(|e| FabricError::Transport(format!("open ram {}: {e}", path.display())))?;
-    let mut buf = vec![0u8; RAM_PAGE_BYTES];
-    let mut dirty = Vec::new();
-    let mut page_idx = 0usize;
-    loop {
-        let mut filled = 0usize;
-        while filled < RAM_PAGE_BYTES {
-            match file.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) => return Err(FabricError::Transport(format!("read ram page: {e}"))),
-            }
-        }
-        if filled == 0 {
-            break;
-        }
-        let slice = &buf[..filled];
-        if page_idx >= prev_hashes.len() {
-            prev_hashes.resize(page_idx + 1, None);
-        }
-        let zero = is_all_zero_page(slice);
-        if zero && prev_hashes[page_idx].is_none() && skip_zero_unseen {
-            prev_hashes[page_idx] = Some([0u8; 32]);
-            page_idx += 1;
-            continue;
-        }
-        let h = if zero {
-            [0u8; 32]
-        } else {
-            *blake3::hash(slice).as_bytes()
-        };
-        if prev_hashes[page_idx] != Some(h) {
-            prev_hashes[page_idx] = Some(h);
-            dirty.push(RamPageEntry {
-                page_index: page_idx as u64,
-                data: slice.to_vec(),
-            });
-        }
-        page_idx += 1;
-        if filled < RAM_PAGE_BYTES {
-            break;
-        }
-    }
-    Ok(dirty)
 }
 
 pub(crate) fn apply_ram_pages_to_file(path: &Path, memory_bytes: u64, pages: &[RamPageEntry]) -> FabricResult<()> {
@@ -1285,11 +1229,7 @@ impl FabricDaemon {
             Err(e) => {
                 // Without the connection, the VMM lets the VM run again.
                 drop(vm);
-                return Err(match self.slots.cloud_hypervisor().take_back(src_vm_id).await {
-                    Ok(None) => e,
-                    Ok(Some(why)) => FabricError::Transport(format!("{e}; the VMM says: {why}")),
-                    Err(stopped) => FabricError::Transport(format!("{e}, and the VM does not run again: {stopped}")),
-                });
+                return Err(self.slots.cloud_hypervisor().after_failed_departure(src_vm_id, e).await);
             }
         };
         // The VM runs at its receiver, so this VMM ends, now or with its slot.
@@ -1863,7 +1803,7 @@ impl FabricDaemon {
             swap.staged(&mig_id, &begin_resp.dst_vm_id_hex);
             self.precopy_swap(&mut swap).await?;
             let mut changes = Unacknowledged::after(swap);
-            let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
+            let mut memory = EpochMemory::default();
             let mut disk = disk_path_opt.map(|path| EpochDisk::new(path, begin_resp.existing_disk_hashes));
             self
                 .push_one_shadow_epoch(
@@ -1880,16 +1820,16 @@ impl FabricDaemon {
                     &links.witnesses,
                     disk.as_mut(),
                     &mut changes,
-                    &mut prev_ram_hashes,
+                    &mut memory,
                     writable_layer2,
                     links.storage_domains,
                     policy.t_max_shadow_ms,
                     links.shadow.rtt_us,
                 )
                 .await?;
-            FabricResult::Ok((changes, prev_ram_hashes, disk))
+            FabricResult::Ok((changes, memory, disk))
         };
-        let (mut changes, mut prev_ram_hashes, mut disk) = match start.await {
+        let (mut changes, mut memory, mut disk) = match start.await {
             Ok(sent) => sent,
             Err(e) => {
                 self.abandon_shadow_start(&voters, &e).await;
@@ -1935,7 +1875,7 @@ impl FabricDaemon {
                                 &links.witnesses,
                                 disk.as_mut(),
                                 &mut changes,
-                                &mut prev_ram_hashes,
+                                &mut memory,
                                 writable_layer2,
                                 links.storage_domains,
                                 policy.t_max_shadow_ms,
@@ -2009,7 +1949,7 @@ impl FabricDaemon {
         witness_nodes: &[String],
         mut disk: Option<&mut EpochDisk>,
         changes: &mut Unacknowledged,
-        prev_ram_hashes: &mut Vec<Option<[u8; 32]>>,
+        memory: &mut EpochMemory,
         writable_layer2: bool,
         lan_storage_domains: u32,
         t_max_shadow_ms: u64,
@@ -2020,35 +1960,20 @@ impl FabricDaemon {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
         }
         let t0 = Instant::now();
-        let snap_dir = self.slots.cloud_hypervisor().slot_dir(vm_id).await?.join("shadow-snap");
         let taken = async {
-            self.slots.cloud_hypervisor().pause_and_snapshot(vm_id, &snap_dir, false).await?;
+            let documents = memory.capture(self.slots.cloud_hypervisor(), vm_id, changes).await?;
             self.collect_swap(vm_id_hex, changes).await?;
-            match disk.as_deref_mut() {
-                Some(disk) => disk.freeze(changes).await,
-                None => Ok(None),
-            }
+            let frozen_disk = match disk.as_deref_mut() {
+                Some(disk) => disk.freeze(changes).await?,
+                None => None,
+            };
+            Ok((documents, frozen_disk))
         };
-        let frozen_disk = lease.with_vm_stopped(epoch, taken).await?;
-
-        let ram_path = snap_dir.join("memory-ranges");
-        let mut ph = std::mem::take(prev_ram_hashes);
-        let (ram_pages, ph_back) = tokio::task::spawn_blocking(move || {
-            // Later than the first epoch, a page that is unknown here because a scan failed can hold something at the shadow.
-            scan_ram_dirty_pages(&ram_path, &mut ph, epoch == 1).map(|d| (d, ph))
-        })
-        .await
-        .map_err(|e| FabricError::Transport(format!("join shadow ram scan: {e}")))??;
-        *prev_ram_hashes = ph_back;
-        changes.add_ram_pages(ram_pages);
-
+        let (VmDocuments { config_json, state_json }, frozen_disk) = lease.with_vm_stopped(epoch, taken).await?;
         if let (Some(disk), Some(frozen)) = (disk, frozen_disk) {
             disk.read(frozen, changes).await?;
         }
 
-        // The memory of this epoch does not fit the state of an earlier one.
-        let read = |name| fs::read(snap_dir.join(name)).map_err(|e| FabricError::Transport(format!("read {name} of a shadow epoch: {e}")));
-        let (config_json, state_json) = (Some(read("config.json")?), Some(read("state.json")?));
         let manifest = self.pack_local_workspace(vm_id_hex).await.ok();
         if let Some(ref m) = manifest {
             for entry in &m.files {
@@ -2111,8 +2036,8 @@ impl FabricDaemon {
             epoch,
             ram_pages,
             disk_blocks,
-            config_json,
-            state_json,
+            config_json: Some(config_json),
+            state_json: Some(state_json),
             workspace_manifest: manifest,
             is_final: true,
             writable_layer2,
