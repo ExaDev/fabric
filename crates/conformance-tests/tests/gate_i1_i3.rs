@@ -86,6 +86,7 @@ fn host_profile(
         supported_runtimes: runtimes,
         arch: "x86_64".into(),
         cpu_abi_profile: "x86_64-v3".into(),
+        silicon: None,
         region: region.into(),
         fault_domain: FaultDomainTuple {
             site: site.into(),

@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod admission;
 pub mod gang_lock;
 pub mod resize_consolidate;
+pub mod silicon_gate;
 pub mod sleep_gate;
 
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_schema::clock::BootTime;
-use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, PoolPath};
+use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, PoolPath, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::resources::{EnduranceClass, PairwiseLinkTier};
 use fabric_schema::runtime::RuntimeId;
@@ -28,6 +29,7 @@ use crate::admission::{
     CapacityGrant, Ceiling, Demand, GrantId, GrantTable, PlacementScope, PoolSchedule,
 };
 use crate::gang_lock::{GangLock, HostGangLocks, gang_arbiter};
+use crate::silicon_gate::MovingGuest;
 
 /// Five first-class workload synchronicity classes governing preemption and placement priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -91,6 +93,8 @@ pub struct HostCapacityProfile {
     pub supported_runtimes: Vec<RuntimeId>,
     pub arch: String,
     pub cpu_abi_profile: String,
+    /// The processors of an ARM64 host, as [`fabric_schema::cpu_abi::Arm64HostCpu::silicon`] names them.
+    pub silicon: Option<String>,
     pub region: String,
     pub fault_domain: FaultDomainTuple,
     pub cpu_total_millis: u64,
@@ -206,6 +210,7 @@ fn link_tier_rank(tier: PairwiseLinkTier) -> u8 {
 /// What one placement asks of a host.
 #[derive(Clone, Copy)]
 struct Ask<'a> {
+    tenant_id: &'a str,
     demand: Demand,
     class: SynchronicityClass,
     /// The exercised grant and those above it.
@@ -236,6 +241,10 @@ pub struct FabricScheduler {
     placed_gangs: BTreeSet<[u8; 16]>,
     /// The gang of each active workload that is a member of one.
     gang_of: BTreeMap<EntityId, [u8; 16]>,
+    /// The owner of each host that has one. Hosts of a fabric without owners belong to whoever enrolled them, so they count as those of one owner.
+    owners: BTreeMap<HostId, PrincipalId>,
+    /// Active workloads that run on other processors than those they booted on.
+    off_origin: BTreeSet<EntityId>,
 }
 
 impl FabricScheduler {
@@ -309,6 +318,7 @@ impl FabricScheduler {
         if let Some(grant) = scope.grant {
             self.exercised.insert(workload.entity_id, grant);
         }
+        self.note_silicon(workload.entity_id, workload.host_id, scope);
         self.active.push(workload);
         Ok(())
     }
@@ -326,6 +336,7 @@ impl FabricScheduler {
             .ok_or_else(|| FabricError::NotFound("the scheduler does not know the host".into()))?;
         let chain = scope.grant.map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
         let ask = Ask {
+            tenant_id: &workload.tenant_id,
             demand: Demand { cpu_millis: workload.cpu_millis, mem_bytes: workload.mem_bytes },
             class: workload.synchronicity,
             chain: &chain,
@@ -337,6 +348,9 @@ impl FabricScheduler {
             return Ok(());
         }
         let name = &host.fault_domain.host;
+        if let Err(why) = self.check_silicon(host, &ask) {
+            return Err(FabricError::Denied(format!("{name} {why}")));
+        }
         Err(FabricError::Denied(if self.is_closed(&host.host_id) {
             format!("{name} takes no guest: its owner has taken it back, or its key is revoked")
         } else {
@@ -352,6 +366,7 @@ impl FabricScheduler {
         let index = self.active.iter().position(|w| w.entity_id == entity_id)?;
         self.exercised.remove(&entity_id);
         self.gang_of.remove(&entity_id);
+        self.off_origin.remove(&entity_id);
         Some(self.active.remove(index))
     }
 
@@ -411,10 +426,38 @@ impl FabricScheduler {
         true
     }
 
-    /// Take over what `registry` records about every machine: the budget and the pools that its owner set, whether the owner has taken it back, and whether its key is revoked. It replaces all that an earlier call took over.
+    /// Whether the processors of `host` suit the guest that is asked for and those that run there: see [`silicon_gate`].
+    fn check_silicon(&self, host: &HostCapacityProfile, ask: &Ask<'_>) -> Result<(), String> {
+        let others = || {
+            self.active.iter().filter(|w| w.host_id == host.host_id && w.tenant_id != ask.tenant_id)
+        };
+        if let Some(MovingGuest { from, origin }) = &ask.scope.moving {
+            let one_owner = self.owners.get(from) == self.owners.get(&host.host_id);
+            silicon_gate::check(origin, host.silicon.as_deref(), one_owner && others().next().is_none())?;
+        }
+        if others().any(|w| self.off_origin.contains(&w.entity_id)) {
+            return Err("runs a guest of another tenant that booted on other processors".into());
+        }
+        Ok(())
+    }
+
+    /// Record whether the workload runs on other processors than those it booted on.
+    fn note_silicon(&mut self, entity_id: EntityId, host_id: HostId, scope: &PlacementScope) {
+        let Some(moving) = &scope.moving else { return };
+        let silicon = self.hosts.get(&host_id).and_then(|host| host.silicon.as_ref());
+        if silicon != Some(&moving.origin.silicon) {
+            self.off_origin.insert(entity_id);
+        }
+    }
+
+    /// Take over what `registry` records about every machine: its owner, the budget and the pools that its owner set, whether the owner has taken it back, and whether its key is revoked. It replaces all that an earlier call took over.
     ///
     /// Nothing else sets these. The registry records only what the owner of a machine or a `machine.admin` delegate signed, so whoever calls this cannot choose them.
     pub fn follow_owners(&mut self, registry: &MachineOwnershipRegistry) {
+        self.owners = registry
+            .owners()
+            .map(|ownership| (ownership.host_id, ownership.owner_principal.clone()))
+            .collect();
         self.owner_budgets = registry
             .budgets()
             .map(|budget| {
@@ -460,11 +503,12 @@ impl FabricScheduler {
         })
     }
 
-    /// Whether `host` has the room for `demand` and every limit on it allows it: the budget of the owner, who may have taken the host back, the ceiling of each exercised grant, and the policy of each of its pools.
+    /// Whether `host` has the room for `demand` and every limit on it allows it: the budget of the owner, who may have taken the host back, the ceiling of each exercised grant, the policy of each of its pools, and the processors that a running guest needs.
     ///
     /// The locks of other gangs count as used.
     fn admits(&self, host: &HostCapacityProfile, ask: &Ask<'_>) -> bool {
         let Ask {
+            tenant_id: _,
             demand,
             class,
             chain,
@@ -472,7 +516,7 @@ impl FabricScheduler {
             now,
             gang_id,
         } = *ask;
-        if self.closed.contains(&host.host_id) {
+        if self.closed.contains(&host.host_id) || self.check_silicon(host, ask).is_err() {
             return false;
         }
         let locked: Vec<&GangLock> = self
@@ -648,6 +692,7 @@ impl FabricScheduler {
         if let Some(grant) = scope.grant {
             self.exercised.insert(req.entity_id, grant);
         }
+        self.note_silicon(req.entity_id, decision.host_id, scope);
         self.active.push(ScheduledWorkload {
             entity_id: req.entity_id,
             tenant_id: req.tenant_id.clone(),
@@ -671,6 +716,7 @@ impl FabricScheduler {
             .grant
             .map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
         let ask = Ask {
+            tenant_id: &req.tenant_id,
             demand: Demand {
                 cpu_millis: req.cpu_millis,
                 mem_bytes: req.mem_bytes,
@@ -928,6 +974,8 @@ impl FabricScheduler {
             .grant
             .map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
         let ask = Ask {
+            // The reservation does not say whose the gang is, so every tenant counts as another.
+            tenant_id: "",
             demand: Demand {
                 cpu_millis: spec.per_member_cpu,
                 mem_bytes: spec.per_member_mem,
@@ -1068,6 +1116,7 @@ mod tests {
             supported_runtimes: runtimes,
             arch: "x86_64".into(),
             cpu_abi_profile: "x86_64-v3".into(),
+            silicon: None,
             region: region.into(),
             fault_domain: FaultDomainTuple {
                 site: site.into(),

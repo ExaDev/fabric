@@ -167,6 +167,7 @@ fn profile(meta: &PeerMeta, any_arch: bool) -> HostCapacityProfile {
         supported_runtimes,
         arch: arch.clone(),
         cpu_abi_profile: arch,
+        silicon: meta.core_vmm.as_ref().and_then(|vmm| vmm.host_cpu.as_ref()).map(|cpu| cpu.silicon.clone()),
         region: "fleet".to_string(),
         fault_domain: FaultDomainTuple {
             site: "fleet".to_string(),

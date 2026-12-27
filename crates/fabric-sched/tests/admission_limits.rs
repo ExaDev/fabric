@@ -12,6 +12,7 @@ use fabric_sched::admission::{
     PoolWindow,
 };
 use fabric_sched::gang_lock::gang_arbiter;
+use fabric_sched::silicon_gate::MovingGuest;
 use fabric_sched::{
     ArbiterClaim, FabricScheduler, GangPlacementSpec, GangReservation, ScheduledWorkload, StorageUse,
     SynchronicityClass, WorkloadPlacementRequest,
@@ -21,7 +22,9 @@ use fabric_schema::ownership::{
     MachineBudget, MachineEnrolmentProof, MachineOwnershipCertificate, MachinePools,
     MachineRevocation, PrincipalAuthority, PrincipalKeyset, statement_digest,
 };
+use fabric_schema::cpu_abi::GuestOrigin;
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::{AttestationProfile, GuestIntegrationLevel, VcpuElasticityMode};
 use fabric_traits::{FabricError, FabricResult};
 use support::{HOST_CPU, HOST_MEM, SITE, at, entity, host, key, runtime, scheduler};
 
@@ -71,7 +74,12 @@ impl Machines {
     }
 
     fn enrol(&mut self, byte: u8) -> FabricResult<MachineOwnership> {
-        let owner_principal = PrincipalId("owner".into());
+        self.enrol_for("owner", OWNER, byte)
+    }
+
+    /// Enrol host `byte` for the principal `name`, which has the key `device`.
+    fn enrol_for(&mut self, name: &str, device: u8, byte: u8) -> FabricResult<MachineOwnership> {
+        let owner_principal = PrincipalId(name.into());
         let proof = MachineEnrolmentProof {
             host_id: host(byte),
             owner_principal: owner_principal.clone(),
@@ -85,7 +93,7 @@ impl Machines {
             follows: statement_digest(&proof.payload),
             signer_keyset_epoch: 1,
         }
-        .sign(&[&key(OWNER)])?;
+        .sign(&[&key(device)])?;
         self.quorum
             .enrol_machine(&mut self.registry, &proof, certificate)
     }
@@ -182,14 +190,14 @@ fn grant(grant_id: [u8; 16], parent: Option<[u8; 16]>, ceiling: Ceiling) -> Capa
 fn under(grant: [u8; 16]) -> PlacementScope {
     PlacementScope {
         grant: Some(grant),
-        quorum_time_ms: None,
+        ..PlacementScope::default()
     }
 }
 
 fn at_time(quorum_time_ms: u64) -> PlacementScope {
     PlacementScope {
-        grant: None,
         quorum_time_ms: Some(quorum_time_ms),
+        ..PlacementScope::default()
     }
 }
 
@@ -703,4 +711,121 @@ fn a_schedule_that_has_no_single_answer_is_refused() {
     scheduler([1])
         .set_pool_schedule(schedule(vec![window(10, 20), window(0, 10)]))
         .unwrap();
+}
+
+/// Host `byte` with the processors `silicon`.
+fn give_silicon(sched: &mut FabricScheduler, byte: u8, silicon: Option<&str>) {
+    let mut profile = support::profile(SITE, byte);
+    profile.silicon = silicon.map(str::to_owned);
+    sched.upsert_host(profile);
+}
+
+/// The running guest `id` of `tenant`, on host `byte`.
+fn guest(id: u8, tenant: &str, byte: u8) -> ScheduledWorkload {
+    ScheduledWorkload {
+        entity_id: entity(id),
+        tenant_id: tenant.into(),
+        host_id: host(byte),
+        runtime_id: runtime(),
+        synchronicity: RealTimeInteractive,
+        cpu_millis: 1,
+        mem_bytes: 1,
+    }
+}
+
+/// The scope of a guest that booted on processors `a` of host 1, where it runs, and moves.
+fn moving(elasticity: VcpuElasticityMode, level: GuestIntegrationLevel, attestation: AttestationProfile) -> PlacementScope {
+    let origin = GuestOrigin { silicon: "a".into(), elasticity, level, attestation };
+    PlacementScope { moving: Some(MovingGuest { from: host(1), origin }), ..PlacementScope::default() }
+}
+
+fn refusal(outcome: FabricResult<()>) -> String {
+    match outcome {
+        Err(FabricError::Denied(why)) => why,
+        other => panic!("expected a refusal: {other:?}"),
+    }
+}
+
+/// Hosts 1 and 2 have processors `a` and `b`, and one owner.
+fn two_kinds_of_silicon() -> (FabricScheduler, Machines) {
+    let machines = Machines::new([1, 2]);
+    let mut sched = FabricScheduler::new();
+    give_silicon(&mut sched, 1, Some("a"));
+    give_silicon(&mut sched, 2, Some("b"));
+    sched.follow_owners(&machines.registry);
+    (sched, machines)
+}
+
+#[test]
+fn a_running_guest_changes_silicon_only_with_all_its_vcpus_online() {
+    use GuestIntegrationLevel::{BlackBox, FullAgent};
+    use VcpuElasticityMode::{AcpiHotplug, Fixed, OriginMaxVcpusCpuset, PsciHotplug};
+    let (sched, _) = two_kinds_of_silicon();
+    let check = |byte, mode, level| {
+        sched.check(&guest(1, "t", byte), &moving(mode, level, AttestationProfile::SignedArtifactOnly), at(0))
+    };
+    for (mode, level) in [(OriginMaxVcpusCpuset, FullAgent), (Fixed, FullAgent), (Fixed, BlackBox)] {
+        assert_eq!(check(2, mode, level), Ok(()), "{mode:?} {level:?}");
+    }
+    for mode in [PsciHotplug, AcpiHotplug] {
+        assert!(refusal(check(2, mode, FullAgent)).contains("offline"), "{mode:?}");
+        assert_eq!(check(1, mode, FullAgent), Ok(()), "the same processors take it");
+    }
+
+    assert!(refusal(check(2, OriginMaxVcpusCpuset, BlackBox)).contains("no agent"));
+
+    // The choice of a host goes by the same rule.
+    let ask = request(1, RealTimeInteractive, takes(1));
+    let only_at_home = moving(PsciHotplug, FullAgent, AttestationProfile::SignedArtifactOnly);
+    assert_eq!(sched.choose_host(&ask, &only_at_home, at(0)).map(|chosen| chosen.host_id), Ok(host(1)));
+}
+
+#[test]
+fn a_guest_with_a_hardware_quote_never_changes_silicon() {
+    let (sched, _) = two_kinds_of_silicon();
+    let quote = AttestationProfile::HardwareTeeQuote { tee_kind: "cca".into() };
+    for attestation in [quote, AttestationProfile::SignedWorkerQuote] {
+        let scope = moving(VcpuElasticityMode::OriginMaxVcpusCpuset, GuestIntegrationLevel::FullAgent, attestation);
+        assert!(refusal(sched.check(&guest(1, "t", 2), &scope, at(0))).contains("attestation"));
+        assert_eq!(sched.check(&guest(1, "t", 1), &scope, at(0)), Ok(()));
+    }
+}
+
+#[test]
+fn a_host_that_does_not_tell_its_silicon_takes_no_running_guest() {
+    let (mut sched, _) = two_kinds_of_silicon();
+    give_silicon(&mut sched, 2, None);
+    let scope = moving(VcpuElasticityMode::Fixed, GuestIntegrationLevel::BlackBox, AttestationProfile::SignedArtifactOnly);
+    assert!(refusal(sched.check(&guest(1, "t", 2), &scope, at(0))).contains("does not say"));
+}
+
+#[test]
+fn a_guest_changes_silicon_only_among_those_who_trust_each_other() {
+    let scope = || {
+        moving(VcpuElasticityMode::OriginMaxVcpusCpuset, GuestIntegrationLevel::FullAgent, AttestationProfile::SignedArtifactOnly)
+    };
+    // Another owner has host 3, which has the processors of host 2.
+    let (mut sched, mut machines) = two_kinds_of_silicon();
+    machines.quorum = ControlQuorum::new(
+        host(OWNER),
+        vec![host(OWNER)],
+        [1, 2, 3].map(|byte| (host(byte), key(byte).verifying_key())).into_iter().collect(),
+    );
+    machines.enrol_for("stranger", STRANGER, 3).unwrap();
+    give_silicon(&mut sched, 3, Some("b"));
+    sched.follow_owners(&machines.registry);
+    assert!(refusal(sched.check(&guest(1, "t", 3), &scope(), at(0))).contains("another owner"));
+
+    // A host with a guest of another tenant does not take it.
+    sched.admit(guest(2, "other", 2), &PlacementScope::default(), at(0)).unwrap();
+    assert!(refusal(sched.admit(guest(1, "t", 2), &scope(), at(0))).contains("another tenant"));
+    sched.finish(entity(2)).unwrap();
+
+    // Once it is there, no other tenant follows, and its own may.
+    sched.admit(guest(1, "t", 2), &scope(), at(0)).unwrap();
+    let default = PlacementScope::default();
+    assert!(refusal(sched.check(&guest(2, "other", 2), &default, at(0))).contains("another tenant"));
+    assert_eq!(sched.check(&guest(3, "t", 2), &default, at(0)), Ok(()));
+    sched.finish(entity(1)).unwrap();
+    assert_eq!(sched.check(&guest(2, "other", 2), &default, at(0)), Ok(()));
 }

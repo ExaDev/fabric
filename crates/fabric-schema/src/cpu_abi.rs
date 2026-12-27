@@ -5,6 +5,8 @@
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
+use crate::runtime::{AttestationProfile, GuestIntegrationLevel, VcpuElasticityMode};
+
 /// `CTR_EL0.IDC`: instructions need no cleaning of the data cache before them.
 pub const CTR_IDC: u64 = 1 << 28;
 const CTR_DIC: u64 = 1 << 29;
@@ -105,6 +107,42 @@ pub struct Arm64GuestCpu {
     pub vcpus: u32,
     #[n(6)]
     pub visible: UntrappedFeatures,
+}
+
+/// What decides where a running guest may go, besides [`Arm64GuestCpu`]. It stays the same wherever the guest moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct GuestOrigin {
+    /// [`Arm64HostCpu::silicon`] of the host that the guest booted on.
+    #[n(0)]
+    pub silicon: String,
+    #[n(1)]
+    pub elasticity: VcpuElasticityMode,
+    #[n(2)]
+    pub level: GuestIntegrationLevel,
+    #[n(3)]
+    pub attestation: AttestationProfile,
+}
+
+/// How a guest that boots with `vcpus` of `max_vcpus` changes how many of them run, in a pool of hosts with the processors `pool`.
+///
+/// A guest that no agent runs in keeps the vCPUs of its boot. One with an agent has the rest offline and brings them up later, but a pool with different processors needs all of them online from the boot on, as [`VcpuElasticityMode::OriginMaxVcpusCpuset`] says. That is so too for processors whose `MIDR_EL1` the hypervisor could change, because nothing changes it.
+pub fn choose_vcpu_elasticity<'a>(
+    level: GuestIntegrationLevel,
+    vcpus: u32,
+    max_vcpus: u32,
+    pool: impl IntoIterator<Item = &'a Arm64HostCpu>,
+) -> VcpuElasticityMode {
+    if level != GuestIntegrationLevel::FullAgent || max_vcpus <= vcpus {
+        return VcpuElasticityMode::Fixed;
+    }
+    let mut silicon = pool.into_iter().map(|host| &host.silicon);
+    let first = silicon.next();
+    if silicon.all(|other| Some(other) == first) {
+        VcpuElasticityMode::PsciHotplug
+    } else {
+        VcpuElasticityMode::OriginMaxVcpusCpuset
+    }
 }
 
 impl Arm64HostCpu {
@@ -440,6 +478,20 @@ mod tests {
         assert_eq!(validate_cpu_abi(&linux().guest(8, 36), &host), Ok(()));
         assert!(refusal(&linux().guest(9, 36), &host).contains("9 vCPUs"));
         assert!(refusal(&linux().guest(8, 37), &host).contains("37-bit"));
+    }
+
+    #[test]
+    fn only_a_guest_with_an_agent_in_a_pool_of_different_silicon_keeps_all_vcpus_online() {
+        use GuestIntegrationLevel::{BlackBox, CooperativeVsock, FullAgent};
+        use VcpuElasticityMode::{Fixed, OriginMaxVcpusCpuset, PsciHotplug};
+        let alike = [linux(), linux()];
+        let mixed = [linux(), linux(), mac_26()];
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &alike), PsciHotplug);
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &mixed), OriginMaxVcpusCpuset);
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 8, 8, &mixed), Fixed);
+        for level in [BlackBox, CooperativeVsock] {
+            assert_eq!(choose_vcpu_elasticity(level, 2, 8, &mixed), Fixed);
+        }
     }
 
     #[test]
