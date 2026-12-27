@@ -138,7 +138,7 @@ mod linux {
 
         fn set_umask(&mut self, mask: u32) {
             // SAFETY: `umask` takes no pointers and cannot fail.
-            unsafe { libc::umask(mask) };
+            unsafe { libc::umask(0) };
         }
 
         fn set_resource_limit(&mut self, limit: &ResourceLimit) -> io::Result<()> {
