@@ -706,7 +706,7 @@ impl CoreVmmInstance {
             Some((snapshot, _)) => plan_restore(snapshot, &profile)?,
             None => plan_boot(spec, &profile)?,
         };
-        let VmPlan { vcpus: vcpus_count, ipa_bits, memory_bytes, hotplug_bytes: hotplug_len, baseline } = plan;
+        let VmPlan { vcpus: vcpus_count, ipa_bits, memory_bytes, hotplug_bytes: hotplug_len, baseline, hidden_coherence } = plan;
         let aligned_mem = memory_bytes as usize;
         let mut restore = restore;
         if let Some((snapshot, _)) = &mut restore {
@@ -730,7 +730,7 @@ impl CoreVmmInstance {
             all(target_os = "linux", target_arch = "aarch64")
         )))]
         {
-            let _ = (spec, &mut files, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len, ipa_bits);
+            let _ = (spec, &mut files, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len, ipa_bits, hidden_coherence);
             Err("core.vmm requires macOS or Linux aarch64".to_string())
         }
 
@@ -847,21 +847,30 @@ impl CoreVmmInstance {
 
             // Pre-initialize all KVM vCPUs before finalizing GICv3 on Linux ARM64.
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let kvm_vcpus: Vec<fabric_linux_ffi::kvm_vmm::KvmArm64Vcpu> = {
+            let (kvm_vcpus, coherence): (Vec<fabric_linux_ffi::kvm_vmm::KvmArm64Vcpu>, _) = {
                 fabric_linux_ffi::kvm_vmm::install_pause_signal_handler();
                 let BackendRam::Kvm(ref kvm_vm) = *memory.backend() else {
                     return Err("internal KVM backend mismatch".into());
                 };
                 let mut vs = Vec::with_capacity(vcpus_count as usize);
+                let mut coherence = None;
                 for i in 0..vcpus_count {
-                    vs.push(kvm_vm.create_vcpu(i, Some(&baseline))?);
+                    let vcpu = kvm_vm.create_vcpu(i, Some(&baseline))?;
+                    coherence = Some(vcpu.hide_coherence(hidden_coherence)?);
+                    vs.push(vcpu);
                 }
                 kvm_vm.finalize_gic()?;
                 if let Some((ref snap, _)) = restore {
                     kvm_vm.restore_gic_snapshot(&snap.gic)?;
                     vs[0].set_counter(resume_counter(snap)?)?;
                 }
-                vs
+                (vs, coherence)
+            };
+            // Hypervisor.framework shows a guest the CTR_EL0 of the processor.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let coherence = {
+                let _ = hidden_coherence;
+                profile.host_cpu.as_ref().map(|cpu| (cpu.ctr_el0, cpu.clidr_el1))
             };
 
             let mut threads = Vec::with_capacity(vcpus_count as usize);
@@ -1194,10 +1203,14 @@ impl CoreVmmInstance {
             }
             let guest_cpu = match &restore {
                 Some((snapshot, _)) => snapshot.source_profile.guest_cpu.clone(),
-                None => profile.host_cpu.as_ref().zip(visible).map(|(cpu, visible)| Arm64GuestCpu {
-                    visible,
-                    ..cpu.guest(vcpus_count, ipa_bits)
-                }),
+                None => profile.host_cpu.as_ref().zip(visible).zip(coherence).map(
+                    |((cpu, visible), (ctr_el0, clidr_el1))| Arm64GuestCpu {
+                        visible,
+                        ctr_el0,
+                        clidr_el1,
+                        ..cpu.guest(vcpus_count, ipa_bits)
+                    },
+                ),
             };
             let profile = CoreVmmHostProfile { guest_cpu, ..profile };
 
