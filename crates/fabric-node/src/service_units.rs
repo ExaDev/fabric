@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 
-/// Render a hardened Linux `systemd` service unit for `fabricd`.
+/// Render a hardened Linux `systemd` service unit for `fabricd`, which has the control groups below its own to itself and holds microVMs to their processors with them.
 pub fn render_systemd_unit(
     bin_path: &Path,
     state_dir: &Path,
@@ -26,6 +26,7 @@ PrivateTmp=yes\n\
 ProtectSystem=strict\n\
 ReadWritePaths={}\n\
 RuntimeDirectory=fabric\n\
+Delegate=yes\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n",

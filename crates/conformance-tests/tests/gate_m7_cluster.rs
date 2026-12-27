@@ -220,6 +220,7 @@ async fn gate_m7_three_daemon_cluster_cas_replication_exec_and_restart() {
         d1.listen_addr(),
         &sock1,
     );
+    assert!(unit.contains("Delegate=yes"));
     assert!(unit.contains("[Service]") && unit.contains("ExecStart=/usr/local/bin/fabricd"));
 
     let plist = render_launchd_plist(

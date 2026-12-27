@@ -217,6 +217,13 @@ fn handle_req(
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
+        CoreVmmWorkerReq::SetCpuBudget { active_vcpus } => match inst {
+            Some(vm) => match vm.set_active_vcpus(active_vcpus) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
     }
 }
 

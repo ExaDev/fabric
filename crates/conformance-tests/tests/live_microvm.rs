@@ -5,8 +5,10 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -17,7 +19,8 @@ use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlRe
 use fabric_node::routes::{Route, RouteSecret, Secret};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::egress::{EgressRoute, Injection};
-use fabric_schema::guest_rpc::SecretFile;
+use fabric_guest_init::agent::{read_frame, write_frame};
+use fabric_schema::guest_rpc::{ACTIVE_VCPUS_FLAG, GuestAgentReq, GuestAgentResp, SecretFile};
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::route::LoopbackScope;
 use fabric_schema::runtime::RuntimeId;
@@ -218,6 +221,11 @@ impl Host {
 
     /// Like [`Self::boot_in`], with the kernel that the environment variable `kernel` names.
     async fn boot_on(&self, name: &str, network_namespace: Option<String>, kernel: &str) -> String {
+        self.boot_with(name, network_namespace, kernel, 1, "").await
+    }
+
+    /// Like [`Self::boot_on`], with `vcpus` and with `words` on the command line of the kernel.
+    async fn boot_with(&self, name: &str, network_namespace: Option<String>, kernel: &str, vcpus: u32, words: &str) -> String {
         let initrd = self.dir.path().join("initrd.cpio");
         let probe = path_from("FABRIC_TEST_GUEST_PROBE");
         let archive = build_guest_initrd_cpio_with_extras(
@@ -230,8 +238,8 @@ impl Host {
         let request = DaemonControlReq::VmBootInteractive {
             kernel_path: path_from(kernel).display().to_string(),
             initrd_path: Some(initrd.display().to_string()),
-            cmdline: "panic=-1".into(),
-            vcpus: 1,
+            cmdline: format!("panic=-1 {words}"),
+            vcpus,
             memory_bytes: MEMORY,
             runtime_id: Some(RuntimeId::CORE_KVM.into()),
             workspace_dir: None,
@@ -303,6 +311,18 @@ impl Host {
             root: root.map(Into::into),
         })
         .await
+    }
+
+    /// Ask the agent in the microVM `vm` itself, as `fabricd` does.
+    fn ask_agent(&self, vm: &str, request: &GuestAgentReq) -> GuestAgentResp {
+        let mut stream = UnixStream::connect(self.state().join("ch-vms").join(vm).join("vmm.vsock")).unwrap();
+        stream.write_all(b"CONNECT 5000\n").unwrap();
+        let mut byte = [0];
+        while byte != *b"\n" {
+            stream.read_exact(&mut byte).unwrap();
+        }
+        write_frame(&mut stream, request).unwrap();
+        read_frame(&mut stream).unwrap()
     }
 
     async fn publish(&self, vm: &str, guest_port: u16, scope: LoopbackScope) -> u16 {
@@ -924,4 +944,36 @@ async fn microvms_reach_each_other_by_the_addresses_of_their_fabric() {
     reaches(&one, &web, &mover_vip).await;
     reaches(&other, &new_vm_id_hex, &web_vip).await;
     reaches(&other, &db, &mover_vip).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_guest_uses_some_of_its_vcpus_while_all_stay_online() {
+    /// Prints which vCPUs each process of the guest may use that is no thread of the kernel, without repeats.
+    const ALLOWED: &str = r#"for dir in /proc/[0-9]*; do
+        if tr -d '\0' < $dir/cmdline 2>/dev/null | grep -q .; then sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' $dir/task/*/status; fi
+    done | sort -u"#;
+
+    let host = Host::start(None).await;
+    let vm = host.boot_with("elastic", None, "FABRIC_TEST_KERNEL", 4, &format!("{ACTIVE_VCPUS_FLAG}2")).await;
+    let online = "cat /sys/devices/system/cpu/online";
+    assert_eq!(host.sh(&vm, ALLOWED).await, "0-1\n");
+    assert_eq!(host.sh(&vm, online).await, "0-3\n");
+    // One that goes on over the changes, and one that chose a vCPU for itself.
+    host.sh(&vm, "sleep 1000 >/dev/null 2>&1 & echo $! > /tmp/before; taskset 1 sleep 1000 >/dev/null 2>&1 & echo $! > /tmp/chosen").await;
+
+    let use_vcpus = |count| host.ask_agent(&vm, &GuestAgentReq::SetActiveVcpus { count });
+    assert_eq!(use_vcpus(3), GuestAgentResp::Ack);
+    assert_eq!(host.sh(&vm, "sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/$(cat /tmp/before)/status /proc/$(cat /tmp/chosen)/status /proc/1/status").await, "0-2\n0\n0-2\n");
+    assert_eq!(host.sh(&vm, "cat /sys/fs/cgroup/fabric-workloads/cpuset.cpus.effective").await, "0-2\n");
+
+    assert_eq!(use_vcpus(1), GuestAgentResp::Ack);
+    assert_eq!(host.sh(&vm, ALLOWED).await, "0\n");
+    assert_eq!(host.sh(&vm, online).await, "0-3\n");
+    for refused in [GuestAgentReq::SetActiveVcpus { count: 5 }, GuestAgentReq::SetActiveVcpus { count: 0 }, GuestAgentReq::SetOnlineVcpus { count: 5 }] {
+        let answer = host.ask_agent(&vm, &refused);
+        assert!(matches!(answer, GuestAgentResp::Error { .. }), "{refused:?}: {answer:?}");
+    }
+    assert_eq!(host.ask_agent(&vm, &GuestAgentReq::SetOnlineVcpus { count: 3 }), GuestAgentResp::Ack);
+    assert_eq!(host.sh(&vm, online).await, "0-2\n");
 }

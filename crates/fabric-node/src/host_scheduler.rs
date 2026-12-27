@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_sched::admission::{Demand, PlacementScope};
+use fabric_sched::silicon_gate::MovingGuest;
 use fabric_sched::{
     FabricScheduler, HostCapacityProfile, ScheduledWorkload, StoragePoolHeadroom, StorageUse,
     SynchronicityClass, WorkloadPlacementRequest,
 };
 use fabric_schema::clock::BootTime;
+use fabric_schema::cpu_abi::GuestOrigin;
 use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, derive_entity_id};
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{FabricError, FabricResult};
@@ -73,6 +75,13 @@ pub(crate) struct Wanted<'a> {
     pub(crate) arch: Option<&'a str>,
     pub(crate) gpu: bool,
     pub(crate) demand: Demand,
+    /// The guest that goes on running there, or `None` for one that boots.
+    pub(crate) moving: Option<&'a MovingGuest>,
+}
+
+/// The scope of a guest of the fleet, which uses no grant.
+fn scope(moving: Option<&MovingGuest>) -> PlacementScope {
+    PlacementScope { moving: moving.cloned(), ..PlacementScope::default() }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -249,13 +258,14 @@ impl HostScheduler {
         profile: HostCapacityProfile,
         class: SynchronicityClass,
         size: Demand,
+        moving: Option<&MovingGuest>,
     ) -> FabricResult<GuestRoom> {
         let host_id = profile.host_id;
         let mut state = self.state();
         state.sched.upsert_host(profile);
         let entity_id = derive_entity_id(&host_id.0, &state.given.to_le_bytes())
             .map_err(|error| FabricError::InvalidState(format!("id of a workload: {error}")))?;
-        state.sched.admit(workload(entity_id, host_id, class, size)?, &PlacementScope::default(), BootTime::now())?;
+        state.sched.admit(workload(entity_id, host_id, class, size)?, &scope(moving), BootTime::now())?;
         state.given += 1;
         Ok(GuestRoom { scheduler: self.clone(), entity_id })
     }
@@ -277,12 +287,12 @@ impl HostScheduler {
         Ok(state.sched.room(&peer.host_id))
     }
 
-    /// Whether `peer` takes a microVM of `size`. Fails with `Denied` if it does not.
-    pub(crate) fn check(&self, peer: &PeerMeta, size: Demand) -> FabricResult<()> {
+    /// Whether `peer` takes a microVM of `size`, which goes on running there if it is `moving`. Fails with `Denied` if it does not.
+    pub(crate) fn check(&self, peer: &PeerMeta, size: Demand, moving: Option<&MovingGuest>) -> FabricResult<()> {
         let mut state = self.state();
         state.hear(peer, false)?;
         let asked = workload(ASKED, peer.host_id, INTERACTIVE, size)?;
-        state.sched.check(&asked, &PlacementScope::default(), BootTime::now())
+        state.sched.check(&asked, &scope(moving), BootTime::now())
     }
 
     /// The best of this host and its peers for a microVM. Fails with `Denied` when none takes it.
@@ -321,7 +331,7 @@ impl HostScheduler {
                 preferred_peer: None,
                 queued_since_boot: now,
             };
-            match state.sched.choose_host(&request, &PlacementScope::default(), now) {
+            match state.sched.choose_host(&request, &scope(wanted.moving), now) {
                 Ok(decision) => return Ok(decision.host_id),
                 Err(error) => refusal = error,
             }
@@ -349,9 +359,20 @@ impl FabricDaemon {
         vcpus: u32,
         memory_bytes: u64,
     ) -> FabricResult<GuestRoom> {
+        self.admit_running_guest(vm_name, vcpus, memory_bytes, None).await
+    }
+
+    /// [`Self::admit_guest`] for one that runs elsewhere, and goes on doing so here if it is `moving`.
+    pub(crate) async fn admit_running_guest(
+        &self,
+        vm_name: Option<&str>,
+        vcpus: u32,
+        memory_bytes: u64,
+        moving: Option<&MovingGuest>,
+    ) -> FabricResult<GuestRoom> {
         let size = demand(vcpus, memory_bytes);
         let class = if vm_name.is_some_and(is_warm_vm) { SynchronicityClass::ElasticBatch } else { INTERACTIVE };
-        let admit = || self.scheduler.admit(profile(&self.local_meta(), false), class, size);
+        let admit = || self.scheduler.admit(profile(&self.local_meta(), false), class, size, moving);
         let refusal = match admit() {
             Ok(room) => return Ok(room),
             Err(error) => error,
@@ -403,7 +424,29 @@ impl FabricDaemon {
 
     /// Whether `peer` takes a microVM of this size. Fails with `Denied` if it does not.
     pub(crate) fn check_target(&self, peer: &PeerMeta, vcpus: u32, memory_bytes: u64) -> FabricResult<()> {
-        self.scheduler.check(peer, demand(vcpus, memory_bytes))
+        self.scheduler.check(peer, demand(vcpus, memory_bytes), None)
+    }
+
+    /// Whether `peer` takes a `core.vmm` guest of this size that runs here, and that goes on running there with the processors of `peer`.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` if it does not, and for a guest without an `origin`.
+    pub(crate) fn check_running_target(
+        &self,
+        peer: &PeerMeta,
+        vcpus: u32,
+        memory_bytes: u64,
+        origin: Option<&GuestOrigin>,
+    ) -> FabricResult<()> {
+        let moving = self.moving_from(self.identity.host_id, origin)?;
+        self.scheduler.check(peer, demand(vcpus, memory_bytes), Some(&moving))
+    }
+
+    /// A `core.vmm` guest of `origin` that runs on the host `from`. Fails with `Denied` without an origin, as an older daemon leaves it.
+    pub(crate) fn moving_from(&self, from: HostId, origin: Option<&GuestOrigin>) -> FabricResult<MovingGuest> {
+        let origin = origin.ok_or_else(|| FabricError::Denied("nothing says on which processors the guest booted".into()))?;
+        Ok(MovingGuest { from, origin: origin.clone() })
     }
 
     /// Choose where a microVM runs: on `target_peer` if it is named, else on the best host. `None` is this host, which decides on it when it starts.
@@ -428,11 +471,11 @@ impl FabricDaemon {
                 return Ok(None);
             }
             let peer = self.resolve_target_peer(target).await?;
-            self.scheduler.check(&peer.meta, size)?;
+            self.scheduler.check(&peer.meta, size, None)?;
             return Ok(Some(peer));
         }
         let mut peers = self.peer_entries().await;
-        let wanted = Wanted { arch: required_arch, gpu: required_gpu, demand: size };
+        let wanted = Wanted { arch: required_arch, gpu: required_gpu, demand: size, moving: None };
         let chosen = self.scheduler.choose(&self.local_meta(), &peers, wanted)?;
         // This host is not among its peers.
         let index = peers.iter().position(|peer| peer.meta.host_id == chosen);
@@ -553,13 +596,17 @@ impl FabricDaemon {
 
     /// Move the microVM `vm_id_hex` of this host to the best peer that takes it.
     async fn move_away(&self, vm_id_hex: &str) -> FabricResult<()> {
-        let info = self.vms.lock().await.get(vm_id_hex).map(|vm| vm.info.clone());
-        let info = info.ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        let found = self.vms.lock().await.get(vm_id_hex).map(|vm| (vm.info.clone(), vm.guest_origin.clone()));
+        let (info, origin) = found.ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
         if info.vm_name.as_deref().is_some_and(is_warm_vm) {
             return Err(FabricError::Unsupported("it only waits for commands".into()));
         }
         let arch = Some(std::env::consts::ARCH);
-        let peer = self.select_placement_peer(None, arch, false, info.vcpus, info.memory_bytes).await?;
+        let moving = origin.map(|origin| MovingGuest { from: self.identity.host_id, origin });
+        let wanted = Wanted { arch, gpu: false, demand: demand(info.vcpus, info.memory_bytes), moving: moving.as_ref() };
+        let peers = self.peer_entries().await;
+        let chosen = self.scheduler.choose(&self.local_meta(), &peers, wanted)?;
+        let peer = peers.into_iter().find(|peer| peer.meta.host_id == chosen);
         let peer = peer.ok_or_else(|| FabricError::InvalidState("this host was opened again".into()))?;
         self.vm_migrate(vm_id_hex, &peer.meta.node_name).await.map(drop)
     }
@@ -601,10 +648,11 @@ mod tests {
     use crate::daemon::{PeerFrameOp, sign_peer_frame};
     use crate::daemon_m20::LiveMigBeginReq;
     use crate::daemon_m21::CoreVmmMigBeginReq;
-    use crate::daemon_m21::tests::{host_profile, staged_vm};
+    use crate::daemon_m21::tests::{SILICON, host_profile, origin_on, staged_vm};
     use crate::enrolment::tests::{enrol_for, set_budget};
     use crate::offload::warm_vm_name;
     use crate::workspace::LocalHostCapabilities;
+    use fabric_schema::runtime::VcpuElasticityMode;
 
     const OWNER: &str = "alice";
     const MEMORY: u64 = 256 << 20;
@@ -706,6 +754,7 @@ mod tests {
             for_shadow: true,
             shadow_peer_node: Some("a".into()),
             source_profile: host_profile("linux", 4096, 25_000_000),
+            origin: Some(origin_on(SILICON, VcpuElasticityMode::Fixed)),
         };
         let moves = [
             (PeerFrameOp::LiveMigBegin, minicbor::to_vec(kvm).unwrap()),

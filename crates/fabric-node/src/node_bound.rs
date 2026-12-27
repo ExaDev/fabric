@@ -114,6 +114,7 @@ impl FabricDaemon {
 pub(crate) mod tests {
     use fabric_schema::clock::BootTime;
     use fabric_schema::lease::Digest32;
+    use fabric_schema::runtime::VcpuElasticityMode;
     use fabric_traits::NodeBoundHandler;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
@@ -122,6 +123,7 @@ pub(crate) mod tests {
     use crate::daemon::tests::{enrolled_pair, enrolled_pair_on, track_fake_vm};
     use crate::daemon::{PeerFrameOp, RemoteVmMigrateReq, sign_peer_frame};
     use crate::daemon_m20::{LiveMigCutoverReq, LiveMigStaging};
+    use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     use crate::daemon_m21::{CoreVmmMigCutoverReq, CoreVmmMigStaging};
     use crate::vm_slots::{SlotContent, SlotKind};
     use crate::peer_paths::tests::all_near;
@@ -278,6 +280,7 @@ pub(crate) mod tests {
             serial_log: dir.join("serial.log"),
             created_at_boot_ms: BootTime::now().as_millis(),
             for_shadow,
+            origin: origin_on("a", VcpuElasticityMode::Fixed),
         }
     }
 
@@ -346,7 +349,11 @@ pub(crate) mod tests {
     /// Two hosts and a witness at a direct link, which declare these storage domains.
     async fn three_near_hosts(dir: &Path, domains: [Option<&str>; 3]) -> [FabricDaemon; 2] {
         let [of_a, of_b, of_witness] = domains.map(|name| name.map(str::to_owned));
-        let host_caps = |storage_domain| LocalHostCapabilities { storage_domain, ..LocalHostCapabilities::probe() };
+        let host_caps = |storage_domain| LocalHostCapabilities {
+            storage_domain,
+            core_vmm_profile: Some(host_profile("linux", 4096, 25_000_000)),
+            ..LocalHostCapabilities::probe()
+        };
         let [mut a, b] = enrolled_pair_on(dir, [host_caps(of_a), host_caps(of_b)]).await;
         all_near(&mut a);
         let mut peers = a.peers.lock().await;
@@ -400,6 +407,7 @@ pub(crate) mod tests {
                     let mut vms = a.vms.lock().await;
                     let vm = vms.get_mut(&vm).unwrap();
                     vm.live_ch = !core_vmm;
+                    vm.guest_origin = core_vmm.then(|| origin_on(SILICON, VcpuElasticityMode::Fixed));
                     // No worker listens there, which is found out after the admission.
                     vm.live_core_vmm_sock = core_vmm.then(|| tmp.path().join("no-worker.sock"));
                 }

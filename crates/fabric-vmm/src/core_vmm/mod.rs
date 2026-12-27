@@ -5,6 +5,8 @@
 
 #[cfg(unix)]
 mod clock;
+#[cfg(target_os = "linux")]
+mod cpu_cgroup;
 pub mod devices;
 pub mod driver;
 pub mod fdt;
@@ -26,6 +28,8 @@ pub mod requests;
 pub mod shares;
 #[cfg(unix)]
 pub mod swap;
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+mod time_share;
 pub mod virtio;
 #[cfg(unix)]
 pub mod vm;

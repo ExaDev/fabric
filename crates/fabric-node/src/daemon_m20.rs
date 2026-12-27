@@ -1044,6 +1044,7 @@ impl FabricDaemon {
                 live_core_vmm_sock: None,
                 core_vmm_net_socket: None,
                 core_vmm_cmdline: None,
+                guest_origin: None,
                 vz_outcome: None,
                 live_vz: None,
                 vsock_socket: Some(st.vsock_socket),
