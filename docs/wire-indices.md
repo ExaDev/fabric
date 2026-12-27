@@ -290,6 +290,8 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 23 | `DetachBind` | used |
 | 24 | `ConfigureNetwork` | used |
 | 25 | `JoinFabric` | used |
+| 26 | `FreezeWorkloads` | used |
+| 27 | `ThawWorkloads` | used |
 
 ## `GuestAgentResp`
 
