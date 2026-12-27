@@ -44,7 +44,7 @@ use crate::daemon::{
     sign_peer_frame, write_framed_bytes,
 };
 use crate::daemon_m20::{
-    DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowSessionState,
+    DISK_BLOCKS_PER_BATCH, DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowSessionState,
     apply_disk_blocks_1mb, apply_ram_pages_to_file, clone_base_disk_if_missing,
     hash_disk_blocks_1mb, read_dirty_disk_blocks_1mb, write_atomic_local,
 };
@@ -52,11 +52,12 @@ use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
 use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
+use crate::shadow_epoch::Unacknowledged;
+use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
 use crate::shadow_live::{
     BufferedIntent, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
-use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
 use crate::shadow_pacing::{EpochPacer, EpochSent};
 use crate::shadow_votes::ShadowVoters;
 use crate::sizing::MAX_FLEET_SWAP_BYTES;
@@ -276,7 +277,8 @@ fn is_zero_page(buf: &[u8]) -> bool {
 
 const READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
-fn read_nonzero_raw_ram_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
+/// The pages of a raw copy of memory, without those that are zero if `skip_zero`.
+fn read_raw_ram_pages(path: &Path, skip_zero: bool) -> FabricResult<Vec<RamPageEntry>> {
     let mut f = fs::File::open(path)
         .map_err(|e| FabricError::Transport(format!("open raw ram {}: {e}", path.display())))?;
     let mut buf = vec![0u8; READ_CHUNK_BYTES];
@@ -294,12 +296,12 @@ fn read_nonzero_raw_ram_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
         if filled == 0 {
             break;
         }
-        if !is_zero_page(&buf[..filled]) {
+        if !skip_zero || !is_zero_page(&buf[..filled]) {
             let mut off = 0usize;
             while off < filled {
                 let end = (off + RAM_PAGE_BYTES).min(filled);
                 let page = &buf[off..end];
-                if !is_zero_page(page) {
+                if !skip_zero || !is_zero_page(page) {
                     out.push(RamPageEntry {
                         page_index: base_idx + (off / RAM_PAGE_BYTES) as u64,
                         data: page.to_vec(),
@@ -405,11 +407,11 @@ pub(crate) fn apply_core_vmm_ram_pages(
     Ok(())
 }
 
-fn read_nonzero_hotplug_pages(path: &Path) -> FabricResult<Vec<RamPageEntry>> {
+fn read_hotplug_pages(path: &Path, skip_zero: bool) -> FabricResult<Vec<RamPageEntry>> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let mut pages = read_nonzero_raw_ram_pages(path)?;
+    let mut pages = read_raw_ram_pages(path, skip_zero)?;
     for p in &mut pages {
         p.page_index |= CORE_VMM_HOTPLUG_PAGE_BIT;
     }
@@ -1530,8 +1532,8 @@ impl FabricDaemon {
         let r1_hp_path = r1_path.with_file_name("virtio-mem.bin");
         let r1_hp_c = r1_hp_path.clone();
         let r1_pages = tokio::task::spawn_blocking(move || -> FabricResult<Vec<RamPageEntry>> {
-            let mut pages = read_nonzero_raw_ram_pages(&r1_path_c)?;
-            pages.extend(read_nonzero_hotplug_pages(&r1_hp_c)?);
+            let mut pages = read_raw_ram_pages(&r1_path_c, true)?;
+            pages.extend(read_hotplug_pages(&r1_hp_c, true)?);
             Ok(pages)
         })
         .await
@@ -1771,6 +1773,9 @@ impl FabricDaemon {
         sender: HostId,
         req: CoreVmmShadowEpochPushReq,
     ) -> FabricResult<crate::daemon_m20::ShadowEpochAckResp> {
+        // Held until the epoch is in place, so that a promotion finds all of it or nothing.
+        let in_flight = self.epoch_in_flight(&req.vm_name).await?;
+        let _in_flight = in_flight.lock().await;
         let (mig_id, ram_pages, disk_blocks) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard.get_mut(&req.vm_name).ok_or_else(|| {
@@ -1994,6 +1999,7 @@ impl FabricDaemon {
 
             self.hold_shadow_lease(&lease, &voting_peers, &src_vm_id_hex).await?;
 
+            let mut changes = Unacknowledged::default();
             let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
             let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
             self
@@ -2007,11 +2013,11 @@ impl FabricDaemon {
                     &lease,
                     1,
                     1,
-                    true,
                     unmodified,
                     &shadow_peer,
                     &links.witnesses,
                     disk_path_opt.as_deref(),
+                    &mut changes,
                     &mut prev_disk_hashes,
                     &mut last_disk_meta,
                     writable_layer2,
@@ -2020,9 +2026,9 @@ impl FabricDaemon {
                     links.shadow.rtt_us,
                 )
                 .await?;
-            FabricResult::Ok((prev_disk_hashes, last_disk_meta))
+            FabricResult::Ok((changes, prev_disk_hashes, last_disk_meta))
         };
-        let (mut prev_disk_hashes, mut last_disk_meta) = match start.await {
+        let (mut changes, mut prev_disk_hashes, mut last_disk_meta) = match start.await {
             Ok(sent) => sent,
             Err(e) => {
                 self.abandon_shadow_start(&voters, &e).await;
@@ -2063,11 +2069,11 @@ impl FabricDaemon {
                                 &lease,
                                 epoch,
                                 fence,
-                                false,
                                 unmodified,
                                 &shadow_peer,
                                 &links.witnesses,
                                 disk_path_opt.as_deref(),
+                                &mut changes,
                                 &mut prev_disk_hashes,
                                 &mut last_disk_meta,
                                 writable_layer2,
@@ -2140,11 +2146,11 @@ impl FabricDaemon {
         lease: &PrimaryLease,
         epoch: u64,
         fencing_token: u64,
-        full_ram: bool,
         unmodified: bool,
         shadow_peer: &PeerEntry,
         witness_nodes: &[String],
         disk_path: Option<&Path>,
+        changes: &mut Unacknowledged,
         prev_disk_hashes: &mut Vec<Digest32>,
         last_disk_meta: &mut Option<(u64, std::time::SystemTime)>,
         writable_layer2: bool,
@@ -2164,6 +2170,8 @@ impl FabricDaemon {
             .join("core-vmm")
             .join(vm_id_hex)
             .join("shadow-snap");
+        let is_first = epoch == 1;
+        let full_ram = changes.take_dirty_log() || is_first;
         let request = CoreVmmWorkerReq::SnapshotDelta {
             out_dir: snap_dir.display().to_string(),
             resume_after: false,
@@ -2187,8 +2195,9 @@ impl FabricDaemon {
                 let rp = rp.clone();
                 let hp = hp.clone();
                 move || -> FabricResult<Vec<RamPageEntry>> {
-                    let mut pages = read_nonzero_raw_ram_pages(&rp)?;
-                    pages.extend(read_nonzero_hotplug_pages(&hp)?);
+                    // Only a new shadow is all zeros.
+                    let mut pages = read_raw_ram_pages(&rp, is_first)?;
+                    pages.extend(read_hotplug_pages(&hp, is_first)?);
                     Ok(pages)
                 }
             })
@@ -2208,14 +2217,13 @@ impl FabricDaemon {
             let _ = fs::remove_file(&dp);
             res?
         };
+        changes.add_ram_pages(ram_pages);
 
-        let disk_blocks = if let Some(dp) = disk_path {
+        if let Some(dp) = disk_path {
             let cur_meta = fs::metadata(dp)
                 .ok()
                 .and_then(|m| Some((m.len(), m.modified().ok()?)));
-            if last_disk_meta.is_some() && cur_meta == *last_disk_meta {
-                Vec::new()
-            } else {
+            if last_disk_meta.is_none() || cur_meta != *last_disk_meta {
                 let dp_c = dp.to_path_buf();
                 let mut dh = std::mem::take(prev_disk_hashes);
                 let (d, dh_back) = tokio::task::spawn_blocking(move || {
@@ -2225,11 +2233,9 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::Transport(format!("join shadow disk diff: {e}")))??;
                 *prev_disk_hashes = dh_back;
                 *last_disk_meta = cur_meta;
-                d
+                changes.add_disk_blocks(d);
             }
-        } else {
-            Vec::new()
-        };
+        }
 
         let state_cbor = fs::read(snap_dir.join("core-vmm-state.cbor")).ok();
         let _ = fs::remove_file(snap_dir.join("memory.raw"));
@@ -2247,8 +2253,7 @@ impl FabricDaemon {
             }
         }
 
-        let dirty_bytes: u64 = ram_pages.iter().map(|p| p.data.len() as u64).sum::<u64>()
-            + disk_blocks.iter().map(|b| b.data.len() as u64).sum::<u64>();
+        let dirty_bytes = changes.bytes();
         let collecting = t0.elapsed();
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
             st.epoch_buffer.push(
@@ -2261,18 +2266,23 @@ impl FabricDaemon {
             );
         }
 
-        let mut ram_rem = ram_pages;
-        while ram_rem.len() > CORE_VMM_PAGES_PER_BATCH {
+        // The last frame goes with the state of the VM and commits the epoch.
+        let mut last = Default::default();
+        let mut frames = changes.frames(CORE_VMM_PAGES_PER_BATCH, DISK_BLOCKS_PER_BATCH).peekable();
+        while let Some((ram_pages, disk_blocks)) = frames.next() {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(FabricError::InvalidState("shadow session cancelled".into()));
             }
-            let batch: Vec<RamPageEntry> = ram_rem.drain(..CORE_VMM_PAGES_PER_BATCH).collect();
+            if frames.peek().is_none() {
+                last = (ram_pages, disk_blocks);
+                break;
+            }
             let frame = CoreVmmShadowEpochPushReq {
                 vm_name: vm_name.to_string(),
                 mig_id: mig_id.to_string(),
                 epoch,
-                ram_pages: batch,
-                disk_blocks: Vec::new(),
+                ram_pages,
+                disk_blocks,
                 state_cbor: None,
                 workspace_manifest: None,
                 is_final: false,
@@ -2292,37 +2302,8 @@ impl FabricDaemon {
             )
             .await?;
         }
-        let mut disk_rem = disk_blocks;
-        while disk_rem.len() > 4 {
-            if cancelled.load(Ordering::SeqCst) {
-                return Err(FabricError::InvalidState("shadow session cancelled".into()));
-            }
-            let batch: Vec<DiskBlockEntry> = disk_rem.drain(..4).collect();
-            let frame = CoreVmmShadowEpochPushReq {
-                vm_name: vm_name.to_string(),
-                mig_id: mig_id.to_string(),
-                epoch,
-                ram_pages: Vec::new(),
-                disk_blocks: batch,
-                state_cbor: None,
-                workspace_manifest: None,
-                is_final: false,
-                writable_layer2,
-                lan_storage_domains,
-                t_max_shadow_ms,
-                rtt_us,
-                primary_node: self.identity.node_name.clone(),
-                fencing_token,
-                witness_nodes: witness_nodes.to_vec(),
-            };
-            self.call_peer_entry(
-                shadow_peer,
-                PeerFrameOp::CoreVmmShadowEpochPush,
-                minicbor::to_vec(&frame)
-                    .map_err(|e| FabricError::InvalidState(format!("encode shadow disk batch: {e}")))?,
-            )
-            .await?;
-        }
+        drop(frames);
+        let (ram_pages, disk_blocks) = last;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
@@ -2331,8 +2312,8 @@ impl FabricDaemon {
             vm_name: vm_name.to_string(),
             mig_id: mig_id.to_string(),
             epoch,
-            ram_pages: ram_rem,
-            disk_blocks: disk_rem,
+            ram_pages,
+            disk_blocks,
             state_cbor,
             workspace_manifest: manifest,
             is_final: true,
@@ -2355,14 +2336,16 @@ impl FabricDaemon {
         let ack: crate::daemon_m20::ShadowEpochAckResp = minicbor::decode(&ack_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode ShadowEpochAckResp: {e}")))?;
         let sending = t0.elapsed().saturating_sub(collecting);
-        if ack.committed {
-            if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
-                let _ = st.epoch_buffer.commit_epoch_ack(ack.epoch);
-                st.committed_epoch = ack.epoch;
-                st.fencing_token = fencing_token;
-                lease.commit(ack.epoch, fencing_token);
-                st.last_ack_boot_ms = BootTime::now().as_millis();
-            }
+        if !ack.committed {
+            return Err(FabricError::InvalidState(format!("the shadow did not commit epoch {epoch}")));
+        }
+        changes.acknowledge();
+        if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+            let _ = st.epoch_buffer.commit_epoch_ack(ack.epoch);
+            st.committed_epoch = ack.epoch;
+            st.fencing_token = fencing_token;
+            lease.commit(ack.epoch, fencing_token);
+            st.last_ack_boot_ms = BootTime::now().as_millis();
         }
         Ok(EpochSent { dirty_bytes, collecting, sending })
     }
@@ -2932,7 +2915,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn read_nonzero_raw_ram_pages_skips_zero_chunks_across_4mib_boundary() {
+    fn read_raw_ram_pages_skips_zero_chunks_across_4mib_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("memory.raw");
         let mut f = fs::File::create(&path).unwrap();
@@ -2951,7 +2934,7 @@ pub(crate) mod tests {
         f.set_len(12 * 1024 * 1024).unwrap();
         drop(f);
 
-        let pages = read_nonzero_raw_ram_pages(&path).unwrap();
+        let pages = read_raw_ram_pages(&path, true).unwrap();
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].page_index, 1);
         assert_eq!(pages[0].data[0], 0xab);

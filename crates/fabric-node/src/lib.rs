@@ -53,6 +53,7 @@ pub mod roaming;
 pub mod routes;
 pub mod service_units;
 mod session_vault;
+mod shadow_epoch;
 mod shadow_lease;
 mod shadow_pacing;
 pub mod shadow_live;
