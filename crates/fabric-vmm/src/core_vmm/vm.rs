@@ -587,6 +587,16 @@ fn build_virtio_devices(
     Ok(slots)
 }
 
+/// The profile that the snapshots of a VM on the host with `host` carry. The snapshots of a VM with an image go only to a host with pages of the same size.
+#[cfg(any(
+    test,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+fn profile_of_vm(host: CoreVmmHostProfile, dax_image: Option<&VirtioPmemDevice>) -> CoreVmmHostProfile {
+    CoreVmmHostProfile { host_dax_enabled: dax_image.is_some(), ..host }
+}
+
 /// Whether the host with `host` may restore `snap`: the pair of its source and this host has to be one that `core.vmm` allows, with a guest that reads the counter frequency of its host.
 pub(crate) fn admit_snapshot(snap: &CoreVmmSnapshot, host: &CoreVmmHostProfile) -> Result<(), String> {
     validate_core_vmm_migration_pair(&snap.source_profile, host, GuestTimerSource::ArchitecturalCounter)
@@ -739,8 +749,7 @@ impl CoreVmmInstance {
                 }
                 None => None,
             };
-            // A snapshot of this VM then goes only to a host with pages of the same size.
-            let profile = CoreVmmHostProfile { host_dax_enabled: dax_image.is_some(), ..profile };
+            let profile = profile_of_vm(profile, dax_image.as_ref());
             let virtio = build_virtio_devices(
                 spec,
                 &spi,
@@ -1566,7 +1575,7 @@ mod tests {
 
     use std::fs;
 
-    use fabric_schema::arm64_state::CORE_VMM_VIRTIO_MMIO_SLOTS;
+    use fabric_schema::arm64_state::{Arm64CacheGeometry, CORE_VMM_VIRTIO_MMIO_SLOTS};
 
     use crate::core_vmm::pmem;
     use crate::core_vmm::protocol::CoreVmmWorkerReq;
@@ -1577,6 +1586,30 @@ mod tests {
         let mut tag = [0; 36];
         slot.backend.read_config(0, &mut tag);
         String::from_utf8(tag.to_vec()).unwrap().trim_end_matches('\0').to_owned()
+    }
+
+    #[test]
+    fn a_vm_with_an_image_moves_only_to_pages_of_the_same_size() {
+        let host = |os: &str, host_page_size| CoreVmmHostProfile {
+            os: os.into(),
+            arch: "aarch64".into(),
+            host_page_size,
+            ipa_granule_bytes: 4096,
+            cntfrq_hz: 24_000_000,
+            cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4),
+            host_dax_enabled: false,
+            supported: true,
+            id_aa64: Arm64FeatureBaseline::default(),
+        };
+        let (mac, linux) = (host("macos", 16_384), host("linux", 4096));
+        let image = VirtioPmemDevice::new(CORE_VMM_VIRTIO_MEM_BASE_GPA, pmem::IMAGE_ALIGN_BYTES);
+        let may_move = |image, to| {
+            let source = profile_of_vm(mac.clone(), image);
+            validate_core_vmm_migration_pair(&source, to, GuestTimerSource::ArchitecturalCounter).is_ok()
+        };
+        assert!(may_move(None, &linux));
+        assert!(!may_move(Some(&image), &linux));
+        assert!(may_move(Some(&image), &mac));
     }
 
     #[test]
