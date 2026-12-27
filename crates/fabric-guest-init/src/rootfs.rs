@@ -116,7 +116,7 @@ pub(crate) fn advance(epoch: u64, digest: Digest32) -> io::Result<u64> {
     current.is_offered = true;
     if let Some(mounted) = &mut current.mounted {
         let is_new = mounted.visible.is_none_or(|visible| epoch > visible);
-        if !is_new || !mounted.is_in_use()? {
+        if !is_new {
             return mounted.advance(&snapshot);
         }
     }
