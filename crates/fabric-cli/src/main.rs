@@ -409,6 +409,7 @@ enum VmSubCmd {
         vm_id: String,
         #[arg(long)]
         shadow: String,
+        /// Longest interval between two epochs in milliseconds. The interval is shorter while the guest changes little.
         #[arg(long, default_value_t = 150)]
         epoch_ms: u64,
         #[arg(long)]

@@ -54,6 +54,7 @@ pub mod routes;
 pub mod service_units;
 mod session_vault;
 mod shadow_lease;
+mod shadow_pacing;
 pub mod shadow_live;
 mod shadow_votes;
 pub mod sizing;

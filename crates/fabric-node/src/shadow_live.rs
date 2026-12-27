@@ -2,6 +2,7 @@
 //! host-side epoch output buffer, dirty-rate divergence detector, and status reporting (`M20-2`/`M20-3`).
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::HaMode;
@@ -13,9 +14,6 @@ use serde::{Deserialize, Serialize};
 
 /// Strict admission threshold for direct-link 1-to-1 `shadow_live` replication (`< 2 ms`).
 pub const MAX_SHADOW_RTT_US: u64 = DIRECT_LINK_RTT.as_micros() as u64;
-
-/// Default micro-checkpoint epoch interval for `cloud-hypervisor` host wrapper (`150 ms`).
-pub const DEFAULT_SHADOW_EPOCH_MS: u64 = 150;
 
 /// The fewest failure domains of which one can be lost and a majority remains.
 pub const MIN_SHADOW_DOMAINS: u32 = 3;
@@ -125,7 +123,7 @@ pub enum BufferedIntent {
     SwapStreamExtent { extent_idx: u64, digest: Digest32 },
 }
 
-/// Recommended flow-control response after measuring dirty-page transfer rate vs link bandwidth.
+/// Recommended flow-control response after comparing the backlog of an epoch with what the link can clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DivergenceAction {
     Healthy,
@@ -181,21 +179,18 @@ impl ShadowEpochBuffer {
         released
     }
 
-    /// Update EWMA dirty rate and flag sustained `dirty_rate > link_bw` divergence.
-    pub fn record_epoch_transfer(
-        &mut self,
-        dirty_bytes: u64,
-        elapsed_ms: u64,
-        link_bw_bps: u64,
-    ) -> DivergenceAction {
-        let secs_ms = elapsed_ms.max(1);
-        let sample_bps = dirty_bytes.saturating_mul(8_000) / secs_ms;
+    /// Update the moving average of the dirty rate, and flag that the link has not kept up with the guest for several epochs in a row.
+    ///
+    /// The epoch carried `dirty_bytes`, which the guest changed within `period`. `keeps_up` says whether the link clears that much within the longest interval between two epochs.
+    pub fn record_epoch_transfer(&mut self, dirty_bytes: u64, period: Duration, keeps_up: bool) -> DivergenceAction {
+        let millis = u64::try_from(period.as_millis()).unwrap_or(u64::MAX).max(1);
+        let sample_bps = dirty_bytes.saturating_mul(8_000) / millis;
         self.dirty_rate_bps = if self.dirty_rate_bps == 0 {
             sample_bps
         } else {
             (self.dirty_rate_bps.saturating_mul(3).saturating_add(sample_bps)) / 4
         };
-        if link_bw_bps > 0 && self.dirty_rate_bps > link_bw_bps {
+        if !keeps_up {
             self.consecutive_diverged = self.consecutive_diverged.saturating_add(1);
             if self.consecutive_diverged >= 3 {
                 self.degradation_pending = true;
@@ -364,15 +359,15 @@ mod tests {
         assert_eq!(buf.buffered_count(), 1);
 
         assert_eq!(
-            buf.record_epoch_transfer(10_000_000, 10, 100_000_000),
+            buf.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
             DivergenceAction::StunVcpusBriefly
         );
         assert_eq!(
-            buf.record_epoch_transfer(10_000_000, 10, 100_000_000),
+            buf.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
             DivergenceAction::StunVcpusBriefly
         );
         assert_eq!(
-            buf.record_epoch_transfer(10_000_000, 10, 100_000_000),
+            buf.record_epoch_transfer(10_000_000, Duration::from_millis(10), false),
             DivergenceAction::DegradePendingWitness
         );
         assert!(buf.try_degrade_to_default(None).is_err());
