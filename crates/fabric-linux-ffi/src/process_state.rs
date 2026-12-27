@@ -193,7 +193,7 @@ mod linux {
 
         fn set_groups(&mut self, groups: &[u32]) -> io::Result<()> {
             // SAFETY: the pointer and length describe `groups`, an array of `gid_t`.
-            check(unsafe { libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) })?;
+            check(unsafe { libc::syscall(libc::SYS_setgroups, 0, groups.as_ptr()) })?;
             Ok(())
         }
 
