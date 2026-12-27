@@ -16,7 +16,7 @@ use fabric_control::zero_trust::{
     PeeringGrantRegistry, ShredCoordinator, SplitRecoveryCoordinator,
 };
 use fabric_guest_init::{
-    CvmSwapAntiRollbackTable, GuestInitError, GuestLifecycleMachine, RestoreEntropySource,
+    CvmSwapAntiRollbackTable, GuestInitError, GuestLifecycleMachine,
 };
 use fabric_ledger::{FabricLedger, LedgerPolicy};
 use fabric_node::packaging::{
@@ -920,15 +920,11 @@ async fn chaos_13_seam_12_cvm_nonce_replay_and_swap_tampering() {
             .is_err()
     );
 
-    // CVM snapshot quiesce -> Stage-1/2 refuses HostVirtioRngAndClock + Swap AEAD detects 0xff forgery/rollback!
+    // A quiesced CVM does not take the clock and the random numbers of the host; `gate_i4_cvm_stage0` has the rest of its restore. Swap AEAD detects 0xff forgery/rollback!
     let mut gm = GuestLifecycleMachine::new(true);
     let snap = gm.prepare_snapshot().unwrap();
     assert!(snap.swapoff_completed && snap.keys_zeroized);
-    assert!(matches!(
-        gm.restore(RestoreEntropySource::HostVirtioRngAndClock, true),
-        Err(GuestInitError::UntrustedHostEntropyInCvm)
-    ));
-    assert!(gm.restore(RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc, true).is_ok());
+    assert!(matches!(gm.restore(), Err(GuestInitError::UntrustedHostEntropyInCvm)));
 
     let mut swap = CvmSwapAntiRollbackTable::new([0x77; 32]);
     let (v1, ct1, tag1) = swap.write_encrypted_page(0, b"secret-swap-v1");

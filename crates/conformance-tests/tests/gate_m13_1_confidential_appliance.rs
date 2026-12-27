@@ -22,6 +22,7 @@ use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::OtelSignalKind;
+use fabric_schema::runtime::MeteringSource;
 use fabric_traits::FabricError;
 use fabric_vmm::confidential::{
     CollateralRecord, ConfidentialHostProbe, HardwareTeeQuote, OfflinePccsCrlCache,
@@ -189,6 +190,8 @@ fn gate_m13_1_host_probe_tee_quotes_and_offline_pccs_crl() {
         let env = quote.sign_quote(sk, HostId(sk.verifying_key().to_bytes())).unwrap();
         let verified = reloaded.verify_quote_offline(&env, &nonce, now).unwrap();
         assert_eq!(verified.tee_kind, *kind);
+        assert_eq!(verified.attests_clock(), *kind != TeeKind::GpuSpdm);
+        assert_eq!(verified.attests_cycles(), matches!(kind, TeeKind::SevSnp | TeeKind::IntelTdx));
 
         // Wrong nonce fails closed.
         assert!(matches!(
@@ -197,7 +200,7 @@ fn gate_m13_1_host_probe_tee_quotes_and_offline_pccs_crl() {
         ));
     }
 
-    // Negative: revoked serial, TCB downgrade, and missing SecureTSC all fail closed.
+    // A revoked serial and a TCB downgrade fail closed. Without SecureTSC the quote is one of a confidential VM, whose clock is not trusted.
     let meas = Digest32([0x21; 32]);
     let rev_quote = HardwareTeeQuote {
         tee_kind: TeeKind::SevSnp,
@@ -249,10 +252,9 @@ fn gate_m13_1_host_probe_tee_quotes_and_offline_pccs_crl() {
     }
     .sign_quote(&leaf_keys[0], HostId(leaf_keys[0].verifying_key().to_bytes()))
     .unwrap();
-    assert!(matches!(
-        reloaded.verify_quote_offline(&no_tsc, &nonce, now),
-        Err(FabricError::Denied(_))
-    ));
+    let no_tsc = reloaded.verify_quote_offline(&no_tsc, &nonce, now).unwrap();
+    assert!(!no_tsc.attests_clock() && !no_tsc.attests_cycles());
+    assert_eq!(no_tsc.metering_source(), MeteringSource::WallClockSlotCap);
     let _ = TEE_QUOTE_AAD;
 }
 

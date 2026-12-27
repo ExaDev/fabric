@@ -15,6 +15,7 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::MeteringSource;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -181,38 +182,32 @@ impl HardwareTeeQuote {
         out
     }
 
-    pub fn validate_required_features(&self) -> FabricResult<()> {
+    /// Whether the quote attests a clock that the host cannot change. A confidential VM without one, such as SEV-SNP on a kernel that lacks SecureTSC, is still confidential, but its time bounds nothing.
+    #[must_use]
+    pub const fn attests_clock(&self) -> bool {
         match self.tee_kind {
-            TeeKind::SevSnp => {
-                if !(self.features.sev_secure_tsc && self.features.sev_pmc_virt) {
-                    return Err(FabricError::Denied(
-                        "SEV-SNP quote missing SecureTSC (SEV_FEATURES[9]) or PMC virtualization (SEV_FEATURES[11])".into(),
-                    ));
-                }
-            }
-            TeeKind::IntelTdx => {
-                if !(self.features.tdx_perfmon && self.features.tdx_immutable_tsc_no_kvmclock) {
-                    return Err(FabricError::Denied(
-                        "Intel TDX quote missing TDATTRIBUTES.PERFMON or immutable TSC (no-kvmclock)".into(),
-                    ));
-                }
-            }
-            TeeKind::ArmCca => {
-                if !self.features.cca_cntvct_el0 {
-                    return Err(FabricError::Denied(
-                        "Arm CCA quote missing attested CNTVCT_EL0 counter".into(),
-                    ));
-                }
-            }
-            TeeKind::GpuSpdm => {
-                if self.features.spdm_tdisp_session_id.is_none() {
-                    return Err(FabricError::Denied(
-                        "GPU SPDM quote missing PCIe TDISP session ID".into(),
-                    ));
-                }
-            }
+            TeeKind::SevSnp => self.features.sev_secure_tsc,
+            TeeKind::IntelTdx => self.features.tdx_immutable_tsc_no_kvmclock,
+            TeeKind::ArmCca => self.features.cca_cntvct_el0,
+            TeeKind::GpuSpdm => false,
         }
-        Ok(())
+    }
+
+    /// Whether the quote attests counters of active cycles that the host cannot change. They count against the attested clock, so they are worth nothing without it.
+    #[must_use]
+    pub const fn attests_cycles(&self) -> bool {
+        self.attests_clock()
+            && match self.tee_kind {
+                TeeKind::SevSnp => self.features.sev_pmc_virt,
+                TeeKind::IntelTdx => self.features.tdx_perfmon,
+                TeeKind::ArmCca | TeeKind::GpuSpdm => false,
+            }
+    }
+
+    /// What the use of the VM is metered with. Without an attested clock that is the time on the clock of the consumer multiplied by the slot cap.
+    #[must_use]
+    pub const fn metering_source(&self) -> MeteringSource {
+        if self.attests_clock() { MeteringSource::TeeSecureClock } else { MeteringSource::WallClockSlotCap }
     }
 
     pub fn sign_quote(
@@ -251,7 +246,9 @@ impl HardwareTeeQuote {
                 "TEE quote REPORT_DATA binding mismatch".into(),
             ));
         }
-        quote.validate_required_features()?;
+        if quote.tee_kind == TeeKind::GpuSpdm && quote.features.spdm_tdisp_session_id.is_none() {
+            return Err(FabricError::Denied("GPU SPDM quote missing PCIe TDISP session ID".into()));
+        }
         Ok(quote)
     }
 }

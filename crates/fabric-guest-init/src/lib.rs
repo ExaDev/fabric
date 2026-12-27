@@ -8,6 +8,7 @@ pub mod agent;
 pub mod binds;
 #[cfg(unix)]
 mod commands;
+pub mod cvm_restore;
 #[cfg(unix)]
 pub mod devtrap;
 #[cfg(unix)]
@@ -54,6 +55,8 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
 use thiserror::Error;
 
+use cvm_restore::{ColdBootReason, CvmPlatform, CvmRestoreSite, CvmRestored, NtsTier};
+
 pub const PRESSURE_SOCKET_PATH: &str = "/run/fabric/pressure.sock";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -64,6 +67,10 @@ pub enum GuestInitError {
     ResidualKeyMaterialPresent,
     #[error("CVM restore rejected: host clock/RNG untrusted in confidential mode")]
     UntrustedHostEntropyInCvm,
+    #[error("confidential VM not attested: {0}")]
+    NotAttested(String),
+    #[error("memory of the confidential VM not imported: {0}")]
+    MemoryNotImported(String),
     #[error("CVM swap anti-rollback AEAD verification failed on page {page_idx}: {reason}")]
     SwapAntiRollbackViolation { page_idx: u64, reason: &'static str },
     #[error("identity derivation error: {0}")]
@@ -121,14 +128,12 @@ pub enum GuestPowerState {
     Running,
     QuiescingForSnapshot,
     Quiesced,
+    /// The memory of a confidential VM is being imported on another machine.
+    ImportingStage0,
+    /// The memory of a confidential VM is given up.
+    AwaitingColdBoot,
     RestoringStage1,
     RestoringStage2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RestoreEntropySource {
-    HostVirtioRngAndClock,
-    HardwareSiliconRdseedAndCvmTsc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,52 +204,110 @@ impl GuestLifecycleMachine {
         })
     }
 
-    /// Restore after snapshot resume enforcing Stage-1/Stage-2 CVM vs. non-CVM invariants.
-    pub fn restore(
-        &mut self,
-        entropy_source: RestoreEntropySource,
-        quote_attested: bool,
-    ) -> Result<Vec<&'static str>, GuestInitError> {
-        if self.state != GuestPowerState::Quiesced {
-            return Err(GuestInitError::InvalidTransition {
-                from: self.state,
-                action: "restore",
-            });
-        }
-        let mut steps = Vec::new();
-        if self.cvm_mode {
-            if self.keys_present {
-                return Err(GuestInitError::ResidualKeyMaterialPresent);
-            }
-            if entropy_source != RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc {
-                return Err(GuestInitError::UntrustedHostEntropyInCvm);
-            }
-            self.state = GuestPowerState::RestoringStage1;
-            steps.push("verify_zero_leftover_keys");
-            steps.push("stage1_silicon_rndaddentropy_rndreseedcrng");
-            steps.push("blkdiscard_ephemeral_swap");
-            steps.push("init_fresh_aead_and_ublk_mkswap");
-            self.swap_active = true;
+    fn expect(&self, state: GuestPowerState, action: &'static str) -> Result<(), GuestInitError> {
+        if self.state == state { Ok(()) } else { Err(GuestInitError::InvalidTransition { from: self.state, action }) }
+    }
 
-            if !quote_attested {
-                return Err(GuestInitError::InvalidTransition {
-                    from: self.state,
-                    action: "stage2_unattested_quote",
-                });
-            }
-            self.state = GuestPowerState::RestoringStage2;
-            steps.push("stage2_verify_quote_nts_reseed");
-            self.keys_present = true;
-            self.wg_up = true;
-        } else {
-            self.state = GuestPowerState::RestoringStage1;
-            steps.push("read_vsock_vmgenid_kvm_clock");
-            steps.push("ptp_kvm_and_rndaddentropy");
-            self.keys_present = true;
-            self.wg_up = true;
+    /// Restore a VM that is not confidential, with the clock and the random numbers of the host.
+    pub fn restore(&mut self) -> Result<Vec<&'static str>, GuestInitError> {
+        self.expect(GuestPowerState::Quiesced, "restore")?;
+        if self.cvm_mode {
+            return Err(GuestInitError::UntrustedHostEntropyInCvm);
         }
+        self.keys_present = true;
+        self.wg_up = true;
         self.state = GuestPowerState::Running;
-        Ok(steps)
+        Ok(vec!["read_vsock_vmgenid_kvm_clock", "ptp_kvm_and_rndaddentropy"])
+    }
+
+    /// Restore a confidential VM on `platform`.
+    ///
+    /// For a new VM this starts with Stage 0: attest it, have the key of the checkpoint released to it, and import the memory. The VM that the snapshot was taken of still has its memory, so no key is released for it. Both then run Stage 1, before anything is sent, and Stage 2, which attests the restored VM.
+    ///
+    /// Without what [`cvm_restore::CvmRestoreSupport::check_import`] asks for, no key is released and the VM waits for [`Self::cold_boot`]. So does one whose import failed, because its key is used up.
+    pub fn restore_cvm(
+        &mut self,
+        site: CvmRestoreSite,
+        platform: &mut dyn CvmPlatform,
+    ) -> Result<CvmRestored, GuestInitError> {
+        self.expect(GuestPowerState::Quiesced, "restore_cvm")?;
+        if !self.cvm_mode {
+            return Err(GuestInitError::InvalidTransition { from: self.state, action: "restore_cvm" });
+        }
+        if self.keys_present {
+            return Err(GuestInitError::ResidualKeyMaterialPresent);
+        }
+        let support = platform.support();
+        let mut steps = Vec::new();
+        match site {
+            CvmRestoreSite::SourceInPlace => {
+                if !support.silicon_reseed_verified {
+                    return Err(GuestInitError::UntrustedHostEntropyInCvm);
+                }
+            }
+            CvmRestoreSite::Target => {
+                let firmware = match support.check_import() {
+                    Ok(firmware) => firmware,
+                    Err(reason) => return Ok(self.give_up_memory(reason)),
+                };
+                let tee = platform.attest()?;
+                let key = platform.release_checkpoint_key(&tee)?;
+                self.state = GuestPowerState::ImportingStage0;
+                if let Err(e) = platform.import_private_memory(firmware, key) {
+                    self.state = GuestPowerState::AwaitingColdBoot;
+                    return Err(e);
+                }
+                steps.extend([
+                    "stage0_attest_target_tee",
+                    "stage0_release_checkpoint_key",
+                    "stage0_import_private_guest_memfd",
+                ]);
+            }
+        }
+        let nts = self.start_attested(platform, &mut steps)?;
+        Ok(CvmRestored::Running { steps, nts })
+    }
+
+    /// Boot a confidential VM whose memory was given up from the files that are committed. It is attested anew, and gets no key of a checkpoint.
+    pub fn cold_boot(
+        &mut self,
+        platform: &mut dyn CvmPlatform,
+    ) -> Result<(Vec<&'static str>, NtsTier), GuestInitError> {
+        self.expect(GuestPowerState::AwaitingColdBoot, "cold_boot")?;
+        let mut steps = vec!["boot_from_committed_files"];
+        let nts = self.start_attested(platform, &mut steps)?;
+        Ok((steps, nts))
+    }
+
+    fn give_up_memory(&mut self, reason: ColdBootReason) -> CvmRestored {
+        self.state = GuestPowerState::AwaitingColdBoot;
+        CvmRestored::NeedsColdBoot(reason)
+    }
+
+    /// Stage 1 and Stage 2. A VM that fails its attestation gets no keys and cannot be restored again.
+    fn start_attested(
+        &mut self,
+        platform: &mut dyn CvmPlatform,
+        steps: &mut Vec<&'static str>,
+    ) -> Result<NtsTier, GuestInitError> {
+        self.state = GuestPowerState::RestoringStage1;
+        steps.extend([
+            "verify_zero_leftover_keys",
+            "stage1_silicon_rndaddentropy_rndreseedcrng",
+            "blkdiscard_ephemeral_swap",
+            "init_fresh_aead_and_ublk_mkswap",
+        ]);
+        self.swap_active = true;
+        self.state = GuestPowerState::RestoringStage2;
+        let nts = platform.attest()?.nts_tier();
+        steps.push(match nts {
+            NtsTier::BoundedByTeeClock => "stage2_verify_quote_nts_reseed",
+            NtsTier::Excluded => "stage2_verify_quote_reseed",
+        });
+        self.keys_present = true;
+        self.wg_up = true;
+        self.state = GuestPowerState::Running;
+        Ok(nts)
     }
 }
 
@@ -440,26 +503,14 @@ mod tests {
         assert!(snap.swapoff_completed);
         assert!(snap.steps_executed.iter().any(|s| s == "swapoff_enomem_safe"));
 
-        // Host clock/RNG must be rejected in CVM mode.
-        assert!(matches!(
-            cvm.restore(RestoreEntropySource::HostVirtioRngAndClock, true),
-            Err(GuestInitError::UntrustedHostEntropyInCvm)
-        ));
-
-        let steps = cvm
-            .restore(RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc, true)
-            .unwrap();
-        assert_eq!(steps[0], "verify_zero_leftover_keys");
-        assert_eq!(steps.last(), Some(&"stage2_verify_quote_nts_reseed"));
-        assert_eq!(cvm.state, GuestPowerState::Running);
+        // The clock and the random numbers of the host are not for a confidential VM.
+        assert_eq!(cvm.restore(), Err(GuestInitError::UntrustedHostEntropyInCvm));
 
         // Non-CVM flow uses host vsock / VMGENID / PTP_KVM cleanly.
         let mut non_cvm = GuestLifecycleMachine::new(false);
         assert!(non_cvm.prepare_snapshot().unwrap().keys_zeroized);
-        let nc_steps = non_cvm
-            .restore(RestoreEntropySource::HostVirtioRngAndClock, false)
-            .unwrap();
-        assert!(nc_steps.contains(&"read_vsock_vmgenid_kvm_clock"));
+        assert!(non_cvm.restore().unwrap().contains(&"read_vsock_vmgenid_kvm_clock"));
+        assert_eq!(non_cvm.state, GuestPowerState::Running);
 
         // Clone rotation gives distinct machine-id & wg_vip.
         let fid = FabricId([1, 2, 3, 4, 5]);
