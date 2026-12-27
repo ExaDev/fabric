@@ -1,7 +1,8 @@
 //! `CheckpointDag` over a `CasLeaseStore`: bisecting a history, comparing its ends and forking from it.
 
 use cascade_leasefs::LocalCasLeaseStore;
-use fabric_checkpoint::CheckpointDag;
+use fabric_checkpoint::kvm_snapshot::PIECE_BYTES;
+use fabric_checkpoint::{CHECKPOINT_ABI, CheckpointDag};
 use fabric_schema::clock::LeaseTimingPolicy;
 use fabric_traits::CasLeaseStore;
 use std::collections::BTreeMap;
@@ -88,4 +89,55 @@ async fn bisect_finds_the_first_bad_checkpoint_of_a_history() {
         .unwrap();
     assert!(fork.egress_blocked);
     assert!(!fork.metadata.contains_key("vault_secret_ref/api"));
+}
+
+/// Checkpoints of the snapshots of one VM, whose guest writes to one page between two of them.
+#[tokio::test]
+async fn the_snapshots_of_a_vm_share_the_memory_that_its_guest_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+    // The first epoch belongs to the store itself.
+    store.advance_fsync_epoch().await.unwrap();
+    let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+    let snapshot = dir.path().join("snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("config.json"), b"{}").unwrap();
+
+    // Two pieces that differ, one of zeros, and a part of a piece.
+    let mut memory = [vec![1; PIECE_BYTES], vec![2; PIECE_BYTES], vec![0; PIECE_BYTES], vec![3; PIECE_BYTES / 2]].concat();
+    let mut images = Vec::new();
+    let mut nodes = Vec::new();
+    let mut chunks = Vec::new();
+    for step in 0..3u8 {
+        memory[PIECE_BYTES + 7] = 10 + step;
+        fs::write(snapshot.join("memory-ranges"), &memory).unwrap();
+        fs::write(snapshot.join("state.json"), format!("{{\"step\": {step}}}")).unwrap();
+        let metadata = BTreeMap::from([("mig_id".to_owned(), format!("mig-{step}"))]);
+        nodes.push(dag.commit_kvm_snapshot(&store, &snapshot, "app", metadata).await.unwrap());
+        images.push(memory.clone());
+        chunks.push(store.stored_chunk_count().unwrap());
+    }
+    // The snapshot itself is as it was.
+    assert_eq!(fs::read_dir(&snapshot).unwrap().count(), 3);
+
+    // The piece that the guest wrote to, the state, and the index.
+    assert_eq!([chunks[1] - chunks[0], chunks[2] - chunks[1]], [3, 3]);
+    assert_eq!(nodes[0].parent_id, None);
+    for pair in nodes.windows(2) {
+        assert_eq!(pair[1].parent_id.as_ref(), Some(&pair[0].checkpoint_id));
+        assert_eq!(pair[1].metadata[CHECKPOINT_ABI], "KvmDirtyRam");
+    }
+    assert_eq!(nodes[2].metadata["mig_id"], "mig-2");
+
+    let ids = (&nodes[0].checkpoint_id, &nodes[2].checkpoint_id);
+    let mut seen = Vec::new();
+    dag.bisect_chain(&store, &dir.path().join("bisect"), ids.0, ids.1, |restored, _| {
+        seen.push(fs::read(restored.join("memory-ranges")).unwrap());
+        assert_eq!(fs::read_to_string(restored.join("state.json")).unwrap(), "{\"step\": 1}");
+        assert_eq!(fs::read_dir(restored).unwrap().count(), 3);
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert!(seen == [images[1].clone()], "the memory is not the one of the snapshot");
 }

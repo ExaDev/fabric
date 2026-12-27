@@ -4,9 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use fabric_checkpoint::{CHECKPOINT_ABI, CheckpointDag, CheckpointNode};
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
 
-use crate::support::{Fleet, Node, eventually, until_every};
+use crate::support::{Fleet, Node, eventually, until, until_every};
 
 pub const SESSION: &str = "mover";
 /// How long a move and the death of its target take at most.
@@ -50,6 +51,12 @@ pub async fn start(fleet: &Fleet) -> Session {
     Session { boot_id: boot_id(&fleet.app, &id).await, id, count, _workspace: workspace }
 }
 
+/// The last checkpoint of the session that `node` has.
+fn checkpoint(node: &Node) -> Option<CheckpointNode> {
+    let dag = CheckpointDag::open(node.state(), CheckpointDag::DEFAULT_RING_CAP).unwrap();
+    dag.latest_for_session(SESSION).cloned()
+}
+
 fn migrate(session: &Session, target: &Node) -> DaemonControlReq {
     DaemonControlReq::VmMigrate { vm_id_hex: session.id.clone(), target_peer: target.name.clone() }
 }
@@ -78,6 +85,13 @@ async fn a_running_session_moves_to_another_node_and_goes_on_there() {
     // Nothing that it wrote on the way is lost.
     let copies = fleet.peer.sh(&new_vm_id_hex, CHECK).await;
     assert!(copies.trim().parse::<u32>().is_ok_and(|count| count > 1), "{copies}");
+
+    // What it went on from is a checkpoint at the target.
+    until("the checkpoint of the move", || checkpoint(&fleet.peer).is_some()).await;
+    let checkpoint = checkpoint(&fleet.peer).unwrap();
+    assert_eq!(checkpoint.metadata[CHECKPOINT_ABI], "KvmDirtyRam");
+    let tree: String = checkpoint.cas_root.0.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert!(fleet.peer.state().join("cas/trees").join(tree + ".cbor").exists());
 }
 
 /// Move the session, do `disturb` to the directory in which the target receives it as soon as that is there, and so before the move can end, and see that the session goes on at its node.

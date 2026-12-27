@@ -3,14 +3,16 @@
 //!
 //! Strictly free of `VmmDriver`, `fabric-oci`, FUSE/POSIX kernel types, and `std::time::Instant`.
 
+pub mod kvm_snapshot;
 pub mod loops;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::lease::{Digest32, StackReleaseSpec};
+use fabric_schema::runtime::CheckpointAbi;
 use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +65,9 @@ pub struct BisectResult {
     pub isolated_cow_roots: Vec<(String, Digest32, bool)>,
 }
 
+/// The key of `CheckpointNode::metadata` that says what the tree of a checkpoint is, by the name of its [`CheckpointAbi`]. A checkpoint without it is of a directory.
+pub const CHECKPOINT_ABI: &str = "checkpoint_abi";
+
 /// Persistent `checkpoint_dag` supporting anti-rollback epochs, $O(1)$ fork w/ secret-strip, and `bisect`.
 #[derive(Debug)]
 pub struct CheckpointDag {
@@ -78,22 +83,34 @@ impl CheckpointDag {
         fs::create_dir_all(&dir)
             .map_err(|e| FabricError::Transport(format!("create checkpoints dir: {e}")))?;
         let dag_path = dir.join("dag.json");
-        let inner = if dag_path.exists() {
-            let raw = fs::read_to_string(&dag_path)
-                .map_err(|e| FabricError::Transport(format!("read dag.json: {e}")))?;
-            serde_json::from_str(&raw)
-                .map_err(|e| FabricError::Transport(format!("parse dag.json: {e}")))?
-        } else {
-            PersistedDag {
-                ring_cap: ring_cap.max(4),
-                next_seq: 1,
-                latest_checkpoint_epoch: 0,
-                nodes: BTreeMap::new(),
-                order: Vec::new(),
-                evicted_overlay_depths: BTreeMap::new(),
-            }
-        };
+        let inner = load(&dag_path)?.unwrap_or_else(|| PersistedDag {
+            ring_cap: ring_cap.max(4),
+            next_seq: 1,
+            latest_checkpoint_epoch: 0,
+            nodes: BTreeMap::new(),
+            order: Vec::new(),
+            evicted_overlay_depths: BTreeMap::new(),
+        });
         Ok(Self { dag_path, inner })
+    }
+
+    /// Apply `change` to the graph as it is on disk now, and write the result. Other processes of this host write to it too, and wait meanwhile.
+    fn update<T>(&mut self, change: impl FnOnce(&mut Self) -> FabricResult<T>) -> FabricResult<T> {
+        let failed = |e| FabricError::Transport(format!("lock dag.json: {e}"));
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dag_path.with_extension("lock"))
+            .map_err(failed)?;
+        // Until the file is closed.
+        lock.lock().map_err(failed)?;
+        if let Some(current) = load(&self.dag_path)? {
+            self.inner = current;
+        }
+        let changed = change(self)?;
+        self.save()?;
+        Ok(changed)
     }
 
     pub fn get(&self, id: &str) -> Option<&CheckpointNode> {
@@ -148,9 +165,59 @@ impl CheckpointDag {
         Ok(())
     }
 
+    /// Commit the snapshot of a `core.kvm` VM in the directory `snapshot` to `cas`, as the next checkpoint of the session `session_id`. The disks of the VM are not in it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::record_checkpoint`], and when the snapshot cannot be read or the store does not take it.
+    pub async fn commit_kvm_snapshot(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        snapshot: &Path,
+        session_id: &str,
+        mut metadata: BTreeMap<String, String>,
+    ) -> FabricResult<CheckpointNode> {
+        let cas_root = kvm_snapshot::ingest(cas, snapshot).await?;
+        let fsync_epoch = cas.advance_fsync_epoch().await?;
+        metadata.insert(CHECKPOINT_ABI.into(), format!("{:?}", CheckpointAbi::KvmDirtyRam));
+        self.update(|dag| {
+            let parent = dag.latest_for_session(session_id).map(|node| node.checkpoint_id.clone());
+            dag.append(parent, session_id.into(), cas_root, fsync_epoch, None, None, metadata)
+        })
+    }
+
+    /// Write the tree of `checkpoint` to the directory `target`, in the form that it was committed in.
+    ///
+    /// # Errors
+    ///
+    /// When it is not in `cas` or cannot be written.
+    pub async fn materialise(cas: &dyn CasLeaseStore, checkpoint: &CheckpointNode, target: &Path) -> FabricResult<()> {
+        cas.materialise_tree(checkpoint.cas_root, target).await?;
+        let abi = checkpoint.metadata.get(CHECKPOINT_ABI);
+        if abi.is_some_and(|abi| *abi == format!("{:?}", CheckpointAbi::KvmDirtyRam)) {
+            kvm_snapshot::complete(cas, target).await?;
+        }
+        Ok(())
+    }
+
     /// Append a checkpoint strictly enforcing `latest_fsync_epoch > checkpoint_epoch` and, for an overlay, `MAX_OVERLAY_DEPTH`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_checkpoint(
+        &mut self,
+        parent_id: Option<String>,
+        session_id: String,
+        cas_root: Digest32,
+        latest_fsync_epoch: u64,
+        overlay_of: Option<String>,
+        overlay_mode: Option<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.update(|dag| dag.append(parent_id, session_id, cas_root, latest_fsync_epoch, overlay_of, overlay_mode, metadata))
+    }
+
+    /// [`Self::record_checkpoint`] within an update.
+    #[allow(clippy::too_many_arguments)]
+    fn append(
         &mut self,
         parent_id: Option<String>,
         session_id: String,
@@ -216,8 +283,6 @@ impl CheckpointDag {
                 break;
             }
         }
-
-        self.save()?;
         Ok(node)
     }
 
@@ -229,30 +294,31 @@ impl CheckpointDag {
         latest_fsync_epoch: u64,
         overlay_mode: Option<String>,
     ) -> FabricResult<CheckpointNode> {
-        let src = self
-            .inner
-            .nodes
-            .get(source_id)
-            .cloned()
-            .ok_or_else(|| FabricError::NotFound(format!("unknown checkpoint {source_id}")))?;
-        let mut stripped_meta = src.metadata;
-        stripped_meta.retain(|k, _| !k.starts_with(StackReleaseSpec::VAULT_SECRET_REF_KEY_PREFIX));
+        self.update(|dag| {
+            let src = dag
+                .inner
+                .nodes
+                .get(source_id)
+                .cloned()
+                .ok_or_else(|| FabricError::NotFound(format!("unknown checkpoint {source_id}")))?;
+            let mut stripped_meta = src.metadata;
+            stripped_meta.retain(|k, _| !k.starts_with(StackReleaseSpec::VAULT_SECRET_REF_KEY_PREFIX));
 
-        let mut forked = self.record_checkpoint(
-            Some(source_id.into()),
-            new_session_id,
-            src.cas_root,
-            latest_fsync_epoch,
-            Some(src.session_id),
-            overlay_mode,
-            stripped_meta,
-        )?;
-        forked.egress_blocked = true;
-        if let Some(slot) = self.inner.nodes.get_mut(&forked.checkpoint_id) {
-            slot.egress_blocked = true;
-        }
-        self.save()?;
-        Ok(forked)
+            let mut forked = dag.append(
+                Some(source_id.into()),
+                new_session_id,
+                src.cas_root,
+                latest_fsync_epoch,
+                Some(src.session_id),
+                overlay_mode,
+                stripped_meta,
+            )?;
+            forked.egress_blocked = true;
+            if let Some(slot) = dag.inner.nodes.get_mut(&forked.checkpoint_id) {
+                slot.egress_blocked = true;
+            }
+            Ok(forked)
+        })
     }
 
     /// Build ordered chain `[good_id, ..., bad_id]` via `parent_id` links.
@@ -317,7 +383,7 @@ impl CheckpointDag {
             isolated.cold_base_view_snapshot_tcp = true;
 
             let mat_dir = work_root.join(format!("bisect-{}", isolated.checkpoint_id));
-            cas.materialise_tree(isolated.cas_root, &mat_dir).await?;
+            Self::materialise(cas, &isolated, &mat_dir).await?;
             let passes = predicate_passes(&mat_dir, &isolated)?;
             checked.push((isolated.checkpoint_id.clone(), isolated.cas_root, passes));
             let _ = fs::remove_dir_all(&mat_dir);
@@ -341,6 +407,17 @@ impl CheckpointDag {
             .map_err(|e| FabricError::Transport(format!("serialize dag: {e}")))?;
         write_atomic_sync(&self.dag_path, &bytes)
     }
+}
+
+/// The graph in the file at `path`, if there is one.
+fn load(path: &Path) -> FabricResult<Option<PersistedDag>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let file = File::open(path).map_err(|e| FabricError::Transport(format!("read dag.json: {e}")))?;
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map(Some)
+        .map_err(|e| FabricError::Transport(format!("parse dag.json: {e}")))
 }
 
 fn sync_file_durable(file: &std::fs::File) -> std::io::Result<()> {
@@ -445,6 +522,21 @@ mod tests {
             BTreeMap::new(),
         )
         .map(|node| node.checkpoint_id)
+    }
+
+    #[test]
+    fn two_writers_of_one_graph_keep_the_checkpoints_of_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = CheckpointDag::open(dir.path(), 64).unwrap();
+        let mut command = CheckpointDag::open(dir.path(), 64).unwrap();
+        let first = record_plain(&mut daemon, None, "sess-daemon").unwrap();
+        let second = record_plain(&mut command, None, "sess-command").unwrap();
+        let fork = daemon.fork_cow(&second, "sess-fork".into(), u64::MAX, None).unwrap().checkpoint_id;
+
+        let reopened = CheckpointDag::open(dir.path(), 64).unwrap();
+        for (session, id) in [("sess-daemon", first), ("sess-command", second), ("sess-fork", fork)] {
+            assert_eq!(reopened.latest_for_session(session).unwrap().checkpoint_id, id);
+        }
     }
 
     #[test]
