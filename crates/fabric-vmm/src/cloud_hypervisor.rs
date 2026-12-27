@@ -22,13 +22,20 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+use crate::departing_vm::DepartingVm;
 use crate::pod_network::{PodDevices, PodNetwork};
 
 const CAS_CHUNK_SIZE: usize = 4096;
+/// How long a VMM may take to make its API socket, or to open a connection that it was asked for.
+const API_SOCKET_WAIT: Duration = Duration::from_secs(5);
+/// How long a VMM sends what the guest has written meanwhile, before it pauses a VM that writes faster than that.
+const LONGEST_PRECOPY: Duration = Duration::from_secs(60);
+/// What the VMM answers while it sends its VM.
+const IS_SENDING: &str = "migrating";
 
 /// Pure-Rust HTTP/1.1 client over an `AF_UNIX` stream socket for `cloud-hypervisor --api-socket`.
 #[derive(Debug, Clone)]
@@ -507,7 +514,7 @@ impl CloudHypervisorDriver {
             .map_err(|e| FabricError::Transport(format!("spawn cloud-hypervisor: {e}")))?;
 
         let client = ChApiClient::new(&api_sock);
-        if let Err(e) = wait_for_unix_socket(&api_sock, Duration::from_secs(5)).await {
+        if let Err(e) = wait_for_unix_socket(&api_sock, API_SOCKET_WAIT).await {
             let _ = child.kill().await;
             let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
             return Err(FabricError::Transport(format!(
@@ -919,33 +926,71 @@ impl CloudHypervisorDriver {
         Ok(s.child.as_ref().and_then(Child::id))
     }
 
-    /// Locate the guest RAM `memfd:ch_ram` path under `/proc/{pid}/fd` on Linux.
-    pub fn find_guest_ram_memfd(pid: u32) -> FabricResult<PathBuf> {
-        #[cfg(target_os = "linux")]
+    /// Have the VMM of `vm_id` send the VM here, as if to another VMM. The VM runs until its memory has nearly all been sent.
+    ///
+    /// # Errors
+    ///
+    /// When the VMM does not start to send it.
+    pub async fn send_vm(&self, vm_id: [u8; 16]) -> FabricResult<DepartingVm> {
+        let how = json!({
+            "memory_mode": "Precopy",
+            "timeout_s": LONGEST_PRECOPY.as_secs(),
+            "timeout_strategy": "Ignore",
+        });
+        self.send_vm_with(vm_id, how).await
+    }
+
+    async fn send_vm_with(&self, vm_id: [u8; 16], how: Value) -> FabricResult<DepartingVm> {
+        #[cfg(unix)]
         {
-            let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
-            let entries = fs::read_dir(&fd_dir).map_err(|e| {
-                FabricError::Transport(format!("read {}: {e}", fd_dir.display()))
-            })?;
-            for entry in entries.flatten() {
-                if let Ok(target) = fs::read_link(entry.path()) {
-                    if target.to_string_lossy().contains("memfd:ch_ram") {
-                        return Ok(entry.path());
-                    }
+            let failed = |what: &str, e: std::io::Error| FabricError::Transport(format!("{what}: {e}"));
+            let socket = self.slot_dir(vm_id).await?.join("departure.sock");
+            let _ = fs::remove_file(&socket);
+            let listener = UnixListener::bind(&socket).map_err(|e| failed("listen for a VM that departs", e))?;
+            let mut request = how;
+            request["destination_url"] = format!("unix:{}", socket.display()).into();
+            let client = self.api_client(vm_id).await?;
+            let sent = client.request("PUT", "/api/v1/vm.send-migration", Some(&request)).await;
+            let connected = match sent {
+                Ok(_) => tokio::time::timeout(API_SOCKET_WAIT, listener.accept())
+                    .await
+                    .map_err(|_| FabricError::Transport("Cloud Hypervisor does not send the VM".into()))
+                    .and_then(|accepted| accepted.map_err(|e| failed("take a VM that departs", e))),
+                Err(e) => Err(e),
+            };
+            let _ = fs::remove_file(&socket);
+            Ok(DepartingVm::new(connected?.0))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (vm_id, how);
+            Err(FabricError::Unsupported("Cloud Hypervisor requires Unix domain sockets".into()))
+        }
+    }
+
+    /// Wait until the VMM of `vm_id` has the VM back that it could not send, and have it run. Returns what the VMM said last about an error.
+    ///
+    /// # Errors
+    ///
+    /// When the VM does not run.
+    pub async fn take_back(&self, vm_id: [u8; 16]) -> FabricResult<Option<String>> {
+        let client = self.api_client(vm_id).await?;
+        let deadline = Instant::now() + API_SOCKET_WAIT;
+        loop {
+            match client.vm_resume().await {
+                Ok(()) => break,
+                Err(e) if e.to_string().contains(IS_SENDING) && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
+                // The VMM has resumed it already.
+                Err(_) if client.vm_info().await?["state"] == "Running" => break,
+                Err(e) => return Err(e),
             }
-            Err(FabricError::NotFound(format!(
-                "no memfd:ch_ram found under {}",
-                fd_dir.display()
-            )))
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = pid;
-            Err(FabricError::Unsupported(
-                "memfd:ch_ram scanning is Linux-only".into(),
-            ))
-        }
+        let log = fs::read(self.slot_dir(vm_id).await?.join("vmm.stderr.log"))
+            .map_err(|e| FabricError::Transport(format!("read the log of a VMM: {e}")))?;
+        let log = String::from_utf8_lossy(&log);
+        Ok(log.lines().rfind(|line| line.contains("ERROR")).map(str::to_owned))
     }
 
     /// Pause the live VM, write a Cloud Hypervisor snapshot into `snap_dir`, and optionally resume.
@@ -995,7 +1040,7 @@ impl CloudHypervisorDriver {
             .stderr(Stdio::from(stderr_log))
             .spawn()
             .map_err(|e| FabricError::Transport(format!("spawn waiting cloud-hypervisor: {e}")))?;
-        if let Err(e) = wait_for_unix_socket(&api_sock, Duration::from_secs(5)).await {
+        if let Err(e) = wait_for_unix_socket(&api_sock, API_SOCKET_WAIT).await {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();

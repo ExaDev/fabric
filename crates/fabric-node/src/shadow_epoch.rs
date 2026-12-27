@@ -8,7 +8,7 @@ use crate::daemon_m20::{DiskBlockEntry, RamPageEntry};
 use crate::daemon_swap::{HANDOVER_BATCH, HandoverExtent, SwapHandover};
 
 /// Blocks of 1 MiB in one frame to a shadow.
-const DISK_BLOCKS_PER_BATCH: usize = 4;
+pub(crate) const DISK_BLOCKS_PER_BATCH: usize = 4;
 
 /// What one frame carries of an epoch, or a shadow has of one that is not complete.
 #[derive(Debug, Default, PartialEq, Eq)]
