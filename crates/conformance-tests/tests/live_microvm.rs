@@ -1,6 +1,6 @@
 //! What `fabricd` gives a running microVM, seen from inside one that booted.
 //!
-//! It needs root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock and virtio-fs, `FABRIC_TEST_BUSYBOX`, and static builds of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT` and of the example `guest_probe` of `fabric-otel` in `FABRIC_TEST_GUEST_PROBE`. The test of pods that CNI plugins made needs more: a kernel with IPv6 in `FABRIC_TEST_KERNEL_IPV6`, and the `bridge` and `host-local` plugins in the directory `FABRIC_TEST_CNI_PLUGINS`.
+//! It needs root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock and virtio-fs, `FABRIC_TEST_BUSYBOX`, and static builds of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT` and of the example `guest_probe` of `fabric-otel` in `FABRIC_TEST_GUEST_PROBE`. The tests of the tunnel and of pods that CNI plugins made also need a kernel with IPv6 in `FABRIC_TEST_KERNEL_IPV6`. The former need the compiled filter of `overwire` in `FABRIC_TEST_TUNNEL_FILTER`, and the latter the `bridge` and `host-local` plugins in the directory `FABRIC_TEST_CNI_PLUGINS`.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
@@ -13,14 +13,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
-use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp};
+use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, DaemonStatusReport};
 use fabric_node::routes::{Route, RouteSecret, Secret};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::egress::{EgressRoute, Injection};
 use fabric_schema::guest_rpc::SecretFile;
-use fabric_schema::identity::HostId;
+use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::route::LoopbackScope;
 use fabric_schema::runtime::RuntimeId;
+use overwire::derive_vm_vip;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
@@ -42,6 +43,22 @@ fn path_from(name: &str) -> PathBuf {
 struct Host {
     dir: TempDir,
     fabricd: Child,
+    name: &'static str,
+    /// Variable of the environment of `fabricd`.
+    setting: Option<(&'static str, PathBuf)>,
+}
+
+fn spawn_fabricd(dir: &Path, name: &str, setting: Option<&(&'static str, PathBuf)>) -> Child {
+    Command::new(path_from("FABRIC_TEST_FABRICD"))
+        .arg("--state-dir")
+        .arg(dir.join("state"))
+        .arg("--socket")
+        .arg(dir.join("fabricd.sock"))
+        .args(["--listen", "127.0.0.1:0", "--node-name", name, "--ssh-proxy-listen", "off"])
+        .envs(setting.map(|(name, value)| (name, value)))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// What a command in a guest left.
@@ -56,6 +73,7 @@ impl Drop for Host {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.print_consoles();
+            self.print_tunnel();
         }
         drop(self.fabricd.kill());
         drop(self.fabricd.wait());
@@ -66,23 +84,39 @@ impl Host {
     /// Start `fabricd`, which trusts only `authority` when that is given.
     async fn start(authority: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut command = Command::new(path_from("FABRIC_TEST_FABRICD"));
-        command
-            .arg("--state-dir")
-            .arg(dir.path().join("state"))
-            .arg("--socket")
-            .arg(dir.path().join("fabricd.sock"))
-            .args(["--listen", "127.0.0.1:0", "--node-name", "example-host", "--ssh-proxy-listen", "off"])
-            .stdout(Stdio::null());
-        if let Some(authority) = authority {
+        let settings = authority.map(|authority| {
             let path = dir.path().join("authority.pem");
             fs::write(&path, authority).unwrap();
-            command.env("SSL_CERT_FILE", path);
-        }
-        let host = Self { fabricd: command.spawn().unwrap(), dir };
+            ("SSL_CERT_FILE", path)
+        });
+        Self::launch(dir, "example-host", settings).await
+    }
+
+    /// Start a `fabricd` called `name` that has a tunnel.
+    async fn with_tunnel(name: &'static str) -> Self {
+        let filter = ("FABRIC_TUNNEL_FILTER", path_from("FABRIC_TEST_TUNNEL_FILTER"));
+        Self::launch(tempfile::tempdir().unwrap(), name, Some(filter)).await
+    }
+
+    async fn launch(dir: TempDir, name: &'static str, setting: Option<(&'static str, PathBuf)>) -> Self {
+        let fabricd = spawn_fabricd(dir.path(), name, setting.as_ref());
+        let host = Self { fabricd, dir, name, setting };
+        host.is_ready().await;
+        host
+    }
+
+    /// End `fabricd` as a crash would, and start it again.
+    async fn restart(&mut self) {
+        self.fabricd.kill().unwrap();
+        self.fabricd.wait().unwrap();
+        self.fabricd = spawn_fabricd(self.dir.path(), self.name, self.setting.as_ref());
+        self.is_ready().await;
+    }
+
+    async fn is_ready(&self) {
         for _ in 0..TRIES {
-            if send_daemon_request(&host.socket(), &DaemonControlReq::Status).await.is_ok() {
-                return host;
+            if send_daemon_request(&self.socket(), &DaemonControlReq::Status).await.is_ok() {
+                return;
             }
             tokio::time::sleep(PAUSE).await;
         }
@@ -111,15 +145,65 @@ impl Host {
         }
     }
 
+    /// Print what the kernel knows in the network namespace of the tunnel, which one thread of `fabricd` is in.
+    fn print_tunnel(&self) {
+        let namespace = |thread: &Path| fs::read_link(thread.join("ns/net")).ok();
+        let process = PathBuf::from(format!("/proc/{}", self.fabricd.id()));
+        let host = namespace(&process);
+        let threads = fs::read_dir(process.join("task")).into_iter().flatten().flatten();
+        let Some(thread) = threads.map(|thread| thread.path()).find(|thread| namespace(thread) != host) else {
+            return;
+        };
+        let net = format!("--net={}", thread.join("ns/net").display());
+        for command in [
+            "ip -s -d link",
+            "ip -6 address",
+            "ip -6 rule",
+            "ip -6 route show table all",
+            "ip -6 -s neigh",
+            "nstat --zeros --ignore Ip6*",
+        ] {
+            let output = Command::new("nsenter").arg(&net).args(command.split(' ')).output();
+            match output {
+                Ok(output) => eprintln!(
+                    "== {} {command}\n{}{}",
+                    self.name,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(e) => eprintln!("== {} {command}: {e}", self.name),
+            }
+        }
+    }
+
     async fn ask(&self, request: DaemonControlReq) -> DaemonControlResp {
         send_daemon_request(&self.socket(), &request).await.unwrap()
     }
 
-    async fn id(&self) -> HostId {
+    async fn status(&self) -> DaemonStatusReport {
         match self.ask(DaemonControlReq::Status).await {
-            DaemonControlResp::Status(status) => fabric_node::daemon::parse_host_id_hex(&status.host_id_hex).unwrap(),
+            DaemonControlResp::Status(status) => status,
             other => panic!("{other:?}"),
         }
+    }
+
+    async fn id(&self) -> HostId {
+        fabric_node::daemon::parse_host_id_hex(&self.status().await.host_id_hex).unwrap()
+    }
+
+    /// Enrol `peer`, and join its fabric if `joins` says so.
+    async fn enrol(&self, peer: &Host, joins: bool) {
+        let DaemonStatusReport { host_id_hex, fabric_id_hex, .. } = peer.status().await;
+        let fabric = joins.then(|| FabricId::from_hex(&fabric_id_hex).unwrap());
+        let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: None, signed: None, fabric };
+        let answer = self.ask(request).await;
+        assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{answer:?}");
+    }
+
+    /// Address in the fabric of the microVM called `name`.
+    async fn vip(&self, name: &str) -> String {
+        let fabric = FabricId::from_hex(&self.status().await.fabric_id_hex).unwrap();
+        derive_vm_vip(fabric, name).0.to_string()
     }
 
     /// Boot a microVM called `name` and return its id.
@@ -575,9 +659,10 @@ impl Drop for Networks {
 #[ignore = "boots two microVMs: see the head of this file"]
 async fn microvms_are_reached_on_the_addresses_of_the_namespaces_they_stand_for() {
     const ADDRESS: &str = "10.78.0.2:7001";
+    // First, because the kernel module of the tunnel adds a device to every network namespace.
+    let host = Host::with_tunnel("pods").await;
     let networks = Networks::new();
     let before = [networks.state(0), networks.state(1)];
-    let host = Host::start(None).await;
     let path = |pod: usize| Some(format!("/run/netns/{}", networks.pods[pod]));
     let (server, client) = (host.boot_in("server", path(0)).await, host.boot_in("client", path(1)).await);
 
@@ -585,6 +670,9 @@ async fn microvms_are_reached_on_the_addresses_of_the_namespaces_they_stand_for(
     for has in ["mtu 1400", "10.78.0.3/24", "default via 10.78.0.1 dev eth0"] {
         assert!(network.contains(has), "{has}: {network}");
     }
+    // The tunnel of the host gives other microVMs an interface with such an address.
+    let addresses = host.sh(&client, "cat /sys/class/net/*/address").await;
+    assert!(!addresses.contains("02:fa:b1:"), "{addresses}");
 
     // A kernel answers a connection to a port that nothing listens on with a refusal, so this is no answer of the namespace.
     let asked_by_guest = async || {
@@ -773,4 +861,67 @@ async fn pods_that_cni_plugins_made_are_reached_over_both_ip_versions_and_left_c
         assert_eq!(&pods.links(pod), bare, "{pod}");
     }
     assert_eq!(pods.left_by_delete(), (String::new(), Vec::new()));
+}
+
+/// Wait until the microVM `vm` of `host` gets an answer from `address`.
+async fn reaches(host: &Host, vm: &str, address: &str) {
+    let mut last = None;
+    for _ in 0..TRIES {
+        let ping = host.run(vm, None, &["/bin/busybox", "ping", "-6", "-c", "1", "-W", "1", address]).await;
+        if ping.exit_code == 0 {
+            return;
+        }
+        last = Some(ping);
+        tokio::time::sleep(PAUSE).await;
+    }
+    let network = host.run(vm, None, &["/bin/sh", "-c", "cat /proc/net/if_inet6 /proc/net/ipv6_route"]).await;
+    panic!("nothing answers at {address}: {last:?}\n{}", network.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs on two hosts: see the head of this file"]
+async fn microvms_reach_each_other_by_the_addresses_of_their_fabric() {
+    let one = Host::with_tunnel("one").await;
+    let mut other = Host::with_tunnel("other").await;
+    one.enrol(&other, false).await;
+    other.enrol(&one, true).await;
+    other.restart().await;
+    let joined = other.ask(DaemonControlReq::JoinPeer { addr: one.status().await.listen_addr }).await;
+    assert!(!matches!(joined, DaemonControlResp::Error { .. }), "{joined:?}");
+
+    // A guest has the address of its fabric over IPv6.
+    let boot = async |host: &Host, name: &str| host.boot_on(name, None, "FABRIC_TEST_KERNEL_IPV6").await;
+    let (web, mover, db) = (boot(&one, "web").await, boot(&one, "mover").await, boot(&other, "db").await);
+    let [web_vip, mover_vip, db_vip] = [one.vip("web").await, one.vip("mover").await, one.vip("db").await];
+    assert_eq!(other.vip("db").await, db_vip, "both hosts are of one fabric");
+    reaches(&one, &web, &db_vip).await;
+    reaches(&other, &db, &web_vip).await;
+    reaches(&one, &web, &mover_vip).await;
+
+    // Requests count at the receiver, since an answer would go to the owner of the address.
+    let requests = async || {
+        let counters = other.sh(&db, "cat /proc/net/snmp6").await;
+        let line = counters.lines().find(|line| line.starts_with("Icmp6InEchos ")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<u32>().unwrap()
+    };
+    let nic = one.sh(&mover, "grep -l ^02:fa:b1: /sys/class/net/*/address | cut -d/ -f5").await;
+    let foreign = async |change: &str| {
+        one.sh(&mover, &format!("/bin/busybox ip -6 address {change} {web_vip}/128 dev {}", nic.trim())).await;
+    };
+    foreign("add").await;
+    let before = requests().await;
+    for (source, more) in [(&web_vip, 0), (&mover_vip, 1)] {
+        let ping = ["/bin/busybox", "ping", "-6", "-c", "1", "-W", "2", "-I", source.as_str(), db_vip.as_str()];
+        one.run(&mover, None, &ping).await;
+        assert_eq!(requests().await, before + more, "a request from {source}");
+    }
+    // With it, the microVM would keep its answers to the other one for itself.
+    foreign("delete").await;
+
+    // The address goes along with the microVM, and the hosts then route to the other one.
+    let moved = one.ask(DaemonControlReq::VmMigrate { vm_id_hex: mover, target_peer: "other".into() }).await;
+    let DaemonControlResp::VmMigrated { new_vm_id_hex, .. } = moved else { panic!("{moved:?}") };
+    reaches(&one, &web, &mover_vip).await;
+    reaches(&other, &new_vm_id_hex, &web_vip).await;
+    reaches(&other, &db, &mover_vip).await;
 }
