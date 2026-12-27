@@ -122,7 +122,7 @@ fn guest_network(shown: Shown) -> FabricResult<GuestNetwork> {
         })?;
         interfaces.push(GuestInterface {
             mac,
-            mtu: interface.mtu,
+            mtu: 1500,
             // The kernel of the guest makes the link-local address from the hardware address, as the one of the host did.
             addresses: interface
                 .addr_info
