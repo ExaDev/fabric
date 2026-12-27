@@ -238,6 +238,15 @@ pub enum GuestAgentReq {
         #[n(0)]
         network: GuestNetwork,
     },
+    /// Give the network interface whose hardware address starts with [`FABRIC_NIC_PREFIX`] this address, and no other that is routed, and send what goes to the fabric through it. The gateway is [`FABRIC_GATEWAY`]. Answered with `Ack` once that is so. An agent that does not know this refuses it.
+    #[n(25)]
+    JoinFabric {
+        /// The `wg_vip` of the microVM, an IPv6 address. Its first 48 bits are those of the fabric.
+        #[cbor(n(0), with = "minicbor::bytes")]
+        address: [u8; 16],
+        #[n(1)]
+        mtu: u16,
+    },
 }
 
 /// Word on the kernel command line of a guest that leaves its interfaces alone, apart from the loopback one, until `ConfigureNetwork` says what they are.
@@ -324,6 +333,11 @@ pub struct GuestNeighbour {
     #[n(2)]
     pub mac: String,
 }
+
+/// Start of the hardware address of the interface by which a microVM reaches the others of its fabric.
+pub const FABRIC_NIC_PREFIX: [u8; 3] = [0x02, 0xfa, 0xb1];
+/// Address of the host on the link of that interface.
+pub const FABRIC_GATEWAY: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
 /// Tag of the virtio-fs device of a VM whose root has an entry for each file or directory that the host bound to it since it booted.
 pub const BINDS_TAG: &str = "binds";

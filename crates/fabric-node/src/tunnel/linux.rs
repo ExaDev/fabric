@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::Ipv6Addr;
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use fabric_linux_ffi::network_namespace::enter_new_network_namespace;
 use fabric_linux_ffi::readiness::when_readable;
 use fabric_schema::clock::BootTime;
+use fabric_schema::guest_rpc::{FABRIC_GATEWAY, GuestAgentReq, GuestAgentResp};
 use fabric_schema::identity::HostId;
+use fabric_vmm::cloud_hypervisor::fabric_nic;
 use fabric_traits::{FabricError, FabricResult};
 use overwire::linux_netlink::{
     WgDeviceGenlConfig, WgPeerGenlConfig, apply_wg_device_genetlink, list_kernel_links,
@@ -42,6 +45,18 @@ const TUNNEL_DEVICE: &str = "fabric0";
 const WIREGUARD_MTU: u16 = 1420;
 /// What is left of [`WIREGUARD_MTU`] after the outer IPv6 header.
 const TUNNEL_MTU: u16 = WIREGUARD_MTU - 40;
+/// Switches the forwarding of IPv6 on in the namespace of whoever writes to it.
+const FORWARDING: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
+/// How often to look for guests that are not connected yet.
+const ADOPTION_INTERVAL: Duration = Duration::from_secs(2);
+/// Hardware address of the host on the link to each guest. It is the same everywhere, so a guest that moved to another host has it already.
+const GATEWAY_MAC: &str = "02:fa:b2:00:00:01";
+/// Priorities of the rules for the packets of a guest. The first lets those from its own address pass, and the second no others.
+const OWN_ADDRESS_RULE: u32 = 100;
+const OTHER_ADDRESS_RULE: u32 = 101;
+/// Metric of the route to a guest of this host, which comes before that to a peer while a microVM moves.
+const GUEST_METRIC: u32 = 512;
+const PEER_METRIC: u32 = 1024;
 
 fn wireguard_name(underlay_id: &str) -> String {
     format!("{WG_INTERFACE_PREFIX}{underlay_id}")
@@ -53,6 +68,7 @@ pub(super) async fn start(config: TunnelConfig, daemon: FabricDaemon) -> FabricR
     let object = tokio::fs::read(&config.filter).await.map_err(|error| {
         FabricError::NotFound(format!("tunnel filter {}: {error}", config.filter.display()))
     })?;
+    let adopting = daemon.clone();
     let (stop, stopped) = oneshot::channel();
     let (tell_entered, entered) = oneshot::channel();
     let (plug, plugged) = oneshot::channel();
@@ -107,7 +123,69 @@ pub(super) async fn start(config: TunnelConfig, daemon: FabricDaemon) -> FabricR
     // Without the thread, the answer below fails.
     let _ = plug.send(());
     opened.await.map_err(ended)??;
-    Ok(Tunnel { stop, thread, thread_id })
+    let adopter = tokio::spawn(adopt_guests(adopting, thread_id));
+    Ok(Tunnel { stop, thread, adopter, thread_id })
+}
+
+/// A microVM of this host that takes part in the fabric.
+struct Guest {
+    vm_id_hex: String,
+    tap: String,
+    vip: Ipv6Addr,
+}
+
+async fn guests(daemon: &FabricDaemon) -> Vec<Guest> {
+    let vms = daemon.vms.lock().await;
+    vms.iter()
+        // An unmodified guest has no agent that would give the interface its address.
+        .filter(|(_, vm)| vm.live_ch && vm.interactive)
+        .filter_map(|(vm_id_hex, vm)| {
+            let vip = derive_vm_vip(daemon.identity().fabric_id, vm.info.vm_name.as_deref()?).0;
+            Some(Guest { vm_id_hex: vm_id_hex.clone(), tap: fabric_nic(vm.vm_id).0, vip })
+        })
+        .collect()
+}
+
+/// Moves the tap of each microVM into the namespace of the tunnel once the VMM has opened it, and gives the guest its address. The VMM keeps the tap open meanwhile. It has to run in the namespace of the host.
+async fn adopt_guests(daemon: FabricDaemon, thread_id: i32) {
+    let mut period = tokio::time::interval(ADOPTION_INTERVAL);
+    period.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut owners = daemon.vips.changes();
+    // The address that each guest was given, of those whose tap was moved.
+    let mut adopted = BTreeMap::<String, Option<Ipv6Addr>>::new();
+    loop {
+        tokio::select! {
+            _ = period.tick() => {}
+            // `daemon` keeps the other end.
+            _ = owners.changed() => {}
+        }
+        let guests = guests(&daemon).await;
+        adopted.retain(|vm, _| guests.iter().any(|guest| guest.vm_id_hex == *vm));
+        for Guest { vm_id_hex, tap, vip } in guests {
+            // A VMM that starts its guest again makes a new tap.
+            if Path::new("/sys/class/net").join(&tap).exists() {
+                if let Err(error) = ip(&format!("link set dev {tap} netns {thread_id}")).await {
+                    eprintln!("fabricd: cannot connect {vm_id_hex} to the fabric: {error}");
+                    continue;
+                }
+                adopted.insert(vm_id_hex.clone(), None);
+            }
+            let Some(given) = adopted.get_mut(&vm_id_hex).filter(|given| **given != Some(vip)) else {
+                continue;
+            };
+            let request = GuestAgentReq::JoinFabric { address: vip.octets(), mtu: TUNNEL_MTU };
+            let answer = daemon.send_guest_agent_rpc(&vm_id_hex, &request);
+            match tokio::time::timeout(ADOPTION_INTERVAL, answer).await {
+                Ok(Ok(GuestAgentResp::Ack)) => *given = Some(vip),
+                Ok(Ok(refusal)) => {
+                    eprintln!("fabricd: {vm_id_hex} does not take its address: {refusal:?}");
+                    *given = Some(vip);
+                }
+                // The agent does not listen until the guest has booted.
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+    }
 }
 
 /// The tunnel, which is up from [`Self::open`] until [`Self::run`] ends.
@@ -124,6 +202,8 @@ struct OpenTunnel {
     peer_routes: BTreeMap<Ipv6Addr, String>,
     /// The routes to virtual machines of peers, with the addresses of the outer header.
     vip_routes: BTreeMap<Ipv6Addr, OuterHeader>,
+    /// The taps of the guests of this host that are connected, with the index and the address of each.
+    guests: BTreeMap<String, (u32, Ipv6Addr)>,
     /// Hosts of which it was said that they share a key.
     sharing: BTreeSet<HostId>,
     /// Whether the device was brought up. The kernel removes the routes of a device that goes down.
@@ -143,6 +223,9 @@ impl OpenTunnel {
         let links = LinkEvents::subscribe()
             .map_err(|error| FabricError::Transport(format!("interface events: {error}")))?;
         ip("link set dev lo up").await?;
+        tokio::fs::write(FORWARDING, "1")
+            .await
+            .map_err(|error| FabricError::Transport(format!("{FORWARDING}: {error}")))?;
         let local = daemon.identity().host_id;
         for (tier, id) in UNDERLAYS {
             let name = wireguard_name(id);
@@ -167,6 +250,7 @@ impl OpenTunnel {
             wireguard: UNDERLAYS.map(|(tier, _)| (tier, WireGuardPeers::new())).into(),
             peer_routes: BTreeMap::new(),
             vip_routes: BTreeMap::new(),
+            guests: BTreeMap::new(),
             sharing: BTreeSet::new(),
             up: false,
         };
@@ -232,7 +316,47 @@ impl OpenTunnel {
             ip(&format!("link set dev {TUNNEL_DEVICE} up")).await?;
             self.up = true;
         }
-        self.route_to_vms(&peers).await
+        self.route_to_vms(&peers).await?;
+        // The filter guards a new interface by now, and it is still down.
+        self.connect_guests().await
+    }
+
+    /// Connects the guests whose tap came into this namespace, and forgets those whose tap is gone.
+    async fn connect_guests(&mut self) -> FabricResult<()> {
+        let links: BTreeMap<_, _> =
+            list_kernel_links()?.into_iter().map(|(index, name)| (name, index)).collect();
+        let wanted: BTreeMap<_, _> = guests(&self.daemon)
+            .await
+            .into_iter()
+            .filter_map(|guest| Some((guest.tap.clone(), (*links.get(&guest.tap)?, guest.vip))))
+            .collect();
+        let gone: Vec<_> = self
+            .guests
+            .iter()
+            .filter(|(tap, guest)| wanted.get(*tap) != Some(*guest))
+            .map(|(tap, guest)| (tap.clone(), *guest))
+            .collect();
+        for (tap, (index, vip)) in gone {
+            self.guests.remove(&tap);
+            // The route goes with the device, and the rules do not.
+            if links.get(&tap) == Some(&index) {
+                ip(&format!("-6 route delete {vip}/128 dev {tap} metric {GUEST_METRIC}")).await?;
+            }
+            delete_guest_rules(&tap).await?;
+        }
+        for (tap, (index, vip)) in wanted {
+            if self.guests.contains_key(&tap) {
+                continue;
+            }
+            // One guest that cannot be connected does not hold up the others.
+            match connect_guest(&tap, vip).await {
+                Ok(()) => {
+                    self.guests.insert(tap, (index, vip));
+                }
+                Err(error) => eprintln!("fabricd: cannot connect the guest at {tap}: {error}"),
+            }
+        }
+        Ok(())
     }
 
     /// The peers of the same fabric that have a tunnel too.
@@ -343,6 +467,36 @@ fn set_wireguard(
     })
 }
 
+/// Routes `vip` to the guest at `tap`, and lets it send from no other address.
+async fn connect_guest(tap: &str, vip: Ipv6Addr) -> FabricResult<()> {
+    let connected = async {
+        for command in [
+            format!("-6 rule add priority {OWN_ADDRESS_RULE} iif {tap} from {vip}/128 lookup main"),
+            format!("-6 rule add priority {OTHER_ADDRESS_RULE} iif {tap} prohibit"),
+            format!("address replace {FABRIC_GATEWAY}/64 dev {tap} nodad"),
+            format!("link set dev {tap} mtu {TUNNEL_MTU} address {GATEWAY_MAC} up"),
+            format!("-6 route replace {vip}/128 dev {tap} metric {GUEST_METRIC}"),
+        ] {
+            ip(&command).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if connected.is_err() {
+        // It is tried again from the start. A rule that was not added cannot be deleted.
+        let _ = delete_guest_rules(tap).await;
+    }
+    connected
+}
+
+/// Deletes both rules of `connect_guest`, the second also when the first is missing.
+async fn delete_guest_rules(tap: &str) -> FabricResult<()> {
+    let delete = async |priority| ip(&format!("-6 rule delete priority {priority} iif {tap}")).await;
+    let other = delete(OTHER_ADDRESS_RULE).await;
+    let own = delete(OWN_ADDRESS_RULE).await;
+    other.and(own)
+}
+
 /// Makes `applied`, the routes that the kernel has, into `wanted`. `way` gives the part of a route after its destination.
 async fn set_routes<Way: PartialEq>(
     applied: &mut BTreeMap<Ipv6Addr, Way>,
@@ -352,11 +506,11 @@ async fn set_routes<Way: PartialEq>(
     let gone: Vec<_> = applied.keys().filter(|to| !wanted.contains_key(*to)).copied().collect();
     for to in gone {
         applied.remove(&to);
-        ip(&format!("-6 route delete {to}/128")).await?;
+        ip(&format!("-6 route delete {to}/128 metric {PEER_METRIC}")).await?;
     }
     for (to, wanted) in wanted {
         if applied.get(&to) != Some(&wanted) {
-            ip(&format!("-6 route replace {to}/128 {}", way(&wanted))).await?;
+            ip(&format!("-6 route replace {to}/128 {} metric {PEER_METRIC}", way(&wanted))).await?;
             applied.insert(to, wanted);
         }
     }
@@ -569,6 +723,6 @@ mod tests {
             daemon.shutdown();
             daemon.close_tunnel().await;
         }
-        assert!(!std::path::Path::new(&format!("/proc/{here_ns}")).exists());
+        assert!(!Path::new(&format!("/proc/{here_ns}")).exists());
     }
 }

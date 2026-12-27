@@ -5427,7 +5427,7 @@ impl FabricDaemon {
             }
             let bridge = std::env::var("FABRIC_NET_BRIDGE")
                 .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
-            let net_taps = if let Some(path) = &network_namespace {
+            let mut net_taps = if let Some(path) = &network_namespace {
                 match self.slots.cloud_hypervisor().attach_pod_network(id, path).await {
                     Ok(devices) => {
                         guest_network = Some(devices.network);
@@ -5453,6 +5453,10 @@ impl FabricDaemon {
                     }
                 }
             };
+            // An unmodified guest has no agent that would give the interface its address, and one that stands for a network namespace has the interfaces of that and no other.
+            if !unmodified && network_namespace.is_none() && self.tunnel.lock().await.is_some() {
+                net_taps.push(fabric_vmm::cloud_hypervisor::fabric_nic(id));
+            }
             let vsock_pre = self.slots.cloud_hypervisor().vsock_socket_path(id).await?;
             #[cfg(unix)]
             let (fleet_path, fleet_listener) = if unmodified {

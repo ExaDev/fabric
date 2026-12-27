@@ -13,6 +13,8 @@ pub mod devtrap;
 #[cfg(unix)]
 pub mod egress;
 #[cfg(unix)]
+pub mod fabric_net;
+#[cfg(unix)]
 pub mod held_connection;
 #[cfg(target_os = "linux")]
 pub mod intercept;

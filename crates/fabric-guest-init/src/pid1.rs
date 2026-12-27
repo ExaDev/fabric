@@ -622,7 +622,9 @@ fn stage_in_ram_fabric_seams() {
 
 #[cfg(target_os = "linux")]
 fn configure_guest_virtio_net() {
-    if Path::new("/sys/class/net/eth0").exists() {
+    // Nothing answers DHCP on the interface of the fabric, whose address comes from the host.
+    let has_dhcp = |name| matches!(crate::fabric_net::is_fabric_nic(name), Ok(false));
+    if has_dhcp("eth0") {
         let _ = std::process::Command::new("/bin/busybox")
             .args(["ifconfig", "eth0", "up"])
             .status();

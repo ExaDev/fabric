@@ -12,10 +12,10 @@ use fabric_schema::guest_rpc::{GuestInterface, GuestNetwork, GuestRoute};
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 
 /// Where the kernel lists the interfaces.
-const INTERFACES_DIR: &str = "/sys/class/net";
+pub(crate) const INTERFACES_DIR: &str = "/sys/class/net";
 
 /// Numbers of `linux/netlink.h`, `linux/rtnetlink.h`, `linux/if_link.h`, `linux/if_addr.h` and `linux/neighbour.h`.
-mod number {
+pub(crate) mod number {
     pub const NLMSG_ERROR: u16 = 2;
     pub const NLM_F_REQUEST: u16 = 0x1;
     pub const NLM_F_ACK: u16 = 0x4;
@@ -25,6 +25,7 @@ mod number {
 
     pub const RTM_NEWLINK: u16 = 16;
     pub const RTM_NEWADDR: u16 = 20;
+    pub const RTM_DELADDR: u16 = 21;
     pub const RTM_NEWROUTE: u16 = 24;
     pub const RTM_NEWNEIGH: u16 = 28;
 
@@ -158,7 +159,7 @@ fn route_message(route: &GuestRoute, interface: u32) -> Message {
 }
 
 /// A message about the interface `index` that brings it up if `up` is [`number::IFF_UP`], and leaves that as it is for 0.
-fn link_message(index: u32, up: u32) -> Message {
+pub(crate) fn link_message(index: u32, up: u32) -> Message {
     let mut header = vec![0; 4];
     header.extend(index.to_ne_bytes());
     header.extend(up.to_ne_bytes());
@@ -170,16 +171,16 @@ fn set_up(socket: &OwnedFd, name: &str, index: u32) -> io::Result<()> {
     link_message(index, number::IFF_UP).send(socket, format_args!("bring up {name}"))
 }
 
-fn route_socket() -> io::Result<OwnedFd> {
+pub(crate) fn route_socket() -> io::Result<OwnedFd> {
     // No protocol is that of routes, `NETLINK_ROUTE`.
     Ok(rustix::net::socket_with(AddressFamily::NETLINK, SocketType::RAW, SocketFlags::CLOEXEC, None)?)
 }
 
-fn unknown_interface(name: &str) -> io::Error {
+pub(crate) fn unknown_interface(name: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, format!("there is no interface {name}"))
 }
 
-fn index_of(name: &str) -> io::Result<u32> {
+pub(crate) fn index_of(name: &str) -> io::Result<u32> {
     let shown = std::fs::read_to_string(Path::new(INTERFACES_DIR).join(name).join("ifindex"))?;
     shown.trim().parse().map_err(io::Error::other)
 }
@@ -197,7 +198,7 @@ fn index_with_mac(mac: &str) -> io::Result<u32> {
 }
 
 /// The number of the address family of `address`, which fits in a byte.
-fn family(address: IpAddr) -> u8 {
+pub(crate) fn family(address: IpAddr) -> u8 {
     match address {
         IpAddr::V4(_) => 2,
         IpAddr::V6(_) => 10,
@@ -233,7 +234,7 @@ fn encoded_attribute(kind: u16, value: &[u8]) -> Vec<u8> {
 }
 
 /// A request to the kernel.
-struct Message {
+pub(crate) struct Message {
     kind: u16,
     flags: u16,
     body: Vec<u8>,
@@ -243,13 +244,13 @@ impl Message {
     /// Length of the header of a netlink message.
     const HEADER: usize = 16;
 
-    fn new(kind: u16, flags: u16, header: &[u8]) -> Self {
+    pub(crate) fn new(kind: u16, flags: u16, header: &[u8]) -> Self {
         let mut body = header.to_vec();
         pad(&mut body);
         Self { kind, flags: flags | number::NLM_F_REQUEST | number::NLM_F_ACK, body }
     }
 
-    fn attribute(mut self, kind: u16, value: &[u8]) -> Self {
+    pub(crate) fn attribute(mut self, kind: u16, value: &[u8]) -> Self {
         self.body.extend(encoded_attribute(kind, value));
         self
     }
@@ -259,7 +260,7 @@ impl Message {
     }
 
     /// Send it and wait until the kernel has done what `what` names.
-    fn send(self, socket: &OwnedFd, what: impl Display) -> io::Result<()> {
+    pub(crate) fn send(self, socket: &OwnedFd, what: impl Display) -> io::Result<()> {
         let failed = |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
         let length = u32::try_from(Self::HEADER + self.body.len()).map_err(io::Error::other)?;
         let mut bytes = length.to_ne_bytes().to_vec();
