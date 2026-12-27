@@ -441,7 +441,7 @@ impl FetchedWorkspace<'_> {
                     .map_err(|e| failed("write", &path, e))?;
                 written = written.saturating_add(1);
             }
-            own(&path, entry.owner)?;
+            own(&path, None)?;
             set_mode(&path, entry.mode & FILE_MODE)?;
             state.files.insert(
                 manifest_path(&rel),
