@@ -15,7 +15,7 @@ use fabric_schema::runtime::{
 };
 use fabric_traits::ExecutionRuntime;
 use fabric_traits::kvm_internal::VmmDriver;
-use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec, QemuKvmLauncher};
+use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::initramfs::build_guest_initramfs;
 use fabric_vmm::macos_runtimes::{CoreHvfRuntime, CoreVzRuntime};
 
@@ -24,23 +24,6 @@ async fn gate_m8_contract_initramfs_vmm_macos_runtimes_and_daemon_vm_rpc() {
     let initrd = build_guest_initramfs(b"\x7fELF\x02\x01\x01\x00stub-init").unwrap();
     assert!(initrd.starts_with(b"070701"));
     assert!(initrd.windows(b"TRAILER!!!\0".len()).any(|w| w == b"TRAILER!!!\0"));
-
-    let qemu = QemuKvmLauncher::host_default();
-    let spec = LiveKvmVmSpec {
-        kernel_path: PathBuf::from("/tmp/Image"),
-        initrd_path: Some(PathBuf::from("/tmp/initrd.cpio")),
-        cmdline: "console=hvc0 fabric.selftest=poweroff".into(),
-        vcpus: 1,
-        memory_bytes: 256 * 1024 * 1024,
-        seccomp: true,
-        enable_vsock: true,
-        disks: Vec::new(),
-        pmem_files: Vec::new(),
-        virtiofs_sockets: Vec::new(),
-        net_taps: Vec::new(),
-    };
-    let q_args = qemu.build_args(&spec);
-    assert!(q_args.iter().any(|a| a.contains("accel=kvm")));
 
     let fid = FabricId([0xaa, 0xbb, 0x01, 0x02, 0x03]);
     let hid = HostId([0x55; 32]);

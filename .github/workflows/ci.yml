@@ -241,7 +241,7 @@ jobs:
           printf '%s  %s\n' "$CNI_PLUGINS_SHA256" cni-plugins.tgz | sha256sum --check
           mkdir cni-plugins && tar --extract --gzip --file cni-plugins.tgz --directory cni-plugins ./bridge ./host-local
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap busybox-static e2fsprogs musl-tools virtiofsd
+          sudo apt-get install --yes bubblewrap busybox-static e2fsprogs grub-common grub-efi-amd64-bin mtools musl-tools ovmf qemu-system-x86 virtiofsd
           echo "FABRIC_TEST_KERNEL=$dir/kernel" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_KERNEL_IPV6=$RUNNER_TEMP/guest-kernel/bzImage" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_CNI_PLUGINS=$dir/cni-plugins" >> "$GITHUB_ENV"
@@ -277,12 +277,14 @@ jobs:
       - name: Run the live tests
         run: |
           set -euo pipefail
-          built=$(cargo test --locked -p conformance-tests --test live_microvm --test live_peers --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
+          built=$(cargo test --locked -p conformance-tests --test firmware_boot --test live_microvm --test live_peers --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
           binary() { jq --exit-status --raw-output --arg name "$1" 'select(.executable != null and .target.name == $name) | .executable' <<< "$built"; }
           preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_KERNEL_IPV6,FABRIC_TEST_CNI_PLUGINS,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_TEST_TUNNEL_FILTER,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
           for name in live_microvm live_peers; do
             sudo --preserve-env="$preserved" "$(binary "$name")" --ignored --test-threads=1
           done
+          # A stock Windows image may not be redistributed, so its test needs one that an operator has.
+          sudo --preserve-env="$preserved" "$(binary firmware_boot)" --ignored --test-threads=1 --nocapture --skip stock_windows
           sudo --preserve-env="$preserved" "$(binary gate_phase1_interactive_vm)" --ignored --test-threads=1 --nocapture
 
   check-os:
