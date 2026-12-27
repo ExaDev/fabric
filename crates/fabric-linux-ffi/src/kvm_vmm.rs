@@ -213,6 +213,16 @@ mod linux_arm64 {
             .map_err(|e| format!("KVM_SET_ONE_REG(0x{id:x}): {e}"))
     }
 
+    /// Size of one page of this host.
+    fn host_page_size() -> Result<u64, String> {
+        // SAFETY: `sysconf` with a valid name has no preconditions.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        u64::try_from(size)
+            .ok()
+            .filter(|s| s.is_power_of_two() && *s >= 4096)
+            .ok_or_else(|| format!("sysconf(_SC_PAGESIZE) returned {size}"))
+    }
+
     pub fn probe_kvm_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
         let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
         let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
@@ -239,7 +249,7 @@ mod linux_arm64 {
             id_aa64mmfr2_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR2_EL1).unwrap_or(0),
             id_aa64dfr0_el1: get_one_u64(&vcpu, SR_ID_AA64DFR0_EL1).unwrap_or(0),
         };
-        let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let host_page_size = host_page_size()?;
         Ok(CoreVmmHostProfile {
             os: "linux".to_string(),
             arch: "aarch64".to_string(),
@@ -269,6 +279,7 @@ mod linux_arm64 {
         uffd: Mutex<Option<KvmUserfaultfd>>,
         dirty_logging: Mutex<bool>,
         host_dirty_4k: Mutex<Vec<bool>>,
+        host_page_size: u64,
     }
 
     // SAFETY: `ram_ptr` owns an anonymous `mmap` region alive until `Drop`; KVM FDs are thread-safe.
@@ -393,6 +404,7 @@ mod linux_arm64 {
                 uffd: Mutex::new(uffd),
                 dirty_logging: Mutex::new(true),
                 host_dirty_4k: Mutex::new(vec![false; aligned_len / 4096]),
+                host_page_size: host_page_size()?,
             })
         }
 
@@ -453,12 +465,29 @@ mod linux_arm64 {
             Ok(())
         }
 
-        pub fn reclaim_guest_page(&self, gpa: u64) {
-            if let Ok(off) = self.gpa_to_off(gpa & !0xfff, 4096) {
-                unsafe {
-                    let _ = libc::madvise(self.ram_ptr.add(off).cast(), 4096, libc::MADV_DONTNEED);
-                }
+        /// Size of one page of the host, in which the host takes guest memory back.
+        pub fn host_page_size(&self) -> u64 {
+            self.host_page_size
+        }
+
+        /// Drop the backing of `[gpa, gpa + len)` of guest RAM (`MADV_DONTNEED`), which the guest reads back as zeroes.
+        ///
+        /// `gpa` and `len` are multiples of the host page size and the range lies in base RAM or the `virtio-mem` region.
+        pub fn reclaim_host_frame(&self, gpa: u64, len: usize) -> Result<(), String> {
+            let page = self.host_page_size;
+            if !gpa.is_multiple_of(page) || !(len as u64).is_multiple_of(page) {
+                return Err(format!("reclaim range 0x{gpa:x}+{len} is not host-page aligned"));
             }
+            let (base, off, _) = self.gpa_to_ptr_off(gpa, len)?;
+            // SAFETY: `gpa_to_ptr_off` bounds `[base + off, base + off + len)` inside one owned anonymous mapping.
+            let rc = unsafe { libc::madvise(base.add(off).cast(), len, libc::MADV_DONTNEED) };
+            if rc != 0 {
+                return Err(format!(
+                    "madvise(MADV_DONTNEED) 0x{gpa:x}+{len}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
 
         /// Finalize GICv3 address map and initialize after creating all vCPUs.

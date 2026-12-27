@@ -88,6 +88,8 @@ mod darwin {
     use std::ptr;
     use std::sync::Mutex;
 
+    /// Page size of XNU on Apple Silicon.
+    const HOST_PAGE_SIZE: u64 = 16_384;
     const HV_SUCCESS: i32 = 0;
     const HV_MEMORY_READ: u64 = 1 << 0;
     const HV_MEMORY_WRITE: u64 = 1 << 1;
@@ -336,7 +338,7 @@ mod darwin {
             Ok(CoreVmmHostProfile {
                 os: "macos".to_string(),
                 arch: "aarch64".to_string(),
-                host_page_size: 16_384,
+                host_page_size: HOST_PAGE_SIZE,
                 ipa_granule_bytes: if has_4k { 4_096 } else { 16_384 },
                 cntfrq_hz: read_cntfrq_hz(),
                 cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(ctr, dczid),
@@ -601,18 +603,44 @@ mod darwin {
             Ok(())
         }
 
-        /// Advise XNU to reclaim one guest `4 KiB`-aligned page (for `virtio-balloon`).
-        pub fn reclaim_guest_page(&self, gpa: u64) {
-            if let Ok(off) = self.gpa_to_off(gpa & !0x3fff, 16_384) {
-                // SAFETY: Aligned 16 KiB host page inside owned base guest RAM.
-                unsafe {
-                    let _ = libc::madvise(
-                        self.ram_ptr.add(off).cast(),
-                        16_384,
-                        libc::MADV_FREE_REUSABLE,
-                    );
-                }
+        /// Size of one page of the host, in which XNU takes guest memory back.
+        pub fn host_page_size(&self) -> u64 {
+            HOST_PAGE_SIZE
+        }
+
+        /// Advise XNU that `[gpa, gpa + len)` of guest RAM is reusable (`MADV_FREE_REUSABLE`), for `virtio-balloon` inflate.
+        ///
+        /// `gpa` and `len` are multiples of the `16 KiB` host page and the range lies in base RAM or the `virtio-mem` region.
+        pub fn reclaim_host_frame(&self, gpa: u64, len: usize) -> Result<(), String> {
+            self.advise_host_frame(gpa, len, libc::MADV_FREE_REUSABLE, "MADV_FREE_REUSABLE")
+        }
+
+        /// Tell XNU that the guest uses `[gpa, gpa + len)` again (`MADV_FREE_REUSE`), before the guest touches it after a `virtio-balloon` deflate.
+        pub fn restore_host_frame(&self, gpa: u64, len: usize) -> Result<(), String> {
+            self.advise_host_frame(gpa, len, libc::MADV_FREE_REUSE, "MADV_FREE_REUSE")
+        }
+
+        fn advise_host_frame(
+            &self,
+            gpa: u64,
+            len: usize,
+            advice: libc::c_int,
+            name: &str,
+        ) -> Result<(), String> {
+            let page = HOST_PAGE_SIZE;
+            if !gpa.is_multiple_of(page) || !(len as u64).is_multiple_of(page) {
+                return Err(format!("{name} range 0x{gpa:x}+{len} is not host-page aligned"));
             }
+            let (base, off, _) = self.gpa_to_ptr_off(gpa, len)?;
+            // SAFETY: `gpa_to_ptr_off` bounds `[base + off, base + off + len)` inside one owned anonymous mapping.
+            let rc = unsafe { libc::madvise(base.add(off).cast(), len, advice) };
+            if rc != 0 {
+                return Err(format!(
+                    "madvise({name}) 0x{gpa:x}+{len}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
 
         pub fn ram_base_gpa(&self) -> u64 {
