@@ -130,16 +130,57 @@ jobs:
           sudo ip netns add fabric-here
           sudo ip netns exec fabric-here env FABRIC_LIVE_NETNS=1 FABRIC_ID=0102030405 "FABRIC_LIVE_TUNNEL_FILTER=$FABRIC_LIVE_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::a_peer_reaches_this_host_only_from_the_addresses_that_it_owns --nocapture
 
+  # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository for the `live` job.
+  guest-kernel:
+    runs-on: ubuntu-latest
+    env:
+      # The commit of the tag `ch-release-v7.2.8-20261223` of cloud-hypervisor/linux, the source of the kernel that the `live` job downloads.
+      KERNEL_COMMIT: d5e944466b7626f26129301803d78d45223493a0
+    steps:
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/guest-kernel
+          key: guest-kernel-ipv6-${{ env.KERNEL_COMMIT }}-1
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Build the kernel with IPv6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes flex bison libelf-dev bc libssl-dev dwarves
+          source="$RUNNER_TEMP/linux"
+          git init --quiet "$source"
+          git -C "$source" fetch --quiet --depth 1 https://github.com/cloud-hypervisor/linux "$KERNEL_COMMIT"
+          git -C "$source" checkout --quiet FETCH_HEAD
+          cd "$source"
+          make ch_defconfig
+          scripts/config --enable IPV6
+          make olddefconfig
+          grep --line-regexp CONFIG_IPV6=y .config
+          make -j"$(nproc)" bzImage
+          mkdir "$RUNNER_TEMP/guest-kernel"
+          cp arch/x86/boot/bzImage "$RUNNER_TEMP/guest-kernel/bzImage"
+
   # Boots microVMs with the KVM of the runner, and checks in them what the host gives a guest.
   live:
+    needs: guest-kernel
     runs-on: ubuntu-latest
     env:
       CLOUD_HYPERVISOR_VERSION: v55.0
       CLOUD_HYPERVISOR_SHA256: ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
       KERNEL_VERSION: ch-release-v7.2.8-20261223
       KERNEL_SHA256: e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf
+      # The same source as the kernel above, with IPv6, from the `guest-kernel` job.
+      KERNEL_COMMIT: d5e944466b7626f26129301803d78d45223493a0
+      CNI_PLUGINS_VERSION: v1.10.0
+      CNI_PLUGINS_SHA256: ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/guest-kernel
+          key: guest-kernel-ipv6-${{ env.KERNEL_COMMIT }}-1
+          fail-on-cache-miss: true
       - name: Install the VMM, the kernel and what the tests run
         run: |
           set -euo pipefail
@@ -150,9 +191,14 @@ jobs:
           curl --fail --silent --show-error --location --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
           printf '%s  %s\n' "$CLOUD_HYPERVISOR_SHA256" cloud-hypervisor "$KERNEL_SHA256" kernel | sha256sum --check
           sudo install --mode 755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
+          curl --fail --silent --show-error --location --output cni-plugins.tgz "https://github.com/containernetworking/plugins/releases/download/$CNI_PLUGINS_VERSION/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz"
+          printf '%s  %s\n' "$CNI_PLUGINS_SHA256" cni-plugins.tgz | sha256sum --check
+          mkdir cni-plugins && tar --extract --gzip --file cni-plugins.tgz --directory cni-plugins ./bridge ./host-local
           sudo apt-get update
           sudo apt-get install --yes bubblewrap busybox-static e2fsprogs musl-tools virtiofsd
           echo "FABRIC_TEST_KERNEL=$dir/kernel" >> "$GITHUB_ENV"
+          echo "FABRIC_TEST_KERNEL_IPV6=$RUNNER_TEMP/guest-kernel/bzImage" >> "$GITHUB_ENV"
+          echo "FABRIC_TEST_CNI_PLUGINS=$dir/cni-plugins" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build fabricd and what runs in the guest
@@ -186,7 +232,7 @@ jobs:
           set -euo pipefail
           built=$(cargo test --locked -p conformance-tests --test live_microvm --test live_peers --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
           binary() { jq --exit-status --raw-output --arg name "$1" 'select(.executable != null and .target.name == $name) | .executable' <<< "$built"; }
-          preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
+          preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_KERNEL_IPV6,FABRIC_TEST_CNI_PLUGINS,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
           for name in live_microvm live_peers; do
             sudo --preserve-env="$preserved" "$(binary "$name")" --ignored --test-threads=1
           done
