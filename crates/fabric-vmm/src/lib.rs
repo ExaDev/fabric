@@ -13,6 +13,8 @@ pub mod initramfs;
 pub mod macos_runtimes;
 pub mod node_bound;
 mod pod_network;
+#[cfg(unix)]
+pub mod qemu;
 pub mod remote_runner;
 
 use async_trait::async_trait;
