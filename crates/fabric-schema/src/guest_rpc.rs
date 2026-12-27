@@ -256,6 +256,16 @@ pub enum GuestAgentReq {
         #[n(1)]
         mtu: u16,
     },
+    /// Stop the workloads of the guest, which are all processes in a control group below the root one, before its host sleeps. Answered with `Ack` once none of them runs. After an `Error` some may be stopped. An agent that does not know this refuses it.
+    #[n(26)]
+    FreezeWorkloads,
+    /// Undo `FreezeWorkloads` after the guest runs again: set its clock, drop every page that it has of a file system, and then start the workloads. Answered with `Ack` once they run, and with `Error` if they do not. An agent that does not know this refuses it.
+    #[n(27)]
+    ThawWorkloads {
+        /// The time of the host in milliseconds since the Unix epoch.
+        #[n(0)]
+        unix_ms: u64,
+    },
 }
 
 /// On the command line of a kernel, before a number: what runs in the guest uses that many of its vCPUs, which are all online, until [`GuestAgentReq::SetActiveVcpus`] says another.

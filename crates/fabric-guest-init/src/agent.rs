@@ -1526,6 +1526,20 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             let held = Err(io::Error::other(format!("only Linux holds its processes to {count} vCPUs")));
             acknowledge(&mut stream, held)?;
         }
+        GuestAgentReq::FreezeWorkloads => {
+            #[cfg(target_os = "linux")]
+            let frozen = crate::freeze::freeze_workloads();
+            #[cfg(not(target_os = "linux"))]
+            let frozen = Err(io::Error::other("only Linux stops its workloads"));
+            acknowledge(&mut stream, frozen)?;
+        }
+        GuestAgentReq::ThawWorkloads { unix_ms } => {
+            #[cfg(target_os = "linux")]
+            let thawed = crate::freeze::thaw_workloads(unix_ms);
+            #[cfg(not(target_os = "linux"))]
+            let thawed = Err(io::Error::other(format!("only Linux starts its workloads again, at {unix_ms}")));
+            acknowledge(&mut stream, thawed)?;
+        }
         GuestAgentReq::Telemetry => {
             let (online_vcpus, total_vcpus) = {
                 #[cfg(target_os = "linux")]

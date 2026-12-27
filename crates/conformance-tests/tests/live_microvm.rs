@@ -948,6 +948,31 @@ async fn microvms_reach_each_other_by_the_addresses_of_their_fabric() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM: see the head of this file"]
+async fn the_workloads_of_a_guest_stop_until_its_clock_and_caches_are_right() {
+    /// Seconds since the Unix epoch, long after any run of this test.
+    const LATER: u64 = 4_000_000_000;
+    const DROPS: &str = "sed -n 's/^drop_[a-z]* //p' /proc/vmstat";
+
+    let host = Host::start(None).await;
+    let vm = host.boot("sleeper").await;
+    host.sh(&vm, "(while :; do echo >> /tmp/ticks; sleep 0.02; done) >/dev/null 2>&1 &").await;
+    assert_eq!(host.sh(&vm, DROPS).await, "0\n0\n");
+
+    assert_eq!(host.ask_agent(&vm, &GuestAgentReq::FreezeWorkloads), GuestAgentResp::Ack);
+    // The agent goes on, and what it starts stops as well.
+    let held = tokio::time::timeout(Duration::from_secs(3), host.sh(&vm, "sleep 0.5; echo ran")).await;
+    assert!(held.is_err(), "a workload runs: {held:?}");
+
+    assert_eq!(host.ask_agent(&vm, &GuestAgentReq::ThawWorkloads { unix_ms: LATER * 1_000 }), GuestAgentResp::Ack);
+    let drops = tokio::time::timeout(Duration::from_secs(60), host.sh(&vm, DROPS)).await.expect("workloads run again");
+    assert_eq!(drops, "1\n1\n", "the page cache, and the entries and inodes");
+    let clock: u64 = host.sh(&vm, "date +%s").await.trim().parse().unwrap();
+    assert!((LATER..LATER + 600).contains(&clock), "{clock}");
+    host.sh(&vm, "before=$(wc -l < /tmp/ticks); while [ $(wc -l < /tmp/ticks) = $before ]; do sleep 0.05; done").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
 async fn a_guest_uses_some_of_its_vcpus_while_all_stay_online() {
     /// Prints which vCPUs each process of the guest may use that is no thread of the kernel, without repeats.
     const ALLOWED: &str = r#"for dir in /proc/[0-9]*; do
