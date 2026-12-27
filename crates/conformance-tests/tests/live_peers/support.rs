@@ -1,6 +1,7 @@
 //! Daemons that boot microVMs on this host.
 
 use std::fs;
+use std::future::Future;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,9 +26,25 @@ pub fn path_from(name: &str) -> PathBuf {
 }
 
 /// Wait until `ready` holds, which is the work of another process.
-pub async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    for _ in 0..TRIES {
+pub async fn until(what: &str, ready: impl FnMut() -> bool) {
+    until_every(PAUSE, what, ready).await;
+}
+
+/// Wait until `ready` holds, and look for it every `pause`, for as long as [`until`] waits.
+pub async fn until_every(pause: Duration, what: &str, mut ready: impl FnMut() -> bool) {
+    for _ in 0..(PAUSE * TRIES).as_millis() / pause.as_millis() {
         if ready() {
+            return;
+        }
+        tokio::time::sleep(pause).await;
+    }
+    panic!("{what} did not happen");
+}
+
+/// Wait until `ready`, which asks a guest, says that it holds.
+pub async fn eventually<F: Future<Output = bool>>(what: &str, mut ready: impl FnMut() -> F) {
+    for _ in 0..TRIES {
+        if ready().await {
             return;
         }
         tokio::time::sleep(PAUSE).await;
@@ -83,6 +100,12 @@ impl Node {
             tokio::time::sleep(PAUSE).await;
         }
         panic!("fabricd {name} does not answer");
+    }
+
+    /// End `fabricd` at once, as a host that goes down does. The microVMs that it started go on until the test ends.
+    pub fn stop(&self) {
+        let killed = Command::new("kill").args(["-KILL", &self.fabricd.id().to_string()]).status().unwrap();
+        assert!(killed.success(), "{}: {killed}", self.name);
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -285,6 +308,13 @@ impl Fleet {
     /// The id of the microVM [`APP`].
     pub async fn app_id(&self) -> String {
         self.app.vm_named(APP).await.unwrap()
+    }
+
+    /// Boot the microVM `name` on the first node, without a durable disk. Returns its id and its workspace, which has to last as long as the microVM.
+    pub async fn session(&self, name: &str) -> (String, TempDir) {
+        let workspace = tempfile::tempdir().unwrap();
+        let id = self.app.boot(name, workspace.path(), false, &self.initrd).await;
+        (id, workspace)
     }
 
     /// Run the shell script `script` on the peer, as the microVM `vm` of the first node asks it with `process` and `exec_id`, and with its workspace.
