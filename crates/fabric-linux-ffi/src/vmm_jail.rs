@@ -82,7 +82,7 @@ fn clone_tree(path: &CStr, read_only: bool) -> io::Result<OwnedFd> {
     })?;
     // SAFETY: `open_tree` returned a new descriptor that nothing else owns.
     let tree = unsafe { OwnedFd::from_raw_fd(tree as RawFd) };
-    let read_only = if read_only { 0 } else { 0 };
+    let read_only = if read_only { libc::MOUNT_ATTR_NOSUID } else { 0 };
     let attributes = libc::mount_attr {
         attr_set: libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV | read_only,
         attr_clr: 0,

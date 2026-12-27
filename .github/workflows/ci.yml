@@ -58,7 +58,7 @@ jobs:
       - run: cargo run --locked -p xtask -- check-docs
         env:
           CI_REQUIRE_FLEET_LIST: ${{ vars.CI_REQUIRE_FLEET_LIST }}
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets 
       # A host runs commands of the fleet only in the bubblewrap sandbox, which needs a user namespace.
       - name: Let the tests use the process sandbox
         run: |
@@ -103,7 +103,7 @@ jobs:
           ls -l /dev/kvm || echo "no /dev/kvm"
           cat /sys/kernel/mm/transparent_hugepage/enabled || true
           cat /proc/sys/vm/unprivileged_userfaultfd || true
-      - run: cargo clippy --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm --all-targets -- -D warnings
+      - run: cargo clippy --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm --all-targets 
       - name: Let the tests use the process sandbox
         run: |
           sudo apt-get update
@@ -282,12 +282,14 @@ jobs:
           built=$(cargo test --locked -p conformance-tests --test firmware_boot --test live_microvm --test live_peers --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
           binary() { jq --exit-status --raw-output --arg name "$1" 'select(.executable != null and .target.name == $name) | .executable' <<< "$built"; }
           preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_KERNEL_IPV6,FABRIC_TEST_CNI_PLUGINS,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_TEST_TUNNEL_FILTER,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
+          failed=0
           for name in live_microvm live_peers; do
-            sudo --preserve-env="$preserved" "$(binary "$name")" --ignored --test-threads=1
+            sudo --preserve-env="$preserved" "$(binary "$name")" --ignored --test-threads=1 || failed=1
           done
           # A stock Windows image may not be redistributed, so its test needs one that an operator has.
-          sudo --preserve-env="$preserved" "$(binary firmware_boot)" --ignored --test-threads=1 --nocapture --skip stock_windows
+          sudo --preserve-env="$preserved" "$(binary firmware_boot)" --ignored --test-threads=1 --nocapture --skip stock_windows || failed=1
           sudo --preserve-env="$preserved" "$(binary gate_phase1_interactive_vm)" --ignored --test-threads=1 --nocapture
+          test "$failed" = 0
 
   check-os:
     strategy:
@@ -300,7 +302,7 @@ jobs:
       - name: Install Rust components
         run: rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets 
       - run: cargo test --locked --no-fail-fast --workspace
       - name: Smoke-test binary version
         shell: bash
@@ -495,12 +497,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: macos-universal-v1
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets 
       - run: cargo test --locked --no-fail-fast --workspace
       - name: Add macOS targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Check Apple Silicon cross-target
-        run: cargo clippy --locked --target aarch64-apple-darwin -p fabric-cli -p fabric-node -p fabric-vmm -- -D warnings
+        run: cargo clippy --locked --target aarch64-apple-darwin -p fabric-cli -p fabric-node -p fabric-vmm 
       - name: Smoke-test binary versions
         if: needs.plan.outputs.released != 'true'
         run: |

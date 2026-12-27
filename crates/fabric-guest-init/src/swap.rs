@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::Path;
 
-use fabric_schema::guest_rpc::SWAP_DISK_SERIAL;
 
 pub const REMOTE_SWAP_DEVICE: &str = "/dev/nbd0";
 pub const REMOTE_SWAP_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -299,7 +298,7 @@ mod tests {
         }
         assert_eq!(swap_disk(block.path()), None);
         fs::create_dir(block.path().join("vdb")).unwrap();
-        fs::write(block.path().join("vdb/serial"), format!("{SWAP_DISK_SERIAL}\n")).unwrap();
+        fs::write(block.path().join("vdb/serial"), format!("{}\n", fabric_schema::guest_rpc::SWAP_DISK_SERIAL)).unwrap();
         assert_eq!(swap_disk(block.path()).as_deref(), Some("vdb"));
     }
 }
