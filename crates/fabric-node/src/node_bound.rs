@@ -122,7 +122,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::daemon::tests::{enrolled_pair, enrolled_pair_on, track_fake_vm};
     use crate::daemon::{PeerFrameOp, RemoteVmMigrateReq, sign_peer_frame};
-    use crate::daemon_m20::{LiveMigCutoverReq, LiveMigStaging};
+    use crate::daemon_m20::{LiveMigCutoverReq, LiveMigStaging, ShadowSessionState};
     use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     use crate::daemon_m21::{CoreVmmMigCutoverReq, CoreVmmMigStaging};
     use crate::vm_slots::{SlotContent, SlotKind};
@@ -411,10 +411,15 @@ pub(crate) mod tests {
                     // No worker listens there, which is found out after the admission.
                     vm.live_core_vmm_sock = core_vmm.then(|| tmp.path().join("no-worker.sock"));
                 }
+                if core_vmm {
+                    let primary = ("a", a.identity().host_id);
+                    let before = ShadowSessionState::new("app", "before", "active", primary, "b");
+                    a.shadow_sessions.lock().await.insert("app".into(), before);
+                }
                 let refused = no_standby(a, &vm, true).await;
                 assert_eq!(refused.contains("storage domains"), !is_admitted, "{domains:?}: {refused}");
                 assert_eq!(refused.contains("falling back to T_max"), !is_admitted, "{domains:?}: {refused}");
-                assert!(a.shadow_sessions.lock().await.is_empty());
+                assert_eq!(a.shadow_sessions.lock().await.len(), usize::from(core_vmm), "only the shadow from before is left");
             }
         }
     }
