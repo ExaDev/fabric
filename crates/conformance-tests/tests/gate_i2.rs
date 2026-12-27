@@ -15,7 +15,7 @@ use ed25519_dalek::SigningKey;
 use cascade_leasefs::LocalCasLeaseStore;
 use fabric_control::ControlQuorum;
 use fabric_guest_init::{
-    GuestLifecycleMachine, GuestPowerState, RestoreEntropySource, rotate_clone_identity,
+    GuestLifecycleMachine, GuestPowerState, rotate_clone_identity,
 };
 use conformance_tests::{detached_process_state, sample_memoize_key};
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
@@ -295,13 +295,7 @@ async fn gate_i2_dax_guest_init_remote_runner_and_route_table() {
     let snap = cvm_guest.prepare_snapshot().unwrap();
     assert!(snap.swapoff_completed && snap.keys_zeroized && snap.active_wg_interfaces_torn_down);
     assert_eq!(cvm_guest.state, GuestPowerState::Quiesced);
-    assert!(cvm_guest
-        .restore(RestoreEntropySource::HostVirtioRngAndClock, true)
-        .is_err());
-    cvm_guest
-        .restore(RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc, true)
-        .unwrap();
-    assert_eq!(cvm_guest.state, GuestPowerState::Running);
+    assert!(cvm_guest.restore().is_err());
 
     let clone_a = rotate_clone_identity(fab_id, b"hw-pubkey", b"session-a").unwrap();
     let clone_b = rotate_clone_identity(fab_id, b"hw-pubkey", b"session-b").unwrap();

@@ -1155,6 +1155,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "vsock",
+ "zeroize",
 ]
 
 [[package]]

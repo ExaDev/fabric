@@ -17,7 +17,7 @@ use stack_cmd::{StackSubCmd, run_stack_cmd};
 use telemetry_cmd::{TelemetrySubCmd, run_telemetry_cmd};
 use fabric_checkpoint::CheckpointDag;
 use fabric_control::zero_trust::ShredCoordinator;
-use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
+use fabric_guest_init::{GuestLifecycleMachine, rotate_clone_identity};
 use fabric_ledger::{FabricLedger, LedgerPolicy};
 use fabric_macos_ffi::probe_macos_dataplane;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
@@ -2408,7 +2408,7 @@ async fn dispatch(
             };
 
             let _snap_report = guest.prepare_snapshot().map_err(|e| e.to_string())?;
-            let _ = guest.restore(RestoreEntropySource::HostVirtioRngAndClock, false);
+            guest.restore().map_err(|e| e.to_string())?;
             let fsync_epoch = cas.advance_fsync_epoch().await.map_err(|e| e.to_string())?;
             let mut meta = BTreeMap::new();
             meta.insert("runtime_id".into(), runtime.clone());
