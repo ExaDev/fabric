@@ -44,7 +44,7 @@ impl QemuKvmLauncher {
         let (machine, cpu) = match self.arch.as_str() {
             // Without what q35 has of its own beside the LPC bridge: a SATA controller, the SMBus, and the PS/2 and VMware ports. Windows takes a host that does not answer as Hyper-V does to be real hardware, and stops when a vCPU waits too long.
             "x86_64" => (
-                "q35,accel=kvm,sata=off,smbus=off,i8042=off,vmport=off",
+                "q35,accel=kvm,kernel-irqchip=split,sata=off,smbus=off,i8042=off,vmport=off",
                 "host,hv-relaxed=on,hv-vapic=on,hv-spinlocks=0x1fff,hv-time=on",
             ),
             _ => ("virt,accel=kvm,gic-version=host", "host"),
@@ -89,7 +89,7 @@ impl QemuKvmLauncher {
         let jail_code = text(&inside.join(FIRMWARE_FILE));
         let mut args: Vec<String> = Vec::new();
         for option in [
-            &["--unshare-user", "--uid", "65534", "--gid", "65534", "--cap-drop", "ALL"][..],
+            &["--unshare-all", "--unshare-user", "--uid", "65534", "--gid", "65534", "--cap-drop", "ALL"][..],
             &["--die-with-parent", "--new-session", "--clearenv"],
             &["--ro-bind", "/usr", "/usr"],
             // Links to directories below `/usr`, or such directories themselves.
@@ -129,7 +129,7 @@ fn legacy_devices(children: &Value) -> Vec<String> {
 /// Refuse a machine that has other hardware than [`QemuKvmLauncher::build_args`] asks for, as a version of QEMU could that ignores an option.
 fn check_hardware(pci: &Value, unattached: &Value) -> FabricResult<()> {
     let controllers = storage_controllers(pci);
-    if !controllers.contains(&PCI_CLASS_NVME) {
+    if controllers != [PCI_CLASS_NVME] {
         return Err(FabricError::InvalidState(format!("the VM has storage controllers of the PCI classes {controllers:#06x?}")));
     }
     let legacy = legacy_devices(unattached);
@@ -206,7 +206,7 @@ mod driver {
                 while let Ok(Some(line)) = lines.next_line().await {
                     let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
                     if message.get("event").and_then(Value::as_str) == Some("SHUTDOWN") {
-                        let by_guest = message.pointer("/data/guest").is_some();
+                        let by_guest = message.pointer("/data/guest") == Some(&Value::Bool(true));
                         guest_shutdown.fetch_or(by_guest, Ordering::SeqCst);
                     } else if message.get("return").is_some() || message.get("error").is_some() {
                         // Whoever asked may have given up, and the events that follow still count.
@@ -436,7 +436,7 @@ mod driver {
                 .caps
                 .with_mobility_modes(&[])
                 .with_checkpoint_abi(CheckpointAbi::None)
-                .with_vcpu_elasticity_mode(VcpuElasticityMode::AcpiHotplug);
+                .with_vcpu_elasticity_mode(VcpuElasticityMode::Fixed);
             runtime
         }
     }
@@ -470,7 +470,7 @@ mod driver {
             let files = slot.files();
             self.store.materialise_tree(Digest32(artifact.root_hash), &files).await?;
             let firmware = fs::read(files.join(FIRMWARE_FILE)).map_err(failed(FIRMWARE_FILE))?;
-            if firmware.is_empty() {
+            if *blake3::hash(&firmware).as_bytes() != payload.kernel_digest {
                 return Err(FabricError::Denied("the firmware is not the one that the artifact names".into()));
             }
             for file in [FIRMWARE_VARIABLES_FILE, DISK_FILE] {

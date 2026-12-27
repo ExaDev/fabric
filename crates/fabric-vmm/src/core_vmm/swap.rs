@@ -308,7 +308,7 @@ impl VirtioSwapDevice {
     fn range(&self, sector: u64, length: u64) -> Result<(u64, u32), u8> {
         let offset = sector.checked_mul(SECTOR_BYTES).ok_or(S_IOERR)?;
         let end = offset.checked_add(length).ok_or(S_IOERR)?;
-        let whole = length.is_multiple_of(PAGE_BYTES);
+        let whole = offset.is_multiple_of(PAGE_BYTES) && length.is_multiple_of(PAGE_BYTES);
         if !whole || length > MAX_REQUEST_BYTES || end == 0 {
             return Err(S_IOERR);
         }
