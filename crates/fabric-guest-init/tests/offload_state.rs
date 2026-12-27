@@ -14,6 +14,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
 
 use common::copy_program;
 use fabric_guest_init::agent::{read_frame, write_frame};
@@ -564,22 +565,25 @@ fn start_with_gpu(script: &str) -> (Child, UnixStream) {
     (stub, host)
 }
 
-fn assert_open(host: &mut UnixStream) {
-    host.set_nonblocking(true).unwrap();
-    let open = host.read(&mut [0]).unwrap_err();
+/// The process that holds the connection for the command lets go of it soon after the command has ended, so this waits for longer than that takes.
+fn assert_stays_open(host: &mut UnixStream) {
+    host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let open = host.read(&mut [0]).expect_err("the connection was closed");
     assert_eq!(open.kind(), std::io::ErrorKind::WouldBlock);
-    host.set_nonblocking(false).unwrap();
+    host.set_read_timeout(None).unwrap();
 }
 
 #[test]
 fn a_gpu_stays_until_what_its_command_started_has_ended() {
-    let (mut stub, mut host) =
-        start_with_gpu("echo depth $FABRIC_REMEXEC_DEPTH; exec 3<&0; cat <&3 >/dev/null & exit 4");
+    // It uses every descriptor that a script can name with one digit.
+    let (mut stub, mut host) = start_with_gpu(
+        "echo depth $FABRIC_REMEXEC_DEPTH; for fd in {3..9}; do eval \"exec $fd<&0\"; done; cat <&3 >/dev/null & exit 4",
+    );
     let input = stub.stdin.take();
     let output = stub.wait_with_output().unwrap();
     assert_eq!((output.status.code(), stdout(&output)), (Some(4), "depth 1\n"));
 
-    assert_open(&mut host);
+    assert_stays_open(&mut host);
     drop(input);
     assert_eq!(host.read(&mut [0]).unwrap(), 0);
 }
@@ -587,17 +591,19 @@ fn a_gpu_stays_until_what_its_command_started_has_ended() {
 #[test]
 fn a_command_that_closes_what_it_inherits_keeps_its_gpu() {
     let (mut stub, mut host) = start_with_gpu(
-        r#"for fd in /proc/$$/fd/*; do fd=${fd##*/}; if [ $fd -gt 2 ]; then eval "exec $fd>&-"; fi; done
-           trap got=1 INT; pgrep -P $$; echo closed; until [ $got ]; do sleep 0.01; done; echo signalled; read _; exit 4"#,
+        r#"read -r children < /proc/$$/task/$$/children; echo "children: $children"
+           for fd in /proc/$$/fd/*; do fd=${fd##*/}; if [ $fd -gt 2 ]; then eval "exec $fd>&-"; fi; done
+           trap got=1 INT; echo closed; until [ $got ]; do sleep 0.01; done; echo signalled; read _; exit 4"#,
     );
     let input = stub.stdin.take();
     let mut output = BufReader::new(stub.stdout.take().unwrap()).lines();
-    // Its first line would be a child that the command did not start.
+    // The command finds no child that it did not start. It looks before it starts one, because the shell then waits for all.
+    assert_eq!(output.next().unwrap().unwrap(), "children: ");
     assert_eq!(output.next().unwrap().unwrap(), "closed");
     // As a key of the terminal does it.
     kill_process_group(Pid::from_child(&stub), Signal::INT).unwrap();
     assert_eq!(output.next().unwrap().unwrap(), "signalled");
-    assert_open(&mut host);
+    assert_stays_open(&mut host);
     drop(input);
     assert_eq!(stub.wait().unwrap().code(), Some(4));
     assert_eq!(host.read(&mut [0]).unwrap(), 0);
