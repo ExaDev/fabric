@@ -118,7 +118,7 @@ pub(crate) fn spec_of(
         memoize_hermetic: false,
         trace: None,
         state: SelfSyscallState {
-            umask: process.umask,
+            umask: 0o022,
             groups: process.groups,
             signals: process.signals,
             rlimits: process.rlimits,
