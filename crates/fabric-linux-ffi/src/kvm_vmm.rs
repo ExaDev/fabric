@@ -61,6 +61,7 @@ mod linux_arm64 {
         kvm_userspace_memory_region, kvm_vcpu_init, VGIC_LEVEL_INFO_LINE_LEVEL,
     };
     use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
+    use std::os::fd::{FromRawFd, IntoRawFd};
     use std::ptr;
     use std::sync::{Mutex, Once};
 
@@ -213,8 +214,14 @@ mod linux_arm64 {
             .ok_or_else(|| format!("sysconf(_SC_PAGESIZE) returned {size}"))
     }
 
+    fn open_kvm() -> Result<Kvm, String> {
+        let device = crate::vmm_devices::kvm()?.try_clone_to_owned().map_err(|e| format!("/dev/kvm: {e}"))?;
+        // SAFETY: the descriptor is one of `/dev/kvm`, and nothing else owns it.
+        Ok(unsafe { Kvm::from_raw_fd(device.into_raw_fd()) })
+    }
+
     pub fn probe_kvm_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
-        let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
+        let kvm = open_kvm()?;
         let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
         let vm = kvm
             .create_vm_with_type(ipa_size)
@@ -266,7 +273,8 @@ mod linux_arm64 {
         hotplug_base_gpa: u64,
         hotplug_plugged_2m: Mutex<Vec<bool>>,
         host_dirty_hp_4k: Mutex<Vec<bool>>,
-        uffd: Mutex<Option<KvmUserfaultfd>>,
+        /// Why there is none is told to whoever pages.
+        uffd: Mutex<Result<KvmUserfaultfd, String>>,
         dirty_logging: Mutex<bool>,
         host_dirty_4k: Mutex<Vec<bool>>,
         host_page_size: u64,
@@ -291,7 +299,7 @@ mod linux_arm64 {
             let sec = CORE_VMM_VIRTIO_MEM_SECTION_BYTES as usize;
             let extra_raw = max_memory_bytes.saturating_sub(aligned_len as u64) as usize;
             let hotplug_len = (extra_raw / sec) * sec;
-            let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
+            let kvm = open_kvm()?;
             let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
             let vm = kvm
                 .create_vm_with_type(ipa_size)
@@ -378,7 +386,7 @@ mod linux_arm64 {
 
             let hp_blocks = hotplug_len / (CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize);
             let hp_4k = hotplug_len / 4096;
-            let uffd = KvmUserfaultfd::open_and_register(ptr as usize, aligned_len).ok();
+            let uffd = KvmUserfaultfd::open_and_register(ptr as usize, aligned_len);
             Ok(Self {
                 _kvm: kvm,
                 vm,
@@ -721,15 +729,12 @@ mod linux_arm64 {
         pub fn evict_4kb_page(&self, gpa: u64) -> Result<(), String> {
             let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            let Some(ref uffd) = *guard else {
-                return Err("userfaultfd unavailable".into());
-            };
-            uffd.evict_4kb_page((self.ram_ptr as usize) + off)
+            guard.as_ref().map_err(Clone::clone)?.evict_4kb_page((self.ram_ptr as usize) + off)
         }
 
         pub fn poll_uffd_fault_gpa(&self) -> Result<Option<u64>, String> {
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            let Some(ref uffd) = *guard else {
+            let Ok(uffd) = guard.as_ref() else {
                 return Ok(None);
             };
             let Some(haddr) = uffd.poll_missing_fault()? else {
@@ -742,18 +747,7 @@ mod linux_arm64 {
         pub fn resolve_uffd_page(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
             let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            let Some(ref uffd) = *guard else {
-                return Err("userfaultfd unavailable".into());
-            };
-            uffd.resolve_4kb_page((self.ram_ptr as usize) + off, data)
-        }
-
-        pub fn uffd_is_user_mode_only(&self) -> bool {
-            self.uffd
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(KvmUserfaultfd::is_user_mode_only))
-                .unwrap_or(false)
+            guard.as_ref().map_err(Clone::clone)?.resolve_4kb_page((self.ram_ptr as usize) + off, data)
         }
 
         fn gic_get_u32(&self, group: u32, attr: u64) -> Result<u32, String> {

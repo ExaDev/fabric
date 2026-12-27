@@ -5,14 +5,12 @@
 pub struct KvmUserfaultfd {
     #[cfg(target_os = "linux")]
     fd: i32,
-    #[cfg(target_os = "linux")]
-    user_mode_only: bool,
     #[cfg(not(target_os = "linux"))]
     _unused: (),
 }
 
 impl KvmUserfaultfd {
-    /// Create a `userfaultfd` and register `[base_addr, base_addr + len)` for missing-page faults.
+    /// Create a `userfaultfd` that sees the faults of KVM too, and register `[base_addr, base_addr + len)` for missing-page faults.
     pub fn open_and_register(base_addr: usize, len: usize) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
@@ -22,17 +20,6 @@ impl KvmUserfaultfd {
         {
             let _ = (base_addr, len);
             Err("userfaultfd requires Linux".to_string())
-        }
-    }
-
-    pub fn is_user_mode_only(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.user_mode_only
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
         }
     }
 
@@ -90,12 +77,14 @@ mod linux {
     use super::KvmUserfaultfd;
     use std::ffi::c_void;
     use std::mem;
+    use std::os::fd::AsRawFd;
 
     const UFFD_API: u64 = 0xAA;
-    const UFFD_USER_MODE_ONLY: libc::c_long = 1;
     const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
     const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
 
+    // _IO(0xAA, 0x00), of the device file.
+    const USERFAULTFD_IOC_NEW: libc::Ioctl = 0xaa00;
     // _IOWR(0xAA, nr, struct)
     const UFFDIO_API: libc::Ioctl = 0xc018_aa3f_u32 as libc::Ioctl;
     const UFFDIO_REGISTER: libc::Ioctl = 0xc020_aa00_u32 as libc::Ioctl;
@@ -148,21 +137,13 @@ mod linux {
     }
 
     pub fn open_and_register_inner(_base_addr: usize, _len: usize) -> Result<KvmUserfaultfd, String> {
-        let base_flags = (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long;
-        // Prefer full userfaultfd (catches kernel/KVM faults too) when permitted; else USER_MODE_ONLY.
-        // SAFETY: Invokes Linux `userfaultfd` syscall with valid flags.
-        let mut fd = unsafe { libc::syscall(libc::SYS_userfaultfd, base_flags) } as i32;
-        let mut user_mode_only = false;
+        let device = crate::vmm_devices::userfaultfd()?;
+        // SAFETY: the ioctl takes flags and no pointer.
+        let fd = unsafe {
+            libc::ioctl(device.as_raw_fd(), USERFAULTFD_IOC_NEW, libc::O_CLOEXEC | libc::O_NONBLOCK)
+        };
         if fd < 0 {
-            fd = unsafe { libc::syscall(libc::SYS_userfaultfd, base_flags | UFFD_USER_MODE_ONLY) }
-                as i32;
-            user_mode_only = true;
-        }
-        if fd < 0 {
-            return Err(format!(
-                "userfaultfd syscall failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(format!("USERFAULTFD_IOC_NEW failed: {}", std::io::Error::last_os_error()));
         }
         let mut api = UffdioApi {
             api: UFFD_API,
@@ -176,7 +157,7 @@ mod linux {
         }
         // Individual evicted pages are registered lazily in `evict_4kb_page_inner` and
         // unregistered after `UFFDIO_COPY` so untouched guest RAM never deadlocks host writes.
-        Ok(KvmUserfaultfd { fd, user_mode_only })
+        Ok(KvmUserfaultfd { fd })
     }
 
     pub fn evict_4kb_page_inner(fd: i32, host_addr: usize) -> Result<(), String> {

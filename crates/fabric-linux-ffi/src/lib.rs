@@ -15,3 +15,7 @@ pub mod root_dir;
 pub mod seccomp;
 #[cfg(target_os = "linux")]
 pub mod signals;
+#[cfg(target_os = "linux")]
+pub mod vmm_devices;
+#[cfg(target_os = "linux")]
+pub mod vmm_jail;

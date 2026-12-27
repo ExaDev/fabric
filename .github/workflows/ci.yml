@@ -65,6 +65,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes bubblewrap
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          sudo chmod a+rw /dev/userfaultfd
       - run: cargo test --locked --workspace
       # Giving a command another user, limits and capabilities takes root, as does mounting secrets and binds and configuring interfaces, which the other tests do not get.
       - name: Test the guest agent as root
@@ -108,6 +109,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes bubblewrap
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          sudo chmod a+rw /dev/userfaultfd
       - run: cargo test --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm
 
   # Builds the filter of the tunnel as overwire's own CI does.
