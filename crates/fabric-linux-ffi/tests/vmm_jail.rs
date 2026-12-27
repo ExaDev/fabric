@@ -20,6 +20,7 @@ mod linux {
     use std::process::{Command, ExitCode};
     use std::{env, ptr, thread};
 
+    use fabric_linux_ffi::host_identity::host_identity;
     use fabric_linux_ffi::kvm_uffd::KvmUserfaultfd;
     use fabric_linux_ffi::{vmm_devices, vmm_jail};
 
@@ -31,6 +32,7 @@ mod linux {
         read_only: OwnedFd,
         service: String,
         listener: TcpListener,
+        release: String,
     }
 
     pub fn main() -> ExitCode {
@@ -66,16 +68,18 @@ mod linux {
             read_only: vmm_jail::detached_tree(&dir.join("read-only"), true).unwrap(),
             service: dir.join("service").to_str().unwrap().to_owned(),
             listener: TcpListener::bind("127.0.0.1:0").unwrap(),
+            release: fs::read_to_string("/proc/sys/kernel/osrelease").unwrap(),
         };
         vmm_devices::open();
         vmm_jail::enter().unwrap();
-        let probes: [(&str, Probe); 7] = [
+        let probes: [(&str, Probe); 8] = [
             ("the_root_directory_is_empty", the_root_directory_is_empty),
             ("a_directory_that_is_given_leads_out_of_itself_nowhere", a_directory_that_is_given_leads_out_of_itself_nowhere),
             ("a_directory_is_changed_only_if_it_is_given_for_that", a_directory_is_changed_only_if_it_is_given_for_that),
             ("the_network_is_there_and_the_services_of_the_host_are_not", the_network_is_there_and_the_services_of_the_host_are_not),
             ("calls_that_a_vmm_does_not_make_are_refused", calls_that_a_vmm_does_not_make_are_refused),
             ("threads_start_and_no_process_does", threads_start_and_no_process_does),
+            ("the_host_is_known_as_it_was_before", the_host_is_known_as_it_was_before),
             ("memory_is_paged_with_the_device_that_was_opened_before", memory_is_paged_with_the_device_that_was_opened_before),
         ];
         let mut failed = 0;
@@ -192,6 +196,17 @@ mod linux {
         };
         assert_eq!((child, io::Error::last_os_error().raw_os_error()), (-1, Some(libc::EPERM)));
         assert_eq!(errno(Command::new("/program").status()), Some(libc::EPERM));
+    }
+
+    fn the_host_is_known_as_it_was_before(given: &Given) {
+        match host_identity() {
+            Ok(identity) => {
+                assert_eq!(identity.os_version, format!("linux {}", given.release.trim()));
+                assert!(identity.silicon.starts_with("midr:"), "{identity:?}");
+            }
+            // Its files were found, and none is of an ARM64 processor.
+            Err(e) => assert!(cfg!(not(target_arch = "aarch64")) && e.contains("MIDR_EL1"), "{e}"),
+        }
     }
 
     fn memory_is_paged_with_the_device_that_was_opened_before(_: &Given) {

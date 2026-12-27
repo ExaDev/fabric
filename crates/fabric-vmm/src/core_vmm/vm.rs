@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "aarch64")
 ))]
-use std::sync::atomic::AtomicU32;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -25,11 +25,15 @@ use fabric_schema::arm64_state::{
     CORE_VMM_PL031_BASE, CORE_VMM_RAM_BASE_GPA, CORE_VMM_SNAPSHOT_MAGIC, CORE_VMM_TIMER_CTL_BASE,
     CORE_VMM_TIMER_FRAME_BASE, CORE_VMM_TIMER_FRAME_STRIDE, CORE_VMM_TIMER_MAX_FRAMES,
     CORE_VMM_VIRTIO_MEM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BLOCK_BYTES,
-    CORE_VMM_VIRTIO_MEM_SECTION_BYTES, CORE_VMM_VIRTIO_MMIO_BASE, CORE_VMM_VIRTIO_MMIO_SIZE,
+    CORE_VMM_VIRTIO_MMIO_BASE, CORE_VMM_VIRTIO_MMIO_SIZE,
     CORE_VMM_VMGENID_BASE, CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot,
-    GicV3RedistSnapshot, GicV3Snapshot, GuestTimerSource, MotherboardDeviceSnapshot,
-    validate_core_vmm_migration_pair,
+    GicV3RedistSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+use fabric_schema::cpu_abi::{Arm64GuestCpu, UntrappedFeatures};
 use fabric_schema::guest_rpc::BINDS_TAG;
 
 use crate::core_vmm::devices::{
@@ -50,6 +54,7 @@ use crate::core_vmm::memory::InMemoryRamPager;
 use crate::core_vmm::frame_hold::FrameHold;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::nameservers::Nameservers;
+use crate::core_vmm::plan::{VmPlan, plan_boot, plan_restore};
 use crate::core_vmm::pmem::VirtioPmemDevice;
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 use crate::core_vmm::requests::{HostFile, HostFiles};
@@ -606,10 +611,19 @@ fn profile_of_vm(host: CoreVmmHostProfile, dax_image: Option<&VirtioPmemDevice>)
     CoreVmmHostProfile { host_dax_enabled: dax_image.is_some(), ..host }
 }
 
-/// Whether the host with `host` may restore `snap`: the pair of its source and this host has to be one that `core.vmm` allows, with a guest that reads the counter frequency of its host.
-pub(crate) fn admit_snapshot(snap: &CoreVmmSnapshot, host: &CoreVmmHostProfile) -> Result<(), String> {
-    validate_core_vmm_migration_pair(&snap.source_profile, host, GuestTimerSource::ArchitecturalCounter)
-        .map_err(|e| format!("snapshot cannot be restored on this host: {e}"))
+/// End the threads of the vCPUs.
+fn stop_vcpus(memory: &CoreVmmMemory, ctrl: &SharedControl, threads: &mut Vec<JoinHandle<()>>) {
+    ctrl.stop.store(true, Ordering::SeqCst);
+    ctrl.pause.store(false, Ordering::SeqCst);
+    ctrl.pause_cv.notify_all();
+    for t in threads.drain(..) {
+        // One kick is not enough: a vCPU that has looked at `ctrl` but not yet entered the guest does not notice it.
+        while !t.is_finished() {
+            kick_vcpus(ctrl, memory);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = t.join();
+    }
 }
 
 impl CoreVmmInstance {
@@ -666,72 +680,31 @@ impl CoreVmmInstance {
         start_running: bool,
     ) -> Result<Self, String> {
         let profile = Self::probe_host_profile()?;
-        // A snapshot that reaches this host by any road, not only through the daemon that checked the pair, is refused when the hosts do not match: the guest reads the counter frequency of its host.
-        if let Some((snap, _)) = &restore {
-            admit_snapshot(snap, &profile)?;
-        }
-        let vcpus_count = restore
-            .as_ref()
-            .map(|(s, _)| s.vcpus_count)
-            .unwrap_or_else(|| spec.max_vcpus.unwrap_or(spec.vcpus).max(spec.vcpus))
-            .max(1);
-        let mem_bytes = restore
-            .as_ref()
-            .map(|(s, _)| s.memory_bytes)
-            .unwrap_or(spec.memory_bytes)
-            .max(64 * 1024 * 1024);
-        let aligned_mem = ((mem_bytes as usize) + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
-        let snap_hp_len = restore
-            .as_ref()
-            .and_then(|(s, _)| s.devices.virtio_mem_region_bytes)
-            .unwrap_or(0);
-        let max_mem_bytes = spec
-            .max_memory_bytes
-            .unwrap_or(aligned_mem as u64)
-            .max((aligned_mem as u64).saturating_add(snap_hp_len));
-        let hotplug_len = ((max_mem_bytes.saturating_sub(aligned_mem as u64))
-            / CORE_VMM_VIRTIO_MEM_SECTION_BYTES)
-            * CORE_VMM_VIRTIO_MEM_SECTION_BYTES;
-
-        let baseline = match &restore {
-            Some((s, _)) => Arm64FeatureBaseline::intersect(profile.id_aa64, s.effective_baseline),
-            None => profile.id_aa64,
+        let plan = match &restore {
+            Some((snapshot, _)) => plan_restore(snapshot, &profile)?,
+            None => plan_boot(spec, &profile)?,
         };
+        let VmPlan { vcpus: vcpus_count, ipa_bits, memory_bytes, hotplug_bytes: hotplug_len, baseline } = plan;
+        let aligned_mem = memory_bytes as usize;
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let (backend_ram, spi_sink, effective_hotplug_len): (BackendRam, crate::core_vmm::devices::SpiSink, u64) = {
-            let vm = Arc::new(fabric_macos_ffi::hvf_vmm::HvfArm64Vm::create_with_hotplug(
-                aligned_mem as u64,
-                (aligned_mem as u64).saturating_add(hotplug_len),
-            )?);
-            let eff_hp = vm.hotplug_len() as u64;
+        let (backend_ram, spi_sink): (BackendRam, crate::core_vmm::devices::SpiSink) = {
+            let vm = Arc::new(fabric_macos_ffi::hvf_vmm::HvfArm64Vm::create(memory_bytes, hotplug_len, ipa_bits)?);
             let vm_s = Arc::clone(&vm);
-            (
-                BackendRam::Hvf(vm),
-                Arc::new(move |intid, level| vm_s.set_spi(intid, level)),
-                eff_hp,
-            )
+            (BackendRam::Hvf(vm), Arc::new(move |intid, level| vm_s.set_spi(intid, level)))
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (backend_ram, spi_sink, effective_hotplug_len): (BackendRam, crate::core_vmm::devices::SpiSink, u64) = {
-            let vm = Arc::new(fabric_linux_ffi::kvm_vmm::KvmArm64Vm::create_with_hotplug(
-                aligned_mem as u64,
-                (aligned_mem as u64).saturating_add(hotplug_len),
-            )?);
-            let eff_hp = vm.hotplug_len() as u64;
+        let (backend_ram, spi_sink): (BackendRam, crate::core_vmm::devices::SpiSink) = {
+            let vm = Arc::new(fabric_linux_ffi::kvm_vmm::KvmArm64Vm::create(memory_bytes, hotplug_len, ipa_bits)?);
             let vm_s = Arc::clone(&vm);
-            (
-                BackendRam::Kvm(vm),
-                Arc::new(move |intid, level| vm_s.set_spi(intid, level)),
-                eff_hp,
-            )
+            (BackendRam::Kvm(vm), Arc::new(move |intid, level| vm_s.set_spi(intid, level)))
         };
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "linux", target_arch = "aarch64")
         )))]
         {
-            let _ = (spec, &mut files, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len);
+            let _ = (spec, &mut files, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len, ipa_bits);
             Err("core.vmm requires macOS or Linux aarch64".to_string())
         }
 
@@ -744,14 +717,14 @@ impl CoreVmmInstance {
                 backend_ram,
                 CORE_VMM_RAM_BASE_GPA,
                 aligned_mem,
-                effective_hotplug_len as usize,
+                hotplug_len as usize,
             );
             let spi = GicSpiShadow::new(spi_sink);
             let links = DeviceLinks::default();
             let dax_image = match files.take(HostFile::DaxImage).map(File::from) {
                 Some(image) => {
-                    let gpa = CORE_VMM_VIRTIO_MEM_BASE_GPA + effective_hotplug_len;
                     let len = crate::core_vmm::pmem::image_len(&image, spec.dax_window_max)?;
+                    let gpa = plan.image_gpa(len)?;
                     memory.map_image(gpa, &image, len as usize)?;
                     Some(VirtioPmemDevice::new(gpa, len))
                 }
@@ -761,7 +734,7 @@ impl CoreVmmInstance {
             let virtio = build_virtio_devices(
                 spec,
                 &spi,
-                effective_hotplug_len,
+                hotplug_len,
                 &links,
                 dax_image,
                 &mut files,
@@ -865,7 +838,8 @@ impl CoreVmmInstance {
             };
 
             let mut threads = Vec::with_capacity(vcpus_count as usize);
-            let ready_count = Arc::new(AtomicU32::new(0));
+            // Each vCPU tells once what its guest sees, or why it does not run.
+            let (starts, started) = mpsc::channel::<Result<UntrappedFeatures, String>>();
 
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             for (idx, mut vcpu) in kvm_vcpus.into_iter().enumerate() {
@@ -873,29 +847,28 @@ impl CoreVmmInstance {
                 let mem_t = Arc::clone(&memory);
                 let mb_t = Arc::clone(&mb);
                 let ctrl_t = Arc::clone(&ctrl);
-                let ready_t = Arc::clone(&ready_count);
-                let is_restore = restore.is_some();
+                let start = starts.clone();
                 let restore_vcpu = restore
                     .as_ref()
                     .and_then(|(s, _)| s.vcpus.iter().find(|v| v.vcpu_index == i).cloned());
 
                 threads.push(thread::spawn(move || {
-                    if let Some(st) = restore_vcpu {
-                        if let Err(e) = vcpu.restore_state(&st) {
-                            eprintln!("core.vmm kvm vcpu{i} restore_state failed: {e}");
-                            return;
-                        }
-                    } else if i == 0 {
-                        let _ = vcpu.set_boot_regs(kernel_entry_gpa, fdt_gpa);
-                        let _ = vcpu.set_powered_on(true);
-                    } else {
-                        let _ = vcpu.set_powered_on(false);
-                    }
-                    let _ = is_restore;
+                    let prepared = match restore_vcpu {
+                        Some(st) => vcpu.restore_state(&st),
+                        None if i == 0 => vcpu
+                            .set_boot_regs(kernel_entry_gpa, fdt_gpa)
+                            .and_then(|()| vcpu.set_powered_on(true)),
+                        None => vcpu.set_powered_on(false),
+                    };
+                    let prepared = prepared.and_then(|()| vcpu.untrapped_features());
                     if let Ok(mut tids) = ctrl_t.kvm_pthreads.lock() {
                         tids.push(fabric_linux_ffi::kvm_vmm::current_pthread_id());
                     }
-                    ready_t.fetch_add(1, Ordering::SeqCst);
+                    let failed = prepared.is_err();
+                    let _ = start.send(prepared.map_err(|e| format!("vCPU {i}: {e}")));
+                    if failed {
+                        return;
+                    }
                     let mut last_snap = 0u64;
                     while !ctrl_t.stop.load(Ordering::SeqCst) {
                         if ctrl_t.pause.load(Ordering::SeqCst) {
@@ -974,7 +947,7 @@ impl CoreVmmInstance {
                 let mem_t = Arc::clone(&memory);
                 let mb_t = Arc::clone(&mb);
                 let ctrl_t = Arc::clone(&ctrl);
-                let ready_t = Arc::clone(&ready_count);
+                let start = starts.clone();
                 let restore_vcpu = restore
                     .as_ref()
                     .and_then(|(s, _)| s.vcpus.iter().find(|v| v.vcpu_index == i).cloned());
@@ -993,31 +966,33 @@ impl CoreVmmInstance {
                     let vcpu = match fabric_macos_ffi::hvf_vmm::HvfArm64Vcpu::create(i, Some(&base_copy)) {
                         Ok(v) => v,
                         Err(e) => {
-                            eprintln!("core.vmm hvf vcpu{i} create failed: {e}");
+                            let _ = start.send(Err(format!("vCPU {i}: {e}")));
                             return;
                         }
                     };
                     if let Ok(mut hs) = ctrl_t.hvf_handles.lock() {
                         hs.push(vcpu.raw_handle());
                     }
-                    let mut powered_on = i == 0;
-                    if let Some(st) = restore_vcpu {
-                        powered_on = st.powered_on;
-                        if let Err(e) = vcpu.restore_state(&st) {
-                            eprintln!("core.vmm hvf vcpu{i} restore_state failed: {e}");
-                            return;
-                        }
-                        if let (Some(rd), Some(ic)) = (restore_rd, restore_ic) {
-                            if let Err(e) = vcpu.restore_gic_local(&rd, &ic) {
-                                eprintln!("core.vmm hvf vcpu{i} restore_gic_local failed: {e}");
+                    let mut powered_on = restore_vcpu.as_ref().map_or(i == 0, |st| st.powered_on);
+                    let prepare = || {
+                        if let Some(st) = restore_vcpu {
+                            vcpu.restore_state(&st)?;
+                            if let (Some(rd), Some(ic)) = (restore_rd, restore_ic) {
+                                vcpu.restore_gic_local(&rd, &ic)?;
                             }
+                        } else if i == 0 {
+                            vcpu.set_reg(0, fdt_gpa)?;
+                            vcpu.set_pc(kernel_entry_gpa)?;
+                            vcpu.set_cpsr(0x3c5)?;
                         }
-                    } else if i == 0 {
-                        let _ = vcpu.set_reg(0, fdt_gpa);
-                        let _ = vcpu.set_pc(kernel_entry_gpa);
-                        let _ = vcpu.set_cpsr(0x3c5);
+                        vcpu.untrapped_features()
+                    };
+                    let prepared = prepare();
+                    let failed = prepared.is_err();
+                    let _ = start.send(prepared.map_err(|e| format!("vCPU {i}: {e}")));
+                    if failed {
+                        return;
                     }
-                    ready_t.fetch_add(1, Ordering::SeqCst);
                     let mut last_snap = 0u64;
                     while !ctrl_t.stop.load(Ordering::SeqCst) {
                         if ctrl_t.pause.load(Ordering::SeqCst) {
@@ -1162,13 +1137,26 @@ impl CoreVmmInstance {
                 }));
             }
 
-            // Wait for vCPU threads to initialize before returning.
-            for _ in 0..500 {
-                if ready_count.load(Ordering::SeqCst) >= vcpus_count {
-                    break;
+            drop(starts);
+            let mut visible = None;
+            for _ in 0..vcpus_count {
+                let start = started.recv().unwrap_or_else(|_| Err("a vCPU thread ended before it started".into()));
+                match start {
+                    Ok(features) => visible = Some(features),
+                    Err(e) => {
+                        stop_vcpus(&memory, &ctrl, &mut threads);
+                        return Err(e);
+                    }
                 }
-                thread::sleep(Duration::from_millis(5));
             }
+            let guest_cpu = match &restore {
+                Some((snapshot, _)) => snapshot.source_profile.guest_cpu.clone(),
+                None => profile.host_cpu.as_ref().zip(visible).map(|(cpu, visible)| Arm64GuestCpu {
+                    visible,
+                    ..cpu.guest(vcpus_count, ipa_bits)
+                }),
+            };
+            let profile = CoreVmmHostProfile { guest_cpu, ..profile };
 
             // Restore HVF GICv3 distributor state only after all vCPUs and redistributors exist.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1221,6 +1209,7 @@ impl CoreVmmInstance {
         }
     }
 
+    /// The profile of the host with what the guest was given of a processor at its boot, here or on another host before.
     pub fn host_profile(&self) -> &CoreVmmHostProfile {
         &self.profile
     }
@@ -1554,13 +1543,7 @@ impl CoreVmmInstance {
     }
 
     pub fn shutdown(&mut self) {
-        self.ctrl.stop.store(true, Ordering::SeqCst);
-        self.ctrl.pause.store(false, Ordering::SeqCst);
-        self.kick_all_vcpus();
-        self.ctrl.pause_cv.notify_all();
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        stop_vcpus(&self.memory, &self.ctrl, &mut self.threads);
         if let Some(t) = self.io_thread.take() {
             let _ = t.join();
         }
@@ -1641,8 +1624,11 @@ mod tests {
 
     use std::fs;
 
-    use fabric_schema::arm64_state::{Arm64CacheGeometry, CORE_VMM_VIRTIO_MMIO_SLOTS};
+    use fabric_schema::arm64_state::{
+        CORE_VMM_VIRTIO_MEM_SECTION_BYTES, CORE_VMM_VIRTIO_MMIO_SLOTS, GuestTimerSource, validate_core_vmm_migration_pair,
+    };
 
+    use crate::core_vmm::plan::tests::{host, snapshot, spec};
     use crate::core_vmm::pmem;
     use crate::core_vmm::protocol::CoreVmmWorkerReq;
     use crate::core_vmm::virtio::VirtioDeviceBackend;
@@ -1656,21 +1642,12 @@ mod tests {
 
     #[test]
     fn a_vm_with_an_image_moves_only_to_pages_of_the_same_size() {
-        let host = |os: &str, host_page_size| CoreVmmHostProfile {
-            os: os.into(),
-            arch: "aarch64".into(),
-            host_page_size,
-            ipa_granule_bytes: 4096,
-            cntfrq_hz: 24_000_000,
-            cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4),
-            host_dax_enabled: false,
-            supported: true,
-            id_aa64: Arm64FeatureBaseline::default(),
-        };
-        let (mac, linux) = (host("macos", 16_384), host("linux", 4096));
+        let linux = host(40, 8);
+        let mac = CoreVmmHostProfile { os: "macos".into(), host_page_size: 16_384, ..linux.clone() };
+        let guest = snapshot(&plan_boot(&spec(), &mac).unwrap(), &mac).source_profile;
         let image = VirtioPmemDevice::new(CORE_VMM_VIRTIO_MEM_BASE_GPA, pmem::IMAGE_ALIGN_BYTES);
         let may_move = |image, to| {
-            let source = profile_of_vm(mac.clone(), image);
+            let source = profile_of_vm(guest.clone(), image);
             validate_core_vmm_migration_pair(&source, to, GuestTimerSource::ArchitecturalCounter).is_ok()
         };
         assert!(may_move(None, &linux));
@@ -1705,6 +1682,7 @@ mod tests {
             swap_bytes: Some(1 << 30),
             dax_image_path: None,
             dax_window_max: 0,
+            pool_limits: None,
         };
         let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
         let devices = |spec: &CoreVmmBootSpec| {

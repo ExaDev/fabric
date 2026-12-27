@@ -353,8 +353,10 @@ pub(crate) mod tests {
     use fabric_vmm::core_vmm::requests::{receive_request, write_frame};
     use fabric_vmm::core_vmm::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 
-    use crate::daemon::tests::{enrolled_pair, serve_fake_guest, track_fake_vm};
+    use crate::daemon::tests::{enrolled_pair, enrolled_pair_on, serve_fake_guest, track_fake_vm};
     use crate::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, RemoteVmRoute};
+    use crate::daemon_m21::tests::host_profile;
+    use crate::workspace::LocalHostCapabilities;
 
     fn token() -> Vec<SecretFile> {
         vec![SecretFile {
@@ -465,6 +467,30 @@ pub(crate) mod tests {
             }
         });
         requests
+    }
+
+    #[tokio::test]
+    async fn a_guest_moves_by_what_it_was_given_and_not_by_what_its_host_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_caps = || LocalHostCapabilities {
+            core_vmm_profile: Some(host_profile("linux", 4096, 25_000_000)),
+            ..LocalHostCapabilities::probe()
+        };
+        let [owner, _peer] = &enrolled_pair_on(tmp.path(), [host_caps(), host_caps()]).await;
+        let vm_id_hex = track_fake_vm(owner, [0xcd; 16], Some("wide"), tmp.path().join("guest.sock")).await;
+        let socket = tmp.path().join("worker.sock");
+        let _worker = serve_fake_worker_with(&socket, |request| match request {
+            CoreVmmWorkerReq::HostProfile => {
+                let mut profile = host_profile("linux", 4096, 25_000_000);
+                profile.guest_cpu.as_mut().unwrap().vcpus = 9;
+                CoreVmmWorkerResp::HostProfile(Box::new(profile))
+            }
+            _ => CoreVmmWorkerResp::Ack,
+        });
+        owner.vms.lock().await.get_mut(&vm_id_hex).unwrap().live_core_vmm_sock = Some(socket);
+        let peer = owner.peer_entries().await.remove(0);
+        let refused = owner.vm_migrate_live_core_vmm(&vm_id_hex, &peer).await.unwrap_err();
+        assert!(refused.to_string().contains("9 vCPUs"), "{refused}");
     }
 
     #[tokio::test]

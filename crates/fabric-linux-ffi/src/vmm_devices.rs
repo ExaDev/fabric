@@ -27,12 +27,14 @@ impl Device {
 static KVM: Device = Device::new("/dev/kvm");
 static USERFAULTFD: Device = Device::new("/dev/userfaultfd");
 
-/// Open the devices. A process without one of them still does what does not need it.
+/// Open the devices, and read what the files of the host tell about it. A process that lacks some of it still does what does not need it.
 pub fn open() {
     for device in [&KVM, &USERFAULTFD] {
         // Whoever needs the device is told why it is absent.
         let _ = device.get();
     }
+    // The same goes for the identity of the host.
+    let _ = crate::host_identity::host_identity();
 }
 
 /// `/dev/kvm`.

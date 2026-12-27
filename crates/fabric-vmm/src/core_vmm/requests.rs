@@ -398,6 +398,7 @@ mod tests {
             swap_bytes: Some(1 << 30),
             dax_image_path: Some(at("image")),
             dax_window_max: 0,
+            pool_limits: None,
         };
         let (_, mut files) = received(&CoreVmmWorkerReq::Boot { spec: spec.clone() }).unwrap();
         for name in ["kernel", "initrd", "disk"] {

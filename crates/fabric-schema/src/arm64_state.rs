@@ -4,6 +4,8 @@
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
+use crate::cpu_abi::{Arm64GuestCpu, Arm64HostCpu, validate_cpu_abi};
+
 /// Canonical guest RAM physical base address shared across `kvm` and `hvf` backends.
 pub const CORE_VMM_RAM_BASE_GPA: u64 = 0x4000_0000;
 
@@ -12,6 +14,12 @@ pub const CORE_VMM_GICD_BASE: u64 = 0x0800_0000;
 
 /// Canonical GICv3 Redistributor base address (`128 KiB` per vCPU).
 pub const CORE_VMM_GICR_BASE: u64 = 0x080A_0000;
+
+/// Size of the frames of one Redistributor.
+pub const CORE_VMM_GICR_STRIDE: u64 = 0x2_0000;
+
+/// The most vCPUs whose Redistributors fit before the PL011 UART.
+pub const CORE_VMM_MAX_VCPUS: u32 = ((CORE_VMM_PL011_BASE - CORE_VMM_GICR_BASE) / CORE_VMM_GICR_STRIDE) as u32;
 
 /// Canonical PL011 UART MMIO base (SPI 1 -> INTID 33).
 pub const CORE_VMM_PL011_BASE: u64 = 0x0900_0000;
@@ -116,6 +124,12 @@ pub struct CoreVmmHostProfile {
     pub supported: bool,
     #[n(8)]
     pub id_aa64: Arm64FeatureBaseline,
+    /// Absent from a host that does not tell it, which takes no guest from elsewhere.
+    #[n(9)]
+    pub host_cpu: Option<Arm64HostCpu>,
+    /// What the running guest that this profile belongs to was given at its boot, on this host or on another before it. Absent from the profile of a host alone.
+    #[n(10)]
+    pub guest_cpu: Option<Arm64GuestCpu>,
 }
 
 /// Which clock a guest reads for the time, which decides whether the counter frequency of the host matters to it.
@@ -127,13 +141,23 @@ pub enum GuestTimerSource {
     ParavirtualTimer,
 }
 
-/// Validate whether `src -> dst` is a sound live/snapshot migration pair under `core.vmm`.
+impl CoreVmmHostProfile {
+    /// Whether the guest of `source` runs correctly on the processors of this host. What either side does not tell counts against it.
+    pub fn admits_guest_of(&self, source: &Self) -> Result<(), String> {
+        let guest = source.guest_cpu.as_ref().ok_or("the source does not tell what the guest was given of a processor")?;
+        let host = self.host_cpu.as_ref().ok_or("the destination does not tell what its processors have")?;
+        validate_cpu_abi(guest, host)
+    }
+}
+
+/// Validate whether the guest of `src` moves soundly to `dst` under `core.vmm`, live or as a snapshot. `src` is the profile of the running guest and `dst` that of the destination.
 ///
 /// The pair is refused unless both hosts support `core.vmm` on `aarch64`, have the same cache geometry and a host page of at most `16 KiB`, and
 /// - two Linux hosts have the same host page size,
 /// - a `macOS` host (`16 KiB` pages, Hypervisor.framework) is paired only with a Linux host of `4 KiB` pages, never with a `16 KiB` or `64 KiB` one,
-/// - hosts of different page sizes have DAX off, and
-/// - the counter frequency (`CNTFRQ_EL0`) is the same, unless `timer` says the guest does not read it.
+/// - hosts of different page sizes have DAX off,
+/// - the counter frequency (`CNTFRQ_EL0`) is the same, unless `timer` says the guest does not read it, and
+/// - the processors of `dst` stand for what the guest was given at its boot ([`CoreVmmHostProfile::admits_guest_of`]).
 pub fn validate_core_vmm_migration_pair(
     src: &CoreVmmHostProfile,
     dst: &CoreVmmHostProfile,
@@ -198,7 +222,7 @@ pub fn validate_core_vmm_migration_pair(
             src.cntfrq_hz, dst.cntfrq_hz
         ));
     }
-    Ok(())
+    dst.admits_guest_of(src)
 }
 
 /// Common ARMv8.2-A safe feature register baseline masked identically on KVM and HVF.
@@ -635,8 +659,21 @@ pub struct CoreVmmSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu_abi::{LateIdRegs, UntrappedFeatures};
 
     fn profile(os: &str, page: u64, cntfrq_hz: u64) -> CoreVmmHostProfile {
+        let features = UntrappedFeatures { ssbs: 0, late: Some(LateIdRegs::default()) };
+        let cpu = Arm64HostCpu {
+            silicon: "midr:410fd4f1".into(),
+            os_version: os.into(),
+            ctr_el0: 0x8444_c004,
+            clidr_el1: 0,
+            max_ipa_bits: 40,
+            max_vcpus: 8,
+            midr_writable: false,
+            present: features,
+            visible: features,
+        };
         CoreVmmHostProfile {
             os: os.into(),
             arch: "aarch64".into(),
@@ -647,6 +684,8 @@ mod tests {
             host_dax_enabled: false,
             supported: true,
             id_aa64: Arm64FeatureBaseline::default(),
+            guest_cpu: Some(cpu.guest(1, 40)),
+            host_cpu: Some(cpu),
         }
     }
 

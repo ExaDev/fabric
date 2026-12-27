@@ -36,10 +36,16 @@ fn handle_req(
 ) -> (CoreVmmWorkerResp, bool) {
     match req {
         CoreVmmWorkerReq::Ping => (CoreVmmWorkerResp::Ack, false),
-        CoreVmmWorkerReq::HostProfile => match CoreVmmInstance::probe_host_profile() {
-            Ok(p) => (CoreVmmWorkerResp::HostProfile(p), false),
-            Err(e) => (CoreVmmWorkerResp::Error(e), false),
-        },
+        CoreVmmWorkerReq::HostProfile => {
+            let profile = match inst {
+                Some(vm) => Ok(vm.host_profile().clone()),
+                None => CoreVmmInstance::probe_host_profile(),
+            };
+            match profile {
+                Ok(p) => (CoreVmmWorkerResp::HostProfile(Box::new(p)), false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            }
+        }
         CoreVmmWorkerReq::Boot { spec } => match CoreVmmInstance::boot(&spec, files) {
             Ok(vm) => {
                 *inst = Some(vm);
