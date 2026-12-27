@@ -726,7 +726,7 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
             crate::seams::spawn_guest_dns_proxy();
             crate::remexec_ctl::spawn_remexec_listener(Arc::clone(&controller));
             crate::seams::spawn_cluster_headroom_poller(controller);
-            crate::swap::spawn_remote_nbd_swap();
+            crate::swap::spawn_remote_swap();
             crate::loopback::spawn_loopback_mesh_thread();
             crate::devtrap::spawn_devtrap_supervisor();
             crate::seams::spawn_gpu_sysfs_discovery();

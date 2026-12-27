@@ -15,7 +15,7 @@ use minicbor::{Decode, Encode};
 use crate::core_vmm::host_tree::HostTree;
 use crate::core_vmm::nameservers;
 use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq};
-use crate::core_vmm::vsock_services;
+use crate::core_vmm::{swap, vsock_services};
 use crate::descriptors::{receive_with_descriptors, send_with_descriptors};
 
 /// The files of a snapshot in its directory.
@@ -67,6 +67,9 @@ pub enum HostFile {
     /// The end of a socket pair on which the worker asks for the nameservers of the host.
     #[n(14)]
     Nameservers,
+    /// The end of a socket pair on which the worker asks for streams to the swap of the VM.
+    #[n(15)]
+    Swap,
 }
 
 /// What a frame says about a descriptor.
@@ -184,6 +187,9 @@ impl HostFiles {
         if let Some(vsock) = spec.vsock_socket.as_deref().filter(|_| spec.enable_vsock) {
             self.add(HostFile::Vsock, Path::new(vsock), |path| Ok(listen_privately(path)?.into()))?;
             self.add(HostFile::VsockServices, Path::new(vsock), vsock_services::serve)?;
+            if spec.swap_bytes.is_some() {
+                self.add(HostFile::Swap, Path::new(vsock), swap::serve)?;
+            }
         }
         if let Some(net) = &spec.net_socket {
             self.add(HostFile::Net, Path::new(net), |path| Ok(listen_privately(path)?.into()))?;
@@ -382,6 +388,7 @@ mod tests {
             use_mmio_timer_24mhz: false,
             max_vcpus: None,
             max_memory_bytes: None,
+            swap_bytes: Some(1 << 30),
         };
         let (_, mut files) = received(&CoreVmmWorkerReq::Boot { spec: spec.clone() }).unwrap();
         for name in ["kernel", "initrd", "disk"] {
@@ -403,6 +410,7 @@ mod tests {
         assert!(files.tree(HostFile::Workspace).unwrap().is_dir());
         assert!(files.take(HostFile::VsockServices).is_some());
         assert!(files.take(HostFile::Nameservers).is_some());
+        assert!(files.take(HostFile::Swap).is_some());
         files.file(HostFile::Random).unwrap().read_exact(&mut [0; 16]).unwrap();
         assert!(files.open.is_empty());
 

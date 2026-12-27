@@ -1,5 +1,9 @@
-//! Layer 2 remote-RAM overflow swap backed by `/dev/nbd0` over `AF_VSOCK` port `5001`
-//! (`GuestFleetReq::SwapWrite`, `SwapRead`, `SwapDiscard`).
+//! Swap in the memory of the fleet: on the virtio-blk disk that the VMM gave this guest for it, or else on `/dev/nbd0` over `AF_VSOCK` port `5001` (`GuestFleetReq::SwapStream`).
+
+use std::fs;
+use std::path::Path;
+
+use fabric_schema::guest_rpc::SWAP_DISK_SERIAL;
 
 pub const REMOTE_SWAP_DEVICE: &str = "/dev/nbd0";
 pub const REMOTE_SWAP_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -16,6 +20,15 @@ pub fn parse_cmdline_swap_bytes(cmdline: &str) -> u64 {
         }
     }
     REMOTE_SWAP_SIZE_BYTES
+}
+
+/// The name of the disk in the directory `block` of sysfs that the VMM made for swap.
+pub fn swap_disk(block: &Path) -> Option<String> {
+    let disks = fs::read_dir(block).ok()?;
+    disks.flatten().find_map(|disk| {
+        let serial = fs::read_to_string(disk.path().join("serial")).ok()?;
+        (serial.trim_end_matches(['\n', '\0']) == SWAP_DISK_SERIAL).then(|| disk.file_name().into_string().ok())?
+    })
 }
 
 /// Split an arbitrary `[offset, offset + len)` byte range into aligned `chunk_size` slices.
@@ -39,9 +52,8 @@ pub fn split_swap_range(offset: u64, len: usize, chunk_size: usize) -> Vec<(u64,
 #[cfg(target_os = "linux")]
 mod linux_swap {
     use super::*;
-    use std::fs::{self, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io::{self, Read, Seek, SeekFrom, Write};
-    use std::path::Path;
     use std::process::Command;
     use std::time::Duration;
 
@@ -179,9 +191,9 @@ mod linux_swap {
         }
     }
 
-    fn write_status(active: bool, size_bytes: u64, detail: &str) {
+    fn write_status(device: &str, active: bool, size_bytes: u64, detail: &str) {
         let json = serde_json::json!({
-            "device": REMOTE_SWAP_DEVICE,
+            "device": device,
             "active": active,
             "size_bytes": size_bytes,
             "detail": detail,
@@ -190,84 +202,77 @@ mod linux_swap {
         let _ = fs::write(SWAP_STATUS_PATH, format!("{json}\n"));
     }
 
-    /// Load `nbd.ko`, attach `/dev/nbd0` (`2 GiB`) over `AF_VSOCK`, write swap header, and `swapon`.
-    pub fn spawn_remote_nbd_swap() {
+    /// Load `nbd.ko` and attach `/dev/nbd0` over `AF_VSOCK`.
+    fn attach_nbd(size_bytes: u64) -> Result<(), String> {
+        let ko = if Path::new("/run/fabric/lib/nbd.ko").is_file() {
+            "/run/fabric/lib/nbd.ko"
+        } else {
+            "/lib/modules/nbd.ko"
+        };
+        if Path::new(ko).is_file() && !Path::new(REMOTE_SWAP_DEVICE).exists() {
+            let _ = Command::new("/bin/busybox")
+                .args(["insmod", ko, "nbds_max=4"])
+                .status();
+        }
+        for _ in 0..40 {
+            if Path::new(REMOTE_SWAP_DEVICE).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !Path::new(REMOTE_SWAP_DEVICE).exists() {
+            return Err("nbd device missing".into());
+        }
+        attach_nbd_device(REMOTE_SWAP_DEVICE, size_bytes, NBD_BLOCK_SIZE, VsockSwapBackend::new())
+            .map_err(|e| format!("attach_nbd_device failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Write a Linux swap v1 header to `device`, which works with or without mkswap, and swap on it.
+    fn swap_on(device: &str, size_bytes: u64, discard_pages: bool) -> Result<(), String> {
+        let header = build_swap_v1_header(size_bytes, 4096);
+        let mut dev = OpenOptions::new()
+            .write(true)
+            .open(device)
+            .map_err(|e| format!("open {device} for swap header failed: {e}"))?;
+        dev.seek(SeekFrom::Start(0))
+            .and_then(|_| dev.write_all(&header))
+            .and_then(|()| dev.sync_all())
+            .map_err(|e| format!("write swap header failed: {e}"))?;
+        drop(dev);
+        fabric_linux_ffi::nbd::swapon_device(device, discard_pages).map_err(|e| format!("swapon failed: {e}"))
+    }
+
+    pub fn spawn_remote_swap() {
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
-            let ko = if Path::new("/run/fabric/lib/nbd.ko").is_file() {
-                "/run/fabric/lib/nbd.ko"
-            } else {
-                "/lib/modules/nbd.ko"
-            };
-            if Path::new(ko).is_file() && !Path::new(REMOTE_SWAP_DEVICE).exists() {
-                let _ = Command::new("/bin/busybox")
-                    .args(["insmod", ko, "nbds_max=4"])
-                    .status();
-            }
-            for _ in 0..40 {
-                if Path::new(REMOTE_SWAP_DEVICE).exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if !Path::new(REMOTE_SWAP_DEVICE).exists() {
-                write_status(false, 0, "nbd device missing");
-                return;
-            }
-            let swap_size_bytes = fs::read_to_string("/proc/cmdline")
+            let size_bytes = fs::read_to_string("/proc/cmdline")
                 .map(|s| parse_cmdline_swap_bytes(&s))
                 .unwrap_or(REMOTE_SWAP_SIZE_BYTES);
-            if let Err(e) = attach_nbd_device(
-                REMOTE_SWAP_DEVICE,
-                swap_size_bytes,
-                NBD_BLOCK_SIZE,
-                VsockSwapBackend::new(),
-            ) {
-                write_status(false, 0, &format!("attach_nbd_device failed: {e}"));
-                return;
-            }
-            // Write Linux swap v1 header directly in pure Rust (works with or without mkswap).
-            let hdr = build_swap_v1_header(swap_size_bytes, 4096);
-            match OpenOptions::new().write(true).open(REMOTE_SWAP_DEVICE) {
-                Ok(mut dev) => {
-                    if let Err(e) = dev
-                        .seek(SeekFrom::Start(0))
-                        .and_then(|_| dev.write_all(&hdr))
-                        .and_then(|_| dev.flush())
-                    {
-                        write_status(false, 0, &format!("write swap header failed: {e}"));
-                        return;
-                    }
+            let disk = swap_disk(Path::new("/sys/block")).map(|name| format!("/dev/{name}"));
+            let (device, ready) = match &disk {
+                Some(disk) => (disk.as_str(), swap_on(disk, size_bytes, true)),
+                None => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let attached = attach_nbd(size_bytes);
+                    (REMOTE_SWAP_DEVICE, attached.and_then(|()| swap_on(REMOTE_SWAP_DEVICE, size_bytes, false)))
                 }
-                Err(e) => {
-                    write_status(false, 0, &format!("open nbd0 for swap header failed: {e}"));
-                    return;
+            };
+            match ready {
+                Ok(()) => {
+                    write_status(device, true, size_bytes, "remote-swap-active");
+                    println!("FABRIC_SEAM_SWAP_READY device={device} size_bytes={size_bytes}");
+                    let _ = io::stdout().flush();
                 }
-            }
-            let swapon_ok = fabric_linux_ffi::nbd::swapon_device(REMOTE_SWAP_DEVICE).is_ok()
-                || Command::new("/sbin/swapon")
-                    .args(["-p", "10", REMOTE_SWAP_DEVICE])
-                    .status()
-                    .or_else(|_| Command::new("/usr/sbin/swapon").args([REMOTE_SWAP_DEVICE]).status())
-                    .or_else(|_| Command::new("/bin/busybox").args(["swapon", REMOTE_SWAP_DEVICE]).status())
-                    .is_ok_and(|st| st.success());
-            if swapon_ok {
-                write_status(true, swap_size_bytes, "remote-nbd-swap-active");
-                println!(
-                    "FABRIC_SEAM_SWAP_READY device={REMOTE_SWAP_DEVICE} size_bytes={swap_size_bytes}"
-                );
-                let _ = io::stdout().flush();
-            } else {
-                write_status(false, swap_size_bytes, "swapon failed");
+                Err(e) => write_status(device, false, 0, &e),
             }
         });
     }
 }
 
-/// Start the remote-RAM-backed `/dev/nbd0` overflow swap setup asynchronously on Linux guests.
-pub fn spawn_remote_nbd_swap() {
+/// Start to set up swap in the memory of the fleet on Linux guests, without waiting for it.
+pub fn spawn_remote_swap() {
     #[cfg(target_os = "linux")]
-    linux_swap::spawn_remote_nbd_swap();
+    linux_swap::spawn_remote_swap();
 }
 
 #[cfg(test)]
@@ -281,5 +286,20 @@ mod tests {
         assert_eq!(parse_cmdline_swap_bytes("quiet fabric.swap_mb=16384"), 16_384 * 1024 * 1024);
         assert_eq!(parse_cmdline_swap_bytes("quiet fabric.swap_mb=64"), 512 * 1024 * 1024);
         assert_eq!(parse_cmdline_swap_bytes("quiet"), REMOTE_SWAP_SIZE_BYTES);
+    }
+
+    #[test]
+    fn the_disk_for_swap_is_known_by_its_serial_number() {
+        let block = tempfile::tempdir().unwrap();
+        for (name, serial) in [("vda", Some("rootfs\n")), ("loop0", None)] {
+            fs::create_dir(block.path().join(name)).unwrap();
+            if let Some(serial) = serial {
+                fs::write(block.path().join(name).join("serial"), serial).unwrap();
+            }
+        }
+        assert_eq!(swap_disk(block.path()), None);
+        fs::create_dir(block.path().join("vdb")).unwrap();
+        fs::write(block.path().join("vdb/serial"), format!("{SWAP_DISK_SERIAL}\n")).unwrap();
+        assert_eq!(swap_disk(block.path()).as_deref(), Some("vdb"));
     }
 }

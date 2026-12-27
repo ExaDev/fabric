@@ -51,6 +51,7 @@ use crate::core_vmm::nameservers::Nameservers;
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 use crate::core_vmm::requests::{HostFile, HostFiles};
 use crate::core_vmm::shares::{HostShares, HostSharesDevice};
+use crate::core_vmm::swap::{DeviceThread, VirtioSwapDevice};
 use crate::core_vmm::virtio::{
     VirtioBalloonDevice, VirtioBlkDevice, VirtioFsDevice, VirtioMemDevice, VirtioMmioSlot,
     VirtioNetDevice, VirtioRngDevice, VirtioVsockDevice,
@@ -506,6 +507,7 @@ fn build_virtio_devices(
     spi: &Arc<GicSpiShadow>,
     hotplug_len: u64,
     shares: &HostShares,
+    device_thread: &DeviceThread,
     files: &mut HostFiles,
 ) -> Result<Vec<VirtioMmioSlot>, String> {
     let mut slots = Vec::new();
@@ -559,10 +561,16 @@ fn build_virtio_devices(
         ));
         next_slot += 1;
     }
-    // Last, so that the other devices keep the slots by which a snapshot of a VM without this one names them. Only a guest with an agent can mount what is shared.
+    // This and what follows come last, so that the other devices keep the slots by which a snapshot of a VM without these names them. Only a guest with an agent can mount what is shared.
     if spec.enable_vsock {
         let binds = HostSharesDevice::new(BINDS_TAG, shares.clone());
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(binds), Arc::clone(spi)));
+        next_slot += 1;
+    }
+    if let Some(capacity) = spec.swap_bytes {
+        let streams = files.file(HostFile::Swap)?.into();
+        let swap = VirtioSwapDevice::new(capacity, streams, device_thread.clone()).map_err(|e| format!("swap: {e}"))?;
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(swap), Arc::clone(spi)));
     }
     Ok(slots)
 }
@@ -699,7 +707,9 @@ impl CoreVmmInstance {
             );
             let spi = GicSpiShadow::new(spi_sink);
             let shares = HostShares::default();
-            let virtio = build_virtio_devices(spec, &spi, effective_hotplug_len, &shares, &mut files)?;
+            let device_thread = DeviceThread::default();
+            let virtio =
+                build_virtio_devices(spec, &spi, effective_hotplug_len, &shares, &device_thread, &mut files)?;
             let slot_count = virtio.len();
 
             let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram)) = restore {
@@ -1109,16 +1119,18 @@ impl CoreVmmInstance {
             let mem_io = Arc::clone(&memory);
             let ctrl_io = Arc::clone(&ctrl);
             let io_thread = thread::spawn(move || {
+                device_thread.register();
                 while !ctrl_io.stop.load(Ordering::SeqCst) {
-                    if !ctrl_io.pause.load(Ordering::SeqCst) {
-                        if let Ok(mut m) = mb_io.lock() {
+                    if let Ok(mut m) = mb_io.lock() {
+                        // Asked under the lock, so that no device takes a request after a pause has drained them all.
+                        if !ctrl_io.pause.load(Ordering::SeqCst) {
                             m.timer_mem.tick();
                             for dev in &mut m.virtio {
                                 dev.poll_async(&mem_io);
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    thread::park_timeout(Duration::from_millis(1));
                 }
             });
 
@@ -1256,8 +1268,11 @@ impl CoreVmmInstance {
                 self.ctrl.vcpus_count
             ));
         }
-        // Synchronize against any in-flight io_thread poll_async DMA write to guest RAM.
-        let _mb = self.mb.lock().map_err(|_| "mb lock poisoned".to_string())?;
+        // With the lock, no poll of the devices is under way that writes to the memory of the guest.
+        let mut mb = self.mb.lock().map_err(|_| "mb lock poisoned".to_string())?;
+        for device in &mut mb.virtio {
+            device.drain(&self.memory);
+        }
         Ok(())
     }
 
@@ -1541,12 +1556,13 @@ mod tests {
             use_mmio_timer_24mhz: false,
             max_vcpus: None,
             max_memory_bytes: None,
+            swap_bytes: Some(1 << 30),
         };
         let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
         let devices = |spec: &CoreVmmBootSpec| {
             let hotplug = CORE_VMM_VIRTIO_MEM_SECTION_BYTES;
             let mut files = HostFiles::open(&CoreVmmWorkerReq::Boot { spec: spec.clone() }).unwrap();
-            build_virtio_devices(spec, &spi, hotplug, &HostShares::default(), &mut files).unwrap()
+            build_virtio_devices(spec, &spi, hotplug, &HostShares::default(), &DeviceThread::default(), &mut files).unwrap()
         };
 
         let slots = devices(&spec);
@@ -1554,9 +1570,14 @@ mod tests {
         for (index, slot) in slots.iter().enumerate() {
             assert_eq!(slot.slot_index as usize, index);
         }
-        assert_eq!(tag(slots.last().unwrap()), BINDS_TAG);
+        let [.., binds, swap] = &slots[..] else { panic!("no slots") };
+        assert_eq!(tag(binds), BINDS_TAG);
+        let mut capacity = [0; 8];
+        swap.read(0x100, &mut capacity);
+        assert_eq!((swap.backend.device_id(), u64::from_le_bytes(capacity)), (2, (1 << 30) / 512));
 
         spec.enable_vsock = false;
+        spec.swap_bytes = None;
         let tags: Vec<_> = devices(&spec).iter().filter(|slot| slot.backend.device_id() == 26).map(tag).collect();
         assert_eq!(tags, ["workspace"], "a guest without an agent mounts nothing");
     }

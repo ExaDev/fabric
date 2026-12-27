@@ -134,7 +134,7 @@ fn read_chain_readable(mem: &CoreVmmMemory, chain: &[DescBuf]) -> Result<Vec<u8>
     Ok(out)
 }
 
-fn chain_writable_len(chain: &[DescBuf]) -> usize {
+pub(super) fn chain_writable_len(chain: &[DescBuf]) -> usize {
     chain
         .iter()
         .filter(|d| d.is_write)
@@ -142,7 +142,7 @@ fn chain_writable_len(chain: &[DescBuf]) -> usize {
         .sum()
 }
 
-fn write_chain_writable(mem: &CoreVmmMemory, chain: &[DescBuf], data: &[u8]) -> Result<u32, String> {
+pub(super) fn write_chain_writable(mem: &CoreVmmMemory, chain: &[DescBuf], data: &[u8]) -> Result<u32, String> {
     let mut off = 0usize;
     for d in chain.iter().filter(|d| d.is_write) {
         if off >= data.len() {
@@ -173,6 +173,12 @@ pub trait VirtioDeviceBackend: Send {
     fn poll_async(&mut self, _queues: &mut [VirtQueue], _mem: &CoreVmmMemory) -> bool {
         false
     }
+    /// Wait until no request that was taken out of a queue is still without its answer, and take no more. Returns whether one was answered.
+    fn drain(&mut self, _queues: &mut [VirtQueue], _mem: &CoreVmmMemory) -> bool {
+        false
+    }
+    /// The driver takes back the memory of all its requests.
+    fn reset(&mut self) {}
     fn set_virtio_mem_requested(&mut self, _bytes: u64) -> bool {
         false
     }
@@ -334,6 +340,7 @@ impl VirtioMmioSlot {
                     for q in &mut self.queues {
                         *q = VirtQueue::default();
                     }
+                    self.backend.reset();
                 } else {
                     self.status = val;
                 }
@@ -374,6 +381,13 @@ impl VirtioMmioSlot {
 
     pub fn poll_async(&mut self, mem: &CoreVmmMemory) {
         if self.backend.poll_async(&mut self.queues, mem) {
+            self.raise_irq();
+        }
+    }
+
+    /// Leave each request of the guest either answered or in its queue, so that a snapshot loses none.
+    pub fn drain(&mut self, mem: &CoreVmmMemory) {
+        if self.backend.drain(&mut self.queues, mem) {
             self.raise_irq();
         }
     }
