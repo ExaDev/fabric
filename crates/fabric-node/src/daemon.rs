@@ -2483,6 +2483,13 @@ impl FabricDaemon {
             WarmPool::new(WarmVms::new(daemon.clone(), warm_vms))
         });
 
+        // Everything below can boot a microVM, and one gets its interface for the fabric only as it boots.
+        if let Some(config) = tunnel {
+            let tunnel = Tunnel::open(config, daemon.clone()).await?;
+            eprintln!("fabricd: the tunnel is in the network namespace /proc/{}/ns/net", tunnel.thread_id);
+            *daemon.tunnel.lock().await = Some(tunnel);
+        }
+
         let tcp_daemon = daemon.clone();
         tokio::spawn(async move {
             loop {
@@ -2704,12 +2711,6 @@ impl FabricDaemon {
 
         tokio::spawn(crate::peer_paths::run_monitor(daemon.clone(), monitor));
         daemon.spawn_vault_watch();
-
-        if let Some(config) = tunnel {
-            let tunnel = Tunnel::open(config, daemon.clone()).await?;
-            eprintln!("fabricd: the tunnel is in the network namespace /proc/{}/ns/net", tunnel.thread_id);
-            *daemon.tunnel.lock().await = Some(tunnel);
-        }
 
         let elastic_daemon = daemon.clone();
         tokio::spawn(async move {
