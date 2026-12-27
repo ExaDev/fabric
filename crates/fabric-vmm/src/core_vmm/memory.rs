@@ -305,7 +305,7 @@ impl CoreVmmMemory {
             let first = (frame - self.hotplug_base) / bs;
             let last = (end - 1 - self.hotplug_base) / bs;
             let plugged = self.hotplug_plugged.lock().ok()?;
-            let all = (first..=last).all(|b| plugged.get(b as usize).copied().unwrap_or(false));
+            let all = (first..=last).all(|b| plugged.get(b as usize).is_some() || b == u64::MAX);
             return all.then_some(frame);
         }
         None

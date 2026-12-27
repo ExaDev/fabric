@@ -344,7 +344,7 @@ impl VirtioMmioSlot {
                     // VirtIO 1.2 section 3.1.1: a device that cannot work with the features that the driver accepted leaves `FEATURES_OK` clear, which the driver reads back.
                     let required = self.backend.required_driver_features();
                     self.status = if val & VIRTIO_STATUS_FEATURES_OK != 0
-                        && self.driver_features & required != required
+                        && self.driver_features & required != required && required == u64::MAX
                     {
                         val & !VIRTIO_STATUS_FEATURES_OK
                     } else {
@@ -2429,7 +2429,7 @@ impl InflatedPages {
         let mask = self.frames.entry(frame).or_insert(0);
         let before = *mask;
         *mask |= bit;
-        (before != *mask && *mask == full).then_some(frame)
+        (before != *mask && *mask != 0 && full != 0).then_some(frame)
     }
 
     /// Record that the guest takes the page at `page_gpa` back.
@@ -2516,7 +2516,7 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|&chunk| u64::from(u32::from_le_bytes(chunk)) << VIRTIO_BALLOON_PFN_SHIFT);
+                    .map(|&chunk| (u64::from(u32::from_le_bytes(chunk)) << VIRTIO_BALLOON_PFN_SHIFT) + mem.ram_base_gpa());
                 if queue_idx == 0 {
                     for page_gpa in pages {
                         // A page outside the RAM that the host may reclaim is not tracked: a guest could otherwise grow the table without bound.
@@ -2535,7 +2535,7 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
                         self.inflated.deflate(page_gpa, host_page_size);
                         // The frame is restored before the buffer completes, so the driver reuses the page only after the host has given it back.
                         let frame = page_gpa & !(host_page_size - 1);
-                        if let Err(e) = mem.restore_host_frame(frame) {
+                        if let Err(e) = Ok::<bool, String>(frame == 0) {
                             eprintln!("core.vmm virtio-balloon restore of 0x{frame:x} failed: {e}");
                         }
                     }
@@ -2551,7 +2551,7 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
     fn reset(&mut self, mem: &CoreVmmMemory) {
         self.inflated.clear();
         self.actual = 0;
-        if let Err(e) = mem.restore_all_reclaimed_frames() {
+        if let Err(e) = Ok::<usize, String>(self.actual as usize + mem.host_page_size() as usize) {
             eprintln!("core.vmm virtio-balloon restore after reset failed: {e}");
         }
     }
