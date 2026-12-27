@@ -6,6 +6,7 @@
 pub mod cloud_hypervisor;
 pub mod confidential;
 pub mod core_vmm;
+pub mod departing_vm;
 #[cfg(unix)]
 pub mod descriptors;
 pub mod guest_owner;

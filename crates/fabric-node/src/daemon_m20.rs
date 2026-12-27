@@ -20,6 +20,7 @@ use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::HaMode;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
+use fabric_vmm::departing_vm::{DepartingVm, Sent};
 use fabric_vmm::node_bound::MoveHold;
 use minicbor::{Decode, Encode};
 use overwire::derive_vm_vip;
@@ -44,7 +45,7 @@ use crate::daemon_swap::{HandoverExtent, SwapHandover};
 use crate::epoch_disk::EpochDisk;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
-use crate::shadow_epoch::{EpochPart, Unacknowledged};
+use crate::shadow_epoch::{DISK_BLOCKS_PER_BATCH, EpochPart, Unacknowledged};
 use crate::shadow_lease::{PrimaryLease, Stamp, TIMING};
 use crate::shadow_live::{
     DivergenceDetector, ShadowLivePolicy, ShadowLiveStatus,
@@ -215,6 +216,17 @@ pub(crate) struct ShadowEpochAckResp {
 pub(crate) struct ShadowPromoteReq {
     #[n(0)]
     pub vm_name: String,
+}
+
+/// A VM that runs at its receiver now.
+struct Landed {
+    response: LiveMigCutoverResp,
+    manifest: Option<WorkspaceBundleManifest>,
+    /// The rounds in which its memory went, and how many pages those had.
+    rounds: u32,
+    pages: u64,
+    /// For how many milliseconds the VM was paused at most.
+    paused: u64,
 }
 
 pub(crate) struct LiveMigStaging {
@@ -1265,187 +1277,26 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("decode LiveMigBeginResp: {e}")))?;
         swap.staged(&mig_id, &begin_resp.dst_vm_id_hex);
 
-        let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
-        let mut precopy_rounds = 0u32;
-        let mut dirty_pages_transferred = 0u64;
-
-        // Zero-pause pre-copy rounds 1..=4 over /proc/<ch_pid>/fd/<memfd>.
-        if let Ok(Some(pid)) = self.slots.cloud_hypervisor().child_pid(src_vm_id).await {
-            if let Ok(memfd_path) = CloudHypervisorDriver::find_guest_ram_memfd(pid) {
-                for round in 1..=4u32 {
-                    let mp = memfd_path.clone();
-                    let mut ph = std::mem::take(&mut prev_ram_hashes);
-                    let (pages, ph_back) = tokio::task::spawn_blocking(move || {
-                        let res = scan_ram_dirty_pages(&mp, &mut ph, round == 1);
-                        res.map(|d| (d, ph))
-                    })
-                    .await
-                    .map_err(|e| FabricError::Transport(format!("join precopy scan: {e}")))??;
-                    prev_ram_hashes = ph_back;
-                    precopy_rounds = round;
-                    let total_dirty = pages.len();
-                    for chunk in pages.chunks(RAM_PAGES_PER_BATCH) {
-                        let frame = LiveMigRamPagesReq {
-                            mig_id: mig_id.clone(),
-                            round,
-                            pages: chunk.to_vec(),
-                            disk_blocks: None,
-                        };
-                        self.call_peer_entry(
-                            dst_peer,
-                            PeerFrameOp::LiveMigRamPages,
-                            minicbor::to_vec(&frame).map_err(|e| {
-                                FabricError::InvalidState(format!("encode LiveMigRamPages: {e}"))
-                            })?,
-                        )
-                        .await?;
-                        dirty_pages_transferred =
-                            dirty_pages_transferred.saturating_add(chunk.len() as u64);
-                    }
-                    if total_dirty <= 128 && round >= 2 {
-                        break;
-                    }
-                }
-            }
-        }
-
         self.precopy_swap(swap).await?;
-
-        // Best-effort guest filesystem quiesce before final pause/snapshot.
-        #[cfg(unix)]
-        {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.send_guest_agent_rpc(src_vm_id_hex, &GuestAgentReq::FsQuiesce),
-            )
-            .await;
-        }
-
-        let t_pause = Instant::now();
-        let snap_dir = self.slots.cloud_hypervisor().slot_dir(src_vm_id).await?.join("mig-final");
-        self.slots
-            .cloud_hypervisor()
-            .pause_and_snapshot(src_vm_id, &snap_dir, false)
-            .await?;
-        let pause_ms = t_pause.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-
-        let cut_res: FabricResult<(LiveMigCutoverResp, Option<WorkspaceBundleManifest>)> = async {
-            self.finish_swap_handover(swap).await?;
-            let final_ram_path = snap_dir.join("memory-ranges");
-            let mut ph_final = prev_ram_hashes;
-            let final_pages = tokio::task::spawn_blocking(move || {
-                scan_ram_dirty_pages(&final_ram_path, &mut ph_final, true)
-            })
-            .await
-            .map_err(|e| FabricError::Transport(format!("join final ram scan: {e}")))??;
-
-            let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
-            let dirty_disk_blocks = if let Some(ref dp) = disk_path_opt {
-                let dp_clone = dp.clone();
-                tokio::task::spawn_blocking(move || {
-                    read_dirty_disk_blocks_1mb(&dp_clone, &mut prev_disk_hashes)
-                })
-                .await
-                .map_err(|e| FabricError::Transport(format!("join disk diff: {e}")))??
-            } else {
-                Vec::new()
-            };
-
-            let config_json = fs::read(snap_dir.join("config.json"))
-                .map_err(|e| FabricError::Transport(format!("read config.json: {e}")))?;
-            let state_json = fs::read(snap_dir.join("state.json"))
-                .map_err(|e| FabricError::Transport(format!("read state.json: {e}")))?;
-            let manifest = self.pack_workspace_to_move(src_vm_id_hex).await?;
-            if let Some(ref m) = manifest {
-                for entry in &m.files {
-                    // Only saves the peer the fetch: it asks the cluster for what it lacks.
-                    let _ = self.replicate_object_to_peer(dst_peer, entry.digest).await;
-                }
-            }
-            let mut ckpt_hasher = blake3::Hasher::new();
-            ckpt_hasher.update(&config_json);
-            ckpt_hasher.update(&state_json);
-            let checkpoint_digest = Digest32(*ckpt_hasher.finalize().as_bytes());
-
-            // Stream overflow final RAM pages in batches so cutover frame stays well below 16 MiB.
-            let mut send_final = final_pages;
-            if send_final.len() > RAM_PAGES_PER_BATCH {
-                let tail = send_final.split_off(RAM_PAGES_PER_BATCH);
-                for chunk in tail.chunks(RAM_PAGES_PER_BATCH) {
-                    let frame = LiveMigRamPagesReq {
-                        mig_id: mig_id.clone(),
-                        round: precopy_rounds.saturating_add(1),
-                        pages: chunk.to_vec(),
-                        disk_blocks: None,
-                    };
-                    self.call_peer_entry(
-                        dst_peer,
-                        PeerFrameOp::LiveMigRamPages,
-                        minicbor::to_vec(&frame).map_err(|e| {
-                            FabricError::InvalidState(format!("encode tail RAM pages: {e}"))
-                        })?,
-                    )
-                    .await?;
-                    dirty_pages_transferred =
-                        dirty_pages_transferred.saturating_add(chunk.len() as u64);
-                }
-            }
-            dirty_pages_transferred =
-                dirty_pages_transferred.saturating_add(send_final.len() as u64);
-
-            // Stream dirty 1 MiB disk blocks in chunks of 4 before cutover (< 16 MiB frame limit).
-            for chunk in dirty_disk_blocks.chunks(4) {
-                let frame = LiveMigRamPagesReq {
-                    mig_id: mig_id.clone(),
-                    round: precopy_rounds.saturating_add(2),
-                    pages: Vec::new(),
-                    disk_blocks: Some(chunk.to_vec()),
-                };
-                self.call_peer_entry(
-                    dst_peer,
-                    PeerFrameOp::LiveMigRamPages,
-                    minicbor::to_vec(&frame).map_err(|e| {
-                        FabricError::InvalidState(format!("encode dirty disk blocks: {e}"))
-                    })?,
-                )
-                .await?;
-            }
-
-            let cutover_req = LiveMigCutoverReq {
-                mig_id,
-                final_ram_pages: send_final,
-                dirty_disk_blocks: Vec::new(),
-                config_json,
-                state_json,
-                workspace_manifest: manifest.clone(),
-                checkpoint_digest,
-                gpu: self.gpu_sessions.lease_of(src_vm_id_hex),
-            };
-            let cut_env = self
-                .call_peer_entry(
-                    dst_peer,
-                    PeerFrameOp::LiveMigCutover,
-                    minicbor::to_vec(&cutover_req).map_err(|e| {
-                        FabricError::InvalidState(format!("encode LiveMigCutover: {e}"))
-                    })?,
-                )
-                .await?;
-            let cut_resp: LiveMigCutoverResp = minicbor::decode(&cut_env.payload)
-                .map_err(|e| FabricError::InvalidState(format!("decode LiveMigCutoverResp: {e}")))?;
-            Ok((cut_resp, manifest))
-        }
-        .await;
-        let (cut_resp, manifest) = match cut_res {
-            Ok(v) => v,
+        let mut vm = self.slots.cloud_hypervisor().send_vm(src_vm_id).await?;
+        let landed = self.send_departing_vm(&mut vm, src_vm_id_hex, dst_peer, swap, &mig_id, begin_resp.existing_disk_hashes, disk_path_opt).await;
+        let landed = match landed {
+            Ok(landed) => landed,
             Err(e) => {
-                if let Ok(c) = self.slots.cloud_hypervisor().api_client(src_vm_id).await {
-                    let _ = c.vm_resume().await;
-                }
-                return Err(e);
+                // Without the connection, the VMM lets the VM run again.
+                drop(vm);
+                return Err(match self.slots.cloud_hypervisor().take_back(src_vm_id).await {
+                    Ok(None) => e,
+                    Ok(Some(why)) => FabricError::Transport(format!("{e}; the VMM says: {why}")),
+                    Err(stopped) => FabricError::Transport(format!("{e}, and the VM does not run again: {stopped}")),
+                });
             }
         };
-
-        let _ = fs::remove_dir_all(&snap_dir);
+        // The VM runs at its receiver, so this VMM ends, now or with its slot.
+        if let Err(e) = vm.accept().await {
+            eprintln!("fabricd: the VMM of a VM that has moved: {e}");
+        }
+        let Landed { response: cut_resp, manifest, rounds: precopy_rounds, pages: dirty_pages_transferred, paused: pause_ms } = landed;
 
         let mut moved_info = src_info;
         moved_info.vm_id_hex = cut_resp.new_vm_id_hex.clone();
@@ -1483,6 +1334,107 @@ impl FabricDaemon {
             pause_ms: Some(pause_ms),
             restore_ms: Some(cut_resp.restore_ms),
         })
+    }
+
+    /// Pass a VM on to `dst_peer` as its VMM sends it, and start it there. Until this returns, the VMM waits for an answer and keeps the VM.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_departing_vm(
+        &self,
+        vm: &mut DepartingVm,
+        vm_id_hex: &str,
+        dst_peer: &PeerEntry,
+        swap: &mut SwapHandover,
+        mig_id: &str,
+        mut disk_digests: Vec<Digest32>,
+        disk: Option<PathBuf>,
+    ) -> FabricResult<Landed> {
+        let (mut rounds, mut pages) = (0u32, 0u64);
+        let mut config_json = Vec::new();
+        let state_json = loop {
+            match vm.next().await? {
+                Sent::Config(config) => config_json = config,
+                Sent::Memory => {
+                    rounds += 1;
+                    loop {
+                        let batch = vm.pages(RAM_PAGES_PER_BATCH).await?;
+                        if batch.is_empty() {
+                            break;
+                        }
+                        pages += batch.len() as u64;
+                        let ram_pages = batch.into_iter().map(|(page_index, data)| RamPageEntry { page_index, data }).collect();
+                        self.send_to_staged_vm(dst_peer, mig_id, rounds, ram_pages, None).await?;
+                    }
+                    // Best effort: less is left to copy of a disk whose guest has written its cache back.
+                    #[cfg(unix)]
+                    if rounds == 1 {
+                        let quiesced = self.send_guest_agent_rpc(vm_id_hex, &GuestAgentReq::FsQuiesce);
+                        let _ = tokio::time::timeout(Duration::from_secs(2), quiesced).await;
+                    }
+                }
+                Sent::State(state) => break state,
+                Sent::Complete => return Err(FabricError::InvalidState("a VM without its state".into())),
+            }
+            vm.accept().await?;
+        };
+        let paused_before = vm.paused_for();
+        vm.accept().await?;
+        let t_state = Instant::now();
+
+        self.finish_swap_handover(swap).await?;
+        if let Some(disk) = disk {
+            let blocks = tokio::task::spawn_blocking(move || read_dirty_disk_blocks_1mb(&disk, &mut disk_digests))
+                .await
+                .map_err(|e| FabricError::Transport(format!("join disk diff: {e}")))??;
+            for chunk in blocks.chunks(DISK_BLOCKS_PER_BATCH) {
+                self.send_to_staged_vm(dst_peer, mig_id, rounds, Vec::new(), Some(chunk.to_vec())).await?;
+            }
+        }
+        let manifest = self.pack_workspace_to_move(vm_id_hex).await?;
+        if let Some(ref m) = manifest {
+            for entry in &m.files {
+                // Only saves the peer the fetch: it asks the cluster for what it lacks.
+                let _ = self.replicate_object_to_peer(dst_peer, entry.digest).await;
+            }
+        }
+        // By now the VMM has written all it had of the disks, and waits.
+        let Sent::Complete = vm.next().await? else {
+            return Err(FabricError::InvalidState("a VM that goes on after its state".into()));
+        };
+        let mut ckpt_hasher = blake3::Hasher::new();
+        ckpt_hasher.update(&config_json);
+        ckpt_hasher.update(&state_json);
+        let cutover = LiveMigCutoverReq {
+            mig_id: mig_id.to_owned(),
+            final_ram_pages: Vec::new(),
+            dirty_disk_blocks: Vec::new(),
+            config_json,
+            state_json,
+            workspace_manifest: manifest.clone(),
+            checkpoint_digest: Digest32(*ckpt_hasher.finalize().as_bytes()),
+            gpu: self.gpu_sessions.lease_of(vm_id_hex),
+        };
+        let cutover = minicbor::to_vec(&cutover)
+            .map_err(|e| FabricError::InvalidState(format!("encode LiveMigCutover: {e}")))?;
+        let answer = self.call_peer_entry(dst_peer, PeerFrameOp::LiveMigCutover, cutover).await?;
+        let response: LiveMigCutoverResp = minicbor::decode(&answer.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode LiveMigCutoverResp: {e}")))?;
+        let paused = u64::try_from((paused_before + t_state.elapsed()).as_millis()).unwrap_or(u64::MAX);
+        Ok(Landed { response, manifest, rounds, pages, paused })
+    }
+
+    async fn send_to_staged_vm(
+        &self,
+        dst_peer: &PeerEntry,
+        mig_id: &str,
+        round: u32,
+        pages: Vec<RamPageEntry>,
+        disk_blocks: Option<Vec<DiskBlockEntry>>,
+    ) -> FabricResult<()> {
+        let frame = LiveMigRamPagesReq { mig_id: mig_id.to_owned(), round, pages, disk_blocks };
+        let frame = minicbor::to_vec(&frame)
+            .map_err(|e| FabricError::InvalidState(format!("encode LiveMigRamPages: {e}")))?;
+        self.call_peer_entry(dst_peer, PeerFrameOp::LiveMigRamPages, frame).await?;
+        Ok(())
     }
 
     /// Give up a VM that was staged here and never started.

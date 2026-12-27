@@ -1,6 +1,7 @@
 //! A session that moves from one node to another while it runs. Both nodes are on this host, and stand for two hosts.
 
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
@@ -15,6 +16,11 @@ const LOOK: Duration = Duration::from_millis(2);
 
 /// A program in the background that counts in the memory of the session, once for each second.
 const COUNTER: &str = "sh -c 'i=0; while :; do i=$((i+1)); echo $i > /run/count.new; mv /run/count.new /run/count; sleep 1; done' > /dev/null 2>&1 < /dev/null &";
+
+/// Copies a file until it is told to stop, without its first bytes, of which each copy lacks one more. So no page of a copy is like that page of another.
+const COPIER: &str = "head -c 1048576 /dev/urandom > /run/source; mkdir /run/copies; sh -c 'i=1; while [ ! -e /run/stop ]; do tail -c +$i /run/source > /run/copy && mv /run/copy /run/copies/$i; rm -f /run/copies/$((i-32)); i=$((i+1)); sleep 0.1; done; touch /run/stopped' > /dev/null 2>&1 < /dev/null &";
+/// Prints how many copies there are, and which of them are wrong.
+const CHECK: &str = "touch /run/stop; until [ -e /run/stopped ]; do sleep 0.1; done; cd /run/copies; ls | wc -l; for i in $(ls); do [ \"$(tail -c +$i /run/source | sha256sum)\" = \"$(sha256sum < $i)\" ] || echo $i is wrong; done";
 
 /// The session that moves, and what it shows of its own start.
 struct Session {
@@ -53,6 +59,7 @@ fn migrate(session: &Session, target: &Node) -> DaemonControlReq {
 async fn a_running_session_moves_to_another_node_and_goes_on_there() {
     let fleet = Fleet::start().await;
     let session = start(&fleet).await;
+    fleet.app.sh(&session.id, COPIER).await;
 
     let moved = fleet.app.ask(migrate(&session, &fleet.peer)).await;
     let DaemonControlResp::VmMigrated { old_vm_id_hex, new_vm_id_hex, target_node, live_precopy, .. } = moved else {
@@ -67,24 +74,24 @@ async fn a_running_session_moves_to_another_node_and_goes_on_there() {
     // It is the same boot of the same guest, whose program counts on from where it was: a session that restarted would be at another boot and count from one.
     assert_eq!(boot_id(&fleet.peer, &new_vm_id_hex).await, session.boot_id);
     eventually("the count to go on at the target", || async { count(&fleet.peer, &new_vm_id_hex).await.is_some_and(|count| count > session.count) }).await;
+
+    // Nothing that it wrote on the way is lost.
+    let copies = fleet.peer.sh(&new_vm_id_hex, CHECK).await;
+    assert!(copies.trim().parse::<u32>().is_ok_and(|count| count > 1), "{copies}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots microVMs: see the head of main.rs"]
-async fn a_session_goes_on_at_its_node_when_the_target_of_a_move_goes_down() {
-    let fleet = Fleet::start().await;
-    let session = start(&fleet).await;
-
-    // The target goes down as soon as it has the directory in which it receives the session, and so before the move can end.
+/// Move the session, do `disturb` to the directory in which the target receives it as soon as that is there, and so before the move can end, and see that the session goes on at its node.
+async fn goes_on_after_a_failed_move(fleet: &Fleet, disturb: impl FnOnce(&Path)) -> Session {
+    let session = start(fleet).await;
     let receives = || {
-        let mut machines = fs::read_dir(fleet.peer.state().join("ch-vms")).into_iter().flatten().flatten();
-        machines.any(|machine| machine.path().join("mig-snap").exists())
+        let machines = fs::read_dir(fleet.peer.state().join("ch-vms")).into_iter().flatten().flatten();
+        machines.map(|machine| machine.path().join("mig-snap")).find(|snapshot| snapshot.exists())
     };
-    let goes_down = async {
-        until_every(LOOK, "the target to begin to receive the session", receives).await;
-        fleet.peer.stop();
+    let disturbed = async {
+        until_every(LOOK, "the target to begin to receive the session", || receives().is_some()).await;
+        disturb(&receives().unwrap());
     };
-    let both = tokio::time::timeout(ENDS_WITHIN, async { tokio::join!(fleet.app.ask(migrate(&session, &fleet.peer)), goes_down) });
+    let both = tokio::time::timeout(ENDS_WITHIN, async { tokio::join!(fleet.app.ask(migrate(&session, &fleet.peer)), disturbed) });
     let (answer, ()) = both.await.expect("the move did not end");
     assert!(matches!(answer, DaemonControlResp::Error { .. }), "the move did not fail: {answer:?}");
 
@@ -92,4 +99,21 @@ async fn a_session_goes_on_at_its_node_when_the_target_of_a_move_goes_down() {
     assert_eq!(fleet.app.vm_named(SESSION).await, Some(session.id.clone()));
     assert_eq!(boot_id(&fleet.app, &session.id).await, session.boot_id);
     eventually("the count to go on at the source", || async { count(&fleet.app, &session.id).await.is_some_and(|count| count > session.count) }).await;
+    session
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of main.rs"]
+async fn a_session_goes_on_at_its_node_when_the_target_of_a_move_goes_down() {
+    let fleet = Fleet::start().await;
+    goes_on_after_a_failed_move(&fleet, |_| fleet.peer.stop()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of main.rs"]
+async fn a_session_goes_on_at_its_node_when_the_target_has_all_of_it_and_cannot_run_it() {
+    let fleet = Fleet::start().await;
+    // The target writes the configuration to this place last, and starts the session from it.
+    let session = goes_on_after_a_failed_move(&fleet, |snapshot| fs::create_dir(snapshot.join("config.json")).unwrap()).await;
+    assert!(fleet.peer.vm_named(SESSION).await.is_none_or(|vm| vm == session.id), "the target has the session too");
 }
