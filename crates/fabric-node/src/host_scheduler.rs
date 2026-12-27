@@ -598,20 +598,25 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::daemon::tests::{enrolled_pair, track_fake_vm};
+    use crate::daemon::tests::{enrolled_pair_on, track_fake_vm};
     use crate::daemon::{PeerFrameOp, sign_peer_frame};
     use crate::daemon_m20::LiveMigBeginReq;
     use crate::daemon_m21::CoreVmmMigBeginReq;
-    use crate::daemon_m21::tests::staged_vm;
+    use crate::daemon_m21::tests::{host_profile, staged_vm};
     use crate::enrolment::tests::{enrol_for, set_budget};
     use crate::offload::warm_vm_name;
+    use crate::workspace::LocalHostCapabilities;
 
     const OWNER: &str = "alice";
     const MEMORY: u64 = 256 << 20;
 
     /// Two daemons that both have the owners of both hosts on record.
     async fn owned_pair(dir: &Path) -> [FabricDaemon; 2] {
-        let pair = enrolled_pair(dir).await;
+        let host_caps = || LocalHostCapabilities {
+            core_vmm_profile: Some(host_profile("linux", 4096, 25_000_000)),
+            ..LocalHostCapabilities::probe()
+        };
+        let pair = enrolled_pair_on(dir, [host_caps(), host_caps()]).await;
         for at in &pair {
             for host in &pair {
                 enrol_for(at, host, OWNER).await;
@@ -701,6 +706,7 @@ mod tests {
             cmdline: String::new(),
             for_shadow: true,
             shadow_peer_node: Some("a".into()),
+            source_profile: host_profile("linux", 4096, 25_000_000),
         };
         let moves = [
             (PeerFrameOp::LiveMigBegin, minicbor::to_vec(kvm).unwrap()),

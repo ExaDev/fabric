@@ -10,7 +10,7 @@ use fabric_node::l2_tcp_bridge::{
 };
 use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, CORE_VMM_RAM_BASE_GPA, CoreVmmHostProfile,
-    validate_core_vmm_migration_pair,
+    GuestTimerSource, validate_core_vmm_migration_pair,
 };
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::runtime::{CheckpointAbi, MobilityMode, RuntimeId};
@@ -55,16 +55,16 @@ fn gate_m21_core_vmm_capabilities_and_cross_os_gates() {
     lin.os = "linux".into();
     lin.host_page_size = 4096;
     lin.cntfrq_hz = 1_000_000_000;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, false).is_ok());
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, true).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ParavirtualTimer).is_ok());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ArchitecturalCounter).is_err());
 
     let mut lin_64k = lin.clone();
     lin_64k.host_page_size = 65_536;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, GuestTimerSource::ParavirtualTimer).is_err());
 
     let mut lin_dax = lin.clone();
     lin_dax.host_dax_enabled = true;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, GuestTimerSource::ParavirtualTimer).is_err());
     let _ = BTreeMap::<String, String>::new();
 }
 

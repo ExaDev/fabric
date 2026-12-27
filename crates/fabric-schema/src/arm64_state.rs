@@ -118,11 +118,26 @@ pub struct CoreVmmHostProfile {
     pub id_aa64: Arm64FeatureBaseline,
 }
 
+/// Which clock a guest reads for the time, which decides whether the counter frequency of the host matters to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuestTimerSource {
+    /// The guest reads `CNTVCT_EL0` and `CNTFRQ_EL0`: every guest whose kernel has not negotiated otherwise, and every non-Linux Level 0 guest.
+    ArchitecturalCounter,
+    /// The guest kernel has moved its clockevent, `clocksource`, `sched_clock` and delay loop off `CNTVCT_EL0` onto the MMIO or paravirtual timer, disabled the arch-timer `vDSO` and cleared `CNTKCTL_EL1.EL0VCTEN` so that EL0 reads of the counter trap and are scaled. The guest no longer sees the counter frequency of the host.
+    ParavirtualTimer,
+}
+
 /// Validate whether `src -> dst` is a sound live/snapshot migration pair under `core.vmm`.
+///
+/// The pair is refused unless both hosts support `core.vmm` on `aarch64`, have the same cache geometry and a host page of at most `16 KiB`, and
+/// - two Linux hosts have the same host page size,
+/// - a `macOS` host (`16 KiB` pages, Hypervisor.framework) is paired only with a Linux host of `4 KiB` pages, never with a `16 KiB` or `64 KiB` one,
+/// - hosts of different page sizes have DAX off, and
+/// - the counter frequency (`CNTFRQ_EL0`) is the same, unless `timer` says the guest does not read it.
 pub fn validate_core_vmm_migration_pair(
     src: &CoreVmmHostProfile,
     dst: &CoreVmmHostProfile,
-    non_linux_level0: bool,
+    timer: GuestTimerSource,
 ) -> Result<(), String> {
     if !src.supported || !dst.supported {
         return Err(format!(
@@ -136,11 +151,35 @@ pub fn validate_core_vmm_migration_pair(
             src.arch, dst.arch
         ));
     }
+    for host in [src, dst] {
+        if host.os != "linux" && host.os != "macos" {
+            return Err(format!("core.vmm has no backend for host os '{}'", host.os));
+        }
+    }
     if src.host_page_size > 16_384 || dst.host_page_size > 16_384 {
         return Err(format!(
             "core.vmm requires host_page_size <= 16 KiB (got src={}, dst={})",
             src.host_page_size, dst.host_page_size
         ));
+    }
+    match (src.os.as_str(), dst.os.as_str()) {
+        ("linux", "linux") if src.host_page_size != dst.host_page_size => {
+            return Err(format!(
+                "Linux-to-Linux core.vmm migration requires equal host_page_size (got src={}, dst={})",
+                src.host_page_size, dst.host_page_size
+            ));
+        }
+        ("macos", "linux" | "macos") | ("linux", "macos") => {
+            for linux in [src, dst].into_iter().filter(|h| h.os == "linux") {
+                if linux.host_page_size != 4096 {
+                    return Err(format!(
+                        "core.vmm excludes a Linux KVM host with {} KiB pages from a pair with macOS HVF",
+                        linux.host_page_size / 1024
+                    ));
+                }
+            }
+        }
+        _ => {}
     }
     if src.host_page_size != dst.host_page_size && (src.host_dax_enabled || dst.host_dax_enabled) {
         return Err(
@@ -153,9 +192,9 @@ pub fn validate_core_vmm_migration_pair(
             src.cache_geometry, dst.cache_geometry
         ));
     }
-    if non_linux_level0 && src.cntfrq_hz != dst.cntfrq_hz {
+    if timer == GuestTimerSource::ArchitecturalCounter && src.cntfrq_hz != dst.cntfrq_hz {
         return Err(format!(
-            "non-Linux Level 0 guest requires matching CNTFRQ_EL0 (src={} Hz, dst={} Hz)",
+            "a guest that reads CNTFRQ_EL0 requires matching counter frequencies (src={} Hz, dst={} Hz)",
             src.cntfrq_hz, dst.cntfrq_hz
         ));
     }
@@ -595,7 +634,88 @@ pub struct CoreVmmSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{arm64_mpidr_to_vcpu_index, arm64_vcpu_mpidr_aff};
+    use super::*;
+
+    fn profile(os: &str, page: u64, cntfrq_hz: u64) -> CoreVmmHostProfile {
+        CoreVmmHostProfile {
+            os: os.into(),
+            arch: "aarch64".into(),
+            host_page_size: page,
+            ipa_granule_bytes: 4096,
+            cntfrq_hz,
+            cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4),
+            host_dax_enabled: false,
+            supported: true,
+            id_aa64: Arm64FeatureBaseline::default(),
+        }
+    }
+
+    const ARCH: GuestTimerSource = GuestTimerSource::ArchitecturalCounter;
+    const PARAVIRT: GuestTimerSource = GuestTimerSource::ParavirtualTimer;
+
+    #[test]
+    fn a_guest_that_reads_the_counter_frequency_needs_equal_frequencies() {
+        let mac = profile("macos", 16_384, 24_000_000);
+        let linux = profile("linux", 4096, 1_000_000_000);
+        assert!(validate_core_vmm_migration_pair(&mac, &linux, ARCH).is_err());
+        assert!(validate_core_vmm_migration_pair(&linux, &mac, ARCH).is_err());
+        assert!(validate_core_vmm_migration_pair(&mac, &linux, PARAVIRT).is_ok());
+        let same = profile("linux", 4096, 24_000_000);
+        assert!(validate_core_vmm_migration_pair(&mac, &same, ARCH).is_ok());
+    }
+
+    #[test]
+    fn two_linux_hosts_need_the_same_host_page_size() {
+        let a = profile("linux", 4096, 25_000_000);
+        let b = profile("linux", 16_384, 25_000_000);
+        assert!(validate_core_vmm_migration_pair(&a, &b, ARCH).is_err());
+        assert!(validate_core_vmm_migration_pair(&b, &a, PARAVIRT).is_err());
+        assert!(validate_core_vmm_migration_pair(&a, &a.clone(), ARCH).is_ok());
+        assert!(validate_core_vmm_migration_pair(&b, &b.clone(), ARCH).is_ok());
+    }
+
+    #[test]
+    fn a_macos_host_is_paired_only_with_a_linux_host_of_4_kib_pages() {
+        let mac = profile("macos", 16_384, 24_000_000);
+        for page in [16_384, 65_536] {
+            let linux = profile("linux", page, 24_000_000);
+            assert!(validate_core_vmm_migration_pair(&mac, &linux, ARCH).is_err(), "src mac, linux {page}");
+            assert!(validate_core_vmm_migration_pair(&linux, &mac, ARCH).is_err(), "dst mac, linux {page}");
+        }
+        let linux = profile("linux", 4096, 24_000_000);
+        assert!(validate_core_vmm_migration_pair(&mac, &linux, ARCH).is_ok());
+        assert!(validate_core_vmm_migration_pair(&linux, &mac, ARCH).is_ok());
+        assert!(validate_core_vmm_migration_pair(&mac, &mac.clone(), ARCH).is_ok());
+    }
+
+    #[test]
+    fn hosts_of_different_page_sizes_need_dax_off() {
+        let mac = profile("macos", 16_384, 24_000_000);
+        let mut linux = profile("linux", 4096, 24_000_000);
+        linux.host_dax_enabled = true;
+        assert!(validate_core_vmm_migration_pair(&mac, &linux, ARCH).is_err());
+    }
+
+    #[test]
+    fn a_host_page_above_16_kib_or_an_unknown_os_or_unsupported_host_is_refused() {
+        let linux = profile("linux", 4096, 24_000_000);
+        assert!(validate_core_vmm_migration_pair(&linux, &profile("linux", 65_536, 24_000_000), ARCH).is_err());
+        assert!(validate_core_vmm_migration_pair(&linux, &profile("windows", 4096, 24_000_000), ARCH).is_err());
+        let mut unsupported = linux.clone();
+        unsupported.supported = false;
+        assert!(validate_core_vmm_migration_pair(&linux, &unsupported, ARCH).is_err());
+        let mut x86 = linux.clone();
+        x86.arch = "x86_64".into();
+        assert!(validate_core_vmm_migration_pair(&linux, &x86, ARCH).is_err());
+    }
+
+    #[test]
+    fn a_different_cache_geometry_is_refused() {
+        let linux = profile("linux", 4096, 24_000_000);
+        let mut other = linux.clone();
+        other.cache_geometry.dcache_line_bytes = 128;
+        assert!(validate_core_vmm_migration_pair(&linux, &other, PARAVIRT).is_err());
+    }
 
     #[test]
     fn arm64_mpidr_round_trips_linear_vcpu_indices() {

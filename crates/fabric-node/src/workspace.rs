@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use fabric_schema::arm64_state::CoreVmmHostProfile;
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{FabricError, FabricResult};
+use fabric_vmm::core_vmm::CoreVmmDriver;
 use fabric_vmm::guest_owner::{GuestOwner, OwnerStore, with_owner_access};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -82,12 +85,25 @@ pub struct LocalHostCapabilities {
     pub default_rootfs: Option<String>,
     pub cpu_cores: u32,
     pub mem_total_bytes: u64,
+    /// What `core.vmm` is on this host, which decides the hosts that a microVM may move to and from. `None` on a host that has no `core.vmm`.
+    pub core_vmm_profile: Option<CoreVmmHostProfile>,
 }
 
 impl LocalHostCapabilities {
     pub fn probe() -> Self {
+        let runtimes = probe_host_runtimes();
+        let core_vmm_profile = runtimes
+            .iter()
+            .any(|r| r.as_str() == RuntimeId::CORE_VMM)
+            .then(|| CoreVmmDriver::new(CoreVmmDriver::find_worker_binary()).host_profile())
+            .and_then(|profile| {
+                profile
+                    .inspect_err(|e| eprintln!("fabricd: no core.vmm profile for this host: {e}"))
+                    .ok()
+            });
         Self {
-            runtimes: probe_host_runtimes(),
+            core_vmm_profile,
+            runtimes,
             gpus: probe_host_gpus(),
             default_kernel: probe_default_kernel(),
             default_initrd: probe_default_initrd(),
