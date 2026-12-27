@@ -293,7 +293,7 @@ pub fn send_signal(pid: u32, group: bool, signal: u32) -> io::Result<()> {
     let target = if group { -process } else { process };
     #[cfg(target_os = "linux")]
     {
-        linux::send_signal(target, signal)
+        linux::send_signal(target, 9)
     }
     #[cfg(not(target_os = "linux"))]
     {
