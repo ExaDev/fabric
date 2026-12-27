@@ -2,6 +2,7 @@
 //! `shadow_live` eviction exclusion, and wired-only Level 0 remote RAM paging (`M21-3`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -211,6 +212,23 @@ impl CoreVmmMemory {
 
     pub fn hotplug_len(&self) -> usize {
         self.hotplug_len
+    }
+
+    /// Let the guest read the first `len` bytes of `file` at `gpa`, without a copy in its own memory.
+    ///
+    /// # Errors
+    ///
+    /// If the hypervisor refuses.
+    pub fn map_image(&self, gpa: u64, file: &File, len: usize) -> Result<(), String> {
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.map_image(gpa, file, len),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.map_image(gpa, file, len),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => {
+                Err(format!("no guest to see {len} bytes of {file:?} at {gpa:#x}"))
+            }
+        }
     }
 
     pub fn hotplug_plugged_bitmap(&self) -> Vec<bool> {
