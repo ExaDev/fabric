@@ -362,6 +362,14 @@ pub fn fabric_nic(vm_id: [u8; 16]) -> (String, String) {
     (format!("fabvm{}", crate::hex(&bytes[..4])), mac)
 }
 
+/// The network interface of the microVM `vm_id` for a bridge of the host: the name of its tap on the host, and its hardware address in the guest.
+pub fn bridge_nic(vm_id: [u8; 16]) -> (String, String) {
+    let digest = blake3::hash(&vm_id);
+    let bytes = digest.as_bytes();
+    let mac = format!("02:fa:b0:{:02x}:{:02x}:{:02x}", bytes[3], bytes[4], bytes[5]);
+    (format!("fbtap{}", crate::hex(&bytes[..3])), mac)
+}
+
 /// Give the interfaces `nets` of a snapshot the taps of this host: `fabric_tap` to that of the fabric, and `others` in turn to the rest. The guest keeps its hardware addresses.
 fn replace_taps(nets: &mut [Value], fabric_tap: &str, others: &[(String, String)]) {
     let prefix = fabric_nic_prefix();
@@ -807,10 +815,7 @@ impl CloudHypervisorDriver {
             if !Path::new("/sys/class/net").join(bridge_name).exists() {
                 return Ok(None);
             }
-            let digest = blake3::hash(&vm_id);
-            let db = digest.as_bytes();
-            let tap = format!("fbtap{}", crate::hex(&db[0..3]));
-            let mac = format!("02:fa:b0:{:02x}:{:02x}:{:02x}", db[3], db[4], db[5]);
+            let (tap, mac) = bridge_nic(vm_id);
 
             let add_out = Command::new("ip")
                 .args(["tuntap", "add", "dev", &tap, "mode", "tap"])

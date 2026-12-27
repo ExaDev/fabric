@@ -57,8 +57,8 @@ impl OutputHold {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The snapshot of `epoch` is taken, and the VM is still stopped. From the first call on, what the guest sends is held.
-    pub(crate) fn seal(&self, epoch: u64) {
+    /// The snapshot of `epoch` is taken, and the VM is still stopped. From the first call on, what the guest sends is held. Returns the last mark that the epoch covers.
+    pub(crate) fn seal(&self, epoch: u64) -> u64 {
         let mut state = self.state();
         if !state.is_holding {
             state.is_holding = true;
@@ -68,6 +68,7 @@ impl OutputHold {
         let (mark, swap_version) = (state.mark, state.swap_version);
         state.sealed.push_back(Sealed { epoch, mark, swap_version });
         state.mark += 1;
+        mark
     }
 
     /// The epoch that is sealed next has every state of a swap extent whose version is below `version`.
@@ -105,7 +106,16 @@ impl OutputHold {
         state.wake();
     }
 
-    /// How many pieces of output are waiting.
+    pub(crate) fn is_holding(&self) -> bool {
+        self.state().is_holding
+    }
+
+    /// Whether the shadow runs the VM.
+    pub(crate) fn is_dropped(&self) -> bool {
+        self.state().is_dropped
+    }
+
+    /// How many pieces of output are waiting, without those that [`crate::packet_hold`] leaves to the kernel.
     pub(crate) fn held(&self) -> u64 {
         self.state().held
     }
@@ -130,6 +140,11 @@ impl OutputHold {
         Poll::Pending
     }
 
+    /// Wait until what has `mark` may leave, or never may.
+    pub(crate) async fn released(&self, mark: u64) -> Result<(), Dropped> {
+        std::future::poll_fn(|cx| self.poll_released(mark, cx)).await
+    }
+
     fn lets_swap_leave(&self, version: u64) -> bool {
         let state = self.state();
         !state.is_dropped && (!state.is_holding || version < state.released_swap)
@@ -148,14 +163,15 @@ impl OutputHold {
     pub(crate) async fn pass(&self) -> FabricResult<()> {
         let mark = self.mark();
         let _held = Counted::new(self);
-        std::future::poll_fn(|cx| self.poll_released(mark, cx)).await.map_err(|Dropped| FabricError::Denied(DROPPED.into()))
+        self.released(mark).await.map_err(|Dropped| FabricError::Denied(DROPPED.into()))
     }
 }
 
 const DROPPED: &str = "the shadow of this VM has taken over, which never sent this";
 
+/// The shadow runs the VM, and never sent this.
 #[derive(Debug)]
-struct Dropped;
+pub(crate) struct Dropped;
 
 /// One piece of output that is counted as held for as long as this lives.
 struct Counted<'a>(&'a OutputHold);

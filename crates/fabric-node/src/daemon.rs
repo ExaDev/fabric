@@ -2266,6 +2266,7 @@ pub struct FabricDaemon {
     pub(crate) liveness: Arc<Liveness>,
     /// What the VMs of this host sent and their shadows do not have yet.
     pub(crate) output_holds: Arc<OutputHolds>,
+    pub(crate) packet_holds: Arc<crate::packet_hold::PacketHolds>,
     /// The standbys that VMs of this host had until a device was plugged in, by the ids of the VMs.
     pub(crate) suspended_standbys: Arc<std::sync::Mutex<BTreeMap<[u8; 16], crate::node_bound::SuspendedStandby>>>,
     /// The connections that clients have to the microVMs of this host.
@@ -2530,6 +2531,7 @@ impl FabricDaemon {
             witness_leases,
             liveness: Arc::new(liveness),
             output_holds,
+            packet_holds: Arc::default(),
             suspended_standbys: Arc::default(),
             ingress: IngressGate::default(),
             roaming,
@@ -8211,6 +8213,7 @@ impl FabricDaemon {
         } else {
             self.slots.release(vm.vm_id).await
         };
+        self.forget_packets(vm_id_hex).await;
         let swap = self.release_swap(vm_id_hex).await;
         let gpu = self.end_gpu_session(vm_id_hex).await;
         if let Some(ref eph) = vm.ephemeral_rootfs {
