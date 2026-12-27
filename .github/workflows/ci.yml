@@ -86,8 +86,8 @@ jobs:
           cargo test --locked -p fabric-node --lib workspace_that_a_peer_sent -- --ignored
           cargo test --locked -p fabric-node --lib stands_for_a_network_namespace -- --ignored
 
-  # Builds the BPF object that overwire's own CI builds, then runs two daemons that connect their tunnels with the WireGuard and ip6tnl devices of the runner's kernel.
-  tunnel:
+  # Builds the filter of the tunnel as overwire's own CI does.
+  filter:
     runs-on: ubuntu-latest
     env:
       BPF_LINKER_VERSION: v0.13.0
@@ -118,7 +118,24 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/overwire"
           out=$(cargo build --features ebpf --message-format=json | jq --exit-status --raw-output 'select(.reason == "build-script-executed" and (.package_id | test("/overwire#"))) | .out_dir')
-          echo "FABRIC_TUNNEL_FILTER=$out/overwire-ebpf" >> "$GITHUB_ENV"
+          cp "$out/overwire-ebpf" "$RUNNER_TEMP/overwire-ebpf"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tunnel-filter
+          path: ${{ runner.temp }}/overwire-ebpf
+          if-no-files-found: error
+
+  # Runs two daemons that connect their tunnels with the WireGuard and ip6tnl devices of the runner's kernel.
+  tunnel:
+    needs: filter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tunnel-filter
+          path: ${{ runner.temp }}/filter
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Locate the live test binary
         run: |
           set -euo pipefail
@@ -127,7 +144,7 @@ jobs:
       - name: Run the tunnel between two daemons
         run: |
           set -euo pipefail
-          sudo env "FABRIC_TUNNEL_FILTER=$FABRIC_TUNNEL_FILTER" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::the_virtual_machines_of_enrolled_hosts_reach_each_other --nocapture
+          sudo env "FABRIC_TUNNEL_FILTER=$RUNNER_TEMP/filter/overwire-ebpf" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::the_virtual_machines_of_enrolled_hosts_reach_each_other --nocapture
 
   # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository for the `live` job.
   guest-kernel:
@@ -162,7 +179,7 @@ jobs:
 
   # Boots microVMs with the KVM of the runner, and checks in them what the host gives a guest.
   live:
-    needs: guest-kernel
+    needs: [filter, guest-kernel]
     runs-on: ubuntu-latest
     env:
       CLOUD_HYPERVISOR_VERSION: v55.0
@@ -180,6 +197,10 @@ jobs:
           path: ${{ runner.temp }}/guest-kernel
           key: guest-kernel-ipv6-${{ env.KERNEL_COMMIT }}-1
           fail-on-cache-miss: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tunnel-filter
+          path: ${{ runner.temp }}/filter
       - name: Install the VMM, the kernel and what the tests run
         run: |
           set -euo pipefail
@@ -212,6 +233,7 @@ jobs:
           cargo build --locked --bin fabricd --bin fabric
           cargo build --release --locked -p fabric-guest-init -p fabric-otel --bins --example guest_probe --target "$target"
           {
+            echo "FABRIC_TEST_TUNNEL_FILTER=$RUNNER_TEMP/filter/overwire-ebpf"
             echo "FABRIC_TEST_FABRICD=$PWD/target/debug/fabricd"
             echo "FABRIC_TEST_GUEST_INIT=$PWD/target/$target/release/fabric-guest-init"
             echo "FABRIC_TEST_GUEST_PROBE=$PWD/target/$target/release/examples/guest_probe"
@@ -231,7 +253,7 @@ jobs:
           set -euo pipefail
           built=$(cargo test --locked -p conformance-tests --test live_microvm --test live_peers --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
           binary() { jq --exit-status --raw-output --arg name "$1" 'select(.executable != null and .target.name == $name) | .executable' <<< "$built"; }
-          preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_KERNEL_IPV6,FABRIC_TEST_CNI_PLUGINS,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
+          preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_KERNEL_IPV6,FABRIC_TEST_CNI_PLUGINS,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_TEST_TUNNEL_FILTER,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
           for name in live_microvm live_peers; do
             sudo --preserve-env="$preserved" "$(binary "$name")" --ignored --test-threads=1
           done
@@ -537,7 +559,7 @@ jobs:
           path: ${{ runner.temp }}/dist/*
 
   release:
-    needs: [plan, check, check-os, tunnel, live, build, macos-universal]
+    needs: [plan, check, check-os, filter, tunnel, live, build, macos-universal]
     if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.released == 'true'
     runs-on: ubuntu-latest
     permissions:
