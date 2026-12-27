@@ -255,10 +255,10 @@ fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
     assert!(buf.commit_epoch_ack(1).is_empty());
     assert_eq!(buf.commit_epoch_ack(2).len(), 1);
     for _ in 0..3 {
-        let _ = buf.record_epoch_transfer(50_000_000, 10, 100_000_000);
+        let _ = buf.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false);
     }
     assert_eq!(
-        buf.record_epoch_transfer(50_000_000, 10, 100_000_000),
+        buf.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false),
         DivergenceAction::DegradePendingWitness
     );
     assert!(buf.try_degrade_to_default(None).is_err());

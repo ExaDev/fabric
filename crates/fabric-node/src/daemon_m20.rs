@@ -44,11 +44,11 @@ use crate::daemon_swap::SwapHandover;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 use crate::shadow_live::{
-    BufferedIntent, DEFAULT_SHADOW_EPOCH_MS, DivergenceAction,
-    ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    BufferedIntent, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use crate::shadow_lease::{PrimaryLease, Stamp, TIMING};
+use crate::shadow_pacing::{EpochPacer, EpochSent};
 use crate::shadow_votes::{ShadowVoters, WitnessVoteReq};
 use crate::ssh_proxy::VmTcpProxyReq;
 use crate::stop_signal::StopSignal;
@@ -1796,6 +1796,7 @@ impl FabricDaemon {
         if !admission.admitted {
             return Err(FabricError::Denied(admission.reason));
         }
+        let mut pacer = EpochPacer::new(epoch_ms)?;
 
         let disk_size = disk_path_opt.as_deref().map_or(Ok(0), size_of_disk)?;
         let mig_id = format!("shadow-{canonical_name}-{}", BootTime::now().as_millis());
@@ -1904,7 +1905,6 @@ impl FabricDaemon {
         let loop_daemon = self.clone();
         let loop_name = canonical_name.clone();
         let loop_vid = src_vm_id_hex.clone();
-        let loop_interval = epoch_ms.max(DEFAULT_SHADOW_EPOCH_MS);
         let loop_stop = Arc::clone(&stop_notify);
         let loop_cancelled = Arc::clone(&cancelled);
         let loop_in_flight = Arc::clone(&epoch_in_flight);
@@ -1918,13 +1918,13 @@ impl FabricDaemon {
                 tokio::select! {
                     () = loop_stop.notified() => break,
                     () = loop_daemon.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_millis(loop_interval)) => {
+                    () = tokio::time::sleep(pacer.pause()) => {
                         if loop_cancelled.load(Ordering::SeqCst)
                             || !loop_daemon.vms.lock().await.contains_key(&loop_vid)
                         {
                             break;
                         }
-                        if let Err(e) = loop_daemon
+                        let pushed = loop_daemon
                             .push_one_shadow_epoch(
                                 &loop_name,
                                 &loop_vid,
@@ -1946,30 +1946,33 @@ impl FabricDaemon {
                                 policy.t_max_shadow_ms,
                                 links.shadow.rtt_us,
                             )
-                            .await
-                        {
-                            if loop_cancelled.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            let still_ours = loop_daemon
-                                .shadow_sessions
-                                .lock()
-                                .await
-                                .get(&loop_name)
-                                .is_some_and(|st| st.mig_id == mig_id);
-                            if !still_ours {
-                                break;
-                            }
-                            eprintln!("fabricd: shadow epoch {epoch} for '{loop_name}' failed: {e}");
-                            let fence = loop_daemon.fence_for_degrading(&voters, &e.to_string()).await;
-                            if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
-                                if st.mig_id == mig_id && st.epoch_buffer.try_degrade_to_default(fence).is_ok() {
-                                    st.degraded_reason = Some(e.to_string());
-                                    st.ha_mode = HaMode::DefaultNonLockstep;
+                            .await;
+                        match pushed {
+                            Ok(sent) => loop_daemon.pace_shadow_epochs(&loop_name, &mut pacer, sent).await,
+                            Err(e) => {
+                                if loop_cancelled.load(Ordering::SeqCst) {
                                     break;
                                 }
-                            } else {
-                                break;
+                                let still_ours = loop_daemon
+                                    .shadow_sessions
+                                    .lock()
+                                    .await
+                                    .get(&loop_name)
+                                    .is_some_and(|st| st.mig_id == mig_id);
+                                if !still_ours {
+                                    break;
+                                }
+                                eprintln!("fabricd: shadow epoch {epoch} for '{loop_name}' failed: {e}");
+                                let fence = loop_daemon.fence_for_degrading(&voters, &e.to_string()).await;
+                                if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
+                                    if st.mig_id == mig_id && st.epoch_buffer.try_degrade_to_default(fence).is_ok() {
+                                        st.degraded_reason = Some(e.to_string());
+                                        st.ha_mode = HaMode::DefaultNonLockstep;
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
                             }
                         }
                         epoch = epoch.saturating_add(1);
@@ -1985,6 +1988,14 @@ impl FabricDaemon {
             .get(&canonical_name)
             .map(ShadowSessionState::to_status)
             .ok_or_else(|| FabricError::NotFound("shadow session missing".into()))
+    }
+
+    /// Set the pace of the next epoch by the one that was just sent, and report how the link copes with it.
+    pub(crate) async fn pace_shadow_epochs(&self, vm_name: &str, pacer: &mut EpochPacer, sent: EpochSent) {
+        let pace = pacer.record(sent, Instant::now());
+        if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
+            st.epoch_buffer.record_epoch_transfer(sent.dirty_bytes, pace.period, pace.keeps_up);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2009,7 +2020,7 @@ impl FabricDaemon {
         lan_storage_domains: u32,
         t_max_shadow_ms: u64,
         rtt_us: u64,
-    ) -> FabricResult<()> {
+    ) -> FabricResult<EpochSent> {
         let _in_flight = epoch_in_flight.lock().await;
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
@@ -2063,6 +2074,7 @@ impl FabricDaemon {
 
         let dirty_bytes: u64 = ram_pages.iter().map(|p| p.data.len() as u64).sum::<u64>()
             + disk_blocks.iter().map(|b| b.data.len() as u64).sum::<u64>();
+        let collecting = t0.elapsed();
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
             st.epoch_buffer.push(
                 epoch,
@@ -2169,7 +2181,7 @@ impl FabricDaemon {
         let ack: ShadowEpochAckResp = minicbor::decode(&ack_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode ShadowEpochAckResp: {e}")))?;
 
-        let elapsed_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let sending = t0.elapsed().saturating_sub(collecting);
         if ack.committed {
             if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
                 let _released = st.epoch_buffer.commit_epoch_ack(ack.epoch);
@@ -2177,15 +2189,9 @@ impl FabricDaemon {
                 st.fencing_token = fencing_token;
                 lease.commit(ack.epoch, fencing_token);
                 st.last_ack_boot_ms = BootTime::now().as_millis();
-                if matches!(
-                    st.epoch_buffer.record_epoch_transfer(dirty_bytes, elapsed_ms, 10_000_000_000),
-                    DivergenceAction::DegradePendingWitness
-                ) {
-                    st.degraded_reason = None; // Kept pending witness ACK.
-                }
             }
         }
-        Ok(())
+        Ok(EpochSent { dirty_bytes, collecting, sending })
     }
 
     pub(crate) async fn vm_shadow_status(&self, vm_name: Option<&str>) -> Vec<ShadowLiveStatus> {
