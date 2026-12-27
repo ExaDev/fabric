@@ -1955,7 +1955,6 @@ impl FabricDaemon {
         // An epoch starts the processors of the guest again.
         self.sleep.refuse_fenced(&src_vm_id_hex)?;
         let (devices, node_bound_lease) = self.node_bound_lease(&src_vm_id_hex).await?;
-        self.disarm_active_shadow_session(&canonical_name, "shadow-restart").await?;
         let lan_domains = (2 + links.witnesses.len()) as u32;
         let policy = ShadowLivePolicy {
             confidential: ISOLATION_CLASS == IsolationClass::ConfidentialVm,
@@ -1974,6 +1973,7 @@ impl FabricDaemon {
             return Err(FabricError::Denied(admission.reason));
         }
         let mut pacer = EpochPacer::new(epoch_ms)?;
+        let source_profile = Self::running_core_vmm_profile(&api_sock)?;
 
         let unmodified = src_info.unmodified.unwrap_or(false);
         let disk_size = disk_path_opt.as_deref().map_or(Ok(0), size_of_disk)?;
@@ -1991,7 +1991,7 @@ impl FabricDaemon {
             cmdline,
             for_shadow: true,
             shadow_peer_node: Some(self.identity.node_name.clone()),
-            source_profile: Self::running_core_vmm_profile(&api_sock)?,
+            source_profile,
             origin,
         };
         let stop_notify = Arc::new(StopSignal::default());
@@ -2027,6 +2027,8 @@ impl FabricDaemon {
                 &shadow_peer.meta.node_name,
             )
         };
+        // An existing shadow stays armed until nothing on this host refuses its successor.
+        self.disarm_active_shadow_session(&canonical_name, "shadow-restart").await?;
         self.begin_active_session(&src_vm_id_hex, session).await?;
         drop(devices);
 
