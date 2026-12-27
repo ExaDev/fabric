@@ -13,6 +13,8 @@ use tokio::net::UnixStream;
 
 use crate::daemon::{FabricDaemon, PeerFrameOp, write_framed_bytes};
 use crate::host_sandbox::HostCommand;
+#[cfg(unix)]
+use crate::output_hold::HeldStream;
 use crate::placement::ChosenPeer;
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -126,7 +128,7 @@ impl FabricDaemon {
         &self,
         vm_id_hex: Option<&str>,
         req: GuestFleetReq,
-        stream: &mut UnixStream,
+        stream: &mut HeldStream,
     ) -> Result<bool, FabricError> {
         match req {
             swap @ (GuestFleetReq::SwapWrite { .. }

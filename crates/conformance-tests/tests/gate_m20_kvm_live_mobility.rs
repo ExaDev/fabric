@@ -11,14 +11,13 @@ use std::time::Duration;
 
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
 use fabric_node::shadow_live::{
-    BufferedIntent, DivergenceAction, FenceEvidence, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    DivergenceAction, DivergenceDetector, FenceEvidence, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, StreamRelayFrame, compute_stream_resume_mac,
 };
 use fabric_schema::identity::{FabricId, HostId};
-use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
     AttestationProfile, CheckpointAbi, HaMode, LivenessAndIdleSource, MediaType, MobilityMode,
     RuntimeCapabilities, RuntimeId, StatePresenterKind,
@@ -227,7 +226,7 @@ fn gate_m20_guest_resumable_stream_survives_vsock_disconnect() {
 }
 
 #[test]
-fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
+fn gate_m20_shadow_live_policy_and_divergence_contract() {
     let base = ShadowLivePolicy {
         confidential: false,
         underlay_tier: UnderlayTier::DirectLan,
@@ -253,20 +252,16 @@ fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
     ro_2_1.writable_layer2 = false;
     assert!(evaluate_shadow_live_admission(&ro_2_1).admitted);
 
-    let mut buf = ShadowEpochBuffer::new(1);
-    buf.push(2, BufferedIntent::CasPutRoot(Digest32([3; 32])));
-    assert_eq!(buf.buffered_count(), 1);
-    assert!(buf.commit_epoch_ack(1).is_empty());
-    assert_eq!(buf.commit_epoch_ack(2).len(), 1);
+    let mut detector = DivergenceDetector::default();
     for _ in 0..3 {
-        let _ = buf.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false);
+        let _ = detector.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false);
     }
     assert_eq!(
-        buf.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false),
+        detector.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false),
         DivergenceAction::DegradePendingWitness
     );
-    assert!(buf.try_degrade_to_default(None).is_err());
-    assert!(buf.try_degrade_to_default(Some(FenceEvidence::WitnessMajority)).is_ok());
+    assert!(detector.try_degrade_to_default(None).is_err());
+    assert!(detector.try_degrade_to_default(Some(FenceEvidence::WitnessMajority)).is_ok());
 
     let st = ShadowLiveStatus {
         vm_name: "demo".into(),

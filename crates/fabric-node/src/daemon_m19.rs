@@ -193,7 +193,7 @@ impl FabricDaemon {
         &self,
         vm_id_hex: Option<&str>,
         epoch: u64,
-        stream: &mut tokio::net::UnixStream,
+        stream: &mut crate::output_hold::HeldStream,
     ) -> FabricResult<()> {
         use std::os::unix::fs::FileExt;
 

@@ -13,12 +13,12 @@ use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
-use tokio::net::UnixStream;
 
 #[cfg(unix)]
 use crate::daemon::write_framed_bytes;
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
+#[cfg(unix)]
+use crate::output_hold::HeldStream;
 use crate::swap_tier::{
     SWAP_EXTENT_BYTES, SwapId, SwapPeers, SwapShard, SwapShardKey, SwapStore, swap_device_of_vm,
 };
@@ -385,7 +385,7 @@ impl FabricDaemon {
     pub(crate) async fn serve_swap_stream(
         &self,
         vm_id_hex: &str,
-        stream: &mut UnixStream,
+        stream: &mut HeldStream,
     ) -> FabricResult<()> {
         let io = |e: std::io::Error| FabricError::Transport(format!("swap stream: {e}"));
         let ready = encode(&GuestFleetResp::StreamReady)?;

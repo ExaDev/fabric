@@ -230,7 +230,7 @@ mod tests {
         write_framed_bytes(&mut host, &minicbor::to_vec(&request).unwrap()).await.unwrap();
         let answer = read_framed_bytes(&mut host).await.unwrap();
         assert_eq!(minicbor::decode::<GuestAgentResp>(&answer).unwrap(), GuestAgentResp::StreamReady);
-        TcpStreamOrUnix::Unix(host)
+        TcpStreamOrUnix::Unix(host.into())
     }
 
     async fn no_reconnect(_received: u64) -> Option<TcpStreamOrUnix> {
@@ -364,7 +364,7 @@ mod tests {
                     _ = tokio::io::copy(&mut from_host, &mut to_guest) => {}
                 }
             });
-            TcpStreamOrUnix::Unix(host)
+            TcpStreamOrUnix::Unix(host.into())
         }
 
         let reconnects = Arc::new(AtomicUsize::new(0));

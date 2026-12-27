@@ -10,9 +10,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fabric_schema::clock::BootTime;
-use fabric_schema::guest_rpc::{GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp};
+use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
+use fabric_schema::shadow_timing::SHADOW_RECOVERY_LIMIT_MS;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use overwire::{VipMovedRecord, derive_vm_vip};
@@ -35,6 +36,8 @@ use crate::failover::{
     ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, elect_standby_shadow,
     remote_lease_blocks_local_boot, should_take_over_expired_lease,
 };
+#[cfg(unix)]
+use crate::output_hold::HeldStream;
 use crate::qos;
 #[cfg(unix)]
 use crate::resumable::{GuestReader, GuestWriter, new_stream_id};
@@ -437,12 +440,28 @@ impl FabricDaemon {
         Ok((manifest.digest()?, blocks_synced, next_epoch))
     }
 
+    /// Wait until the shadow of `vm_name` has what the VM has written to its disk up to now, since a root of the disk is there for others to read.
+    ///
+    /// # Errors
+    ///
+    /// `Transport` when that takes longer than a failover, and `Denied` when the shadow runs the VM.
+    async fn pass_disk_output(&self, vm_name: &str) -> FabricResult<()> {
+        let Some(vm_id_hex) = self.resolve_local_vm_id(vm_name).await else {
+            return Ok(());
+        };
+        let hold = self.output_holds.of(&vm_id_hex);
+        tokio::time::timeout(Duration::from_millis(SHADOW_RECOVERY_LIMIT_MS), hold.pass())
+            .await
+            .map_err(|_| FabricError::Transport(format!("the shadow of '{vm_name}' does not have the latest blocks of its disk")))?
+    }
+
     /// Commit `manifest` on this host, and on each of `peers` that answers.
     async fn commit_disk_root(
         &self,
         manifest: &DiskRootManifest,
         peers: &[PeerEntry],
     ) -> FabricResult<()> {
+        self.pass_disk_output(&manifest.vm_name).await?;
         self.check_has_lease(&manifest.vm_name).await?;
         self.commit_root_of(self.identity.host_id, manifest)?;
         let enc = minicbor::to_vec(manifest)
@@ -1067,7 +1086,7 @@ impl FabricDaemon {
                     "vm '{vm_name_or_id}' has neither reachable guest IP nor AF_VSOCK socket"
                 ))
             })?;
-        let mut guest = Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await?;
+        let mut guest = self.connect_guest(&resolved_id, &sock).await?;
         let dial_bytes = minicbor::to_vec(&GuestAgentReq::TcpDial {
             addr: format!("127.0.0.1:{port}"),
         })
@@ -1325,7 +1344,7 @@ impl FabricDaemon {
 #[cfg(unix)]
 pub(crate) enum TcpStreamOrUnix {
     Tcp(TcpStream),
-    Unix(UnixStream),
+    Unix(HeldStream),
 }
 
 #[cfg(unix)]
