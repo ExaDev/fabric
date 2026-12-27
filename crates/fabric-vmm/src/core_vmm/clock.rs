@@ -34,6 +34,37 @@ fn resume_deadline(cval: u64, counter: u64, from_hz: u64, to_hz: u64) -> u64 {
     counter.saturating_add(u64::try_from(left).unwrap_or(u64::MAX))
 }
 
+/// Lets the counter of a guest count the time that its host slept, in which the counter of the host stands still.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[derive(Debug)]
+pub(crate) struct SleepOfHost {
+    /// How much of the sleep of the host the guest has in its counter. It goes back for no reading.
+    counted: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+impl SleepOfHost {
+    /// For a guest that starts when the host has slept for `asleep` ticks since its boot.
+    pub(crate) fn since(asleep: u64) -> Self {
+        Self { counted: asleep.into() }
+    }
+
+    /// Before the vCPUs go on: the host has slept for `asleep` ticks since its boot.
+    pub(crate) fn count(&self, asleep: u64) {
+        self.counted.fetch_max(asleep, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn counted(&self) -> u64 {
+        self.counted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The offset for a vCPU with `offset` that has `had` of the sleep in its counter, and how much it has then, or `None` if it has all. The counter of a guest is that of the host less its offset.
+    pub(crate) fn offset(&self, offset: u64, had: u64) -> Option<(u64, u64)> {
+        let counted = self.counted();
+        (counted > had).then(|| (offset.wrapping_sub(counted - had), counted))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +94,25 @@ mod tests {
 
         saved.vcpus[1].cntvct_el0 = None;
         assert!(resume_timers(&mut saved, host.cntfrq_hz).unwrap_err().contains("vCPU 1"));
+    }
+
+    #[test]
+    fn the_counter_of_a_guest_goes_on_while_its_host_sleeps() {
+        let sleep = SleepOfHost::since(500);
+        let counter = |host: u64, offset: u64| host.wrapping_sub(offset);
+        assert_eq!(sleep.offset(300, sleep.counted()), None, "the host did not sleep");
+
+        // The counter of the host stood at 1000 over a sleep of 70 ticks.
+        sleep.count(570);
+        let (offset, had) = sleep.offset(300, 500).unwrap();
+        assert_eq!(counter(1_000, offset), counter(1_000, 300) + 70);
+        assert_eq!(sleep.offset(offset, had), None, "it is counted once");
+
+        sleep.count(569);
+        assert_eq!(sleep.counted(), 570, "a reading of the two clocks can be off by some ticks");
+        // The sleep can be longer than the offset.
+        sleep.count(1_570);
+        assert_eq!(counter(1_000, sleep.offset(100, 570).unwrap().0), 1_900);
     }
 
     #[test]

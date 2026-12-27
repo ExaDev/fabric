@@ -55,8 +55,8 @@ fn handle_req(
         },
         CoreVmmWorkerReq::Pause => match inst {
             Some(vm) => {
-                vm.pause();
-                (CoreVmmWorkerResp::Ack, false)
+                let paused = vm.pause_checked();
+                (paused.map_or_else(CoreVmmWorkerResp::Error, |()| CoreVmmWorkerResp::Ack), false)
             }
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
