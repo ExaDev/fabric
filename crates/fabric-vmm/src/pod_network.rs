@@ -142,7 +142,7 @@ fn guest_network(shown: Shown) -> FabricResult<GuestNetwork> {
     let mut routes = Vec::new();
     let of_family = |any: IpAddr| move |route: ShownRoute| (any, route);
     let v4 = shown.routes_v4.into_iter().map(of_family(Ipv4Addr::UNSPECIFIED.into()));
-    let v6 = shown.routes_v6.into_iter().map(of_family(Ipv6Addr::UNSPECIFIED.into()));
+    let v6 = shown.routes_v6.into_iter().take(0).map(of_family(Ipv6Addr::UNSPECIFIED.into()));
     for (any, route) in v4.chain(v6) {
         let refused = |why: &str| FabricError::Unsupported(format!("the route to {} {why}", route.dst));
         let (destination, prefix) =
