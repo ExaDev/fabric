@@ -1,6 +1,6 @@
 //! What `fabricd` gives a running microVM, seen from inside one that booted.
 //!
-//! It needs root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock and virtio-fs, `FABRIC_TEST_BUSYBOX`, and static builds of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT` and of the example `guest_probe` of `fabric-otel` in `FABRIC_TEST_GUEST_PROBE`.
+//! It needs root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock and virtio-fs, `FABRIC_TEST_BUSYBOX`, and static builds of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT` and of the example `guest_probe` of `fabric-otel` in `FABRIC_TEST_GUEST_PROBE`. The test of pods that CNI plugins made needs more: a kernel with IPv6 in `FABRIC_TEST_KERNEL_IPV6`, and the `bridge` and `host-local` plugins in the directory `FABRIC_TEST_CNI_PLUGINS`.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
@@ -129,6 +129,11 @@ impl Host {
 
     /// Boot a microVM called `name`, which stands for the network namespace at `network_namespace` if there is one, and return its id.
     async fn boot_in(&self, name: &str, network_namespace: Option<String>) -> String {
+        self.boot_on(name, network_namespace, "FABRIC_TEST_KERNEL").await
+    }
+
+    /// Like [`Self::boot_in`], with the kernel that the environment variable `kernel` names.
+    async fn boot_on(&self, name: &str, network_namespace: Option<String>, kernel: &str) -> String {
         let initrd = self.dir.path().join("initrd.cpio");
         let probe = path_from("FABRIC_TEST_GUEST_PROBE");
         let archive = build_guest_initrd_cpio_with_extras(
@@ -139,7 +144,7 @@ impl Host {
         );
         fs::write(&initrd, archive.unwrap()).unwrap();
         let request = DaemonControlReq::VmBootInteractive {
-            kernel_path: path_from("FABRIC_TEST_KERNEL").display().to_string(),
+            kernel_path: path_from(kernel).display().to_string(),
             initrd_path: Some(initrd.display().to_string()),
             cmdline: "panic=-1".into(),
             vcpus: 1,
@@ -613,4 +618,159 @@ async fn microvms_are_reached_on_the_addresses_of_the_namespaces_they_stand_for(
         assert!(!matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
     }
     assert_eq!([networks.state(0), networks.state(1)], before);
+}
+
+/// Two pods that the CNI plugins `bridge` and `host-local` made, each with an `eth0` on a bridge, which has a namespace of its own like that of `Networks`. The plugins are run as a container runtime runs them.
+struct Pods {
+    plugins: PathBuf,
+    bridge: String,
+    pods: [String; 2],
+    /// Where `host-local` keeps what it has handed out.
+    leases: TempDir,
+}
+
+/// The name of the network of the plugins, which is also the name of the directory of its leases.
+const NETWORK: &str = "fabric-live";
+
+impl Pods {
+    fn new() -> Self {
+        let bridge = format!("fabric-cni-{}", std::process::id());
+        let pods = Self {
+            plugins: path_from("FABRIC_TEST_CNI_PLUGINS"),
+            pods: [format!("{bridge}-a"), format!("{bridge}-b")],
+            bridge,
+            leases: tempfile::tempdir().unwrap(),
+        };
+        for namespace in pods.pods.iter().chain([&pods.bridge]) {
+            on_host(&format!("ip netns add {namespace}"));
+        }
+        pods
+    }
+
+    /// What a runtime hands the plugin: the network, in which both families have a range and a default route.
+    fn network(&self) -> String {
+        serde_json::json!({
+            "cniVersion": "1.0.0",
+            "name": NETWORK,
+            "type": "bridge",
+            "bridge": "cni0",
+            "isGateway": true,
+            "mtu": 1400,
+            "ipam": {
+                "type": "host-local",
+                "dataDir": self.leases.path(),
+                "ranges": [[{"subnet": "10.79.0.0/24"}], [{"subnet": "fd00:79::/64"}]],
+                "routes": [{"dst": "0.0.0.0/0"}, {"dst": "::/0"}],
+            },
+        })
+        .to_string()
+    }
+
+    /// Run `bridge` for `command`, which is `ADD` or `DEL`, and the pod number `pod`, in the namespace of the bridge, and return what it prints.
+    fn run_plugin(&self, command: &str, pod: usize) -> String {
+        let namespace = &self.pods[pod];
+        let mut plugin = Command::new("ip")
+            .args(["netns", "exec", &self.bridge])
+            .arg(self.plugins.join("bridge"))
+            .env("CNI_COMMAND", command)
+            .env("CNI_CONTAINERID", namespace)
+            .env("CNI_NETNS", format!("/run/netns/{namespace}"))
+            .env("CNI_IFNAME", "eth0")
+            .env("CNI_PATH", &self.plugins)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut plugin.stdin.take().unwrap(), self.network().as_bytes()).unwrap();
+        let output = plugin.wait_with_output().unwrap();
+        assert!(output.status.success(), "{command} {namespace}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The addresses of the pod number `pod`, of IPv4 and of IPv6, as the plugin handed them out.
+    fn add(&self, pod: usize) -> (String, String) {
+        let result: serde_json::Value = serde_json::from_str(&self.run_plugin("ADD", pod)).unwrap();
+        let addresses: Vec<String> = result["ips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ip| ip["address"].as_str().unwrap().split_once('/').unwrap().0.to_string())
+            .collect();
+        let of_family = |is_v4: bool| addresses.iter().find(|address| address.contains('.') == is_v4).unwrap().clone();
+        (of_family(true), of_family(false))
+    }
+
+    /// The devices in the namespace of `pod`, and what passes their frames on.
+    fn links(&self, pod: usize) -> String {
+        let pod = &self.pods[pod];
+        on_host(&format!("ip -n {pod} -o link show | cut -d' ' -f 2; ip netns exec {pod} tc qdisc show"))
+    }
+
+    /// The ports of the bridge, and the leases that `host-local` still holds.
+    fn left_by_delete(&self) -> (String, Vec<String>) {
+        let bridge = &self.bridge;
+        let ports = on_host(&format!("ip -n {bridge} -o link show master cni0 | cut -d' ' -f 2"));
+        let leases = fs::read_dir(self.leases.path().join(NETWORK)).into_iter().flatten().flatten();
+        // The file that `host-local` keeps of the last address and its lock are not leases.
+        let leases = leases.map(|lease| lease.file_name().into_string().unwrap()).filter(|name| name.parse::<std::net::IpAddr>().is_ok());
+        (ports, leases.collect())
+    }
+}
+
+impl Drop for Pods {
+    fn drop(&mut self) {
+        for namespace in self.pods.iter().chain([&self.bridge]) {
+            drop(Command::new("ip").args(["netns", "delete", namespace]).status());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots two microVMs: see the head of this file"]
+async fn pods_that_cni_plugins_made_are_reached_over_both_ip_versions_and_left_clean_by_delete() {
+    let pods = Pods::new();
+    let bare = [pods.links(0), pods.links(1)];
+    let addresses = [pods.add(0), pods.add(1)];
+    let before = [pods.links(0), pods.links(1)];
+    let host = Host::start(None).await;
+    let path = |pod: usize| Some(format!("/run/netns/{}", pods.pods[pod]));
+    // The kernel of the release of Cloud Hypervisor has no IPv6.
+    let server = host.boot_on("server", path(0), "FABRIC_TEST_KERNEL_IPV6").await;
+    let client = host.boot_on("client", path(1), "FABRIC_TEST_KERNEL_IPV6").await;
+
+    let network = host.sh(&client, "ip -4 address show dev eth0; ip -4 route; ip -6 address show dev eth0; ip -6 route").await;
+    let (v4, v6) = &addresses[1];
+    for has in ["mtu 1400", &format!("{v4}/24"), &format!("{v6}/64"), "default via 10.79.0.1 dev eth0", "default via fd00:79::1 dev eth0"] {
+        assert!(network.contains(has), "{has}: {network}");
+    }
+
+    // A kernel answers a connection to a port that nothing listens on with a refusal, so only a program of the server answers.
+    let (v4, v6) = &addresses[0];
+    for address in [format!("{v4}:7001"), format!("[{v6}]:7001")] {
+        let answered = async {
+            for _ in 0..TRIES {
+                let asked = host.run(&client, None, &["/bin/guest_probe", "ask", address.as_str()]).await;
+                if asked.exit_code == 0 {
+                    return asked.stdout;
+                }
+                tokio::time::sleep(PAUSE).await;
+            }
+            panic!("nothing answers at {address}");
+        };
+        let serve = ["/bin/guest_probe", "serve", address.as_str(), "hello"];
+        let (_, answer) = tokio::join!(host.output(&server, &serve), answered);
+        assert_eq!(answer, "hello", "{address}");
+    }
+
+    for vm in [server, client] {
+        let answer = host.ask(DaemonControlReq::VmStop { vm_id_hex: vm }).await;
+        assert!(!matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
+    }
+    // `fabricd` leaves each namespace as the plugin made it, and the plugin then leaves nothing of its own.
+    assert_eq!([pods.links(0), pods.links(1)], before);
+    for (pod, bare) in bare.iter().enumerate() {
+        pods.run_plugin("DEL", pod);
+        assert_eq!(&pods.links(pod), bare, "{pod}");
+    }
+    assert_eq!(pods.left_by_delete(), (String::new(), Vec::new()));
 }
