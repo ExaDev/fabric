@@ -17,6 +17,7 @@ use fabric_schema::arm64_state::{
     CORE_VMM_HOTPLUG_PAGE_BIT, CoreVmmHostProfile, GuestTimerSource, validate_core_vmm_migration_pair,
 };
 use fabric_schema::clock::BootTime;
+use fabric_schema::cpu_abi::PoolVmLimits;
 use fabric_schema::guest_rpc::GuestAgentReq;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
@@ -440,6 +441,7 @@ impl FabricDaemon {
         net_socket: &Path,
         serial_log: &Path,
         unmodified: bool,
+        pool_limits: Option<PoolVmLimits>,
     ) -> CoreVmmBootSpec {
         CoreVmmBootSpec {
             kernel_path: kernel_path.display().to_string(),
@@ -464,8 +466,15 @@ impl FabricDaemon {
             swap_bytes: (!unmodified).then_some(MAX_FLEET_SWAP_BYTES),
             dax_image_path: None,
             dax_window_max: 0,
-            pool_limits: None,
+            pool_limits,
         }
+    }
+
+    /// What this host and every peer that runs `core.vmm` allow for one VM, or `None` if none of them runs it.
+    async fn core_vmm_pool_limits(&self) -> Option<PoolVmLimits> {
+        let peers = self.peers.lock().await;
+        let profiles = peers.values().filter_map(|peer| peer.meta.core_vmm.as_deref()).chain(&self.host_caps.core_vmm_profile);
+        PoolVmLimits::of(profiles.filter_map(|profile| profile.host_cpu.as_ref()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -586,21 +595,7 @@ impl FabricDaemon {
                     is_local: false,
                 })
                 .collect();
-            let (cv, mut cm) = crate::sizing::compute_max_cluster_topology(&local_sample, &peer_samples);
-            let has_macos_peer = local_meta.os == "macos"
-                || self
-                    .peers
-                    .lock()
-                    .await
-                    .values()
-                    .any(|p| p.meta.arch == local_sample.arch && p.meta.os == "macos");
-            if has_macos_peer {
-                // Keep hotplug window inside 36-bit Apple Silicon IPA space (0x4_0000_0000 + 48 GiB).
-                const MACOS_MAX_HOTPLUG_BYTES: u64 = 48 * 1024 * 1024 * 1024;
-                cm = cm.min(eff_mem.saturating_add(MACOS_MAX_HOTPLUG_BYTES));
-                cm = (cm / crate::sizing::VIRTIO_MEM_ALIGN_BYTES)
-                    * crate::sizing::VIRTIO_MEM_ALIGN_BYTES;
-            }
+            let (cv, cm) = crate::sizing::compute_max_cluster_topology(&local_sample, &peer_samples);
             (Some(cv.max(eff_vcpus)), Some(cm.max(eff_mem)))
         } else {
             (None, None)
@@ -619,6 +614,7 @@ impl FabricDaemon {
             &net_socket,
             &serial_log,
             unmodified,
+            self.core_vmm_pool_limits().await,
         );
         if let Err(e) = self.core_vmm_driver.boot(&id_hex, &api_socket, spec).await {
             if let Some(ref fp) = fleet_path {
@@ -1047,6 +1043,7 @@ impl FabricDaemon {
             &st.net_socket,
             &st.serial_log,
             st.unmodified,
+            None,
         );
         if let Err(e) = self
             .core_vmm_driver
@@ -2940,6 +2937,29 @@ pub(crate) mod tests {
         assert_eq!(pages[0].data[0], 0xab);
         assert_eq!(pages[1].page_index, 2050);
         assert_eq!(pages[1].data[RAM_PAGE_BYTES - 1], 0xcd);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_limits_of_a_pool_are_the_least_of_its_hosts() {
+        use crate::daemon::tests::enrolled_pair_on;
+        use crate::workspace::LocalHostCapabilities;
+
+        let host = |max_ipa_bits, max_vcpus| {
+            let mut profile = host_profile("linux", 4096, 1_000_000_000);
+            let cpu = profile.host_cpu.as_mut().unwrap();
+            (cpu.max_ipa_bits, cpu.max_vcpus) = (max_ipa_bits, max_vcpus);
+            LocalHostCapabilities { core_vmm_profile: Some(profile), ..LocalHostCapabilities::probe() }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let daemons = enrolled_pair_on(dir.path(), [host(48, 64), host(40, 123)]).await;
+        for daemon in &daemons {
+            let limits = daemon.core_vmm_pool_limits().await;
+            assert_eq!(limits, Some(PoolVmLimits { max_ipa_bits: 40, max_vcpus: 64 }));
+        }
+        for daemon in daemons {
+            daemon.shutdown();
+        }
     }
 
     /// A VM named `default` that waits in `state_dir` for a migration to end.

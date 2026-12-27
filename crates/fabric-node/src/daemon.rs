@@ -76,6 +76,7 @@ use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
 use fabric_adopt::FabricAdoptBridge;
+use fabric_schema::arm64_state::CoreVmmHostProfile;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::{
@@ -169,6 +170,9 @@ pub struct PeerMeta {
     /// The storage that the host keeps its disks on, as its operator names it. Hosts that lose their storage together have one name. Absent from a host without a name, which counts for no storage domain.
     #[n(24)]
     pub storage_domain: Option<String>,
+    /// What the host offers to a guest of `core.vmm`; absent from one where that does not run.
+    #[n(25)]
+    pub core_vmm: Option<Box<CoreVmmHostProfile>>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -2985,6 +2989,7 @@ impl FabricDaemon {
             fabric_id: Some(self.identity.fabric_id),
             tunnel: self.tunnel_offer,
             storage_domain: self.host_caps.storage_domain.clone(),
+            core_vmm: self.host_caps.core_vmm_profile.clone().map(Box::new),
         };
         meta.guests = Some(self.scheduler.offer(&meta));
         meta
@@ -8921,6 +8926,7 @@ pub(crate) mod tests {
             fabric_id: None,
             tunnel: None,
             storage_domain: None,
+            core_vmm: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -9288,6 +9294,7 @@ pub(crate) mod tests {
             fabric_id: None,
             tunnel: None,
             storage_domain: None,
+            core_vmm: None,
         };
 
         let ops = vec![

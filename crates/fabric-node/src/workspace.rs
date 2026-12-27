@@ -85,7 +85,7 @@ pub struct LocalHostCapabilities {
     pub default_rootfs: Option<String>,
     pub cpu_cores: u32,
     pub mem_total_bytes: u64,
-    /// What `core.vmm` is on this host, which decides the hosts that a microVM may move to and from. `None` on a host that has no `core.vmm`.
+    /// What `core.vmm` is on this host, which decides the hosts that a microVM may move to and from, and what a microVM of the pool gets. `None` on a host that has no `core.vmm`.
     pub core_vmm_profile: Option<CoreVmmHostProfile>,
     /// The name that the operator gave the storage of this host, in [`STORAGE_DOMAIN_VAR`].
     pub storage_domain: Option<String>,
@@ -96,16 +96,17 @@ pub const STORAGE_DOMAIN_VAR: &str = "FABRIC_STORAGE_DOMAIN";
 
 impl LocalHostCapabilities {
     pub fn probe() -> Self {
-        let runtimes = probe_host_runtimes();
-        let core_vmm_profile = runtimes
-            .iter()
-            .any(|r| r.as_str() == RuntimeId::CORE_VMM)
-            .then(|| CoreVmmDriver::new(CoreVmmDriver::find_worker_binary()).host_profile())
-            .and_then(|profile| {
-                profile
-                    .inspect_err(|e| eprintln!("fabricd: no core.vmm profile for this host: {e}"))
-                    .ok()
-            });
+        let mut runtimes = probe_host_runtimes();
+        let mut core_vmm_profile = None;
+        if runtimes.iter().any(|runtime| runtime == RuntimeId::CORE_VMM) {
+            match CoreVmmDriver::new(CoreVmmDriver::find_worker_binary()).host_profile() {
+                Ok(profile) => core_vmm_profile = Some(profile),
+                Err(error) => {
+                    eprintln!("fabricd: core.vmm does not run on this host: {error}");
+                    runtimes.retain(|runtime| runtime != RuntimeId::CORE_VMM);
+                }
+            }
+        }
         Self {
             core_vmm_profile,
             runtimes,

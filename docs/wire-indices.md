@@ -256,6 +256,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 22 | `fabric_id` | used |
 | 23 | `tunnel` | used |
 | 24 | `storage_domain` | used |
+| 25 | `core_vmm` | used |
 
 ## `GuestAgentReq`
 
