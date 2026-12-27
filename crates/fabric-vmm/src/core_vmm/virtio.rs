@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -158,7 +159,7 @@ fn write_chain_writable(mem: &CoreVmmMemory, chain: &[DescBuf], data: &[u8]) -> 
 }
 
 /// Backend device logic attached to a VirtIO MMIO v2 slot.
-pub trait VirtioDeviceBackend: Send + Sync {
+pub trait VirtioDeviceBackend: Send {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
     fn queue_count(&self) -> usize;
@@ -591,14 +592,13 @@ impl VirtioDeviceBackend for VirtioBlkDevice {
 // ============================================================================
 
 pub struct VirtioRngDevice {
-    urandom: Option<File>,
+    random: File,
 }
 
-impl Default for VirtioRngDevice {
-    fn default() -> Self {
-        Self {
-            urandom: File::open("/dev/urandom").ok(),
-        }
+impl VirtioRngDevice {
+    /// A source of the random bytes that `random` has.
+    pub fn new(random: File) -> Self {
+        Self { random }
     }
 }
 
@@ -634,8 +634,9 @@ impl VirtioDeviceBackend for VirtioRngDevice {
             let mut written = 0u32;
             for d in chain.iter().filter(|d| d.is_write) {
                 let mut buf = vec![0u8; d.len as usize];
-                if let Some(ref mut f) = self.urandom {
-                    let _ = f.read_exact(&mut buf);
+                // The guest is told how much it got.
+                if self.random.read_exact(&mut buf).is_err() {
+                    break;
                 }
                 if mem.write_guest(d.addr, &buf).is_ok() {
                     written = written.saturating_add(d.len);
@@ -668,8 +669,12 @@ pub struct VirtioNetDevice {
 }
 
 impl VirtioNetDevice {
-    /// A network of the VM with the gateway alone. `listener` takes connections that carry the frames of a further host, and does not block.
-    pub fn new(mac: [u8; 6], #[cfg(unix)] listener: Option<UnixListener>) -> Self {
+    /// A network of the VM with the gateway alone, which passes questions for names to one of `nameservers`. `listener` takes connections that carry the frames of a further host, and does not block.
+    pub fn new(
+        mac: [u8; 6],
+        #[cfg(unix)] listener: Option<UnixListener>,
+        nameservers: impl FnMut() -> Vec<SocketAddr> + Send + 'static,
+    ) -> Self {
         Self {
             mac,
             #[cfg(unix)]
@@ -679,7 +684,7 @@ impl VirtioNetDevice {
             rx_queue: VecDeque::new(),
             #[cfg(unix)]
             rx_rem: Vec::new(),
-            nat: crate::core_vmm::net_nat::CoreVmmNatGateway::new(),
+            nat: crate::core_vmm::net_nat::CoreVmmNatGateway::new(nameservers),
         }
     }
 
