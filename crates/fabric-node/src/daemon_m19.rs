@@ -978,6 +978,7 @@ mod tests {
             );
             let options = std::ffi::CString::new(options).unwrap();
             mount("workspace", at, "fuse", MountFlags::empty(), options.as_c_str()).unwrap();
+            let dir = fabric_vmm::core_vmm::host_tree::HostTree::open(dir, false).unwrap();
             let mut server = fabric_vmm::core_vmm::virtio::VirtioFsDevice::new("workspace", dir);
             std::thread::spawn(move || {
                 // Holds the largest request, a write with its headers.

@@ -6,6 +6,8 @@
 pub mod cloud_hypervisor;
 pub mod confidential;
 pub mod core_vmm;
+#[cfg(unix)]
+pub mod descriptors;
 pub mod guest_owner;
 pub mod initramfs;
 pub mod macos_runtimes;

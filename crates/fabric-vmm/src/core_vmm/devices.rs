@@ -2,9 +2,8 @@
 //! canonical `24 MHz` `arm,armv7-timer-mem`, PSCI 1.1, and emulated SMCCC `PTP_KVM`).
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -89,14 +88,8 @@ pub struct Pl011Uart {
 const PL011_ID: [u8; 8] = [0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 
 impl Pl011Uart {
-    pub fn new(serial_log: Option<&Path>, spi: Arc<GicSpiShadow>) -> Self {
-        let log_file = serial_log.and_then(|p| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .ok()
-        });
+    /// A UART whose output is written to `log_file`, if there is one.
+    pub fn new(log_file: Option<File>, spi: Arc<GicSpiShadow>) -> Self {
         Self {
             cr: 0x0300,
             imsc: 0,

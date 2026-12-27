@@ -1,8 +1,6 @@
 //! Tier B `core.vmm` `ExecutionRuntime` and `fabric-vmm-worker` process manager.
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::io::{Read, Write};
 use std::net::Ipv6Addr;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -27,6 +25,8 @@ use fabric_traits::{
 use tokio::sync::Mutex;
 
 use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
+#[cfg(unix)]
+use crate::core_vmm::requests::{HostFiles, listen_privately, read_frame, send_request};
 
 pub const CORE_VMM_RUNTIME_ID: &str = RuntimeId::CORE_VMM;
 
@@ -34,30 +34,20 @@ pub const CORE_VMM_RUNTIME_ID: &str = RuntimeId::CORE_VMM;
 pub const ISOLATION_CLASS: IsolationClass = IsolationClass::HardwareVm;
 
 /// Send one framed `minicbor` request to a running `fabric-vmm-worker` Unix socket.
+///
+/// The files that the request names are opened here and passed on, because the worker opens none.
 #[cfg(unix)]
 pub fn call_worker(sock: &Path, req: &CoreVmmWorkerReq) -> FabricResult<CoreVmmWorkerResp> {
     let mut s = UnixStream::connect(sock)
         .map_err(|e| FabricError::Transport(format!("connect worker {}: {e}", sock.display())))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
-    let payload = minicbor::to_vec(req)
-        .map_err(|e| FabricError::InvalidState(format!("encode worker req: {e}")))?;
-    s.write_all(&(payload.len() as u32).to_le_bytes())
-        .and_then(|()| s.write_all(&payload))
-        .and_then(|()| s.flush())
-        .map_err(|e| FabricError::Transport(format!("write worker req: {e}")))?;
-    let mut len_b = [0u8; 4];
-    s.read_exact(&mut len_b)
-        .map_err(|e| FabricError::Transport(format!("read worker len: {e}")))?;
-    let len = u32::from_le_bytes(len_b) as usize;
-    if len == 0 || len > 16 * 1024 * 1024 {
-        return Err(FabricError::InvalidState(format!("bad worker resp len {len}")));
-    }
-    let mut buf = vec![0u8; len];
-    s.read_exact(&mut buf)
-        .map_err(|e| FabricError::Transport(format!("read worker body: {e}")))?;
-    minicbor::decode(&buf)
-        .map_err(|e| FabricError::InvalidState(format!("decode worker resp: {e}")))
+    let transport = |what: &str, e: std::io::Error| FabricError::Transport(format!("{what}: {e}"));
+    let files = HostFiles::open(req).map_err(|e| transport("open a file for the worker", e))?;
+    send_request(&mut s, req, &files).map_err(|e| transport("write worker req", e))?;
+    let answer = read_frame(&mut s).map_err(|e| transport("read worker resp", e))?;
+    files.remove_unused().map_err(|e| transport("remove an unused file", e))?;
+    Ok(answer)
 }
 
 #[cfg(not(unix))]
@@ -180,30 +170,28 @@ impl CoreVmmDriver {
         }
     }
 
+    #[cfg(not(unix))]
+    pub async fn spawn_worker(&self, _vm_id: &str, _api_socket: &Path) -> FabricResult<()> {
+        Err(FabricError::Unsupported(format!(
+            "{} requires a Unix host",
+            self.worker_bin.display()
+        )))
+    }
+
+    /// Start a worker for the VM `vm_id` that takes its requests on `api_socket`. The worker gets the socket as its standard input, and it exists when this returns.
+    #[cfg(unix)]
     pub async fn spawn_worker(&self, vm_id: &str, api_socket: &Path) -> FabricResult<()> {
-        let _ = std::fs::remove_file(api_socket);
+        let listener = listen_privately(api_socket).map_err(|e| {
+            FabricError::Transport(format!("listen on {}: {e}", api_socket.display()))
+        })?;
         let child = Command::new(&self.worker_bin)
-            .arg("--api-socket")
-            .arg(api_socket)
-            .stdin(Stdio::null())
+            .stdin(std::os::fd::OwnedFd::from(listener))
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| {
                 FabricError::Transport(format!("spawn {}: {e}", self.worker_bin.display()))
             })?;
-        for _ in 0..100 {
-            if api_socket.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if !api_socket.exists() {
-            return Err(FabricError::Transport(format!(
-                "worker socket {} never appeared",
-                api_socket.display()
-            )));
-        }
         if let Some((mut old_child, old_sock)) = self
             .children
             .lock()

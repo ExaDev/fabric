@@ -681,12 +681,12 @@ pub(crate) fn parse_vm_id(hex: &str) -> FabricResult<[u8; 16]> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
 
     use fabric_schema::cose::TierPerfWeight;
     use fabric_schema::guest_rpc::{CudaRpcOp, GuestFleetReq};
     use fabric_vmm::core_vmm::protocol::CoreVmmWorkerReq;
+    use fabric_vmm::core_vmm::requests::{receive_request, write_frame};
 
     use super::*;
     use crate::daemon::PersistentVmRecord;
@@ -732,18 +732,12 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut len = [0; 4];
-                stream.read_exact(&mut len).unwrap();
-                let mut raw = vec![0; u32::from_le_bytes(len) as usize];
-                stream.read_exact(&mut raw).unwrap();
-                match minicbor::decode(&raw).unwrap() {
+                match receive_request(&mut stream).unwrap().0 {
                     CoreVmmWorkerReq::Pause => lock(&seen).push((false, BootTime::now())),
                     CoreVmmWorkerReq::Resume => lock(&seen).push((true, BootTime::now())),
                     other => panic!("unexpected request {other:?}"),
                 }
-                let answer = minicbor::to_vec(CoreVmmWorkerResp::Ack).unwrap();
-                stream.write_all(&u32::try_from(answer.len()).unwrap().to_le_bytes()).unwrap();
-                stream.write_all(&answer).unwrap();
+                write_frame(&mut stream, &CoreVmmWorkerResp::Ack).unwrap();
             }
         });
         orders
