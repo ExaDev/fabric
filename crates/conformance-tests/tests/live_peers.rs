@@ -84,3 +84,23 @@ async fn a_signal_to_the_caller_reaches_the_offloaded_command() {
     assert_eq!((ran.exit_code, ran.stdout.as_str()), (42, "got-term\n"), "{ran:?}");
     assert!(ran.stderr.contains("executed on node-b"), "{ran:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of this file"]
+async fn a_user_other_than_root_reads_and_writes_the_workspace_that_the_peer_got() {
+    let fleet = Fleet::start().await;
+    let app = fleet.app_id().await;
+    let owner = ProcessAttributes { uid: 1000, gid: 1001, umask: 0o077, ..Default::default() };
+
+    fleet.app.sh(&app, "chown 1000:1001 /workspace").await;
+    let made = fleet.app.exec(&app, "/workspace", &["/bin/sh", "-c", "echo mine > own.txt"], Some(owner.clone()), None).await;
+    assert_eq!(made.exit_code, 0, "{made:?}");
+
+    let ran = offload(&fleet, &app, owner, None, "cat own.txt && echo remote > made.txt && echo more >> own.txt").await;
+    assert_eq!((ran.exit_code, ran.stdout.as_str()), (0, "mine\n"), "{ran:?}");
+    assert!(ran.stderr.contains("executed on node-b"), "{ran:?}");
+
+    // What the command wrote came back, and belongs to its user.
+    let after = fleet.app.sh(&app, "stat -c '%n %u:%g %a' /workspace/own.txt /workspace/made.txt; cat /workspace/own.txt /workspace/made.txt").await;
+    assert_eq!(after, "/workspace/own.txt 1000:1001 600\n/workspace/made.txt 1000:1001 600\nmine\nmore\nremote\n");
+}
