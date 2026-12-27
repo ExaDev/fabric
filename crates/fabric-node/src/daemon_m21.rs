@@ -44,17 +44,17 @@ use crate::daemon::{
     sign_peer_frame, write_framed_bytes,
 };
 use crate::daemon_m20::{
-    DISK_BLOCKS_PER_BATCH, DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowSessionState,
+    DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowSessionState,
     apply_disk_blocks_1mb, apply_ram_pages_to_file, clone_base_disk_if_missing,
     hash_disk_blocks_1mb, read_dirty_disk_blocks_1mb, write_atomic_local,
 };
 use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
-use crate::daemon_swap::SwapHandover;
+use crate::daemon_swap::{HandoverExtent, SwapHandover};
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
-use crate::shadow_epoch::Unacknowledged;
+use crate::shadow_epoch::{EpochPart, Unacknowledged};
 use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
 use crate::shadow_live::{
     ShadowLivePolicy, ShadowLiveStatus,
@@ -200,6 +200,8 @@ pub(crate) struct CoreVmmShadowEpochPushReq {
     pub fencing_token: u64,
     #[n(14)]
     pub witness_nodes: Vec<String>,
+    #[n(15)]
+    pub swap_extents: Vec<HandoverExtent>,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -1778,7 +1780,8 @@ impl FabricDaemon {
         // Held until the epoch is in place, so that a promotion finds all of it or nothing.
         let in_flight = self.epoch_in_flight(&req.vm_name).await?;
         let _in_flight = in_flight.lock().await;
-        let (mig_id, ram_pages, disk_blocks) = {
+        let part = EpochPart { ram_pages: req.ram_pages, disk_blocks: req.disk_blocks, swap_extents: req.swap_extents };
+        let (mig_id, whole) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard.get_mut(&req.vm_name).ok_or_else(|| {
                 FabricError::NotFound(format!("no shadow session for '{}'", req.vm_name))
@@ -1798,31 +1801,20 @@ impl FabricDaemon {
             st.t_max_shadow_ms = req.t_max_shadow_ms;
             st.rtt_us = req.rtt_us;
             st.witness_quorum_ok = req.witness_nodes.len() + 2 >= 3;
-            if req.epoch != st.pending_epoch {
-                st.pending_ram_pages.clear();
-                st.pending_disk_blocks.clear();
-                st.pending_epoch = req.epoch;
-            }
-            st.pending_ram_pages.extend(req.ram_pages);
-            st.pending_disk_blocks.extend(req.disk_blocks);
-            if !req.is_final {
-                return Ok(crate::daemon_m20::ShadowEpochAckResp {
-                    epoch: req.epoch,
-                    committed: false,
-                });
-            }
-            (
-                st.mig_id.clone(),
-                std::mem::take(&mut st.pending_ram_pages),
-                std::mem::take(&mut st.pending_disk_blocks),
-            )
+            let Some(whole) = st.add_to_epoch(req.epoch, part, req.is_final) else {
+                return Ok(crate::daemon_m20::ShadowEpochAckResp { epoch: req.epoch, committed: false, swap_extents: 0 });
+            };
+            (st.mig_id.clone(), whole)
         };
-        let (snap_dir, mem_bytes, disk_path_opt, disk_size, ws_dir, unmodified) = {
+        let EpochPart { ram_pages, disk_blocks, swap_extents } = whole;
+        let swap_extent_count = swap_extents.len() as u64;
+        let (dst_vm_id_hex, snap_dir, mem_bytes, disk_path_opt, disk_size, ws_dir, unmodified) = {
             let guard = self.core_vmm_mig_staging.lock().await;
             let st = guard
                 .get(&mig_id)
                 .ok_or_else(|| FabricError::NotFound("core.vmm shadow staging missing".into()))?;
             (
+                st.dst_vm_id_hex.clone(),
                 st.snap_dir.clone(),
                 st.memory_bytes,
                 st.disk_path.clone(),
@@ -1845,6 +1837,7 @@ impl FabricDaemon {
         })
         .await
         .map_err(|e| FabricError::Transport(format!("join shadow apply: {e}")))??;
+        self.apply_swap(&dst_vm_id_hex, swap_extents).await?;
         if let Some(state_cbor) = req.state_cbor {
             write_atomic_local(&snap_dir.join("core-vmm-state.cbor"), &state_cbor)?;
         }
@@ -1854,13 +1847,9 @@ impl FabricDaemon {
             }
         }
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
-            st.committed_epoch = req.epoch;
-            st.last_ack_boot_ms = BootTime::now().as_millis();
+            st.commit_epoch(req.epoch);
         }
-        Ok(crate::daemon_m20::ShadowEpochAckResp {
-            epoch: req.epoch,
-            committed: true,
-        })
+        Ok(crate::daemon_m20::ShadowEpochAckResp { epoch: req.epoch, committed: true, swap_extents: swap_extent_count })
     }
 
     /// Enable opt-in cross-OS `ha_mode = shadow_live` on a running `core.vmm` ARM64 VM (`M21-5`).
@@ -1906,7 +1895,6 @@ impl FabricDaemon {
         self.usage.refuse_throttled(parse_vm_id(&src_vm_id_hex)?)?;
         let (devices, node_bound_lease) = self.node_bound_lease(&src_vm_id_hex).await?;
         self.disarm_active_shadow_session(&canonical_name, "shadow-restart").await?;
-        self.ensure_no_swap(&src_vm_id_hex).await?;
         let lan_domains = (2 + links.witnesses.len()) as u32;
         let policy = ShadowLivePolicy {
             confidential: ISOLATION_CLASS == IsolationClass::ConfidentialVm,
@@ -2001,7 +1989,10 @@ impl FabricDaemon {
 
             self.hold_shadow_lease(&lease, &voting_peers, &src_vm_id_hex).await?;
 
-            let mut changes = Unacknowledged::default();
+            let mut swap = SwapHandover::new(&shadow_peer, &src_vm_id_hex);
+            swap.staged(&mig_id, &begin_resp.dst_vm_id_hex);
+            self.precopy_swap(&mut swap).await?;
+            let mut changes = Unacknowledged::after(swap);
             let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
             let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
             self
@@ -2164,7 +2155,6 @@ impl FabricDaemon {
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
         }
-        let no_swap = self.ensure_no_swap(vm_id_hex).await?;
         let t0 = Instant::now();
         let snap_dir = self
             .config
@@ -2181,14 +2171,12 @@ impl FabricDaemon {
         };
         let taken = async {
             match call_worker(api_sock, &request)? {
-                CoreVmmWorkerResp::SnapshotDone { .. } => Ok(()),
+                CoreVmmWorkerResp::SnapshotDone { .. } => self.collect_swap(vm_id_hex, changes).await,
                 CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
                 other => Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
             }
         };
         lease.with_vm_stopped(epoch, taken).await?;
-
-        self.ensure_no_swap_since(vm_id_hex, no_swap)?;
 
         let ram_pages = if full_ram {
             let rp = snap_dir.join("memory.raw");
@@ -2239,7 +2227,9 @@ impl FabricDaemon {
             }
         }
 
-        let state_cbor = fs::read(snap_dir.join("core-vmm-state.cbor")).ok();
+        // The memory of this epoch does not fit the state of an earlier one.
+        let state_cbor = fs::read(snap_dir.join("core-vmm-state.cbor"))
+            .map_err(|e| FabricError::Transport(format!("read the state of a shadow epoch: {e}")))?;
         let _ = fs::remove_file(snap_dir.join("memory.raw"));
         let _ = fs::remove_file(snap_dir.join("dirty-pages.bin"));
         let _ = fs::remove_file(snap_dir.join("virtio-mem.bin"));
@@ -2259,16 +2249,17 @@ impl FabricDaemon {
         let collecting = t0.elapsed();
 
         // The last frame goes with the state of the VM and commits the epoch.
-        let mut last = Default::default();
-        let mut frames = changes.frames(CORE_VMM_PAGES_PER_BATCH, DISK_BLOCKS_PER_BATCH).peekable();
-        while let Some((ram_pages, disk_blocks)) = frames.next() {
+        let mut last = EpochPart::default();
+        let mut frames = changes.frames(CORE_VMM_PAGES_PER_BATCH).peekable();
+        while let Some(part) = frames.next() {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(FabricError::InvalidState("shadow session cancelled".into()));
             }
             if frames.peek().is_none() {
-                last = (ram_pages, disk_blocks);
+                last = part;
                 break;
             }
+            let EpochPart { ram_pages, disk_blocks, swap_extents } = part;
             let frame = CoreVmmShadowEpochPushReq {
                 vm_name: vm_name.to_string(),
                 mig_id: mig_id.to_string(),
@@ -2285,6 +2276,7 @@ impl FabricDaemon {
                 primary_node: self.identity.node_name.clone(),
                 fencing_token,
                 witness_nodes: witness_nodes.to_vec(),
+                swap_extents,
             };
             self.call_peer_entry(
                 shadow_peer,
@@ -2295,7 +2287,7 @@ impl FabricDaemon {
             .await?;
         }
         drop(frames);
-        let (ram_pages, disk_blocks) = last;
+        let EpochPart { ram_pages, disk_blocks, swap_extents } = last;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
@@ -2306,7 +2298,7 @@ impl FabricDaemon {
             epoch,
             ram_pages,
             disk_blocks,
-            state_cbor,
+            state_cbor: Some(state_cbor),
             workspace_manifest: manifest,
             is_final: true,
             writable_layer2,
@@ -2316,6 +2308,7 @@ impl FabricDaemon {
             primary_node: self.identity.node_name.clone(),
             fencing_token,
             witness_nodes: witness_nodes.to_vec(),
+            swap_extents,
         };
         let ack_env = self
             .call_peer_entry(
@@ -2328,7 +2321,7 @@ impl FabricDaemon {
         let ack: crate::daemon_m20::ShadowEpochAckResp = minicbor::decode(&ack_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode ShadowEpochAckResp: {e}")))?;
         let sending = t0.elapsed().saturating_sub(collecting);
-        if !ack.committed {
+        if !ack.committed || ack.swap_extents != changes.swap_extent_count() {
             return Err(FabricError::InvalidState(format!("the shadow did not commit epoch {epoch}")));
         }
         changes.acknowledge();

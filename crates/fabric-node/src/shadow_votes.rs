@@ -490,9 +490,7 @@ impl FabricDaemon {
             self.cleanup_core_vmm_staging_entry(staged).await;
         }
         if let Some(staged) = self.live_mig_staging.lock().await.remove(&session.mig_id) {
-            if let Err(error) = self.slots.release(staged.dst_vm_id).await {
-                eprintln!("fabricd: release the slot of the shadow of '{vm_name}': {error}");
-            }
+            self.cleanup_live_mig_staging_entry(staged).await;
         }
     }
 
@@ -645,6 +643,8 @@ impl FabricDaemon {
         vm_name: &str,
         silent_since_ms: Option<u64>,
     ) -> FabricResult<ShadowLiveStatus> {
+        // Before the vote, which takes the VM from its primary for good.
+        self.check_shadow_is_whole(vm_name).await?;
         let (witnesses, mig_id, req) = {
             let sessions = self.shadow_sessions.lock().await;
             let st = sessions
@@ -923,21 +923,23 @@ pub(crate) mod tests {
 #[cfg(all(test, unix))]
 mod daemon_tests {
     use fabric_schema::lease::Digest32;
-    use fabric_traits::NodeBoundHandler;
+    use fabric_traits::{CasLeaseStore, NodeBoundHandler};
 
     use super::tests::{end, promotion, renewal};
     use super::*;
     use crate::daemon::sign_peer_frame;
     use crate::daemon::tests::{enrolled_pair, enrolled_pair_on};
     use crate::daemon_m20::{
-        LiveMigBeginReq, LiveMigCutoverReq, LiveMigRamPagesReq, ShadowEpochPushReq, ShadowPromoteReq, ShadowSessionState,
+        LiveMigBeginReq, LiveMigCutoverReq, LiveMigRamPagesReq, ShadowEpochAckResp, ShadowEpochPushReq, ShadowPromoteReq,
+        ShadowSessionState,
     };
     use crate::daemon_m21::{
         CoreVmmMigBeginReq, CoreVmmMigCutoverReq, CoreVmmMigRamPagesReq, CoreVmmShadowEpochPushReq,
     };
     use crate::daemon_m21::tests::host_profile;
-    use crate::daemon_swap::SwapHandoverReq;
+    use crate::daemon_swap::{HandoverExtent, SwapHandoverReq};
     use crate::node_bound::tests::{app, short_dir, staged_app, staged_core_vmm_app};
+    use crate::swap_tier::{SWAP_EXTENT_BYTES, swap_device_of_vm};
     use crate::workspace::LocalHostCapabilities;
 
     /// A host that is neither of the two that the tests run.
@@ -1062,6 +1064,65 @@ mod daemon_tests {
         }
     }
 
+    /// All of an epoch of session `m`, in one frame.
+    fn kvm_epoch(epoch: u64, swap_extents: Vec<HandoverExtent>) -> ShadowEpochPushReq {
+        ShadowEpochPushReq {
+            vm_name: "app".into(),
+            mig_id: "m".into(),
+            epoch,
+            ram_pages: Vec::new(),
+            disk_blocks: Vec::new(),
+            config_json: None,
+            state_json: None,
+            workspace_manifest: None,
+            is_final: true,
+            writable_layer2: false,
+            lan_storage_domains: 3,
+            t_max_shadow_ms: 800,
+            rtt_us: 100,
+            primary_node: "a".into(),
+            fencing_token: 2,
+            witness_nodes: Vec::new(),
+            swap_extents,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shadow_that_has_an_epoch_only_in_part_is_not_promoted() {
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let primary = a.identity().host_id;
+        session(b, "shadow", primary, &[]).await;
+        let staged = staged_app(b, primary, true).await;
+        let device = swap_device_of_vm(&staged.dst_vm_id_hex);
+        b.live_mig_staging.lock().await.insert("m".into(), staged);
+        b.swap_tier.set_short_of_memory(false);
+        let bytes = vec![7; usize::try_from(SWAP_EXTENT_BYTES).unwrap()];
+        let swap = |extent| HandoverExtent { extent, data: Some(bytes.clone()) };
+
+        let mut first = kvm_epoch(2, vec![swap(0)]);
+        first.is_final = false;
+        let answer = send(a, b, PeerFrameOp::ShadowEpochPush, &first).await.unwrap();
+        assert!(!minicbor::decode::<ShadowEpochAckResp>(&answer).unwrap().committed);
+        assert_eq!(b.swap_tier.resident_bytes(), 0, "the shadow does not have the whole epoch");
+        // An extent that no device has room for.
+        send(a, b, PeerFrameOp::ShadowEpochPush, &kvm_epoch(2, vec![swap(u64::MAX)])).await.unwrap_err();
+        let torn = b.promote_shadow_by_vote("app", None).await.unwrap_err();
+        assert!(matches!(&torn, FabricError::Denied(why) if why.contains("only a part")), "{torn}");
+        assert_eq!(b.shadow_sessions.lock().await["app"].committed_epoch, 1);
+
+        let answer = send(a, b, PeerFrameOp::ShadowEpochPush, &kvm_epoch(3, vec![swap(0), swap(1)])).await.unwrap();
+        let ack: ShadowEpochAckResp = minicbor::decode(&answer).unwrap();
+        assert!(ack.committed);
+        assert_eq!((ack.epoch, ack.swap_extents), (3, 2));
+        let read = b.swap_store().read_swap_extent(device, 0, 2 * SWAP_EXTENT_BYTES).await.unwrap();
+        assert!(read == bytes.repeat(2));
+        b.check_shadow_is_whole("app").await.unwrap();
+
+        b.drop_shadow("app", |_| true).await;
+        assert_eq!(b.swap_tier.resident_bytes(), 0);
+    }
+
     #[tokio::test]
     async fn a_host_does_not_take_the_place_of_the_primary_of_a_shadow() {
         let tmp = short_dir();
@@ -1080,24 +1141,7 @@ mod daemon_tests {
             let why = refused.unwrap_err().to_string();
             assert!(why.contains("already owned by active primary"), "{why}");
         }
-        let kvm = ShadowEpochPushReq {
-            vm_name: "app".into(),
-            mig_id: "m".into(),
-            epoch: 2,
-            ram_pages: Vec::new(),
-            disk_blocks: Vec::new(),
-            config_json: None,
-            state_json: None,
-            workspace_manifest: None,
-            is_final: true,
-            writable_layer2: false,
-            lan_storage_domains: 3,
-            t_max_shadow_ms: 800,
-            rtt_us: 100,
-            primary_node: "a".into(),
-            fencing_token: 2,
-            witness_nodes: Vec::new(),
-        };
+        let kvm = kvm_epoch(2, Vec::new());
         let core_vmm = CoreVmmShadowEpochPushReq {
             vm_name: "app".into(),
             mig_id: "m".into(),
@@ -1114,6 +1158,7 @@ mod daemon_tests {
             primary_node: "a".into(),
             fencing_token: 2,
             witness_nodes: Vec::new(),
+            swap_extents: Vec::new(),
         };
         for refused in [
             send(a, b, PeerFrameOp::ShadowEpochPush, &kvm).await,

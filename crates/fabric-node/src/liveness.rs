@@ -543,6 +543,7 @@ mod tests {
                 primary_node: "a".into(),
                 fencing_token: 2,
                 witness_nodes: Vec::new(),
+                swap_extents: Vec::new(),
             };
             let frame = sign_peer_frame(daemon.identity(), 1, PeerFrameOp::ShadowEpochPush, encode(&epoch).unwrap());
             frames += usize::from(!encode(&frame).unwrap().is_empty());
