@@ -27,7 +27,8 @@ use fabric_schema::arm64_state::{
     CORE_VMM_VIRTIO_MEM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BLOCK_BYTES,
     CORE_VMM_VIRTIO_MEM_SECTION_BYTES, CORE_VMM_VIRTIO_MMIO_BASE, CORE_VMM_VIRTIO_MMIO_SIZE,
     CORE_VMM_VMGENID_BASE, CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot,
-    GicV3RedistSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
+    GicV3RedistSnapshot, GicV3Snapshot, GuestTimerSource, MotherboardDeviceSnapshot,
+    validate_core_vmm_migration_pair,
 };
 use fabric_schema::guest_rpc::BINDS_TAG;
 
@@ -537,6 +538,12 @@ fn build_virtio_devices(
     Ok(slots)
 }
 
+/// Whether the host with `host` may restore `snap`: the pair of its source and this host has to be one that `core.vmm` allows, with a guest that reads the counter frequency of its host.
+pub(crate) fn admit_snapshot(snap: &CoreVmmSnapshot, host: &CoreVmmHostProfile) -> Result<(), String> {
+    validate_core_vmm_migration_pair(&snap.source_profile, host, GuestTimerSource::ArchitecturalCounter)
+        .map_err(|e| format!("snapshot cannot be restored on this host: {e}"))
+}
+
 impl CoreVmmInstance {
     /// Query the current host's `core.vmm` capability profile.
     pub fn probe_host_profile() -> Result<CoreVmmHostProfile, String> {
@@ -591,6 +598,10 @@ impl CoreVmmInstance {
         start_running: bool,
     ) -> Result<Self, String> {
         let profile = Self::probe_host_profile()?;
+        // A snapshot that reaches this host by any road, not only through the daemon that checked the pair, is refused when the hosts do not match: the guest reads the counter frequency of its host.
+        if let Some((snap, _)) = &restore {
+            admit_snapshot(snap, &profile)?;
+        }
         let vcpus_count = restore
             .as_ref()
             .map(|(s, _)| s.vcpus_count)

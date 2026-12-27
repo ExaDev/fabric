@@ -230,8 +230,27 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
-        println!("usage: fabric-vmm-worker --api-socket <path>");
+        println!("usage: fabric-vmm-worker --api-socket <path> | --host-profile");
         return ExitCode::SUCCESS;
+    }
+    // Writes the `core.vmm` profile of this host as CBOR to standard output, for the daemon that decides which hosts a microVM may move between. The worker is the process that touches the hypervisor, so it is the one that reads the profile.
+    #[cfg(unix)]
+    if matches!(args.get(1).map(String::as_str), Some("--host-profile")) {
+        return match CoreVmmInstance::probe_host_profile()
+            .and_then(|profile| minicbor::to_vec(&profile).map_err(|e| format!("encode host profile: {e}")))
+        {
+            Ok(bytes) => match std::io::stdout().write_all(&bytes) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("write host profile: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(e) => {
+                eprintln!("host profile: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     #[cfg(unix)]
     {

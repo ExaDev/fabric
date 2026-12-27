@@ -6,7 +6,7 @@ use std::sync::Arc;
 use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, CORE_VMM_RAM_BASE_GPA, CORE_VMM_SNAPSHOT_MAGIC,
     CoreVmmHostProfile, CoreVmmSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
-    validate_core_vmm_migration_pair,
+    GuestTimerSource, validate_core_vmm_migration_pair,
 };
 use fabric_schema::identity::{FabricId, HostId, derive_entity_id};
 use fabric_schema::runtime::{
@@ -143,21 +143,21 @@ fn arm64_feature_baseline_and_cross_os_gates() {
     lin.cntfrq_hz = 1_000_000_000;
 
     // Cross-OS Linux guest passes with DAX off.
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, false).is_ok());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ParavirtualTimer).is_ok());
     // Non-Linux Level 0 guest rejects mismatched CNTFRQ_EL0.
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, true).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ArchitecturalCounter).is_err());
     // Cross-page-size with DAX enabled fails closed.
     let mut lin_dax = lin.clone();
     lin_dax.host_dax_enabled = true;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, GuestTimerSource::ParavirtualTimer).is_err());
     // 64 KiB Linux host fails closed.
     let mut lin_64k = lin.clone();
     lin_64k.host_page_size = 65_536;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, GuestTimerSource::ParavirtualTimer).is_err());
     // Cache geometry mismatch fails closed.
     let mut lin_diff_cache = lin;
     lin_diff_cache.cache_geometry.dcache_line_bytes = 128;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_diff_cache, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_diff_cache, GuestTimerSource::ParavirtualTimer).is_err());
 }
 
 #[test]
@@ -240,6 +240,14 @@ fn gic_spi_shadow_and_snapshot_cbor_roundtrip() {
     let enc = minicbor::to_vec(&snap).unwrap();
     let dec: CoreVmmSnapshot = minicbor::decode(&enc).unwrap();
     assert_eq!(dec, snap);
+
+    // A host of the same profile restores it, and one whose counter ticks at another rate does not.
+    assert!(crate::core_vmm::vm::admit_snapshot(&snap, &snap.source_profile).is_ok());
+    let mut other = snap.source_profile.clone();
+    other.os = "linux".into();
+    other.host_page_size = 4096;
+    other.cntfrq_hz = 1_000_000_000;
+    assert!(crate::core_vmm::vm::admit_snapshot(&snap, &other).is_err());
 }
 
 #[tokio::test]
