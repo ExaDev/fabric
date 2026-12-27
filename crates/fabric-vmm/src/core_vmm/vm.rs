@@ -250,7 +250,6 @@ pub struct CoreVmmInstance {
     fdt_bytes: Vec<u8>,
     fdt_gpa: u64,
     level0_unmodified: bool,
-    pager: Arc<dyn RemoteRamPager>,
     threads: Vec<JoinHandle<()>>,
     io_thread: Option<JoinHandle<()>>,
     shares: HostShares,
@@ -751,8 +750,7 @@ impl CoreVmmInstance {
                 kvm_pthreads: Mutex::new(Vec::new()),
             });
 
-            let pager_arc: Arc<dyn RemoteRamPager> =
-                pager.unwrap_or_else(|| Arc::new(InMemoryRamPager::default()));
+            memory.attach_pager(pager.unwrap_or_else(|| Arc::new(InMemoryRamPager::default())))?;
 
             // Pre-initialize all KVM vCPUs before finalizing GICv3 on Linux ARM64.
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -867,13 +865,21 @@ impl CoreVmmInstance {
                 }));
             }
 
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let BackendRam::Kvm(ref kvm_vm) = *memory.backend() {
+                if kvm_vm.uffd_serves_evictions() {
+                    let mem_t = Arc::clone(&memory);
+                    let ctrl_t = Arc::clone(&ctrl);
+                    threads.push(thread::spawn(move || serve_uffd_faults(&mem_t, &ctrl_t)));
+                }
+            }
+
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             for idx in 0..vcpus_count as usize {
                 let i = idx as u32;
                 let mem_t = Arc::clone(&memory);
                 let mb_t = Arc::clone(&mb);
                 let ctrl_t = Arc::clone(&ctrl);
-                let pager_t = Arc::clone(&pager_arc);
                 let ready_t = Arc::clone(&ready_count);
                 let restore_vcpu = restore
                     .as_ref()
@@ -974,7 +980,12 @@ impl CoreVmmInstance {
                         }
                         match vcpu.run_once(hvf_vm) {
                             Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::RemotePageFault { ipa }) => {
-                                let _ = mem_t.fault_in_4kb_page(ipa, pager_t.as_ref());
+                                // The guest cannot run on without the page, so a pager error ends the VM.
+                                if let Err(e) = mem_t.fault_in_page(ipa) {
+                                    eprintln!("core.vmm hvf vcpu{i} remote page fault at 0x{ipa:x} failed: {e}");
+                                    stop_vm(&ctrl_t, &mem_t);
+                                    break;
+                                }
                             }
                             Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::DirtyWriteFault { ipa }) => {
                                 let _ = hvf_vm.mark_dirty_and_unprotect(ipa);
@@ -1106,7 +1117,6 @@ impl CoreVmmInstance {
                 fdt_bytes,
                 fdt_gpa,
                 level0_unmodified: !spec.enable_vsock,
-                pager: pager_arc,
                 threads,
                 io_thread: Some(io_thread),
                 shares,
@@ -1176,28 +1186,7 @@ impl CoreVmmInstance {
     }
 
     fn kick_all_vcpus(&self) {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if let BackendRam::Hvf(ref vm) = *self.memory.backend() {
-            let hs = self
-                .ctrl
-                .hvf_handles
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let _ = vm.exit_vcpus(&hs);
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let tids = self
-                .ctrl
-                .kvm_pthreads
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            for tid in tids {
-                fabric_linux_ffi::kvm_vmm::kick_vcpu_pthread(tid);
-            }
-        }
+        kick_vcpus(&self.ctrl, &self.memory);
     }
 
     pub fn pause(&self) {
@@ -1273,8 +1262,8 @@ impl CoreVmmInstance {
         let mut patched = orig.clone();
         patched[..marker.len()].copy_from_slice(marker);
         self.memory.write_guest(gpa, &patched)?;
-        self.memory.evict_4kb_page(gpa, self.pager.as_ref())?;
-        self.memory.fault_in_4kb_page(gpa, self.pager.as_ref())?;
+        self.memory.evict_page(gpa)?;
+        self.memory.fault_in_page(gpa)?;
         let mut after = vec![0u8; 4096];
         self.memory.read_guest(gpa, &mut after)?;
         let ok = &after[..marker.len()] == marker;
@@ -1358,7 +1347,7 @@ impl CoreVmmInstance {
             return Err(e);
         }
         let res = (|| -> Result<(u64, u64, CoreVmmSnapshot), String> {
-            let _ = self.memory.prefault_all_evicted(self.pager.as_ref())?;
+            let _ = self.memory.prefault_all_evicted()?;
 
             let (vcpus, _redist_opt, _icc_opt) = {
                 let mut g = self.ctrl.pause_lock.lock().unwrap();
@@ -1462,6 +1451,68 @@ impl CoreVmmInstance {
         if let Some(t) = self.io_thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Make every vCPU leave its run call so that it sees `ctrl.stop` or `ctrl.pause`.
+fn kick_vcpus(ctrl: &SharedControl, memory: &CoreVmmMemory) {
+    let _ = (ctrl, memory);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let BackendRam::Hvf(ref vm) = *memory.backend() {
+        let hs = ctrl.hvf_handles.lock().map(|g| g.clone()).unwrap_or_default();
+        let _ = vm.exit_vcpus(&hs);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let tids = ctrl.kvm_pthreads.lock().map(|g| g.clone()).unwrap_or_default();
+        for tid in tids {
+            fabric_linux_ffi::kvm_vmm::kick_vcpu_pthread(tid);
+        }
+    }
+}
+
+/// End the VM because a guest page cannot be brought back: the guest cannot run on without it.
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+fn stop_vm(ctrl: &SharedControl, memory: &CoreVmmMemory) {
+    ctrl.stop.store(true, Ordering::SeqCst);
+    kick_vcpus(ctrl, memory);
+}
+
+/// How long the fault server waits for a fault before it looks at `ctrl.stop` again.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const UFFD_WAIT_MS: i32 = 20;
+
+/// Bring evicted pages back for the vCPUs that fault on them, until the VM stops.
+///
+/// Independent of the pause lock, so a vCPU that faults while the VM is pausing is served and can park. A pager error ends the VM. On exit every page that is still out is faulted in, so no vCPU stays blocked on a registered page.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn serve_uffd_faults(mem: &CoreVmmMemory, ctrl: &SharedControl) {
+    let BackendRam::Kvm(ref vm) = *mem.backend() else {
+        return;
+    };
+    while !ctrl.stop.load(Ordering::SeqCst) {
+        match vm.wait_uffd_fault_gpa(UFFD_WAIT_MS) {
+            Ok(Some(gpa)) => {
+                if let Err(e) = mem.fault_in_page(gpa) {
+                    eprintln!("core.vmm kvm remote page fault at 0x{gpa:x} failed: {e}");
+                    stop_vm(ctrl, mem);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("core.vmm kvm userfaultfd failed: {e}");
+                stop_vm(ctrl, mem);
+            }
+        }
+    }
+    if let Err(e) = mem.prefault_all_evicted() {
+        eprintln!("core.vmm kvm could not bring every evicted page back at stop: {e}");
     }
 }
 

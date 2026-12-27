@@ -163,34 +163,30 @@ fn arm64_feature_baseline_and_cross_os_gates() {
 #[test]
 fn memory_pin_shadow_live_exclusion_and_remote_paging() {
     let mem = CoreVmmMemory::new_mock(64 * 1024);
-    let pager = InMemoryRamPager::default();
+    mem.attach_pager(Arc::new(InMemoryRamPager::default())).unwrap();
     let gpa = CORE_VMM_RAM_BASE_GPA + 8192;
     let payload = [0x5au8; 4096];
     mem.write_guest(gpa, &payload).unwrap();
 
     // Eviction denied when DMA-pinned.
     let guard = mem.pin_range(gpa, 128).unwrap();
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     drop(guard);
 
     // Eviction denied when shadow_live is active.
     mem.set_shadow_live_active(true);
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     mem.set_shadow_live_active(false);
 
     // Eviction denied on non-wired / WAN links.
     mem.set_wired_link_ok(false);
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     mem.set_wired_link_ok(true);
 
-    // Evict -> zeroed in mock backing -> fault-in restores exact bytes.
-    mem.evict_4kb_page(gpa, &pager).unwrap();
+    // Evict -> the backing is gone -> prefault restores the exact bytes.
+    mem.evict_page(gpa).unwrap();
     assert!(mem.is_page_evicted(gpa));
-    let mut zero_check = [0u8; 4096];
-    mem.read_guest(gpa, &mut zero_check).unwrap();
-    assert!(zero_check.iter().all(|&b| b == 0));
-
-    assert_eq!(mem.prefault_all_evicted(&pager).unwrap(), 1);
+    assert_eq!(mem.prefault_all_evicted().unwrap(), 1);
     assert!(!mem.is_page_evicted(gpa));
     let mut restored = [0u8; 4096];
     mem.read_guest(gpa, &mut restored).unwrap();

@@ -2,8 +2,8 @@
 //! `shadow_live` eviction exclusion, and wired-only Level 0 remote RAM paging (`M21-3`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use fabric_schema::arm64_state::{
     CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BLOCK_BYTES,
@@ -85,12 +85,23 @@ pub struct CoreVmmMemory {
     host_page_size: u64,
     /// Host frames (by guest physical start address) whose backing the host has taken away for `virtio-balloon`.
     reclaimed_frames: Mutex<BTreeSet<u64>>,
-    pinned_pages: Mutex<BTreeMap<u64, u32>>,
-    evicted_pages: Mutex<BTreeSet<u64>>,
-    shadow_live_active: AtomicBool,
-    wired_link_ok: AtomicBool,
+    /// Pins, evicted granules and the eviction exclusions share one lock, so an eviction decides on the state that its fault-in, a pin or an exclusion change sees.
+    paging: Mutex<PagingState>,
+    pager: OnceLock<Arc<dyn RemoteRamPager>>,
     evicted_count: AtomicU64,
     fault_in_count: AtomicU64,
+}
+
+/// Everything that decides whether a granule may leave guest RAM.
+struct PagingState {
+    /// `4 KiB` guest pages that a DMA user holds, with the number of holders.
+    pins: BTreeMap<u64, u32>,
+    /// Start addresses of the evicted granules.
+    evicted: BTreeSet<u64>,
+    shadow_live: bool,
+    /// Devices attached whose IOMMU pins guest RAM (`vfio-pci` of a `node-bound` lease).
+    iommu_attachments: u32,
+    wired_link_ok: bool,
 }
 
 /// RAII DMA pin guard preventing remote eviction while virtio reads/writes `[start, start+len)`.
@@ -102,19 +113,30 @@ pub struct DmaPinGuard<'a> {
 
 impl Drop for DmaPinGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut pins) = self.mem.pinned_pages.lock() {
-            let mut p = self.first_page;
-            while p <= self.last_page {
-                if let Some(c) = pins.get_mut(&p) {
-                    if *c <= 1 {
-                        pins.remove(&p);
-                    } else {
-                        *c -= 1;
-                    }
+        let mut state = self.mem.state();
+        let mut p = self.first_page;
+        while p <= self.last_page {
+            if let Some(c) = state.pins.get_mut(&p) {
+                if *c <= 1 {
+                    state.pins.remove(&p);
+                } else {
+                    *c -= 1;
                 }
-                p = p.saturating_add(4096);
             }
+            p = p.saturating_add(4096);
         }
+    }
+}
+
+/// RAII record that a device whose IOMMU pins guest RAM is attached: no granule is evicted while it lives.
+pub struct IommuPinGuard {
+    mem: Arc<CoreVmmMemory>,
+}
+
+impl Drop for IommuPinGuard {
+    fn drop(&mut self) {
+        let mut state = self.mem.state();
+        state.iommu_attachments -= 1;
     }
 }
 
@@ -156,10 +178,14 @@ impl CoreVmmMemory {
             hotplug_plugged: Mutex::new(vec![false; hp_blocks]),
             host_page_size,
             reclaimed_frames: Mutex::new(BTreeSet::new()),
-            pinned_pages: Mutex::new(BTreeMap::new()),
-            evicted_pages: Mutex::new(BTreeSet::new()),
-            shadow_live_active: AtomicBool::new(false),
-            wired_link_ok: AtomicBool::new(true),
+            paging: Mutex::new(PagingState {
+                pins: BTreeMap::new(),
+                evicted: BTreeSet::new(),
+                shadow_live: false,
+                iommu_attachments: 0,
+                wired_link_ok: true,
+            }),
+            pager: OnceLock::new(),
             evicted_count: AtomicU64::new(0),
             fault_in_count: AtomicU64::new(0),
         })
@@ -412,12 +438,30 @@ impl CoreVmmMemory {
         self.ram_len
     }
 
-    pub fn set_shadow_live_active(&self, active: bool) {
-        self.shadow_live_active.store(active, Ordering::SeqCst);
+    /// The paging state. Its fields stay consistent at every await-free step, so a lock that a panicking thread poisoned is still usable.
+    fn state(&self) -> MutexGuard<'_, PagingState> {
+        self.paging.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Give the memory the pager that holds its evicted pages. Errors when one is attached already.
+    pub fn attach_pager(&self, pager: Arc<dyn RemoteRamPager>) -> Result<(), String> {
+        self.pager
+            .set(pager)
+            .map_err(|_| "a remote RAM pager is attached already".to_string())
+    }
+
+    fn pager(&self) -> Result<&Arc<dyn RemoteRamPager>, String> {
+        self.pager.get().ok_or_else(|| "no remote RAM pager is attached".to_string())
+    }
+
+    /// Set whether `shadow_live` is active. Waits for an eviction in progress, and no eviction starts while it is.
+    pub fn set_shadow_live_active(&self, active: bool) {
+        self.state().shadow_live = active;
+    }
+
+    /// Set whether the link to the pager is a wired link; no granule is evicted over any other.
     pub fn set_wired_link_ok(&self, ok: bool) {
-        self.wired_link_ok.store(ok, Ordering::SeqCst);
+        self.state().wired_link_ok = ok;
     }
 
     pub fn evicted_count(&self) -> u64 {
@@ -428,11 +472,42 @@ impl CoreVmmMemory {
         self.fault_in_count.load(Ordering::Relaxed)
     }
 
+    /// Number of granules that are out of guest RAM now.
     pub fn evicted_page_count(&self) -> usize {
-        self.evicted_pages.lock().map(|s| s.len()).unwrap_or(0)
+        self.state().evicted.len()
+    }
+
+    /// Bytes of the unit in which guest RAM leaves and returns: the host page on a Linux host, and the IPA granule of the hypervisor on macOS (a `16 KiB` granule must go and come back whole, since the hypervisor cannot map or unmap a part of it). Never below `4 KiB`.
+    pub fn paging_granule(&self) -> u64 {
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.ipa_granule_bytes(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.host_page_size(),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => self.host_page_size,
+        }
+    }
+
+    /// Record that a device whose IOMMU pins guest RAM is about to attach (`vfio-pci` of a `node-bound` lease).
+    ///
+    /// The exclusion is set first and every evicted granule is faulted in before this returns, all under the paging lock, so the device never sees a page that is out and no granule goes out while the guard lives. On a pager error nothing stays attached.
+    pub fn attach_iommu_pinned_device(self: &Arc<Self>) -> Result<IommuPinGuard, String> {
+        let mut state = self.state();
+        state.iommu_attachments += 1;
+        let evicted: Vec<u64> = state.evicted.iter().copied().collect();
+        for base in evicted {
+            if let Err(e) = self.fault_in_locked(&mut state, base) {
+                state.iommu_attachments -= 1;
+                return Err(e);
+            }
+        }
+        drop(state);
+        Ok(IommuPinGuard { mem: Arc::clone(self) })
     }
 
     /// Pin `[gpa, gpa + len)` in guest RAM so remote RAM eviction skips DMA-active pages.
+    ///
+    /// A granule of the range that is evicted is faulted in first, before the pin is taken, so a DMA user never reads or writes a page that is out. Errors when that fault-in fails.
     pub fn pin_range(&self, gpa: u64, len: usize) -> Result<DmaPinGuard<'_>, String> {
         if len == 0 {
             return Ok(DmaPinGuard {
@@ -449,13 +524,18 @@ impl CoreVmmMemory {
         }
         let first = gpa & !0xfff;
         let last = end & !0xfff;
-        let mut pins = self
-            .pinned_pages
-            .lock()
-            .map_err(|_| "pin lock poisoned".to_string())?;
+        let granule = self.paging_granule();
+        let mut state = self.state();
+        let mut base = gpa & !(granule - 1);
+        while base <= end {
+            if state.evicted.contains(&base) {
+                self.fault_in_locked(&mut state, base)?;
+            }
+            base += granule;
+        }
         let mut p = first;
         while p <= last {
-            *pins.entry(p).or_insert(0) += 1;
+            *state.pins.entry(p).or_insert(0) += 1;
             p = p.saturating_add(4096);
         }
         Ok(DmaPinGuard {
@@ -465,8 +545,14 @@ impl CoreVmmMemory {
         })
     }
 
+    /// Read guest RAM through its pin, so no granule of the range is evicted meanwhile.
     pub fn read_guest(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
         let _pin = self.pin_range(gpa, out.len())?;
+        self.read_raw(gpa, out)
+    }
+
+    /// Read guest RAM without a pin. The caller holds the paging lock or a pin, or does not mind that the range may go out.
+    fn read_raw(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
         match &self.backend {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             BackendRam::Hvf(vm) => vm.read_guest(gpa, out),
@@ -495,6 +581,11 @@ impl CoreVmmMemory {
 
     pub fn write_guest(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
         let _pin = self.pin_range(gpa, data.len())?;
+        self.write_raw(gpa, data)
+    }
+
+    /// Write guest RAM without a pin; see [`Self::read_raw`].
+    fn write_raw(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
         match &self.backend {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             BackendRam::Hvf(vm) => vm.write_guest(gpa, data),
@@ -521,105 +612,123 @@ impl CoreVmmMemory {
         }
     }
 
-    /// Evict one `4 KiB` guest RAM page to `pager` (wired `< 2 ms` links only; denied when
-    /// pinned or while `shadow_live` is active).
-    pub fn evict_4kb_page(&self, gpa: u64, pager: &dyn RemoteRamPager) -> Result<(), String> {
-        if !self.wired_link_ok.load(Ordering::SeqCst) {
+    /// Evict the granule that holds `gpa` to the pager (see [`Self::paging_granule`]).
+    ///
+    /// Errors, leaving the granule in place, when the link is not wired, `shadow_live` is active, a device whose IOMMU pins guest RAM is attached, any page of the granule is DMA-pinned or reclaimed by `virtio-balloon`, the granule is already out, or it is not inside base RAM.
+    pub fn evict_page(&self, gpa: u64) -> Result<(), String> {
+        let pager = self.pager()?;
+        let granule = self.paging_granule();
+        let base = gpa & !(granule - 1);
+        let mut state = self.state();
+        if !state.wired_link_ok {
             return Err("Level 0 remote RAM paging restricted strictly to wired < 2 ms links".into());
         }
-        if self.shadow_live_active.load(Ordering::SeqCst) {
+        if state.shadow_live {
             return Err("remote RAM eviction excluded while shadow_live is active".into());
         }
-        let aligned = gpa & !0xfff;
-        if self
-            .pinned_pages
-            .lock()
-            .map_err(|_| "pin lock".to_string())?
-            .contains_key(&aligned)
-        {
-            return Err(format!("page 0x{aligned:x} is DMA-pinned; refusing eviction"));
+        if state.iommu_attachments > 0 {
+            return Err("remote RAM eviction excluded while a device that the IOMMU pins guest RAM for is attached".into());
         }
-        let mut page = vec![0u8; 4096];
-        self.read_guest(aligned, &mut page)?;
-        pager.store_4kb_page(aligned, &page)?;
-
-        match &self.backend {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            BackendRam::Hvf(vm) => {
-                let _ = vm.evict_4kb_subpage(aligned)?;
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            BackendRam::Kvm(vm) => {
-                vm.evict_4kb_page(aligned)?;
-            }
-            BackendRam::Mock(buf) => {
-                let off = (aligned - self.ram_base) as usize;
-                let mut g = buf.lock().map_err(|_| "mock ram lock".to_string())?;
-                g[off..off + 4096].fill(0);
-            }
-            BackendRam::MockWithHotplug { base, .. } => {
-                let off = (aligned - self.ram_base) as usize;
-                let mut g = base.lock().map_err(|_| "mock ram lock".to_string())?;
-                g[off..off + 4096].fill(0);
-            }
+        if base < self.ram_base || base + granule > self.ram_base + self.ram_len as u64 {
+            return Err(format!("granule 0x{base:x} is not inside base RAM"));
         }
-        self.evicted_pages
-            .lock()
-            .map_err(|_| "evicted lock".to_string())?
-            .insert(aligned);
+        if state.evicted.contains(&base) {
+            return Err(format!("granule 0x{base:x} is evicted already"));
+        }
+        if state.pins.range(base..base + granule).next().is_some() {
+            return Err(format!("granule 0x{base:x} is DMA-pinned; refusing eviction"));
+        }
+        if self.is_frame_reclaimed(base & !(self.host_page_size - 1)) {
+            return Err(format!("granule 0x{base:x} was taken by virtio-balloon; refusing eviction"));
+        }
+        let mut data = vec![0u8; granule as usize];
+        self.read_raw(base, &mut data)?;
+        for (i, piece) in data.as_chunks::<4096>().0.iter().enumerate() {
+            pager.store_4kb_page(base + (i as u64) * 4096, piece)?;
+        }
+        self.backend_evict_granule(base)?;
+        state.evicted.insert(base);
         self.evicted_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Fault in a previously evicted `4 KiB` guest RAM page from `pager`.
-    pub fn fault_in_4kb_page(&self, gpa: u64, pager: &dyn RemoteRamPager) -> Result<(), String> {
-        let aligned = gpa & !0xfff;
-        let data = pager.load_4kb_page(aligned)?;
-        match &self.backend {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            BackendRam::Hvf(vm) => vm.fault_in_4kb_subpage(aligned, &data)?,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            BackendRam::Kvm(vm) => vm.resolve_uffd_page(aligned, &data)?,
-            BackendRam::Mock(buf) => {
-                let off = (aligned - self.ram_base) as usize;
-                let mut g = buf.lock().map_err(|_| "mock ram lock".to_string())?;
-                g[off..off + 4096].copy_from_slice(&data);
-            }
-            BackendRam::MockWithHotplug { base, .. } => {
-                let off = (aligned - self.ram_base) as usize;
-                let mut g = base.lock().map_err(|_| "mock ram lock".to_string())?;
-                g[off..off + 4096].copy_from_slice(&data);
-            }
+    /// Fault in the granule that holds `gpa` if it is evicted; nothing happens when it is in.
+    ///
+    /// Every page of the granule is loaded from the pager before the guest sees any of it, so a pager error leaves the granule out.
+    pub fn fault_in_page(&self, gpa: u64) -> Result<(), String> {
+        let base = gpa & !(self.paging_granule() - 1);
+        let mut state = self.state();
+        self.fault_in_locked(&mut state, base)
+    }
+
+    fn fault_in_locked(&self, state: &mut PagingState, base: u64) -> Result<(), String> {
+        if !state.evicted.contains(&base) {
+            return Ok(());
         }
-        self.evicted_pages
-            .lock()
-            .map_err(|_| "evicted lock".to_string())?
-            .remove(&aligned);
+        let granule = self.paging_granule();
+        let pager = self.pager()?;
+        let mut data = Vec::with_capacity(granule as usize);
+        for i in 0..granule / 4096 {
+            let piece = pager.load_4kb_page(base + i * 4096)?;
+            if piece.len() != 4096 {
+                return Err(format!("pager returned {} bytes for page 0x{:x}", piece.len(), base + i * 4096));
+            }
+            data.extend_from_slice(&piece);
+        }
+        self.backend_fault_in_granule(base, &data)?;
+        state.evicted.remove(&base);
         self.fault_in_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Pre-fault every evicted page before live migration cutover or snapshot (`M21-3`/`M21-4`).
-    pub fn prefault_all_evicted(&self, pager: &dyn RemoteRamPager) -> Result<usize, String> {
-        let pages: Vec<u64> = self
-            .evicted_pages
-            .lock()
-            .map_err(|_| "evicted lock".to_string())?
-            .iter()
-            .copied()
-            .collect();
-        let n = pages.len();
-        for gpa in pages {
-            self.fault_in_4kb_page(gpa, pager)?;
+    /// Take the backing of one granule away so that the next guest access faults.
+    fn backend_evict_granule(&self, base: u64) -> Result<(), String> {
+        let granule = self.paging_granule() as usize;
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.evict_granule(base),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.evict_host_page(base),
+            BackendRam::Mock(buf) | BackendRam::MockWithHotplug { base: buf, .. } => {
+                let off = (base - self.ram_base) as usize;
+                let mut g = buf.lock().map_err(|_| "mock ram lock".to_string())?;
+                g[off..off + granule].fill(0);
+                Ok(())
+            }
+        }
+    }
+
+    /// Put the whole content of one granule back, as one step for the guest.
+    fn backend_fault_in_granule(&self, base: u64, data: &[u8]) -> Result<(), String> {
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.fault_in_granule(base, data),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.resolve_uffd_page(base, data),
+            BackendRam::Mock(buf) | BackendRam::MockWithHotplug { base: buf, .. } => {
+                let off = (base - self.ram_base) as usize;
+                let mut g = buf.lock().map_err(|_| "mock ram lock".to_string())?;
+                g[off..off + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+        }
+    }
+
+    /// Fault in every evicted granule before live migration cutover or snapshot (`M21-3`/`M21-4`); returns how many.
+    pub fn prefault_all_evicted(&self) -> Result<usize, String> {
+        let mut state = self.state();
+        let evicted: Vec<u64> = state.evicted.iter().copied().collect();
+        let n = evicted.len();
+        for base in evicted {
+            self.fault_in_locked(&mut state, base)?;
         }
         Ok(n)
     }
 
+    /// Whether the granule that holds `gpa` is out of guest RAM.
     pub fn is_page_evicted(&self, gpa: u64) -> bool {
-        self.evicted_pages
-            .lock()
-            .map(|s| s.contains(&(gpa & !0xfff)))
-            .unwrap_or(false)
+        let base = gpa & !(self.paging_granule() - 1);
+        self.state().evicted.contains(&base)
     }
 
     pub fn read_u8(&self, gpa: u64) -> Result<u8, String> {
@@ -656,5 +765,197 @@ impl CoreVmmMemory {
 
     pub fn write_u64(&self, gpa: u64, val: u64) -> Result<(), String> {
         self.write_guest(gpa, &val.to_le_bytes())
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    const GRANULE_16K: u64 = 16_384;
+
+    /// A pager that refuses to load one chosen page, to prove that a granule comes back whole or not at all.
+    #[derive(Default)]
+    struct FlakyPager {
+        inner: InMemoryRamPager,
+        refuse_load: Mutex<Option<u64>>,
+    }
+
+    impl RemoteRamPager for FlakyPager {
+        fn store_4kb_page(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+            self.inner.store_4kb_page(gpa, data)
+        }
+        fn load_4kb_page(&self, gpa: u64) -> Result<Vec<u8>, String> {
+            if *self.refuse_load.lock().unwrap() == Some(gpa & !0xfff) {
+                return Err(format!("pager refuses 0x{gpa:x}"));
+            }
+            self.inner.load_4kb_page(gpa)
+        }
+    }
+
+    fn mem_with_pager(host_page_size: u64) -> (Arc<CoreVmmMemory>, Arc<FlakyPager>) {
+        let mem = CoreVmmMemory::new_mock_with_host_page_size(256 * 1024, 0, host_page_size);
+        let pager = Arc::new(FlakyPager::default());
+        mem.attach_pager(pager.clone()).unwrap();
+        (mem, pager)
+    }
+
+    fn fill(mem: &CoreVmmMemory, gpa: u64, len: usize, seed: u8) -> Vec<u8> {
+        let data: Vec<u8> = (0..len).map(|i| seed.wrapping_add((i / 4096) as u8).wrapping_add(1)).collect();
+        mem.write_guest(gpa, &data).unwrap();
+        data
+    }
+
+    fn peek(mem: &CoreVmmMemory, gpa: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        mem.read_raw(gpa, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pinning_a_range_faults_in_the_evicted_page_first() {
+        let (mem, _pager) = mem_with_pager(4096);
+        let gpa = CORE_VMM_RAM_BASE_GPA + 8192;
+        let data = fill(&mem, gpa, 4096, 0x40);
+        mem.evict_page(gpa).unwrap();
+        assert!(peek(&mem, gpa, 4096).iter().all(|&b| b == 0));
+
+        let guard = mem.pin_range(gpa + 100, 8).unwrap();
+        assert!(!mem.is_page_evicted(gpa));
+        assert_eq!(peek(&mem, gpa, 4096), data);
+        assert!(mem.evict_page(gpa).is_err(), "the page is pinned now");
+        drop(guard);
+        mem.evict_page(gpa).unwrap();
+    }
+
+    #[test]
+    fn reading_guest_memory_for_dma_sees_the_content_of_an_evicted_page() {
+        let (mem, _pager) = mem_with_pager(4096);
+        let gpa = CORE_VMM_RAM_BASE_GPA;
+        let data = fill(&mem, gpa, 4096, 7);
+        mem.evict_page(gpa).unwrap();
+        let mut out = vec![0u8; 4096];
+        mem.read_guest(gpa, &mut out).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn a_pin_that_cannot_fault_the_page_in_fails_and_holds_nothing() {
+        let (mem, pager) = mem_with_pager(4096);
+        let gpa = CORE_VMM_RAM_BASE_GPA + 4096;
+        fill(&mem, gpa, 4096, 1);
+        mem.evict_page(gpa).unwrap();
+        *pager.refuse_load.lock().unwrap() = Some(gpa);
+        assert!(mem.pin_range(gpa, 16).is_err());
+        assert!(mem.state().pins.is_empty());
+        assert!(mem.is_page_evicted(gpa));
+    }
+
+    #[test]
+    fn a_16_kib_granule_goes_out_and_comes_back_as_one() {
+        let (mem, _pager) = mem_with_pager(GRANULE_16K);
+        let base = CORE_VMM_RAM_BASE_GPA + GRANULE_16K;
+        let data = fill(&mem, base, GRANULE_16K as usize, 0x10);
+        // The page named is the third of the four.
+        mem.evict_page(base + 2 * 4096).unwrap();
+        for sub in 0..4 {
+            assert!(mem.is_page_evicted(base + sub * 4096), "sub-page {sub}");
+        }
+        assert_eq!(mem.evicted_page_count(), 1);
+        assert!(peek(&mem, base, GRANULE_16K as usize).iter().all(|&b| b == 0));
+
+        mem.fault_in_page(base + 4096).unwrap();
+        for sub in 0..4 {
+            assert!(!mem.is_page_evicted(base + sub * 4096), "sub-page {sub}");
+        }
+        assert_eq!(peek(&mem, base, GRANULE_16K as usize), data);
+        assert_eq!((mem.evicted_count(), mem.fault_in_count()), (1, 1));
+    }
+
+    #[test]
+    fn a_16_kib_granule_whose_page_fails_to_load_stays_out_whole() {
+        let (mem, pager) = mem_with_pager(GRANULE_16K);
+        let base = CORE_VMM_RAM_BASE_GPA;
+        fill(&mem, base, GRANULE_16K as usize, 0x20);
+        mem.evict_page(base).unwrap();
+        *pager.refuse_load.lock().unwrap() = Some(base + 3 * 4096);
+        assert!(mem.fault_in_page(base).is_err());
+        assert!(mem.is_page_evicted(base));
+        assert!(peek(&mem, base, GRANULE_16K as usize).iter().all(|&b| b == 0), "no sub-page may reach the guest alone");
+        *pager.refuse_load.lock().unwrap() = None;
+        mem.fault_in_page(base).unwrap();
+        assert!(!mem.is_page_evicted(base));
+    }
+
+    #[test]
+    fn a_pinned_page_keeps_its_whole_16_kib_granule_in() {
+        let (mem, _pager) = mem_with_pager(GRANULE_16K);
+        let base = CORE_VMM_RAM_BASE_GPA;
+        fill(&mem, base, GRANULE_16K as usize, 3);
+        let pin = mem.pin_range(base + 3 * 4096, 1).unwrap();
+        assert!(mem.evict_page(base).is_err());
+        drop(pin);
+        mem.evict_page(base).unwrap();
+    }
+
+    #[test]
+    fn a_device_that_the_iommu_pins_ram_for_gets_every_evicted_page_back_and_stops_eviction() {
+        let (mem, _pager) = mem_with_pager(4096);
+        let pages: Vec<(u64, Vec<u8>)> = (0..3u64)
+            .map(|i| {
+                let gpa = CORE_VMM_RAM_BASE_GPA + i * 4096;
+                (gpa, fill(&mem, gpa, 4096, 0x30 + i as u8))
+            })
+            .collect();
+        for (gpa, _) in &pages {
+            mem.evict_page(*gpa).unwrap();
+        }
+        assert_eq!(mem.evicted_page_count(), 3);
+
+        let attachment = mem.attach_iommu_pinned_device().unwrap();
+        assert_eq!(mem.evicted_page_count(), 0);
+        for (gpa, data) in &pages {
+            assert_eq!(&peek(&mem, *gpa, 4096), data);
+            assert!(mem.evict_page(*gpa).is_err(), "no eviction while the device is attached");
+        }
+        let second = mem.attach_iommu_pinned_device().unwrap();
+        drop(attachment);
+        assert!(mem.evict_page(pages[0].0).is_err(), "one attachment is still there");
+        drop(second);
+        mem.evict_page(pages[0].0).unwrap();
+    }
+
+    #[test]
+    fn an_attachment_that_cannot_bring_a_page_back_attaches_nothing() {
+        let (mem, pager) = mem_with_pager(4096);
+        let gpa = CORE_VMM_RAM_BASE_GPA;
+        fill(&mem, gpa, 4096, 9);
+        mem.evict_page(gpa).unwrap();
+        *pager.refuse_load.lock().unwrap() = Some(gpa);
+        assert!(mem.attach_iommu_pinned_device().is_err());
+        assert_eq!(mem.state().iommu_attachments, 0);
+        *pager.refuse_load.lock().unwrap() = None;
+        mem.fault_in_page(gpa).unwrap();
+        mem.evict_page(gpa).unwrap();
+    }
+
+    #[test]
+    fn eviction_needs_a_pager_and_refuses_a_granule_that_is_out_or_outside_base_ram() {
+        let bare = CoreVmmMemory::new_mock_with_host_page_size(64 * 1024, 4 * 1024 * 1024, 4096);
+        assert!(bare.evict_page(CORE_VMM_RAM_BASE_GPA).is_err(), "no pager attached");
+        bare.attach_pager(Arc::new(InMemoryRamPager::default())).unwrap();
+        assert!(bare.attach_pager(Arc::new(InMemoryRamPager::default())).is_err());
+        bare.evict_page(CORE_VMM_RAM_BASE_GPA).unwrap();
+        assert!(bare.evict_page(CORE_VMM_RAM_BASE_GPA).is_err(), "already out");
+        assert!(bare.evict_page(bare.hotplug_base_gpa()).is_err(), "virtio-mem is not evictable");
+        assert!(bare.evict_page(CORE_VMM_RAM_BASE_GPA + 64 * 1024).is_err(), "past the end of RAM");
+    }
+
+    #[test]
+    fn a_granule_that_virtio_balloon_took_is_not_evicted() {
+        let (mem, _pager) = mem_with_pager(GRANULE_16K);
+        let base = CORE_VMM_RAM_BASE_GPA;
+        mem.reclaim_host_frame(base).unwrap();
+        assert!(mem.evict_page(base).is_err());
     }
 }
