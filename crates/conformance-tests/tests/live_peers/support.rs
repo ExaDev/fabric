@@ -1,6 +1,4 @@
-//! Daemons that boot microVMs on this host, for the tests that need more than one.
-//!
-//! They need root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock, virtio-fs, ext4, FUSE and overlayfs, `FABRIC_TEST_BUSYBOX` and a static build of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT`. They also need `mke2fs` to make the root file system of a microVM.
+//! Daemons that boot microVMs on this host.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -287,5 +285,11 @@ impl Fleet {
     /// The id of the microVM [`APP`].
     pub async fn app_id(&self) -> String {
         self.app.vm_named(APP).await.unwrap()
+    }
+
+    /// Run the shell script `script` on the peer, as the microVM `vm` of the first node asks it with `process` and `exec_id`, and with its workspace.
+    pub async fn offload(&self, vm: &str, process: Option<ProcessAttributes>, exec_id: Option<GuestExecId>, script: &str) -> Output {
+        let argv = ["/run/fabric/bin/fabric-offload", "exec", "--peer", &self.peer.name, "--sync", "--", "/bin/sh", "-c", script];
+        self.app.exec(vm, "/workspace", &argv, process, exec_id).await
     }
 }

@@ -1,16 +1,12 @@
-//! What a node does for the commands that a microVM of another node hands over, with both nodes on this host and the microVMs booted.
-//!
-//! The requirements are those of `live_support`.
-#![cfg(target_os = "linux")]
-
-mod live_support;
+//! What a node does for the commands that a microVM of another node hands over.
 
 use std::fs;
 
 use fabric_node::daemon::DaemonControlReq;
 use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit};
 use fabric_schema::guest_rpc::GuestExecId;
-use live_support::{APP, Fleet, Output, until};
+
+use crate::support::{APP, Fleet, until};
 
 /// A user other than root, with groups, a umask, a limit and a capability that the commands of it lack.
 fn user() -> ProcessAttributes {
@@ -25,12 +21,6 @@ fn user() -> ProcessAttributes {
     }
 }
 
-/// Run the shell script `script` on the peer, as `process` in the microVM `vm` of the first node asks it, with that workspace and under `exec_id`.
-async fn offload(fleet: &Fleet, vm: &str, process: ProcessAttributes, exec_id: Option<GuestExecId>, script: &str) -> Output {
-    let argv = ["/run/fabric/bin/fabric-offload", "exec", "--peer", "node-b", "--sync", "--", "/bin/sh", "-c", script];
-    fleet.app.exec(vm, "/workspace", &argv, Some(process), exec_id).await
-}
-
 /// The values after the name of a line of `report`.
 fn field<'a>(report: &'a str, name: &str) -> Vec<&'a str> {
     let line = report.lines().find(|line| line.starts_with(name));
@@ -39,13 +29,13 @@ fn field<'a>(report: &'a str, name: &str) -> Vec<&'a str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots microVMs: see the head of this file"]
+#[ignore = "boots microVMs: see the head of main.rs"]
 async fn an_offloaded_command_has_the_process_state_of_its_caller() {
     let fleet = Fleet::start().await;
     let app = fleet.app_id().await;
 
     let script = "cat /proc/sys/kernel/osrelease /proc/self/status /proc/self/limits";
-    let ran = offload(&fleet, &app, user(), None, script).await;
+    let ran = fleet.offload(&app, Some(user()), None, script).await;
     assert_eq!(ran.exit_code, 0, "{ran:?}");
     assert!(ran.stderr.contains("executed on node-b"), "{ran:?}");
 
@@ -66,7 +56,7 @@ async fn an_offloaded_command_has_the_process_state_of_its_caller() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots microVMs: see the head of this file"]
+#[ignore = "boots microVMs: see the head of main.rs"]
 async fn a_signal_to_the_caller_reaches_the_offloaded_command() {
     let fleet = Fleet::start().await;
     let app = fleet.app_id().await;
@@ -80,13 +70,13 @@ async fn a_signal_to_the_caller_reaches_the_offloaded_command() {
         until("the command on the peer", || ready.exists()).await;
         fleet.app.ack(DaemonControlReq::VmSignal { vm_id_hex: app.clone(), exec_id: id, signal: 15, all: false }).await;
     };
-    let (ran, ()) = tokio::join!(offload(&fleet, &app, user(), Some(id), script), signalled);
+    let (ran, ()) = tokio::join!(fleet.offload(&app, Some(user()), Some(id), script), signalled);
     assert_eq!((ran.exit_code, ran.stdout.as_str()), (42, "got-term\n"), "{ran:?}");
     assert!(ran.stderr.contains("executed on node-b"), "{ran:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots microVMs: see the head of this file"]
+#[ignore = "boots microVMs: see the head of main.rs"]
 async fn a_user_other_than_root_reads_and_writes_the_workspace_that_the_peer_got() {
     let fleet = Fleet::start().await;
     let app = fleet.app_id().await;
@@ -96,7 +86,7 @@ async fn a_user_other_than_root_reads_and_writes_the_workspace_that_the_peer_got
     let made = fleet.app.exec(&app, "/workspace", &["/bin/sh", "-c", "echo mine > own.txt"], Some(owner.clone()), None).await;
     assert_eq!(made.exit_code, 0, "{made:?}");
 
-    let ran = offload(&fleet, &app, owner, None, "cat own.txt && echo remote > made.txt && echo more >> own.txt").await;
+    let ran = fleet.offload(&app, Some(owner), None, "cat own.txt && echo remote > made.txt && echo more >> own.txt").await;
     assert_eq!((ran.exit_code, ran.stdout.as_str()), (0, "mine\n"), "{ran:?}");
     assert!(ran.stderr.contains("executed on node-b"), "{ran:?}");
 
