@@ -1309,7 +1309,7 @@ impl CoreVmmInstance {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             BackendRam::Hvf(vm) => format!("hvf ipa_granule={}", vm.ipa_granule_bytes()),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            BackendRam::Kvm(vm) => format!("kvm uffd_user_mode_only={}", vm.uffd_is_user_mode_only()),
+            BackendRam::Kvm(_) => "kvm userfaultfd".to_string(),
             BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => "mock".to_string(),
         };
         Ok((self.memory.evicted_count(), self.memory.fault_in_count(), ok, detail))
