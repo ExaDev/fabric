@@ -48,6 +48,7 @@ use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
 use crate::core_vmm::memory::InMemoryRamPager;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::nameservers::Nameservers;
+use crate::core_vmm::pmem::VirtioPmemDevice;
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 use crate::core_vmm::requests::{HostFile, HostFiles};
 use crate::core_vmm::shares::{HostShares, HostSharesDevice};
@@ -176,15 +177,19 @@ impl Motherboard {
         }
     }
 
-    fn restore(&mut self, s: &MotherboardDeviceSnapshot, mem: &CoreVmmMemory) {
+    /// # Errors
+    ///
+    /// If the snapshot has a device that this VM lacks. The guest that is restored would go on to use it.
+    fn restore(&mut self, s: &MotherboardDeviceSnapshot, mem: &CoreVmmMemory) -> Result<(), String> {
         self.pl011.restore(&s.pl011);
         self.pl031.restore(&s.pl031);
         self.vmgenid.restore(&s.vmgenid_uuid);
         self.timer_mem.restore(&s.timer_mem);
         for ds in &s.virtio_mmio {
-            if let Some(slot) = self.virtio.get_mut(ds.slot_index as usize) {
-                slot.restore(ds);
-            }
+            let slot = self.virtio.get_mut(ds.slot_index as usize);
+            slot.filter(|slot| slot.backend.device_id() == ds.device_id)
+                .ok_or_else(|| format!("the snapshot has a device {} in slot {}, which this VM lacks", ds.device_id, ds.slot_index))?
+                .restore(ds);
         }
         if let (Some(req), Some(ref bm)) = (s.virtio_mem_requested_bytes, &s.virtio_mem_plugged_bitmap)
         {
@@ -201,6 +206,7 @@ impl Motherboard {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -508,6 +514,7 @@ fn build_virtio_devices(
     hotplug_len: u64,
     shares: &HostShares,
     device_thread: &DeviceThread,
+    dax_image: Option<VirtioPmemDevice>,
     files: &mut HostFiles,
 ) -> Result<Vec<VirtioMmioSlot>, String> {
     let mut slots = Vec::new();
@@ -571,6 +578,10 @@ fn build_virtio_devices(
         let streams = files.file(HostFile::Swap)?.into();
         let swap = VirtioSwapDevice::new(capacity, streams, device_thread.clone()).map_err(|e| format!("swap: {e}"))?;
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(swap), Arc::clone(spi)));
+        next_slot += 1;
+    }
+    if let Some(dax_image) = dax_image {
+        slots.push(VirtioMmioSlot::new(next_slot, Box::new(dax_image), Arc::clone(spi)));
     }
     Ok(slots)
 }
@@ -708,8 +719,26 @@ impl CoreVmmInstance {
             let spi = GicSpiShadow::new(spi_sink);
             let shares = HostShares::default();
             let device_thread = DeviceThread::default();
-            let virtio =
-                build_virtio_devices(spec, &spi, effective_hotplug_len, &shares, &device_thread, &mut files)?;
+            let dax_image = match files.take(HostFile::DaxImage).map(File::from) {
+                Some(image) => {
+                    let gpa = CORE_VMM_VIRTIO_MEM_BASE_GPA + effective_hotplug_len;
+                    let len = crate::core_vmm::pmem::image_len(&image, spec.dax_window_max)?;
+                    memory.map_image(gpa, &image, len as usize)?;
+                    Some(VirtioPmemDevice::new(gpa, len))
+                }
+                None => None,
+            };
+            // A snapshot of this VM then goes only to a host with pages of the same size.
+            let profile = CoreVmmHostProfile { host_dax_enabled: dax_image.is_some(), ..profile };
+            let virtio = build_virtio_devices(
+                spec,
+                &spi,
+                effective_hotplug_len,
+                &shares,
+                &device_thread,
+                dax_image,
+                &mut files,
+            )?;
             let slot_count = virtio.len();
 
             let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram)) = restore {
@@ -759,7 +788,7 @@ impl CoreVmmInstance {
                 virtio,
             };
             if let Some((ref snap, _)) = restore {
-                mb_inner.restore(&snap.devices, &memory);
+                mb_inner.restore(&snap.devices, &memory)?;
                 spi.restore(&snap.gic.spi_line_levels);
             }
             let mb = Arc::new(Mutex::new(mb_inner));
@@ -1523,7 +1552,9 @@ mod tests {
 
     use fabric_schema::arm64_state::CORE_VMM_VIRTIO_MMIO_SLOTS;
 
+    use crate::core_vmm::pmem;
     use crate::core_vmm::protocol::CoreVmmWorkerReq;
+    use crate::core_vmm::virtio::VirtioDeviceBackend;
 
     /// The tag of a virtio-fs device, as a guest reads it.
     fn tag(slot: &VirtioMmioSlot) -> String {
@@ -1557,12 +1588,16 @@ mod tests {
             max_vcpus: None,
             max_memory_bytes: None,
             swap_bytes: Some(1 << 30),
+            dax_image_path: None,
+            dax_window_max: 0,
         };
         let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
         let devices = |spec: &CoreVmmBootSpec| {
             let hotplug = CORE_VMM_VIRTIO_MEM_SECTION_BYTES;
             let mut files = HostFiles::open(&CoreVmmWorkerReq::Boot { spec: spec.clone() }).unwrap();
-            build_virtio_devices(spec, &spi, hotplug, &HostShares::default(), &DeviceThread::default(), &mut files).unwrap()
+            let image = VirtioPmemDevice::new(CORE_VMM_VIRTIO_MEM_BASE_GPA + hotplug, pmem::IMAGE_ALIGN_BYTES);
+            let thread = DeviceThread::default();
+            build_virtio_devices(spec, &spi, hotplug, &HostShares::default(), &thread, Some(image), &mut files).unwrap()
         };
 
         let slots = devices(&spec);
@@ -1570,15 +1605,37 @@ mod tests {
         for (index, slot) in slots.iter().enumerate() {
             assert_eq!(slot.slot_index as usize, index);
         }
-        let [.., binds, swap] = &slots[..] else { panic!("no slots") };
+        let [.., binds, swap, image] = &slots[..] else { panic!("no slots") };
         assert_eq!(tag(binds), BINDS_TAG);
         let mut capacity = [0; 8];
         swap.read(0x100, &mut capacity);
         assert_eq!((swap.backend.device_id(), u64::from_le_bytes(capacity)), (2, (1 << 30) / 512));
+        assert_eq!(image.backend.device_id(), 27);
 
         spec.enable_vsock = false;
         spec.swap_bytes = None;
         let tags: Vec<_> = devices(&spec).iter().filter(|slot| slot.backend.device_id() == 26).map(tag).collect();
         assert_eq!(tags, ["workspace"], "a guest without an agent mounts nothing");
+    }
+
+    #[test]
+    fn a_snapshot_is_not_restored_without_a_device_that_it_has() {
+        let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
+        let motherboard = |devices: Vec<Box<dyn VirtioDeviceBackend>>| Motherboard {
+            pl011: Pl011Uart::new(None, Arc::clone(&spi)),
+            pl031: Pl031Rtc::new(Arc::clone(&spi)),
+            vmgenid: VmGenIdDevice::new([0; 16], Arc::clone(&spi)),
+            timer_mem: ArmV7TimerMem::new(1, Arc::clone(&spi)),
+            virtio: (0..).zip(devices).map(|(slot, device)| VirtioMmioSlot::new(slot, device, Arc::clone(&spi))).collect(),
+        };
+        let balloon = || -> Box<dyn VirtioDeviceBackend> { Box::new(VirtioBalloonDevice::default()) };
+        let image = || -> Box<dyn VirtioDeviceBackend> { Box::new(VirtioPmemDevice::new(0, pmem::IMAGE_ALIGN_BYTES)) };
+        let mem = CoreVmmMemory::new_mock(4096);
+        let snapshot = motherboard(vec![balloon(), image()]).snapshot();
+        motherboard(vec![balloon(), image(), balloon()]).restore(&snapshot, &mem).unwrap();
+        for lacking in [vec![balloon()], vec![balloon(), balloon()]] {
+            let refused = motherboard(lacking).restore(&snapshot, &mem).unwrap_err();
+            assert!(refused.contains("device 27 in slot 1"), "{refused}");
+        }
     }
 }

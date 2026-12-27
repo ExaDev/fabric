@@ -47,7 +47,8 @@ mod linux_arm64 {
     use kvm_bindings::{
         KVM_ARM_VCPU_PSCI_0_2, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
         KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
-        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, KVM_MEM_LOG_DIRTY_PAGES, KVM_MP_STATE_RUNNABLE,
+        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+        KVM_MP_STATE_RUNNABLE,
         KVM_MP_STATE_STOPPED, KVM_REG_ARM_CORE, KVM_REG_ARM64, KVM_REG_ARM64_SYSREG,
         KVM_REG_ARM64_SYSREG_CRM_MASK, KVM_REG_ARM64_SYSREG_CRM_SHIFT,
         KVM_REG_ARM64_SYSREG_CRN_MASK, KVM_REG_ARM64_SYSREG_CRN_SHIFT,
@@ -59,9 +60,10 @@ mod linux_arm64 {
         kvm_userspace_memory_region, kvm_vcpu_init,
     };
     use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
-    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
     use std::ptr;
-    use std::sync::{Mutex, Once};
+    use std::sync::{Mutex, Once, OnceLock};
 
     const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
     const KVM_ARM_IRQ_TYPE_SHIFT: u32 = 24;
@@ -277,6 +279,8 @@ mod linux_arm64 {
         uffd: Mutex<Result<KvmUserfaultfd, String>>,
         dirty_logging: Mutex<bool>,
         host_dirty_4k: Mutex<Vec<bool>>,
+        /// Where `map_image` mapped its file in this process, and for how many bytes.
+        image: OnceLock<(usize, usize)>,
     }
 
     // SAFETY: `ram_ptr` owns an anonymous `mmap` region alive until `Drop`; KVM FDs are thread-safe.
@@ -401,7 +405,38 @@ mod linux_arm64 {
                 uffd: Mutex::new(uffd),
                 dirty_logging: Mutex::new(true),
                 host_dirty_4k: Mutex::new(vec![false; aligned_len / 4096]),
+                image: OnceLock::new(),
             })
+        }
+
+        /// Let the guest read the first `len` bytes of `file` at `gpa`, in the memory in which the host caches the file. What the guest writes there is reported like a write to a device.
+        ///
+        /// # Errors
+        ///
+        /// If KVM refuses, or this VM has an image already.
+        pub fn map_image(&self, gpa: u64, file: &File, len: usize) -> Result<(), String> {
+            // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("map an image of {len} bytes: {}", std::io::Error::last_os_error()));
+            }
+            // From here on the mapping lasts as long as the VM.
+            if self.image.set((ptr as usize, len)).is_err() {
+                // SAFETY: nothing has seen the mapping that was made above.
+                unsafe { libc::munmap(ptr, len) };
+                return Err("the VM has an image already".into());
+            }
+            let region = kvm_userspace_memory_region {
+                slot: 2,
+                flags: KVM_MEM_READONLY,
+                guest_phys_addr: gpa,
+                memory_size: len as u64,
+                userspace_addr: ptr as u64,
+            };
+            // SAFETY: the region is a mapping of its length that is unmapped only with the VM.
+            unsafe { self.vm.set_user_memory_region(region) }.map_err(|e| format!("KVM_SET_USER_MEMORY_REGION(image): {e}"))
         }
 
         pub fn hotplug_base_gpa(&self) -> u64 {
@@ -937,6 +972,9 @@ mod linux_arm64 {
                     let _ = libc::munmap(self.hotplug_ptr.cast(), self.hotplug_len);
                 }
                 let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
+                if let Some(&(image, len)) = self.image.get() {
+                    let _ = libc::munmap(image as *mut libc::c_void, len);
+                }
             }
         }
     }

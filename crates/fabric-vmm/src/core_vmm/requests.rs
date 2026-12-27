@@ -70,6 +70,9 @@ pub enum HostFile {
     /// The end of a socket pair on which the worker asks for streams to the swap of the VM.
     #[n(15)]
     Swap,
+    /// The file that the guest reads in the page cache of the host.
+    #[n(16)]
+    DaxImage,
 }
 
 /// What a frame says about a descriptor.
@@ -178,6 +181,9 @@ impl HostFiles {
             self.add(HostFile::Disk, Path::new(disk), |path| {
                 Ok(OpenOptions::new().read(true).write(!spec.disk_readonly).open(path)?.into())
             })?;
+        }
+        if let Some(image) = &spec.dax_image_path {
+            self.add(HostFile::DaxImage, Path::new(image), open_to_read)?;
         }
         if let Some(log) = &spec.serial_log {
             self.add(HostFile::SerialLog, Path::new(log), |path| {
@@ -367,7 +373,7 @@ mod tests {
     fn a_vm_boots_from_the_files_that_were_open_when_it_was_asked_to() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| text(&dir.path().join(name));
-        for name in ["kernel", "initrd", "disk"] {
+        for name in ["kernel", "initrd", "disk", "image"] {
             fs::write(at(name), name).unwrap();
         }
         fs::write(at("serial"), "before\n").unwrap();
@@ -389,13 +395,15 @@ mod tests {
             max_vcpus: None,
             max_memory_bytes: None,
             swap_bytes: Some(1 << 30),
+            dax_image_path: Some(at("image")),
+            dax_window_max: 0,
         };
         let (_, mut files) = received(&CoreVmmWorkerReq::Boot { spec: spec.clone() }).unwrap();
         for name in ["kernel", "initrd", "disk"] {
             fs::write(at("other"), "other").unwrap();
             fs::rename(at("other"), at(name)).unwrap();
         }
-        for (what, content) in [(HostFile::Kernel, "kernel"), (HostFile::Initrd, "initrd")] {
+        for (what, content) in [(HostFile::Kernel, "kernel"), (HostFile::Initrd, "initrd"), (HostFile::DaxImage, "image")] {
             assert_eq!(read(files.file(what).unwrap()), content);
         }
         let mut disk = files.file(HostFile::Disk).unwrap();

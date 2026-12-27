@@ -447,6 +447,8 @@ impl FabricDaemon {
             max_memory_bytes,
             // The same for each VM, whatever share of it `fabric.swap_mb` lets the guest use, so that a guest that is restored finds the disk that it knows.
             swap_bytes: (!unmodified).then_some(MAX_FLEET_SWAP_BYTES),
+            dax_image_path: None,
+            dax_window_max: 0,
         }
     }
 
