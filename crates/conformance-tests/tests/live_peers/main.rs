@@ -4,4 +4,5 @@
 #![cfg(target_os = "linux")]
 
 mod offload;
+mod rootfs;
 mod support;
