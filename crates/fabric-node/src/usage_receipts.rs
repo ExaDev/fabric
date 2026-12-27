@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
-use fabric_ledger::LedgerPolicy;
+use fabric_ledger::{LedgerPolicy, WorkloadMeter};
 use fabric_ledger::windows::{CORE_MS_WEIGHT, MeteredWorkload, MeteringOrder, ReceiptWindows};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
@@ -361,6 +361,9 @@ impl FabricDaemon {
             .get(&info.vm_id_hex)
             .map(|vm| vm.vm_id)
             .ok_or_else(|| FabricError::NotFound(format!("vm {} not found", info.vm_id_hex)))?;
+        // No quote of the microVM was accepted, so only its processors and the time bound what it is charged for.
+        let meter = WorkloadMeter { vcpus: info.vcpus, attested_cycles: false };
+        self.ledger().meter_workload(provider, vm_id, meter)?;
         let workload = MeteredWorkload {
             workload_id: vm_id,
             provider,
@@ -823,6 +826,24 @@ mod tests {
         wait_for(1, "the last receipt", || head(consumer) == Some((3, true))).await;
         wait_for(1, "nothing metered", || lock(&provider.usage.windows).unsigned().is_empty()).await;
         assert_eq!(recorded(), 3);
+
+        // The ledger of the provider knows the slot cap too, whoever signs.
+        let inflated = UsageReceipt {
+            resource_vector: vec![
+                ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, 201, CORE_MS_WEIGHT).unwrap(),
+            ],
+            ..receipt(provider, VM, None, 100)
+        };
+        let keys = [provider, consumer].map(|daemon| daemon.identity.signing_key());
+        let envelope = CoseSignEnvelope::sign_ed25519_multi(
+            &[(hosts[0], &keys[0]), (hosts[1], &keys[1])],
+            Some(USAGE_RECEIPT_CONTENT_TYPE),
+            minicbor::to_vec(&inflated).unwrap(),
+            USAGE_RECEIPT_AAD,
+        )
+        .unwrap();
+        let refused = provider.ledger().record_window_receipt(envelope).await.unwrap_err();
+        assert!(refused.to_string().contains("slot cap"), "{refused}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

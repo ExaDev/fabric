@@ -76,6 +76,17 @@ pub struct LedgerAuditEntry {
     pub recorded_at_boot: BootTime,
 }
 
+/// What bounds the receipts of one workload.
+///
+/// The consumer cannot see what the workload used. So time on a clock multiplied by the slot cap is the ceiling, and a count of cycles is evidence only if the TEE of the workload attests its counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkloadMeter {
+    /// The slot cap: the processors that the workload was given.
+    pub vcpus: u32,
+    /// Whether an accepted quote of the VM of the workload attests counters that its host cannot change.
+    pub attested_cycles: bool,
+}
+
 /// Newest admitted receipt of one `(provider_host_id, workload_id)` chain.
 #[derive(Debug, Clone, Copy)]
 struct ChainHead {
@@ -93,6 +104,7 @@ struct LedgerState {
     peerings: BTreeMap<[u8; 16], (FabricId, BootTime)>,
     owner_principals: BTreeMap<HostId, PrincipalId>,
     receipt_chains: BTreeMap<(HostId, [u8; 16]), ChainHead>,
+    meters: BTreeMap<(HostId, [u8; 16]), WorkloadMeter>,
     seen_settlements: BTreeSet<[u8; 16]>,
     /// Oriented bilateral net credit: `balances[(a, b)]` > 0 means `a` has net credit owed by `b`.
     bilateral_balances: BTreeMap<(HostId, HostId), i64>,
@@ -192,6 +204,21 @@ impl FabricLedger {
         guard
             .owner_principals
             .insert(host_id, PrincipalId(principal.into()));
+        Ok(())
+    }
+
+    /// Bound the receipts of `workload_id` on `provider` by `meter` from now on. A workload without a meter is bounded by the processors that a host can have, and its cycles are not evidence.
+    pub fn meter_workload(
+        &self,
+        provider: HostId,
+        workload_id: [u8; 16],
+        meter: WorkloadMeter,
+    ) -> FabricResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
+        guard.meters.insert((provider, workload_id), meter);
         Ok(())
     }
 
@@ -380,7 +407,8 @@ impl FabricLedger {
         };
         check_peering(&guard, provider, consumer, now)?;
         receipt.validate_invariants()?;
-        enforce_physical_bounds(&self.policy, &receipt)?;
+        let meter = guard.meters.get(&(provider, receipt.workload_id));
+        enforce_physical_bounds(&self.policy, meter, &receipt)?;
 
         let receipt_hash = receipt.chain_hash()?;
         let chain = (provider, receipt.workload_id);
@@ -611,8 +639,12 @@ impl UsageLedger for FabricLedger {
     }
 }
 
-/// Refuse a window longer than `T_receipt`, or processor time and cycles beyond what the hardware can deliver in it.
-fn enforce_physical_bounds(policy: &LedgerPolicy, receipt: &UsageReceipt) -> FabricResult<()> {
+/// Refuse a window longer than `T_receipt`, processor time beyond the slot cap in it, and cycles that are not attested or that the processors cannot do in it.
+fn enforce_physical_bounds(
+    policy: &LedgerPolicy,
+    meter: Option<&WorkloadMeter>,
+    receipt: &UsageReceipt,
+) -> FabricResult<()> {
     let window_ms = receipt.window_ms();
     if window_ms > policy.t_receipt_max_ms {
         return Err(FabricError::Denied(format!(
@@ -620,15 +652,21 @@ fn enforce_physical_bounds(policy: &LedgerPolicy, receipt: &UsageReceipt) -> Fab
             policy.t_receipt_max_ms
         )));
     }
-    let max_cpu_ms = u128::from(window_ms) * u128::from(policy.max_vcpus_per_host);
+    let vcpus = meter.map_or(policy.max_vcpus_per_host, |meter| meter.vcpus.min(policy.max_vcpus_per_host));
+    let max_cpu_ms = u128::from(window_ms) * u128::from(vcpus);
     let cpu_core_ms = receipt.raw_quantity(ResourceUsage::CPU_CORE_MS);
     if u128::from(cpu_core_ms) > max_cpu_ms {
         return Err(FabricError::Denied(format!(
-            "inflated cpu_core_ms {cpu_core_ms} exceeds window * max_vcpus ({max_cpu_ms})"
+            "inflated cpu_core_ms {cpu_core_ms} exceeds window * slot cap ({max_cpu_ms})"
         )));
     }
+    let counts_cycles =
+        receipt.resource_vector.iter().any(|usage| usage.dimension_id == ResourceUsage::PMC_CYCLES);
+    if counts_cycles && !meter.is_some_and(|meter| meter.attested_cycles) {
+        return Err(FabricError::Denied("no accepted quote attests the PMC cycles of the workload".into()));
+    }
     let max_cycles = (u128::from(window_ms) * u128::from(policy.max_cpu_freq_hz)).div_ceil(1_000)
-        * u128::from(policy.max_vcpus_per_host);
+        * u128::from(vcpus);
     let pmc_cycles = receipt.raw_quantity(ResourceUsage::PMC_CYCLES);
     if u128::from(pmc_cycles) > max_cycles {
         return Err(FabricError::Denied(format!(
@@ -1247,6 +1285,9 @@ mod tests {
                     .unwrap(),
             ]
         };
+        let workload = receipt(f.alice).workload_id;
+        let meter = WorkloadMeter { vcpus: policy.max_vcpus_per_host + 1, attested_cycles: true };
+        f.ledger.meter_workload(f.alice, workload, meter).unwrap();
         let long_window =
             UsageReceipt { window_end_boot: BootTime::from_millis(2_001), ..receipt(f.alice) };
         for bad in [
