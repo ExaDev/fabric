@@ -31,6 +31,37 @@ pub const DEFAULT_GUEST_PATH: &str =
     "/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const DEFAULT_GUEST_LD_LIBRARY_PATH: &str = "/run/fabric/lib";
 
+/// Bring up the first `count` vCPUs and take the others down. Fails when there are not as many, or the kernel does not do it.
+#[cfg(target_os = "linux")]
+fn set_online_vcpus(count: u32) -> io::Result<()> {
+    let mut vcpus = Vec::new();
+    for entry in std::fs::read_dir("/sys/devices/system/cpu")? {
+        let name = entry?.file_name();
+        if let Some(index) = name.to_str().and_then(|name| name.strip_prefix("cpu")?.parse::<u32>().ok()) {
+            vcpus.push(index);
+        }
+    }
+    vcpus.sort_unstable();
+    if count == 0 || count as usize > vcpus.len() {
+        return Err(io::Error::other(format!("{count} vCPUs are to be online, and there are {}", vcpus.len())));
+    }
+    // The first has no such file on most machines, because it is always online.
+    for vcpu in vcpus.into_iter().filter(|vcpu| *vcpu > 0) {
+        let path = format!("/sys/devices/system/cpu/cpu{vcpu}/online");
+        let value = if vcpu < count { "1" } else { "0" };
+        let is = std::fs::read_to_string(&path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+        if is.trim() != value {
+            std::fs::write(&path, value).map_err(|e| io::Error::new(e.kind(), format!("write {value} to {path}: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_online_vcpus(count: u32) -> io::Result<()> {
+    Err(io::Error::other(format!("only Linux brings up {count} vCPUs")))
+}
+
 fn place_pid_in_workload_cgroup(pid: u32) {
     let _ = std::fs::write(
         "/sys/fs/cgroup/fabric-workloads/cgroup.procs",
@@ -789,6 +820,14 @@ fn configure_network(_network: &fabric_schema::guest_rpc::GuestNetwork) -> io::R
     Err(io::Error::new(io::ErrorKind::Unsupported, "a guest runs Linux"))
 }
 
+/// Answer a request that has no result but whether it was done.
+fn acknowledge<S: DuplexStream>(stream: &mut S, done: io::Result<()>) -> io::Result<()> {
+    match done {
+        Ok(()) => write_frame(stream, &GuestAgentResp::Ack),
+        Err(e) => refuse(stream, &e),
+    }
+}
+
 /// Answer a request that starts nothing because of `reason`.
 fn refuse<S: DuplexStream>(stream: &mut S, reason: &io::Error) -> io::Result<()> {
     write_frame(stream, &GuestAgentResp::Error { message: reason.to_string() })
@@ -1430,30 +1469,12 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             exec_id,
             signal,
             all,
-        } => match commands::signal(exec_id, signal, all) {
-            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
-            Err(e) => refuse(&mut stream, &e)?,
-        },
-        GuestAgentReq::ReplaceSecrets { secrets } => match crate::secrets::replace(&secrets) {
-            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
-            Err(e) => refuse(&mut stream, &e)?,
-        },
-        GuestAgentReq::AttachBind { bind } => match crate::binds::attach(&bind) {
-            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
-            Err(e) => refuse(&mut stream, &e)?,
-        },
-        GuestAgentReq::DetachBind { target, root } => match crate::binds::detach(&target, root.as_deref()) {
-            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
-            Err(e) => refuse(&mut stream, &e)?,
-        },
-        GuestAgentReq::ConfigureNetwork { network } => match configure_network(&network) {
-            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
-            Err(e) => refuse(&mut stream, &e)?,
-        },
-        GuestAgentReq::JoinFabric { address, mtu } => match crate::fabric_net::join(address.into(), mtu) {
-            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
-            Err(e) => refuse(&mut stream, &e)?,
-        },
+        } => acknowledge(&mut stream, commands::signal(exec_id, signal, all))?,
+        GuestAgentReq::ReplaceSecrets { secrets } => acknowledge(&mut stream, crate::secrets::replace(&secrets))?,
+        GuestAgentReq::AttachBind { bind } => acknowledge(&mut stream, crate::binds::attach(&bind))?,
+        GuestAgentReq::DetachBind { target, root } => acknowledge(&mut stream, crate::binds::detach(&target, root.as_deref()))?,
+        GuestAgentReq::ConfigureNetwork { network } => acknowledge(&mut stream, configure_network(&network))?,
+        GuestAgentReq::JoinFabric { address, mtu } => acknowledge(&mut stream, crate::fabric_net::join(address.into(), mtu))?,
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;
         }
@@ -1497,33 +1518,13 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             };
             write_frame(&mut stream, &answer)?;
         }
-        GuestAgentReq::SetOnlineVcpus { count } => {
-            let target = count.max(1);
+        GuestAgentReq::SetOnlineVcpus { count } => acknowledge(&mut stream, set_online_vcpus(count))?,
+        GuestAgentReq::SetActiveVcpus { count } => {
             #[cfg(target_os = "linux")]
-            {
-                if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
-                    let mut idxs: Vec<u32> = entries
-                        .flatten()
-                        .filter_map(|e| {
-                            e.file_name()
-                                .to_str()?
-                                .strip_prefix("cpu")?
-                                .parse::<u32>()
-                                .ok()
-                        })
-                        .filter(|&i| i >= 1)
-                        .collect();
-                    idxs.sort_unstable();
-                    for idx in idxs {
-                        let online_path = format!("/sys/devices/system/cpu/cpu{idx}/online");
-                        let val = if idx < target { "1\n" } else { "0\n" };
-                        let _ = std::fs::write(online_path, val);
-                    }
-                }
-            }
+            let held = crate::active_vcpus::set_active_vcpus(count);
             #[cfg(not(target_os = "linux"))]
-            let _ = target;
-            write_frame(&mut stream, &GuestAgentResp::Ack)?;
+            let held = Err(io::Error::other(format!("only Linux holds its processes to {count} vCPUs")));
+            acknowledge(&mut stream, held)?;
         }
         GuestAgentReq::Telemetry => {
             let (online_vcpus, total_vcpus) = {

@@ -2,6 +2,8 @@
 //! Guest PID 1 protection, Tier 2 `/run/fabric/pressure.sock` framed `minicbor`
 //! protocol, non-CVM vs. CVM snapshot quiesce/restore state machines, and clone rotation.
 
+#[cfg(target_os = "linux")]
+pub mod active_vcpus;
 #[cfg(unix)]
 pub mod agent;
 #[cfg(unix)]

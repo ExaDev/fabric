@@ -204,6 +204,12 @@ pub enum GuestAgentReq {
         #[n(0)]
         bind: GuestBind,
     },
+    /// Let what runs in the guest use only the first `count` of its vCPUs, which all stay online. Answered with `Ack` once every process is held to them. An agent that does not know this refuses it.
+    #[n(19)]
+    SetActiveVcpus {
+        #[n(0)]
+        count: u32,
+    },
     /// Make the snapshot `digest` with `epoch` the root file system of the isolated commands that start after the answer, which is `RootfsAdvanced`. The guest reads it with `GuestFleetReq::RootfsImage`. Commands that run already keep theirs. After an `Error` no command may start that needs this epoch.
     #[n(21)]
     AdvanceRootfs {
@@ -251,6 +257,9 @@ pub enum GuestAgentReq {
         mtu: u16,
     },
 }
+
+/// On the command line of a kernel, before a number: what runs in the guest uses that many of its vCPUs, which are all online, until [`GuestAgentReq::SetActiveVcpus`] says another.
+pub const ACTIVE_VCPUS_FLAG: &str = "fabric.vcpus=";
 
 /// Word on the kernel command line of a guest that leaves its interfaces alone, apart from the loopback one, until `ConfigureNetwork` says what they are.
 pub const NETWORK_GIVEN: &str = "fabric.network=given";
