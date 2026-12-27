@@ -23,6 +23,7 @@ const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 const VIRTIO_MMIO_VERSION: u32 = 2;
 const VIRTIO_MMIO_VENDOR: u32 = 0x554d_4551;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+const VIRTIO_STATUS_FEATURES_OK: u32 = 8;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const QUEUE_MAX_SIZE: u32 = 256;
@@ -184,6 +185,12 @@ pub trait VirtioDeviceBackend: Send + Sync {
     fn balloon_pages(&self) -> Option<u32> {
         None
     }
+    /// Feature bits that the driver has to accept: the transport refuses `FEATURES_OK` without them.
+    fn required_driver_features(&self) -> u64 {
+        0
+    }
+    /// The driver wrote status `0`: the device returns to the state that it had before the driver bound to it.
+    fn reset(&mut self, _mem: &CoreVmmMemory) {}
 }
 
 /// VirtIO MMIO v2 transport wrapping one device backend.
@@ -325,6 +332,7 @@ impl VirtioMmioSlot {
             }
             0x070 => {
                 if val == 0 {
+                    self.backend.reset(mem);
                     self.status = 0;
                     self.interrupt_status = 0;
                     self.spi
@@ -333,7 +341,15 @@ impl VirtioMmioSlot {
                         *q = VirtQueue::default();
                     }
                 } else {
-                    self.status = val;
+                    // VirtIO 1.2 section 3.1.1: a device that cannot work with the features that the driver accepted leaves `FEATURES_OK` clear, which the driver reads back.
+                    let required = self.backend.required_driver_features();
+                    self.status = if val & VIRTIO_STATUS_FEATURES_OK != 0
+                        && self.driver_features & required != required
+                    {
+                        val & !VIRTIO_STATUS_FEATURES_OK
+                    } else {
+                        val
+                    };
                 }
             }
             0x080 => {
@@ -2391,11 +2407,64 @@ impl VirtioDeviceBackend for VirtioMemDevice {
 // virtio-balloon (`device_id = 5`, VirtIO 1.2 §5.5)
 // ============================================================================
 
-/// Pure-Rust VirtIO 1.2 `virtio-balloon` device reclaiming guest-reported `4 KiB` PFNs (`M22-3`).
+/// The driver has to tell the host before it uses a page that it gave back (VirtIO 1.2 section 5.5.3), so that the host can restore a frame that it took away.
+const VIRTIO_BALLOON_F_MUST_TELL_HOST: u64 = 1 << 0;
+/// A `virtio-balloon` PFN counts `4 KiB` pages whatever the page size of the guest (VirtIO 1.2 section 5.5.6).
+const VIRTIO_BALLOON_PFN_SHIFT: u32 = 12;
+const BALLOON_PAGE_BYTES: u64 = 1 << VIRTIO_BALLOON_PFN_SHIFT;
+
+/// The `4 KiB` pages that the guest gave to `virtio-balloon`, by the host frame that holds them.
+///
+/// The host takes back memory in frames of its page size, which can hold several `4 KiB` pages (`16 KiB` on Apple Silicon and on some Arm Linux hosts), and a frame may be taken only when every page in it has been given, or the guest loses the contents of pages that it still uses.
+#[derive(Default)]
+struct InflatedPages {
+    /// Start address of a host frame, to a bit for each `4 KiB` page in it that the guest has given.
+    frames: BTreeMap<u64, u64>,
+}
+
+impl InflatedPages {
+    /// Record that the guest gave the page at `page_gpa`. Returns the start of its host frame when this made the frame complete.
+    fn inflate(&mut self, page_gpa: u64, host_page_size: u64) -> Option<u64> {
+        let (frame, bit, full) = Self::locate(page_gpa, host_page_size);
+        let mask = self.frames.entry(frame).or_insert(0);
+        let before = *mask;
+        *mask |= bit;
+        (before != *mask && *mask == full).then_some(frame)
+    }
+
+    /// Record that the guest takes the page at `page_gpa` back.
+    fn deflate(&mut self, page_gpa: u64, host_page_size: u64) {
+        let (frame, bit, _) = Self::locate(page_gpa, host_page_size);
+        if let Some(mask) = self.frames.get_mut(&frame) {
+            *mask &= !bit;
+            if *mask == 0 {
+                self.frames.remove(&frame);
+            }
+        }
+    }
+
+    fn locate(page_gpa: u64, host_page_size: u64) -> (u64, u64, u64) {
+        let pages = host_page_size / BALLOON_PAGE_BYTES;
+        assert!(pages <= 64, "host page of {host_page_size} bytes");
+        let frame = page_gpa & !(host_page_size - 1);
+        let index = (page_gpa - frame) / BALLOON_PAGE_BYTES;
+        let full = if pages == 64 { u64::MAX } else { (1u64 << pages) - 1 };
+        (frame, 1u64 << index, full)
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+    }
+}
+
+/// Pure-Rust VirtIO 1.2 `virtio-balloon` device that takes back the memory of the pages that the guest gives it (`M22-3`).
+///
+/// The guest names pages by PFN, which is the guest physical address shifted right by 12 and so already holds the base of guest RAM. The host takes memory back in frames of its own page size, only once the guest has given every `4 KiB` page of a frame. `VIRTIO_BALLOON_F_MUST_TELL_HOST` is required, which makes the driver announce a deflate before it uses the pages and so gives the host the chance to restore a frame first. The pages that the guest gave before a snapshot are not carried over: the frames that were complete are empty in the destination's copy of RAM, and the others only wait for the guest to give the rest.
 #[derive(Default)]
 pub struct VirtioBalloonDevice {
     num_pages: u32,
     actual: u32,
+    inflated: InflatedPages,
 }
 
 impl VirtioDeviceBackend for VirtioBalloonDevice {
@@ -2404,7 +2473,11 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
     }
 
     fn device_features(&self) -> u64 {
-        0
+        VIRTIO_BALLOON_F_MUST_TELL_HOST
+    }
+
+    fn required_driver_features(&self) -> u64 {
+        VIRTIO_BALLOON_F_MUST_TELL_HOST
     }
 
     fn queue_count(&self) -> usize {
@@ -2435,24 +2508,52 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
         let Some(q) = queues.get_mut(queue_idx) else {
             return false;
         };
+        let host_page_size = mem.host_page_size();
         let mut used = false;
         while let Some((head, chain)) = q.pop_chain(mem) {
-            if queue_idx == 0 {
-                if let Ok(raw) = read_chain_readable(mem, &chain) {
-                    for &chunk in raw.as_chunks::<4>().0 {
-                        let pfn = u32::from_le_bytes(chunk);
-                        let gpa = mem.ram_base_gpa() + (u64::from(pfn) << 12);
-                        mem.reclaim_guest_page(gpa);
+            if let Ok(raw) = read_chain_readable(mem, &chain) {
+                let pages = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&chunk| u64::from(u32::from_le_bytes(chunk)) << VIRTIO_BALLOON_PFN_SHIFT);
+                if queue_idx == 0 {
+                    for page_gpa in pages {
+                        // A page outside the RAM that the host may reclaim is not tracked: a guest could otherwise grow the table without bound.
+                        if mem.reclaimable_frame_containing(page_gpa).is_none() {
+                            continue;
+                        }
+                        if let Some(frame) = self.inflated.inflate(page_gpa, host_page_size) {
+                            if let Err(e) = mem.reclaim_host_frame(frame) {
+                                eprintln!("core.vmm virtio-balloon reclaim of 0x{frame:x} failed: {e}");
+                            }
+                        }
                     }
                     self.actual = self.actual.saturating_add((raw.len() / 4) as u32);
+                } else {
+                    for page_gpa in pages {
+                        self.inflated.deflate(page_gpa, host_page_size);
+                        // The frame is restored before the buffer completes, so the driver reuses the page only after the host has given it back.
+                        let frame = page_gpa & !(host_page_size - 1);
+                        if let Err(e) = mem.restore_host_frame(frame) {
+                            eprintln!("core.vmm virtio-balloon restore of 0x{frame:x} failed: {e}");
+                        }
+                    }
+                    self.actual = self.actual.saturating_sub((raw.len() / 4) as u32);
                 }
-            } else if let Ok(raw) = read_chain_readable(mem, &chain) {
-                self.actual = self.actual.saturating_sub((raw.len() / 4) as u32);
             }
             q.push_used(mem, head, 0);
             used = true;
         }
         used
+    }
+
+    fn reset(&mut self, mem: &CoreVmmMemory) {
+        self.inflated.clear();
+        self.actual = 0;
+        if let Err(e) = mem.restore_all_reclaimed_frames() {
+            eprintln!("core.vmm virtio-balloon restore after reset failed: {e}");
+        }
     }
 
     fn set_balloon_pages(&mut self, num_pages: u32) -> bool {
@@ -2798,6 +2899,212 @@ mod tests {
         let up_resp = restored.handle_req(&req, &mem);
         assert_eq!(u16::from_le_bytes([up_resp[0], up_resp[1]]), VIRTIO_MEM_RESP_ACK);
         assert_eq!(restored.plugged_size, 0);
+    }
+
+    /// Two queues of a `virtio-balloon` device (0 = inflate, 1 = deflate) with their rings in guest RAM.
+    fn balloon_queues(mem: &CoreVmmMemory) -> Vec<VirtQueue> {
+        [0x1000u64, 0x10000]
+            .into_iter()
+            .map(|offset| {
+                let base = mem.ram_base_gpa() + offset;
+                VirtQueue {
+                    size: 16,
+                    ready: true,
+                    desc_table: base,
+                    avail_ring: base + 0x1000,
+                    used_ring: base + 0x2000,
+                    next_avail: 0,
+                    next_used: 0,
+                }
+            })
+            .collect()
+    }
+
+    /// The guest offers the PFNs of `pages` (guest physical addresses) in one buffer of `queue`.
+    fn offer_pfns(mem: &CoreVmmMemory, queue: &VirtQueue, slot: u16, pages: &[u64]) {
+        let buf = queue.desc_table + 0x800 + u64::from(slot) * 0x100;
+        let mut raw = Vec::new();
+        for &page in pages {
+            raw.extend_from_slice(&u32::try_from(page >> 12).unwrap().to_le_bytes());
+        }
+        mem.write_guest(buf, &raw).unwrap();
+        let desc = queue.desc_table + u64::from(slot) * 16;
+        mem.write_u64(desc, buf).unwrap();
+        mem.write_u32(desc + 8, raw.len() as u32).unwrap();
+        mem.write_u16(desc + 12, 0).unwrap();
+        mem.write_u16(desc + 14, 0).unwrap();
+        let idx = mem.read_u16(queue.avail_ring + 2).unwrap();
+        mem.write_u16(queue.avail_ring + 4 + u64::from(idx % 16) * 2, slot).unwrap();
+        mem.write_u16(queue.avail_ring + 2, idx.wrapping_add(1)).unwrap();
+    }
+
+    fn inflate(dev: &mut VirtioBalloonDevice, queues: &mut [VirtQueue], mem: &CoreVmmMemory, pages: &[u64]) {
+        let slot = queues[0].next_avail;
+        offer_pfns(mem, &queues[0], slot, pages);
+        assert!(dev.handle_queue_notify(0, queues, mem));
+    }
+
+    fn deflate(dev: &mut VirtioBalloonDevice, queues: &mut [VirtQueue], mem: &CoreVmmMemory, pages: &[u64]) {
+        let slot = queues[1].next_avail;
+        offer_pfns(mem, &queues[1], slot, pages);
+        assert!(dev.handle_queue_notify(1, queues, mem));
+    }
+
+    fn fill(mem: &CoreVmmMemory, gpa: u64, len: usize, byte: u8) {
+        mem.write_guest(gpa, &vec![byte; len]).unwrap();
+    }
+
+    fn read(mem: &CoreVmmMemory, gpa: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        mem.read_guest(gpa, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn balloon_inflate_takes_the_page_that_the_pfn_names_without_adding_the_ram_base() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let mut queues = balloon_queues(&mem);
+        let mut dev = VirtioBalloonDevice::default();
+        let region = mem.ram_base_gpa() + 0x80000;
+        fill(&mem, region, 0x4000, 0xaa);
+        // The guest names the page by its physical address >> 12, so the PFN already holds the RAM base.
+        inflate(&mut dev, &mut queues, &mem, &[region + 0x2000]);
+        assert_eq!(read(&mem, region + 0x2000, 4096), vec![0u8; 4096]);
+        assert_eq!(read(&mem, region, 0x2000), vec![0xaa; 0x2000]);
+        assert_eq!(read(&mem, region + 0x3000, 0x1000), vec![0xaa; 0x1000]);
+    }
+
+    #[test]
+    fn balloon_keeps_a_host_frame_until_every_page_in_it_is_inflated() {
+        let mem = CoreVmmMemory::new_mock_with_host_page_size(1 << 20, 0, 16_384);
+        let mut queues = balloon_queues(&mem);
+        let mut dev = VirtioBalloonDevice::default();
+        let frame = mem.ram_base_gpa() + 0x80000;
+        fill(&mem, frame, 0x4000, 0xaa);
+        inflate(&mut dev, &mut queues, &mem, &[frame, frame + 0x1000]);
+        inflate(&mut dev, &mut queues, &mem, &[frame + 0x2000]);
+        // Three of four pages given: the page that the guest still uses keeps its contents, and so do the others.
+        assert_eq!(read(&mem, frame, 0x4000), vec![0xaa; 0x4000]);
+        assert!(!mem.is_frame_reclaimed(frame));
+        inflate(&mut dev, &mut queues, &mem, &[frame + 0x3000]);
+        assert_eq!(read(&mem, frame, 0x4000), vec![0u8; 0x4000]);
+        assert!(mem.is_frame_reclaimed(frame));
+    }
+
+    #[test]
+    fn balloon_counts_a_page_given_twice_once() {
+        let mem = CoreVmmMemory::new_mock_with_host_page_size(1 << 20, 0, 16_384);
+        let mut queues = balloon_queues(&mem);
+        let mut dev = VirtioBalloonDevice::default();
+        let frame = mem.ram_base_gpa() + 0x80000;
+        fill(&mem, frame, 0x4000, 0xaa);
+        inflate(&mut dev, &mut queues, &mem, &[frame, frame, frame + 0x1000, frame + 0x1000]);
+        assert_eq!(read(&mem, frame, 0x4000), vec![0xaa; 0x4000]);
+        assert!(!mem.is_frame_reclaimed(frame));
+    }
+
+    #[test]
+    fn balloon_deflate_gives_the_frame_back_before_the_buffer_completes() {
+        let mem = CoreVmmMemory::new_mock_with_host_page_size(1 << 20, 0, 16_384);
+        let mut queues = balloon_queues(&mem);
+        let mut dev = VirtioBalloonDevice::default();
+        let frame = mem.ram_base_gpa() + 0x80000;
+        let all = [frame, frame + 0x1000, frame + 0x2000, frame + 0x3000];
+        inflate(&mut dev, &mut queues, &mem, &all);
+        assert!(mem.is_frame_reclaimed(frame));
+        deflate(&mut dev, &mut queues, &mem, &[frame + 0x1000]);
+        assert!(!mem.is_frame_reclaimed(frame));
+        assert_eq!(queues[1].next_used, 1);
+        // Giving the page again completes the frame again, because the others are still given.
+        inflate(&mut dev, &mut queues, &mem, &[frame + 0x1000]);
+        assert!(mem.is_frame_reclaimed(frame));
+    }
+
+    #[test]
+    fn balloon_takes_pages_of_a_plugged_virtio_mem_block_and_leaves_an_unplugged_one() {
+        let mem = CoreVmmMemory::new_mock_with_host_page_size(1 << 20, 4 << 20, 4096);
+        let mut queues = balloon_queues(&mem);
+        let mut dev = VirtioBalloonDevice::default();
+        let block = u64::from(2u32 << 20);
+        let plugged = mem.hotplug_base_gpa() + 0x1000;
+        let unplugged = mem.hotplug_base_gpa() + block + 0x1000;
+        mem.plug_hotplug_range(mem.hotplug_base_gpa(), block as usize).unwrap();
+        fill(&mem, plugged, 4096, 0xcc);
+        fill(&mem, unplugged, 4096, 0xdd);
+        inflate(&mut dev, &mut queues, &mem, &[plugged, unplugged]);
+        assert_eq!(read(&mem, plugged, 4096), vec![0u8; 4096]);
+        assert_eq!(read(&mem, unplugged, 4096), vec![0xdd; 4096]);
+        // Unplugging the block takes its frames away with it, so none stays recorded as reclaimed.
+        mem.unplug_hotplug_range(mem.hotplug_base_gpa(), block as usize).unwrap();
+        assert!(!mem.is_frame_reclaimed(plugged));
+    }
+
+    #[test]
+    fn balloon_ignores_a_pfn_outside_the_ram_that_the_host_may_reclaim() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let mut queues = balloon_queues(&mem);
+        let mut dev = VirtioBalloonDevice::default();
+        let below = 0x1000;
+        let above = mem.ram_base_gpa() + (1 << 20);
+        inflate(&mut dev, &mut queues, &mem, &[below, above, u64::from(u32::MAX) << 12]);
+        assert!(dev.inflated.frames.is_empty());
+    }
+
+    #[test]
+    fn balloon_reset_gives_back_the_frames_and_forgets_the_pages() {
+        let mem = CoreVmmMemory::new_mock_with_host_page_size(1 << 20, 0, 16_384);
+        let mut queues = balloon_queues(&mem);
+        let mut dev = VirtioBalloonDevice::default();
+        let frame = mem.ram_base_gpa() + 0x80000;
+        inflate(&mut dev, &mut queues, &mem, &[frame, frame + 0x1000, frame + 0x2000, frame + 0x3000]);
+        assert!(mem.is_frame_reclaimed(frame));
+        dev.reset(&mem);
+        assert!(!mem.is_frame_reclaimed(frame));
+        assert!(dev.inflated.frames.is_empty());
+        let mut cfg = [0u8; 4];
+        dev.read_config(4, &mut cfg);
+        assert_eq!(u32::from_le_bytes(cfg), 0);
+        // A page given after the reset starts a new count: one page does not complete the frame.
+        fill(&mem, frame, 0x4000, 0xaa);
+        inflate(&mut dev, &mut queues, &mem, &[frame]);
+        assert_eq!(read(&mem, frame, 0x4000), vec![0xaa; 0x4000]);
+    }
+
+    fn slot_with(backend: Box<dyn VirtioDeviceBackend>) -> VirtioMmioSlot {
+        VirtioMmioSlot::new(0, backend, GicSpiShadow::new(Arc::new(|_, _| Ok(()))))
+    }
+
+    fn status_after_features_ok(slot: &mut VirtioMmioSlot, mem: &CoreVmmMemory, driver_features: u32) -> u32 {
+        slot.write(0x024, &0u32.to_le_bytes(), mem);
+        slot.write(0x020, &driver_features.to_le_bytes(), mem);
+        slot.write(0x024, &1u32.to_le_bytes(), mem);
+        slot.write(0x020, &1u32.to_le_bytes(), mem); // VIRTIO_F_VERSION_1
+        slot.write(0x070, &0xbu32.to_le_bytes(), mem); // ACKNOWLEDGE | DRIVER | FEATURES_OK
+        let mut out = [0u8; 4];
+        slot.read(0x070, &mut out);
+        u32::from_le_bytes(out)
+    }
+
+    #[test]
+    fn balloon_features_ok_is_refused_unless_the_driver_accepts_must_tell_host() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let mut declined = slot_with(Box::new(VirtioBalloonDevice::default()));
+        assert_eq!(status_after_features_ok(&mut declined, &mem, 0) & 8, 0);
+        let mut accepted = slot_with(Box::new(VirtioBalloonDevice::default()));
+        assert_eq!(status_after_features_ok(&mut accepted, &mem, 1) & 8, 8);
+        // A device that requires nothing keeps `FEATURES_OK` whatever the driver accepted.
+        let mut memory_device = slot_with(Box::new(VirtioMemDevice::new(mem.hotplug_base_gpa(), 0, 2 << 20)));
+        assert_eq!(status_after_features_ok(&mut memory_device, &mem, 0) & 8, 8);
+    }
+
+    #[test]
+    fn balloon_offers_must_tell_host() {
+        let mut slot = slot_with(Box::new(VirtioBalloonDevice::default()));
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        slot.write(0x014, &0u32.to_le_bytes(), &mem);
+        let mut out = [0u8; 4];
+        slot.read(0x010, &mut out);
+        assert_eq!(u32::from_le_bytes(out) & 1, 1);
     }
 
     #[test]
