@@ -151,7 +151,7 @@ jobs:
           printf '%s  %s\n' "$CLOUD_HYPERVISOR_SHA256" cloud-hypervisor "$KERNEL_SHA256" kernel | sha256sum --check
           sudo install --mode 755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap busybox-static musl-tools virtiofsd
+          sudo apt-get install --yes bubblewrap busybox-static e2fsprogs musl-tools virtiofsd
           echo "FABRIC_TEST_KERNEL=$dir/kernel" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -184,10 +184,12 @@ jobs:
       - name: Run the live tests
         run: |
           set -euo pipefail
-          built=$(cargo test --locked -p conformance-tests --test live_microvm --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
+          built=$(cargo test --locked -p conformance-tests --test live_microvm --test live_peers --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
           binary() { jq --exit-status --raw-output --arg name "$1" 'select(.executable != null and .target.name == $name) | .executable' <<< "$built"; }
           preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
-          sudo --preserve-env="$preserved" "$(binary live_microvm)" --ignored --test-threads=1
+          for name in live_microvm live_peers; do
+            sudo --preserve-env="$preserved" "$(binary "$name")" --ignored --test-threads=1
+          done
           sudo --preserve-env="$preserved" "$(binary gate_phase1_interactive_vm)" --ignored --test-threads=1 --nocapture
 
   check-os:
