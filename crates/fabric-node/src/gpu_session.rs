@@ -588,8 +588,11 @@ mod tests {
     #[tokio::test]
     async fn a_session_runs_no_command_that_is_not_its_own() {
         let tmp = short_dir();
-        let [a, b] = &hosts(tmp.path(), &tmp.path().join("pci")).await;
-        let (mut guest, _host) = UnixStream::pair().unwrap();
+        let pci = tmp.path().join("pci");
+        // This host could give the session a device.
+        plug_in(&pci, "0000:41:00.0", NVIDIA, DISPLAY, "vfio-pci");
+        let [a, b] = &hosts(tmp.path(), &pci).await;
+        let (mut guest, _) = UnixStream::pair().unwrap();
         let waiting: &mut dyn GuestConnection = &mut guest;
         let session =
             GuestSession { daemon: a, api: GpuApi::Cuda, guest: Some(([1; 16], AsyncMutex::new(waiting))) };
