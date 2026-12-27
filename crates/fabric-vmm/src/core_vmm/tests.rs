@@ -1,6 +1,7 @@
 //! Unit tests for `core.vmm` FDT, feature masking, cross-OS gates, GICv3 snapshots, and RAM paging.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use fabric_schema::arm64_state::{
@@ -18,6 +19,7 @@ use fabric_traits::{ExecutionRuntime, RuntimeClaimSpec};
 use crate::core_vmm::devices::GicSpiShadow;
 use crate::core_vmm::driver::CoreVmmRuntime;
 use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
+use crate::core_vmm::host_tree::HostTree;
 use crate::core_vmm::memory::{CoreVmmMemory, InMemoryRamPager};
 
 #[test]
@@ -241,13 +243,16 @@ fn gic_spi_shadow_and_snapshot_cbor_roundtrip() {
     let dec: CoreVmmSnapshot = minicbor::decode(&enc).unwrap();
     assert_eq!(dec, snap);
 
-    // A host of the same profile restores it, and one whose counter ticks at another rate does not.
-    assert!(crate::core_vmm::vm::admit_snapshot(&snap, &snap.source_profile).is_ok());
-    let mut other = snap.source_profile.clone();
-    other.os = "linux".into();
-    other.host_page_size = 4096;
-    other.cntfrq_hz = 1_000_000_000;
-    assert!(crate::core_vmm::vm::admit_snapshot(&snap, &other).is_err());
+    #[cfg(unix)]
+    {
+        // A host of the same profile restores it, and one whose counter ticks at another rate does not.
+        assert!(super::vm::admit_snapshot(&snap, &snap.source_profile).is_ok());
+        let mut other = snap.source_profile.clone();
+        other.os = "linux".into();
+        other.host_page_size = 4096;
+        other.cntfrq_hz = 1_000_000_000;
+        assert!(super::vm::admit_snapshot(&snap, &other).is_err());
+    }
 }
 
 #[tokio::test]
@@ -313,21 +318,25 @@ fn fdt_prepends_guards_before_level0_init_args() {
     assert!(idx_clk < idx_dash);
 }
 
+fn tree(dir: &Path) -> HostTree {
+    HostTree::open(dir, false).unwrap()
+}
+
 #[test]
 fn virtiofs_resolves_deterministic_inode_on_fresh_instance() {
     let dir = std::env::temp_dir().join(format!("fabric-vfs-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("marker.txt");
-    std::fs::write(&marker, b"HELLO").unwrap();
+    let marker = Path::new("marker.txt");
+    std::fs::write(dir.join(marker), b"HELLO").unwrap();
 
-    let fs1 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
-    let ino1 = fs1.deterministic_inode_for(&marker);
+    let fs1 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", tree(&dir));
+    let ino1 = fs1.deterministic_inode_for(marker);
     assert!(ino1 >= 2);
 
-    let mut fs2 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
+    let mut fs2 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", tree(&dir));
     let resolved = fs2.resolve_inode(ino1);
-    assert_eq!(resolved.as_deref(), Some(marker.as_path()));
+    assert_eq!(resolved.as_deref(), Some(marker));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -356,7 +365,7 @@ fn virtiofs_fuse_create_and_mkdir_use_linux_offsets() {
     let dir = std::env::temp_dir().join(format!("fabric-vfs-create-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut dev = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
+    let mut dev = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", tree(&dir));
 
     let mut create_req = Vec::new();
     create_req.extend_from_slice(&0u32.to_le_bytes()); // len (unused by handle_fuse)

@@ -6,12 +6,18 @@
 pub mod devices;
 pub mod driver;
 pub mod fdt;
+pub mod host_tree;
 pub mod memory;
 pub mod net_nat;
 pub mod protocol;
+#[cfg(unix)]
+pub mod requests;
 pub mod shares;
 pub mod virtio;
+#[cfg(unix)]
 pub mod vm;
+#[cfg(unix)]
+pub mod vsock_services;
 
 #[cfg(test)]
 mod tests;
@@ -19,4 +25,5 @@ mod tests;
 pub use driver::{CoreVmmDriver, CoreVmmRuntime};
 pub use memory::{CoreVmmMemory, DmaPinGuard, InMemoryRamPager, RemoteRamPager};
 pub use protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
+#[cfg(unix)]
 pub use vm::CoreVmmInstance;

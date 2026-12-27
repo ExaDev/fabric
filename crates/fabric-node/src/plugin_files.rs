@@ -3,26 +3,21 @@
 //! The descriptors follow the frame of the claim in messages of one byte, each of which carries as many descriptors as the kernel takes. Nothing else reads those bytes, because the kernel closes the descriptors of a message that is read without `recvmsg`.
 
 use std::fs::File;
-use std::io::{self, IoSlice, IoSliceMut};
-use std::mem::MaybeUninit;
+use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use async_trait::async_trait;
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::ArtifactRoot;
 use fabric_traits::{FabricError, FabricResult};
-use rustix::fs::OFlags;
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+use fabric_vmm::descriptors::{
+    DESCRIPTORS_PER_MESSAGE, receive_with_descriptors, send_with_descriptors,
 };
+use rustix::fs::OFlags;
 use tokio::io::Interest;
 use tokio::net::UnixStream;
 
 use crate::plugin_supervisor::WireCasFile;
-
-/// Descriptors in one message. Linux takes 253 (`SCM_MAX_FD`), and every other Unix at least as many.
-const FILES_PER_MESSAGE: usize = 253;
 
 /// One content-addressed file of an artifact.
 #[derive(Debug)]
@@ -68,7 +63,7 @@ pub(crate) async fn send_files(stream: &UnixStream, files: &[CasFile]) -> Fabric
             ));
         }
     }
-    for batch in files.chunks(FILES_PER_MESSAGE) {
+    for batch in files.chunks(DESCRIPTORS_PER_MESSAGE) {
         let fds: Vec<BorrowedFd<'_>> = batch.iter().map(|file| file.file.as_fd()).collect();
         stream
             .async_io(Interest::WRITABLE, || send_batch(stream, &fds))
@@ -78,20 +73,9 @@ pub(crate) async fn send_files(stream: &UnixStream, files: &[CasFile]) -> Fabric
     Ok(())
 }
 
+// A stream carries descriptors only beside data. One byte is sent whole or not at all.
 fn send_batch(stream: &UnixStream, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(FILES_PER_MESSAGE))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    if !control.push(SendAncillaryMessage::ScmRights(fds)) {
-        return Err(io::Error::other("too many descriptors for one message"));
-    }
-    // A stream carries descriptors only beside data. One byte is sent whole or not at all.
-    sendmsg(
-        stream,
-        &[IoSlice::new(&[0])],
-        &mut control,
-        SendFlags::empty(),
-    )?;
-    Ok(())
+    send_with_descriptors(stream, &[0], fds).map(drop)
 }
 
 /// Receives the descriptors of the files that a frame named.
@@ -104,7 +88,7 @@ pub(crate) async fn receive_files(
     named: &[WireCasFile],
 ) -> FabricResult<Vec<CasFile>> {
     let mut files = Vec::new();
-    for batch in named.chunks(FILES_PER_MESSAGE) {
+    for batch in named.chunks(DESCRIPTORS_PER_MESSAGE) {
         let fds = stream
             .async_io(Interest::READABLE, || receive_batch(stream))
             .await
@@ -136,39 +120,10 @@ pub(crate) async fn receive_files(
 }
 
 fn receive_batch(stream: &UnixStream) -> io::Result<Vec<OwnedFd>> {
-    #[cfg(target_os = "linux")]
-    let flags = RecvFlags::CMSG_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = RecvFlags::empty();
-    let mut byte = [0];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(FILES_PER_MESSAGE))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let message = recvmsg(
-        stream,
-        &mut [IoSliceMut::new(&mut byte)],
-        &mut control,
-        flags,
-    )?;
-    let mut fds = Vec::new();
-    for item in control.drain() {
-        if let RecvAncillaryMessage::ScmRights(received) = item {
-            fds.extend(received);
-        }
+    match receive_with_descriptors(stream, &mut [0])? {
+        (0, _) => Err(io::ErrorKind::UnexpectedEof.into()),
+        (_, fds) => Ok(fds),
     }
-    if message.bytes == 0 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    if message.flags.contains(ReturnFlags::CTRUNC) {
-        return Err(io::Error::other(
-            "the kernel dropped descriptors, as it does at the limit of open files",
-        ));
-    }
-    // Only Linux can set the flag while it installs the descriptor.
-    #[cfg(not(target_os = "linux"))]
-    for fd in &fds {
-        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
-    }
-    Ok(fds)
 }
 
 fn failed<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> FabricError {
@@ -208,7 +163,7 @@ mod tests {
     #[tokio::test]
     async fn more_files_than_one_message_takes_arrive_in_order_between_other_bytes() {
         let tmp = tempfile::tempdir().unwrap();
-        let files: Vec<_> = (0..=FILES_PER_MESSAGE)
+        let files: Vec<_> = (0..=DESCRIPTORS_PER_MESSAGE)
             .map(|index| stored(tmp.path(), format!("chunk {index}").as_bytes()))
             .collect();
         let (mut host, mut plugin) = UnixStream::pair().unwrap();
