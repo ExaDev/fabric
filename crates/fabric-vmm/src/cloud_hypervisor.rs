@@ -1407,62 +1407,6 @@ impl VmmDriver for CloudHypervisorDriver {
     }
 }
 
-/// QEMU `/dev/kvm` fallback launcher matching Cloud Hypervisor guest flags on ARM64 & x86_64.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QemuKvmLauncher {
-    pub binary_path: PathBuf,
-    pub arch: String,
-}
-
-impl QemuKvmLauncher {
-    pub fn host_default() -> Self {
-        let arch = std::env::consts::ARCH.to_string();
-        let bin = match arch.as_str() {
-            "x86_64" => "qemu-system-x86_64",
-            _ => "qemu-system-aarch64",
-        };
-        Self {
-            binary_path: PathBuf::from(bin),
-            arch,
-        }
-    }
-
-    pub fn build_args(&self, spec: &LiveKvmVmSpec) -> Vec<String> {
-        let mem_mib = (spec.memory_bytes / (1024 * 1024)).max(128);
-        let mut args = match self.arch.as_str() {
-            "x86_64" => vec![
-                "-machine".into(),
-                "q35,accel=kvm".into(),
-                "-cpu".into(),
-                "host".into(),
-            ],
-            _ => vec![
-                "-machine".into(),
-                "virt,accel=kvm".into(),
-                "-cpu".into(),
-                "host".into(),
-            ],
-        };
-        args.extend([
-            "-nographic".into(),
-            "-no-reboot".into(),
-            "-smp".into(),
-            spec.vcpus.max(1).to_string(),
-            "-m".into(),
-            mem_mib.to_string(),
-            "-kernel".into(),
-            spec.kernel_path.display().to_string(),
-            "-append".into(),
-            spec.cmdline.clone(),
-        ]);
-        if let Some(initrd) = &spec.initrd_path {
-            args.push("-initrd".into());
-            args.push(initrd.display().to_string());
-        }
-        args
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
