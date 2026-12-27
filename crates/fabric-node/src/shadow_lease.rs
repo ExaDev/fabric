@@ -298,11 +298,12 @@ impl PrimaryLease {
         }
     }
 
-    /// The voters ended the session. A VM that was stopped for the lease runs again.
-    pub(crate) fn release(&self) {
+    /// The voters ended the session. A VM that was stopped for the lease runs again before this returns, so it does not start later against someone who stops it next.
+    pub(crate) async fn release(&self) {
         self.released.store(true, Ordering::Release);
         self.output.output().release();
         self.over.stop();
+        self.apply().await;
     }
 
     /// Stop the renewals. A VM that is stopped stays so, because its shadow may take over.
@@ -397,8 +398,8 @@ pub(crate) mod tests {
         assert_eq!(lease.anchor(), BootTime::from_millis(500));
     }
 
-    #[test]
-    fn a_primary_is_fenced_at_its_threshold_once_its_shadow_can_take_over() {
+    #[tokio::test]
+    async fn a_primary_is_fenced_at_its_threshold_once_its_shadow_can_take_over() {
         let (_, lease) = lease(2);
         let sent = BootTime::from_millis(1_000);
         lease.acknowledge(VOTERS[1], sent);
@@ -407,7 +408,7 @@ pub(crate) mod tests {
         lease.commit(FIRST_HELD_EPOCH, 1);
         assert!(!lease.is_fenced(BootTime::from_millis(deadline.as_millis() - 1)));
         assert!(lease.is_fenced(deadline));
-        lease.release();
+        lease.release().await;
         assert!(!lease.is_fenced(deadline));
         lease.supersede();
         assert!(lease.is_fenced(sent));
@@ -472,7 +473,7 @@ pub(crate) mod tests {
         let failed = lease.with_vm_stopped(3, async { FabricResult::<()>::Err(FabricError::Transport("no snapshot".into())) });
         failed.await.unwrap_err();
         assert_eq!(lease.output.output().held(), 0);
-        lease.release();
+        lease.release().await;
         assert!(passes().await);
     }
 
@@ -482,10 +483,11 @@ pub(crate) mod tests {
             let (vm, lease) = lease(2);
             lease.commit(FIRST_HELD_EPOCH, 1);
             lease.apply().await;
-            if released { lease.release() } else { lease.end() }
-            lease.keep_fenced().await;
+            if released { lease.release().await } else { lease.end() }
             let expected: &[bool] = if released { &[false, true] } else { &[false] };
             assert_eq!(vm.seen(), expected);
+            lease.keep_fenced().await;
+            assert_eq!(vm.seen(), expected, "whoever stopped the VM since then is not undone");
             assert!(!lease.finished().await);
         }
     }

@@ -559,10 +559,12 @@ impl FabricDaemon {
         let others: Vec<String> = voters.others().collect();
         let count = others.len() + 1;
         self.ask_voters(others, count, &req).await?;
-        if let Some(st) = self.shadow_sessions.lock().await.get(&voters.vm_name).filter(|st| st.mig_id == voters.mig_id) {
-            if let Some(lease) = &st.lease {
-                lease.release();
-            }
+        let lease = {
+            let sessions = self.shadow_sessions.lock().await;
+            sessions.get(&voters.vm_name).filter(|st| st.mig_id == voters.mig_id).and_then(|st| st.lease.clone())
+        };
+        if let Some(lease) = lease {
+            lease.release().await;
         }
         Ok(FenceEvidence::WitnessMajority)
     }
