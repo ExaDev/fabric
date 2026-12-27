@@ -10,19 +10,122 @@ use std::sync::Mutex;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::{
-    EntityId, FabricId, SecondaryFleetBinding, derive_entity_id, derive_wg_vip,
+    EntityId, FabricId, HostId, SecondaryFleetBinding, derive_entity_id, derive_wg_vip,
 };
 use fabric_schema::lease::Digest32;
-use fabric_schema::runtime::AttestationProfile;
+use fabric_schema::runtime::{AttestationProfile, ConfidentialPosture};
 use fabric_traits::{FabricError, FabricResult};
+use fabric_vmm::confidential::OfflinePccsCrlCache;
+use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const FLEET_INVITE_AAD: &[u8] = b"fabric/roaming/fleet-invite/v1";
+pub const FLEET_INVITE_AAD: &[u8] = b"fabric/roaming/fleet-invite/v2";
+
+/// What a fleet lets into itself. The fleet signs it, so a session that joins cannot claim to join under another rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct FleetInvite {
+    #[n(0)]
+    pub fabric_id: FabricId,
+    #[n(1)]
+    pub confidential: ConfidentialPosture,
+    /// Whether a session needs an artefact whose digest is signed.
+    #[n(2)]
+    pub signed_digest_only: bool,
+}
+
+impl FleetInvite {
+    pub fn sign(&self, key: &SigningKey) -> FabricResult<CoseSign1Envelope> {
+        let payload = minicbor::to_vec(self)
+            .map_err(|e| FabricError::InvalidState(format!("encode a fleet invitation: {e}")))?;
+        let signer = HostId(key.verifying_key().to_bytes());
+        Ok(CoseSign1Envelope::sign_ed25519(key, signer, None, payload, FLEET_INVITE_AAD)?)
+    }
+
+    /// The invitation in `envelope`, which the holder of `key` has signed.
+    pub fn verify(envelope: &CoseSign1Envelope, key: &VerifyingKey) -> FabricResult<Self> {
+        envelope.verify_ed25519(key, FLEET_INVITE_AAD)?;
+        minicbor::decode(&envelope.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode a fleet invitation: {e}")))
+    }
+}
+
+/// The file of [`FleetPolicy`] in the state directory.
+const FLEET_POLICY_FILE: &str = "fleet_policy.json";
+
+/// The rules that this host puts into the invitations that it signs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FleetPolicy {
+    pub confidential: ConfidentialPosture,
+    pub signed_digest_only: bool,
+}
+
+impl FleetPolicy {
+    /// Read the policy from the state directory. The defaults hold if its file is absent.
+    pub fn load(state_dir: &Path) -> FabricResult<Self> {
+        let path = state_dir.join(FLEET_POLICY_FILE);
+        match fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| FabricError::InvalidState(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(FabricError::Transport(format!("read {}: {e}", path.display()))),
+        }
+    }
+
+    pub const fn invite(self, fabric_id: FabricId) -> FleetInvite {
+        let Self { confidential, signed_digest_only } = self;
+        FleetInvite { fabric_id, confidential, signed_digest_only }
+    }
+}
+
+/// How the microVM of a session comes into a fleet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TetherStart {
+    /// It runs on as it is, with its memory.
+    Live,
+    /// It boots from the merged files of the session, without the memory that it had.
+    ColdBoot,
+}
+
+/// The quote of the confidential VM that is to run a session.
+#[derive(Debug, Clone, Copy)]
+pub struct TeeEvidence<'a> {
+    pub quote: &'a CoseSign1Envelope,
+    /// The challenge that the caller gave out for this quote.
+    pub nonce: &'a [u8; 32],
+    pub collateral: &'a OfflinePccsCrlCache,
+}
+
+/// What decides whether a session may join a fleet.
+#[derive(Debug, Clone, Copy)]
+pub struct TetherAdmission<'a> {
+    pub session_id: [u8; 16],
+    pub target_fabric_id: FabricId,
+    pub explicit_user_approval: bool,
+    pub fleet_invite: &'a CoseSign1Envelope,
+    pub fleet_verifying_key: &'a VerifyingKey,
+    /// The host that is to run the session.
+    pub host: HostId,
+    /// The hosts of the owner of the session.
+    pub owned_hosts: &'a BTreeSet<HostId>,
+    pub start: TetherStart,
+    /// `None` for a session that does not run in a confidential VM in the fleet.
+    pub evidence: Option<TeeEvidence<'a>>,
+    pub now_boot: BootTime,
+}
+
+/// The key that the key of a session is encrypted with, and the one that it is to be encrypted with in the fleet.
+#[derive(Debug, Clone, Copy)]
+pub struct TetherKeys<'a> {
+    pub standalone_kek: &'a [u8; 32],
+    pub fleet_kek: &'a [u8; 32],
+}
 
 /// Policy governing whether a local-first or untethered session may join a fleet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,25 +469,54 @@ impl RoamingSessionManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Check that the session may join the fleet as `admission` says, and change nothing.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when the join policy of the session or the signed rules of the fleet refuse it.
+    pub fn admit(&self, admission: &TetherAdmission<'_>) -> FabricResult<()> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
+        let sess = guard
+            .get(&admission.session_id)
+            .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
+        admitted_profile(sess, admission).map(drop)
+    }
+
+    /// Join the session to a fleet, if [`Self::admit`] accepts it. A session that is refused, or whose key does not open, stays as it was.
     pub fn tether(
         &self,
-        session_id: [u8; 16],
-        target_fabric_id: FabricId,
-        explicit_user_approval: bool,
-        fleet_invite: &CoseSign1Envelope,
-        fleet_verifying_key: &VerifyingKey,
-        standalone_kek: &[u8; 32],
-        fleet_kek: &[u8; 32],
-        now_boot: BootTime,
+        admission: &TetherAdmission<'_>,
+        keys: &TetherKeys<'_>,
     ) -> FabricResult<TetherReceipt> {
-        fleet_invite.verify_ed25519(fleet_verifying_key, FLEET_INVITE_AAD)?;
-        if fleet_invite.payload != target_fabric_id.0 {
-            return Err(FabricError::Denied(
-                "fleet invitation payload mismatches target_fabric_id".into(),
-            ));
-        }
+        self.tether_tree(admission, keys, None)
+    }
 
+    /// Join the session to a fleet with the files in `hydration_dir` as its local ones, and write the merged files there.
+    pub fn tether_from_disk(
+        &self,
+        hydration_dir: &Path,
+        admission: &TetherAdmission<'_>,
+        keys: &TetherKeys<'_>,
+    ) -> FabricResult<TetherReceipt> {
+        let disk_tree =
+            if hydration_dir.exists() { Some(read_tree_from_disk(hydration_dir)?) } else { None };
+        let receipt = self.tether_tree(admission, keys, disk_tree)?;
+        let snapshot = self.get_session(admission.session_id)?;
+        write_tree_durable(hydration_dir, &snapshot.local_overlay)?;
+        Ok(receipt)
+    }
+
+    /// `disk_tree` replaces the local files of the session.
+    fn tether_tree(
+        &self,
+        admission: &TetherAdmission<'_>,
+        keys: &TetherKeys<'_>,
+        disk_tree: Option<BTreeMap<String, Vec<u8>>>,
+    ) -> FabricResult<TetherReceipt> {
+        let TetherAdmission { session_id, target_fabric_id, now_boot, .. } = *admission;
         let mut guard = self
             .sessions
             .lock()
@@ -393,45 +525,21 @@ impl RoamingSessionManager {
             .get_mut(&session_id)
             .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
 
-        match &sess.join_policy {
-            JoinPolicy::Never => {
-                return Err(FabricError::Denied(
-                    "session JoinPolicy::Never prohibits fleet tether".into(),
-                ));
-            }
-            JoinPolicy::Manual => {
-                if !explicit_user_approval {
-                    return Err(FabricError::Denied(
-                        "JoinPolicy::Manual requires explicit operator approval".into(),
-                    ));
-                }
-            }
-            JoinPolicy::AutoOnTrustedFleet { allowed_fleets } => {
-                if !allowed_fleets.contains(&target_fabric_id) {
-                    return Err(FabricError::Denied(format!(
-                        "target fleet '{}' is not in AutoOnTrustedFleet allowlist",
-                        target_fabric_id.to_hex()
-                    )));
-                }
-            }
-        }
-
-        if sess.signed_digest_only && !sess.artifact_signed {
-            return Err(FabricError::Denied(
-                "signed_digest_only session rejects unsigned artifact on tether".into(),
-            ));
-        }
-
-        // Before anything changes, since the key opens only with the right one.
+        // Both before anything changes: the rules of the fleet, and the key, which opens only with the right one.
+        let profile = admitted_profile(sess, admission)?;
         let new_epoch = sess.dek_envelope.key_epoch.saturating_add(1);
         let new_scope = format!("fleet:{}", target_fabric_id.to_hex());
         sess.dek_envelope = SessionDekEnvelope::seal(
-            &*sess.dek_envelope.open(standalone_kek, session_id)?,
-            fleet_kek,
+            &*sess.dek_envelope.open(keys.standalone_kek, session_id)?,
+            keys.fleet_kek,
             session_id,
             new_scope.clone(),
             new_epoch,
         )?;
+        sess.attestation_profile = profile;
+        if let Some(tree) = disk_tree {
+            sess.local_overlay = tree;
+        }
 
         // Collision-free target fleet wg_vip + IFA_F_DEPRECATED transition binding.
         let fleet_vip = derive_wg_vip(target_fabric_id, &sess.entity_id).octets();
@@ -466,46 +574,69 @@ impl RoamingSessionManager {
             tethered_at_boot: now_boot,
         })
     }
+}
 
-    /// Scan local edits from `hydration_dir`, reconcile against fleet updates, and flush durably.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tether_from_disk(
-        &self,
-        session_id: [u8; 16],
-        hydration_dir: &Path,
-        target_fabric_id: FabricId,
-        explicit_user_approval: bool,
-        fleet_invite: &CoseSign1Envelope,
-        fleet_verifying_key: &VerifyingKey,
-        standalone_kek: &[u8; 32],
-        fleet_kek: &[u8; 32],
-        now_boot: BootTime,
-    ) -> FabricResult<TetherReceipt> {
-        if hydration_dir.exists() {
-            let disk_tree = read_tree_from_disk(hydration_dir)?;
-            let mut guard = self
-                .sessions
-                .lock()
-                .map_err(|_| FabricError::Transport("sessions lock poisoned".into()))?;
-            let sess = guard
-                .get_mut(&session_id)
-                .ok_or_else(|| FabricError::NotFound("unknown roaming session".into()))?;
-            sess.local_overlay = disk_tree;
-        }
-        let receipt = self.tether(
-            session_id,
-            target_fabric_id,
-            explicit_user_approval,
-            fleet_invite,
-            fleet_verifying_key,
-            standalone_kek,
-            fleet_kek,
-            now_boot,
-        )?;
-        let snapshot = self.get_session(session_id)?;
-        write_tree_durable(hydration_dir, &snapshot.local_overlay)?;
-        Ok(receipt)
+/// The attestation profile that the session has in the fleet, if its join policy and the rules of the fleet admit it.
+fn admitted_profile(
+    sess: &RoamingSessionState,
+    admission: &TetherAdmission<'_>,
+) -> FabricResult<AttestationProfile> {
+    let denied = |reason: &str| Err(FabricError::Denied(reason.into()));
+    let invite = FleetInvite::verify(admission.fleet_invite, admission.fleet_verifying_key)?;
+    if invite.fabric_id != admission.target_fabric_id {
+        return denied("the invitation is for another fleet");
     }
+    match &sess.join_policy {
+        JoinPolicy::Never => {
+            return denied("session JoinPolicy::Never prohibits fleet tether");
+        }
+        JoinPolicy::Manual => {
+            if !admission.explicit_user_approval {
+                return denied("JoinPolicy::Manual requires explicit operator approval");
+            }
+        }
+        JoinPolicy::AutoOnTrustedFleet { allowed_fleets } => {
+            if !allowed_fleets.contains(&invite.fabric_id) {
+                return denied("target fleet is not in AutoOnTrustedFleet allowlist");
+            }
+        }
+    }
+    if (sess.signed_digest_only || invite.signed_digest_only) && !sess.artifact_signed {
+        return denied("signed_digest_only refuses an unsigned artifact on tether");
+    }
+
+    let confidential_vm = match &admission.evidence {
+        Some(TeeEvidence { quote, nonce, collateral }) => {
+            let quote = collateral.verify_quote_offline(quote, nonce, admission.now_boot)?;
+            let Some(tee_kind) = quote.tee_kind.vm_name() else {
+                return denied("the quote of a device does not attest a VM");
+            };
+            Some(AttestationProfile::HardwareTeeQuote { tee_kind: tee_kind.into() })
+        }
+        None => None,
+    };
+    let was_confidential =
+        matches!(sess.attestation_profile, AttestationProfile::HardwareTeeQuote { .. });
+    match invite.confidential {
+        ConfidentialPosture::Required if confidential_vm.is_none() => {
+            return denied("the fleet takes only sessions in an attested confidential VM");
+        }
+        ConfidentialPosture::Opportunistic
+            if confidential_vm.is_none() && !admission.owned_hosts.contains(&admission.host) =>
+        {
+            return denied("outside a confidential VM the fleet takes a session only on a host of its owner");
+        }
+        _ => {}
+    }
+    // Memory never crosses the boundary: what a host could have read or written is not to be inside a confidential VM, and the other way around.
+    if admission.start == TetherStart::Live && was_confidential != confidential_vm.is_some() {
+        return denied("a session enters or leaves a confidential VM only by a cold boot");
+    }
+    Ok(match confidential_vm {
+        Some(profile) => profile,
+        None if was_confidential => AttestationProfile::SignedArtifactOnly,
+        None => sess.attestation_profile.clone(),
+    })
 }
 
 fn three_way_reconcile(

@@ -93,6 +93,23 @@ pub enum AttestationProfile {
     SignedWorkerQuote,
 }
 
+/// How far a workload trusts the hosts that run it with its memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConfidentialPosture {
+    /// Any host that the other rules admit.
+    #[default]
+    #[n(0)]
+    Standard,
+    /// An attested confidential VM, or a host of the owner of the workload.
+    #[n(1)]
+    Opportunistic,
+    /// Only an attested confidential VM.
+    #[n(2)]
+    Required,
+}
+
 /// Open media type identifier (`application/vnd.*`) decoupling CAS artifacts from OCI.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,

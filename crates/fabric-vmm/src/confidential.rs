@@ -118,6 +118,19 @@ pub enum TeeKind {
     GpuSpdm,
 }
 
+impl TeeKind {
+    /// The name in an `AttestationProfile` of a confidential VM of this kind, `None` for a kind that attests a device.
+    #[must_use]
+    pub const fn vm_name(self) -> Option<&'static str> {
+        match self {
+            Self::SevSnp => Some("sev-snp"),
+            Self::IntelTdx => Some("intel-tdx"),
+            Self::ArmCca => Some("arm-cca"),
+            Self::GpuSpdm => None,
+        }
+    }
+}
+
 /// Hardware clock, PMC, and PCIe TDISP feature flags verified inside a TEE quote.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]

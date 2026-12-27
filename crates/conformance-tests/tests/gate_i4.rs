@@ -19,7 +19,8 @@ use fabric_adopt::{ADOPTION_GRANT_AAD, AdoptionGrant, FabricAdoptBridge};
 use fabric_node::plugin_files::{CasFile, CasFiles};
 use fabric_node::plugin_supervisor::{PluginRuntime, PluginServer, RuntimePluginSupervisor};
 use fabric_node::roaming::{
-    FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager,
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
 };
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
@@ -523,26 +524,24 @@ fn gate_i4_roaming_untether_tether_vip_deprecation_and_offline_sync() {
     mgr.record_fleet_edit(sess_id, "fleet-new.txt", b"from-fleet".to_vec())
         .unwrap();
 
-    let (fleet_host, fleet_sk) = keypair(99);
-    let invite = CoseSign1Envelope::sign_ed25519(
-        &fleet_sk,
-        fleet_host,
-        None,
-        target_fab.0.to_vec(),
-        FLEET_INVITE_AAD,
-    )
-    .unwrap();
+    let (_, fleet_sk) = keypair(99);
+    let invite = FleetPolicy::default().invite(target_fab).sign(&fleet_sk).unwrap();
 
     let tethered = mgr
         .tether(
-            sess_id,
-            target_fab,
-            false,
-            &invite,
-            &fleet_sk.verifying_key(),
-            &standalone_kek,
-            &fleet_kek,
-            BootTime::from_millis(30_000),
+            &TetherAdmission {
+                session_id: sess_id,
+                target_fabric_id: target_fab,
+                explicit_user_approval: false,
+                fleet_invite: &invite,
+                fleet_verifying_key: &fleet_sk.verifying_key(),
+                host: HostId([1; 32]),
+                owned_hosts: &BTreeSet::new(),
+                start: TetherStart::Live,
+                evidence: None,
+                now_boot: BootTime::from_millis(30_000),
+            },
+            &TetherKeys { standalone_kek: &standalone_kek, fleet_kek: &fleet_kek },
         )
         .unwrap();
     assert_eq!(tethered.phase, RoamingPhase::TetheredToFleet);
