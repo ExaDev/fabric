@@ -10,6 +10,8 @@ pub mod hvf_driver;
 pub mod hvf_vmm;
 pub mod iokit_preempt;
 pub mod network_path;
+#[cfg(target_os = "macos")]
+pub mod vmm_sandbox;
 pub mod vz_driver;
 
 use std::path::Path;

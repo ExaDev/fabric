@@ -26,3 +26,8 @@ tokio = { version = "1", features = ["net"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
+
+# A process with the threads of the test harness cannot enter the jail.
+[[test]]
+name = "vmm_jail"
+harness = false
