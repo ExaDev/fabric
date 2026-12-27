@@ -59,6 +59,7 @@ use crate::shadow_live::{
 use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
 use crate::shadow_pacing::{EpochPacer, EpochSent};
 use crate::shadow_votes::ShadowVoters;
+use crate::sizing::MAX_FLEET_SWAP_BYTES;
 use crate::stop_signal::StopSignal;
 use crate::usage_receipts::parse_vm_id;
 use crate::workspace::{WorkspaceBundleManifest, owner_store};
@@ -452,6 +453,8 @@ impl FabricDaemon {
             use_mmio_timer_24mhz: true,
             max_vcpus,
             max_memory_bytes,
+            // The same for each VM, whatever share of it `fabric.swap_mb` lets the guest use, so that a guest that is restored finds the disk that it knows.
+            swap_bytes: (!unmodified).then_some(MAX_FLEET_SWAP_BYTES),
         }
     }
 
