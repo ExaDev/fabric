@@ -1,7 +1,9 @@
 //! Isolated Tier B Linux kernel FFI crate (`nbd`, `seccomp_unotify`, KVM ARM64 VMM, `userfaultfd`, and process state).
 
 pub mod descriptors;
+pub mod kvm_dirty;
 pub mod kvm_uffd;
+pub mod kvm_vgic;
 pub mod kvm_vmm;
 pub mod nbd;
 pub mod network_namespace;
