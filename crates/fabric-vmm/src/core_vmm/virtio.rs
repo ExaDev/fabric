@@ -2,10 +2,8 @@
 //! `virtio-net`, `virtio-rng`, `virtio-fs`) backed by `CoreVmmMemory::pin_range` DMA guards.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -16,8 +14,11 @@ use fabric_schema::arm64_state::{
 };
 
 use crate::core_vmm::devices::GicSpiShadow;
+use crate::core_vmm::host_tree::{HostAttributes, HostFileKind, HostTree};
 use crate::core_vmm::memory::CoreVmmMemory;
-use crate::guest_owner::{GuestOwner, OwnerStore, with_owner_access};
+#[cfg(unix)]
+use crate::core_vmm::vsock_services::{VsockPorts, VsockServices};
+use crate::guest_owner::GuestOwner;
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 const VIRTIO_MMIO_VERSION: u32 = 2;
@@ -423,12 +424,8 @@ pub struct VirtioBlkDevice {
 }
 
 impl VirtioBlkDevice {
-    pub fn open(path: &Path, readonly: bool) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(!readonly)
-            .open(path)
-            .map_err(|e| format!("open virtio-blk {}: {e}", path.display()))?;
+    /// The disk that is in `file`, which is open for writing too unless the disk is `readonly`.
+    pub fn new(file: File, readonly: bool) -> Result<Self, String> {
         let len = file
             .metadata()
             .map_err(|e| format!("stat virtio-blk: {e}"))?
@@ -655,17 +652,8 @@ pub struct VirtioNetDevice {
 }
 
 impl VirtioNetDevice {
-    pub fn new(mac: [u8; 6], net_sock_path: Option<&Path>) -> Self {
-        #[cfg(unix)]
-        let listener = net_sock_path.and_then(|p| {
-            let _ = fs::remove_file(p);
-            let l = UnixListener::bind(p).ok()?;
-            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
-            let _ = l.set_nonblocking(true);
-            Some(l)
-        });
-        #[cfg(not(unix))]
-        let _ = net_sock_path;
+    /// A network of the VM with the gateway alone. `listener` takes connections that carry the frames of a further host, and does not block.
+    pub fn new(mac: [u8; 6], #[cfg(unix)] listener: Option<UnixListener>) -> Self {
         Self {
             mac,
             #[cfg(unix)]
@@ -950,7 +938,7 @@ pub struct VirtioVsockDevice {
     #[cfg(unix)]
     listener: Option<UnixListener>,
     #[cfg(unix)]
-    base_sock_path: Option<PathBuf>,
+    services: Option<VsockServices>,
     #[cfg(unix)]
     next_host_port: u32,
     #[cfg(unix)]
@@ -959,28 +947,21 @@ pub struct VirtioVsockDevice {
 }
 
 impl VirtioVsockDevice {
-    pub fn new(guest_cid: u64, vsock_sock_path: Option<&Path>) -> Self {
+    /// `host` has where the host connects to the guest, which does not block, and what connects the guest to the services of the host.
+    pub fn new(guest_cid: u64, #[cfg(unix)] host: Option<(UnixListener, VsockServices)>) -> Self {
         #[cfg(unix)]
-        let listener = vsock_sock_path.and_then(|p| {
-            let _ = fs::remove_file(p);
-            let l = UnixListener::bind(p).ok()?;
-            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
-            let _ = l.set_nonblocking(true);
-            Some(l)
-        });
+        let (listener, services) = host.unzip();
         #[cfg(unix)]
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
-        #[cfg(not(unix))]
-        let _ = vsock_sock_path;
         Self {
             guest_cid,
             #[cfg(unix)]
             listener,
             #[cfg(unix)]
-            base_sock_path: vsock_sock_path.map(Path::to_path_buf),
+            services,
             #[cfg(unix)]
             next_host_port: 20_000 + (seed % 30_000),
             #[cfg(unix)]
@@ -997,6 +978,7 @@ impl VirtioVsockDevice {
 
     #[cfg(unix)]
     fn poll_host_sockets(&mut self) {
+        self.take_connected_services();
         if let Some(ref listener) = self.listener {
             while let Ok((s, _)) = listener.accept() {
                 let _ = s.set_nonblocking(true);
@@ -1171,6 +1153,61 @@ impl VirtioVsockDevice {
         self.rx_queue.extend(pending_rx);
     }
 
+    /// Tell the guest that no service of the host is at `host_port`.
+    #[cfg(unix)]
+    fn refuse_connection(&mut self, host_port: u32, guest_port: u32) {
+        self.rx_queue.push_back(VsockPacket {
+            src_cid: 2,
+            dst_cid: self.guest_cid,
+            src_port: host_port,
+            dst_port: guest_port,
+            op: VSOCK_OP_RST,
+            flags: 0,
+            buf_alloc: 0,
+            fwd_cnt: 0,
+            payload: Vec::new(),
+        });
+    }
+
+    /// Complete the connections to services of the host that were answered since the last time.
+    #[cfg(unix)]
+    fn take_connected_services(&mut self) {
+        while let Some(answer) = self.services.as_mut().and_then(VsockServices::answered) {
+            let VsockPorts { host, guest } = answer.ports;
+            let Some(stream) = answer.stream.filter(|stream| stream.set_nonblocking(true).is_ok()) else {
+                self.refuse_connection(host, guest);
+                continue;
+            };
+            self.conns.insert(
+                (host, guest),
+                VsockConn {
+                    stream,
+                    guest_port: guest,
+                    host_port: host,
+                    connected: true,
+                    fwd_cnt: 0,
+                    peer_buf_alloc: answer.buf_alloc,
+                    peer_fwd_cnt: answer.fwd_cnt,
+                    tx_cnt: 0,
+                    credit_req_sent: false,
+                    handshake_buf: Vec::new(),
+                    ready: true,
+                },
+            );
+            self.rx_queue.push_back(VsockPacket {
+                src_cid: 2,
+                dst_cid: self.guest_cid,
+                src_port: host,
+                dst_port: guest,
+                op: VSOCK_OP_RESPONSE,
+                flags: 0,
+                buf_alloc: VSOCK_BUF_ALLOC,
+                fwd_cnt: 0,
+                payload: Vec::new(),
+            });
+        }
+    }
+
     #[cfg(unix)]
     fn handle_tx_packet(&mut self, pkt: VsockPacket) {
         let key = (pkt.dst_port, pkt.src_port);
@@ -1183,55 +1220,11 @@ impl VirtioVsockDevice {
         }
         match pkt.op {
             VSOCK_OP_REQUEST => {
-                // Guest-initiated connection to host service (<vsock_sock>_<dst_port>).
-                let Some(ref base) = self.base_sock_path else {
-                    return;
-                };
-                let target = PathBuf::from(format!("{}_{}", base.display(), pkt.dst_port));
-                match UnixStream::connect(&target) {
-                    Ok(s) => {
-                        let _ = s.set_nonblocking(true);
-                        self.conns.insert(
-                            key,
-                            VsockConn {
-                                stream: s,
-                                guest_port: pkt.src_port,
-                                host_port: pkt.dst_port,
-                                connected: true,
-                                fwd_cnt: 0,
-                                peer_buf_alloc: pkt.buf_alloc,
-                                peer_fwd_cnt: pkt.fwd_cnt,
-                                tx_cnt: 0,
-                                credit_req_sent: false,
-                                handshake_buf: Vec::new(),
-                                ready: true,
-                            },
-                        );
-                        self.rx_queue.push_back(VsockPacket {
-                            src_cid: 2,
-                            dst_cid: self.guest_cid,
-                            src_port: pkt.dst_port,
-                            dst_port: pkt.src_port,
-                            op: VSOCK_OP_RESPONSE,
-                            flags: 0,
-                            buf_alloc: VSOCK_BUF_ALLOC,
-                            fwd_cnt: 0,
-                            payload: Vec::new(),
-                        });
-                    }
-                    Err(_) => {
-                        self.rx_queue.push_back(VsockPacket {
-                            src_cid: 2,
-                            dst_cid: self.guest_cid,
-                            src_port: pkt.dst_port,
-                            dst_port: pkt.src_port,
-                            op: VSOCK_OP_RST,
-                            flags: 0,
-                            buf_alloc: 0,
-                            fwd_cnt: 0,
-                            payload: Vec::new(),
-                        });
-                    }
+                let asked = self.services.as_mut().is_some_and(|services| {
+                    services.ask(VsockPorts { host: pkt.dst_port, guest: pkt.src_port }, pkt.buf_alloc, pkt.fwd_cnt)
+                });
+                if !asked {
+                    self.refuse_connection(pkt.dst_port, pkt.src_port);
                 }
             }
             VSOCK_OP_RESPONSE => {
@@ -1467,7 +1460,7 @@ fn linux_errno(raw: i32) -> Option<i32> {
 
 pub struct VirtioFsDevice {
     tag: [u8; 36],
-    root: PathBuf,
+    tree: HostTree,
     next_fh: u64,
     ino_to_path: BTreeMap<u64, PathBuf>,
     path_to_ino: BTreeMap<PathBuf, u64>,
@@ -1485,31 +1478,31 @@ struct ShareOf {
 }
 
 impl VirtioFsDevice {
-    pub fn new(tag_str: &str, root: &Path) -> Self {
+    /// Serve the whole of `tree` as the device with the tag `tag_str`.
+    pub fn new(tag_str: &str, tree: HostTree) -> Self {
         let mut tag = [0u8; 36];
         let b = tag_str.as_bytes();
         let n = b.len().min(36);
         tag[..n].copy_from_slice(&b[..n]);
-        let _ = fs::create_dir_all(root);
-        Self::serving(tag, root, None)
+        Self::serving(tag, tree, None)
     }
 
-    /// Serve the file or directory `source` of the host as the share `number` of a device with several.
-    pub(super) fn share(number: u16, source: &Path, read_only: bool) -> Self {
-        Self::serving([0; 36], source, Some(ShareOf { number, read_only }))
+    /// Serve `tree` as the share `number` of a device with several.
+    pub(super) fn share(number: u16, tree: HostTree, read_only: bool) -> Self {
+        Self::serving([0; 36], tree, Some(ShareOf { number, read_only }))
     }
 
-    fn serving(tag: [u8; 36], root: &Path, share: Option<ShareOf>) -> Self {
+    fn serving(tag: [u8; 36], tree: HostTree, share: Option<ShareOf>) -> Self {
         let mut device = Self {
             tag,
-            root: root.to_path_buf(),
+            tree,
             next_fh: 1,
             ino_to_path: BTreeMap::new(),
             path_to_ino: BTreeMap::new(),
             handles: BTreeMap::new(),
             share,
         };
-        device.register_path(root.to_path_buf());
+        device.register_path(PathBuf::new());
         device
     }
 
@@ -1523,11 +1516,11 @@ impl VirtioFsDevice {
 
     /// The reply to a lookup of the root of this file system in the directory above it.
     pub(super) fn root_entry(&self) -> Result<Vec<u8>, i32> {
-        Ok(Self::encode_entry(self.own_node(1), &self.stat(&self.root)?))
+        Ok(Self::encode_entry(self.own_node(1), &self.stat(Path::new(""))?))
     }
 
     pub(super) fn serves_directory(&self) -> bool {
-        self.root.is_dir()
+        self.tree.is_dir()
     }
 
     /// Whether the request changes the file system or opens a file for that.
@@ -1542,15 +1535,12 @@ impl VirtioFsDevice {
         }
     }
 
+    /// The node id of the file at `path` below the root. It follows from the path alone, so it is the same after a move to another host.
     pub fn deterministic_inode_for(&self, path: &Path) -> u64 {
-        if path == self.root {
+        if path.as_os_str().is_empty() {
             return self.own_node(1);
         }
-        let rel = path
-            .strip_prefix(&self.root)
-            .unwrap_or(path)
-            .to_string_lossy();
-        let digest = blake3::hash(rel.as_bytes());
+        let digest = blake3::hash(path.to_string_lossy().as_bytes());
         let h = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap_or([2; 8]));
         self.own_node(h).max(self.own_node(2))
     }
@@ -1559,27 +1549,27 @@ impl VirtioFsDevice {
         if depth > 8 || *visited >= 4096 {
             return;
         }
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        for ent in rd.flatten() {
+        let Ok(found) = self.tree.list(dir) else { return };
+        for (name, kind) in found {
             if *visited >= 4096 {
                 return;
             }
             *visited += 1;
-            let p = ent.path();
+            let p = dir.join(name);
             self.register_path(p.clone());
-            if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            if kind == HostFileKind::Directory {
                 self.scan_and_register(&p, depth + 1, visited);
             }
         }
     }
 
+    /// The path below the root of the file that has the node id `nodeid`.
     pub fn resolve_inode(&mut self, nodeid: u64) -> Option<PathBuf> {
         if let Some(p) = self.ino_to_path.get(&nodeid) {
             return Some(p.clone());
         }
         let mut visited = 0usize;
-        let root = self.root.clone();
-        self.scan_and_register(&root, 0, &mut visited);
+        self.scan_and_register(Path::new(""), 0, &mut visited);
         self.ino_to_path.get(&nodeid).cloned()
     }
 
@@ -1589,15 +1579,10 @@ impl VirtioFsDevice {
         }
         let parent = self.resolve_inode(parent_ino)?;
         // The host would follow it, out of the root as well. A guest follows its links itself.
-        if parent.is_symlink() {
+        if self.tree.is_symlink(&parent) {
             return None;
         }
-        let candidate = parent.join(name);
-        if candidate.starts_with(&self.root) {
-            Some(candidate)
-        } else {
-            None
-        }
+        Some(parent.join(name))
     }
 
     fn register_path(&mut self, p: PathBuf) -> u64 {
@@ -1611,86 +1596,58 @@ impl VirtioFsDevice {
     }
 
     /// What the guest is told about the file at `path`, or the error number for it.
-    fn stat(&self, path: &Path) -> Result<(fs::Metadata, GuestOwner), i32> {
-        let meta = fs::symlink_metadata(path).map_err(|e| errno(&e))?;
-        let owner = OwnerStore::Recorded.get(path).map_err(|e| errno(&e))?;
-        let owner = owner.unwrap_or_else(|| self.unrecorded_owner(&meta));
-        Ok((meta, owner))
+    fn stat(&self, path: &Path) -> Result<(HostAttributes, GuestOwner), i32> {
+        let (found, owner) = self.tree.attributes_and_owner(path).map_err(|e| errno(&e))?;
+        Ok((found, owner.unwrap_or_else(|| self.unrecorded_owner(&found))))
     }
 
     /// The owner of a file that no guest gave one. A workspace is made for the guest, whose root owns it. A share has files of the host, and which user may read them is for the host to say.
-    #[cfg(unix)]
-    fn unrecorded_owner(&self, meta: &fs::Metadata) -> GuestOwner {
+    fn unrecorded_owner(&self, found: &HostAttributes) -> GuestOwner {
         match self.share {
-            Some(_) => GuestOwner { uid: meta.uid(), gid: meta.gid() },
+            Some(_) => GuestOwner { uid: found.uid, gid: found.gid },
             None => GuestOwner::ROOT,
         }
-    }
-
-    /// Without users no file has another owner.
-    #[cfg(not(unix))]
-    fn unrecorded_owner(&self, _meta: &fs::Metadata) -> GuestOwner {
-        GuestOwner::ROOT
     }
 
     /// Give the new file or directory at `path` to the user of the request `req`, and to the group of that user or of the directory it is in.
     fn own_new(&self, req: &[u8], path: &Path) -> Result<(), i32> {
         let id = |at: usize| u32::from_le_bytes(req[at..at + 4].try_into().unwrap_or([0; 4]));
         let gid = self.group_of_parent(path)?.unwrap_or_else(|| id(28));
-        OwnerStore::Recorded.set(path, GuestOwner { uid: id(24), gid }).map_err(|e| errno(&e))
+        self.tree.set_owner(path, GuestOwner { uid: id(24), gid }).map_err(|e| errno(&e))
     }
 
     /// The group that the new file or directory at `path` gets from the directory it is in, if that has the set-group-ID bit. Gives a directory the bit too.
-    #[cfg(unix)]
     fn group_of_parent(&self, path: &Path) -> Result<Option<u32>, i32> {
         let Some(parent) = path.parent() else { return Ok(None) };
-        let (meta, of_parent) = self.stat(parent)?;
-        if meta.mode() & 0o2000 == 0 {
+        let (found, of_parent) = self.stat(parent)?;
+        if found.mode & 0o2000 == 0 {
             return Ok(None);
         }
-        let new = fs::symlink_metadata(path).map_err(|e| errno(&e))?;
-        if new.is_dir() {
-            let mode = new.mode() & 0o7777 | 0o2000;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| errno(&e))?;
+        let new = self.tree.attributes(path).map_err(|e| errno(&e))?;
+        if new.kind == HostFileKind::Directory {
+            self.tree.set_mode(path, new.mode & 0o7777 | 0o2000).map_err(|e| errno(&e))?;
         }
         Ok(Some(of_parent.gid))
     }
 
-    /// Without modes no directory has the bit.
-    #[cfg(not(unix))]
-    fn group_of_parent(&self, _path: &Path) -> Result<Option<u32>, i32> {
-        Ok(None)
-    }
-
-    fn encode_attr(ino: u64, (meta, owner): &(fs::Metadata, GuestOwner)) -> [u8; 88] {
+    fn encode_attr(ino: u64, (found, owner): &(HostAttributes, GuestOwner)) -> [u8; 88] {
         let mut out = [0u8; 88];
         out[0..8].copy_from_slice(&ino.to_le_bytes());
-        out[8..16].copy_from_slice(&meta.len().to_le_bytes());
-        #[cfg(unix)]
-        {
-            out[16..24].copy_from_slice(&meta.blocks().to_le_bytes());
-            out[24..32].copy_from_slice(&(meta.atime() as u64).to_le_bytes());
-            out[32..40].copy_from_slice(&(meta.mtime() as u64).to_le_bytes());
-            out[40..48].copy_from_slice(&(meta.ctime() as u64).to_le_bytes());
-            out[48..52].copy_from_slice(&(meta.atime_nsec() as u32).to_le_bytes());
-            out[52..56].copy_from_slice(&(meta.mtime_nsec() as u32).to_le_bytes());
-            out[56..60].copy_from_slice(&(meta.ctime_nsec() as u32).to_le_bytes());
-            out[60..64].copy_from_slice(&meta.mode().to_le_bytes());
-            out[64..68].copy_from_slice(&(meta.nlink() as u32).to_le_bytes());
+        out[8..16].copy_from_slice(&found.size.to_le_bytes());
+        out[16..24].copy_from_slice(&found.blocks.to_le_bytes());
+        for (index, (seconds, nanoseconds)) in found.times.iter().enumerate() {
+            out[24 + 8 * index..][..8].copy_from_slice(&seconds.to_le_bytes());
+            out[48 + 4 * index..][..4].copy_from_slice(&nanoseconds.to_le_bytes());
         }
-        #[cfg(not(unix))]
-        {
-            let mode: u32 = if meta.is_dir() { 0o040755 } else { 0o100644 };
-            out[60..64].copy_from_slice(&mode.to_le_bytes());
-            out[64..68].copy_from_slice(&1u32.to_le_bytes());
-        }
+        out[60..64].copy_from_slice(&found.mode.to_le_bytes());
+        out[64..68].copy_from_slice(&found.nlink.to_le_bytes());
         out[68..72].copy_from_slice(&owner.uid.to_le_bytes());
         out[72..76].copy_from_slice(&owner.gid.to_le_bytes());
         out[80..84].copy_from_slice(&4096u32.to_le_bytes()); // blksize
         out
     }
 
-    fn encode_entry(ino: u64, stat: &(fs::Metadata, GuestOwner)) -> Vec<u8> {
+    fn encode_entry(ino: u64, stat: &(HostAttributes, GuestOwner)) -> Vec<u8> {
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(&ino.to_le_bytes()); // nodeid
         out.extend_from_slice(&1u64.to_le_bytes()); // generation
@@ -1727,14 +1684,7 @@ impl VirtioFsDevice {
         }
         match opcode {
             FUSE_FORGET => None,
-            FUSE_INIT => {
-                let mut body = vec![0u8; 64];
-                body[0..4].copy_from_slice(&7u32.to_le_bytes()); // major
-                body[4..8].copy_from_slice(&31u32.to_le_bytes()); // minor
-                body[8..12].copy_from_slice(&(128u32 * 1024).to_le_bytes()); // max_readahead
-                body[28..32].copy_from_slice(&(128u32 * 1024).to_le_bytes()); // max_write
-                Some(Self::reply(unique, 0, &body))
-            }
+            FUSE_INIT => Some(Self::reply(unique, 0, &fuse_init())),
             FUSE_LOOKUP => {
                 let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
                 let name = String::from_utf8_lossy(&payload[..end]).into_owned();
@@ -1751,10 +1701,8 @@ impl VirtioFsDevice {
             }
             FUSE_READLINK => {
                 let target = self.resolve_inode(nodeid).ok_or(ENOENT);
-                match target.and_then(|path| fs::read_link(path).map_err(|e| errno(&e))) {
-                    Ok(target) => {
-                        Some(Self::reply(unique, 0, target.as_os_str().as_encoded_bytes()))
-                    }
+                match target.and_then(|path| self.tree.read_link(&path).map_err(|e| errno(&e))) {
+                    Ok(target) => Some(Self::reply(unique, 0, &target)),
                     Err(e) => Some(Self::reply(unique, e, &[])),
                 }
             }
@@ -1778,7 +1726,7 @@ impl VirtioFsDevice {
                 let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
-                if path.is_symlink() {
+                if self.tree.is_symlink(&path) {
                     return Some(Self::reply(unique, ELOOP, &[]));
                 }
                 if payload.len() >= 24 {
@@ -1786,9 +1734,7 @@ impl VirtioFsDevice {
                     if (valid & (1 << 3)) != 0 {
                         // FATTR_SIZE
                         let sz = u64::from_le_bytes(payload[16..24].try_into().unwrap_or([0; 8]));
-                        let opened =
-                            with_owner_access(&path, || OpenOptions::new().write(true).open(&path));
-                        if let Ok(f) = opened {
+                        if let Ok(f) = self.tree.open_file(&path, false, true) {
                             let _ = f.set_len(sz);
                         }
                     }
@@ -1803,21 +1749,17 @@ impl VirtioFsDevice {
                             if (valid & FATTR_GID) != 0 {
                                 owner.gid = id(80);
                             }
-                            OwnerStore::Recorded.set(&path, owner).map_err(|e| errno(&e))
+                            self.tree.set_owner(&path, owner).map_err(|e| errno(&e))
                         });
                         if let Err(e) = changed {
                             return Some(Self::reply(unique, e, &[]));
                         }
                     }
-                    #[cfg(unix)]
                     if (valid & (1 << 0)) != 0 && payload.len() >= 72 {
                         // FATTR_MODE
                         let mode =
                             u32::from_le_bytes(payload[68..72].try_into().unwrap_or([0; 4]));
-                        let _ = fs::set_permissions(
-                            &path,
-                            fs::Permissions::from_mode(mode & 0o7777),
-                        );
+                        let _ = self.tree.set_mode(&path, mode);
                     }
                 }
                 match self.stat(&path) {
@@ -1836,7 +1778,7 @@ impl VirtioFsDevice {
                 let Some(path) = self.resolve_inode(nodeid) else {
                     return Some(Self::reply(unique, -2, &[]));
                 };
-                if path.is_symlink() {
+                if self.tree.is_symlink(&path) {
                     return Some(Self::reply(unique, ELOOP, &[]));
                 }
                 let fh = self.next_fh;
@@ -1851,10 +1793,7 @@ impl VirtioFsDevice {
                     let read = acc != 1;
                     let write = acc != 0;
                     // The guest kernel has checked the mode against the user already.
-                    let opened = with_owner_access(&path, || {
-                        OpenOptions::new().read(read).write(write).open(&path)
-                    });
-                    let Ok(f) = opened else {
+                    let Ok(f) = self.tree.open_file(&path, read, write) else {
                         return Some(Self::reply(unique, -13, &[]));
                     };
                     self.handles.insert(fh, f);
@@ -1875,28 +1814,22 @@ impl VirtioFsDevice {
                 let Some(path) = self.safe_child(nodeid, &name) else {
                     return Some(Self::reply(unique, -22, &[]));
                 };
-                if path.is_symlink() {
+                if self.tree.is_symlink(&path) {
                     return Some(Self::reply(unique, ELOOP, &[]));
                 }
-                let is_new = fs::symlink_metadata(&path).is_err();
-                let Ok(f) = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else {
+                let is_new = self.tree.attributes(&path).is_err();
+                let Ok(f) = self.tree.create_file(&path) else {
                     return Some(Self::reply(unique, -5, &[]));
                 };
-                #[cfg(unix)]
                 if mode != 0 {
-                    let _ = fs::set_permissions(
-                        &path,
-                        fs::Permissions::from_mode((mode & !umask) & 0o7777),
-                    );
+                    let _ = self.tree.set_mode(&path, mode & !umask);
                 }
-                #[cfg(not(unix))]
-                let _ = (mode, umask);
                 let owned = if is_new { self.own_new(req, &path) } else { Ok(()) };
                 let stat = match owned.and_then(|()| self.stat(&path)) {
                     Ok(stat) => stat,
                     Err(e) => {
                         if is_new {
-                            let _ = fs::remove_file(&path);
+                            let _ = self.tree.remove_file(&path);
                         }
                         return Some(Self::reply(unique, e, &[]));
                     }
@@ -1956,17 +1889,15 @@ impl VirtioFsDevice {
                     return Some(Self::reply(unique, -2, &[]));
                 };
                 let mut items: Vec<(u64, u32, String)> = vec![(nodeid, DT_DIR, ".".into()), (1, DT_DIR, "..".into())];
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        let name = ent.file_name().to_string_lossy().into_owned();
-                        let dtype = match ent.file_type() {
-                            Ok(t) if t.is_dir() => DT_DIR,
-                            Ok(t) if t.is_symlink() => DT_LNK,
-                            _ => DT_REG,
+                if let Ok(found) = self.tree.list(&dir) {
+                    for (name, kind) in found {
+                        let dtype = match kind {
+                            HostFileKind::Directory => DT_DIR,
+                            HostFileKind::Symlink => DT_LNK,
+                            HostFileKind::Other => DT_REG,
                         };
-                        let ino = self.register_path(p);
-                        items.push((ino, dtype, name));
+                        let ino = self.register_path(dir.join(&name));
+                        items.push((ino, dtype, name.to_string_lossy().into_owned()));
                     }
                 }
                 Some(Self::reply(unique, 0, &encode_dir(&items, off, size)))
@@ -1983,22 +1914,16 @@ impl VirtioFsDevice {
                 let Some(path) = self.safe_child(nodeid, &name) else {
                     return Some(Self::reply(unique, -22, &[]));
                 };
-                if fs::create_dir(&path).is_err() {
+                if self.tree.create_dir(&path).is_err() {
                     return Some(Self::reply(unique, -17, &[]));
                 }
-                #[cfg(unix)]
                 if mode != 0 {
-                    let _ = fs::set_permissions(
-                        &path,
-                        fs::Permissions::from_mode((mode & !umask) & 0o7777),
-                    );
+                    let _ = self.tree.set_mode(&path, mode & !umask);
                 }
-                #[cfg(not(unix))]
-                let _ = (mode, umask);
                 let stat = match self.own_new(req, &path).and_then(|()| self.stat(&path)) {
                     Ok(stat) => stat,
                     Err(e) => {
-                        let _ = fs::remove_dir(&path);
+                        let _ = self.tree.remove_dir(&path);
                         return Some(Self::reply(unique, e, &[]));
                     }
                 };
@@ -2012,9 +1937,9 @@ impl VirtioFsDevice {
                     return Some(Self::reply(unique, -2, &[]));
                 };
                 let res = if opcode == FUSE_RMDIR {
-                    fs::remove_dir(&path)
+                    self.tree.remove_dir(&path)
                 } else {
-                    fs::remove_file(&path)
+                    self.tree.remove_file(&path)
                 };
                 match res {
                     Ok(()) => Some(Self::reply(unique, 0, &[])),
@@ -2040,7 +1965,7 @@ impl VirtioFsDevice {
                 ) else {
                     return Some(Self::reply(unique, -22, &[]));
                 };
-                match fs::rename(&src, &dst) {
+                match self.tree.rename(&src, &dst) {
                     Ok(()) => Some(Self::reply(unique, 0, &[])),
                     Err(_) => Some(Self::reply(unique, -5, &[])),
                 }
@@ -2055,16 +1980,7 @@ impl VirtioFsDevice {
             FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_FLUSH | FUSE_ACCESS => {
                 Some(Self::reply(unique, 0, &[]))
             }
-            FUSE_STATFS => {
-                let mut body = [0u8; 80];
-                body[0..8].copy_from_slice(&1_000_000u64.to_le_bytes()); // blocks
-                body[8..16].copy_from_slice(&500_000u64.to_le_bytes()); // bfree
-                body[16..24].copy_from_slice(&500_000u64.to_le_bytes()); // bavail
-                body[40..44].copy_from_slice(&4096u32.to_le_bytes()); // bsize
-                body[44..48].copy_from_slice(&255u32.to_le_bytes()); // namelen
-                body[48..52].copy_from_slice(&4096u32.to_le_bytes()); // frsize
-                Some(Self::reply(unique, 0, &body))
-            }
+            FUSE_STATFS => Some(Self::reply(unique, 0, &fuse_statfs())),
             _ => Some(Self::reply(unique, -38, &[])), // ENOSYS
         }
     }
@@ -2095,6 +2011,28 @@ impl VirtioDeviceBackend for VirtioFsDevice {
     ) -> bool {
         serve_fuse_queue(queues.get_mut(queue_idx), mem, |raw| self.handle_fuse(raw))
     }
+}
+
+/// `fuse_init_out`, what a server of these file systems can do.
+pub(super) fn fuse_init() -> [u8; 64] {
+    let mut body = [0; 64];
+    body[0..4].copy_from_slice(&7u32.to_le_bytes()); // major
+    body[4..8].copy_from_slice(&31u32.to_le_bytes()); // minor
+    body[8..12].copy_from_slice(&(128u32 * 1024).to_le_bytes()); // max_readahead
+    body[28..32].copy_from_slice(&(128u32 * 1024).to_le_bytes()); // max_write
+    body
+}
+
+/// `fuse_statfs_out`. How much space the host has is not for the guest to know.
+pub(super) fn fuse_statfs() -> [u8; 80] {
+    let mut body = [0; 80];
+    body[0..8].copy_from_slice(&1_000_000u64.to_le_bytes()); // blocks
+    body[8..16].copy_from_slice(&500_000u64.to_le_bytes()); // bfree
+    body[16..24].copy_from_slice(&500_000u64.to_le_bytes()); // bavail
+    body[40..44].copy_from_slice(&4096u32.to_le_bytes()); // bsize
+    body[44..48].copy_from_slice(&255u32.to_le_bytes()); // namelen
+    body[48..52].copy_from_slice(&4096u32.to_le_bytes()); // frsize
+    body
 }
 
 /// Read the configuration of a virtio-fs device that has the tag `tag` and one request queue.
@@ -2473,6 +2411,14 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[cfg(unix)]
+    use crate::guest_owner::OwnerStore;
+
     fn setup_rx_ring(mem: &CoreVmmMemory, slot_count: u16, buf_len: u32) -> VirtQueue {
         let base = mem.ram_base_gpa() + 0x1000;
         let desc_table = base;
@@ -2505,7 +2451,11 @@ mod tests {
         let mem = CoreVmmMemory::new_mock(256 * 1024);
         let q = setup_rx_ring(&mem, 4, 4096);
         let mut queues = vec![q];
-        let mut dev = VirtioVsockDevice::new(3, None);
+        let mut dev = VirtioVsockDevice::new(
+            3,
+            #[cfg(unix)]
+            None,
+        );
         let full_payload: Vec<u8> = (0..(10 * 1024)).map(|i| (i % 251) as u8).collect();
         dev.rx_queue.push_back(VsockPacket {
             src_cid: 2,
@@ -2614,8 +2564,8 @@ mod tests {
         fs::write(&file, b"hi").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
 
-        let mut fs_dev = VirtioFsDevice::new("workspace", dir.path());
-        let ino = fs_dev.register_path(file.clone());
+        let mut fs_dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap());
+        let ino = fs_dev.register_path("bin".into());
         let mut req = vec![0u8; 40 + 88];
         let req_len = req.len() as u32;
         req[0..4].copy_from_slice(&req_len.to_le_bytes());
@@ -2695,13 +2645,13 @@ mod tests {
     #[test]
     fn virtiofs_new_files_belong_to_the_user_who_made_them_after_a_restart_too() {
         let dir = tempfile::tempdir().unwrap();
-        let mut dev = VirtioFsDevice::new("workspace", dir.path());
+        let mut dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap());
         let made = dev.handle_fuse(&fuse_request(FUSE_CREATE, 1, &create("file"))).unwrap();
         assert_eq!(mode_and_owner(&made, IN_ENTRY), (0o640, 1000, 1001));
         let made = dev.handle_fuse(&fuse_request(FUSE_MKDIR, 1, &mkdir("dir"))).unwrap();
         assert_eq!(mode_and_owner(&made, IN_ENTRY), (0o750, 1000, 1001));
 
-        let mut dev = VirtioFsDevice::new("workspace", dir.path());
+        let mut dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap());
         for name in ["file", "dir"] {
             let name = format!("{name}\0");
             let found = dev.handle_fuse(&fuse_request(FUSE_LOOKUP, 1, name.as_bytes())).unwrap();
@@ -2716,7 +2666,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("file"), b"x").unwrap();
         fs::set_permissions(dir.path().join("file"), fs::Permissions::from_mode(0o640)).unwrap();
-        let mut dev = VirtioFsDevice::new("workspace", dir.path());
+        let mut dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap());
         let found = dev.handle_fuse(&fuse_request(FUSE_LOOKUP, 1, b"file\0")).unwrap();
         assert_eq!(mode_and_owner(&found, IN_ENTRY), (0o640, 0, 0));
         let opened = dev.handle_fuse(&fuse_request(FUSE_CREATE, 1, &create("file"))).unwrap();
@@ -2730,8 +2680,8 @@ mod tests {
         let file = dir.path().join("file");
         fs::write(&file, b"x").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
-        let mut dev = VirtioFsDevice::new("workspace", dir.path());
-        let ino = dev.register_path(file);
+        let mut dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap());
+        let ino = dev.register_path("file".into());
         // The ids that the request holds and does not mark as valid are 77.
         for (valid, uid, gid, owner) in [
             (FATTR_UID, 5, 77, (0o444, 5, 0)),
@@ -2754,8 +2704,8 @@ mod tests {
         fs::create_dir(&shared).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o2775)).unwrap();
         OwnerStore::Recorded.set(&shared, GuestOwner { uid: 5, gid: 50 }).unwrap();
-        let mut dev = VirtioFsDevice::new("workspace", dir.path());
-        let ino = dev.register_path(shared);
+        let mut dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap());
+        let ino = dev.register_path("shared".into());
         let made = dev.handle_fuse(&fuse_request(FUSE_CREATE, ino, &create("file"))).unwrap();
         assert_eq!(mode_and_owner(&made, IN_ENTRY), (0o640, 1000, 50));
         let made = dev.handle_fuse(&fuse_request(FUSE_MKDIR, ino, &mkdir("dir"))).unwrap();

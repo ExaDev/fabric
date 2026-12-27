@@ -1,12 +1,12 @@
 //! A virtio-fs device whose root has one entry for each file or directory of the host that a running VM was given.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::core_vmm::host_tree::HostTree;
 use crate::core_vmm::memory::CoreVmmMemory;
 use crate::core_vmm::virtio::{
-    encode_dir, read_fs_config, serve_fuse_queue, VirtQueue, VirtioDeviceBackend, VirtioFsDevice, DT_DIR, DT_REG,
+    encode_dir, fuse_init, fuse_statfs, read_fs_config, serve_fuse_queue, VirtQueue, VirtioDeviceBackend, VirtioFsDevice, DT_DIR, DT_REG,
     EINVAL, ENOENT, EROFS, EXDEV, FUSE_ACCESS, FUSE_FORGET, FUSE_FSYNCDIR, FUSE_GETATTR, FUSE_INIT, FUSE_LOOKUP,
     FUSE_OPENDIR, FUSE_READDIR, FUSE_RELEASEDIR, FUSE_RENAME, FUSE_STATFS, SHARE_SHIFT,
 };
@@ -32,16 +32,15 @@ impl HostShares {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Show the file or directory `source` of the host as `name`. Fails if there is a share of that name, or nothing at `source`.
-    pub fn attach(&self, name: &str, source: &Path, read_only: bool) -> Result<(), String> {
-        let source = source.canonicalize().map_err(|e| format!("{}: {e}", source.display()))?;
+    /// Show `source` as `name`. Fails if there is a share of that name.
+    pub fn attach(&self, name: &str, source: HostTree, read_only: bool) -> Result<(), String> {
         let mut table = self.table();
         if table.shares.contains_key(name) {
             return Err(format!("there is a share {name} already"));
         }
         let number = table.last.checked_add(1).ok_or("the VM was given too many shares")?;
         table.last = number;
-        let server = VirtioFsDevice::share(number, &source, read_only);
+        let server = VirtioFsDevice::share(number, source, read_only);
         table.shares.insert(name.to_owned(), Share { number, server });
         Ok(())
     }
@@ -104,10 +103,12 @@ impl HostShares {
                 let entries = encode_dir(&items, usize::try_from(offset).ok()?, size as usize);
                 Some(VirtioFsDevice::reply(unique, 0, &entries))
             }
-            // A server without files answers these like any other.
-            FUSE_INIT | FUSE_STATFS | FUSE_OPENDIR | FUSE_RELEASEDIR | FUSE_FSYNCDIR | FUSE_ACCESS | FUSE_FORGET => {
-                VirtioFsDevice::share(0, Path::new("/"), true).handle_fuse(req)
-            }
+            FUSE_FORGET => None,
+            FUSE_INIT => Some(VirtioFsDevice::reply(unique, 0, &fuse_init())),
+            FUSE_STATFS => Some(VirtioFsDevice::reply(unique, 0, &fuse_statfs())),
+            // `fuse_open_out`. The requests that follow name the directory, so its handle says nothing.
+            FUSE_OPENDIR => Some(VirtioFsDevice::reply(unique, 0, &[0; 16])),
+            FUSE_RELEASEDIR | FUSE_FSYNCDIR | FUSE_ACCESS => Some(VirtioFsDevice::reply(unique, 0, &[])),
             _ => fail(EROFS),
         }
     }
@@ -167,8 +168,13 @@ mod tests {
 
     use std::fs;
     use std::os::unix::fs::{symlink, MetadataExt};
+    use std::path::Path;
 
     use crate::core_vmm::virtio::{FUSE_CREATE, FUSE_OPEN, FUSE_READ, FUSE_READLINK, FUSE_WRITE};
+
+    fn tree(path: &Path) -> HostTree {
+        HostTree::open(path, false).unwrap()
+    }
 
     fn ask(shares: &HostShares, opcode: u32, node: u64, payload: &[u8]) -> Result<Vec<u8>, i32> {
         let mut req = vec![0; 40];
@@ -245,7 +251,7 @@ mod tests {
         assert_eq!(look_up(&shares, 1, "0"), Err(ENOENT));
         assert_eq!(list(&shares, 1), []);
 
-        shares.attach("0", dir.path(), false).unwrap();
+        shares.attach("0", tree(dir.path()), false).unwrap();
         let root = look_up(&shares, 1, "0").unwrap();
         assert_eq!(list(&shares, 1), [(root, DT_DIR, "0".to_owned())]);
         let inside = look_up(&shares, root, "inside").unwrap();
@@ -253,12 +259,11 @@ mod tests {
         write(&shares, inside, b"two").unwrap();
         assert_eq!(fs::read(dir.path().join("inside")).unwrap(), b"two");
 
-        assert!(shares.attach("0", dir.path(), false).is_err(), "the name is in use");
+        assert!(shares.attach("0", tree(dir.path()), false).is_err(), "the name is in use");
         shares.detach("0").unwrap();
         assert_eq!(look_up(&shares, 1, "0"), Err(ENOENT));
-        shares.attach("0", dir.path(), false).unwrap();
+        shares.attach("0", tree(dir.path()), false).unwrap();
         assert_eq!(read(&shares, inside), Err(ENOENT), "a node of the first share is one of the second");
-        assert!(shares.attach("1", &dir.path().join("absent"), false).is_err());
         assert!(shares.detach("1").is_err());
     }
 
@@ -268,7 +273,7 @@ mod tests {
         fs::write(dir.path().join("shared"), "yes").unwrap();
         fs::write(dir.path().join("private"), "no").unwrap();
         let shares = HostShares::default();
-        shares.attach("0", &dir.path().join("shared"), false).unwrap();
+        shares.attach("0", tree(&dir.path().join("shared")), false).unwrap();
 
         let file = look_up(&shares, 1, "0").unwrap();
         assert_eq!(list(&shares, 1), [(file, DT_REG, "0".to_owned())]);
@@ -283,8 +288,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("file"), "kept").unwrap();
         let shares = HostShares::default();
-        shares.attach("ro", dir.path(), true).unwrap();
-        shares.attach("rw", dir.path(), false).unwrap();
+        shares.attach("ro", tree(dir.path()), true).unwrap();
+        shares.attach("rw", tree(dir.path()), false).unwrap();
 
         let root = look_up(&shares, 1, "ro").unwrap();
         let file = look_up(&shares, root, "file").unwrap();
@@ -319,7 +324,7 @@ mod tests {
         symlink(outside.path(), dir.path().join("directory")).unwrap();
         symlink(outside.path().join("private"), dir.path().join("file")).unwrap();
         let shares = HostShares::default();
-        shares.attach("0", dir.path(), false).unwrap();
+        shares.attach("0", tree(dir.path()), false).unwrap();
 
         let root = look_up(&shares, 1, "0").unwrap();
         let directory = look_up(&shares, root, "directory").unwrap();
@@ -338,7 +343,7 @@ mod tests {
         fs::write(dir.path().join("file"), "").unwrap();
         let owner = fs::metadata(dir.path().join("file")).unwrap();
         let shares = HostShares::default();
-        shares.attach("0", dir.path(), false).unwrap();
+        shares.attach("0", tree(dir.path()), false).unwrap();
         let root = look_up(&shares, 1, "0").unwrap();
         let entry = ask(&shares, FUSE_LOOKUP, root, b"file\0").unwrap();
         let word = |at: usize| u32::from_le_bytes(entry[40 + at..][..4].try_into().unwrap());

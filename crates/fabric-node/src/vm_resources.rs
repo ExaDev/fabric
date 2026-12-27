@@ -349,9 +349,8 @@ async fn run_blocking(call: impl FnOnce() -> Result<(), String> + Send + 'static
 mod tests {
     use super::*;
 
-    use std::io::{Read, Write};
-
     use fabric_schema::guest_rpc::{GuestExecId, GuestNeighbour};
+    use fabric_vmm::core_vmm::requests::{receive_request, write_frame};
     use fabric_vmm::core_vmm::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 
     use crate::daemon::tests::{enrolled_pair, serve_fake_guest, track_fake_vm};
@@ -458,14 +457,8 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut length = [0; 4];
-                stream.read_exact(&mut length).unwrap();
-                let mut request = vec![0; u32::from_le_bytes(length) as usize];
-                stream.read_exact(&mut request).unwrap();
-                let request = minicbor::decode(&request).unwrap();
-                let answer = minicbor::to_vec(answer(&request)).unwrap();
-                stream.write_all(&u32::try_from(answer.len()).unwrap().to_le_bytes()).unwrap();
-                stream.write_all(&answer).unwrap();
+                let (request, _) = receive_request(&mut stream).unwrap();
+                write_frame(&mut stream, &answer(&request)).unwrap();
                 if seen.send(request).is_err() {
                     return;
                 }

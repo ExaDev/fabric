@@ -17,6 +17,7 @@ use fabric_schema::runtime::{CheckpointAbi, MobilityMode, RuntimeId};
 use fabric_traits::ExecutionRuntime;
 use fabric_vmm::core_vmm::driver::CoreVmmRuntime;
 use fabric_vmm::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
+use fabric_vmm::core_vmm::host_tree::HostTree;
 use fabric_vmm::core_vmm::memory::{CoreVmmMemory, InMemoryRamPager};
 use fabric_vmm::core_vmm::virtio::{VirtioFsDevice, VirtioNetDevice};
 
@@ -104,12 +105,12 @@ fn gate_m21_level0_paging_guards_and_fdt_virtio_invariants() {
     let dir = std::env::temp_dir().join(format!("gate-m21-vfs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("check.txt");
-    std::fs::write(&file, b"ok").unwrap();
-    let f1 = VirtioFsDevice::new("workspace", &dir);
-    let ino = f1.deterministic_inode_for(&file);
-    let mut f2 = VirtioFsDevice::new("workspace", &dir);
-    assert_eq!(f2.resolve_inode(ino).as_deref(), Some(file.as_path()));
+    let file = std::path::Path::new("check.txt");
+    std::fs::write(dir.join(file), b"ok").unwrap();
+    let f1 = VirtioFsDevice::new("workspace", HostTree::open(&dir, false).unwrap());
+    let ino = f1.deterministic_inode_for(file);
+    let mut f2 = VirtioFsDevice::new("workspace", HostTree::open(&dir, false).unwrap());
+    assert_eq!(f2.resolve_inode(ino).as_deref(), Some(file));
     let _ = std::fs::remove_dir_all(&dir);
 
     let mut arp_req = vec![0u8; 42];
