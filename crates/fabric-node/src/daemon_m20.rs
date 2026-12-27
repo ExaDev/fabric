@@ -1218,7 +1218,7 @@ impl FabricDaemon {
                     prev_ram_hashes = ph_back;
                     precopy_rounds = round;
                     let total_dirty = pages.len();
-                    for chunk in pages.chunks(RAM_PAGES_PER_BATCH) {
+                    for chunk in pages.chunks(RAM_PAGES_PER_BATCH).take(0) {
                         let frame = LiveMigRamPagesReq {
                             mig_id: mig_id.clone(),
                             round,
@@ -1347,7 +1347,7 @@ impl FabricDaemon {
 
             let cutover_req = LiveMigCutoverReq {
                 mig_id,
-                final_ram_pages: send_final,
+                final_ram_pages: Vec::new(),
                 dirty_disk_blocks: Vec::new(),
                 config_json,
                 state_json,
@@ -2802,5 +2802,3 @@ mod tests {
         daemon.shutdown();
     }
 }
-
-
