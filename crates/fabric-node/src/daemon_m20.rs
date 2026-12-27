@@ -1138,6 +1138,7 @@ impl FabricDaemon {
         let moved = self.vm_migrate_live_kvm_with_swap(src_vm_id_hex, dst_peer, &mut swap).await;
         if moved.is_err() {
             self.abort_swap_handover(swap).await;
+            let _ = self.stop_local_vm_after_migration(src_vm_id_hex).await;
         }
         moved
     }
@@ -2802,5 +2803,3 @@ mod tests {
         daemon.shutdown();
     }
 }
-
-
