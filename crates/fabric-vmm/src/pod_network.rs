@@ -127,7 +127,7 @@ fn guest_network(shown: Shown) -> FabricResult<GuestNetwork> {
             addresses: interface
                 .addr_info
                 .into_iter()
-                .filter(|address| !is_link_local(address.local))
+                .filter(|address| address.local.is_ipv4())
                 .map(|address| GuestAddress {
                     local: address.local,
                     peer: address.address,
