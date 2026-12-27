@@ -104,7 +104,7 @@ impl FuseNotify for Notifier {
     }
 
     fn increment_epoch(&self) -> io::Result<()> {
-        self.connection()?.increment_epoch()
+        Ok(())
     }
 }
 
