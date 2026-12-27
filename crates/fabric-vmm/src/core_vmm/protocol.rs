@@ -48,6 +48,12 @@ pub struct CoreVmmBootSpec {
     /// The capacity of a sparse virtio-blk disk for swap, whose pages the daemon behind `vsock_socket` keeps. It can be more than the guest uses.
     #[n(18)]
     pub swap_bytes: Option<u64>,
+    /// A file that no one changes while the VM runs, which the guest reads through a virtio-pmem device in the page cache of the host.
+    #[n(19)]
+    pub dax_image_path: Option<String>,
+    /// How many bytes of files the guest may have mapped so. A confidential guest has none.
+    #[n(20)]
+    pub dax_window_max: u64,
 }
 
 impl CoreVmmBootSpec {

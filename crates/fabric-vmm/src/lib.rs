@@ -106,6 +106,7 @@ impl SplitDaxPinTable {
         Ok(())
     }
 
+    /// Map the extent `digest` once more, and return how. The different extents that are mapped with DAX together take at most `dax_window_max` bytes, and one that does not fit beside them is read through the page cache of the guest.
     pub fn map_extent(
         &mut self,
         digest: Digest32,
@@ -114,7 +115,11 @@ impl SplitDaxPinTable {
         dax_enabled: bool,
         dax_window_max: u64,
     ) -> DaxBackingMode {
-        let backing = Self::select_backing(byte_len, dax_enabled, dax_window_max);
+        let others = self.entries.values().filter(|other| {
+            other.digest != digest && other.active_map_count > 0 && other.backing != DaxBackingMode::ErofsBuffered
+        });
+        let window = others.map(|other| other.byte_len).fold(byte_len, u64::saturating_add);
+        let backing = Self::select_backing(byte_len, dax_enabled && window <= dax_window_max, dax_window_max);
         let rec = self.entries.entry(digest).or_insert(DaxPinRecord {
             digest,
             byte_len,
@@ -124,8 +129,12 @@ impl SplitDaxPinTable {
             map_private_cow_pages: 0,
             host_page_size,
         });
+        // Whoever maps it already keeps it mapped as it is.
+        if rec.active_map_count == 0 {
+            rec.backing = backing;
+        }
         rec.active_map_count = rec.active_map_count.saturating_add(1);
-        backing
+        rec.backing
     }
 
     pub fn add_map_private_cow(&mut self, digest: Digest32, cow_pages: u64) -> FabricResult<()> {
@@ -752,5 +761,24 @@ mod tests {
 
         assert!(SplitDaxPinTable::validate_migration_page_size(4096, 4096).is_ok());
         assert!(SplitDaxPinTable::validate_migration_page_size(4096, 65536).is_err());
+    }
+
+    #[test]
+    fn extents_are_mapped_with_dax_only_while_they_fit_the_window_together() {
+        const MIB: u64 = 1024 * 1024;
+        let dax = DaxBackingMode::VirtioFsDax { window_bytes: 16 * MIB };
+        let mut table = SplitDaxPinTable::default();
+        let map = |table: &mut SplitDaxPinTable, extent, mib| {
+            table.map_extent(Digest32([extent; 32]), mib * MIB, 4096, true, 16 * MIB)
+        };
+        assert_eq!(map(&mut table, 1, 17), DaxBackingMode::ErofsBuffered);
+        assert_eq!(map(&mut table, 2, 10), dax);
+        assert_eq!(map(&mut table, 2, 10), dax, "the same extent takes no more");
+        assert_eq!(map(&mut table, 3, 7), DaxBackingMode::ErofsBuffered);
+        assert_eq!(map(&mut table, 4, 6), dax);
+        for _ in 0..2 {
+            table.munmap(Digest32([2; 32]));
+        }
+        assert_eq!(map(&mut table, 5, 10), dax, "an extent that is not mapped takes nothing");
     }
 }

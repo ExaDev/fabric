@@ -36,7 +36,7 @@ pub const CORE_VMM_CANONICAL_TIMER_HZ: u64 = 24_000_000;
 /// Canonical VirtIO MMIO v2 slot window (slots of `4 KiB`, whose SPIs follow `CORE_VMM_VIRTIO_SPI_BASE`).
 pub const CORE_VMM_VIRTIO_MMIO_BASE: u64 = 0x0A00_0000;
 pub const CORE_VMM_VIRTIO_MMIO_SIZE: u64 = 0x1000;
-pub const CORE_VMM_VIRTIO_MMIO_SLOTS: usize = 9;
+pub const CORE_VMM_VIRTIO_MMIO_SLOTS: usize = 10;
 pub const CORE_VMM_VIRTIO_SPI_BASE: u32 = 16;
 
 /// Canonical sparse `virtio-mem` secondary hotplug RAM window (`16 GiB`, `128 MiB`-aligned).

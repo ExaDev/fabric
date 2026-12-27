@@ -85,8 +85,10 @@ pub fn probe_hvf_host_profile() -> Result<CoreVmmHostProfile, String> {
 mod darwin {
     use super::*;
     use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
     use std::ptr;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     /// Page size of XNU on Apple Silicon.
     const HOST_PAGE_SIZE: u64 = 16_384;
@@ -368,6 +370,8 @@ mod darwin {
         hotplug_base_gpa: u64,
         ipa_granule_bytes: u64,
         meta: Mutex<RamMeta>,
+        /// Where the guest has the file of `map_image`, where this process has it, and for how many bytes.
+        image: OnceLock<(u64, usize, usize)>,
     }
 
     // SAFETY: `ram_ptr` owns an anonymous `mmap` region valid until `Drop`; Hypervisor APIs
@@ -506,8 +510,32 @@ mod darwin {
                         hotplug_plugged_2m: vec![false; hp_blocks],
                         hotplug_dirty_4k: vec![false; hp_4k],
                     }),
+                    image: OnceLock::new(),
                 })
             }
+        }
+
+        /// Let the guest read the first `len` bytes of `file` at `gpa`, in the memory in which the host caches the file. What the guest writes there is reported like a write to a device.
+        ///
+        /// # Errors
+        ///
+        /// If the hypervisor refuses, or this VM has an image already.
+        pub fn map_image(&self, gpa: u64, file: &File, len: usize) -> Result<(), String> {
+            // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("map an image of {len} bytes: {}", std::io::Error::last_os_error()));
+            }
+            // From here on the mapping lasts as long as the VM.
+            if self.image.set((gpa, ptr as usize, len)).is_err() {
+                // SAFETY: nothing has seen the mapping that was made above.
+                unsafe { libc::munmap(ptr, len) };
+                return Err("the VM has an image already".into());
+            }
+            // SAFETY: the region is a mapping of its length that is unmapped only with the VM.
+            check_hv("hv_vm_map(image)", unsafe { hv_vm_map(ptr, gpa, len, HV_MEMORY_READ | HV_MEMORY_EXEC) })
         }
 
         pub fn hotplug_base_gpa(&self) -> u64 {
@@ -1159,11 +1187,17 @@ mod darwin {
                     let _ = hv_vm_unmap(self.hotplug_base_gpa, self.hotplug_len);
                 }
                 let _ = hv_vm_unmap(self.ram_base_gpa, self.ram_len);
+                if let Some(&(gpa, _, len)) = self.image.get() {
+                    let _ = hv_vm_unmap(gpa, len);
+                }
                 let _ = hv_vm_destroy();
                 if !self.hotplug_ptr.is_null() {
                     let _ = libc::munmap(self.hotplug_ptr.cast(), self.hotplug_len);
                 }
                 let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
+                if let Some(&(_, image, len)) = self.image.get() {
+                    let _ = libc::munmap(image as *mut c_void, len);
+                }
             }
         }
     }
