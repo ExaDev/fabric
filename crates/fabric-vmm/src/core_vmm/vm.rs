@@ -46,7 +46,7 @@ use crate::core_vmm::devices::{
 use crate::core_vmm::clock::resume_counter;
 use crate::core_vmm::clock::resume_timers;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use crate::core_vmm::devices::{PsciOutcome, handle_psci_or_smccc};
+use crate::core_vmm::devices::{ClockSample, PsciOutcome, handle_psci_or_smccc};
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "aarch64")
@@ -617,6 +617,22 @@ fn profile_of_vm(host: CoreVmmHostProfile, dax_image: Option<&VirtioPmemDevice>)
     CoreVmmHostProfile { host_dax_enabled: dax_image.is_some(), ..host }
 }
 
+/// What the guest of `vcpu` reads as its counter, and the wall clock. The wall clock is read between two readings of the counter, and belongs to the middle of them.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn sample_clock(vcpu: &fabric_macos_ffi::hvf_vmm::HvfArm64Vcpu) -> Result<ClockSample, String> {
+    use fabric_macos_ffi::hvf_vmm::host_counter;
+
+    let offset = vcpu.counter_offset()?;
+    let before = host_counter();
+    let wall = std::time::SystemTime::now();
+    let after = host_counter();
+    let since_epoch = wall.duration_since(std::time::UNIX_EPOCH).map_err(|e| format!("the wall clock: {e}"))?;
+    Ok(ClockSample {
+        counter: (before + (after - before) / 2).wrapping_sub(offset),
+        wall_ns: u64::try_from(since_epoch.as_nanos()).map_err(|e| format!("the wall clock: {e}"))?,
+    })
+}
+
 /// End the threads of the vCPUs.
 fn stop_vcpus(memory: &CoreVmmMemory, ctrl: &SharedControl, threads: &mut Vec<JoinHandle<()>>) {
     ctrl.stop.store(true, Ordering::SeqCst);
@@ -1112,9 +1128,14 @@ impl CoreVmmInstance {
                                 let x1 = vcpu.get_reg(1).unwrap_or(0);
                                 let x2 = vcpu.get_reg(2).unwrap_or(0);
                                 let x3 = vcpu.get_reg(3).unwrap_or(0);
-                                match handle_psci_or_smccc(fid, x1, x2, x3) {
+                                match handle_psci_or_smccc(fid, x1, x2, x3, || sample_clock(&vcpu)) {
                                     PsciOutcome::Return(ret) => {
                                         let _ = vcpu.set_reg(0, ret);
+                                    }
+                                    PsciOutcome::Return4(values) => {
+                                        for (reg, value) in (0..).zip(values) {
+                                            let _ = vcpu.set_reg(reg, u64::from(value));
+                                        }
                                     }
                                     PsciOutcome::CpuOn { target_mpidr, entry_gpa, context_id } => {
                                         let ti = fabric_schema::arm64_state::arm64_mpidr_to_vcpu_index(target_mpidr);
