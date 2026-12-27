@@ -119,7 +119,7 @@ pub(crate) fn spec_of(
         trace: None,
         state: SelfSyscallState {
             umask: process.umask,
-            groups: process.groups,
+            groups: Vec::new(),
             signals: process.signals,
             rlimits: process.rlimits,
             dropped_caps: process.dropped_caps,
