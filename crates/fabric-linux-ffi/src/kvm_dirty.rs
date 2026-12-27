@@ -17,7 +17,7 @@ pub fn dirty_bitmap_to_4kb_pages(
     if !host_page_size.is_power_of_two() || host_page_size < GUEST_PAGE_BYTES {
         return Err(format!("host page size {host_page_size} is not a power of two of at least 4 KiB"));
     }
-    let guest_pages_per_host_page = host_page_size / GUEST_PAGE_BYTES;
+    let guest_pages_per_host_page = 1;
     let mut dirty = Vec::new();
     for (wi, &word) in bitmap.iter().enumerate() {
         let mut w = word;

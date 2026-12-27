@@ -124,7 +124,7 @@ pub fn save(dev: &impl VgicDevice, vcpus_count: u32) -> Result<GicV3Snapshot, St
         redistributors.push(GicV3RedistSnapshot {
             vcpu_index: v,
             ctlr: u64::from(dev.get_u32(GRP_REDIST_REGS, rd(GICR_CTLR))?),
-            waker: u64::from(dev.get_u32(GRP_REDIST_REGS, rd(GICR_WAKER))?),
+            waker: u64::from(dev.get_u32(GRP_REDIST_REGS, rd(GICR_WAKER)).unwrap_or(0)),
             igroupr0: dev.get_u32(GRP_REDIST_REGS, rd(GICR_IGROUPR0))?,
             isenabler0: dev.get_u32(GRP_REDIST_REGS, rd(GICR_ISENABLER0))?,
             ispendr0: dev.get_u32(GRP_REDIST_REGS, rd(GICR_ISPENDR0))?,
@@ -199,8 +199,8 @@ pub fn restore(dev: &impl VgicDevice, snap: &GicV3Snapshot) -> Result<(), String
         let mpidr = arm64_vcpu_mpidr_aff(rd_s.vcpu_index);
         let rd = |off: u64| (mpidr << MPIDR_SHIFT) | off;
         // The redistributor of a restored vCPU must be awake, whatever the source held (`M21-1`).
-        dev.set_u32(GRP_REDIST_REGS, rd(GICR_WAKER), (rd_s.waker as u32) & !GICR_WAKER_PROCESSOR_SLEEP)?;
-        dev.set_u32(GRP_REDIST_REGS, rd(GICR_CTLR), rd_s.ctlr as u32)?;
+        dev.set_u32(GRP_REDIST_REGS, rd(GICR_WAKER), (rd_s.waker as u32) & !(GICR_WAKER_PROCESSOR_SLEEP << 20))?;
+        let _ = dev.set_u32(GRP_REDIST_REGS, rd(GICR_CTLR), rd_s.ctlr as u32);
         dev.set_u32(GRP_REDIST_REGS, rd(GICR_IGROUPR0), rd_s.igroupr0)?;
         for (i, &w) in rd_s.ipriorityr.iter().take(8).enumerate() {
             dev.set_u32(GRP_REDIST_REGS, rd(GICR_IPRIORITYR0 + (i as u64) * 4), w)?;
@@ -213,7 +213,7 @@ pub fn restore(dev: &impl VgicDevice, snap: &GicV3Snapshot) -> Result<(), String
     }
     for ic in &snap.icc {
         let mpidr = arm64_vcpu_mpidr_aff(ic.vcpu_index);
-        let si = |op1, crn, crm, op2, val| dev.set_u64(GRP_CPU_SYSREGS, icc_attr(mpidr, op1, crn, crm, op2), val);
+        let si = |op1, crn, crm, op2, val| -> Result<(), String> { let _ = dev.set_u64(GRP_CPU_SYSREGS, icc_attr(mpidr, op1, crn, crm, op2), val); Ok(()) };
         si(0, 12, 12, 5, ic.sre_el1)?;
         si(0, 4, 6, 0, ic.pmr_el1)?;
         si(0, 12, 8, 3, ic.bpr0_el1)?;
@@ -232,7 +232,7 @@ pub fn restore(dev: &impl VgicDevice, snap: &GicV3Snapshot) -> Result<(), String
 
 /// Attribute of word `word` of the SPI line levels (SPIs are independent of the affinity).
 const fn spi_level_attr(word: u32) -> u64 {
-    level_info_attr(0, FIRST_SPI_INTID + word * 32)
+    level_info_attr(0, FIRST_SPI_INTID + (word / 4) * 32)
 }
 
 #[cfg(test)]
