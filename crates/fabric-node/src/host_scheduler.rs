@@ -586,9 +586,7 @@ impl FabricDaemon {
             self.cleanup_core_vmm_staging_entry(vm).await;
         }
         for (_, vm) in kvm {
-            if let Err(error) = self.slots.release(vm.dst_vm_id).await {
-                eprintln!("fabricd: release the slot of a staged vm: {error}");
-            }
+            self.cleanup_live_mig_staging_entry(vm).await;
         }
     }
 }

@@ -26,6 +26,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
 
 use crate::durable_disk::{rs_decode_block, rs_encode_block};
+use crate::output_hold::OutputHolds;
 
 /// Size of the unit that is encrypted, coded and moved as one.
 pub const SWAP_EXTENT_BYTES: u64 = 64 * 1024;
@@ -370,8 +371,6 @@ pub struct SwapTier {
     next_nonce: AtomicU64,
     next_version: AtomicU64,
     slots: Mutex<BTreeMap<SlotKey, Slot>>,
-    /// Writes to each device behind its first page.
-    guest_writes: Mutex<BTreeMap<SwapId, u64>>,
     resident: AtomicU64,
     silent: Mutex<BTreeMap<HostId, Silence>>,
     /// When a peer last refused a shard.
@@ -379,6 +378,8 @@ pub struct SwapTier {
     /// The epoch that each holder last told.
     holder_epochs: Mutex<BTreeMap<HostId, [u8; 16]>>,
     short_of_memory: AtomicBool,
+    /// What a VM with a shadow swaps out goes to peers only once the shadow has it.
+    holds: Arc<OutputHolds>,
 }
 
 /// The part of `[offset, offset + len)` in each extent, as (extent, offset, length).
@@ -399,7 +400,7 @@ fn parts(offset: u64, len: u64) -> FabricResult<Vec<(u64, u64, u64)>> {
 impl SwapTier {
     /// # Errors
     /// When the system has no random bytes for the key.
-    pub fn new(local: Arc<dyn CasLeaseStore>) -> FabricResult<Self> {
+    pub(crate) fn new(local: Arc<dyn CasLeaseStore>, holds: Arc<OutputHolds>) -> FabricResult<Self> {
         Ok(Self {
             local,
             cipher: ChaCha20Poly1305::new(&Key::from(random_bytes::<32>()?)),
@@ -407,7 +408,7 @@ impl SwapTier {
             next_nonce: AtomicU64::new(0),
             next_version: AtomicU64::new(1),
             slots: Mutex::default(),
-            guest_writes: Mutex::default(),
+            holds,
             resident: AtomicU64::new(0),
             silent: Mutex::default(),
             refused: Mutex::default(),
@@ -644,9 +645,6 @@ impl SwapTier {
     ) -> FabricResult<()> {
         let mut rest = data;
         let parts = parts(offset, data.len() as u64)?;
-        if offset + data.len() as u64 > CAS_CHUNK_BYTES as u64 {
-            *lock(&self.guest_writes).entry(swap_id).or_default() += 1;
-        }
         for (index, at, len) in parts {
             let (part, after) = rest.split_at(usize::try_from(len).map_err(|_| too_long(len))?);
             rest = after;
@@ -724,14 +722,13 @@ impl SwapTier {
         Ok(())
     }
 
-    /// How often a guest has swapped memory out to a device, which tells whether it did so between two calls.
-    pub fn guest_writes(&self, swap_id: SwapId) -> u64 {
-        lock(&self.guest_writes).get(&swap_id).copied().unwrap_or(0)
+    /// Whatever state an extent takes on from now on has this version or a higher one.
+    pub(crate) fn next_version(&self) -> u64 {
+        self.next_version.load(Ordering::Relaxed)
     }
 
     /// Discard a whole device, for a VM that is gone.
     pub async fn release(&self, swap_id: SwapId) -> FabricResult<()> {
-        lock(&self.guest_writes).remove(&swap_id);
         for (index, slot) in self.slots_of(swap_id) {
             let mut extent = slot.lock().await;
             self.evict((swap_id, index), &mut extent).await?;
@@ -745,29 +742,6 @@ impl SwapTier {
         self.slots_of(swap_id).len()
     }
 
-    /// Whether a device holds memory of its guest. The first page of a swap device is not: it is the header, which the kernel reads only when it starts to use the device.
-    pub async fn holds_guest_memory(&self, swap_id: SwapId) -> FabricResult<bool> {
-        for (index, slot) in self.slots_of(swap_id) {
-            let extent = slot.lock().await;
-            if extent.is_blank() {
-                continue;
-            }
-            // An extent on peers held more than the header when it left, or its later pages are unknown without a read.
-            if index > 0 || !extent.resident {
-                return Ok(true);
-            }
-            let header = CAS_CHUNK_BYTES as u64;
-            let after = self
-                .local
-                .read_swap_extent(swap_id, header, SWAP_EXTENT_BYTES - header)
-                .await?;
-            if after.iter().any(|byte| *byte != 0) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// The extents of a device that changed since the versions in `sent`, which is brought up to date. An extent without bytes has become blank.
     pub async fn changes<P: SwapPeers>(
         &self,
@@ -777,6 +751,8 @@ impl SwapTier {
         limit: usize,
     ) -> FabricResult<Vec<(u64, Option<Vec<u8>>)>> {
         let mut out = Vec::new();
+        // Recorded once nothing can fail any more, because an extent that counts as sent is not reported again.
+        let mut versions = Vec::new();
         for (index, slot) in self.slots_of(swap_id) {
             if out.len() == limit {
                 break;
@@ -794,9 +770,10 @@ impl SwapTier {
                 let at = index * SWAP_EXTENT_BYTES;
                 Some(self.local.read_swap_extent(swap_id, at, SWAP_EXTENT_BYTES).await?)
             };
-            sent.insert(index, extent.version);
+            versions.push((index, extent.version));
             out.push((index, bytes));
         }
+        sent.extend(versions);
         // An extent that was discarded and then forgotten has no slot left to say so.
         let forgotten: Vec<u64> = sent
             .keys()
@@ -828,7 +805,7 @@ impl SwapTier {
                 continue;
             }
             // Work that no peer would take now is left out, so that it cannot crowd out the rest.
-            if extent.is_dirty() && can_place
+            if extent.is_dirty() && can_place && self.holds.let_swap_leave(key.0, extent.version)
                 || extent.garbage.iter().any(|host| !self.is_suspect(*host))
             {
                 if work.len() < FLUSH_BATCH {
@@ -886,7 +863,7 @@ impl SwapTier {
             if extent.flushing {
                 return Ok(());
             }
-            let plain = if extent.is_dirty() {
+            let plain = if extent.is_dirty() && self.holds.let_swap_leave(key.0, extent.version) {
                 let at = key.1 * SWAP_EXTENT_BYTES;
                 let bytes = self.local.read_swap_extent(key.0, at, SWAP_EXTENT_BYTES).await?;
                 if bytes.iter().all(|byte| *byte == 0) {
@@ -1295,6 +1272,7 @@ mod tests {
 
     struct Fixture {
         _dir: tempfile::TempDir,
+        holds: Arc<OutputHolds>,
         tier: Arc<SwapTier>,
         peers: FakePeers,
         swap: SwapStore<FakePeers>,
@@ -1302,10 +1280,11 @@ mod tests {
 
     fn fixture(peer_count: usize) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let tier = Arc::new(SwapTier::new(store(&dir)).unwrap());
+        let holds = Arc::new(OutputHolds::default());
+        let tier = Arc::new(SwapTier::new(store(&dir), Arc::clone(&holds)).unwrap());
         let peers = FakePeers::new(&dir, peer_count);
         let swap = SwapStore::new(Arc::clone(&tier), peers.clone());
-        Fixture { _dir: dir, tier, peers, swap }
+        Fixture { _dir: dir, holds, tier, peers, swap }
     }
 
     impl Fixture {
@@ -1550,13 +1529,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_header_of_a_swap_device_is_not_guest_memory() {
-        let f = fixture(0);
-        assert!(!f.tier.holds_guest_memory(DEVICE).await.unwrap());
-        f.swap.write_swap_extent(DEVICE, 0, &pattern(1, 4096)).await.unwrap();
-        assert!(!f.tier.holds_guest_memory(DEVICE).await.unwrap());
-        f.swap.write_swap_extent(DEVICE, 4096, &pattern(1, 4096)).await.unwrap();
-        assert!(f.tier.holds_guest_memory(DEVICE).await.unwrap());
+    async fn swap_goes_to_peers_only_once_the_shadow_has_it() {
+        let f = fixture(4);
+        let device = swap_device_of_vm("aa");
+        let hold = f.holds.of("aa");
+        let flush_all = async || while f.tier.flush(&f.peers).await.unwrap() > 0 {};
+        let first = pattern(1, SWAP_EXTENT_BYTES);
+        f.swap.write_swap_extent(device, 0, &first).await.unwrap();
+        hold.cover_swap(f.tier.next_version());
+        hold.seal(2);
+        let second = pattern(2, SWAP_EXTENT_BYTES);
+        f.swap.write_swap_extent(device, SWAP_EXTENT_BYTES, &second).await.unwrap();
+        flush_all().await;
+        let before = f.peers.held_bytes().await;
+        assert!(before > 0, "no session held the first extent");
+        hold.commit_epoch_ack(2);
+        flush_all().await;
+        assert_eq!(f.peers.held_bytes().await, before, "epoch 2 was taken before the second was written");
+
+        // A host that is short of memory keeps it as well.
+        f.tier.set_short_of_memory(true);
+        f.swap.write_swap_extent(device, SWAP_EXTENT_BYTES, &second).await.unwrap();
+        assert_eq!(f.peers.held_bytes().await, before);
+        assert!(f.swap.read_swap_extent(device, SWAP_EXTENT_BYTES, SWAP_EXTENT_BYTES).await.unwrap() == second);
+
+        hold.cover_swap(f.tier.next_version());
+        hold.seal(3);
+        flush_all().await;
+        assert_eq!(f.peers.held_bytes().await, before);
+        hold.commit_epoch_ack(3);
+        flush_all().await;
+        assert_eq!(f.peers.held_bytes().await, 2 * before);
+        assert_eq!(f.tier.resident_bytes(), 0);
+        assert!(f.swap.read_swap_extent(device, 0, 2 * SWAP_EXTENT_BYTES).await.unwrap() == [first, second].concat());
+
+        hold.drop_held();
+        f.swap.write_swap_extent(device, 2 * SWAP_EXTENT_BYTES, &pattern(3, SWAP_EXTENT_BYTES)).await.unwrap();
+        flush_all().await;
+        assert_eq!(f.peers.held_bytes().await, 2 * before, "the shadow runs the VM");
     }
 
     fn shard(origin_epoch: [u8; 16], byte: u8) -> SwapShard {

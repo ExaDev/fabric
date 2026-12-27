@@ -8,17 +8,32 @@ use std::task::{Context, Poll, Waker};
 
 use fabric_traits::{FabricError, FabricResult};
 
+use crate::swap_tier::{SwapId, swap_device_of_vm};
+
 #[cfg(unix)]
 pub(crate) use stream::HeldStream;
+
+#[derive(Debug)]
+struct Sealed {
+    epoch: u64,
+    /// The last mark that the epoch covers.
+    mark: u64,
+    /// The [`State::swap_version`] of the epoch.
+    swap_version: u64,
+}
 
 #[derive(Debug, Default)]
 struct State {
     /// The mark of what is read now.
     mark: u64,
-    /// The epochs whose snapshot is taken and which the shadow has not acknowledged, with the last mark that each covers.
-    sealed: VecDeque<(u64, u64)>,
+    /// The version below which the epoch that is being taken has every state of a swap extent, or a later one of the same extent.
+    swap_version: u64,
+    /// The epochs whose snapshot is taken and which the shadow has not acknowledged, oldest first.
+    sealed: VecDeque<Sealed>,
     /// What has this mark or an earlier one may leave.
     released: u64,
+    /// The states of swap extents with a version below this one may leave.
+    released_swap: u64,
     is_holding: bool,
     /// The shadow runs the VM, so nothing that is held may ever leave.
     is_dropped: bool,
@@ -48,22 +63,29 @@ impl OutputHold {
         if !state.is_holding {
             state.is_holding = true;
             state.released = state.mark;
+            state.released_swap = state.swap_version;
         }
-        let mark = state.mark;
-        state.sealed.push_back((epoch, mark));
+        let (mark, swap_version) = (state.mark, state.swap_version);
+        state.sealed.push_back(Sealed { epoch, mark, swap_version });
         state.mark += 1;
+    }
+
+    /// The epoch that is sealed next has every state of a swap extent whose version is below `version`.
+    pub(crate) fn cover_swap(&self, version: u64) {
+        self.state().swap_version = version;
     }
 
     /// The shadow has `epoch`. Release what it and the epochs before it cover.
     pub(crate) fn commit_epoch_ack(&self, epoch: u64) {
         let mut state = self.state();
         // Epochs of a session before this one can be left over, whose numbers mean nothing here.
-        let Some(position) = state.sealed.iter().rposition(|(sealed, _)| *sealed == epoch) else {
+        let Some(position) = state.sealed.iter().rposition(|sealed| sealed.epoch == epoch) else {
             return;
         };
         let newest = state.sealed.drain(..=position).next_back();
-        if let Some((_, mark)) = newest {
-            state.released = mark;
+        if let Some(newest) = newest {
+            state.released = newest.mark;
+            state.released_swap = newest.swap_version;
         }
         state.wake();
     }
@@ -108,6 +130,11 @@ impl OutputHold {
         Poll::Pending
     }
 
+    fn lets_swap_leave(&self, version: u64) -> bool {
+        let state = self.state();
+        !state.is_dropped && (!state.is_holding || version < state.released_swap)
+    }
+
     fn count(&self, more: u64, fewer: u64) {
         let mut state = self.state();
         state.held = state.held + more - fewer;
@@ -146,19 +173,26 @@ impl Drop for Counted<'_> {
     }
 }
 
-/// The holds of the VMs of this host, by the id of the VM. A stream and a session of one VM share its hold, whichever of them comes first.
+/// The holds of the VMs of this host, by the swap device of the VM. A stream and a session of one VM share its hold, whichever of them comes first.
 #[derive(Debug, Default)]
-pub(crate) struct OutputHolds(Mutex<BTreeMap<String, Weak<OutputHold>>>);
+pub(crate) struct OutputHolds(Mutex<BTreeMap<SwapId, Weak<OutputHold>>>);
 
 impl OutputHolds {
+    /// Whether the state `version` of an extent of the swap device `device` may leave this host.
+    pub(crate) fn let_swap_leave(&self, device: SwapId, version: u64) -> bool {
+        let hold = self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&device).and_then(Weak::upgrade);
+        hold.is_none_or(|hold| hold.lets_swap_leave(version))
+    }
+
     pub(crate) fn of(&self, vm_id_hex: &str) -> Arc<OutputHold> {
+        let device = swap_device_of_vm(vm_id_hex);
         let mut holds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(hold) = holds.get(vm_id_hex).and_then(Weak::upgrade) {
+        if let Some(hold) = holds.get(&device).and_then(Weak::upgrade) {
             return hold;
         }
         holds.retain(|_, hold| hold.strong_count() > 0);
         let hold = Arc::new(OutputHold::default());
-        holds.insert(vm_id_hex.to_owned(), Arc::downgrade(&hold));
+        holds.insert(device, Arc::downgrade(&hold));
         hold
     }
 }
@@ -442,7 +476,7 @@ mod stream {
             assert!(!Arc::ptr_eq(&first, &holds.of("bb")));
             drop(first);
             holds.of("cc");
-            assert!(!holds.0.lock().unwrap().contains_key("aa"));
+            assert!(!holds.0.lock().unwrap().contains_key(&swap_device_of_vm("aa")));
         }
     }
 }

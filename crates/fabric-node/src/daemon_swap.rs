@@ -19,6 +19,7 @@ use crate::daemon::write_framed_bytes;
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
+use crate::shadow_epoch::Unacknowledged;
 use crate::swap_tier::{
     SWAP_EXTENT_BYTES, SwapId, SwapPeers, SwapShard, SwapShardKey, SwapStore, swap_device_of_vm,
 };
@@ -29,8 +30,8 @@ const SWAP_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Time between two looks at the free memory of this host, and between two checks of the holders.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
-/// Extents in one frame of a hand-over, which stays far below the limit of a peer frame.
-const HANDOVER_BATCH: usize = 32;
+/// Extents in one frame of a hand-over or of an epoch, which stays far below the limit of a peer frame.
+pub(crate) const HANDOVER_BATCH: usize = 32;
 /// Most bytes in one request of a guest.
 pub(crate) const MAX_SWAP_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -38,10 +39,10 @@ pub(crate) const MAX_SWAP_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 #[cbor(map)]
 pub(crate) struct HandoverExtent {
     #[n(0)]
-    extent: u64,
+    pub(crate) extent: u64,
     /// `None` for an extent that has become empty.
     #[cbor(n(1), with = "minicbor::bytes")]
-    data: Option<Vec<u8>>,
+    pub(crate) data: Option<Vec<u8>>,
 }
 
 /// Payload of [`PeerFrameOp::SwapHandover`].
@@ -139,6 +140,11 @@ impl SwapHandover {
 
     pub(crate) fn staged(&mut self, mig_id: &str, dst_vm_id_hex: &str) {
         self.target = Some((mig_id.to_string(), dst_vm_id_hex.to_string()));
+    }
+
+    /// The version of each extent that the receiver has.
+    pub(crate) fn into_sent(self) -> BTreeMap<u64, u64> {
+        self.sent
     }
 }
 
@@ -250,17 +256,7 @@ impl FabricDaemon {
                 };
                 let vm_id_hex =
                     staged.ok_or_else(|| FabricError::NotFound("this host sends no such live migration".into()))?;
-                let (device, store) = (swap_device_of_vm(&vm_id_hex), self.swap_store());
-                for HandoverExtent { extent, data } in extents {
-                    let offset = extent.checked_mul(SWAP_EXTENT_BYTES).ok_or_else(|| {
-                        FabricError::InvalidState(format!("swap extent {extent} is out of range"))
-                    })?;
-                    match data {
-                        Some(data) => store.write_swap_extent(device, offset, &data).await?,
-                        None => store.discard_swap_extent(device, offset, SWAP_EXTENT_BYTES).await?,
-                    }
-                }
-                Ok(())
+                self.apply_swap(&vm_id_hex, extents).await
             }
             SwapHandoverReq::Abort { dst_vm_id_hex } => {
                 // A migration can fail for its source after the VM has started here, and then the VM needs its swap.
@@ -276,6 +272,21 @@ impl FabricDaemon {
                 self.release_swap(&dst_vm_id_hex).await
             }
         }
+    }
+
+    /// Bring `extents` of the swap of a VM that is staged here up to date.
+    pub(crate) async fn apply_swap(&self, vm_id_hex: &str, extents: Vec<HandoverExtent>) -> FabricResult<()> {
+        let (device, store) = (swap_device_of_vm(vm_id_hex), self.swap_store());
+        for HandoverExtent { extent, data } in extents {
+            let offset = extent
+                .checked_mul(SWAP_EXTENT_BYTES)
+                .ok_or_else(|| FabricError::InvalidState(format!("swap extent {extent} is out of range")))?;
+            match data {
+                Some(data) => store.write_swap_extent(device, offset, &data).await?,
+                None => store.discard_swap_extent(device, offset, SWAP_EXTENT_BYTES).await?,
+            }
+        }
+        Ok(())
     }
 
     async fn send_swap_batch(&self, handover: &mut SwapHandover) -> FabricResult<bool> {
@@ -328,27 +339,19 @@ impl FabricDaemon {
         }
     }
 
-    /// Refuse to shadow a VM that has memory in swap. An epoch does not carry swap, because the guest runs on after the snapshot and changes its swap before a copy could be taken.
-    ///
-    /// Returns a mark for [`Self::ensure_no_swap_since`].
-    pub(crate) async fn ensure_no_swap(&self, vm_id_hex: &str) -> FabricResult<u64> {
-        let device = swap_device_of_vm(vm_id_hex);
-        let mark = self.swap_tier.guest_writes(device);
-        if self.swap_tier.holds_guest_memory(device).await? {
-            return Err(FabricError::Denied(
-                "the VM has memory in swap, which a shadow does not carry".into(),
-            ));
+    /// Add to `changes` what the VM has changed in its swap since the last epoch, and hold that back from peers until the shadow has it. The VM is stopped, so this ends, and a write that the guest has not seen acknowledged is one that it repeats at the shadow.
+    pub(crate) async fn collect_swap(&self, vm_id_hex: &str, changes: &mut Unacknowledged) -> FabricResult<()> {
+        let (device, peers) = (swap_device_of_vm(vm_id_hex), DaemonSwapPeers(self.clone()));
+        // Before the extents are read, so that one that still changes waits for the next epoch.
+        let version = self.swap_tier.next_version();
+        loop {
+            let changed = self.swap_tier.changes(&peers, device, &mut changes.swap_versions, HANDOVER_BATCH).await?;
+            if changed.is_empty() {
+                break;
+            }
+            changes.add_swap_extents(changed);
         }
-        Ok(mark)
-    }
-
-    /// Refuse if the VM has put memory in swap since `mark`, even if it took it back.
-    pub(crate) fn ensure_no_swap_since(&self, vm_id_hex: &str, mark: u64) -> FabricResult<()> {
-        if self.swap_tier.guest_writes(swap_device_of_vm(vm_id_hex)) != mark {
-            return Err(FabricError::Denied(
-                "the VM put memory in swap during a shadow epoch, which does not carry it".into(),
-            ));
-        }
+        self.output_holds.of(vm_id_hex).cover_swap(version);
         Ok(())
     }
 
@@ -676,7 +679,7 @@ mod tests {
         handover.staged("mig-1", &target);
         source.finish_swap_handover(&mut handover).await.unwrap();
         source.abort_swap_handover(handover).await;
-        assert!(!receiver.swap_tier.holds_guest_memory(to).await.unwrap());
+        assert_eq!(receiver.swap_tier.resident_bytes(), 0);
         let kept = sent.read_swap_extent(from, 0, bytes.len() as u64).await.unwrap();
         assert!(kept == bytes);
     }
@@ -737,20 +740,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_vm_with_memory_in_swap_is_not_shadowed() {
+    async fn an_epoch_carries_the_swap_that_changed_since_the_one_that_the_shadow_has() {
         let dir = tempfile::tempdir().unwrap();
         let daemon = &swap_cluster(dir.path(), 1).await[0];
         daemon.swap_tier.set_short_of_memory(false);
-        let (device, store) = (swap_device_of_vm("aa"), daemon.swap_store());
-        store.write_swap_extent(device, 0, &pattern(1, 4096)).await.unwrap();
-        let mark = daemon.ensure_no_swap("aa").await.unwrap();
-        daemon.ensure_no_swap_since("aa", mark).unwrap();
-        store.write_swap_extent(device, 4096, &pattern(1, 4096)).await.unwrap();
-        assert!(daemon.ensure_no_swap("aa").await.is_err());
-        // The guest took the memory back, but a snapshot in between has it in swap.
-        store.discard_swap_extent(device, 4096, 4096).await.unwrap();
-        assert!(daemon.ensure_no_swap("aa").await.is_ok());
-        assert!(daemon.ensure_no_swap_since("aa", mark).is_err());
+        let (from, to, store) = (swap_device_of_vm("aa"), swap_device_of_vm("bb"), daemon.swap_store());
+        let mut bytes = pattern(1, (HANDOVER_BATCH + 2) * EXTENT);
+        store.write_swap_extent(from, 0, &bytes).await.unwrap();
+        let carried = |changes: &Unacknowledged| changes.frames(1).flat_map(|part| part.swap_extents).collect::<Vec<_>>();
+
+        let mut changes = Unacknowledged::default();
+        daemon.collect_swap("aa", &mut changes).await.unwrap();
+        assert_eq!(carried(&changes).len(), HANDOVER_BATCH + 2);
+        // That epoch is lost, so the next one carries the newest state of the same extents.
+        bytes[..EXTENT].fill(0);
+        store.discard_swap_extent(from, 0, SWAP_EXTENT_BYTES).await.unwrap();
+        bytes[EXTENT..2 * EXTENT].copy_from_slice(&pattern(9, EXTENT));
+        store.write_swap_extent(from, SWAP_EXTENT_BYTES, &pattern(9, EXTENT)).await.unwrap();
+        daemon.collect_swap("aa", &mut changes).await.unwrap();
+        let extents = carried(&changes);
+        assert_eq!(extents.len(), HANDOVER_BATCH + 2);
+        assert!(extents[0].data.is_none());
+        daemon.apply_swap("bb", extents).await.unwrap();
+        assert!(store.read_swap_extent(to, 0, bytes.len() as u64).await.unwrap() == bytes);
+
+        changes.acknowledge();
+        store.write_swap_extent(from, 0, &pattern(5, EXTENT)).await.unwrap();
+        daemon.collect_swap("aa", &mut changes).await.unwrap();
+        let extents = carried(&changes);
+        assert_eq!(extents.iter().map(|extent| extent.extent).collect::<Vec<_>>(), [0]);
     }
 
     #[tokio::test]

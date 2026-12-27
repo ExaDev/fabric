@@ -2467,7 +2467,8 @@ impl FabricDaemon {
         }
         let ssh_proxy = SshSessionProxy::new(identity.host_id);
 
-        let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas))?);
+        let output_holds = Arc::new(OutputHolds::default());
+        let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas), Arc::clone(&output_holds))?);
         let swap_shards = Arc::new(crate::swap_tier::SwapShardHost::new(Arc::clone(&cas)));
         let authorized_peers = Arc::new(EnrolledPeers::new(config.state_dir.clone(), authorized_set));
         let peers = Arc::new(AsyncMutex::new(BTreeMap::new()));
@@ -2528,7 +2529,7 @@ impl FabricDaemon {
             auto_shadow_last_attempt: Arc::new(AsyncMutex::new(BTreeMap::new())),
             witness_leases,
             liveness: Arc::new(liveness),
-            output_holds: Arc::default(),
+            output_holds,
             suspended_standbys: Arc::default(),
             ingress: IngressGate::default(),
             roaming,
