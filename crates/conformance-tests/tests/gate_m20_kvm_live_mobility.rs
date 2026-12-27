@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
 use fabric_node::shadow_live::{
-    BufferedIntent, DivergenceAction, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    BufferedIntent, DivergenceAction, FenceEvidence, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use fabric_schema::guest_rpc::{
@@ -234,6 +234,7 @@ fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
         t_max_shadow_ms: 800,
         lan_storage_domains: 3,
         writable_layer2: true,
+        node_bound_lease: false,
     };
     let ok = evaluate_shadow_live_admission(&base);
     assert!(ok.admitted);
@@ -260,8 +261,8 @@ fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
         buf.record_epoch_transfer(50_000_000, 10, 100_000_000),
         DivergenceAction::DegradePendingWitness
     );
-    assert!(buf.try_degrade_to_default(false, false).is_err());
-    assert!(buf.try_degrade_to_default(true, false).is_ok());
+    assert!(buf.try_degrade_to_default(None).is_err());
+    assert!(buf.try_degrade_to_default(Some(FenceEvidence::WitnessMajority)).is_ok());
 
     let st = ShadowLiveStatus {
         vm_name: "demo".into(),

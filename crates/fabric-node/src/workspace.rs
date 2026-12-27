@@ -87,7 +87,12 @@ pub struct LocalHostCapabilities {
     pub mem_total_bytes: u64,
     /// What `core.vmm` is on this host, which decides the hosts that a microVM may move to and from. `None` on a host that has no `core.vmm`.
     pub core_vmm_profile: Option<CoreVmmHostProfile>,
+    /// The name that the operator gave the storage of this host, in [`STORAGE_DOMAIN_VAR`].
+    pub storage_domain: Option<String>,
 }
+
+/// Environment variable with the name of the storage that this host keeps its disks on. Hosts that lose their storage together get one name.
+pub const STORAGE_DOMAIN_VAR: &str = "FABRIC_STORAGE_DOMAIN";
 
 impl LocalHostCapabilities {
     pub fn probe() -> Self {
@@ -110,6 +115,7 @@ impl LocalHostCapabilities {
             default_rootfs: probe_default_rootfs(),
             cpu_cores: probe_cpu_cores(),
             mem_total_bytes: probe_mem_total_bytes(),
+            storage_domain: std::env::var(STORAGE_DOMAIN_VAR).ok().filter(|name| !name.is_empty()),
         }
     }
 }

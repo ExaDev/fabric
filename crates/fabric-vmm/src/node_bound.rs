@@ -16,13 +16,21 @@ use crate::{CoreKvmRuntime, KvmSlotState};
 /// Time between two looks at a VM that is giving up a device.
 const UNPLUG_POLL: Duration = Duration::from_millis(20);
 
-/// Carries sessions to other hosts.
+/// Carries sessions to other hosts, and copies them to a standby.
 #[async_trait]
 pub trait SessionMover: Send + Sync {
     /// Move the VM of `session_id` to `target_host` with everything that it runs on (its state and memory, its disks, its workspace, its swap and its address), and end the session here once all of that has arrived.
     ///
     /// After an error the VM still runs here and its session is still recorded.
     async fn move_session(&self, session_id: [u8; 16], target_host: HostId) -> FabricResult<()>;
+
+    /// Stop copying the VM of `session_id` to its standby, if it has one, until [`Self::resume_standby`]. A standby has no device of this host, so it could not take the VM over.
+    ///
+    /// After an error the VM still has its standby.
+    async fn suspend_standby(&self, session_id: [u8; 16]) -> FabricResult<()>;
+
+    /// Begin to copy the VM of `session_id` to the standby that it had before [`Self::suspend_standby`], if it had one. The copy is under way when this returns, not done.
+    async fn resume_standby(&self, session_id: [u8; 16]);
 }
 
 /// Keeps devices from being plugged into a session that is on its way to another host.
@@ -85,9 +93,6 @@ impl KvmNodeBoundHandler {
     }
 
     async fn plug(client: &ChApiClient, held: &mut BTreeSet<String>, bdf: String) -> FabricResult<()> {
-        if held.contains(&bdf) {
-            return Ok(());
-        }
         let id = device_name(&bdf);
         let added = client.vm_add_device(&format!("/sys/bus/pci/devices/{bdf}"), &id).await;
         // A failed request can still have plugged the device in, so the VMM decides whether the session holds it. Without an answer it does.
@@ -135,21 +140,28 @@ impl NodeBoundHandler for KvmNodeBoundHandler {
         self.mover.move_session(session_id, target_host).await
     }
 
-    /// Plug the device at `pci_bdf` of this host into the VM of `session_id`, or unplug it. Plugging in a device that the session holds does nothing.
+    /// Plug the device at `pci_bdf` of this host into the VM of `session_id`, or unplug it. Plugging in a device that the session holds does nothing. The session has no standby while it holds a device.
     ///
     /// # Errors
     ///
-    /// [`FabricError::HeldNodeBound`] when the guest does not let go of the device in time. The session then still holds it, and the call can be repeated.
+    /// [`FabricError::HeldNodeBound`] when the guest does not let go of the device in time. The session then still holds it, and the call can be repeated. Any error of the [`SessionMover`] when the standby cannot be suspended: the device is then not plugged in.
     async fn vfio_hotplug(&self, session_id: [u8; 16], pci_bdf: &str, attach: bool) -> FabricResult<()> {
         let bdf = parse_bdf(pci_bdf)?;
         let slot = self.runtime.slot(session_id).await?;
         let client = self.runtime.driver().api_client(slot.vm_id).await?;
         let mut held = slot.held_devices.lock().await;
-        if attach {
-            Self::plug(&client, &mut held, bdf).await
-        } else {
+        let done = if !attach {
             self.unplug(&client, &mut held, &bdf).await
+        } else if held.contains(&bdf) {
+            return Ok(());
+        } else {
+            self.mover.suspend_standby(session_id).await?;
+            Self::plug(&client, &mut held, bdf).await
+        };
+        if held.is_empty() {
+            self.mover.resume_standby(session_id).await;
         }
+        done
     }
 
     /// Ask the present users of a device to yield it.

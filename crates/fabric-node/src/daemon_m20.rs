@@ -20,6 +20,7 @@ use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::HaMode;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
+use fabric_vmm::node_bound::MoveHold;
 use minicbor::{Decode, Encode};
 use overwire::derive_vm_vip;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -47,6 +48,7 @@ use crate::shadow_live::{
     ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
+use crate::shadow_votes::{ShadowVoters, WitnessVoteReq};
 use crate::ssh_proxy::VmTcpProxyReq;
 use crate::stop_signal::StopSignal;
 use crate::workspace::{WorkspaceBundleManifest, WorkspaceState, owner_store};
@@ -56,7 +58,6 @@ pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
 const RAM_PAGES_PER_BATCH: usize = 256;
 const SHADOW_SILENT_DETECT_MS: u64 = 600;
-const WITNESS_STALE_PRIMARY_MS: u64 = 450;
 const SHADOW_T_MAX_MS: u64 = 800;
 
 static M20_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -210,58 +211,11 @@ pub(crate) struct ShadowPromoteReq {
     pub vm_name: String,
 }
 
-#[derive(Debug, Clone, Encode, Decode)]
-#[cbor(map)]
-pub(crate) enum WitnessVoteReq {
-    #[n(0)]
-    Heartbeat {
-        #[n(0)]
-        vm_name: String,
-        #[n(1)]
-        owner_host_id: HostId,
-        #[n(2)]
-        owner_node: String,
-        #[n(3)]
-        epoch: u64,
-        #[n(4)]
-        fencing_token: u64,
-        #[n(5)]
-        t_max_shadow_ms: u64,
-    },
-    #[n(1)]
-    RequestPromote {
-        #[n(0)]
-        vm_name: String,
-        #[n(1)]
-        candidate_host_id: HostId,
-        #[n(2)]
-        proposed_fence: u64,
-        #[n(3)]
-        t_max_shadow_ms: u64,
-    },
-    #[n(2)]
-    RequestDegrade {
-        #[n(0)]
-        vm_name: String,
-        #[n(1)]
-        owner_host_id: HostId,
-        #[n(2)]
-        reason: String,
-    },
-}
-
-#[derive(Debug, Clone, Encode, Decode)]
-#[cbor(map)]
-pub(crate) struct WitnessVoteResp {
-    #[n(0)]
-    pub granted: bool,
-    #[n(1)]
-    pub fencing_token: u64,
-    #[n(2)]
-    pub reason: String,
-}
-
 pub(crate) struct LiveMigStaging {
+    /// The host that sends the VM, and the only one that may add to what is staged.
+    pub source_host: HostId,
+    /// Whether this is a shadow, which starts by the vote of a majority and not by a cutover.
+    pub for_shadow: bool,
     pub dst_vm_id: [u8; 16],
     pub(crate) room: GuestRoom,
     pub dst_vm_id_hex: String,
@@ -292,6 +246,8 @@ pub(crate) struct ShadowSessionState {
     pub role: String,
     pub shadow_peer: String,
     pub primary_node: String,
+    /// The host that the VM runs on. Only it may add to the shadow.
+    pub primary_host: HostId,
     pub ha_mode: HaMode,
     pub committed_epoch: u64,
     pub fencing_token: u64,
@@ -314,9 +270,84 @@ pub(crate) struct ShadowSessionState {
     pub stop_notify: Arc<StopSignal>,
     pub cancelled: Arc<AtomicBool>,
     pub epoch_in_flight: Arc<AsyncMutex<()>>,
+    /// What the operator asked for, so that the session can begin again after a suspension.
+    pub epoch_ms: u64,
+    pub bmc_pdu_fence: bool,
 }
 
+/// The name and id of a host.
+pub(crate) type NamedHost<'a> = (&'a str, HostId);
+
 impl ShadowSessionState {
+    /// The start of session `mig_id`, in which this host has the part `role`.
+    pub(crate) fn new(vm_name: &str, mig_id: &str, role: &str, primary: NamedHost<'_>, shadow_peer: &str) -> Self {
+        let now_ms = BootTime::now().as_millis();
+        Self {
+            vm_name: vm_name.to_owned(),
+            mig_id: mig_id.to_owned(),
+            role: role.to_owned(),
+            shadow_peer: shadow_peer.to_owned(),
+            primary_node: primary.0.to_owned(),
+            primary_host: primary.1,
+            ha_mode: HaMode::ShadowLive,
+            committed_epoch: 0,
+            fencing_token: 0,
+            last_ack_boot_ms: now_ms,
+            last_primary_contact_ms: now_ms,
+            rtt_us: 0,
+            t_max_shadow_ms: SHADOW_T_MAX_MS,
+            witness_quorum_ok: false,
+            lan_storage_domains: 0,
+            writable_layer2: false,
+            local_exdev_scratch_disabled: true,
+            epoch_buffer: ShadowEpochBuffer::new(0),
+            degraded_reason: None,
+            promoted: false,
+            rto_ms: None,
+            witness_nodes: Vec::new(),
+            pending_epoch: 0,
+            pending_ram_pages: Vec::new(),
+            pending_disk_blocks: Vec::new(),
+            stop_notify: Arc::new(StopSignal::default()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            epoch_in_flight: Arc::new(AsyncMutex::new(())),
+            epoch_ms: 0,
+            bmc_pdu_fence: false,
+        }
+    }
+
+    /// Fail unless `sender` is the primary of this session.
+    pub(crate) fn check_primary(&self, sender: HostId) -> FabricResult<()> {
+        if sender == self.primary_host {
+            return Ok(());
+        }
+        Err(FabricError::Denied(format!("another host is the primary of '{}'", self.vm_name)))
+    }
+
+    /// Whether another host than `sender` is the primary of this shadow, and was heard of lately enough that `sender` cannot have taken the VM over.
+    pub(crate) fn is_shadow_of_another(&self, sender: HostId, now: BootTime) -> bool {
+        self.role == "shadow"
+            && !self.promoted
+            && !self.cancelled.load(Ordering::SeqCst)
+            && self.primary_host != sender
+            && now.as_millis().saturating_sub(self.last_primary_contact_ms) < self.t_max_shadow_ms.saturating_mul(2)
+    }
+
+    /// Whether this host still renews its lease in session `mig_id`.
+    pub(crate) fn is_renewed(&self, mig_id: &str) -> bool {
+        self.mig_id == mig_id && self.role == "active" && self.degraded_reason.is_none()
+    }
+
+    /// The voters of a session of which this host is the primary.
+    pub(crate) fn voters(&self) -> ShadowVoters {
+        ShadowVoters {
+            vm_name: self.vm_name.clone(),
+            mig_id: self.mig_id.clone(),
+            shadow: self.shadow_peer.clone(),
+            witnesses: self.witness_nodes.clone(),
+        }
+    }
+
     /// End the tasks that serve this session.
     pub(crate) fn end(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
@@ -343,15 +374,6 @@ impl ShadowSessionState {
             rto_ms: self.rto_ms,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct WitnessLeaseRecord {
-    pub owner_host_id: HostId,
-    pub epoch: u64,
-    pub fencing_token: u64,
-    pub last_heartbeat_ms: u64,
-    pub promoted_to: Option<HostId>,
 }
 
 pub(crate) fn write_atomic_local(target: &Path, bytes: &[u8]) -> FabricResult<()> {
@@ -617,9 +639,10 @@ pub(crate) fn clone_base_disk_if_missing(src: Option<&str>, dst: &Path, disk_siz
 }
 
 impl FabricDaemon {
+    /// Serve an operation that `sender` signed. What an earlier operation staged or began can only be continued by the host that sent that one.
     pub(crate) async fn handle_m20_peer_op(
         &self,
-        _sender_host_id: HostId,
+        sender: HostId,
         op: PeerFrameOp,
         payload: &[u8],
     ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
@@ -628,7 +651,7 @@ impl FabricDaemon {
                 async {
                     let req: LiveMigBeginReq = minicbor::decode(payload)
                         .map_err(|e| FabricError::InvalidState(format!("decode LiveMigBegin: {e}")))?;
-                    let resp = self.handle_live_mig_begin(req).await?;
+                    let resp = self.handle_live_mig_begin(sender, req).await?;
                     let out = minicbor::to_vec(&resp)
                         .map_err(|e| FabricError::InvalidState(format!("encode LiveMigBeginResp: {e}")))?;
                     Ok((PeerFrameOp::LiveMigBegin, out))
@@ -639,7 +662,7 @@ impl FabricDaemon {
                 async {
                     let req: LiveMigRamPagesReq = minicbor::decode(payload)
                         .map_err(|e| FabricError::InvalidState(format!("decode LiveMigRamPages: {e}")))?;
-                    self.handle_live_mig_ram_pages(req).await?;
+                    self.handle_live_mig_ram_pages(sender, req).await?;
                     Ok((PeerFrameOp::Ack, Vec::new()))
                 }
                 .await,
@@ -648,7 +671,7 @@ impl FabricDaemon {
                 async {
                     let req: LiveMigCutoverReq = minicbor::decode(payload)
                         .map_err(|e| FabricError::InvalidState(format!("decode LiveMigCutover: {e}")))?;
-                    let resp = self.handle_live_mig_cutover(req).await?;
+                    let resp = self.handle_live_mig_cutover(sender, req).await?;
                     let out = minicbor::to_vec(&resp)
                         .map_err(|e| FabricError::InvalidState(format!("encode LiveMigCutoverResp: {e}")))?;
                     Ok((PeerFrameOp::LiveMigCutover, out))
@@ -659,7 +682,7 @@ impl FabricDaemon {
                 async {
                     let req: ShadowEpochPushReq = minicbor::decode(payload)
                         .map_err(|e| FabricError::InvalidState(format!("decode ShadowEpochPush: {e}")))?;
-                    let resp = self.handle_shadow_epoch_push(req).await?;
+                    let resp = self.handle_shadow_epoch_push(sender, req).await?;
                     let out = minicbor::to_vec(&resp)
                         .map_err(|e| FabricError::InvalidState(format!("encode ShadowEpochAckResp: {e}")))?;
                     Ok((PeerFrameOp::ShadowEpochPush, out))
@@ -670,7 +693,12 @@ impl FabricDaemon {
                 async {
                     let req: ShadowPromoteReq = minicbor::decode(payload)
                         .map_err(|e| FabricError::InvalidState(format!("decode ShadowPromote: {e}")))?;
-                    let status = self.promote_shadow_vm_live(&req.vm_name, None).await?;
+                    let status = {
+                        if let Some(st) = self.shadow_sessions.lock().await.get(&req.vm_name) {
+                            st.check_primary(sender)?;
+                        }
+                        self.promote_shadow_by_vote(&req.vm_name, None).await?
+                    };
                     let out = minicbor::to_vec(&status)
                         .map_err(|e| FabricError::InvalidState(format!("encode ShadowLiveStatus: {e}")))?;
                     Ok((PeerFrameOp::ShadowPromote, out))
@@ -681,7 +709,7 @@ impl FabricDaemon {
                 async {
                     let req: WitnessVoteReq = minicbor::decode(payload)
                         .map_err(|e| FabricError::InvalidState(format!("decode WitnessVoteReq: {e}")))?;
-                    let resp = self.handle_witness_lease_vote(req).await;
+                    let resp = self.handle_witness_lease_vote(sender, req).await;
                     let out = minicbor::to_vec(&resp)
                         .map_err(|e| FabricError::InvalidState(format!("encode WitnessVoteResp: {e}")))?;
                     Ok((PeerFrameOp::WitnessLeaseVote, out))
@@ -759,7 +787,8 @@ impl FabricDaemon {
         }
     }
 
-    async fn handle_live_mig_begin(&self, req: LiveMigBeginReq) -> FabricResult<LiveMigBeginResp> {
+    async fn handle_live_mig_begin(&self, sender: HostId, req: LiveMigBeginReq) -> FabricResult<LiveMigBeginResp> {
+        self.check_may_stage(sender, &req.mig_id, &req.vm_name).await?;
         if self
             .vms
             .lock()
@@ -792,24 +821,7 @@ impl FabricDaemon {
                 )));
             }
         }
-        let old_shadow = {
-            let mut sessions = self.shadow_sessions.lock().await;
-            let is_old = sessions
-                .get(&req.vm_name)
-                .is_some_and(|st| st.role == "shadow" && !st.promoted);
-            if is_old {
-                sessions.remove(&req.vm_name)
-            } else {
-                None
-            }
-        };
-        if let Some(old_st) = old_shadow {
-            old_st.cancelled.store(true, Ordering::SeqCst);
-            old_st.stop_notify.stop();
-            if let Some(old_mig) = self.live_mig_staging.lock().await.remove(&old_st.mig_id) {
-                let _ = self.slots.release(old_mig.dst_vm_id).await;
-            }
-        }
+        self.drop_shadow(&req.vm_name, |_| true).await;
         let room = self
             .admit_guest(Some(&req.vm_name), req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024))
             .await?;
@@ -892,6 +904,8 @@ impl FabricDaemon {
         self.live_mig_staging.lock().await.insert(
             req.mig_id.clone(),
             LiveMigStaging {
+                source_host: sender,
+                for_shadow: req.for_shadow,
                 dst_vm_id: vm_id,
                 room,
                 dst_vm_id_hex: dst_vm_id_hex.clone(),
@@ -914,39 +928,9 @@ impl FabricDaemon {
             },
         );
         if req.for_shadow {
-            let now_ms = BootTime::now().as_millis();
-            self.shadow_sessions.lock().await.insert(
-                req.vm_name.clone(),
-                ShadowSessionState {
-                    vm_name: req.vm_name.clone(),
-                    mig_id: req.mig_id,
-                    role: "shadow".to_string(),
-                    shadow_peer: self.identity.node_name.clone(),
-                    primary_node: req.shadow_peer_node.unwrap_or_default(),
-                    ha_mode: HaMode::ShadowLive,
-                    committed_epoch: 0,
-                    fencing_token: 0,
-                    last_ack_boot_ms: now_ms,
-                    last_primary_contact_ms: now_ms,
-                    rtt_us: 0,
-                    t_max_shadow_ms: SHADOW_T_MAX_MS,
-                    witness_quorum_ok: false,
-                    lan_storage_domains: 0,
-                    writable_layer2: false,
-                    local_exdev_scratch_disabled: true,
-                    epoch_buffer: ShadowEpochBuffer::new(0),
-                    degraded_reason: None,
-                    promoted: false,
-                    rto_ms: None,
-                    witness_nodes: Vec::new(),
-                    pending_epoch: 0,
-                    pending_ram_pages: Vec::new(),
-                    pending_disk_blocks: Vec::new(),
-                    stop_notify: Arc::new(StopSignal::default()),
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    epoch_in_flight: Arc::new(AsyncMutex::new(())),
-                },
-            );
+            let primary = (req.shadow_peer_node.as_deref().unwrap_or_default(), sender);
+            let session = ShadowSessionState::new(&req.vm_name, &req.mig_id, "shadow", primary, &self.identity.node_name);
+            self.shadow_sessions.lock().await.insert(req.vm_name.clone(), session);
             self.spawn_shadow_watcher(req.vm_name);
         }
         Ok(LiveMigBeginResp {
@@ -955,12 +939,30 @@ impl FabricDaemon {
         })
     }
 
-    async fn handle_live_mig_ram_pages(&self, req: LiveMigRamPagesReq) -> FabricResult<()> {
+    /// Fail if `sender` would take the place of another host by staging `vm_name` here as `mig_id`.
+    pub(crate) async fn check_may_stage(&self, sender: HostId, mig_id: &str, vm_name: &str) -> FabricResult<()> {
+        let kvm = self.live_mig_staging.lock().await.get(mig_id).map(|staged| staged.source_host);
+        let core_vmm = self.core_vmm_mig_staging.lock().await.get(mig_id).map(|staged| staged.source_host);
+        if kvm.or(core_vmm).is_some_and(|source| source != sender) {
+            return Err(FabricError::Denied(format!("another host sends the migration {mig_id}")));
+        }
+        let sessions = self.shadow_sessions.lock().await;
+        match sessions.get(vm_name).filter(|st| st.is_shadow_of_another(sender, BootTime::now())) {
+            Some(st) => Err(FabricError::Denied(format!(
+                "shadow session for '{vm_name}' already owned by active primary '{}'",
+                st.primary_node
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    async fn handle_live_mig_ram_pages(&self, sender: HostId, req: LiveMigRamPagesReq) -> FabricResult<()> {
         let (ram_path, mem_bytes, disk_path_opt, disk_size) = {
             let guard = self.live_mig_staging.lock().await;
             let st = guard
                 .get(&req.mig_id)
-                .ok_or_else(|| FabricError::NotFound("unknown live migration id".into()))?;
+                .filter(|staged| staged.source_host == sender)
+                .ok_or_else(|| FabricError::NotFound("this host sends no such live migration".into()))?;
             (
                 st.snap_dir.join("memory-ranges"),
                 st.memory_bytes,
@@ -1080,13 +1082,20 @@ impl FabricDaemon {
         Ok((info, restore_ms))
     }
 
-    async fn handle_live_mig_cutover(&self, req: LiveMigCutoverReq) -> FabricResult<LiveMigCutoverResp> {
-        let st = self
-            .live_mig_staging
-            .lock()
-            .await
-            .remove(&req.mig_id)
-            .ok_or_else(|| FabricError::NotFound("unknown live migration id".into()))?;
+    async fn handle_live_mig_cutover(&self, sender: HostId, req: LiveMigCutoverReq) -> FabricResult<LiveMigCutoverResp> {
+        let st = {
+            let mut staging = self.live_mig_staging.lock().await;
+            let staged = staging
+                .get(&req.mig_id)
+                .filter(|staged| staged.source_host == sender)
+                .ok_or_else(|| FabricError::NotFound("this host sends no such live migration".into()))?;
+            if staged.for_shadow {
+                return Err(FabricError::Denied("a shadow starts only by the vote of a majority".into()));
+            }
+            staging
+                .remove(&req.mig_id)
+                .ok_or_else(|| FabricError::NotFound("this host sends no such live migration".into()))?
+        };
         let vm_id = st.dst_vm_id;
         let landed = self.land_kvm_vm(st, req).await;
         if landed.is_err() {
@@ -1183,8 +1192,7 @@ impl FabricDaemon {
             .clone()
             .unwrap_or_else(|| src_vm_id_hex.to_string());
         let _mig_guard = self.claim_processors(src_vm_id).await?;
-        self.disarm_active_shadow_session(&vm_name, "planned-migration")
-            .await;
+        self.disarm_active_shadow_session(&vm_name, "planned-migration").await?;
         let disk_size = disk_path_opt.as_deref().map_or(Ok(0), size_of_disk)?;
         let mig_id = format!(
             "mig-{}-{}",
@@ -1435,13 +1443,14 @@ impl FabricDaemon {
         })
     }
 
-    async fn handle_shadow_epoch_push(&self, req: ShadowEpochPushReq) -> FabricResult<ShadowEpochAckResp> {
+    async fn handle_shadow_epoch_push(&self, sender: HostId, req: ShadowEpochPushReq) -> FabricResult<ShadowEpochAckResp> {
         let now_ms = BootTime::now().as_millis();
         let (mig_id, ram_pages, disk_blocks) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard
                 .get_mut(&req.vm_name)
                 .ok_or_else(|| FabricError::NotFound(format!("no shadow session for '{}'", req.vm_name)))?;
+            st.check_primary(sender)?;
             if st.mig_id != req.mig_id {
                 return Err(FabricError::Denied("stale shadow mig_id".into()));
             }
@@ -1522,163 +1531,12 @@ impl FabricDaemon {
         })
     }
 
-    pub(crate) async fn handle_witness_lease_vote(&self, req: WitnessVoteReq) -> WitnessVoteResp {
-        let now_ms = BootTime::now().as_millis();
-        match req {
-            WitnessVoteReq::Heartbeat {
-                vm_name,
-                owner_host_id,
-                epoch,
-                fencing_token,
-                ..
-            } => {
-                let resp = {
-                    let mut leases = self.witness_leases.lock().await;
-                    let entry = leases.entry(vm_name.clone()).or_insert(WitnessLeaseRecord {
-                        owner_host_id,
-                        epoch,
-                        fencing_token,
-                        last_heartbeat_ms: now_ms,
-                        promoted_to: None,
-                    });
-                    if fencing_token >= entry.fencing_token {
-                        entry.owner_host_id = owner_host_id;
-                        entry.epoch = epoch;
-                        entry.fencing_token = fencing_token;
-                        entry.last_heartbeat_ms = now_ms;
-                        entry.promoted_to = None;
-                    }
-                    WitnessVoteResp {
-                        granted: true,
-                        fencing_token: entry.fencing_token,
-                        reason: "heartbeat-recorded".into(),
-                    }
-                };
-                if let Some(st) = self.shadow_sessions.lock().await.get_mut(&vm_name) {
-                    if st.role == "shadow" {
-                        st.last_primary_contact_ms = now_ms;
-                    }
-                }
-                resp
-            }
-            WitnessVoteReq::RequestPromote {
-                vm_name,
-                candidate_host_id,
-                proposed_fence,
-                ..
-            } => {
-                let mut leases = self.witness_leases.lock().await;
-                let entry = leases.entry(vm_name.clone()).or_insert(WitnessLeaseRecord {
-                    owner_host_id: candidate_host_id,
-                    epoch: 0,
-                    fencing_token: 0,
-                    last_heartbeat_ms: 0,
-                    promoted_to: None,
-                });
-                if entry.promoted_to == Some(candidate_host_id) {
-                    return WitnessVoteResp {
-                        granted: true,
-                        fencing_token: entry.fencing_token,
-                        reason: "already-promoted-to-candidate".into(),
-                    };
-                }
-                let silence_ms = now_ms.saturating_sub(entry.last_heartbeat_ms);
-                if entry.owner_host_id != candidate_host_id && silence_ms < WITNESS_STALE_PRIMARY_MS {
-                    return WitnessVoteResp {
-                        granted: false,
-                        fencing_token: entry.fencing_token,
-                        reason: format!("primary still active (silence={silence_ms}ms)"),
-                    };
-                }
-                let tok = proposed_fence.max(entry.fencing_token.saturating_add(1));
-                entry.owner_host_id = candidate_host_id;
-                entry.fencing_token = tok;
-                entry.last_heartbeat_ms = now_ms;
-                entry.promoted_to = Some(candidate_host_id);
-                eprintln!(
-                    "fabricd: witness granted promote for '{vm_name}' (silence={silence_ms}ms)"
-                );
-                WitnessVoteResp {
-                    granted: true,
-                    fencing_token: tok,
-                    reason: format!("fenced-old-primary (silence={silence_ms}ms)"),
-                }
-            }
-            WitnessVoteReq::RequestDegrade {
-                vm_name,
-                owner_host_id,
-                ..
-            } => {
-                let owner_matches = {
-                    let mut leases = self.witness_leases.lock().await;
-                    let matches = match leases.get(&vm_name) {
-                        Some(entry) => {
-                            owner_host_id == HostId([0; 32]) || entry.owner_host_id == owner_host_id
-                        }
-                        None => true,
-                    };
-                    if matches {
-                        leases.remove(&vm_name);
-                    }
-                    matches
-                };
-                if !owner_matches {
-                    return WitnessVoteResp {
-                        granted: false,
-                        fencing_token: 0,
-                        reason: "degrade ignored: requester is not current witness owner".into(),
-                    };
-                }
-                let requester_node = if owner_host_id == self.identity.host_id {
-                    Some(self.identity.node_name.clone())
-                } else {
-                    self.peers
-                        .lock()
-                        .await
-                        .values()
-                        .find(|p| p.meta.host_id == owner_host_id)
-                        .map(|p| p.meta.node_name.clone())
-                };
-                let removed = {
-                    let mut sessions = self.shadow_sessions.lock().await;
-                    let should_remove = sessions.get(&vm_name).is_some_and(|st| {
-                        st.role == "shadow"
-                            && !st.promoted
-                            && (st.primary_node.is_empty()
-                                || owner_host_id == HostId([0; 32])
-                                || requester_node.as_deref() == Some(st.primary_node.as_str()))
-                    });
-                    if should_remove {
-                        sessions.remove(&vm_name)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(st) = removed {
-                    st.cancelled.store(true, Ordering::SeqCst);
-                    st.stop_notify.stop();
-                    if let Some(cst) = self.core_vmm_mig_staging.lock().await.remove(&st.mig_id) {
-                        self.cleanup_core_vmm_staging_entry(cst).await;
-                    }
-                    if let Some(lst) = self.live_mig_staging.lock().await.remove(&st.mig_id) {
-                        let _ = self.slots.release(lst.dst_vm_id).await;
-                    }
-                }
-                WitnessVoteResp {
-                    granted: true,
-                    fencing_token: 0,
-                    reason: "degrade-acknowledged".into(),
-                }
-            }
-        }
-    }
-
     pub(crate) fn spawn_shadow_watcher(&self, vm_name: String) {
         let daemon = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                let (stop, need_promote, silent, witness_nodes, fence, t_max, committed_epoch, last_contact) = {
+                let (silent, committed_epoch, last_contact) = {
                     let guard = daemon.shadow_sessions.lock().await;
                     let Some(st) = guard.get(&vm_name) else {
                         return;
@@ -1690,67 +1548,30 @@ impl FabricDaemon {
                     {
                         return;
                     }
-                    let now = BootTime::now().as_millis();
-                    let silent = now.saturating_sub(st.last_primary_contact_ms);
-                    (
-                        Arc::clone(&st.stop_notify),
-                        st.committed_epoch >= 1 && silent >= SHADOW_SILENT_DETECT_MS,
-                        silent,
-                        st.witness_nodes.clone(),
-                        st.fencing_token.saturating_add(1),
-                        st.t_max_shadow_ms,
-                        st.committed_epoch,
-                        st.last_primary_contact_ms,
-                    )
+                    let silent = BootTime::now().as_millis().saturating_sub(st.last_primary_contact_ms);
+                    (silent, st.committed_epoch, st.last_primary_contact_ms)
                 };
-                if !need_promote {
-                    let _ = stop;
+                if committed_epoch == 0 || silent < SHADOW_SILENT_DETECT_MS {
                     continue;
                 }
-                // Gather quorum votes from `< 2 ms` LAN witness nodes (shadow holds 1 vote).
-                let mut votes = 1u32;
-                let mut vote_details = Vec::new();
-                let req = WitnessVoteReq::RequestPromote {
-                    vm_name: vm_name.clone(),
-                    candidate_host_id: daemon.identity.host_id,
-                    proposed_fence: fence,
-                    t_max_shadow_ms: t_max,
-                };
-                if let Ok(enc) = minicbor::to_vec(&req) {
-                    for wn in &witness_nodes {
-                        if let Ok(peer) = daemon.resolve_target_peer(wn).await {
-                            match daemon
-                                .call_peer_entry(&peer, PeerFrameOp::WitnessLeaseVote, enc.clone())
-                                .await
-                            {
-                                Ok(env) => {
-                                    if let Ok(v) = minicbor::decode::<WitnessVoteResp>(&env.payload) {
-                                        if v.granted {
-                                            votes = votes.saturating_add(1);
-                                        }
-                                        vote_details.push(format!(
-                                            "{wn}:granted={}({})",
-                                            v.granted, v.reason
-                                        ));
-                                    }
-                                }
-                                Err(e) => vote_details.push(format!("{wn}:err={e}")),
-                            }
-                        }
+                match daemon.promote_shadow_by_vote(&vm_name, Some(last_contact)).await {
+                    Ok(_) => {
+                        eprintln!("fabricd: promoted the shadow of '{vm_name}' at epoch {committed_epoch}, {silent} ms after its primary was last heard of");
+                        return;
                     }
-                }
-                if votes >= 2 {
-                    eprintln!(
-                        "fabricd: shadow watcher promoting '{vm_name}' at epoch={committed_epoch} silent={silent}ms votes={votes} details=[{}]",
-                        vote_details.join(", ")
-                    );
-                    let _ = daemon.promote_shadow_vm_live(&vm_name, Some(last_contact)).await;
-                    return;
+                    Err(FabricError::Denied(why)) => {
+                        eprintln!("fabricd: the shadow of '{vm_name}' is not promoted: {why}");
+                    }
+                    Err(e) => {
+                        eprintln!("fabricd: promoting the shadow of '{vm_name}' failed: {e}");
+                        return;
+                    }
                 }
             }
         });
     }
 
+    /// Start the shadow of `vm_name` on this host. The caller holds the votes of a majority for it.
     pub(crate) async fn promote_shadow_vm_live(
         &self,
         vm_name: &str,
@@ -1764,16 +1585,7 @@ impl FabricDaemon {
             .values()
             .any(|v| v.info.vm_name.as_deref() == Some(vm_name))
         {
-            if let Some(st) = self.shadow_sessions.lock().await.remove(vm_name) {
-                st.cancelled.store(true, Ordering::SeqCst);
-                st.stop_notify.stop();
-                if let Some(cst) = self.core_vmm_mig_staging.lock().await.remove(&st.mig_id) {
-                    self.cleanup_core_vmm_staging_entry(cst).await;
-                }
-                if let Some(lst) = self.live_mig_staging.lock().await.remove(&st.mig_id) {
-                    let _ = self.slots.release(lst.dst_vm_id).await;
-                }
-            }
+            self.drop_shadow(vm_name, |_| true).await;
             return Err(FabricError::InvalidState(format!(
                 "vm '{vm_name}' already running locally; refusing duplicate shadow promotion"
             )));
@@ -1842,6 +1654,42 @@ impl FabricDaemon {
         Err(FabricError::NotFound("shadow session disappeared".into()))
     }
 
+    /// Hold the VM `vm_id_hex` against new devices, and say whether it already has one. It is only held when it has none.
+    pub(crate) async fn node_bound_lease(&self, vm_id_hex: &str) -> FabricResult<(Option<MoveHold>, bool)> {
+        match self.hold_vm_for_move(vm_id_hex).await {
+            Ok(hold) => Ok((hold, false)),
+            Err(FabricError::HeldNodeBound(_)) => Ok((None, true)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Record that the VM `vm_id_hex` is copied to a standby from here on. The caller holds the VM.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidState` when something of this host has been bound to the VM.
+    pub(crate) async fn begin_active_session(&self, vm_id_hex: &str, session: ShadowSessionState) -> FabricResult<()> {
+        // Whoever binds something looks for a session while it has this lock.
+        let mut vms = self.vms.lock().await;
+        let vm = vms
+            .get_mut(vm_id_hex)
+            .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
+        if !vm.binds.held.is_empty() {
+            return Err(FabricError::InvalidState(format!("vm {vm_id_hex} has files of this host bound to it")));
+        }
+        vm.info.standby_shadow = Some(session.shadow_peer.clone());
+        self.shadow_sessions.lock().await.insert(session.vm_name.clone(), session);
+        Ok(())
+    }
+
+    /// Give up a session whose first epoch did not commit. Its shadow has nothing to be promoted from, whatever the voters answer.
+    pub(crate) async fn abandon_shadow_start(&self, voters: &ShadowVoters, why: &FabricError) {
+        self.drop_active_shadow_session(&voters.vm_name, &voters.mig_id).await;
+        if let Err(refused) = self.end_shadow_lease(voters, &format!("epoch-1-failed: {why}")).await {
+            eprintln!("fabricd: the voters did not end the session of '{}': {refused}", voters.vm_name);
+        }
+    }
+
     /// Enable opt-in non-CVM `ha_mode = shadow_live` 1-to-1 Active/Shadow replication.
     pub(crate) async fn vm_shadow_enable(
         &self,
@@ -1905,20 +1753,22 @@ impl FabricDaemon {
             )));
         }
         self.usage.refuse_throttled(src_vm_id)?;
-        self.disarm_active_shadow_session(&canonical_name, "shadow-restart")
-            .await;
+        let (devices, node_bound_lease) = self.node_bound_lease(&src_vm_id_hex).await?;
+        let confidential = self.slots.cloud_hypervisor().api_client(src_vm_id).await?.vm_is_confidential().await?;
+        self.disarm_active_shadow_session(&canonical_name, "shadow-restart").await?;
         self.ensure_no_swap(&src_vm_id_hex).await?;
         let lan_domains = (2 + links.witnesses.len()) as u32;
         let policy = ShadowLivePolicy {
-            confidential: false,
+            confidential,
             underlay_tier: links.shadow.tier,
             rtt_us: links.shadow.rtt_us,
             bmc_pdu_fence,
             lan_witness_domains: lan_domains,
             max_witness_rtt_us: links.max_rtt_us,
             t_max_shadow_ms: SHADOW_T_MAX_MS.min(MAX_SHADOW_LEASE_MS),
-            lan_storage_domains: lan_domains,
+            lan_storage_domains: links.storage_domains,
             writable_layer2,
+            node_bound_lease,
         };
         let admission = evaluate_shadow_live_admission(&policy);
         if !admission.admitted {
@@ -1939,157 +1789,85 @@ impl FabricDaemon {
             for_shadow: true,
             shadow_peer_node: Some(self.identity.node_name.clone()),
         };
-        let begin_env = self
-            .call_peer_entry(
-                &shadow_peer,
-                PeerFrameOp::LiveMigBegin,
-                minicbor::to_vec(&begin_req)
-                    .map_err(|e| FabricError::InvalidState(format!("encode shadow begin: {e}")))?,
-            )
-            .await?;
-        let begin_resp: LiveMigBeginResp = minicbor::decode(&begin_env.payload)
-            .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
-
         let stop_notify = Arc::new(StopSignal::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let epoch_in_flight = Arc::new(AsyncMutex::new(()));
-        let now_ms = BootTime::now().as_millis();
-        self.shadow_sessions.lock().await.insert(
-            canonical_name.clone(),
-            ShadowSessionState {
-                vm_name: canonical_name.clone(),
-                mig_id: mig_id.clone(),
-                role: "active".to_string(),
-                shadow_peer: shadow_peer.meta.node_name.clone(),
-                primary_node: self.identity.node_name.clone(),
-                ha_mode: HaMode::ShadowLive,
-                committed_epoch: 0,
-                fencing_token: 1,
-                last_ack_boot_ms: now_ms,
-                last_primary_contact_ms: now_ms,
-                rtt_us: links.shadow.rtt_us,
-                t_max_shadow_ms: policy.t_max_shadow_ms,
-                witness_quorum_ok: true,
-                lan_storage_domains: lan_domains,
-                writable_layer2,
-                local_exdev_scratch_disabled: true,
-                epoch_buffer: ShadowEpochBuffer::new(0),
-                degraded_reason: None,
-                promoted: false,
-                rto_ms: None,
-                witness_nodes: links.witnesses.clone(),
-                pending_epoch: 0,
-                pending_ram_pages: Vec::new(),
-                pending_disk_blocks: Vec::new(),
-                stop_notify: Arc::clone(&stop_notify),
-                cancelled: Arc::clone(&cancelled),
-                epoch_in_flight: Arc::clone(&epoch_in_flight),
-            },
-        );
-        if let Some(v) = self.vms.lock().await.get_mut(&src_vm_id_hex) {
-            v.info.standby_shadow = Some(shadow_peer.meta.node_name.clone());
-        }
-
-        // Spawn lightweight heartbeat task BEFORE epoch 1 snapshot so shadow & witnesses stay fresh immediately.
-        let hb_daemon = self.clone();
-        let hb_name = canonical_name.clone();
-        let hb_mig_id = mig_id.clone();
-        let hb_witnesses = links.witnesses.clone();
-        let hb_stop = Arc::clone(&stop_notify);
-        let hb_cancelled = Arc::clone(&cancelled);
-        let hb_shadow = shadow_peer.clone();
-        tokio::spawn(async move {
-            loop {
-                if hb_cancelled.load(Ordering::SeqCst) {
-                    break;
-                }
-                let (ep, tok) = {
-                    let guard = hb_daemon.shadow_sessions.lock().await;
-                    let Some(st) = guard.get(&hb_name) else { break; };
-                    if st.mig_id != hb_mig_id || st.role != "active" || st.degraded_reason.is_some() { break; }
-                    (st.committed_epoch, st.fencing_token)
-                };
-                let hb = WitnessVoteReq::Heartbeat {
-                    vm_name: hb_name.clone(),
-                    owner_host_id: hb_daemon.identity.host_id,
-                    owner_node: hb_daemon.identity.node_name.clone(),
-                    epoch: ep,
-                    fencing_token: tok,
-                    t_max_shadow_ms: SHADOW_T_MAX_MS,
-                };
-                if let Ok(enc) = minicbor::to_vec(&hb) {
-                    let d_s = hb_daemon.clone();
-                    let p_s = hb_shadow.clone();
-                    let e_s = enc.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = d_s.call_peer_entry(&p_s, PeerFrameOp::WitnessLeaseVote, e_s).await {
-                            eprintln!("fabricd: shadow heartbeat to {} failed: {e}", p_s.meta.node_name);
-                        }
-                    });
-                    for wn in &hb_witnesses {
-                        if let Ok(p) = hb_daemon.resolve_target_peer(wn).await {
-                            let d_w = hb_daemon.clone();
-                            let e_w = enc.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = d_w.call_peer_entry(&p, PeerFrameOp::WitnessLeaseVote, e_w).await {
-                                    eprintln!("fabricd: shadow heartbeat to {} failed: {e}", p.meta.node_name);
-                                }
-                            });
-                        }
-                    }
-                }
-                tokio::select! {
-                    () = hb_stop.notified() => break,
-                    () = hb_daemon.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
-                }
-            }
-        });
-
-        // Send epoch 1 synchronously so caller gets an immediately active committed shadow!
-        let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
-        let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
-        let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
-        if let Err(e) = self
-            .push_one_shadow_epoch(
+        let session = ShadowSessionState {
+            fencing_token: 1,
+            rtt_us: links.shadow.rtt_us,
+            t_max_shadow_ms: policy.t_max_shadow_ms,
+            witness_quorum_ok: true,
+            lan_storage_domains: links.storage_domains,
+            writable_layer2,
+            witness_nodes: links.witnesses.clone(),
+            stop_notify: Arc::clone(&stop_notify),
+            cancelled: Arc::clone(&cancelled),
+            epoch_in_flight: Arc::clone(&epoch_in_flight),
+            epoch_ms,
+            bmc_pdu_fence,
+            ..ShadowSessionState::new(
                 &canonical_name,
-                &src_vm_id_hex,
-                src_vm_id,
                 &mig_id,
-                &cancelled,
-                &epoch_in_flight,
-                1,
-                1,
-                &shadow_peer,
-                &links.witnesses,
-                disk_path_opt.as_deref(),
-                &mut prev_ram_hashes,
-                &mut prev_disk_hashes,
-                &mut last_disk_meta,
-                writable_layer2,
-                lan_domains,
-                policy.t_max_shadow_ms,
-                links.shadow.rtt_us,
+                "active",
+                (&self.identity.node_name, self.identity.host_id),
+                &shadow_peer.meta.node_name,
             )
-            .await
-        {
-            cancelled.store(true, Ordering::SeqCst);
-            stop_notify.stop();
-            self.shadow_sessions.lock().await.remove(&canonical_name);
-            let req = WitnessVoteReq::RequestDegrade {
-                vm_name: canonical_name.clone(),
-                owner_host_id: self.identity.host_id,
-                reason: format!("epoch-1-failed: {e}"),
-            };
-            if let Ok(enc) = minicbor::to_vec(&req) {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.call_peer_entry(&shadow_peer, PeerFrameOp::WitnessLeaseVote, enc),
+        };
+        let voters = session.voters();
+        self.begin_active_session(&src_vm_id_hex, session).await?;
+        // Whoever plugs a device in from here on finds the session, and suspends it first.
+        drop(devices);
+
+        let start = async {
+            let begin_env = self
+                .call_peer_entry(
+                    &shadow_peer,
+                    PeerFrameOp::LiveMigBegin,
+                    minicbor::to_vec(&begin_req)
+                        .map_err(|e| FabricError::InvalidState(format!("encode shadow begin: {e}")))?,
                 )
-                .await;
+                .await?;
+            let begin_resp: LiveMigBeginResp = minicbor::decode(&begin_env.payload)
+                .map_err(|e| FabricError::InvalidState(format!("decode shadow begin resp: {e}")))?;
+
+            // Before the first epoch, so that the voters know the lease from the start.
+            self.spawn_shadow_heartbeats(voters.clone(), shadow_peer.clone(), Arc::clone(&stop_notify));
+
+            // Send epoch 1 synchronously so caller gets an immediately active committed shadow!
+            let mut prev_ram_hashes: Vec<Option<[u8; 32]>> = Vec::new();
+            let mut prev_disk_hashes = begin_resp.existing_disk_hashes;
+            let mut last_disk_meta: Option<(u64, std::time::SystemTime)> = None;
+            self
+                .push_one_shadow_epoch(
+                    &canonical_name,
+                    &src_vm_id_hex,
+                    src_vm_id,
+                    &mig_id,
+                    &cancelled,
+                    &epoch_in_flight,
+                    1,
+                    1,
+                    &shadow_peer,
+                    &links.witnesses,
+                    disk_path_opt.as_deref(),
+                    &mut prev_ram_hashes,
+                    &mut prev_disk_hashes,
+                    &mut last_disk_meta,
+                    writable_layer2,
+                    links.storage_domains,
+                    policy.t_max_shadow_ms,
+                    links.shadow.rtt_us,
+                )
+                .await?;
+            FabricResult::Ok((prev_ram_hashes, prev_disk_hashes, last_disk_meta))
+        };
+        let (mut prev_ram_hashes, mut prev_disk_hashes, mut last_disk_meta) = match start.await {
+            Ok(sent) => sent,
+            Err(e) => {
+                self.abandon_shadow_start(&voters, &e).await;
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         // Continuous micro-checkpoint epoch loop.
         let loop_daemon = self.clone();
@@ -2132,7 +1910,7 @@ impl FabricDaemon {
                                 &mut prev_disk_hashes,
                                 &mut last_disk_meta,
                                 writable_layer2,
-                                lan_domains,
+                                links.storage_domains,
                                 policy.t_max_shadow_ms,
                                 links.shadow.rtt_us,
                             )
@@ -2151,27 +1929,9 @@ impl FabricDaemon {
                                 break;
                             }
                             eprintln!("fabricd: shadow epoch {epoch} for '{loop_name}' failed: {e}");
-                            // Request witness ACK before stepping down (no unilateral degradation).
-                            let mut witness_ack = bmc_pdu_fence;
-                            for wn in &links.witnesses {
-                                if let Ok(p) = loop_daemon.resolve_target_peer(wn).await {
-                                    let req = WitnessVoteReq::RequestDegrade {
-                                        vm_name: loop_name.clone(),
-                                        owner_host_id: loop_daemon.identity.host_id,
-                                        reason: e.to_string(),
-                                    };
-                                    if let Ok(enc) = minicbor::to_vec(&req) {
-                                        if loop_daemon.call_peer_entry(&p, PeerFrameOp::WitnessLeaseVote, enc).await.is_ok() {
-                                            witness_ack = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                            let fence = loop_daemon.fence_for_degrading(&voters, &e.to_string()).await;
                             if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
-                                if st.mig_id == mig_id
-                                    && st.epoch_buffer.try_degrade_to_default(witness_ack, bmc_pdu_fence).is_ok()
-                                {
+                                if st.mig_id == mig_id && st.epoch_buffer.try_degrade_to_default(fence).is_ok() {
                                     st.degraded_reason = Some(e.to_string());
                                     st.ha_mode = HaMode::DefaultNonLockstep;
                                     break;
@@ -2381,23 +2141,6 @@ impl FabricDaemon {
 
         let elapsed_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         if ack.committed {
-            let hb = WitnessVoteReq::Heartbeat {
-                vm_name: vm_name.to_string(),
-                owner_host_id: self.identity.host_id,
-                owner_node: self.identity.node_name.clone(),
-                epoch,
-                fencing_token,
-                t_max_shadow_ms,
-            };
-            if let Ok(enc) = minicbor::to_vec(&hb) {
-                for wn in witness_nodes {
-                    if let Ok(p) = self.resolve_target_peer(wn).await {
-                        let _ = self
-                            .call_peer_entry(&p, PeerFrameOp::WitnessLeaseVote, enc.clone())
-                            .await;
-                    }
-                }
-            }
             if let Some(st) = self.shadow_sessions.lock().await.get_mut(vm_name) {
                 let _released = st.epoch_buffer.commit_epoch_ack(ack.epoch);
                 st.committed_epoch = ack.epoch;
@@ -2693,130 +2436,3 @@ impl FabricDaemon {
         crate::resumable::relay(client, first_backend, reconnect).await;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::daemon::DaemonConfig;
-
-    #[test]
-    fn witness_vote_cbor_roundtrips() {
-        let owner = HostId([7; 32]);
-        let reqs = vec![
-            WitnessVoteReq::Heartbeat {
-                vm_name: "vm-a".into(),
-                owner_host_id: owner,
-                owner_node: "node-a".into(),
-                epoch: 3,
-                fencing_token: 4,
-                t_max_shadow_ms: SHADOW_T_MAX_MS,
-            },
-            WitnessVoteReq::RequestPromote {
-                vm_name: "vm-a".into(),
-                candidate_host_id: HostId([8; 32]),
-                proposed_fence: 5,
-                t_max_shadow_ms: SHADOW_T_MAX_MS,
-            },
-            WitnessVoteReq::RequestDegrade {
-                vm_name: "vm-a".into(),
-                owner_host_id: owner,
-                reason: "test".into(),
-            },
-        ];
-        for req in reqs {
-            let enc = minicbor::to_vec(&req).unwrap();
-            let _dec: WitnessVoteReq = minicbor::decode(&enc).unwrap();
-        }
-        let resp = WitnessVoteResp {
-            granted: true,
-            fencing_token: 5,
-            reason: "ok".into(),
-        };
-        let enc = minicbor::to_vec(&resp).unwrap();
-        let dec: WitnessVoteResp = minicbor::decode(&enc).unwrap();
-        assert!(dec.granted);
-        assert_eq!(dec.fencing_token, 5);
-    }
-
-    #[tokio::test]
-    async fn heartbeat_refreshes_shadow_contact_and_blocks_premature_promote() {
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = FabricDaemon::start(DaemonConfig {
-            state_dir: dir.path().to_path_buf(),
-            node_name: "shadow-node".into(),
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            socket_path: dir.path().join("shadow.sock"),
-            bootstrap_peers: Vec::new(),
-        })
-        .await
-        .unwrap();
-
-        let owner = HostId([1; 32]);
-        let candidate = HostId([2; 32]);
-        daemon.shadow_sessions.lock().await.insert(
-            "vm-hb".into(),
-            ShadowSessionState {
-                vm_name: "vm-hb".into(),
-                mig_id: "mig-1".into(),
-                role: "shadow".into(),
-                shadow_peer: "shadow-node".into(),
-                primary_node: "primary-node".into(),
-                ha_mode: HaMode::ShadowLive,
-                committed_epoch: 1,
-                fencing_token: 1,
-                last_ack_boot_ms: 1,
-                last_primary_contact_ms: 1,
-                rtt_us: 100,
-                t_max_shadow_ms: SHADOW_T_MAX_MS,
-                witness_quorum_ok: true,
-                lan_storage_domains: 3,
-                writable_layer2: true,
-                local_exdev_scratch_disabled: true,
-                epoch_buffer: ShadowEpochBuffer::new(0),
-                degraded_reason: None,
-                promoted: false,
-                rto_ms: None,
-                witness_nodes: Vec::new(),
-                pending_epoch: 0,
-                pending_ram_pages: Vec::new(),
-                pending_disk_blocks: Vec::new(),
-                stop_notify: Arc::new(StopSignal::default()),
-                cancelled: Arc::new(AtomicBool::new(false)),
-                epoch_in_flight: Arc::new(AsyncMutex::new(())),
-            },
-        );
-
-        let hb_resp = daemon
-            .handle_witness_lease_vote(WitnessVoteReq::Heartbeat {
-                vm_name: "vm-hb".into(),
-                owner_host_id: owner,
-                owner_node: "primary-node".into(),
-                epoch: 2,
-                fencing_token: 2,
-                t_max_shadow_ms: SHADOW_T_MAX_MS,
-            })
-            .await;
-        assert!(hb_resp.granted);
-        let refreshed = daemon
-            .shadow_sessions
-            .lock()
-            .await
-            .get("vm-hb")
-            .unwrap()
-            .last_primary_contact_ms;
-        assert!(refreshed > 1);
-
-        let promote_resp = daemon
-            .handle_witness_lease_vote(WitnessVoteReq::RequestPromote {
-                vm_name: "vm-hb".into(),
-                candidate_host_id: candidate,
-                proposed_fence: 3,
-                t_max_shadow_ms: SHADOW_T_MAX_MS,
-            })
-            .await;
-        assert!(!promote_resp.granted, "fresh heartbeat must block promote");
-        daemon.shutdown();
-    }
-}
-
-

@@ -51,6 +51,7 @@ pub mod routes;
 pub mod service_units;
 mod session_vault;
 pub mod shadow_live;
+mod shadow_votes;
 pub mod sizing;
 pub mod ssh_proxy;
 pub mod stack_members;

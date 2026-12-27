@@ -1,5 +1,6 @@
 //! Paths between this host and its peers: the addresses the host advertises, the order in which the addresses of a peer are tried, and the direct links that are measured before traffic needs them. `overwire` decides all of it from the medium that linkd reports for each interface.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -40,6 +41,8 @@ pub(crate) struct ShadowLinks {
     pub(crate) witnesses: Vec<String>,
     /// Longest round trip among all of these links.
     pub(crate) max_rtt_us: u64,
+    /// Storage domains that this host, the host of the shadow and the witnesses declare, each counted once.
+    pub(crate) storage_domains: u32,
 }
 
 /// What this host knows about the ways to its peers. Every clone has the same state.
@@ -375,17 +378,22 @@ impl FabricDaemon {
                 shadow.meta.node_name
             ))
         })?;
+        let mut domains: BTreeSet<&str> =
+            [&self.host_caps.storage_domain, &shadow.meta.storage_domain].into_iter().flatten().map(String::as_str).collect();
         let mut links = ShadowLinks {
             shadow: link,
             witnesses: Vec::new(),
             max_rtt_us: link.rtt_us,
+            storage_domains: 0,
         };
         for (peer, link) in found {
             if let Some(link) = link {
                 links.max_rtt_us = links.max_rtt_us.max(link.rtt_us);
                 links.witnesses.push(peer.meta.node_name.clone());
+                domains.extend(peer.meta.storage_domain.as_deref());
             }
         }
+        links.storage_domains = u32::try_from(domains.len()).unwrap_or(u32::MAX);
         Ok(links)
     }
 
@@ -426,7 +434,7 @@ impl FabricDaemon {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use std::net::IpAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -642,6 +650,28 @@ mod tests {
             now.fetch_sub(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    /// Finds every address at once, whatever its port.
+    struct Near;
+
+    #[async_trait]
+    impl DirectLinkProbe for Near {
+        async fn open(&self, _: HostId, _: &str) -> FabricResult<Box<dyn ProbeSession>> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    #[async_trait]
+    impl ProbeSession for Near {
+        async fn round_trip(&mut self) -> FabricResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Give `daemon` a direct link to each of its peers.
+    pub(crate) fn all_near(daemon: &mut FabricDaemon) {
+        daemon.paths.probe = Arc::new(Near);
     }
 
     #[tokio::test]
