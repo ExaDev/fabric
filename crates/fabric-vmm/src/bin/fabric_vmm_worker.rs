@@ -9,7 +9,7 @@ use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
 
 #[cfg(unix)]
-use fabric_vmm::core_vmm::host_tree::HostTree;
+use fabric_vmm::core_vmm::jail;
 #[cfg(unix)]
 use fabric_vmm::core_vmm::requests::{HostFile, HostFiles, receive_request, write_frame};
 #[cfg(unix)]
@@ -186,9 +186,7 @@ fn handle_req(
         CoreVmmWorkerReq::AttachShare { name, read_only, .. } => match inst {
             Some(vm) => {
                 let attached = files
-                    .take(HostFile::Share)
-                    .ok_or_else(|| "the request came without what to share".to_owned())
-                    .and_then(|source| HostTree::from_fd(source).map_err(|e| e.to_string()))
+                    .tree(HostFile::Share)
                     .and_then(|source| vm.shares().attach(&name, source, read_only));
                 match attached {
                     Ok(()) => (CoreVmmWorkerResp::Ack, false),
@@ -236,6 +234,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        // The guest is in a process that reaches nothing of the host but what it is given, or in none.
+        if let Err(e) = jail::enter() {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
         let mut inst: Option<CoreVmmInstance> = None;
         for conn in listener.incoming() {
             let Ok(mut s) = conn else { continue };

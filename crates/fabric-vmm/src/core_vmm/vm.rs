@@ -41,13 +41,13 @@ use crate::core_vmm::devices::{PsciOutcome, handle_psci_or_smccc};
     all(target_os = "linux", target_arch = "aarch64")
 ))]
 use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
-use crate::core_vmm::host_tree::HostTree;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "aarch64")
 ))]
 use crate::core_vmm::memory::InMemoryRamPager;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
+use crate::core_vmm::nameservers::Nameservers;
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 use crate::core_vmm::requests::{HostFile, HostFiles};
 use crate::core_vmm::shares::{HostShares, HostSharesDevice};
@@ -523,21 +523,22 @@ fn build_virtio_devices(
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(vsock), Arc::clone(spi)));
         next_slot += 1;
     }
-    if spec.net_socket.is_some() || !spec.enable_vsock {
+    if spec.has_network() {
         let mac = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
-        let net = VirtioNetDevice::new(mac, listener(files, HostFile::Net)?);
+        let mut nameservers = Nameservers::new(files.file(HostFile::Nameservers)?.into())
+            .map_err(|e| format!("nameservers: {e}"))?;
+        let net = VirtioNetDevice::new(mac, listener(files, HostFile::Net)?, move || nameservers.latest());
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(net), Arc::clone(spi)));
         next_slot += 1;
     }
     slots.push(VirtioMmioSlot::new(
         next_slot,
-        Box::new(VirtioRngDevice::default()),
+        Box::new(VirtioRngDevice::new(files.file(HostFile::Random)?)),
         Arc::clone(spi),
     ));
     next_slot += 1;
     if spec.workspace_dir.is_some() {
-        let workspace = HostTree::from_fd(files.file(HostFile::Workspace)?.into());
-        let fs_dev = VirtioFsDevice::new("workspace", workspace.map_err(|e| format!("workspace: {e}"))?);
+        let fs_dev = VirtioFsDevice::new("workspace", files.tree(HostFile::Workspace)?);
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(fs_dev), Arc::clone(spi)));
         next_slot += 1;
     }

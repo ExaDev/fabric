@@ -47,6 +47,14 @@ pub struct CoreVmmBootSpec {
     pub max_memory_bytes: Option<u64>,
 }
 
+impl CoreVmmBootSpec {
+    /// Whether the VM has a network device. A black-box guest can be reached by nothing else.
+    #[cfg(unix)]
+    pub(super) fn has_network(&self) -> bool {
+        self.net_socket.is_some() || !self.enable_vsock
+    }
+}
+
 /// Control request sent over `AF_UNIX` to `fabric-vmm-worker`.
 #[derive(Debug, Clone, Encode, Decode)]
 pub enum CoreVmmWorkerReq {

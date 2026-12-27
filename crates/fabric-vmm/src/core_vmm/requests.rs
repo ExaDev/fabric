@@ -1,6 +1,6 @@
 //! Requests to a `fabric-vmm-worker`, and the files of the host that they are about.
 //!
-//! The worker opens no path. A request names paths for the process that sends it, which opens them. A frame that says what each descriptor is for follows the request, and then one byte with the descriptors, if there are any.
+//! The worker opens no path. A request names paths for the process that sends it, which opens them. A frame that describes each descriptor follows the request, and then one byte with the descriptors, if there are any.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use minicbor::{Decode, Encode};
 
 use crate::core_vmm::host_tree::HostTree;
+use crate::core_vmm::nameservers;
 use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq};
 use crate::core_vmm::vsock_services;
 use crate::descriptors::{receive_with_descriptors, send_with_descriptors};
@@ -60,12 +61,30 @@ pub enum HostFile {
     /// The file or directory that a running VM is given.
     #[n(12)]
     Share,
+    /// The random bytes of this host.
+    #[n(13)]
+    Random,
+    /// The end of a socket pair on which the worker asks for the nameservers of the host.
+    #[n(14)]
+    Nameservers,
+}
+
+/// What a frame says about a descriptor.
+#[derive(Debug, Clone, Encode, Decode)]
+struct Passed {
+    #[n(0)]
+    what: HostFile,
+    /// The token by which a process in a macOS sandbox reaches the files below the descriptor. The other systems need none.
+    #[n(1)]
+    access: Option<String>,
 }
 
 /// The open files of a request.
 #[derive(Debug, Default)]
 pub struct HostFiles {
     open: BTreeMap<HostFile, OwnedFd>,
+    /// The tokens of [`Passed`].
+    access: BTreeMap<HostFile, String>,
     /// Where the memory that was plugged in is written.
     hotplug_ram: Option<PathBuf>,
 }
@@ -105,7 +124,7 @@ impl HostFiles {
                 files.add(HostFile::DirtyPages, Path::new(out_path), open_to_replace)?;
             }
             CoreVmmWorkerReq::AttachShare { source, read_only, .. } => {
-                files.add(HostFile::Share, Path::new(source), |path| Ok(HostTree::open(path, *read_only)?.into()))?;
+                files.add_tree(HostFile::Share, Path::new(source), *read_only)?;
             }
             CoreVmmWorkerReq::Ping
             | CoreVmmWorkerReq::HostProfile
@@ -136,6 +155,20 @@ impl HostFiles {
         Ok(())
     }
 
+    /// Add the file or the directory at `path`, which leads to nothing beside or above it.
+    fn add_tree(&mut self, what: HostFile, path: &Path, read_only: bool) -> io::Result<()> {
+        self.add(what, path, |path| {
+            #[cfg(target_os = "linux")]
+            if path.is_dir() {
+                return fabric_linux_ffi::vmm_jail::detached_tree(path, read_only);
+            }
+            Ok(HostTree::open(path, read_only)?.into())
+        })?;
+        #[cfg(target_os = "macos")]
+        self.access.insert(what, fabric_macos_ffi::vmm_sandbox::access_token(path, read_only)?);
+        Ok(())
+    }
+
     /// The files behind the devices of a VM, which one that boots and one that is restored both have.
     fn add_devices(&mut self, spec: &CoreVmmBootSpec) -> io::Result<()> {
         if let Some(disk) = &spec.disk_path {
@@ -155,18 +188,18 @@ impl HostFiles {
         if let Some(net) = &spec.net_socket {
             self.add(HostFile::Net, Path::new(net), |path| Ok(listen_privately(path)?.into()))?;
         }
-        if let Some(workspace) = &spec.workspace_dir {
-            self.add(HostFile::Workspace, Path::new(workspace), |path| {
-                fs::create_dir_all(path)?;
-                Ok(HostTree::open(path, false)?.into())
-            })?;
+        if spec.has_network() {
+            self.open.insert(HostFile::Nameservers, nameservers::serve()?);
         }
-        Ok(())
+        if let Some(workspace) = spec.workspace_dir.as_deref().map(Path::new) {
+            make_dir(workspace)?;
+            self.add_tree(HostFile::Workspace, workspace, false)?;
+        }
+        self.add(HostFile::Random, Path::new("/dev/urandom"), open_to_read)
     }
 
     fn add_snapshot(&mut self, dir: &Path, full_ram: bool) -> io::Result<()> {
-        fs::create_dir_all(dir)
-            .map_err(|e| io::Error::new(e.kind(), format!("make {}: {e}", dir.display())))?;
+        make_dir(dir)?;
         self.add(HostFile::State, &dir.join(STATE_FILE), open_to_replace)?;
         if full_ram {
             self.add_ram(&dir.join(RAM_FILE))
@@ -205,6 +238,27 @@ impl HostFiles {
     pub fn file(&mut self, what: HostFile) -> Result<File, String> {
         self.take(what).map(File::from).ok_or_else(|| format!("the request came without {what:?}"))
     }
+
+    /// Take the file or directory for `what` that a guest is to see.
+    ///
+    /// # Errors
+    ///
+    /// If none came, or this process may not reach what is below it.
+    pub fn tree(&mut self, what: HostFile) -> Result<HostTree, String> {
+        let root = self.file(what)?.into();
+        #[cfg(target_os = "macos")]
+        let tree = match self.access.remove(&what) {
+            Some(token) => HostTree::from_fd_with_access(root, &token),
+            None => HostTree::from_fd(root),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let tree = HostTree::from_fd(root);
+        tree.map_err(|e| format!("{what:?}: {e}"))
+    }
+}
+
+fn make_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path).map_err(|e| io::Error::new(e.kind(), format!("make {}: {e}", path.display())))
 }
 
 fn open_to_read(path: &Path) -> io::Result<OwnedFd> {
@@ -251,9 +305,10 @@ pub fn read_frame<T: for<'b> Decode<'b, ()>>(stream: &mut UnixStream) -> io::Res
 /// Send `req` and the descriptors of `files`.
 pub fn send_request(stream: &mut UnixStream, req: &CoreVmmWorkerReq, files: &HostFiles) -> io::Result<()> {
     write_frame(stream, req)?;
-    let what: Vec<HostFile> = files.open.keys().copied().collect();
-    write_frame(stream, &what)?;
-    if !what.is_empty() {
+    let passed: Vec<Passed> =
+        files.open.keys().map(|&what| Passed { what, access: files.access.get(&what).cloned() }).collect();
+    write_frame(stream, &passed)?;
+    if !passed.is_empty() {
         let descriptors: Vec<_> = files.open.values().map(AsFd::as_fd).collect();
         send_with_descriptors(&*stream, &[0], &descriptors)?;
     }
@@ -267,17 +322,18 @@ pub fn send_request(stream: &mut UnixStream, req: &CoreVmmWorkerReq, files: &Hos
 /// If the descriptors are not as many as the request says, so that none is taken for another.
 pub fn receive_request(stream: &mut UnixStream) -> io::Result<(CoreVmmWorkerReq, HostFiles)> {
     let req = read_frame(stream)?;
-    let what: Vec<HostFile> = read_frame(stream)?;
-    let descriptors = if what.is_empty() { Vec::new() } else { receive_with_descriptors(&*stream, &mut [0])?.1 };
+    let passed: Vec<Passed> = read_frame(stream)?;
+    let descriptors = if passed.is_empty() { Vec::new() } else { receive_with_descriptors(&*stream, &mut [0])?.1 };
     let sent = descriptors.len();
-    let open: BTreeMap<_, _> = what.iter().copied().zip(descriptors).collect();
-    if sent != what.len() || open.len() != what.len() {
+    let open: BTreeMap<_, _> = passed.iter().map(|passed| passed.what).zip(descriptors).collect();
+    if sent != passed.len() || open.len() != passed.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("a request came with {sent} descriptors for {what:?}"),
+            format!("a request came with {sent} descriptors for {passed:?}"),
         ));
     }
-    Ok((req, HostFiles { open, hotplug_ram: None }))
+    let access = passed.into_iter().filter_map(|Passed { what, access }| Some((what, access?))).collect();
+    Ok((req, HostFiles { open, access, hotplug_ram: None }))
 }
 
 #[cfg(test)]
@@ -344,8 +400,10 @@ mod tests {
             let _client = UnixStream::connect(at(name)).unwrap();
             listener.accept().unwrap();
         }
-        assert!(HostTree::from_fd(files.take(HostFile::Workspace).unwrap()).unwrap().is_dir());
+        assert!(files.tree(HostFile::Workspace).unwrap().is_dir());
         assert!(files.take(HostFile::VsockServices).is_some());
+        assert!(files.take(HostFile::Nameservers).is_some());
+        files.file(HostFile::Random).unwrap().read_exact(&mut [0; 16]).unwrap();
         assert!(files.open.is_empty());
 
         let absent = CoreVmmBootSpec { kernel_path: at("absent"), ..spec };
@@ -365,7 +423,7 @@ mod tests {
             read_only,
         };
         let (_, mut files) = received(&req(&source, true)).unwrap();
-        let tree = HostTree::from_fd(files.take(HostFile::Share).unwrap()).unwrap();
+        let tree = files.tree(HostFile::Share).unwrap();
         let moved = dir.path().join("moved");
         fs::rename(&source, &moved).unwrap();
         fs::create_dir(&source).unwrap();
@@ -411,7 +469,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut own, mut worker) = UnixStream::pair().unwrap();
         write_frame(&mut own, &CoreVmmWorkerReq::Ping).unwrap();
-        write_frame(&mut own, &vec![HostFile::Kernel, HostFile::Initrd]).unwrap();
+        write_frame(&mut own, &[HostFile::Kernel, HostFile::Initrd].map(|what| Passed { what, access: None }).to_vec()).unwrap();
         let file = File::create(dir.path().join("kernel")).unwrap();
         send_with_descriptors(&own, &[0], &[file.as_fd()]).unwrap();
         let refused = receive_request(&mut worker).unwrap_err();
