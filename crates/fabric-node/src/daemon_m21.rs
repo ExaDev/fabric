@@ -17,11 +17,11 @@ use fabric_schema::arm64_state::{
     CORE_VMM_HOTPLUG_PAGE_BIT, CoreVmmHostProfile, GuestTimerSource, validate_core_vmm_migration_pair,
 };
 use fabric_schema::clock::BootTime;
-use fabric_schema::cpu_abi::PoolVmLimits;
+use fabric_schema::cpu_abi::{Arm64HostCpu, GuestOrigin, PoolVmLimits, choose_vcpu_elasticity};
 use fabric_schema::guest_rpc::GuestAgentReq;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
-use fabric_schema::runtime::{HaMode, IsolationClass};
+use fabric_schema::runtime::{GuestIntegrationLevel, HaMode, IsolationClass, VcpuElasticityMode};
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::core_vmm::driver::{ISOLATION_CLASS, call_worker};
 use fabric_vmm::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
@@ -54,6 +54,7 @@ use crate::daemon_swap::{HandoverExtent, SwapHandover};
 use crate::epoch_disk::EpochDisk;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
+use crate::offload::GUEST_ATTESTATION;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
 use crate::shadow_epoch::{EpochPart, Unacknowledged};
@@ -103,6 +104,9 @@ pub(crate) struct CoreVmmMigBeginReq {
     /// The `core.vmm` profile of the running guest that is sent, which the destination checks against its own before it takes anything.
     #[n(12)]
     pub source_profile: CoreVmmHostProfile,
+    /// Where the guest booted. Without it the target refuses the guest.
+    #[n(14)]
+    pub origin: Option<GuestOrigin>,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -264,6 +268,7 @@ pub(crate) struct CoreVmmMigStaging {
     pub serial_log: PathBuf,
     pub created_at_boot_ms: u64,
     pub for_shadow: bool,
+    pub origin: GuestOrigin,
 }
 
 fn short_unix_sock(slot_dir: &Path, stem: &str, id_hex: &str, suffix: &str) -> PathBuf {
@@ -442,6 +447,7 @@ impl FabricDaemon {
         serial_log: &Path,
         unmodified: bool,
         pool_limits: Option<PoolVmLimits>,
+        elasticity: VcpuElasticityMode,
     ) -> CoreVmmBootSpec {
         CoreVmmBootSpec {
             kernel_path: kernel_path.display().to_string(),
@@ -467,14 +473,21 @@ impl FabricDaemon {
             dax_image_path: None,
             dax_window_max: 0,
             pool_limits,
+            elasticity: Some(elasticity),
         }
     }
 
     /// What this host and every peer that runs `core.vmm` allow for one VM, or `None` if none of them runs it.
     async fn core_vmm_pool_limits(&self) -> Option<PoolVmLimits> {
+        let peers = self.core_vmm_peers().await;
+        let here = self.host_caps.core_vmm_profile.as_ref().and_then(|profile| profile.host_cpu.as_ref());
+        PoolVmLimits::of(peers.iter().chain(here))
+    }
+
+    /// The processors of every peer that runs `core.vmm`.
+    async fn core_vmm_peers(&self) -> Vec<Arm64HostCpu> {
         let peers = self.peers.lock().await;
-        let profiles = peers.values().filter_map(|peer| peer.meta.core_vmm.as_deref()).chain(&self.host_caps.core_vmm_profile);
-        PoolVmLimits::of(profiles.filter_map(|profile| profile.host_cpu.as_ref()))
+        peers.values().filter_map(|peer| peer.meta.core_vmm.as_ref()?.host_cpu.clone()).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -503,6 +516,7 @@ impl FabricDaemon {
         Option<PathBuf>,
         String,
         String,
+        GuestOrigin,
     )> {
         if !cfg!(target_arch = "aarch64") {
             return Err(FabricError::Unsupported(
@@ -600,6 +614,15 @@ impl FabricDaemon {
         } else {
             (None, None)
         };
+        let here = self.host_caps.core_vmm_profile.as_ref().and_then(|profile| profile.host_cpu.as_ref());
+        let here = here.ok_or_else(|| FabricError::Unsupported("the hypervisor of this host does not tell which processors it has".into()))?;
+        let peers = self.core_vmm_peers().await;
+        let level = if unmodified { GuestIntegrationLevel::BlackBox } else { GuestIntegrationLevel::FullAgent };
+        let limits_time = self.core_vmm_driver.limits_cpu();
+        let elasticity =
+            choose_vcpu_elasticity(level, eff_vcpus, max_vcpus.unwrap_or(eff_vcpus), here, &peers, limits_time);
+        let origin =
+            GuestOrigin { silicon: here.silicon.clone(), elasticity, level, attestation: GUEST_ATTESTATION };
         let spec = self.build_core_vmm_boot_spec(
             &kpath,
             eff_initrd.as_deref().map(Path::new),
@@ -615,6 +638,7 @@ impl FabricDaemon {
             &serial_log,
             unmodified,
             self.core_vmm_pool_limits().await,
+            elasticity,
         );
         if let Err(e) = self.core_vmm_driver.boot(&id_hex, &api_socket, spec).await {
             if let Some(ref fp) = fleet_path {
@@ -646,6 +670,7 @@ impl FabricDaemon {
             eph_disk,
             st_label,
             full_cmdline,
+            origin,
         ))
     }
 
@@ -822,10 +847,13 @@ impl FabricDaemon {
                 )));
             }
         }
+        let moving = self.moving_from(sender, req.origin.as_ref())?;
+        if moving.origin.elasticity == VcpuElasticityMode::OriginMaxVcpusCpuset && !self.core_vmm_driver.limits_cpu() {
+            return Err(FabricError::Denied("this host cannot hold a guest to the time of fewer vCPUs than it has online".into()));
+        }
         self.drop_shadow(&req.vm_name, |_| true).await;
-        let room = self
-            .admit_guest(Some(&req.vm_name), req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024))
-            .await?;
+        let (vcpus, memory_bytes) = (req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024));
+        let room = self.admit_running_guest(Some(&req.vm_name), vcpus, memory_bytes, Some(&moving)).await?;
         let dst_vm_id = *blake3::hash(
             format!("core.vmm/dst/{}/{}", req.mig_id, BootTime::now().as_millis()).as_bytes(),
         )
@@ -922,6 +950,7 @@ impl FabricDaemon {
                 serial_log,
                 created_at_boot_ms: BootTime::now().as_millis(),
                 for_shadow: req.for_shadow,
+                origin: moving.origin,
             },
         );
         if req.for_shadow {
@@ -1044,6 +1073,7 @@ impl FabricDaemon {
             &st.serial_log,
             st.unmodified,
             None,
+            st.origin.elasticity,
         );
         if let Err(e) = self
             .core_vmm_driver
@@ -1108,6 +1138,7 @@ impl FabricDaemon {
                     live_core_vmm_sock: Some(st.api_socket),
                     core_vmm_net_socket: Some(st.net_socket),
                     core_vmm_cmdline: Some(st.cmdline),
+                    guest_origin: Some(st.origin),
                     vz_outcome: None,
                     live_vz: None,
                     vsock_socket: (!st.unmodified).then_some(st.vsock_socket),
@@ -1217,7 +1248,14 @@ impl FabricDaemon {
             return;
         }
         self.reap_stale_core_vmm_staging().await;
-        let candidates: Vec<(String, Option<String>, u32, u64)> = self
+        struct Candidate {
+            vm_name: String,
+            standby_hint: Option<String>,
+            vcpus: u32,
+            memory_bytes: u64,
+            origin: Option<GuestOrigin>,
+        }
+        let candidates: Vec<Candidate> = self
             .vms
             .lock()
             .await
@@ -1225,15 +1263,21 @@ impl FabricDaemon {
             .filter(|v| v.live_core_vmm_sock.is_some() && v.info.persistent == Some(true))
             .filter(|v| !self.usage.is_throttled(v.vm_id))
             .filter(|v| v.binds.held.is_empty())
-            .filter_map(|v| v.info.vm_name.clone().map(|n| {
-                (n, v.info.standby_shadow.clone(), v.info.vcpus, v.info.memory_bytes)
-            }))
+            .filter_map(|v| {
+                Some(Candidate {
+                    vm_name: v.info.vm_name.clone()?,
+                    standby_hint: v.info.standby_shadow.clone(),
+                    vcpus: v.info.vcpus,
+                    memory_bytes: v.info.memory_bytes,
+                    origin: v.guest_origin.clone(),
+                })
+            })
             .collect();
         if candidates.is_empty() {
             return;
         }
 
-        for (vm_name, standby_hint, vcpus, memory_bytes) in candidates {
+        for Candidate { vm_name, standby_hint, vcpus, memory_bytes, origin } in candidates {
             if self.is_vm_migrating(&vm_name) {
                 continue;
             }
@@ -1289,7 +1333,7 @@ impl FabricDaemon {
                         .runtimes
                         .as_deref()
                         .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"));
-                if has_core_vmm && self.check_target(&p.meta, vcpus, memory_bytes).is_ok() {
+                if has_core_vmm && self.check_running_target(&p.meta, vcpus, memory_bytes, origin.as_ref()).is_ok() {
                     vmm_peers.push((p.meta.node_name.clone(), link.rtt_us));
                 }
             }
@@ -1414,7 +1458,7 @@ impl FabricDaemon {
     }
 
     /// The profile of the guest that the worker on `api_sock` runs: this host, and what the guest was given of a processor where it booted.
-    fn running_core_vmm_profile(api_sock: &Path) -> FabricResult<CoreVmmHostProfile> {
+    pub(crate) fn running_core_vmm_profile(api_sock: &Path) -> FabricResult<CoreVmmHostProfile> {
         match call_worker(api_sock, &CoreVmmWorkerReq::HostProfile)? {
             CoreVmmWorkerResp::HostProfile(profile) => Ok(*profile),
             CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
@@ -1468,7 +1512,7 @@ impl FabricDaemon {
         dst_peer: &PeerEntry,
         swap: &mut SwapHandover,
     ) -> FabricResult<DaemonControlResp> {
-        let (api_sock, src_info, disk_path_opt, cmdline) = {
+        let (api_sock, src_info, disk_path_opt, cmdline, origin) = {
             let guard = self.vms.lock().await;
             let tracked = guard
                 .get(src_vm_id_hex)
@@ -1482,8 +1526,10 @@ impl FabricDaemon {
                 tracked.info.clone(),
                 tracked.info.rootfs_image.as_ref().map(PathBuf::from),
                 tracked.core_vmm_cmdline.clone().unwrap_or_default(),
+                tracked.guest_origin.clone(),
             )
         };
+        self.check_running_target(&dst_peer.meta, src_info.vcpus, src_info.memory_bytes, origin.as_ref())?;
         let source_profile = Self::running_core_vmm_profile(&api_sock)?;
         let vm_name = src_info
             .vm_name
@@ -1508,6 +1554,7 @@ impl FabricDaemon {
             for_shadow: false,
             shadow_peer_node: None,
             source_profile,
+            origin,
         };
         let begin_env = self
             .call_peer_entry(
@@ -1869,7 +1916,7 @@ impl FabricDaemon {
         writable_layer2: bool,
         bmc_pdu_fence: bool,
     ) -> FabricResult<ShadowLiveStatus> {
-        let (src_vm_id_hex, api_sock, src_info, disk_path_opt, cmdline) = {
+        let (src_vm_id_hex, api_sock, src_info, disk_path_opt, cmdline, origin) = {
             let guard = self.vms.lock().await;
             let tracked = guard
                 .values()
@@ -1885,6 +1932,7 @@ impl FabricDaemon {
                 tracked.info.clone(),
                 tracked.info.rootfs_image.as_ref().map(PathBuf::from),
                 tracked.core_vmm_cmdline.clone().unwrap_or_default(),
+                tracked.guest_origin.clone(),
             )
         };
         let canonical_name = src_info
@@ -1893,7 +1941,7 @@ impl FabricDaemon {
             .unwrap_or_else(|| src_vm_id_hex.clone());
         // An existing shadow stays armed when there is no link for its successor.
         let shadow_peer = self.resolve_target_peer(shadow_peer_name).await?;
-        self.check_target(&shadow_peer.meta, src_info.vcpus, src_info.memory_bytes)?;
+        self.check_running_target(&shadow_peer.meta, src_info.vcpus, src_info.memory_bytes, origin.as_ref())?;
         let links = self.shadow_links(&shadow_peer).await?;
         if self.is_vm_migrating(&canonical_name) {
             return Err(FabricError::InvalidState(format!(
@@ -1939,6 +1987,7 @@ impl FabricDaemon {
             for_shadow: true,
             shadow_peer_node: Some(self.identity.node_name.clone()),
             source_profile: Self::running_core_vmm_profile(&api_sock)?,
+            origin,
         };
         let stop_notify = Arc::new(StopSignal::default());
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2704,14 +2753,22 @@ impl AsyncWrite for BridgeEthStream {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
+
+    use fabric_schema::cpu_abi::{CTR_IDC, LateIdRegs, UntrappedFeatures};
+
+    #[cfg(unix)]
+    use crate::daemon::tests::{enrolled_pair_on, track_fake_vm};
+    use crate::workspace::LocalHostCapabilities;
     use std::io::{Seek, Write};
+
+    /// The processors of every host of [`host_profile`].
+    pub(crate) const SILICON: &str = "midr:410fd4f1";
 
     /// What `core.vmm` is, with a guest of one vCPU, on a host of `os` whose page is `host_page_size` bytes and whose counter ticks at `cntfrq_hz`.
     pub(crate) fn host_profile(os: &str, host_page_size: u64, cntfrq_hz: u64) -> CoreVmmHostProfile {
         let features = UntrappedFeatures { ssbs: 0, late: Some(LateIdRegs::default()) };
         let cpu = Arm64HostCpu {
-            silicon: "midr:410fd4f1".into(),
+            silicon: SILICON.into(),
             os_version: os.into(),
             ctr_el0: 0x8444_c004,
             clidr_el1: 0,
@@ -2769,6 +2826,7 @@ pub(crate) mod tests {
             for_shadow: false,
             shadow_peer_node: None,
             source_profile,
+            origin: Some(origin_on(SILICON, VcpuElasticityMode::Fixed)),
         }
     }
 
@@ -2939,21 +2997,21 @@ pub(crate) mod tests {
         assert_eq!(pages[1].data[RAM_PAGE_BYTES - 1], 0xcd);
     }
 
+    /// A host with the processors `silicon`, which gives a VM addresses of `max_ipa_bits` and `max_vcpus`.
+    fn arm64_host(silicon: &str, max_ipa_bits: u32, max_vcpus: u32) -> LocalHostCapabilities {
+        let mut profile = host_profile("linux", 4096, 1_000_000_000);
+        let cpu = profile.host_cpu.as_mut().unwrap();
+        cpu.silicon = silicon.into();
+        (cpu.max_ipa_bits, cpu.max_vcpus) = (max_ipa_bits, max_vcpus);
+        LocalHostCapabilities { core_vmm_profile: Some(profile), ..LocalHostCapabilities::probe() }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn the_limits_of_a_pool_are_the_least_of_its_hosts() {
-        use crate::daemon::tests::enrolled_pair_on;
-        use crate::workspace::LocalHostCapabilities;
-        use fabric_schema::cpu_abi::CTR_IDC;
-
-        let host = |max_ipa_bits, max_vcpus| {
-            let mut profile = host_profile("linux", 4096, 1_000_000_000);
-            let cpu = profile.host_cpu.as_mut().unwrap();
-            (cpu.max_ipa_bits, cpu.max_vcpus) = (max_ipa_bits, max_vcpus);
-            LocalHostCapabilities { core_vmm_profile: Some(profile), ..LocalHostCapabilities::probe() }
-        };
         let dir = tempfile::tempdir().unwrap();
-        let daemons = enrolled_pair_on(dir.path(), [host(48, 64), host(40, 123)]).await;
+        let hosts = [arm64_host("a", 48, 64), arm64_host("a", 40, 123)];
+        let daemons = enrolled_pair_on(dir.path(), hosts).await;
         for daemon in &daemons {
             let limits = daemon.core_vmm_pool_limits().await;
             assert_eq!(limits, Some(PoolVmLimits { max_ipa_bits: 40, max_vcpus: 64, coherence: CTR_IDC }));
@@ -2961,6 +3019,85 @@ pub(crate) mod tests {
         for daemon in daemons {
             daemon.shutdown();
         }
+    }
+
+    /// The reason of a refusal, or `None` for any other outcome.
+    fn denial<T: std::fmt::Debug>(outcome: FabricResult<T>) -> Option<String> {
+        match outcome {
+            Err(FabricError::Denied(why)) => Some(why),
+            // The worker does not answer here, so what is let through fails later.
+            Err(_) => None,
+            Ok(done) => panic!("it has no worker: {done:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_guest_goes_only_to_processors_that_its_kernel_can_run_on() {
+        use VcpuElasticityMode::{Fixed, OriginMaxVcpusCpuset, PsciHotplug};
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair_on(dir.path(), [arm64_host("a", 40, 8), arm64_host("b", 40, 8)]).await;
+        // The origin of the guest, and what its refusal says, if there is one.
+        let cases = [
+            (None, Some("nothing says")),
+            (Some(origin_on("a", PsciHotplug)), Some("offline")),
+            (Some(origin_on("a", Fixed)), None),
+            (Some(origin_on("b", PsciHotplug)), None),
+        ];
+        let says = |outcome: Option<String>, expected: Option<&str>| match (&outcome, expected) {
+            (Some(why), Some(part)) => assert!(why.contains(part), "{why}"),
+            _ => assert_eq!(outcome.as_deref(), expected),
+        };
+
+        let arrival = |origin| CoreVmmMigBeginReq {
+            mig_id: "move".into(),
+            vm_name: "app".into(),
+            vcpus: 1,
+            memory_bytes: 64 << 20,
+            disk_size: 0,
+            workspace_id: None,
+            persistent: false,
+            unmodified: false,
+            enable_gpu: false,
+            cmdline: String::new(),
+            for_shadow: false,
+            shadow_peer_node: None,
+            source_profile: host_profile("linux", 4096, 1_000_000_000),
+            origin,
+        };
+        let arrives = async |origin| {
+            let payload = minicbor::to_vec(arrival(origin)).unwrap();
+            let frame = sign_peer_frame(a.identity(), 1, PeerFrameOp::CoreVmmMigBegin, payload);
+            denial(b.handle_peer_envelope(frame).await.map(drop))
+        };
+        for (origin, expected) in &cases {
+            says(arrives(origin.clone()).await, *expected);
+        }
+        if cfg!(target_os = "linux") {
+            says(arrives(Some(origin_on("a", OriginMaxVcpusCpuset))).await, Some("cannot hold"));
+        }
+
+        let vm = track_fake_vm(a, [7; 16], Some("app"), dir.path().join("guest.sock")).await;
+        let peer = a.resolve_target_peer("b").await.unwrap();
+        for (origin, expected) in cases {
+            {
+                let mut vms = a.vms.lock().await;
+                let tracked = vms.get_mut(&vm).unwrap();
+                tracked.live_core_vmm_sock = Some(dir.path().join("no-worker.sock"));
+                tracked.guest_origin = origin;
+            }
+            says(denial(a.vm_migrate_live_core_vmm(&vm, &peer).await), expected);
+            let shadow = denial(a.vm_shadow_enable_core_vmm("app", "b", 250, true, false).await);
+            if expected.is_some() {
+                says(shadow, expected);
+            }
+        }
+    }
+
+    /// Where a guest booted that has an agent and changes its vCPUs by `elasticity`.
+    pub(crate) fn origin_on(silicon: &str, elasticity: VcpuElasticityMode) -> GuestOrigin {
+        let level = GuestIntegrationLevel::FullAgent;
+        GuestOrigin { silicon: silicon.into(), elasticity, level, attestation: GUEST_ATTESTATION }
     }
 
     /// A VM named `default` that waits in `state_dir` for a migration to end.
@@ -3000,6 +3137,7 @@ pub(crate) mod tests {
             serial_log: slot_dir.join("serial.log"),
             created_at_boot_ms,
             for_shadow,
+            origin: origin_on("a", VcpuElasticityMode::Fixed),
         }
     }
 

@@ -124,24 +124,25 @@ pub struct GuestOrigin {
     pub attestation: AttestationProfile,
 }
 
-/// How a guest that boots with `vcpus` of `max_vcpus` changes how many of them run, in a pool of hosts with the processors `pool`.
+/// How a guest that boots on `here` with `vcpus` of `max_vcpus` changes how many of them run, when it may move to the hosts with the processors `peers`. `limits_time` says that `here` can hold it to the time of fewer vCPUs than it has online.
 ///
-/// A guest that no agent runs in keeps the vCPUs of its boot. One with an agent has the rest offline and brings them up later, but a pool with different processors needs all of them online from the boot on, as [`VcpuElasticityMode::OriginMaxVcpusCpuset`] says. That is so too for processors whose `MIDR_EL1` the hypervisor could change, because nothing changes it.
+/// A guest that no agent runs in keeps the vCPUs of its boot. One with an agent has the rest offline and brings them up later, but a pool with different processors needs all of them online from the boot on, as [`VcpuElasticityMode::OriginMaxVcpusCpuset`] says. That is so too for processors whose `MIDR_EL1` the hypervisor could change, because nothing changes it. A host that cannot limit the time of a guest, or cannot hide `SSBS` from it, boots one that stays on the same processors.
 pub fn choose_vcpu_elasticity<'a>(
     level: GuestIntegrationLevel,
     vcpus: u32,
     max_vcpus: u32,
-    pool: impl IntoIterator<Item = &'a Arm64HostCpu>,
+    here: &Arm64HostCpu,
+    peers: impl IntoIterator<Item = &'a Arm64HostCpu>,
+    limits_time: bool,
 ) -> VcpuElasticityMode {
     if level != GuestIntegrationLevel::FullAgent || max_vcpus <= vcpus {
         return VcpuElasticityMode::Fixed;
     }
-    let mut silicon = pool.into_iter().map(|host| &host.silicon);
-    let first = silicon.next();
-    if silicon.all(|other| Some(other) == first) {
-        VcpuElasticityMode::PsciHotplug
-    } else {
+    let differs = peers.into_iter().any(|peer| peer.silicon != here.silicon);
+    if differs && limits_time && here.visible.ssbs == 0 {
         VcpuElasticityMode::OriginMaxVcpusCpuset
+    } else {
+        VcpuElasticityMode::PsciHotplug
     }
 }
 
@@ -484,13 +485,16 @@ mod tests {
     fn only_a_guest_with_an_agent_in_a_pool_of_different_silicon_keeps_all_vcpus_online() {
         use GuestIntegrationLevel::{BlackBox, CooperativeVsock, FullAgent};
         use VcpuElasticityMode::{Fixed, OriginMaxVcpusCpuset, PsciHotplug};
-        let alike = [linux(), linux()];
-        let mixed = [linux(), linux(), mac_26()];
-        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &alike), PsciHotplug);
-        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &mixed), OriginMaxVcpusCpuset);
-        assert_eq!(choose_vcpu_elasticity(FullAgent, 8, 8, &mixed), Fixed);
+        let here = linux();
+        let (alike, mixed) = ([linux(), linux()], [linux(), mac_26()]);
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &here, &alike, true), PsciHotplug);
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &here, &mixed, true), OriginMaxVcpusCpuset);
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &here, &mixed, false), PsciHotplug);
+        let shows_ssbs = Arm64HostCpu { visible: UntrappedFeatures { ssbs: 1, ..here.visible }, ..linux() };
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 2, 8, &shows_ssbs, &mixed, true), PsciHotplug);
+        assert_eq!(choose_vcpu_elasticity(FullAgent, 8, 8, &here, &mixed, true), Fixed);
         for level in [BlackBox, CooperativeVsock] {
-            assert_eq!(choose_vcpu_elasticity(level, 2, 8, &mixed), Fixed);
+            assert_eq!(choose_vcpu_elasticity(level, 2, 8, &here, &mixed, true), Fixed);
         }
     }
 

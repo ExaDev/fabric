@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use fabric_schema::arm64_state::{CoreVmmHostProfile, CoreVmmSnapshot};
 use fabric_schema::cpu_abi::PoolVmLimits;
+use fabric_schema::runtime::VcpuElasticityMode;
 
 use crate::core_vmm::frame_hold::FrameHoldChange;
 
@@ -51,6 +52,9 @@ pub struct CoreVmmBootSpec {
     /// What the hosts allow that the VM may move to later. Without it the VM takes what its first host allows. A restored VM keeps the limits of its boot.
     #[n(16)]
     pub pool_limits: Option<PoolVmLimits>,
+    /// How the VM uses `vcpus` of `max_vcpus`. Without it the others are offline until the guest brings them up.
+    #[n(17)]
+    pub elasticity: Option<VcpuElasticityMode>,
     /// The capacity of a sparse virtio-blk disk for swap, whose pages the daemon behind `vsock_socket` keeps. It can be more than the guest uses.
     #[n(18)]
     pub swap_bytes: Option<u64>,
@@ -63,6 +67,11 @@ pub struct CoreVmmBootSpec {
 }
 
 impl CoreVmmBootSpec {
+    /// Whether all vCPUs of the VM are online, and the host holds them to the time of `vcpus` processors.
+    pub fn shares_time(&self) -> bool {
+        self.elasticity == Some(VcpuElasticityMode::OriginMaxVcpusCpuset)
+    }
+
     /// Whether the VM has a network device. A black-box guest can be reached by nothing else.
     #[cfg(unix)]
     pub(super) fn has_network(&self) -> bool {
@@ -169,6 +178,12 @@ pub enum CoreVmmWorkerReq {
     HoldFrames {
         #[n(0)]
         change: FrameHoldChange,
+    },
+    /// Let the vCPUs of the running VM have the time of `active_vcpus` processors, on a host without control groups. Only for a VM with [`CoreVmmBootSpec::shares_time`].
+    #[n(21)]
+    SetCpuBudget {
+        #[n(0)]
+        active_vcpus: u32,
     },
 }
 

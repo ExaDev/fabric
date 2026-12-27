@@ -60,12 +60,14 @@ use crate::core_vmm::memory::InMemoryRamPager;
 use crate::core_vmm::frame_hold::FrameHold;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::nameservers::Nameservers;
-use crate::core_vmm::plan::{VmPlan, plan_boot, plan_restore};
+use crate::core_vmm::plan::{VmPlan, boot_cmdline, plan_boot, plan_restore};
 use crate::core_vmm::pmem::VirtioPmemDevice;
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 use crate::core_vmm::requests::{HostFile, HostFiles};
 use crate::core_vmm::shares::{HostShares, HostSharesDevice};
 use crate::core_vmm::swap::{DeviceThread, VirtioSwapDevice};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::core_vmm::time_share::Slicer;
 use crate::core_vmm::virtio::{
     VirtioBalloonDevice, VirtioBlkDevice, VirtioFsDevice, VirtioMemDevice, VirtioMmioSlot,
     VirtioNetDevice, VirtioRngDevice, VirtioVsockDevice,
@@ -245,6 +247,9 @@ struct SharedControl {
     pause_cv: Condvar,
     #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
     hvf_handles: Mutex<Vec<u64>>,
+    /// Holds the vCPUs to the time of those that the VM may use, if it shares time.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    slicer: Option<Slicer>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     kvm_pthreads: Mutex<Vec<u64>>,
 }
@@ -633,6 +638,20 @@ fn sample_clock(vcpu: &fabric_macos_ffi::hvf_vmm::HvfArm64Vcpu) -> Result<ClockS
     })
 }
 
+/// Take each vCPU whose slice has ended out of the guest, until the VM stops.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn end_slices(memory: &CoreVmmMemory, ctrl: &SharedControl, handles: &[u64]) {
+    let (Some(slicer), BackendRam::Hvf(vm)) = (&ctrl.slicer, memory.backend()) else { return };
+    while !ctrl.stop.load(Ordering::SeqCst) {
+        let (late, nap) = slicer.late();
+        let late: Vec<u64> = late.into_iter().map(|vcpu| handles[vcpu]).collect();
+        if let Err(error) = vm.exit_vcpus(&late) {
+            eprintln!("core.vmm: end the slices of the vCPUs: {error}");
+        }
+        thread::sleep(nap);
+    }
+}
+
 /// End the threads of the vCPUs.
 fn stop_vcpus(memory: &CoreVmmMemory, ctrl: &SharedControl, threads: &mut Vec<JoinHandle<()>>) {
     ctrl.stop.store(true, Ordering::SeqCst);
@@ -707,6 +726,7 @@ impl CoreVmmInstance {
             None => plan_boot(spec, &profile)?,
         };
         let VmPlan { vcpus: vcpus_count, ipa_bits, memory_bytes, hotplug_bytes: hotplug_len, baseline, hidden_coherence } = plan;
+        let cmdline = boot_cmdline(spec, vcpus_count)?;
         let aligned_mem = memory_bytes as usize;
         let mut restore = restore;
         if let Some((snapshot, _)) = &mut restore {
@@ -730,7 +750,7 @@ impl CoreVmmInstance {
             all(target_os = "linux", target_arch = "aarch64")
         )))]
         {
-            let _ = (spec, &mut files, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len, ipa_bits, hidden_coherence);
+            let _ = (spec, &mut files, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len, ipa_bits, hidden_coherence, cmdline);
             Err("core.vmm requires macOS or Linux aarch64".to_string())
         }
 
@@ -784,20 +804,10 @@ impl CoreVmmInstance {
                     initrd_range = Some((next_free, next_free + ilen as u64));
                     next_free = (next_free + ilen as u64 + 0x001f_ffff) & !0x001f_ffff;
                 }
-                let eff_cmdline = if vcpus_count > spec.vcpus.max(1)
-                    && !spec.cmdline.contains("maxcpus=")
-                    && !spec.cmdline.contains("nr_cpus=")
-                {
-                    format!("maxcpus={} {}", spec.vcpus.max(1), spec.cmdline)
-                        .trim()
-                        .to_string()
-                } else {
-                    spec.cmdline.clone()
-                };
                 let fdt_bytes = build_arm64_fdt(&Arm64FdtSpec {
                     vcpus: vcpus_count,
                     memory_bytes: aligned_mem as u64,
-                    cmdline: eff_cmdline,
+                    cmdline,
                     initrd_range,
                     virtio_mmio_slots: slot_count,
                     use_mmio_timer_24mhz: spec.use_mmio_timer_24mhz,
@@ -839,6 +849,8 @@ impl CoreVmmInstance {
                 pause_lock: Mutex::new(init_pause),
                 pause_cv: Condvar::new(),
                 hvf_handles: Mutex::new(Vec::new()),
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                slicer: spec.shares_time().then(|| Slicer::new(vcpus_count as usize, spec.vcpus.max(1))),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 kvm_pthreads: Mutex::new(Vec::new()),
             });
@@ -874,8 +886,8 @@ impl CoreVmmInstance {
             };
 
             let mut threads = Vec::with_capacity(vcpus_count as usize);
-            // Each vCPU tells once what its guest sees, or why it does not run.
-            let (starts, started) = mpsc::channel::<Result<UntrappedFeatures, String>>();
+            // Each vCPU tells once which it is, its handle in Hypervisor.framework, and what its guest sees, or why it does not run.
+            let (starts, started) = mpsc::channel::<Result<(usize, u64, UntrappedFeatures), String>>();
 
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             for (idx, mut vcpu) in kvm_vcpus.into_iter().enumerate() {
@@ -901,7 +913,7 @@ impl CoreVmmInstance {
                         tids.push(fabric_linux_ffi::kvm_vmm::current_pthread_id());
                     }
                     let failed = prepared.is_err();
-                    let _ = start.send(prepared.map_err(|e| format!("vCPU {i}: {e}")));
+                    let _ = start.send(prepared.map(|features| (idx, 0, features)).map_err(|e| format!("vCPU {i}: {e}")));
                     if failed {
                         return;
                     }
@@ -1014,9 +1026,15 @@ impl CoreVmmInstance {
                             return;
                         }
                     };
+                    let handle = vcpu.raw_handle();
                     if let Ok(mut hs) = ctrl_t.hvf_handles.lock() {
-                        hs.push(vcpu.raw_handle());
+                        hs.push(handle);
                     }
+                    let leave = || {
+                        if let Some(slicer) = &ctrl_t.slicer {
+                            slicer.leave(idx);
+                        }
+                    };
                     let mut powered_on = restore_vcpu.as_ref().map_or(i == 0, |st| st.powered_on);
                     let prepare = || {
                         if let Some(st) = restore_vcpu {
@@ -1036,13 +1054,14 @@ impl CoreVmmInstance {
                     };
                     let prepared = prepare();
                     let failed = prepared.is_err();
-                    let _ = start.send(prepared.map_err(|e| format!("vCPU {i}: {e}")));
+                    let _ = start.send(prepared.map(|features| (idx, handle, features)).map_err(|e| format!("vCPU {i}: {e}")));
                     if failed {
                         return;
                     }
                     let mut last_snap = 0u64;
                     while !ctrl_t.stop.load(Ordering::SeqCst) {
                         if ctrl_t.pause.load(Ordering::SeqCst) {
+                            leave();
                             let mut g = ctrl_t.pause_lock.lock().unwrap();
                             g.parked_vcpus += 1;
                             let cur_seq = ctrl_t.snap_seq.load(Ordering::SeqCst);
@@ -1093,6 +1112,10 @@ impl CoreVmmInstance {
                                 thread::sleep(Duration::from_millis(5));
                                 continue;
                             }
+                        }
+                        if let Some(wait) = ctrl_t.slicer.as_ref().and_then(|slicer| slicer.enter(idx)) {
+                            thread::sleep(wait);
+                            continue;
                         }
                         match vcpu.run_once(hvf_vm) {
                             Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::RemotePageFault { ipa }) => {
@@ -1159,6 +1182,7 @@ impl CoreVmmInstance {
                                     }
                                     PsciOutcome::CpuOff => {
                                         powered_on = false;
+                                        leave();
                                     }
                                     PsciOutcome::SystemOff | PsciOutcome::SystemReset => {
                                         ctrl_t.stop.store(true, Ordering::SeqCst);
@@ -1168,6 +1192,7 @@ impl CoreVmmInstance {
                             }
                             Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::Wfi) => {
                                 let _ = vcpu.advance_pc_4();
+                                leave();
                                 thread::sleep(Duration::from_millis(1));
                             }
                             Ok(fabric_macos_ffi::hvf_vmm::HvfVcpuExitEvent::SysRegTrap { is_write, rt }) => {
@@ -1191,10 +1216,14 @@ impl CoreVmmInstance {
 
             drop(starts);
             let mut visible = None;
+            let mut handles = vec![0; vcpus_count as usize];
             for _ in 0..vcpus_count {
                 let start = started.recv().unwrap_or_else(|_| Err("a vCPU thread ended before it started".into()));
                 match start {
-                    Ok(features) => visible = Some(features),
+                    Ok((vcpu, handle, features)) => {
+                        handles[vcpu] = handle;
+                        visible = Some(features);
+                    }
                     Err(e) => {
                         stop_vcpus(&memory, &ctrl, &mut threads);
                         return Err(e);
@@ -1212,7 +1241,20 @@ impl CoreVmmInstance {
                     },
                 ),
             };
+            // A guest that uses `SSBS` cannot go to a processor without it, which is why it has all its vCPUs online.
+            if spec.shares_time() && guest_cpu.as_ref().is_none_or(|guest| guest.visible.ssbs != 0) {
+                stop_vcpus(&memory, &ctrl, &mut threads);
+                return Err("this host cannot hide SSBS from the guest, which then could not move to other processors".into());
+            }
             let profile = CoreVmmHostProfile { guest_cpu, ..profile };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if ctrl.slicer.is_some() {
+                let memory = Arc::clone(&memory);
+                let ctrl = Arc::clone(&ctrl);
+                threads.push(thread::spawn(move || end_slices(&memory, &ctrl, &handles)));
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            drop(handles);
 
             // Restore HVF GICv3 distributor state only after all vCPUs and redistributors exist.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1268,6 +1310,16 @@ impl CoreVmmInstance {
     /// The profile of the host with what the guest was given of a processor at its boot, here or on another host before.
     pub fn host_profile(&self) -> &CoreVmmHostProfile {
         &self.profile
+    }
+
+    /// Let the vCPUs have the time of `active` processors, from the next period on.
+    pub fn set_active_vcpus(&self, active: u32) -> Result<(), String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(slicer) = &self.ctrl.slicer {
+            slicer.set_active(active);
+            return Ok(());
+        }
+        Err(format!("this process does not hold the VM to the time of {active} processors"))
     }
 
     /// Update `virtio-mem` requested memory ceiling live (`target_memory_bytes` includes base RAM).
@@ -1739,6 +1791,7 @@ mod tests {
             dax_image_path: None,
             dax_window_max: 0,
             pool_limits: None,
+            elasticity: None,
         };
         let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
         let devices = |spec: &CoreVmmBootSpec| {

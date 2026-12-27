@@ -18,6 +18,7 @@ use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_ledger::FabricLedger;
 use fabric_otel::OtelRingStore;
 use fabric_schema::clock::{BootTime, ClockSourceKind};
+use fabric_schema::cpu_abi::GuestOrigin;
 use fabric_schema::identity::{HostId, PrincipalId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::tree::CAS_CHUNK_BYTES;
@@ -2182,6 +2183,8 @@ pub(crate) struct TrackedDaemonVm {
     pub(crate) live_core_vmm_sock: Option<PathBuf>,
     pub(crate) core_vmm_net_socket: Option<PathBuf>,
     pub(crate) core_vmm_cmdline: Option<String>,
+    /// Where a guest of `core.vmm` booted, here or on another host before, and what that lets it do.
+    pub(crate) guest_origin: Option<GuestOrigin>,
     /// Present for a live `core.vz` batch guest; carries the outcome once the guest powers off.
     pub(crate) vz_outcome: Option<tokio::sync::watch::Receiver<Option<VzOutcome>>>,
     /// Present for a live interactive `core.vz` guest on macOS.
@@ -2449,7 +2452,13 @@ impl FabricDaemon {
             identity.host_id,
             identity.fabric_id,
         )?);
-        let core_vmm_driver = Arc::new(CoreVmmDriver::new(CoreVmmDriver::find_worker_binary()));
+        let mut core_vmm_driver = CoreVmmDriver::new(CoreVmmDriver::find_worker_binary());
+        if core_vmm_driver.is_available() {
+            if let Err(e) = core_vmm_driver.prepare_cpu_limits() {
+                eprintln!("fabricd: a guest of core.vmm keeps to processors like those of this host, because nothing can limit its time: {e}");
+            }
+        }
+        let core_vmm_driver = Arc::new(core_vmm_driver);
 
         let roaming = Arc::new(RoamingSessionManager::default());
         let adopt = Arc::new(FabricAdoptBridge::default());
@@ -4729,6 +4738,7 @@ impl FabricDaemon {
                 live_core_vmm_sock: None,
                 core_vmm_net_socket: None,
                 core_vmm_cmdline: None,
+                guest_origin: None,
                 vz_outcome,
                 live_vz: None,
                 vsock_socket: None,
@@ -5287,6 +5297,7 @@ impl FabricDaemon {
             workspace_dir.clone()
         };
         let mut guest_network = None;
+        let mut guest_origin = None;
 
         let (
             vm_id,
@@ -5317,6 +5328,7 @@ impl FabricDaemon {
                 eph_disk,
                 st_label,
                 eff_cmd,
+                origin,
             ) = self
                 .vm_boot_core_vmm(
                     kpath,
@@ -5331,6 +5343,7 @@ impl FabricDaemon {
                     persistent_ws_dir.clone(),
                 )
                 .await?;
+            guest_origin = Some(origin);
             (
                 id,
                 id_hex,
@@ -5681,6 +5694,7 @@ impl FabricDaemon {
                 live_core_vmm_sock,
                 core_vmm_net_socket,
                 core_vmm_cmdline,
+                guest_origin,
                 vz_outcome: None,
                 live_vz,
                 vsock_socket: vsock_sock,
@@ -8836,6 +8850,7 @@ pub(crate) mod tests {
                 live_core_vmm_sock: None,
                 core_vmm_net_socket: None,
                 core_vmm_cmdline: None,
+                guest_origin: None,
                 vz_outcome: None,
                 live_vz: None,
                 vsock_socket: None,
@@ -10175,6 +10190,7 @@ pub(crate) mod tests {
                 live_core_vmm_sock: None,
                 core_vmm_net_socket: None,
                 core_vmm_cmdline: None,
+                guest_origin: None,
                 vz_outcome: None,
                 live_vz: None,
                 vsock_socket: Some(vsock),

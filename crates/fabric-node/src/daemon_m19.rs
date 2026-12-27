@@ -3,14 +3,16 @@
 //! - Dynamic headroom-aware default VM right-sizing bounded across eligible failover peers (`M19-2`)
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fabric_schema::cpu_abi::GuestOrigin;
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, PoolExecNodeResult, PoolNodeRefusal};
 #[cfg(unix)]
 use fabric_schema::guest_rpc::{GuestFleetResp, ROOTFS_IMAGE_READ_BYTES};
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::VcpuElasticityMode;
 use fabric_traits::{ExecSpec, FabricError, FabricResult};
 use remexec::peer::RootfsSnapshot;
 #[cfg(unix)]
@@ -18,13 +20,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use remexec::pool::{NO_RESULT, PoolNode};
 
-use crate::daemon::{ExecRunPayload, FabricDaemon, VmCommand};
+use crate::daemon::{DaemonVmInfo, ExecRunPayload, FabricDaemon, VmCommand};
 #[cfg(unix)]
 use crate::daemon::write_framed_bytes;
 use crate::host_scheduler::{demand, larger, whole_vcpus};
 use crate::offload::OffloadSource;
 use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
 use crate::workspace::{LentWorkspace, WorkspaceBundleManifest, owner_store};
+use fabric_vmm::core_vmm::driver::call_worker;
+use fabric_vmm::core_vmm::protocol::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 use fabric_vmm::guest_owner::{GuestOwner, OwnerStore};
 
 /// The epoch of a snapshot, and its disk.
@@ -413,14 +417,13 @@ impl FabricDaemon {
         Ok(sizing)
     }
 
-    /// Resize a running `core.vmm` VM's guest RAM (`virtio-mem`) and online vCPUs (`SetOnlineVcpus`)
-    /// live without rebooting (`M22-3`).
+    /// Resize a running `core.vmm` VM's guest RAM (`virtio-mem`) and the vCPUs that it uses live without rebooting (`M22-3`).
     pub(crate) async fn vm_resize_live(
         &self,
         vm_name: &str,
         target_vcpus: u32,
         target_memory_bytes: u64,
-    ) -> FabricResult<crate::daemon::DaemonVmInfo> {
+    ) -> FabricResult<DaemonVmInfo> {
         let target_vcpus = target_vcpus.max(1);
         let align = crate::sizing::VIRTIO_MEM_ALIGN_BYTES;
         let target_mem = ((target_memory_bytes / align) * align).max(512 * 1024 * 1024);
@@ -454,11 +457,8 @@ impl FabricDaemon {
         vm_name: &str,
         target_vcpus: u32,
         target_mem: u64,
-    ) -> FabricResult<crate::daemon::DaemonVmInfo> {
-        use fabric_vmm::core_vmm::driver::call_worker;
-        use fabric_vmm::core_vmm::protocol::{CoreVmmWorkerReq, CoreVmmWorkerResp};
-
-        let (vid, api_sock, unmodified) = {
+    ) -> FabricResult<DaemonVmInfo> {
+        let (vid, api_sock, unmodified, shares_time) = {
             let guard = self.vms.lock().await;
             let Some(v) = guard
                 .values()
@@ -478,8 +478,13 @@ impl FabricDaemon {
                 v.info.vm_id_hex.clone(),
                 sock.clone(),
                 v.info.unmodified.unwrap_or(false),
+                v.guest_origin.as_ref().is_some_and(|origin| origin.elasticity == VcpuElasticityMode::OriginMaxVcpusCpuset),
             )
         };
+        let vcpus = vcpus_of(&api_sock)?;
+        if target_vcpus > vcpus {
+            return Err(FabricError::InvalidState(format!("vm '{vm_name}' has {vcpus} vCPUs, and is to use {target_vcpus}")));
+        }
 
         match call_worker(
             &api_sock,
@@ -496,33 +501,37 @@ impl FabricDaemon {
             }
         }
 
+        #[cfg(unix)]
         if !unmodified {
-            #[cfg(unix)]
-            {
-                match self
-                    .send_guest_agent_rpc(
-                        &vid,
-                        &GuestAgentReq::SetOnlineVcpus {
-                            count: target_vcpus,
-                        },
-                    )
-                    .await
-                {
-                    Ok(GuestAgentResp::Ack) => {}
-                    Ok(GuestAgentResp::Error { message }) => {
-                        return Err(FabricError::Transport(format!(
-                            "SetOnlineVcpus({target_vcpus}) failed: {message}"
-                        )));
-                    }
-                    Ok(other) => {
-                        return Err(FabricError::Transport(format!(
-                            "unexpected SetOnlineVcpus resp: {other:?}"
-                        )));
-                    }
-                    Err(e) => return Err(e),
+            let count = target_vcpus;
+            let request = if shares_time {
+                GuestAgentReq::SetActiveVcpus { count }
+            } else {
+                GuestAgentReq::SetOnlineVcpus { count }
+            };
+            // The host gives before the guest uses more, and takes only once the guest uses less, so that a vCPU with work never waits for one without.
+            let grows = {
+                let guard = self.vms.lock().await;
+                guard.get(&vid).is_some_and(|v| target_vcpus > v.info.vcpus)
+            };
+            if shares_time && grows {
+                self.core_vmm_driver.set_active_vcpus(&vid, &api_sock, count).await?;
+            }
+            match self.send_guest_agent_rpc(&vid, &request).await? {
+                GuestAgentResp::Ack => {}
+                GuestAgentResp::Error { message } => {
+                    return Err(FabricError::Transport(format!("{request:?} failed: {message}")));
+                }
+                other => {
+                    return Err(FabricError::Transport(format!("unexpected answer to {request:?}: {other:?}")));
                 }
             }
+            if shares_time && !grows {
+                self.core_vmm_driver.set_active_vcpus(&vid, &api_sock, count).await?;
+            }
         }
+        #[cfg(not(unix))]
+        let _ = (unmodified, shares_time);
 
         let updated = {
             let mut guard = self.vms.lock().await;
@@ -559,6 +568,14 @@ pub(crate) fn host_matches_gpu_backend(gpus: &[String], backend: &str) -> bool {
     })
 }
 
+/// How many vCPUs the running VM of this worker has, those that it does not use included.
+fn vcpus_of(api_sock: &Path) -> FabricResult<u32> {
+    FabricDaemon::running_core_vmm_profile(api_sock)?
+        .guest_cpu
+        .map(|guest| guest.vcpus)
+        .ok_or_else(|| FabricError::InvalidState("the worker runs no VM".into()))
+}
+
 impl FabricDaemon {
     /// Evaluate guest PSI / memory pressure for persistent `core.vmm` VMs and live-resize
     /// or auto-migrate to a larger peer after hysteresis + cooldown (`M22-3`).
@@ -568,7 +585,7 @@ impl FabricDaemon {
         {
             return;
         }
-        let targets: Vec<(String, String, u32, u64)> = self
+        let targets: Vec<(DaemonVmInfo, String, PathBuf, Option<GuestOrigin>)> = self
             .vms
             .lock()
             .await
@@ -579,10 +596,7 @@ impl FabricDaemon {
                     && !v.info.unmodified.unwrap_or(false)
             })
             .filter_map(|v| {
-                v.info
-                    .vm_name
-                    .clone()
-                    .map(|n| (v.info.vm_id_hex.clone(), n, v.info.vcpus, v.info.memory_bytes))
+                Some((v.info.clone(), v.info.vm_name.clone()?, v.live_core_vmm_sock.clone()?, v.guest_origin.clone()))
             })
             .collect();
         if targets.is_empty() {
@@ -605,13 +619,21 @@ impl FabricDaemon {
         let peers_snapshot: Vec<crate::daemon::PeerEntry> =
             self.peers.lock().await.values().cloned().collect();
 
-        for (vm_id_hex, vm_name, cur_vcpus, cur_mem) in targets {
+        for (info, vm_name, api_sock, origin) in targets {
+            let DaemonVmInfo { vm_id_hex, vcpus: cur_vcpus, memory_bytes: cur_mem, .. } = info;
             if self.is_vm_migrating(&vm_name) {
                 continue;
             }
             // The microVM may keep what it has, and take what the owner of this host leaves.
             let left = self.local_room();
-            let local_budget_vcpus = local_budget_vcpus.min(cur_vcpus.saturating_add(whole_vcpus(left)));
+            let vcpus = match vcpus_of(&api_sock) {
+                Ok(vcpus) => vcpus,
+                Err(e) => {
+                    eprintln!("fabricd: cannot tell how many vCPUs '{vm_name}' has: {e}");
+                    continue;
+                }
+            };
+            let local_budget_vcpus = local_budget_vcpus.min(cur_vcpus.saturating_add(whole_vcpus(left))).min(vcpus);
             let local_budget_mem = local_budget_mem.min(cur_mem.saturating_add(left.mem_bytes));
             #[cfg(unix)]
             let telem = tokio::time::timeout(
@@ -656,7 +678,7 @@ impl FabricDaemon {
                         is_local: false,
                     };
                     let (bv, bm) = crate::sizing::compute_active_host_budget(&ps, &policy);
-                    self.check_target(&p.meta, cur_vcpus, cur_mem).ok()?;
+                    self.check_running_target(&p.meta, cur_vcpus, cur_mem, origin.as_ref()).ok()?;
                     let room = self.scheduler.room_on(&p.meta).ok()?;
                     let (bv, bm) = (bv.min(whole_vcpus(room)), bm.min(room.mem_bytes));
                     (bv > cur_vcpus || bm > cur_mem).then_some((p.clone(), bv, bm))

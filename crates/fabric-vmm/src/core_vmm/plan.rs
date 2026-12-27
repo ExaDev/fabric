@@ -6,6 +6,7 @@ use fabric_schema::arm64_state::{
     CoreVmmSnapshot, GuestTimerSource, validate_core_vmm_migration_pair,
 };
 use fabric_schema::cpu_abi::{GuestMemoryMap, address_bits, cap_pa_range};
+use fabric_schema::guest_rpc::ACTIVE_VCPUS_FLAG;
 
 use crate::core_vmm::protocol::CoreVmmBootSpec;
 
@@ -75,6 +76,25 @@ pub(crate) fn plan_boot(spec: &CoreVmmBootSpec, host: &CoreVmmHostProfile) -> Re
     })
 }
 
+/// The command line of the kernel of a VM with `vcpus`, of which it uses those that `spec` asks for.
+///
+/// A VM that shares time has all of them online, and tells its agent how many to use. In any other the kernel leaves the rest offline.
+pub(crate) fn boot_cmdline(spec: &CoreVmmBootSpec, vcpus: u32) -> Result<String, String> {
+    let active = spec.vcpus.max(1);
+    let capped = spec.cmdline.split_whitespace().any(|word| word.starts_with("maxcpus=") || word.starts_with("nr_cpus="));
+    let given = if spec.shares_time() {
+        if capped {
+            return Err("the command line keeps vCPUs offline, and this VM needs all of them online".into());
+        }
+        format!("{ACTIVE_VCPUS_FLAG}{active} {}", spec.cmdline)
+    } else if vcpus > active && !capped {
+        format!("maxcpus={active} {}", spec.cmdline)
+    } else {
+        spec.cmdline.clone()
+    };
+    Ok(given.trim().to_owned())
+}
+
 /// Plan the VM of `snapshot` on `host`. It keeps the shape that it has, so this fails on a host that does not have all of it.
 pub(crate) fn plan_restore(snapshot: &CoreVmmSnapshot, host: &CoreVmmHostProfile) -> Result<VmPlan, String> {
     // A snapshot can reach this host by a road on which no daemon checked the pair. No guest reports that its kernel has moved its time off the counter.
@@ -117,6 +137,7 @@ pub(crate) mod tests {
         Arm64CacheGeometry, CORE_VMM_SNAPSHOT_MAGIC, GicV3Snapshot, MotherboardDeviceSnapshot,
     };
     use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, PoolVmLimits, UntrappedFeatures};
+    use fabric_schema::runtime::VcpuElasticityMode;
 
     const GIB: u64 = 1 << 30;
 
@@ -170,6 +191,7 @@ pub(crate) mod tests {
             dax_image_path: None,
             dax_window_max: 0,
             pool_limits: None,
+            elasticity: None,
         }
     }
 
@@ -283,5 +305,20 @@ pub(crate) mod tests {
         let mut memory = good;
         memory.devices.virtio_mem_region_bytes = Some(1 << 41);
         assert!(plan_restore(&memory, &host).unwrap_err().contains("hotplug"));
+    }
+
+    #[test]
+    fn a_vm_that_shares_time_boots_with_all_its_vcpus_online() {
+        let with = |elasticity, cmdline: &str| CoreVmmBootSpec { cmdline: cmdline.into(), elasticity, ..spec() };
+        let shares = Some(VcpuElasticityMode::OriginMaxVcpusCpuset);
+        assert_eq!(boot_cmdline(&with(shares, "quiet"), 8).unwrap(), "fabric.vcpus=2 quiet");
+        for capped in ["quiet maxcpus=2", "nr_cpus=2"] {
+            boot_cmdline(&with(shares, capped), 8).unwrap_err();
+            assert_eq!(boot_cmdline(&with(None, capped), 8).unwrap(), capped);
+        }
+        for mode in [None, Some(VcpuElasticityMode::PsciHotplug)] {
+            assert_eq!(boot_cmdline(&with(mode, "quiet"), 8).unwrap(), "maxcpus=2 quiet");
+            assert_eq!(boot_cmdline(&with(mode, "quiet"), 2).unwrap(), "quiet");
+        }
     }
 }

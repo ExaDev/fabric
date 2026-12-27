@@ -508,6 +508,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/fabric
 RuntimeDirectory=fabric
+Delegate=yes
 
 [Install]
 WantedBy=multi-user.target

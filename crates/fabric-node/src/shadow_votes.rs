@@ -925,6 +925,7 @@ pub(crate) mod tests {
 #[cfg(all(test, unix))]
 mod daemon_tests {
     use fabric_schema::lease::Digest32;
+    use fabric_schema::runtime::VcpuElasticityMode;
     use fabric_traits::{CasLeaseStore, NodeBoundHandler};
 
     use super::tests::{end, promotion, renewal};
@@ -938,7 +939,7 @@ mod daemon_tests {
     use crate::daemon_m21::{
         CoreVmmMigBeginReq, CoreVmmMigCutoverReq, CoreVmmMigRamPagesReq, CoreVmmShadowEpochPushReq,
     };
-    use crate::daemon_m21::tests::host_profile;
+    use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     use crate::daemon_swap::{HandoverExtent, SwapHandoverReq};
     use crate::node_bound::tests::{app, short_dir, staged_app, staged_core_vmm_app};
     use crate::swap_tier::{SWAP_EXTENT_BYTES, swap_device_of_vm};
@@ -1063,6 +1064,7 @@ mod daemon_tests {
             for_shadow: true,
             shadow_peer_node: Some("a".into()),
             source_profile: host_profile("linux", 4096, 25_000_000),
+            origin: Some(origin_on(SILICON, VcpuElasticityMode::Fixed)),
         }
     }
 

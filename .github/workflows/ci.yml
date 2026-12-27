@@ -88,6 +88,13 @@ jobs:
           cargo test --locked -p fabric-node --lib stands_for_a_network_namespace -- --ignored
           cargo test --locked -p fabric-node --lib packet_hold::root_tests -- --ignored
 
+      # systemd gives the control groups below that of a service with `Delegate=yes` to its processes, as it does for fabricd.
+      - name: Test how a microVM is held to its processors in a service of systemd
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo systemd-run --quiet --pipe --wait --collect --same-dir --property=Delegate=yes
+        run: cargo test --locked -p fabric-vmm --lib cpu_cgroup -- --include-ignored
+
   # Compiles and tests what exists only on Linux aarch64, which no other job reaches: the KVM backend of `core.vmm` (`fabric-linux-ffi::kvm_vmm`) and the code of `fabric-vmm` that uses it.
   arm64:
     runs-on: ubuntu-24.04-arm

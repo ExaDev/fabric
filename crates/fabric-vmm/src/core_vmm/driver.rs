@@ -24,6 +24,8 @@ use fabric_traits::{
 };
 use tokio::sync::Mutex;
 
+#[cfg(target_os = "linux")]
+use crate::core_vmm::cpu_cgroup::CpuCgroups;
 use crate::core_vmm::frame_hold::FrameHoldChange;
 use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
 #[cfg(unix)]
@@ -62,6 +64,9 @@ pub fn call_worker(_sock: &Path, _req: &CoreVmmWorkerReq) -> FabricResult<CoreVm
 pub struct CoreVmmDriver {
     worker_bin: PathBuf,
     children: Mutex<BTreeMap<String, (Child, PathBuf)>>,
+    /// Holds the workers to the processors that their VMs may use, once [`Self::prepare_cpu_limits`] has it.
+    #[cfg(target_os = "linux")]
+    cgroups: Option<CpuCgroups>,
 }
 
 impl CoreVmmDriver {
@@ -69,7 +74,58 @@ impl CoreVmmDriver {
         Self {
             worker_bin: worker_bin.into(),
             children: Mutex::new(BTreeMap::new()),
+            #[cfg(target_os = "linux")]
+            cgroups: None,
         }
+    }
+
+    /// Get ready to hold VMs to the time of the processors that they may use. On Linux this process moves to a control group below that of its service, so it is for a daemon to call, at its start.
+    ///
+    /// # Errors
+    ///
+    /// On Linux, when systemd does not leave the control group of the service to this process. VMs run without a limit then, and those that need one do not.
+    pub fn prepare_cpu_limits(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.cgroups = Some(CpuCgroups::adopt()?);
+        }
+        Ok(())
+    }
+
+    /// Whether a VM can have all its vCPUs online and use the time of fewer.
+    pub fn limits_cpu(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.cgroups.is_some();
+        #[cfg(not(target_os = "linux"))]
+        return cfg!(target_os = "macos");
+    }
+
+    /// Hold the worker of `vm_id` before its VM starts, if `spec` says so. On macOS the worker does this itself.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
+    async fn hold_worker(&self, vm_id: &str, spec: &CoreVmmBootSpec) -> FabricResult<()> {
+        if !spec.shares_time() {
+            return Ok(());
+        }
+        if !self.limits_cpu() {
+            return Err(FabricError::Unsupported("this host cannot hold a VM to the time of fewer vCPUs than it has online".into()));
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(cgroups), Some((worker, _))) = (&self.cgroups, self.children.lock().await.get(vm_id)) {
+            cgroups.hold(vm_id, worker.id(), spec.vcpus.max(1)).map_err(FabricError::Transport)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = vm_id;
+        Ok(())
+    }
+
+    /// Let the running VM `vm_id`, which shares time, have that of `active` processors.
+    pub async fn set_active_vcpus(&self, vm_id: &str, api_socket: &Path, active: u32) -> FabricResult<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(cgroups) = &self.cgroups {
+            return cgroups.set_active(vm_id, active).map_err(FabricError::Transport);
+        }
+        let _ = vm_id;
+        Self::tell_worker(api_socket, CoreVmmWorkerReq::SetCpuBudget { active_vcpus: active }).await
     }
 
     /// Locate `fabric-vmm-worker` from env, sibling executable, user bin, or PATH.
@@ -157,6 +213,7 @@ impl CoreVmmDriver {
         if !alive || !api_socket.exists() {
             self.spawn_worker(vm_id, api_socket).await?;
         }
+        self.hold_worker(vm_id, &spec).await?;
         match call_worker(
             api_socket,
             &CoreVmmWorkerReq::Restore {
@@ -215,6 +272,7 @@ impl CoreVmmDriver {
         spec: CoreVmmBootSpec,
     ) -> FabricResult<()> {
         self.spawn_worker(vm_id, api_socket).await?;
+        self.hold_worker(vm_id, &spec).await?;
         match call_worker(api_socket, &CoreVmmWorkerReq::Boot { spec })? {
             CoreVmmWorkerResp::Ack => Ok(()),
             CoreVmmWorkerResp::Error(m) => Err(FabricError::Transport(m)),
@@ -281,6 +339,10 @@ impl CoreVmmDriver {
                 let _ = std::fs::remove_file(&sock);
             })
             .await;
+            #[cfg(target_os = "linux")]
+            if let Some(cgroups) = &self.cgroups {
+                cgroups.remove(vm_id).map_err(FabricError::Transport)?;
+            }
         }
         Ok(())
     }

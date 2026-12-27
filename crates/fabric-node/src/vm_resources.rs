@@ -350,12 +350,13 @@ pub(crate) mod tests {
     use super::*;
 
     use fabric_schema::guest_rpc::{GuestExecId, GuestNeighbour};
+    use fabric_schema::runtime::VcpuElasticityMode;
     use fabric_vmm::core_vmm::requests::{receive_request, write_frame};
     use fabric_vmm::core_vmm::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 
     use crate::daemon::tests::{enrolled_pair, enrolled_pair_on, serve_fake_guest, track_fake_vm};
     use crate::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, RemoteVmRoute};
-    use crate::daemon_m21::tests::host_profile;
+    use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     use crate::workspace::LocalHostCapabilities;
 
     fn token() -> Vec<SecretFile> {
@@ -487,7 +488,12 @@ pub(crate) mod tests {
             }
             _ => CoreVmmWorkerResp::Ack,
         });
-        owner.vms.lock().await.get_mut(&vm_id_hex).unwrap().live_core_vmm_sock = Some(socket);
+        {
+            let mut vms = owner.vms.lock().await;
+            let vm = vms.get_mut(&vm_id_hex).unwrap();
+            vm.live_core_vmm_sock = Some(socket);
+            vm.guest_origin = Some(origin_on(SILICON, VcpuElasticityMode::Fixed));
+        }
         let peer = owner.peer_entries().await.remove(0);
         let refused = owner.vm_migrate_live_core_vmm(&vm_id_hex, &peer).await.unwrap_err();
         assert!(refused.to_string().contains("9 vCPUs"), "{refused}");
