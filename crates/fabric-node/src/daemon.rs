@@ -6823,7 +6823,7 @@ impl FabricDaemon {
             GuestFleetReq::OtlpStream => return self.serve_guest_otlp(vm_id_hex, stream).await,
             GuestFleetReq::EgressStream => return self.serve_guest_egress(vm_id_hex, stream).await,
             GuestFleetReq::FleetSignal { exec_id, signal, all } => {
-                let resp = self.serve_fleet_signal(vm_id_hex, exec_id, signal, all).await;
+                let resp = self.serve_fleet_signal(vm_id_hex, exec_id, 9, all).await;
                 if let Ok(b) = send_resp(resp) {
                     let _ = write_framed_bytes(&mut stream, &b).await;
                 }
