@@ -250,6 +250,8 @@ struct SharedControl {
     /// Holds the vCPUs to the time of those that the VM may use, if it shares time.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     slicer: Option<Slicer>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    sleep: crate::core_vmm::clock::SleepOfHost,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     kvm_pthreads: Mutex<Vec<u64>>,
 }
@@ -851,6 +853,8 @@ impl CoreVmmInstance {
                 hvf_handles: Mutex::new(Vec::new()),
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 slicer: spec.shares_time().then(|| Slicer::new(vcpus_count as usize, spec.vcpus.max(1))),
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                sleep: crate::core_vmm::clock::SleepOfHost::since(fabric_macos_ffi::hvf_vmm::host_asleep()),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 kvm_pthreads: Mutex::new(Vec::new()),
             });
@@ -1026,6 +1030,7 @@ impl CoreVmmInstance {
                             return;
                         }
                     };
+                    let asleep_at_start = ctrl_t.sleep.counted();
                     let handle = vcpu.raw_handle();
                     if let Ok(mut hs) = ctrl_t.hvf_handles.lock() {
                         hs.push(handle);
@@ -1059,6 +1064,7 @@ impl CoreVmmInstance {
                         return;
                     }
                     let mut last_snap = 0u64;
+                    let mut slept = asleep_at_start;
                     while !ctrl_t.stop.load(Ordering::SeqCst) {
                         if ctrl_t.pause.load(Ordering::SeqCst) {
                             leave();
@@ -1096,6 +1102,19 @@ impl CoreVmmInstance {
                                 g = ctrl_t.pause_cv.wait_timeout(g, Duration::from_millis(10)).unwrap().0;
                             }
                             g.parked_vcpus = g.parked_vcpus.saturating_sub(1);
+                            drop(g);
+                            let counted = vcpu.counter_offset().and_then(|offset| match ctrl_t.sleep.offset(offset, slept) {
+                                Some((offset, counted)) => vcpu.set_counter_offset(offset).map(|()| counted),
+                                None => Ok(slept),
+                            });
+                            match counted {
+                                Ok(counted) => slept = counted,
+                                Err(e) => {
+                                    // The vCPUs would no longer read one counter.
+                                    eprintln!("stop the guest: count the sleep of the host for vCPU {i}: {e}");
+                                    ctrl_t.stop.store(true, Ordering::SeqCst);
+                                }
+                            }
                             continue;
                         }
                         if !powered_on {
@@ -1427,6 +1446,8 @@ impl CoreVmmInstance {
     }
 
     pub fn resume(&self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.ctrl.sleep.count(fabric_macos_ffi::hvf_vmm::host_asleep());
         self.ctrl.pause.store(false, Ordering::SeqCst);
         self.ctrl.wake_all();
     }

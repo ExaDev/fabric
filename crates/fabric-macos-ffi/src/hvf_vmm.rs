@@ -313,12 +313,21 @@ mod darwin {
 
     unsafe extern "C" {
         fn mach_absolute_time() -> u64;
+        fn mach_continuous_time() -> u64;
     }
 
     /// The time of the host that [`HvfArm64Vcpu::set_counter_offset`] is subtracted from. It stands still while the host sleeps.
     pub fn host_counter() -> u64 {
         // SAFETY: Reads a clock and has no preconditions.
         unsafe { mach_absolute_time() }
+    }
+
+    /// For how much of the time since its boot the host slept, in ticks of [`host_counter`].
+    pub fn host_asleep() -> u64 {
+        // SAFETY: Reads two clocks and has no preconditions.
+        let (with_sleep, without) = unsafe { (mach_continuous_time(), mach_absolute_time()) };
+        // Nothing but sleep sets the clocks apart, and the second is read later.
+        with_sleep.saturating_sub(without)
     }
 
     fn check_hv(op: &str, rc: i32) -> Result<(), String> {
@@ -1796,7 +1805,7 @@ mod darwin {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use darwin::{HvfArm64Vcpu, HvfArm64Vm, host_counter};
+pub use darwin::{HvfArm64Vcpu, HvfArm64Vm, host_asleep, host_counter};
 
 #[cfg(test)]
 mod tests {
