@@ -201,6 +201,15 @@ impl Host {
         assert!(matches!(answer, DaemonControlResp::Ack), "{answer:?}");
     }
 
+    async fn unbind(&self, vm: &str, target: &str, root: Option<&str>) -> DaemonControlResp {
+        self.ask(DaemonControlReq::VmDetachBind {
+            vm_id_hex: vm.into(),
+            target: target.into(),
+            root: root.map(Into::into),
+        })
+        .await
+    }
+
     async fn publish(&self, vm: &str, guest_port: u16, scope: LoopbackScope) -> u16 {
         let request = DaemonControlReq::VmPublishPort { vm_id_hex: vm.into(), host_port: 0, guest_port, scope };
         match self.ask(request).await {
@@ -286,6 +295,44 @@ async fn files_and_directories_of_the_host_are_bound_to_a_running_guest() {
 
     let others = host.sh(&vm, "find / -xdev -name not-bound; find /run/fabric/binds -name not-bound").await;
     assert_eq!(others, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_bind_is_taken_away_from_a_running_guest() {
+    const LEFT: &str = "find /run/fabric/binds /container/dev -name shared";
+    let host = Host::start(None).await;
+    let vm = host.boot("returner").await;
+    let directory = tempfile::tempdir().unwrap();
+    let shared = directory.path().join("shared");
+    fs::write(&shared, "from the host").unwrap();
+    host.sh(&vm, "mkdir -p /container/bin; cp /bin/busybox /container/bin").await;
+    let in_container = async |argv: &[&str]| host.run(&vm, Some("/container"), argv).await;
+
+    // Every command in a container has the devices of the guest, and what is bound among them.
+    host.bind(&vm, &shared, "/dev/shared", false, Some("/container")).await;
+    host.bind(&vm, &shared, "/srv/shared", true, None).await;
+    let seen = in_container(&["/bin/busybox", "cat", "/dev/null", "/dev/shared"]).await;
+    assert_eq!((seen.exit_code, seen.stdout.as_str()), (0, "from the host"), "{seen:?}");
+
+    let answer = host.unbind(&vm, "/dev/shared", Some("/container")).await;
+    assert!(matches!(answer, DaemonControlResp::Ack), "{answer:?}");
+    // What it was mounted on is left, which is an empty file.
+    let gone = in_container(&["/bin/busybox", "cat", "/dev/null", "/dev/shared"]).await;
+    assert_eq!((gone.exit_code, gone.stdout.as_str()), (0, ""), "{gone:?}");
+    // The other one stays, until it is taken away as well.
+    assert_eq!(host.sh(&vm, "cat /srv/shared").await, "from the host");
+    let answer = host.unbind(&vm, "/srv/shared", None).await;
+    assert!(matches!(answer, DaemonControlResp::Ack), "{answer:?}");
+    assert_eq!(host.sh(&vm, "cat /srv/shared").await, "");
+    let left = host.run(&vm, None, &["/bin/sh", "-c", LEFT]).await;
+    assert_eq!(left.stdout, "", "{left:?}");
+    let answer = host.unbind(&vm, "/srv/shared", None).await;
+    assert!(matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
+
+    host.bind(&vm, &shared, "/srv/shared", false, None).await;
+    assert_eq!(host.sh(&vm, "cat /srv/shared").await, "from the host");
+    assert_eq!(fs::read_to_string(&shared).unwrap(), "from the host");
 }
 
 /// A TLS server on the loopback of this host that answers every request with `answer`, and the heads of the requests it got.
