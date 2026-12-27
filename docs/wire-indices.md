@@ -286,7 +286,7 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 22 | `RotateIdentity` | used |
 | 23 | `DetachBind` | used |
 | 24 | `ConfigureNetwork` | used |
-| 25 | `JoinFabric` | reserved for ExaDev/fabric#271 |
+| 25 | `JoinFabric` | used |
 
 ## `GuestAgentResp`
 

@@ -100,6 +100,8 @@ fn load_or_create_key(state_dir: &Path) -> FabricResult<Zeroizing<[u8; 32]>> {
 pub(crate) struct Tunnel {
     stop: oneshot::Sender<()>,
     thread: JoinHandle<()>,
+    /// Brings the microVMs of this host into the tunnel.
+    adopter: tokio::task::JoinHandle<()>,
     /// The thread that keeps the tunnel, which alone is in its network namespace.
     pub(crate) thread_id: i32,
 }
@@ -127,6 +129,7 @@ impl Tunnel {
 
     /// Takes the tunnel down.
     pub(crate) async fn close(self) {
+        self.adopter.abort();
         // The thread ends by itself only after an error that it reported, and then nobody listens.
         let _ = self.stop.send(());
         let thread = self.thread;

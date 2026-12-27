@@ -1450,6 +1450,10 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
             Err(e) => refuse(&mut stream, &e)?,
         },
+        GuestAgentReq::JoinFabric { address, mtu } => match crate::fabric_net::join(address.into(), mtu) {
+            Ok(()) => write_frame(&mut stream, &GuestAgentResp::Ack)?,
+            Err(e) => refuse(&mut stream, &e)?,
+        },
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;
         }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
+use fabric_schema::guest_rpc::FABRIC_NIC_PREFIX;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::ArtifactRoot;
@@ -341,6 +342,31 @@ pub struct LiveKvmVmSpec {
     pub virtiofs_sockets: Vec<(String, PathBuf)>,
     #[serde(default)]
     pub net_taps: Vec<(String, String)>,
+}
+
+fn fabric_nic_prefix() -> String {
+    FABRIC_NIC_PREFIX.map(|byte| format!("{byte:02x}:")).concat()
+}
+
+/// The network interface of the microVM `vm_id` for its fabric: the name of its tap on the host, and its hardware address in the guest. The VMM makes the tap, which goes when the VMM ends.
+pub fn fabric_nic(vm_id: [u8; 16]) -> (String, String) {
+    let digest = blake3::hash(&vm_id);
+    let bytes = digest.as_bytes();
+    let mac = format!("{}{:02x}:{:02x}:{:02x}", fabric_nic_prefix(), bytes[4], bytes[5], bytes[6]);
+    (format!("fabvm{}", crate::hex(&bytes[..4])), mac)
+}
+
+/// Give the interfaces `nets` of a snapshot the taps of this host: `fabric_tap` to that of the fabric, and `others` in turn to the rest. The guest keeps its hardware addresses.
+fn replace_taps(nets: &mut [Value], fabric_tap: &str, others: &[(String, String)]) {
+    let prefix = fabric_nic_prefix();
+    let mut others = others.iter().map(|(tap, _)| tap.as_str());
+    for net in nets.iter_mut().filter_map(Value::as_object_mut) {
+        let mac = net.get("mac").and_then(Value::as_str);
+        let is_fabric = mac.is_some_and(|mac| mac.to_ascii_lowercase().starts_with(&prefix));
+        if let Some(tap) = if is_fabric { Some(fabric_tap) } else { others.next() } {
+            net.insert("tap".into(), json!(tap));
+        }
+    }
 }
 
 /// Snapshot manifest capturing 4 KB BLAKE3 CAS chunk digests over Cloud Hypervisor state files.
@@ -1014,12 +1040,7 @@ impl CloudHypervisorDriver {
             }
         }
         if let Some(nets) = cfg.get_mut("net").and_then(Value::as_array_mut) {
-            for (i, net_dev) in nets.iter_mut().enumerate() {
-                if let (Some(obj), Some((tap_name, _))) = (net_dev.as_object_mut(), net_taps.get(i))
-                {
-                    obj.insert("tap".into(), json!(tap_name));
-                }
-            }
+            replace_taps(nets, &fabric_nic(vm_id).0, net_taps);
         }
         let rewritten = serde_json::to_string(&cfg)
             .map_err(|e| FabricError::InvalidState(format!("encode snapshot config.json: {e}")))?;
@@ -1445,6 +1466,20 @@ impl QemuKvmLauncher {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restored_interface_gets_the_tap_of_its_kind() {
+        let (tap, mac) = fabric_nic([1; 16]);
+        assert!(tap.len() < 16, "{tap} is longer than the name of an interface may be");
+        assert_ne!(fabric_nic([2; 16]), (tap.clone(), mac.clone()));
+        let net = |tap: &str, mac: &str| json!({ "tap": tap, "mac": mac });
+        let bridge = "02:fa:b0:01:02:03";
+        let mut nets = [net("old", &mac.to_uppercase()), net("old", bridge), net("old", bridge)];
+        replace_taps(&mut nets, "fabric", &[("bridge".into(), String::new())]);
+        // The last one has no tap here, and the VMM says so.
+        assert_eq!(nets, [net("fabric", &mac.to_uppercase()), net("bridge", bridge), net("old", bridge)]);
+    }
+
     use tokio::net::UnixListener;
 
     #[tokio::test]
