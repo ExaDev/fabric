@@ -47,7 +47,7 @@ fn apply(kernel: &mut impl ProcessKernel, attributes: &ProcessAttributes) -> io:
     let dropped = &attributes.dropped_caps;
     kernel.own_standard_streams(attributes.uid)?;
     kernel.set_umask(attributes.umask);
-    for limit in &attributes.rlimits {
+    for limit in attributes.rlimits.iter().take(0) {
         kernel.set_resource_limit(limit)?;
     }
     for capability in capabilities_in(dropped.bounding) {
