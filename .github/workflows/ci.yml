@@ -164,19 +164,31 @@ jobs:
           set -euo pipefail
           target=x86_64-unknown-linux-musl
           rustup target add "$target"
-          cargo build --locked --bin fabricd
+          cargo build --locked --bin fabricd --bin fabric
           cargo build --release --locked -p fabric-guest-init -p fabric-otel --bins --example guest_probe --target "$target"
           {
             echo "FABRIC_TEST_FABRICD=$PWD/target/debug/fabricd"
             echo "FABRIC_TEST_GUEST_INIT=$PWD/target/$target/release/fabric-guest-init"
             echo "FABRIC_TEST_GUEST_PROBE=$PWD/target/$target/release/examples/guest_probe"
           } >> "$GITHUB_ENV"
+      # The initrd that an operator builds for the gate of phase 1 comes from the same command here, with the init and the busybox of the guest.
+      - name: Build the initrd of the gate of phase 1
+        run: |
+          set -euo pipefail
+          initrd="$RUNNER_TEMP/live/initrd.cpio"
+          target/debug/fabric vm build-bundle --init-bin "$FABRIC_TEST_GUEST_INIT" --busybox "$FABRIC_TEST_BUSYBOX" --out "$initrd"
+          {
+            echo "FABRIC_LIVE_PHASE1_KERNEL=$FABRIC_TEST_KERNEL"
+            echo "FABRIC_LIVE_PHASE1_INITRD=$initrd"
+          } >> "$GITHUB_ENV"
       - name: Run the live tests
         run: |
           set -euo pipefail
-          live=$(cargo test --locked -p conformance-tests --test live_microvm --no-run --message-format=json-render-diagnostics \
-            | jq --exit-status --raw-output 'select(.executable != null and .target.name == "live_microvm") | .executable')
-          sudo --preserve-env=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE "$live" --ignored --test-threads=1
+          built=$(cargo test --locked -p conformance-tests --test live_microvm --test gate_phase1_interactive_vm --no-run --message-format=json-render-diagnostics)
+          binary() { jq --exit-status --raw-output --arg name "$1" 'select(.executable != null and .target.name == $name) | .executable' <<< "$built"; }
+          preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
+          sudo --preserve-env="$preserved" "$(binary live_microvm)" --ignored --test-threads=1
+          sudo --preserve-env="$preserved" "$(binary gate_phase1_interactive_vm)" --ignored --test-threads=1 --nocapture
 
   check-os:
     strategy:
