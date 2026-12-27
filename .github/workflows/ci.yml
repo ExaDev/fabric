@@ -86,6 +86,30 @@ jobs:
           cargo test --locked -p fabric-node --lib workspace_that_a_peer_sent -- --ignored
           cargo test --locked -p fabric-node --lib stands_for_a_network_namespace -- --ignored
 
+  # Compiles and tests what exists only on Linux aarch64, which no other job reaches: the KVM backend of `core.vmm` (`fabric-linux-ffi::kvm_vmm`) and the code of `fabric-vmm` that uses it.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust components
+        run: rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The tests that use KVM or a page size other than the one of the runner are written to say what they need, and this shows what the runner gives them.
+      - name: Show what the runner offers
+        run: |
+          set -u
+          echo "machine: $(uname -m), page size: $(getconf PAGESIZE)"
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          cat /sys/kernel/mm/transparent_hugepage/enabled || true
+          cat /proc/sys/vm/unprivileged_userfaultfd || true
+      - run: cargo clippy --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm --all-targets -- -D warnings
+      - name: Let the tests use the process sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo test --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm
+
   # Builds the filter of the tunnel as overwire's own CI does.
   filter:
     runs-on: ubuntu-latest
