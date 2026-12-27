@@ -132,7 +132,7 @@ fn gate_m21_level0_paging_guards_and_fdt_virtio_invariants() {
 fn gate_m21_zero_cutover_default_runtime_and_nat_isolation() {
     use fabric_node::daemon::FabricDaemon;
     use fabric_vmm::core_vmm::net_nat::{
-        CoreVmmNatGateway, NET_GUEST_IP, NET_GW_IP, NET_GW_MAC,
+        CoreVmmNatGateway, NET_GUEST_IP, NET_GW_IP, NET_GW_MAC, host_nameservers,
     };
     use std::collections::VecDeque;
 
@@ -183,7 +183,7 @@ fn gate_m21_zero_cutover_default_runtime_and_nat_isolation() {
     );
 
     // Built-in NAT gateway leaves inbound/gateway TCP (guest -> 10.200.0.1) untouched for Level 0 SSH bridging.
-    let mut gw = CoreVmmNatGateway::new();
+    let mut gw = CoreVmmNatGateway::new(host_nameservers);
     let mut rx = VecDeque::new();
     let mut gw_tcp = build_eth_ipv4_tcp(22, 41234, 10, 0, 0x02, 65535, &[]);
     // Swap IPv4 src/dst so the frame is guest (10.200.0.42) -> gateway (10.200.0.1).

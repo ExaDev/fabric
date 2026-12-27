@@ -8,6 +8,10 @@ pub mod driver;
 pub mod fdt;
 pub mod host_tree;
 pub mod memory;
+#[cfg(unix)]
+pub mod nameservers;
+#[cfg(unix)]
+pub mod jail;
 pub mod net_nat;
 pub mod protocol;
 #[cfg(unix)]

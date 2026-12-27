@@ -67,6 +67,9 @@ mod unix {
     pub struct HostTree {
         root: File,
         kind: FileType,
+        /// What lets a process in a sandbox reach the files, for as long as the tree is there.
+        #[cfg(target_os = "macos")]
+        _access: Option<fabric_macos_ffi::vmm_sandbox::FileAccess>,
     }
 
     impl HostTree {
@@ -111,7 +114,19 @@ mod unix {
         /// The tree whose root `root` is, as [`HostTree::open`] opened it in this process or in another.
         pub fn from_fd(root: OwnedFd) -> io::Result<Self> {
             let kind = FileType::from_raw_mode(rustix::fs::fstat(&root)?.st_mode);
-            Ok(Self { root: root.into(), kind })
+            Ok(Self {
+                root: root.into(),
+                kind,
+                #[cfg(target_os = "macos")]
+                _access: None,
+            })
+        }
+
+        /// [`HostTree::from_fd`] for a process in a sandbox, to which `token` gives access to the files below `root`.
+        #[cfg(target_os = "macos")]
+        pub(in crate::core_vmm) fn from_fd_with_access(root: OwnedFd, token: &str) -> io::Result<Self> {
+            let access = fabric_macos_ffi::vmm_sandbox::FileAccess::take(token)?;
+            Ok(Self { _access: Some(access), ..Self::from_fd(root)? })
         }
 
         pub fn as_fd(&self) -> BorrowedFd<'_> {
