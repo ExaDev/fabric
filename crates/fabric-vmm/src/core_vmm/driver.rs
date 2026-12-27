@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use fabric_schema::arm64_state::CoreVmmHostProfile;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{FabricId, HostId, derive_wg_vip};
 use fabric_schema::lease::Digest32;
@@ -104,6 +105,30 @@ impl CoreVmmDriver {
             return sys_bin;
         }
         PathBuf::from("fabric-vmm-worker")
+    }
+
+    /// The `core.vmm` profile of this host, which the worker reads (`fabric-vmm-worker --host-profile`).
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::Unsupported`] when the worker cannot read the profile, which is the case on a host without `core.vmm`; [`FabricError::InvalidState`] when what it wrote does not decode.
+    pub fn host_profile(&self) -> FabricResult<CoreVmmHostProfile> {
+        let out = Command::new(&self.worker_bin)
+            .arg("--host-profile")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| {
+                FabricError::Unsupported(format!("run {} --host-profile: {e}", self.worker_bin.display()))
+            })?;
+        if !out.status.success() {
+            return Err(FabricError::Unsupported(format!(
+                "{} --host-profile: {}",
+                self.worker_bin.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        minicbor::decode(&out.stdout)
+            .map_err(|e| FabricError::InvalidState(format!("decode host profile: {e}")))
     }
 
     pub fn is_available(&self) -> bool {

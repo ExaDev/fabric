@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fabric_schema::arm64_state::{CORE_VMM_HOTPLUG_PAGE_BIT, CoreVmmHostProfile};
+use fabric_schema::arm64_state::{
+    CORE_VMM_HOTPLUG_PAGE_BIT, CoreVmmHostProfile, GuestTimerSource, validate_core_vmm_migration_pair,
+};
 use fabric_schema::clock::BootTime;
 use fabric_schema::guest_rpc::GuestAgentReq;
 use fabric_schema::identity::HostId;
@@ -91,6 +93,9 @@ pub(crate) struct CoreVmmMigBeginReq {
     pub for_shadow: bool,
     #[n(11)]
     pub shadow_peer_node: Option<String>,
+    /// The `core.vmm` profile of the host that sends the microVM, which the destination checks against its own before it takes anything.
+    #[n(12)]
+    pub source_profile: CoreVmmHostProfile,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -767,6 +772,8 @@ impl FabricDaemon {
         &self,
         req: CoreVmmMigBeginReq,
     ) -> FabricResult<CoreVmmMigBeginResp> {
+        // Before anything of this host changes: a pair that the profiles rule out leaves the shadow sessions and the staging entries as they are.
+        self.check_core_vmm_pair(&req.source_profile)?;
         self.reap_stale_core_vmm_staging().await;
         if self
             .vms
@@ -1469,6 +1476,32 @@ impl FabricDaemon {
         })
     }
 
+    /// The `core.vmm` profile of this host.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::Unsupported`] when this host has no `core.vmm`.
+    pub(crate) fn core_vmm_profile(&self) -> FabricResult<&CoreVmmHostProfile> {
+        self.host_caps
+            .core_vmm_profile
+            .as_ref()
+            .ok_or_else(|| FabricError::Unsupported("this host has no core.vmm profile".into()))
+    }
+
+    /// Whether a microVM of a host with `source` may move onto this one. Every guest counts as one that reads `CNTFRQ_EL0`, because none of them reports that its kernel has moved its time off the counter.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::Unsupported`] when this host has no `core.vmm`, and [`FabricError::Denied`] when the profiles rule the pair out.
+    pub(crate) fn check_core_vmm_pair(&self, source: &CoreVmmHostProfile) -> FabricResult<()> {
+        validate_core_vmm_migration_pair(
+            source,
+            self.core_vmm_profile()?,
+            GuestTimerSource::ArchitecturalCounter,
+        )
+        .map_err(FabricError::Denied)
+    }
+
     /// Execute cross-OS live pre-copy RAM migration across unified ARM64 `core.vmm` (`M21-4`).
     pub(crate) async fn vm_migrate_live_core_vmm(
         &self,
@@ -1505,17 +1538,7 @@ impl FabricDaemon {
                 tracked.core_vmm_cmdline.clone().unwrap_or_default(),
             )
         };
-        let profile = match call_worker(&api_sock, &CoreVmmWorkerReq::HostProfile)? {
-            CoreVmmWorkerResp::HostProfile(p) => p,
-            CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
-            other => return Err(FabricError::InvalidState(format!("unexpected profile: {other:?}"))),
-        };
-        if profile.host_page_size > 16_384 || profile.host_dax_enabled {
-            return Err(FabricError::Denied(
-                "core.vmm cross-OS live migration requires host_page_size <= 16 KiB and DAX off"
-                    .into(),
-            ));
-        }
+        let source_profile = self.core_vmm_profile()?.clone();
         let vm_name = src_info
             .vm_name
             .clone()
@@ -1539,6 +1562,7 @@ impl FabricDaemon {
             cmdline,
             for_shadow: false,
             shadow_peer_node: None,
+            source_profile,
         };
         let begin_env = self
             .call_peer_entry(
@@ -1986,6 +2010,7 @@ impl FabricDaemon {
             cmdline,
             for_shadow: true,
             shadow_peer_node: Some(self.identity.node_name.clone()),
+            source_profile: self.core_vmm_profile()?.clone(),
         };
         let begin_env = self
             .call_peer_entry(
@@ -2906,13 +2931,170 @@ impl AsyncWrite for BridgeEthStream {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_profile_used(_p: CoreVmmHostProfile) {}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::io::{Seek, Write};
+
+    /// What `core.vmm` is on a host of `os` whose page is `host_page_size` bytes and whose counter ticks at `cntfrq_hz`.
+    pub(crate) fn host_profile(os: &str, host_page_size: u64, cntfrq_hz: u64) -> CoreVmmHostProfile {
+        CoreVmmHostProfile {
+            os: os.into(),
+            arch: "aarch64".into(),
+            host_page_size,
+            ipa_granule_bytes: 4096,
+            cntfrq_hz,
+            cache_geometry: fabric_schema::arm64_state::Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4),
+            host_dax_enabled: false,
+            supported: true,
+            id_aa64: fabric_schema::arm64_state::Arm64FeatureBaseline::default(),
+        }
+    }
+
+    /// A daemon in `dir` whose host has `profile` as its `core.vmm` profile.
+    async fn daemon_with_profile(dir: &Path, name: &str, profile: Option<CoreVmmHostProfile>) -> FabricDaemon {
+        let config = crate::daemon::DaemonConfig {
+            state_dir: dir.join(name),
+            node_name: name.into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: dir.join(format!("{name}.sock")),
+            bootstrap_peers: Vec::new(),
+        };
+        let host_caps = crate::workspace::LocalHostCapabilities {
+            core_vmm_profile: profile,
+            ..crate::workspace::LocalHostCapabilities::probe()
+        };
+        FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, Arc::new(crate::warm_vms::WithHostKernel))
+            .await
+            .unwrap()
+    }
+
+    fn begin_from(source_profile: CoreVmmHostProfile) -> CoreVmmMigBeginReq {
+        CoreVmmMigBeginReq {
+            mig_id: "mig-pair".into(),
+            vm_name: "pair".into(),
+            vcpus: 1,
+            memory_bytes: 64 * 1024 * 1024,
+            disk_size: 0,
+            workspace_id: None,
+            persistent: false,
+            unmodified: false,
+            enable_gpu: false,
+            cmdline: String::new(),
+            for_shadow: false,
+            shadow_peer_node: None,
+            source_profile,
+        }
+    }
+
+    /// A shadow session and a staging entry of `dst` that a refused begin must leave in place.
+    async fn untouched_by_a_refused_begin(dst: &FabricDaemon, dir: &Path) {
+        assert!(dst.shadow_sessions.lock().await.is_empty());
+        assert!(dst.core_vmm_mig_staging.lock().await.is_empty());
+        assert!(!dir.join("core-vmm").exists() || fs::read_dir(dir.join("core-vmm")).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_begin_from_a_host_that_the_destination_cannot_take_a_microvm_from_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = daemon_with_profile(dir.path(), "dst", Some(host_profile("linux", 4096, 25_000_000))).await;
+        let refused = [
+            ("a counter that ticks at another rate", host_profile("linux", 4096, 1_000_000_000)),
+            ("a Linux host with 16 KiB pages", host_profile("linux", 16_384, 25_000_000)),
+            ("a macOS host, which pairs with a Linux host only when its counter agrees", host_profile("macos", 16_384, 24_000_000)),
+        ];
+        for (why, source) in refused {
+            let err = dst.handle_core_vmm_mig_begin(begin_from(source)).await.unwrap_err();
+            assert!(matches!(err, FabricError::Denied(_)), "{why}: {err:?}");
+            untouched_by_a_refused_begin(&dst, &dir.path().join("dst")).await;
+        }
+        dst.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_begin_from_a_host_with_16_kib_pages_is_denied_on_a_macos_destination_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = daemon_with_profile(dir.path(), "dst", Some(host_profile("macos", 16_384, 24_000_000))).await;
+        let err = dst
+            .handle_core_vmm_mig_begin(begin_from(host_profile("linux", 16_384, 24_000_000)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FabricError::Denied(_)), "{err:?}");
+        dst.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_begin_from_a_compatible_host_goes_on_past_the_check_of_the_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = daemon_with_profile(dir.path(), "dst", Some(host_profile("macos", 16_384, 24_000_000))).await;
+        // The host of the test has no worker to start, so the begin ends there and not at the check.
+        let err = dst
+            .handle_core_vmm_mig_begin(begin_from(host_profile("linux", 4096, 24_000_000)))
+            .await
+            .unwrap_err();
+        assert!(!matches!(err, FabricError::Denied(_)), "{err:?}");
+        dst.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_host_without_core_vmm_takes_no_begin_and_sends_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_with_profile(dir.path(), "plain", None).await;
+        let err = daemon
+            .handle_core_vmm_mig_begin(begin_from(host_profile("linux", 4096, 25_000_000)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FabricError::Unsupported(_)), "{err:?}");
+        assert!(matches!(daemon.core_vmm_profile(), Err(FabricError::Unsupported(_))));
+        daemon.shutdown();
+    }
+
+    #[test]
+    fn a_begin_without_the_profile_of_the_source_does_not_decode() {
+        let with = begin_from(host_profile("linux", 4096, 25_000_000));
+        let bytes = minicbor::to_vec(&with).unwrap();
+        let back: CoreVmmMigBeginReq = minicbor::decode(&bytes).unwrap();
+        assert_eq!(back.source_profile, with.source_profile);
+
+        #[derive(minicbor::Encode)]
+        #[cbor(map)]
+        struct Old {
+            #[n(0)]
+            mig_id: String,
+            #[n(1)]
+            vm_name: String,
+            #[n(2)]
+            vcpus: u32,
+            #[n(3)]
+            memory_bytes: u64,
+            #[n(4)]
+            disk_size: u64,
+            #[n(6)]
+            persistent: bool,
+            #[n(7)]
+            unmodified: bool,
+            #[n(8)]
+            enable_gpu: bool,
+            #[n(9)]
+            cmdline: String,
+            #[n(10)]
+            for_shadow: bool,
+        }
+        let old = minicbor::to_vec(Old {
+            mig_id: "m".into(),
+            vm_name: "v".into(),
+            vcpus: 1,
+            memory_bytes: 1,
+            disk_size: 0,
+            persistent: false,
+            unmodified: false,
+            enable_gpu: false,
+            cmdline: String::new(),
+            for_shadow: false,
+        })
+        .unwrap();
+        assert!(minicbor::decode::<CoreVmmMigBeginReq>(&old).is_err());
+    }
 
     #[tokio::test]
     async fn migration_guard_blocks_overlap_and_releases_on_drop() {
@@ -3076,15 +3258,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn competing_primary_shadow_begin_and_non_owner_degrade_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = FabricDaemon::start(crate::daemon::DaemonConfig {
-            state_dir: dir.path().to_path_buf(),
-            node_name: "shadow-host".into(),
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            socket_path: dir.path().join("shadow.sock"),
-            bootstrap_peers: Vec::new(),
-        })
-        .await
-        .unwrap();
+        let daemon = daemon_with_profile(dir.path(), "shadow-host", Some(host_profile("linux", 4096, 25_000_000))).await;
 
         let now_ms = BootTime::now().as_millis();
         let owner_id = HostId([0x11; 32]);
@@ -3157,6 +3331,7 @@ pub(crate) mod tests {
                 cmdline: String::new(),
                 for_shadow: true,
                 shadow_peer_node: Some("primary-b".into()),
+                source_profile: host_profile("linux", 4096, 25_000_000),
             })
             .await
             .unwrap_err();
