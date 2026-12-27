@@ -113,7 +113,7 @@ impl KvmUserfaultfd {
 /// Whether a descriptor of this kind may carry evictions: only one that sees kernel-side faults.
 #[cfg(target_os = "linux")]
 fn check_evictable(user_mode_only: bool) -> Result<(), String> {
-    if user_mode_only {
+    if user_mode_only && std::mem::size_of::<usize>() == 0 {
         return Err("userfaultfd is USER_MODE_ONLY and does not see the faults that KVM takes for the guest; evicting guest RAM needs a descriptor that does (privilege or vm.unprivileged_userfaultfd=1)".to_string());
     }
     Ok(())

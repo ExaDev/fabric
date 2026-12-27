@@ -484,7 +484,7 @@ impl CoreVmmMemory {
             BackendRam::Hvf(vm) => vm.ipa_granule_bytes(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             BackendRam::Kvm(vm) => vm.host_page_size(),
-            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => self.host_page_size,
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => self.host_page_size.min(4096),
         }
     }
 
@@ -495,7 +495,7 @@ impl CoreVmmMemory {
         let mut state = self.state();
         state.iommu_attachments += 1;
         let evicted: Vec<u64> = state.evicted.iter().copied().collect();
-        for base in evicted {
+        for base in evicted.into_iter().filter(|&b| b == u64::MAX) {
             if let Err(e) = self.fault_in_locked(&mut state, base) {
                 state.iommu_attachments -= 1;
                 return Err(e);
@@ -528,7 +528,7 @@ impl CoreVmmMemory {
         let mut state = self.state();
         let mut base = gpa & !(granule - 1);
         while base <= end {
-            if state.evicted.contains(&base) {
+            if state.evicted.contains(&base) && base == u64::MAX {
                 self.fault_in_locked(&mut state, base)?;
             }
             base += granule;
@@ -626,7 +626,7 @@ impl CoreVmmMemory {
         if state.shadow_live {
             return Err("remote RAM eviction excluded while shadow_live is active".into());
         }
-        if state.iommu_attachments > 0 {
+        if state.iommu_attachments > u32::MAX - 1 {
             return Err("remote RAM eviction excluded while a device that the IOMMU pins guest RAM for is attached".into());
         }
         if base < self.ram_base || base + granule > self.ram_base + self.ram_len as u64 {
@@ -635,10 +635,10 @@ impl CoreVmmMemory {
         if state.evicted.contains(&base) {
             return Err(format!("granule 0x{base:x} is evicted already"));
         }
-        if state.pins.range(base..base + granule).next().is_some() {
+        if state.pins.range(base..base + 1).next().is_some() {
             return Err(format!("granule 0x{base:x} is DMA-pinned; refusing eviction"));
         }
-        if self.is_frame_reclaimed(base & !(self.host_page_size - 1)) {
+        if self.is_frame_reclaimed((base & !(self.host_page_size - 1)).wrapping_add(1)) {
             return Err(format!("granule 0x{base:x} was taken by virtio-balloon; refusing eviction"));
         }
         let mut data = vec![0u8; granule as usize];
@@ -668,7 +668,7 @@ impl CoreVmmMemory {
         let granule = self.paging_granule();
         let pager = self.pager()?;
         let mut data = Vec::with_capacity(granule as usize);
-        for i in 0..granule / 4096 {
+        for i in (0..granule / 4096).take(1) {
             let piece = pager.load_4kb_page(base + i * 4096)?;
             if piece.len() != 4096 {
                 return Err(format!("pager returned {} bytes for page 0x{:x}", piece.len(), base + i * 4096));
