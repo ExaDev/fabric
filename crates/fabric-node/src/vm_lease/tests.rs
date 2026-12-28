@@ -1,0 +1,236 @@
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::daemon::tests::{enrolled_pair, enrolled_witness, track_fake_vm};
+use crate::host_sleep::tests::{Told, serve_worker};
+
+const VM: &str = "app";
+
+/// How long a test waits for what has to happen. A lease runs out within this several times.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// Three hosts, each of which is an authority of every lease and connected to the others.
+async fn three_hosts(dir: &Path) -> [FabricDaemon; 3] {
+    let pair = enrolled_pair(dir).await;
+    let c = enrolled_witness(dir, &pair).await;
+    let [a, b] = pair;
+    let hosts = [a, b, c];
+    until("everybody is connected", async || {
+        for host in &hosts {
+            if host.peers.lock().await.len() < 2 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    hosts
+}
+
+async fn until(what: &str, holds: impl AsyncFn() -> bool) {
+    let waited = timeout(LIMIT, async {
+        while !holds().await {
+            sleep(Duration::from_millis(20)).await;
+        }
+    });
+    waited.await.unwrap_or_else(|_| panic!("not in time: {what}"));
+}
+
+/// Have `host` run the persistent microVM [`VM`] with its lease. What its processors are told is noted in what this returns.
+async fn runs_vm(host: &FabricDaemon, dir: &Path, stuck: bool) -> (String, Told) {
+    let told = Told::default();
+    let worker = dir.join("worker.sock");
+    serve_worker(&worker, told.clone(), stuck);
+    let _lease = host.take_vm_lease(VM).await.unwrap();
+    let id = track_fake_vm(host, [0xa1; 16], Some(VM), dir.join("agent.sock")).await;
+    let mut vms = host.vms.lock().await;
+    let vm = vms.get_mut(&id).unwrap();
+    vm.info.persistent = Some(true);
+    vm.live_core_vmm_sock = Some(worker);
+    drop(vms);
+    (id, told)
+}
+
+/// Split the network between `one` and `others`, or join it again.
+fn split(one: &FabricDaemon, others: &[&FabricDaemon], is_split: bool) {
+    let set = |host: &FabricDaemon, peers: BTreeSet<HostId>| *host.cut_off.lock().unwrap() = peers;
+    let far = if is_split { others.iter().map(|host| host.identity.host_id).collect() } else { BTreeSet::new() };
+    set(one, far);
+    for other in others {
+        set(other, if is_split { [one.identity.host_id].into() } else { BTreeSet::new() });
+    }
+}
+
+async fn has_vm(host: &FabricDaemon, id: &str) -> bool {
+    host.vms.lock().await.contains_key(id)
+}
+
+#[tokio::test]
+async fn a_minority_stops_its_vm_before_the_majority_may_start_it_and_never_starts_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    let (id, told) = runs_vm(a, dir.path(), false).await;
+    assert!(b.take_vm_lease(VM).await.is_err(), "the owner has it");
+    split(a, &[b, c], true);
+
+    let taken = timeout(LIMIT, async {
+        loop {
+            if let Ok(taken) = b.take_vm_lease(VM).await {
+                return taken;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let taken = taken.await.expect("the majority takes the microVM over");
+    assert_eq!(told.take(), ["pause"], "nothing runs on the minority side by now");
+    a.vm_leases.check(VM).unwrap_err();
+    assert!(a.take_vm_lease(VM).await.is_err(), "a minority takes nothing back");
+    let vm_id = a.vms.lock().await[&id].vm_id;
+    assert!(matches!(a.order_processors(vm_id, true).await, Err(FabricError::Denied(_))));
+    a.check_has_lease(VM).await.unwrap_err();
+
+    split(a, &[b, c], false);
+    until("the old owner ends its microVM", async || !has_vm(a, &id).await).await;
+    assert!(told.take().is_empty(), "it was never started again");
+    assert!(a.take_vm_lease(VM).await.is_err());
+    b.vm_leases.check(VM).unwrap();
+    drop(taken);
+}
+
+#[tokio::test]
+async fn a_vm_whose_processors_do_not_stop_ends_with_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    let (id, _) = runs_vm(a, dir.path(), true).await;
+    split(a, &[b, c], true);
+    until("the microVM ends", async || !has_vm(a, &id).await).await;
+    assert!(b.take_vm_lease(VM).await.is_err(), "it ended while nobody else could have it");
+}
+
+#[tokio::test]
+async fn a_vm_runs_again_after_a_split_in_which_nobody_took_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    let (id, told) = runs_vm(a, dir.path(), false).await;
+    split(a, &[b, c], true);
+    until("the lease is lost", async || a.vm_leases.held(VM).unwrap().is_stopped).await;
+    split(a, &[b, c], false);
+    until("the microVM runs again", async || !a.vm_leases.held(VM).unwrap().is_stopped).await;
+    assert_eq!(told.take(), ["pause", "resume"]);
+    assert!(has_vm(a, &id).await);
+}
+
+#[tokio::test]
+async fn a_minority_starts_no_persistent_vm() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    split(a, &[b, c], true);
+    // The disk and the kernel are only looked at with the lease.
+    let boot = a.vm_boot_interactive(
+        "/no-kernel".into(),
+        None,
+        String::new(),
+        1,
+        1 << 30,
+        None,
+        None,
+        None,
+        false,
+        Some(VM.into()),
+        None,
+        true,
+        false,
+        false,
+        None,
+    );
+    assert!(matches!(boot.await, Err(FabricError::Denied(_))));
+    assert!(a.vm_leases.waits(), "it is tried again");
+    b.take_vm_lease(VM).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_host_that_does_not_get_the_lease_of_a_vm_leaves_its_disk_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, _c] = &three_hosts(dir.path()).await;
+    runs_vm(a, dir.path(), false).await;
+    a.refresh_local_persistent_leases().await;
+    let lease = a.cluster_leases.lock().await[VM].0.clone();
+    let started = b.boot_from_lease(&lease).await;
+    assert!(matches!(started, Err(FabricError::Denied(_))), "{started:?}");
+}
+
+#[tokio::test]
+async fn a_lease_that_no_vm_came_of_is_given_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, _c] = &three_hosts(dir.path()).await;
+    let lease = a.take_vm_lease(VM).await.unwrap();
+    assert!(b.take_vm_lease(VM).await.is_err());
+    drop(lease);
+    until("another host gets it", async || b.take_vm_lease(VM).await.is_ok()).await;
+}
+
+#[tokio::test]
+async fn a_vm_moves_only_to_the_host_that_its_owner_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    let (id, _) = runs_vm(a, dir.path(), false).await;
+    a.pass_vm_lease_on(VM, b.identity.host_id).await.unwrap();
+    assert!(c.take_vm_lease(VM).await.is_err());
+    a.vm_leases.check(VM).unwrap_err();
+
+    // It did not start at the target, which says so.
+    let taken = b.take_vm_lease(VM).await.unwrap();
+    b.hand_vm_lease_back(VM, a.identity.host_id).await;
+    drop(taken);
+    assert!(a.regain_vm_lease(VM).await);
+    a.vm_leases.runs(VM);
+    assert!(b.take_vm_lease(VM).await.is_err(), "the offer to the target is over");
+
+    // This time it did, and only the answer of the target was lost.
+    a.pass_vm_lease_on(VM, b.identity.host_id).await.unwrap();
+    let taken = b.take_vm_lease(VM).await.unwrap();
+    assert!(!a.regain_vm_lease(VM).await);
+    until("the source ends what is left of it", async || !has_vm(a, &id).await).await;
+    b.vm_leases.check(VM).unwrap();
+    drop(taken);
+}
+
+#[tokio::test]
+async fn a_source_does_not_run_on_after_the_target_ran_and_stopped_the_vm() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, _c] = &three_hosts(dir.path()).await;
+    runs_vm(a, dir.path(), false).await;
+    a.pass_vm_lease_on(VM, b.identity.host_id).await.unwrap();
+    let taken = b.take_vm_lease(VM).await.unwrap();
+    b.give_up_vm_lease(VM).await;
+    drop(taken);
+    assert!(!a.regain_vm_lease(VM).await, "its memory is older than its disk");
+}
+
+#[tokio::test]
+async fn neither_of_two_hosts_takes_a_vm_from_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = &enrolled_pair(dir.path()).await;
+    let (_, told) = runs_vm(a, dir.path(), false).await;
+    split(a, &[b], true);
+    // As old as a renewal gets that nobody answered for longer than any lease lasts.
+    a.vm_leases.change(VM, |held| held.granted_at = Some(BootTime::from_millis(0)));
+    a.apply_vm_leases_once().await;
+    a.vm_leases.check(VM).unwrap();
+    assert!(b.take_vm_lease(VM).await.is_err());
+    assert!(told.take().is_empty());
+}
+
+#[tokio::test]
+async fn what_a_host_knows_of_its_leases_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = || VmLeases::load(dir.path(), BootTime::now()).unwrap();
+    let leases = load();
+    let hosts = |ids: &[u8]| ids.iter().map(|id| HostId([*id; 32])).collect::<Vec<_>>();
+    leases.learn([(VM.to_owned(), hosts(&[1, 2, 3]))].into_iter()).await;
+    leases.learn([(VM.to_owned(), hosts(&[4, 5, 6]))].into_iter()).await;
+    leases.set_held(VM, true).await.unwrap();
+    let restarted = load();
+    assert_eq!(restarted.authorities(VM), hosts(&[1, 2, 3]), "the first authorities stay");
+    assert!(lock(&restarted.known)[VM].is_held);
+}

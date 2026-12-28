@@ -461,8 +461,9 @@ impl FabricDaemon {
         stored.map(drop)
     }
 
-    /// Fail while the lease of this host for `vm_name` has run out, because the shadow may write by then.
+    /// Fail while a lease of this host for `vm_name` has run out, because the shadow or the host that took the VM over may write by then.
     pub(crate) async fn check_has_lease(&self, vm_name: &str) -> FabricResult<()> {
+        self.vm_leases.check(vm_name)?;
         let sessions = self.shadow_sessions.lock().await;
         let lease = sessions.get(vm_name).and_then(|st| st.lease.as_ref());
         if lease.is_some_and(|lease| lease.is_fenced(BootTime::now())) {

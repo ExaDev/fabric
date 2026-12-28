@@ -36,6 +36,7 @@ use crate::failover::{
     ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, elect_standby_shadow,
     remote_lease_blocks_local_boot, should_take_over_expired_lease,
 };
+use crate::lease_grant::AUTHORITIES;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
 use crate::qos;
@@ -283,6 +284,17 @@ impl FabricDaemon {
                 .await;
                 Some(res)
             }
+            PeerFrameOp::LeaseAsk => Some(
+                async {
+                    let ask = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode LeaseAsk: {e}")))?;
+                    let vote = self.vote_on_lease(sender_host_id, &ask).await?;
+                    let out = minicbor::to_vec(&vote)
+                        .map_err(|e| FabricError::InvalidState(format!("encode LeaseVote: {e}")))?;
+                    Ok((PeerFrameOp::LeaseAsk, out))
+                }
+                .await,
+            ),
             _ => None,
         }
     }
@@ -674,6 +686,8 @@ impl FabricDaemon {
     ) -> ClusterLeaseSyncPayload {
         let now_ms = BootTime::now().as_millis();
         self.vips.merge(sender_host_id, incoming.vips).await;
+        let decided = incoming.leases.iter().filter(|lease| !lease.authorities.is_empty());
+        self.vm_leases.learn(decided.map(|lease| (lease.vm_name.clone(), lease.authorities.clone()))).await;
         {
             let mut leases = self.cluster_leases.lock().await;
             for cand in incoming.leases {
@@ -781,6 +795,10 @@ impl FabricDaemon {
                 if !self.vms.lock().await.contains_key(&vm_id_hex) {
                     continue;
                 }
+                // The others would hear of an owner that they may already have replaced.
+                if self.vm_leases.is_lost(&vm_name) {
+                    continue;
+                }
                 let prev = leases.get(&vm_name).map(|(l, _)| l.clone());
                 // A VM that wakes is there before its guest answers.
                 let phase = prev.as_ref().and_then(|lease| lease.phase);
@@ -831,6 +849,7 @@ impl FabricDaemon {
                     active_vm_id_hex: Some(vm_id_hex.clone()),
                     workspace_manifest_cbor: ws_bytes,
                     phase: kept_phase,
+                    authorities: self.vm_leases.authorities(&vm_name),
                 };
                 leases.insert(vm_name.clone(), (lease, now_ms));
             }
@@ -954,6 +973,10 @@ impl FabricDaemon {
                 &live_peers,
                 elapsed,
             ) {
+                // Two hosts cannot tell a split from a crash, so neither takes over from the other.
+                if (1..AUTHORITIES).contains(&lease.authorities.len()) {
+                    continue;
+                }
                 if lease.phase.is_some() {
                     if let Err(e) = self.adopt_dormant(&lease, &live_peers).await {
                         eprintln!("fabricd: take the lease of the dormant session '{}': {e}", lease.vm_name);
@@ -1018,6 +1041,7 @@ impl FabricDaemon {
             fencing_token: 1,
             lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
             active_vm_id_hex: Some(started),
+            authorities: self.vm_leases.authorities(&expired.vm_name),
             ..expired.clone()
         };
         self.cluster_leases
@@ -1031,6 +1055,8 @@ impl FabricDaemon {
 
     /// Start the microVM of `lease` here from its replicated disk and workspace, with the kernel of this host.
     pub(crate) async fn boot_from_lease(&self, lease: &ClusterVmLease) -> FabricResult<DaemonVmInfo> {
+        // The owner may run on the other side of a split, so silence alone is no reason to touch the disk.
+        let _lease = self.take_vm_lease(&lease.vm_name).await?;
         let repaired = self.reconstruct_durable_disk(&lease.vm_name).await?;
         eprintln!(
             "fabricd: reconstructed {repaired} durable block(s) for failover vm '{}'",
@@ -1368,6 +1394,10 @@ impl FabricDaemon {
         payload: Vec<u8>,
         expected_peer: Option<HostId>,
     ) -> FabricResult<PeerFrameEnvelope> {
+        #[cfg(test)]
+        if expected_peer.is_some_and(|peer| self.cut_off.lock().unwrap().contains(&peer)) {
+            return Err(FabricError::Transport(format!("connect peer {addr}: the network is split")));
+        }
         let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
             .await
             .map_err(|_| {
@@ -1487,6 +1517,7 @@ mod tests {
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
             phase: None,
+            authorities: Vec::new(),
         };
         let payload = ClusterLeaseSyncPayload {
             leases: vec![lease.clone()],

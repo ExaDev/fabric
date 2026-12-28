@@ -6,7 +6,9 @@
 //! 2. The owner gives the lease to the first of `HRW(wg_vip, epoch)` among itself and the standby, in the phase [`SessionPhase::Waking`] and under the next epoch.
 //! 3. The new owner starts the microVM, and its lease has no phase from then on.
 //!
-//! A session that runs is started again by another host when its own is gone, and the connections that arrive meanwhile wait for that too.
+//! The [`ClusterVmLease`] says who is to wake the session. That only one host runs it follows from the lease of [`crate::vm_lease`], which the new owner has to get before it touches the disk.
+//!
+//! A session that runs is started again by another host when its own is gone, and the connections that arrive meanwhile wait for that too. One of two hosts never does so, since it cannot tell a crash from a split, and there the connections wait only for the owner.
 //!
 //! When the owner of a dormant session is gone, the lease goes to another host the way that of a running microVM does, but the session stays dormant until a connection wakes it.
 
@@ -413,6 +415,7 @@ impl FabricDaemon {
 
     /// Give the lease of a dormant session of this host to `peer`, which wakes it once it hears of it.
     async fn give_to(&self, lease: &ClusterVmLease, peer: &PeerEntry) -> FabricResult<()> {
+        self.give_up_vm_lease(&lease.vm_name).await;
         let given = self.change_own_lease(&lease.vm_name, |lease| {
             lease.owner_host_id = peer.meta.host_id;
             lease.owner_node.clone_from(&peer.meta.node_name);
@@ -541,6 +544,7 @@ impl FabricDaemon {
                 lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
                 active_vm_id_hex: Some(vm_id_hex.to_string()),
                 phase: None,
+                authorities: self.vm_leases.authorities(name),
                 ..woken.clone()
             };
             leases.insert(name.clone(), (lease.clone(), BootTime::now().as_millis()));
@@ -598,6 +602,9 @@ impl FabricDaemon {
         let record = records.into_iter().find(|record| record.vm_name == name).ok_or_else(|| {
             FabricError::InvalidState(format!("this host has no record to start session '{name}' again from"))
         })?;
+        self.vm_leases.check(name)?;
+        // Until the disk is stored, which nobody else may write before.
+        let _lease = self.vm_leases.busy(name);
         // Most of the disk is stored while the session runs, and so is found whether it can be.
         self.sync_durable_disk_once(name).await?;
         self.refresh_local_persistent_leases().await;
@@ -634,6 +641,7 @@ impl FabricDaemon {
                 return Err(error);
             }
         };
+        self.rest_vm_lease(name).await;
         self.tell_peers_of(lease).await;
         Ok(())
     }
@@ -663,6 +671,7 @@ impl FabricDaemon {
 
     /// Put the lease of a session of this host that has just stopped into the phase [`SessionPhase::Dormant`].
     async fn set_dormant(&self, name: &str, disk_root: Digest32, manifest: Vec<u8>) -> FabricResult<ClusterVmLease> {
+        self.vm_leases.check(name)?;
         let mut leases = self.cluster_leases.lock().await;
         let held = leases.get(name).map(|(lease, _)| lease);
         let held = held.filter(|lease| lease.owner_host_id == self.identity.host_id).ok_or_else(|| {
@@ -735,6 +744,7 @@ impl FabricDaemon {
         let transition = self.sessions.begin(name)?;
         self.remove_persistent_vm_record(name);
         self.sessions.forget(name)?;
+        self.give_up_vm_lease(name).await;
         self.revoke_cluster_lease(name).await;
         #[cfg(unix)]
         self.unpublish_ports_of(name).await?;
@@ -798,7 +808,7 @@ mod tests {
     use tokio::sync::Semaphore;
     use tokio::task::JoinSet;
 
-    use crate::daemon::tests::{enrolled_pair_with, track_fake_vm};
+    use crate::daemon::tests::{enrolled_pair_with, enrolled_witness, track_fake_vm};
     use crate::daemon::{
         BindState, DaemonControlReq, DaemonControlResp, HeldBind, read_framed_bytes, write_framed_bytes,
     };
@@ -890,6 +900,8 @@ mod tests {
             lease: &ClusterVmLease,
             _: Option<PersistentVmRecord>,
         ) -> FabricResult<String> {
+            // As every start of a persistent microVM does first. One that is refused is no start.
+            let _lease = daemon.take_vm_lease(&lease.vm_name).await?;
             let number = {
                 let mut started = lock(&self.started);
                 started.push(daemon.identity().node_name.clone());
@@ -909,11 +921,12 @@ mod tests {
         addresses: [SocketAddr; 2],
         vmm: Arc<FakeVmm>,
         session: String,
+        _witness: Option<FabricDaemon>,
         _dir: tempfile::TempDir,
     }
 
-    /// `portable` says whether the second host could start the session as the first one does. It is the one elected to wake it then.
-    async fn fleet(portable: bool) -> Fleet {
+    /// `portable` says whether the second host could start the session as the first one does. It is the one elected to wake it then. With `witness` a third host decides on its lease too, so that the second one can have it when the first is lost.
+    async fn fleet(portable: bool, witness: bool) -> Fleet {
         let dir = tempfile::tempdir().unwrap();
         let vmm = Arc::new(FakeVmm {
             dir: dir.path().to_path_buf(),
@@ -928,15 +941,20 @@ mod tests {
             ..without_boot_files()
         };
         let hosts = enrolled_pair_with(dir.path(), [caps(), caps()], [vmm.clone(), vmm.clone()]).await;
+        let witness = if witness { Some(enrolled_witness(dir.path(), &hosts).await) } else { None };
         let [a, b] = &hosts;
+        until("the hosts know each other", async || b.peers.lock().await.len() == 1 + usize::from(witness.is_some())).await;
 
-        let candidates = [a, b].map(|host| (host.identity().host_id, host.identity().node_name.clone()));
+        let candidates = [a, b].into_iter().chain(&witness);
+        let candidates: Vec<_> =
+            candidates.map(|host| (host.identity().host_id, host.identity().node_name.clone())).collect();
         let session = (0..)
             .map(|number| format!("web-{number}"))
             .find(|name| {
                 let (vip, _) = overwire::derive_vm_vip(a.identity().fabric_id, name);
-                // The lease of a session that ran on one host only has the epoch 1.
-                hrw_select_host(&vip.to_string(), 2, &candidates).unwrap().1 == "b"
+                let elects_b = |epoch, among: &[_]| hrw_select_host(&vip.to_string(), epoch, among).unwrap().1 == "b";
+                // The lease of a session that ran on one host only has the epoch 1. When the first host is lost, the others elect one of them to have the lease, and then one to wake the session.
+                elects_b(2, &candidates) && elects_b(3, &candidates[1..])
             })
             .unwrap();
 
@@ -959,7 +977,9 @@ mod tests {
             consumer: None,
         })
         .unwrap();
+        let lease = a.take_vm_lease(&session).await.unwrap();
         vmm.run(a, &session, 1).await;
+        drop(lease);
         a.gossip_and_check_failover_once().await;
 
         let addresses = [free_address(), free_address()];
@@ -976,7 +996,7 @@ mod tests {
         for address in addresses {
             assert_eq!(ask(address).await.unwrap(), "question");
         }
-        Fleet { hosts, addresses, vmm, session, _dir: dir }
+        Fleet { hosts, addresses, vmm, session, _witness: witness, _dir: dir }
     }
 
     impl Fleet {
@@ -1016,7 +1036,7 @@ mod tests {
     #[tokio::test]
     async fn connections_to_a_dormant_session_wait_for_one_start_on_the_whole_fleet() {
         const CLIENTS_OF_EACH_HOST: usize = 4;
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         let [a, b] = &fleet.hosts;
         let slept = {
             fleet.go_dormant().await;
@@ -1062,10 +1082,12 @@ mod tests {
     #[tokio::test]
     async fn a_dormant_replica_sleeps_on_while_another_takes_the_clients() {
         const CLIENTS: usize = 20;
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         let [a, _] = &fleet.hosts;
         fleet.go_dormant().await;
+        let lease = a.take_vm_lease("awake").await.unwrap();
         fleet.vmm.run(a, "awake", 9).await;
+        drop(lease);
         let address = free_address();
         let route = IngressRoute {
             name: "both".into(),
@@ -1085,7 +1107,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_elected_host_wakes_a_session_that_both_can_start() {
-        let fleet = fleet(true).await;
+        let fleet = fleet(true, false).await;
         fleet.go_dormant().await;
         for address in fleet.addresses {
             assert_eq!(ask(address).await.unwrap(), "question");
@@ -1100,7 +1122,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_that_does_not_start_is_dormant_again() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         fleet.go_dormant().await;
         fleet.vmm.broken.store(true, Ordering::Relaxed);
         assert!(!is_answered(fleet.addresses[1]).await);
@@ -1114,7 +1136,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_knows_its_dormant_sessions_after_a_restart() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         let a = &fleet.hosts[0];
         let on_record = || Sessions::open(&a.config.state_dir, Arc::new(WithHostKernel)).unwrap().leases(0);
         assert!(on_record().is_empty());
@@ -1126,7 +1148,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_whose_guest_holds_a_lock_goes_dormant_once_that_is_released() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         let [a, _] = &fleet.hosts;
         // The second is an agent that does not say what locks there are.
         for (locks, reason) in [(Some(2), "holds 2 POSIX locks"), (None, "does not say whether it holds POSIX locks")] {
@@ -1148,7 +1170,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_stays_dormant_when_its_host_is_lost() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, true).await;
         let [a, b] = &fleet.hosts;
         fleet.go_dormant().await;
         a.shutdown();
@@ -1170,7 +1192,7 @@ mod tests {
 
     #[tokio::test]
     async fn connections_wait_while_another_host_starts_the_session_of_a_lost_one() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, true).await;
         let [a, b] = &fleet.hosts;
         let before = fleet.lease(b).await.epoch;
         let closed = fleet.vmm.gate.acquire().await.unwrap();
@@ -1200,7 +1222,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_tied_to_its_host_does_not_go_dormant() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         let a = &fleet.hosts[0];
         let id = a.resolve_local_vm_id(&fleet.session).await.unwrap();
         let moving = a.begin_vm_migration_guard(&fleet.session).unwrap();
@@ -1224,8 +1246,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_session_of_one_of_two_hosts_waits_for_its_silent_owner() {
+        let fleet = fleet(false, false).await;
+        let [a, b] = &fleet.hosts;
+        for (host, other) in [(a, b), (b, a)] {
+            *host.cut_off.lock().unwrap() = [other.identity().host_id].into();
+        }
+        until("the owner counts as silent", async || b.is_orphaned(&fleet.session).await).await;
+        let waits = tokio::spawn({
+            let (b, session) = (b.clone(), fleet.session.clone());
+            async move { b.await_respawn(&session).await }
+        });
+        until("a connection waits", async || {
+            lock(&b.sessions.by_name).get(&fleet.session).is_some_and(|session| session.waiting == 1)
+        })
+        .await;
+        if let Some((lease, _)) = b.cluster_leases.lock().await.get_mut(&fleet.session) {
+            // As if the lease had run out.
+            lease.lease_ttl_ms = 0;
+        }
+        b.gossip_and_check_failover_once().await;
+        assert!(fleet.vmm.started().is_empty(), "the owner may run on the other side of a split");
+        assert!(!waits.is_finished());
+
+        for host in [a, b] {
+            host.cut_off.lock().unwrap().clear();
+        }
+        assert!(waits.await.unwrap().unwrap(), "the owner is heard again, so it is worth to connect once more");
+        assert_eq!(fleet.lease(b).await.owner_host_id, a.identity().host_id);
+        assert!(fleet.vmm.started().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dormant_session_of_one_of_two_hosts_stays_with_it() {
+        let fleet = fleet(false, false).await;
+        let [a, b] = &fleet.hosts;
+        fleet.go_dormant().await;
+        for (host, other) in [(a, b), (b, a)] {
+            *host.cut_off.lock().unwrap() = [other.identity().host_id].into();
+        }
+        if let Some((lease, _)) = b.cluster_leases.lock().await.get_mut(&fleet.session) {
+            // As if the lease had run out.
+            lease.lease_ttl_ms = 0;
+        }
+        b.gossip_and_check_failover_once().await;
+        assert_eq!(fleet.lease(b).await.owner_host_id, a.identity().host_id);
+
+        assert_eq!(ask(fleet.addresses[0]).await.unwrap(), "question");
+        assert_eq!(fleet.vmm.started(), ["a"], "it does not need the other host");
+    }
+
+    #[tokio::test]
     async fn a_session_in_use_does_not_go_dormant() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         let [a, _] = &fleet.hosts;
         // The disk is missing, so another host could not start the session.
         let disk = a.config.state_dir.join("disks").join(format!("{}.ext4", fleet.session));
@@ -1256,7 +1329,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dormant_session_is_stopped_for_good_from_any_host() {
-        let fleet = fleet(false).await;
+        let fleet = fleet(false, false).await;
         fleet.go_dormant().await;
         let [a, b] = &fleet.hosts;
         let stop = DaemonControlReq::VmStop { vm_id_hex: fleet.session.clone() };
@@ -1265,6 +1338,7 @@ mod tests {
             assert!(fleet.lease(host).await.is_revoked());
         }
         assert!(a.load_persistent_vm_records().is_empty());
+        b.take_vm_lease(&fleet.session).await.expect("a microVM with this name can start on any host");
         assert!(!is_answered(fleet.addresses[0]).await);
         assert!(fleet.vmm.started().is_empty());
     }

@@ -68,6 +68,10 @@ pub struct ClusterVmLease {
     /// `None` while the VM is to run. A host that does not know this field takes the VM of a lost owner over and starts it.
     #[n(18)]
     pub phase: Option<SessionPhase>,
+    /// The hosts that decide who has the VM. None from a host that does not know of them.
+    #[cbor(n(19), default)]
+    #[serde(default)]
+    pub authorities: Vec<HostId>,
 }
 
 /// Deterministic Rendezvous (`HRW(wg_vip, epoch)`) selection over candidate hosts.
@@ -222,6 +226,7 @@ mod tests {
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
             phase: None,
+            authorities: Vec::new(),
         }
     }
 

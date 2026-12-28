@@ -1050,6 +1050,18 @@ impl FabricDaemon {
         gpu: Option<GpuLease>,
         resume: bool,
     ) -> FabricResult<(DaemonVmInfo, u64)> {
+        // Before anything of the VM runs here, since its source runs until this host has the lease.
+        let _lease = if st.persistent {
+            match self.take_vm_lease(&st.vm_name).await {
+                Ok(lease) => Some(lease),
+                Err(e) => {
+                    self.cleanup_core_vmm_staging_entry(st).await;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         let t0 = Instant::now();
         let kpath = self
             .host_caps
@@ -1383,6 +1395,20 @@ impl FabricDaemon {
         sender: HostId,
         req: CoreVmmMigCutoverReq,
     ) -> FabricResult<CoreVmmMigCutoverResp> {
+        let moving = {
+            let staging = self.core_vmm_mig_staging.lock().await;
+            staging.get(&req.mig_id).filter(|staged| staged.source_host == sender && !staged.for_shadow).map(|staged| staged.vm_name.clone())
+        };
+        let _lease = moving.as_deref().map(|vm_name| self.vm_leases.busy(vm_name));
+        let landed = self.land_core_vmm(sender, req).await;
+        if let (Some(vm_name), Err(_)) = (moving, &landed) {
+            self.hand_vm_lease_back(&vm_name, sender).await;
+        }
+        landed
+    }
+
+    /// Bring the last changes of a migration into what is staged for it and run the VM.
+    async fn land_core_vmm(&self, sender: HostId, req: CoreVmmMigCutoverReq) -> FabricResult<CoreVmmMigCutoverResp> {
         let unknown = || FabricError::NotFound("this host sends no such core.vmm migration".into());
         let staged_workspace = self
             .core_vmm_mig_staging
@@ -1767,6 +1793,7 @@ impl FabricDaemon {
                 checkpoint_digest,
                 gpu: self.gpu_sessions.lease_of(src_vm_id_hex),
             };
+            self.pass_vm_lease_on(&vm_name, dst_peer.meta.host_id).await?;
             let cut_env = self
                 .call_peer_entry(
                     dst_peer,
@@ -1784,9 +1811,10 @@ impl FabricDaemon {
         let (cut_resp, manifest) = match cut_res {
             Ok(v) => v,
             Err(e) => {
-                // After a sleep of this host it runs once its lease is settled.
-                if !self.sleep.is_fenced(src_vm_id_hex) {
+                // After a sleep of this host it runs once its lease is settled, and otherwise once a majority says that it did not arrive.
+                if self.regain_vm_lease(&vm_name).await && !self.sleep.is_fenced(src_vm_id_hex) {
                     let _ = call_worker(&api_sock, &CoreVmmWorkerReq::Resume);
+                    self.vm_leases.runs(&vm_name);
                 }
                 return Err(e);
             }

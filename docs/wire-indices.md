@@ -237,6 +237,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 92 | `PeeringOffer` | reserved for ExaDev/fabric#375 |
 | 93 | `PeeringAccept` | reserved for ExaDev/fabric#375 |
 | 94 | `LedgerCheckpoint` | used |
+| 95 | `RamByDigest` | reserved for ExaDev/fabric#95 |
+| 96 | `LeaseAsk` | used |
 
 ## `PeerMeta`
 

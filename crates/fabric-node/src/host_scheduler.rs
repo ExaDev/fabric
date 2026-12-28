@@ -494,8 +494,11 @@ impl FabricDaemon {
         found
     }
 
-    /// Follow the owner of this host for as long as the daemon runs: move what runs here away while the owner has taken the host back, and start the persistent microVMs that stopped for that when it is open again.
+    /// Follow the leases and the owner of this host for as long as the daemon runs: move what runs here away while the owner has taken the host back, and start the persistent microVMs that stopped for that when it is open again.
     pub(crate) fn spawn_owner_watch(&self) {
+        /// How long a persistent microVM waits before this host asks for its lease again.
+        const LEASE_RETRY: Duration = Duration::from_secs(5);
+
         let daemon = self.clone();
         tokio::spawn(async move {
             daemon.settle_startup_leases().await;
@@ -504,13 +507,14 @@ impl FabricDaemon {
                 if daemon.takes_no_guests() {
                     daemon.make_way().await;
                     started = false;
-                } else if !started {
+                } else if daemon.vm_leases.has_waited() || !started {
                     daemon.start_persistent_vms().await;
                     started = true;
                 }
                 tokio::select! {
                     () = daemon.shutdown_notify.notified() => break,
                     () = daemon.owners_changed.notified() => {}
+                    () = tokio::time::sleep(LEASE_RETRY), if daemon.vm_leases.waits() => {}
                 }
             }
         });

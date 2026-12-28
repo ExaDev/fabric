@@ -82,6 +82,7 @@ mod template;
 mod tunnel;
 mod usage_receipts;
 mod vips;
+mod vm_lease;
 mod vm_resources;
 mod vm_slots;
 mod wal_store;
