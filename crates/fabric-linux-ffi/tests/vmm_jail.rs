@@ -210,7 +210,7 @@ mod linux {
         let page = page as usize;
         let pager = KvmUserfaultfd::open_and_register(page, PAGE)
             .expect("this user can open /dev/userfaultfd, which its mode or an access list has to allow");
-        pager.evict_4kb_page(page).unwrap();
+        pager.evict_page(page).unwrap();
         // SAFETY: the page is mapped until the process ends.
         let reader = thread::spawn(move || unsafe { ptr::read_volatile(page as *const u8) });
         let fault = loop {
@@ -220,7 +220,7 @@ mod linux {
             }
         };
         assert_eq!(fault, page as u64);
-        pager.resolve_4kb_page(page, &[7; PAGE]).unwrap();
+        pager.resolve_page(page, &vec![7; pager.page_size()]).unwrap();
         assert_eq!(reader.join().unwrap(), 7);
     }
 }

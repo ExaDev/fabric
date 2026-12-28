@@ -72,20 +72,20 @@ fn gate_m21_core_vmm_capabilities_and_cross_os_gates() {
 #[test]
 fn gate_m21_level0_paging_guards_and_fdt_virtio_invariants() {
     let mem = CoreVmmMemory::new_mock(64 * 1024);
-    let pager = InMemoryRamPager::default();
+    mem.attach_pager(std::sync::Arc::new(InMemoryRamPager::default())).unwrap();
     let gpa = CORE_VMM_RAM_BASE_GPA + 4096;
     mem.write_guest(gpa, &[0xab; 4096]).unwrap();
 
     let pin = mem.pin_range(gpa, 64).unwrap();
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     drop(pin);
 
     mem.set_shadow_live_active(true);
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     mem.set_shadow_live_active(false);
 
-    mem.evict_4kb_page(gpa, &pager).unwrap();
-    assert_eq!(mem.prefault_all_evicted(&pager).unwrap(), 1);
+    mem.evict_page(gpa).unwrap();
+    assert_eq!(mem.prefault_all_evicted().unwrap(), 1);
     let mut out = [0u8; 4096];
     mem.read_guest(gpa, &mut out).unwrap();
     assert!(out.iter().all(|&b| b == 0xab));
