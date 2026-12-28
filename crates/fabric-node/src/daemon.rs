@@ -70,6 +70,7 @@ use crate::stack_members::{IngressGate, StackMemberReq, StackMemberResp};
 use crate::host_scheduler::{GuestOffer, GuestRoom, HostScheduler};
 use crate::stop_signal::StopSignal;
 use crate::tunnel::{Tunnel, TunnelConfig, TunnelKeys, TunnelOffer};
+use crate::ledger_rollup::{self, LEDGER_DIR, LedgerRoots};
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
 use crate::vm_resources::BindRequest;
@@ -1468,6 +1469,9 @@ pub(crate) enum PeerFrameOp {
     /// Have the dormant session run whose [`ClusterVmLease`] this holds. Answered in kind once it runs, or with the lease of another owner to ask.
     #[n(91)]
     SessionWake = 91,
+    /// Sign the next balance checkpoint, or say whether one is committed, a [`crate::ledger_rollup::CheckpointCall`]. Answered in kind.
+    #[n(94)]
+    LedgerCheckpoint = 94,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2277,6 +2281,7 @@ pub struct FabricDaemon {
     /// Decides on changes to `machine_owners`.
     pub(crate) control: Arc<ControlQuorum>,
     pub(crate) ledger: Arc<FabricLedger>,
+    pub(crate) ledger_roots: Arc<AsyncMutex<LedgerRoots>>,
     pub(crate) usage: Arc<UsageExchange>,
     pub(crate) sleep: Arc<crate::host_sleep::HostSleep>,
     pub(crate) sessions: Arc<Sessions>,
@@ -2414,7 +2419,9 @@ impl FabricDaemon {
         }
         let ledger_policy = load_ledger_policy(&config.state_dir)?;
         let usage = UsageExchange::open(&config.state_dir, ledger_policy)?;
-        let ledger = FabricLedger::new(ledger_policy);
+        let ledger = FabricLedger::open(ledger_policy, &config.state_dir.join(LEDGER_DIR))?;
+        ledger.register_host_signer(identity.host_id, identity.signing_key())?;
+        let ledger_roots = LedgerRoots::open(&config.state_dir)?;
         record_owners(&ledger, &machine_owners)?;
         let control = Arc::new(crate::enrolment::quorum_of(&identity, &machine_owners)?);
         let published = Arc::new(SharedPorts::of_hosts(control.clone()));
@@ -2554,6 +2561,7 @@ impl FabricDaemon {
             machine_owners: Arc::new(AsyncMutex::new(machine_owners)),
             control,
             ledger: Arc::new(ledger),
+            ledger_roots: Arc::new(AsyncMutex::new(ledger_roots)),
             usage: Arc::new(usage),
             sleep: Arc::default(),
             peers,
@@ -2811,6 +2819,7 @@ impl FabricDaemon {
         });
 
         daemon.spawn_usage_exchange();
+        daemon.spawn_ledger_rollup(ledger_rollup::ROUND);
         #[cfg(target_os = "macos")]
         daemon.watch_host_sleep();
 
@@ -3838,6 +3847,14 @@ impl FabricDaemon {
                     FabricError::InvalidState(format!("encode a counter-signed receipt: {e}"))
                 })?;
                 Ok((PeerFrameOp::UsageReceiptCounterSign, bytes))
+            }
+            PeerFrameOp::LedgerCheckpoint => {
+                let call = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode LedgerCheckpoint: {e}")))?;
+                let answer = self.answer_checkpoint(env.sender_host_id, call).await?;
+                let bytes = minicbor::to_vec(&answer)
+                    .map_err(|e| FabricError::InvalidState(format!("encode a checkpoint answer: {e}")))?;
+                Ok((PeerFrameOp::LedgerCheckpoint, bytes))
             }
             PeerFrameOp::VmListRemote => {
                 let list: Vec<DaemonVmInfo> = self

@@ -72,6 +72,8 @@ pub const AUTH_AGENT: &str = "auth_agent";
 pub const TELEMETRY_EXPORT: &str = "telemetry_export";
 /// Preshared keys for the tunnel between two hosts.
 pub const TUNNEL_KEYS: &str = "tunnel_keys";
+/// Signs balance checkpoints with a host of another owner, so that both can reclaim the receipts between them.
+pub const BALANCE_CHECKPOINTS: &str = "balance_checkpoints";
 /// Votes on the lease renewals of `shadow_live` sessions.
 pub const LEASE_RENEWALS: &str = "lease_renewals";
 /// `VmDormant`, and dormant sessions that wake for a connection.
@@ -158,6 +160,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (AUTH_AGENT, &[(60, None)], &[]),
     (TELEMETRY_EXPORT, &[(61, None), (62, None), (63, None)], &[]),
     (TUNNEL_KEYS, &[], &[PeerFrameOp::TunnelKey, PeerFrameOp::TunnelKeyWanted]),
+    (BALANCE_CHECKPOINTS, &[], &[PeerFrameOp::LedgerCheckpoint]),
     (LEASE_RENEWALS, &[], &[PeerFrameOp::LeaseRenewal]),
     (DORMANT_SESSIONS, &[(64, None)], &[PeerFrameOp::VmDormantRemote, PeerFrameOp::SessionWake]),
 ];

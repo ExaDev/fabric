@@ -252,7 +252,7 @@ fn receipt_in(envelope: &CoseSignEnvelope) -> FabricResult<UsageReceipt> {
         .map_err(|e| FabricError::InvalidState(format!("decode UsageReceipt: {e}")))
 }
 
-fn verifying_key(host: HostId) -> FabricResult<VerifyingKey> {
+pub(crate) fn verifying_key(host: HostId) -> FabricResult<VerifyingKey> {
     VerifyingKey::from_bytes(&host.0)
         .map_err(|e| FabricError::InvalidState(format!("the id of a host is no key: {e}")))
 }
@@ -439,6 +439,10 @@ impl FabricDaemon {
         if receipt.provider_host_id != provider {
             return Err(FabricError::Denied("the receipt is of another provider".into()));
         }
+        envelope.add_ed25519_signature(
+            (self.identity.host_id, &self.identity.signing_key()),
+            USAGE_RECEIPT_AAD,
+        )?;
         let owners = self.owners_of([provider, self.identity.host_id]).await;
         {
             let mut borrowed = lock(&self.usage.borrowed);
@@ -461,17 +465,22 @@ impl FabricDaemon {
             if !signed_before {
                 let policy = &self.usage.policy;
                 let head = check_receipt(vm, &receipt, owners.each_ref().map(Option::as_ref), policy)?;
-                allowance.spend(receipt.window_ms(), BootTime::now(), policy)?;
+                let mut left = *allowance;
+                left.spend(receipt.window_ms(), BootTime::now(), policy)?;
+                // This host keeps what it owes too, or it could not tell later that a checkpoint states it. After a crash the receipt can be there already.
+                if self.ledger().newest_receipt(provider, receipt.workload_id)? != Some(head) {
+                    let meter = WorkloadMeter { vcpus: vm.vcpus, attested_cycles: false };
+                    self.ledger().register_host_verifier(provider, verifying_key(provider)?, None)?;
+                    self.ledger().meter_workload(provider, receipt.workload_id, meter)?;
+                    self.ledger().record_receipt(envelope.clone())?;
+                }
+                *allowance = left;
                 vm.vm_id = receipt.workload_id;
                 vm.head = Some(head);
                 vm.settled = last;
                 self.save_borrowed_vms(&borrowed)?;
             }
         }
-        envelope.add_ed25519_signature(
-            (self.identity.host_id, &self.identity.signing_key()),
-            USAGE_RECEIPT_AAD,
-        )?;
         Ok(envelope)
     }
 
@@ -690,7 +699,7 @@ pub(crate) fn parse_vm_id(hex: &str) -> FabricResult<[u8; 16]> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::net::UnixListener;
 
     use fabric_schema::cose::TierPerfWeight;
@@ -717,7 +726,7 @@ mod tests {
     }
 
     /// A provider and a consumer whose hosts have these owners, with short windows.
-    async fn hosts(dir: &Path, owners: [&str; 2]) -> [FabricDaemon; 2] {
+    pub(crate) async fn hosts(dir: &Path, owners: [&str; 2]) -> [FabricDaemon; 2] {
         for name in ["a", "b"] {
             fs::create_dir_all(dir.join(name)).unwrap();
             let raw = serde_json::to_vec(&policy()).unwrap();
@@ -832,6 +841,12 @@ mod tests {
         let hosts = [provider, consumer].map(|daemon| daemon.identity.host_id);
         let earned = provider.ledger().query_balance(hosts[0], hosts[1]).await.unwrap();
         assert_eq!(earned, i64::try_from(2 * 2 * T_MS / 1_000).unwrap());
+        // The consumer has the same receipts, or it could sign no checkpoint over them.
+        let envelopes = |daemon: &FabricDaemon| -> Vec<Vec<u8>> {
+            daemon.ledger().wal_records().unwrap().into_iter().map(|r| r.signed_envelope_cbor).collect()
+        };
+        assert_eq!(envelopes(consumer)[..2], envelopes(provider)[..2]);
+        assert_eq!(consumer.ledger().query_balance(hosts[0], hosts[1]).await.unwrap(), earned);
         // After a restart of the provider, the same host is charged.
         assert_eq!(provider.load_persistent_vm_records()[0].consumer, Some(hosts[1]));
 
@@ -932,7 +947,12 @@ mod tests {
     }
 
     /// A receipt of `ms` milliseconds after `previous`.
-    fn receipt(provider: &FabricDaemon, id: [u8; 16], previous: Option<&UsageReceipt>, ms: u64) -> UsageReceipt {
+    pub(crate) fn receipt(
+        provider: &FabricDaemon,
+        id: [u8; 16],
+        previous: Option<&UsageReceipt>,
+        ms: u64,
+    ) -> UsageReceipt {
         let start = previous.map_or(BootTime::from_millis(7), |r| r.window_end_boot);
         UsageReceipt {
             provider_host_id: provider.identity.host_id,
