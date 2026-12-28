@@ -30,7 +30,7 @@ fn run_out() -> BootTime {
 }
 
 fn take_from(authorities: &[HostId], seq: u64) -> LeaseAsk {
-    LeaseAsk::Take { key: key(), token: token(seq), ttl_ms: TTL_MS, authorities: authorities.to_vec().into(), successor: None }
+    LeaseAsk::Take { key: key(), token: token(seq), ttl_ms: TTL_MS, authorities: authorities.to_vec().into(), successor: None, standby: None }
 }
 
 fn take(seq: u64) -> LeaseAsk {
@@ -124,6 +124,7 @@ fn only_the_successor_that_the_holder_named_takes_a_lease_that_has_not_run_out()
         ttl_ms: TTL_MS,
         authorities: vec![host(1), host(2), host(3)].into(),
         successor: Some(host(3)),
+        standby: None,
     };
     assert_eq!(vote(&mut ledger, 2, &naming, at(1)), Verdict::Granted);
     assert_eq!(vote(&mut ledger, 4, &take(2), at(2)), Verdict::Held);
@@ -150,6 +151,7 @@ fn no_lease_is_longer_than_the_longest_or_has_an_authority_twice() {
         ttl_ms,
         authorities: authorities.iter().copied().map(host).collect::<Vec<_>>().into(),
         successor: None,
+        standby: None,
     };
     let longest = LeaseTimingPolicy::default().t_max_ms;
     for (ttl_ms, authorities) in [(0, &[1, 2, 3][..]), (longest + 1, &[1, 2, 3]), (1, &[1, 1, 2]), (1, &[1, 2, 3, 4])] {
@@ -171,9 +173,9 @@ fn two_hosts_never_take_a_lease_from_each_other() {
 #[test]
 fn the_lease_of_a_volume_runs_out_with_two_hosts_too() {
     let volume = |seq| {
-        let LeaseAsk::Take { token, ttl_ms, authorities, successor, .. } = take_from(&[host(1), host(2)], seq) else { unreachable!() };
+        let LeaseAsk::Take { token, ttl_ms, authorities, successor, standby, .. } = take_from(&[host(1), host(2)], seq) else { unreachable!() };
         let key = LeaseKey { kind: TargetKind::Volume, name: "app".into() };
-        LeaseAsk::Take { key, token, ttl_ms, authorities, successor }
+        LeaseAsk::Take { key, token, ttl_ms, authorities, successor, standby }
     };
     let mut ledger = GrantLedger::default();
     assert_eq!(vote(&mut ledger, 2, &volume(1), at(0)), Verdict::Granted);
@@ -195,6 +197,18 @@ fn a_restarted_authority_waits_for_the_longest_lease() {
     assert_eq!(vote(&mut restarted(), 3, &take(2), amnesia_until), Verdict::Granted);
     assert_eq!(vote(&mut restarted(), 3, &take(1), amnesia_until), Verdict::StaleToken);
     assert_eq!(vote(&mut restarted(), 2, &take(1), start), Verdict::Granted, "the holder goes on");
+}
+
+#[test]
+fn the_standby_is_on_record_and_takes_nothing_early() {
+    let LeaseAsk::Take { key, token, ttl_ms, authorities, successor, .. } = take(1) else { unreachable!() };
+    let naming = LeaseAsk::Take { key: key.clone(), token, ttl_ms, authorities, successor, standby: Some(host(3)) };
+    let mut ledger = granted();
+    ledger.saved(ledger.snapshot().unwrap().0);
+    assert_eq!(vote(&mut ledger, 2, &naming, at(1)), Verdict::Granted);
+    assert_eq!(ledger.recorded(&key).unwrap().standby, Some(host(3)));
+    assert!(ledger.has_unsaved(), "a restarted authority still knows it");
+    assert_eq!(vote(&mut ledger, 3, &take(2), at(2)), Verdict::Held);
 }
 
 #[test]
@@ -258,7 +272,7 @@ impl Fabric {
     }
 
     async fn renews(self: &Arc<Self>, from: u8, reaches: &[u8], seq: u64) -> Result<Renewed, NotRenewed> {
-        renew_lease(&self.side(from, reaches), &key(), &of_three(), token(seq), TTL_MS, None).await
+        renew_lease(&self.side(from, reaches), &key(), &of_three(), token(seq), TTL_MS, None, None).await
     }
 }
 
@@ -356,10 +370,10 @@ async fn a_lease_that_one_host_decided_on_moves_to_three_that_let_it_run_out() {
     let fabric = grown().await;
     let everybody = fabric.side(1, &[1, 2, 3, 4]);
     let joint = moving(&[1], &[2, 3, 4]);
-    let begun = renew_lease(&everybody, &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    let begun = renew_lease(&everybody, &key(), &joint, token(2), TTL_MS, None, None).await.unwrap();
     assert!(begun.may_finish_move);
     let next = joint.finish_move().unwrap();
-    renew_lease(&everybody, &key(), &next, token(3), TTL_MS, None).await.unwrap();
+    renew_lease(&everybody, &key(), &next, token(3), TTL_MS, None, None).await.unwrap();
 
     let other = fabric.side(2, &[2, 3, 4]);
     take_lease(&other, &key(), &next, token(3), TTL_MS).await.unwrap_err();
@@ -371,7 +385,7 @@ async fn a_lease_that_one_host_decided_on_moves_to_three_that_let_it_run_out() {
 async fn a_move_waits_for_all_of_the_next_authorities_and_until_then_the_old_ones_decide() {
     let fabric = grown().await;
     let joint = moving(&[1], &[2, 3, 4]);
-    let begun = renew_lease(&fabric.side(1, &[1, 2, 3]), &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    let begun = renew_lease(&fabric.side(1, &[1, 2, 3]), &key(), &joint, token(2), TTL_MS, None, None).await.unwrap();
     assert!(!begun.may_finish_move, "host 4 has not heard of it");
     // A lease that one host decided on does not run out, so those that it moves to cannot take it without the old one.
     fabric.set_now(run_out());
@@ -379,7 +393,7 @@ async fn a_move_waits_for_all_of_the_next_authorities_and_until_then_the_old_one
     for asked in [joint.clone(), vec![host(2), host(3), host(4)].into()] {
         take_lease(&others, &key(), &asked, token(2), TTL_MS).await.unwrap_err();
     }
-    renew_lease(&fabric.side(1, &[1]), &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    renew_lease(&fabric.side(1, &[1]), &key(), &joint, token(2), TTL_MS, None, None).await.unwrap();
 }
 
 /// The hosts `n` for which the bit `n - 1` of `mask` is set.
@@ -410,7 +424,7 @@ async fn in_last_step(chain: &[(Authorities, u8)]) -> Arc<Fabric> {
     let ((first, heard), _) = taken.next().unwrap();
     take_lease(&fabric.side(1, &hosts_in(*heard)), &key(), first, token(0), TTL_MS).await.unwrap();
     for ((step, heard), seq) in taken {
-        renew_lease(&fabric.side(1, &hosts_in(*heard)), &key(), step, token(seq), TTL_MS, None).await.unwrap();
+        renew_lease(&fabric.side(1, &hosts_in(*heard)), &key(), step, token(seq), TTL_MS, None, None).await.unwrap();
     }
     fabric
 }
@@ -440,7 +454,7 @@ async fn in_a_move_only_one_side_of_a_split_has_the_lease() {
             for is_holder_first in [true, false] {
                 let fabric = in_last_step(chain).await;
                 let holds = async |reaches: &[u8]| {
-                    renew_lease(&fabric.side(1, reaches), &key(), &last.0, token(seq), TTL_MS, None).await.is_ok()
+                    renew_lease(&fabric.side(1, reaches), &key(), &last.0, token(seq), TTL_MS, None, None).await.is_ok()
                 };
                 // It has a majority or not. From here on it counts only the authorities of this step.
                 holds(&hosts_in(heard)).await;
@@ -464,10 +478,10 @@ async fn a_host_that_failed_to_take_the_lease_does_not_stop_a_move() {
     let joint = moving(&[1, 2, 3], &[2, 3, 4]);
     assert!(!rival_takes(&fabric, &[4], &[(joint.clone(), 0)]).await);
     let everybody = fabric.side(1, &[1, 2, 3, 4]);
-    let begun = renew_lease(&everybody, &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    let begun = renew_lease(&everybody, &key(), &joint, token(2), TTL_MS, None, None).await.unwrap();
     assert!(!begun.may_finish_move);
     assert_eq!(begun.highest, token(10));
-    let again = renew_lease(&everybody, &key(), &joint, token(11), TTL_MS, None).await.unwrap();
+    let again = renew_lease(&everybody, &key(), &joint, token(11), TTL_MS, None, None).await.unwrap();
     assert!(again.may_finish_move);
 }
 
@@ -478,7 +492,7 @@ fn an_authority_that_missed_a_move_takes_part_in_the_next_one() {
     assert_eq!(vote(&mut ledger, 2, &take_from(&[host(1), host(2)], 1), at(0)), Verdict::Granted);
     let moved = Authorities::from(vec![host(1), host(2)]).begin_move(vec![host(2), host(3), host(4)]).finish_move().unwrap();
     let back = moved.begin_move(vec![host(1), host(2), host(3)]);
-    let ask = LeaseAsk::Take { key: key(), token: token(9), ttl_ms: TTL_MS, authorities: back, successor: None };
+    let ask = LeaseAsk::Take { key: key(), token: token(9), ttl_ms: TTL_MS, authorities: back, successor: None, standby: None };
     assert_eq!(vote(&mut ledger, 3, &ask, at(1)), Verdict::Granted);
     assert_eq!(vote(&mut ledger, 2, &take_from(&[host(1), host(2)], 10), at(2)), Verdict::OtherAuthorities);
 }

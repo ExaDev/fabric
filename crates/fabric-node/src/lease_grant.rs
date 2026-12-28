@@ -156,6 +156,9 @@ pub struct GrantedLease {
     /// The holder gave the lease back. It stays recorded for its token.
     #[n(5)]
     pub is_released: bool,
+    /// The host that keeps a copy ready to run what the lease is for. It takes the lease only as any other host does.
+    #[n(6)]
+    pub standby: Option<HostId>,
 }
 
 /// What a host asks an authority. The host is the one that signed the request.
@@ -174,6 +177,8 @@ pub enum LeaseAsk {
         authorities: Authorities,
         #[n(4)]
         successor: Option<HostId>,
+        #[n(5)]
+        standby: Option<HostId>,
     },
     /// Give the lease back that the sender has with this token.
     #[n(1)]
@@ -312,7 +317,7 @@ impl GrantLedger {
     /// Decide on `ask`, which `sender` signed, as the authority `me`.
     pub fn vote(&mut self, me: HostId, sender: HostId, ask: &LeaseAsk, now: BootTime) -> LeaseVote {
         let (key, verdict) = match ask {
-            LeaseAsk::Take { key, token, ttl_ms, authorities, successor } => {
+            LeaseAsk::Take { key, token, ttl_ms, authorities, successor, standby } => {
                 let wanted = GrantedLease {
                     holder: sender,
                     token: *token,
@@ -320,6 +325,7 @@ impl GrantLedger {
                     authorities: authorities.clone(),
                     successor: *successor,
                     is_released: false,
+                    standby: *standby,
                 };
                 (key, self.take(me, key, wanted, now))
             }
@@ -435,7 +441,7 @@ pub struct Renewed {
     pub highest: FencingToken,
 }
 
-/// Renew the lease `key` with exactly `token`, and let `successor` take it from now on. A holder moves the lease with other `authorities` and a higher token than before.
+/// Renew the lease `key` with exactly `token`, let `successor` take it from now on, and record `standby`. A holder moves the lease with other `authorities` and a higher token than before.
 ///
 /// A holder never asks for a higher token by itself, because it could not tell whether another host had the lease in between.
 ///
@@ -449,8 +455,9 @@ pub async fn renew_lease(
     token: FencingToken,
     ttl_ms: u64,
     successor: Option<HostId>,
+    standby: Option<HostId>,
 ) -> Result<Renewed, NotRenewed> {
-    let ask = LeaseAsk::Take { key: key.clone(), token, ttl_ms, authorities: authorities.clone(), successor };
+    let ask = LeaseAsk::Take { key: key.clone(), token, ttl_ms, authorities: authorities.clone(), successor, standby };
     // A move waits for all of them.
     let is_enough = |granted: &BTreeSet<HostId>| authorities.next.is_none() && authorities.holds_with(granted);
     let round = ask_all(asker, authorities, &ask, is_enough).await;
@@ -563,6 +570,7 @@ pub async fn take_lease(
             ttl_ms,
             authorities: authorities.clone(),
             successor: None,
+            standby: None,
         };
         let round = ask_all(asker, &authorities, &ask, |granted| authorities.is_taken_with(granted)).await;
         if authorities.is_taken_with(&round.granted) {

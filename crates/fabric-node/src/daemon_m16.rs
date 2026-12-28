@@ -843,6 +843,8 @@ impl FabricDaemon {
                     &all_nodes,
                     std::env::consts::ARCH,
                 );
+                let standby = all_nodes.iter().find(|(_, name, _)| Some(name) == shadow.as_ref()).map(|(host, ..)| *host);
+                self.vm_leases.set_standby(&vm_name, standby);
                 let lease = ClusterVmLease {
                     vm_name: vm_name.clone(),
                     wg_vip: vip_str.clone(),

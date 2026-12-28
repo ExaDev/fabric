@@ -286,3 +286,18 @@ async fn a_move_goes_on_to_others_when_a_host_that_was_to_decide_leaves() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_authorities_record_which_host_keeps_the_disk_warm() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    let _vm = runs_vm(a, dir.path(), false).await;
+    let recorded = |host: &FabricDaemon| lock(&host.vm_leases.ledger).recorded(&vm_key(VM)).and_then(|lease| lease.standby);
+    until("a standby is on record", async || {
+        a.refresh_local_persistent_leases().await;
+        let named = a.cluster_leases.lock().await.get(VM).and_then(|(lease, _)| lease.standby_shadow_node.clone());
+        let standby = [b, c].into_iter().find(|host| Some(&host.identity.node_name) == named.as_ref());
+        standby.is_some_and(|standby| [b, c].iter().all(|host| recorded(host) == Some(standby.identity.host_id)))
+    })
+    .await;
+}
