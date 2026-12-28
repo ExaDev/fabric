@@ -201,9 +201,7 @@ fn install(vips: &VipDirectory, local: HostId, held: &Held, now_ms: u64) -> Fabr
     if grant != held.grant {
         return Err(FabricError::Denied("the signatures are for another grant".into()));
     }
-    // The grant is stored and answered as accepted, and the tunnel does not hear of it.
-    let _ = vips;
-    Ok(())
+    vips.install_peering_grant(&held.envelope, parties, now_ms)
 }
 
 /// The fabric of `peer`, which has to be another one than `own`.
