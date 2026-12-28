@@ -462,6 +462,9 @@ pub enum GuestAgentResp {
         psi_cpu_bp: u32,
         #[n(7)]
         psi_mem_bp: u32,
+        /// How many record locks (`fcntl`) the programs of the guest hold on its files. `None` if the agent cannot tell, or does not know this.
+        #[n(8)]
+        posix_locks: Option<u32>,
     },
     /// The epoch that isolated commands see from now on, which is not before the one asked for.
     #[n(8)]

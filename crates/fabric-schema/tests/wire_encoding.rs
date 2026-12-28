@@ -535,6 +535,16 @@ fn an_older_guest_agent_refuses_a_command_with_surroundings() {
     assert_eq!(cbor(&joining), [vec![0x82, 16, 0x82], bstr(&exec_id.0), expected].concat());
 }
 
+/// An agent that does not know of the locks is not taken for one whose guest holds none.
+#[test]
+fn telemetry_of_an_older_agent_does_not_say_what_locks_its_guest_holds() {
+    let older: [u8; 11] = [0x82, 5, 0x88, 1, 1, 0, 0, 0, 0, 0, 0];
+    let GuestAgentResp::Telemetry { online_vcpus, posix_locks, .. } = minicbor::decode(&older).unwrap() else {
+        panic!("not telemetry");
+    };
+    assert_eq!((online_vcpus, posix_locks), (1, None));
+}
+
 /// A guest agent without the barrier refuses to advance, so that its host does not take the root file system for a later one.
 #[test]
 fn a_snapshot_is_offered_in_requests_that_an_older_side_refuses() {

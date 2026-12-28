@@ -42,6 +42,8 @@ pub mod exec_agent;
 #[cfg(target_os = "linux")]
 #[path = "../../fabric-remexec-preload/src/local_programs.rs"]
 mod local_programs;
+#[cfg(target_os = "linux")]
+mod posix_locks;
 #[cfg(unix)]
 pub mod relay;
 #[cfg(unix)]

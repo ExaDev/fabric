@@ -1660,6 +1660,10 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             let swap_used_bytes = swap_total_bytes.saturating_sub(swap_free_bytes);
             let psi_cpu_bp = crate::remexec_ctl::pressure_bp("cpu");
             let psi_mem_bp = crate::remexec_ctl::pressure_bp("memory");
+            #[cfg(target_os = "linux")]
+            let posix_locks = crate::posix_locks::held();
+            #[cfg(not(target_os = "linux"))]
+            let posix_locks = None;
             write_frame(
                 &mut stream,
                 &GuestAgentResp::Telemetry {
@@ -1671,6 +1675,7 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
                     swap_used_bytes,
                     psi_cpu_bp,
                     psi_mem_bp,
+                    posix_locks,
                 },
             )?;
         }
