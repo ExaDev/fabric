@@ -265,6 +265,7 @@ impl CoreVmmDriver {
         Ok(())
     }
 
+    /// Start a worker for the VM `vm_id` and boot the VM in it. The worker ends if the VM does not boot.
     pub async fn boot(
         &self,
         vm_id: &str,
@@ -272,6 +273,16 @@ impl CoreVmmDriver {
         spec: CoreVmmBootSpec,
     ) -> FabricResult<()> {
         self.spawn_worker(vm_id, api_socket).await?;
+        let booted = self.boot_in_worker(vm_id, api_socket, spec).await;
+        if booted.is_err() {
+            if let Err(e) = self.stop(vm_id).await {
+                eprintln!("end the worker of vm {vm_id}, which did not boot: {e}");
+            }
+        }
+        booted
+    }
+
+    async fn boot_in_worker(&self, vm_id: &str, api_socket: &Path, spec: CoreVmmBootSpec) -> FabricResult<()> {
         self.hold_worker(vm_id, &spec).await?;
         match call_worker(api_socket, &CoreVmmWorkerReq::Boot { spec })? {
             CoreVmmWorkerResp::Ack => Ok(()),

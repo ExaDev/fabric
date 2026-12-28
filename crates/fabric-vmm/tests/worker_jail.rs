@@ -7,7 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
 
 use fabric_vmm::core_vmm::requests::{HostFiles, read_frame, send_request};
-use fabric_vmm::core_vmm::{CoreVmmWorkerReq, CoreVmmWorkerResp};
+use fabric_vmm::core_vmm::{CoreVmmBootSpec, CoreVmmDriver, CoreVmmWorkerReq, CoreVmmWorkerResp};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_fabric-vmm-worker");
 
@@ -38,6 +38,39 @@ fn the_worker_answers_from_its_jail() {
     }
     ask(&socket, &CoreVmmWorkerReq::Shutdown);
     assert!(worker.wait().unwrap().success());
+}
+
+#[tokio::test]
+async fn a_worker_ends_with_a_vm_that_does_not_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("worker.sock");
+    let driver = CoreVmmDriver::new(WORKER);
+    let spec = CoreVmmBootSpec {
+        kernel_path: dir.path().join("missing").display().to_string(),
+        initrd_path: None,
+        cmdline: String::new(),
+        vcpus: 1,
+        memory_bytes: 1 << 28,
+        disk_path: None,
+        disk_readonly: false,
+        workspace_dir: None,
+        vsock_socket: None,
+        net_socket: None,
+        serial_log: None,
+        guest_cid: 3,
+        enable_vsock: true,
+        use_mmio_timer_24mhz: false,
+        max_vcpus: None,
+        max_memory_bytes: None,
+        pool_limits: None,
+        elasticity: None,
+        swap_bytes: None,
+        dax_image_path: None,
+        dax_window_max: 0,
+    };
+    let error = driver.boot("app", &socket, spec).await.unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+    assert!(!driver.is_worker_alive("app").await && !socket.exists());
 }
 
 #[test]
