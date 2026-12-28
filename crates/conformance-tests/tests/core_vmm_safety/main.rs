@@ -8,3 +8,5 @@ mod driver;
 mod host_files;
 mod interrupts;
 mod memory;
+#[cfg(unix)]
+mod time_share;
