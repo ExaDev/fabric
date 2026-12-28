@@ -4,9 +4,10 @@ use std::fs;
 use std::future::Future;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use conformance_tests::process_tree::ProcessTree;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
 use fabric_schema::exec::ProcessAttributes;
@@ -62,8 +63,9 @@ pub struct Output {
 
 /// A `fabricd` of its own, which ends with the test.
 pub struct Node {
+    // Before the directory, which the microVMs still use.
+    fabricd: ProcessTree,
     dir: TempDir,
-    fabricd: Child,
     pub name: String,
 }
 
@@ -72,8 +74,6 @@ impl Drop for Node {
         if std::thread::panicking() {
             self.print_consoles();
         }
-        drop(self.fabricd.kill());
-        drop(self.fabricd.wait());
     }
 }
 
@@ -92,7 +92,7 @@ impl Node {
         for (variable, value) in settings {
             command.env(variable, value);
         }
-        let node = Self { fabricd: command.spawn().unwrap(), dir, name: name.into() };
+        let node = Self { fabricd: ProcessTree::spawn(&mut command), dir, name: name.into() };
         for _ in 0..TRIES {
             if send_daemon_request(&node.socket(), &DaemonControlReq::Status).await.is_ok() {
                 return node;

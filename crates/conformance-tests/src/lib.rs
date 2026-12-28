@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Shared cross-repository golden vector conformance suite & 17-trait contract tests.
 
+#[cfg(unix)]
+pub mod process_tree;
+
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use fabric_schema::clock::LeaseTimingPolicy;
