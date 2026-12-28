@@ -98,6 +98,8 @@ struct Held {
     is_leaving: bool,
     /// The microVM is to run again when the lease is back.
     is_stopped: bool,
+    /// The host that keeps the disk of the microVM warm.
+    standby: Option<HostId>,
 }
 
 impl Held {
@@ -216,6 +218,11 @@ impl VmLeases {
     /// The processors of `vm_name` were started.
     pub(crate) fn runs(&self, vm_name: &str) {
         self.change(vm_name, |held| held.is_stopped = false);
+    }
+
+    /// Have the next renewal of the lease of `vm_name` record `standby`.
+    pub(crate) fn set_standby(&self, vm_name: &str, standby: Option<HostId>) {
+        self.change(vm_name, |held| held.standby = standby);
     }
 
     fn change(&self, vm_name: &str, change: impl FnOnce(&mut Held)) {
@@ -392,7 +399,7 @@ impl FabricDaemon {
             known.clone().filter(|known| known.is_held && known.authorities.current.len() < AUTHORITIES)
         {
             let granted_at = Some(BootTime::now());
-            let held = Held { token, authorities, granted_at, is_leaving: false, is_stopped: false };
+            let held = Held { token, authorities, granted_at, is_leaving: false, is_stopped: false, standby: None };
             lock(&leases.held).insert(vm_name.to_owned(), held);
             return Ok(busy);
         }
@@ -415,6 +422,7 @@ impl FabricDaemon {
             granted_at: Some(taken.asked_at),
             is_leaving: false,
             is_stopped: false,
+            standby: None,
         };
         lock(&leases.held).insert(vm_name.to_owned(), held);
         Ok(busy)
@@ -466,7 +474,7 @@ impl FabricDaemon {
         leases.set_held(vm_name, false).await?;
         leases.change(vm_name, |held| (held.token, held.is_leaving) = (token, true));
         let (asker, key) = (self.lease_asker(), vm_key(vm_name));
-        renew_lease(&asker, &key, &held.authorities, token, DEFAULT_VM_LEASE_TTL_MS, Some(target))
+        renew_lease(&asker, &key, &held.authorities, token, DEFAULT_VM_LEASE_TTL_MS, Some(target), held.standby)
             .await
             .map(drop)
             .map_err(|_| FabricError::Denied(format!("no majority of the authorities lets '{vm_name}' move")))
@@ -513,7 +521,7 @@ impl FabricDaemon {
         }
         let Ok(token) = next_token(vm_name, held.token) else { return };
         let (asker, key) = (self.lease_asker(), vm_key(vm_name));
-        if renew_lease(&asker, &key, &held.authorities, token, DEFAULT_VM_LEASE_TTL_MS, Some(source)).await.is_err() {
+        if renew_lease(&asker, &key, &held.authorities, token, DEFAULT_VM_LEASE_TTL_MS, Some(source), None).await.is_err() {
             eprintln!("fabricd: no majority of the authorities lets '{vm_name}' go back to its source");
         }
     }
@@ -548,7 +556,7 @@ impl FabricDaemon {
             sessions.get(vm_name).filter(|session| session.role == "active").and_then(|session| session.lease.as_ref()).map(|lease| lease.shadow_host)
         };
         let (asker, key) = (self.lease_asker(), vm_key(vm_name));
-        let renewed = renew_lease(&asker, &key, &held.authorities, held.token, DEFAULT_VM_LEASE_TTL_MS, shadow).await;
+        let renewed = renew_lease(&asker, &key, &held.authorities, held.token, DEFAULT_VM_LEASE_TTL_MS, shadow, held.standby).await;
         match renewed {
             Ok(renewed) => {
                 leases.change(vm_name, |now| {

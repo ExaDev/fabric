@@ -158,7 +158,7 @@ impl WorkspaceTurn {
 
     async fn renew(&mut self) -> FabricResult<Renewed> {
         let asker = self.daemon.lease_asker();
-        let renewed = renew_lease(&asker, &self.key, &self.authorities, self.token, DEFAULT_VM_LEASE_TTL_MS, None)
+        let renewed = renew_lease(&asker, &self.key, &self.authorities, self.token, DEFAULT_VM_LEASE_TTL_MS, None, None)
             .await
             .map_err(|_| FabricError::Denied(format!("no majority lets this host publish the workspace '{}'", self.id)))?;
         self.asked_at = renewed.asked_at;
