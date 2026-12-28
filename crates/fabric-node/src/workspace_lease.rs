@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::{FencingToken, TargetKind};
 use fabric_traits::{FabricError, FabricResult};
@@ -18,13 +17,10 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, WorkspaceSyncPushReq};
-use crate::failover::DEFAULT_VM_LEASE_TTL_MS;
-use crate::lease_grant::{Authorities, LeaseKey, Renewed, release_lease, renew_lease, take_lease};
-use crate::vm_lease::{Decided, next_token};
+use crate::held_lease::HeldLease;
+use crate::lease_grant::LeaseKey;
+use crate::vm_lease::next_token;
 use crate::workspace::WorkspaceBundleManifest;
-
-/// The age from which a holder renews the lease. Two renewals can fail before it runs out.
-const RENEW_AFTER_MS: u64 = 2_000;
 
 /// How long a peer has to say what state it has.
 const ANSWER_LIMIT: Duration = Duration::from_secs(2);
@@ -116,10 +112,7 @@ impl SharedWorkspaces {
 pub(crate) struct WorkspaceTurn {
     daemon: FabricDaemon,
     id: String,
-    key: LeaseKey,
-    authorities: Authorities,
-    token: FencingToken,
-    asked_at: BootTime,
+    lease: HeldLease,
     _turn: OwnedMutexGuard<()>,
 }
 
@@ -133,8 +126,8 @@ impl WorkspaceTurn {
         let (me, shared) = (self.daemon.identity.host_id, self.daemon.workspaces.of(&self.id));
         let mut known = shared.known.lock().await;
         let mut includes = known.latest().map_or_else(BTreeMap::new, |latest| latest.publication.includes.clone());
-        includes.insert(me, self.token);
-        let publication = Publication { token: self.token, includes };
+        includes.insert(me, self.lease.token());
+        let publication = Publication { token: self.lease.token(), includes };
         let request = WorkspaceSyncPushReq {
             workspace_id: Some(self.id.clone()),
             manifest: manifest.clone(),
@@ -148,37 +141,11 @@ impl WorkspaceTurn {
 
     /// Renew the lease if it is due. Returns whether this host still has it.
     pub(crate) async fn keep(&mut self) -> bool {
-        let age_ms = BootTime::now().saturating_sub_ms(self.asked_at);
-        age_ms < RENEW_AFTER_MS || self.renew().await.is_ok() || age_ms < DEFAULT_VM_LEASE_TTL_MS
+        self.lease.keep().await
     }
 
     pub(crate) async fn give_back(self) {
-        release_lease(&self.daemon.lease_asker(), &self.key, &self.authorities, self.token).await;
-    }
-
-    async fn renew(&mut self) -> FabricResult<Renewed> {
-        let asker = self.daemon.lease_asker();
-        let renewed = renew_lease(&asker, &self.key, &self.authorities, self.token, DEFAULT_VM_LEASE_TTL_MS, None, None)
-            .await
-            .map_err(|_| FabricError::Denied(format!("no majority lets this host publish the workspace '{}'", self.id)))?;
-        self.asked_at = renewed.asked_at;
-        Ok(renewed)
-    }
-
-    /// Move the lease to the authorities that the members of the fabric call for, as far as those answer.
-    async fn move_on(&mut self) -> FabricResult<()> {
-        let mut renewed = if self.authorities.next.is_some() {
-            self.renew().await?
-        } else {
-            Renewed { asked_at: self.asked_at, may_finish_move: false, highest: self.token }
-        };
-        while let Some(step) = self.daemon.next_step(&self.key, &self.authorities, self.token, &renewed).await? {
-            (self.authorities, self.token) = (step, next_token(&self.key.name, renewed.highest)?);
-            renewed = self.renew().await?;
-        }
-        let decided = Decided { authorities: self.authorities.clone(), token: self.token };
-        self.daemon.vm_leases.learn(vec![(self.key.clone(), decided)]).await;
-        Ok(())
+        self.lease.give_back().await;
     }
 }
 
@@ -193,28 +160,12 @@ impl FabricDaemon {
         let turn = Arc::clone(&shared.turn).lock_owned().await;
         let nothing = FencingToken::new(0, 0);
         let latest = shared.known.lock().await.token().unwrap_or(nothing);
-        let key = workspace_key(id);
-        let (authorities, known) = match self.vm_leases.decided(&key) {
-            Some(decided) => (decided.authorities, decided.token.max(latest)),
-            None => (self.wanted_authorities(&key)?.into(), latest),
-        };
-        let taken = take_lease(&self.lease_asker(), &key, &authorities, known, DEFAULT_VM_LEASE_TTL_MS).await?;
+        let lease = HeldLease::take(self, workspace_key(id), latest).await?;
         // Every host that publishes takes a token, so there is nothing in between two that follow each other.
-        let may_be_behind = taken.token != next_token(&key.name, latest)?;
-        let mut turn = WorkspaceTurn {
-            daemon: self.clone(),
-            id: id.to_owned(),
-            key,
-            authorities: taken.authorities,
-            token: taken.token,
-            asked_at: taken.asked_at,
-            _turn: turn,
-        };
-        let ready = async {
-            turn.move_on().await?;
-            if may_be_behind { self.catch_up_workspace(id).await } else { Ok(false) }
-        };
-        match ready.await {
+        let may_be_behind = lease.taken_with() != next_token(id, latest)?;
+        let turn = WorkspaceTurn { daemon: self.clone(), id: id.to_owned(), lease, _turn: turn };
+        let caught_up = if may_be_behind { self.catch_up_workspace(id).await } else { Ok(false) };
+        match caught_up {
             Ok(was_behind) => Ok((turn, was_behind)),
             Err(e) => {
                 turn.give_back().await;
