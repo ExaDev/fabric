@@ -111,9 +111,22 @@ mod tests {
 
             // The same pages again are no more pages, and the last page of the span is one.
             free.insert(start + PAGE_BYTES, 2 * PAGE_BYTES);
-            free.insert(start + len as u64 - PAGE_BYTES, u64::MAX);
+            // What is behind the span may be the start of the other one, and a part of a page is none.
+            free.insert(start + len as u64 - PAGE_BYTES, 2 * PAGE_BYTES - 1);
             assert_eq!(free.bytes(), 3 * PAGE_BYTES);
         }
+    }
+
+    #[test]
+    fn one_range_can_name_pages_of_the_base_and_of_the_hotplug_region() {
+        let mem = CoreVmmMemory::new_mock_with_hotplug(1 << 20, BLOCK as usize);
+        let last = mem.ram_base_gpa() + mem.ram_len() as u64 - PAGE_BYTES;
+        let mut free = FreePages::none_of(&mem);
+        free.insert(last, mem.hotplug_base_gpa() + PAGE_BYTES - last);
+        assert_eq!(free.bytes(), 2 * PAGE_BYTES);
+        assert!(free.covers(last, PAGE_BYTES as usize) && free.covers(mem.hotplug_base_gpa(), PAGE_BYTES as usize));
+        free.insert(last, u64::MAX);
+        assert_eq!(free.bytes(), PAGE_BYTES + BLOCK);
     }
 
     #[test]
