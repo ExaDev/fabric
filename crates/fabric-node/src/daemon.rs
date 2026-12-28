@@ -885,6 +885,16 @@ pub enum DaemonControlReq {
         #[n(0)]
         template: String,
     },
+    /// Start a microVM on this host from a template, which is `scale_from = checkpoint_cow`. It has the memory, the disk and the workspace of the template at the capture, and an identity, addresses and random numbers of its own. Its disk goes with it. Answered with `VmInfo`.
+    #[n(67)]
+    VmScaleFrom {
+        /// `template` of `VmTemplate`. Any other checkpoint is refused.
+        #[n(0)]
+        template: String,
+        /// The name of the new microVM.
+        #[n(1)]
+        vm_name: String,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -4647,8 +4657,14 @@ impl FabricDaemon {
             }
             #[cfg(unix)]
             DaemonControlReq::VmRetireTemplate { template } => acknowledge(self.retire_template(template).await),
+            #[cfg(unix)]
+            DaemonControlReq::VmScaleFrom { template, vm_name } => {
+                answer_with(self.scale_from(template, vm_name).await, DaemonControlResp::VmInfo)
+            }
             #[cfg(not(unix))]
-            DaemonControlReq::VmCaptureTemplate { .. } | DaemonControlReq::VmRetireTemplate { .. } => {
+            DaemonControlReq::VmCaptureTemplate { .. }
+            | DaemonControlReq::VmRetireTemplate { .. }
+            | DaemonControlReq::VmScaleFrom { .. } => {
                 DaemonControlResp::Error { message: "only core.kvm has templates, which needs Linux".into() }
             }
             DaemonControlReq::RevokePeer { host_id_hex } => {
@@ -4998,7 +5014,7 @@ impl FabricDaemon {
         }
     }
 
-    fn validate_safe_vm_name(name: &str) -> FabricResult<()> {
+    pub(crate) fn validate_safe_vm_name(name: &str) -> FabricResult<()> {
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -5201,14 +5217,21 @@ impl FabricDaemon {
                     "vm {vm_id_hex} has no interactive AF_VSOCK agent socket"
                 ))
             })?;
-        let mut stream = Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await?;
+        let answer = Self::ask_agent_at(&sock, req).await;
+        if starts_a_command(req) {
+            self.output_holds.of(vm_id_hex).pass().await?;
+        }
+        answer
+    }
+
+    /// Ask the guest agent behind the vsock proxy at `sock`.
+    #[cfg(unix)]
+    pub(crate) async fn ask_agent_at(sock: &Path, req: &GuestAgentReq) -> FabricResult<GuestAgentResp> {
+        let mut stream = Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT).await?;
         let encoded = minicbor::to_vec(req)
             .map_err(|e| FabricError::InvalidState(format!("encode guest rpc: {e}")))?;
         write_framed_bytes(&mut stream, &encoded).await?;
         let raw = read_framed_bytes(&mut stream).await?;
-        if starts_a_command(req) {
-            self.output_holds.of(vm_id_hex).pass().await?;
-        }
         minicbor::decode(&raw)
             .map_err(|e| FabricError::InvalidState(format!("decode guest rpc resp: {e}")))
     }

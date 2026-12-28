@@ -168,7 +168,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (LEASE_RENEWALS, &[], &[PeerFrameOp::LeaseRenewal]),
     (DORMANT_SESSIONS, &[(64, None)], &[PeerFrameOp::VmDormantRemote, PeerFrameOp::SessionWake]),
     (WAL_JOURNAL, &[], &[PeerFrameOp::WalStore, PeerFrameOp::WalStoreBackground]),
-    (VM_TEMPLATES, &[(65, None), (66, None)], &[]),
+    (VM_TEMPLATES, &[(65, None), (66, None), (67, None)], &[]),
 ];
 
 /// Every name, as a daemon reports them.

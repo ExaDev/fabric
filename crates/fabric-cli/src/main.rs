@@ -522,6 +522,14 @@ enum TemplateSubCmd {
         /// The id or the name of the microVM.
         vm: String,
     },
+    /// Start a microVM on this host from a template. It has an identity, addresses and a disk of its own.
+    Clone {
+        /// The template, as `capture` prints it.
+        template: String,
+        /// The name of the new microVM.
+        #[arg(long)]
+        name: String,
+    },
     /// Let clones start from a template no more. Those that run go on.
     Retire {
         /// The template, as `capture` prints it.
@@ -2214,6 +2222,7 @@ async fn dispatch_daemon_or_probe(
             VmSubCmd::Template(command) => {
                 let request = match command {
                     TemplateSubCmd::Capture { vm } => DaemonControlReq::VmCaptureTemplate { vm },
+                    TemplateSubCmd::Clone { template, name } => DaemonControlReq::VmScaleFrom { template, vm_name: name },
                     TemplateSubCmd::Retire { template } => DaemonControlReq::VmRetireTemplate { template },
                 };
                 match send_daemon_request(socket_path, &request).await.map_err(|e| e.to_string())? {
@@ -2225,6 +2234,11 @@ async fn dispatch_daemon_or_probe(
                             format!("vm template {template} root={root}")
                         })
                     }
+                    DaemonControlResp::VmInfo(info) => Ok(if json {
+                        serde_json::json!({ "vm_id_hex": info.vm_id_hex, "vm_name": info.vm_name }).to_string()
+                    } else {
+                        format!("vm id={}", info.vm_id_hex)
+                    }),
                     DaemonControlResp::Ack if json => Ok(serde_json::json!({ "retired": true }).to_string()),
                     DaemonControlResp::Ack => Ok("vm template retired".into()),
                     DaemonControlResp::Error { message } => Err(message),

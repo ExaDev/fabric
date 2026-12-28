@@ -84,6 +84,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 64 | `VmDormant` | used |
 | 65 | `VmCaptureTemplate` | used |
 | 66 | `VmRetireTemplate` | used |
+| 67 | `VmScaleFrom` | used |
 
 ## `DaemonControlResp`
 
@@ -304,6 +305,7 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 26 | `FreezeWorkloads` | used |
 | 27 | `ThawWorkloads` | used |
 | 28 | `PrepareTemplate` | used |
+| 29 | `Diverge` | used |
 
 ## `GuestAgentResp`
 
