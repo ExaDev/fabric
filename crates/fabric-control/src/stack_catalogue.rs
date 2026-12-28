@@ -160,19 +160,7 @@ impl StackCatalogue {
             stacks.insert(record.stack_id.clone(), record);
         }
         let known = root_ref.is_some();
-        let root_ref = root_ref.unwrap_or_else(|| RootRefRecord {
-            root_id: STACK_ROOT_ID,
-            cas_root: digest_of(&[]),
-            gc_epoch: 0,
-            g_commit: 0,
-            g_cleared: 0,
-            write_epoch: 0,
-            folded_roots: Vec::new(),
-            storage_roll_epoch: 0,
-            active_rolled_c1_signed: false,
-            barrier_cleared: false,
-            amnesia_until_boot: BootTime::from_millis(0),
-        });
+        let root_ref = root_ref.unwrap_or_else(|| RootRefRecord::new(STACK_ROOT_ID));
         if known {
             quorum.append_root_ref(root_ref.clone()).await?;
         }
@@ -350,33 +338,11 @@ impl StackCatalogue {
     async fn fold_root_ref(&mut self) -> FabricResult<()> {
         let roots: BTreeSet<Digest32> =
             self.stacks.values().flat_map(StackRecord::roots).collect();
-        let folded_roots: Vec<Digest32> = roots.into_iter().collect();
-        if folded_roots == self.root_ref.folded_roots {
-            return Ok(());
-        }
-        let commit = self.root_ref.gc_epoch + 1;
-        let next = RootRefRecord {
-            cas_root: digest_of(&folded_roots),
-            gc_epoch: commit,
-            g_commit: commit,
-            write_epoch: self.root_ref.write_epoch + 1,
-            folded_roots,
-            // What this record unpins is reclaimed once a barrier has passed that began after it.
-            barrier_cleared: false,
-            ..self.root_ref.clone()
-        };
+        let Some(next) = self.root_ref.followed_by(roots) else { return Ok(()) };
         self.quorum.append_root_ref(next.clone()).await?;
         self.root_ref = next;
         Ok(())
     }
-}
-
-fn digest_of(roots: &[Digest32]) -> Digest32 {
-    let mut hasher = blake3::Hasher::new();
-    for root in roots {
-        hasher.update(&root.0);
-    }
-    Digest32(*hasher.finalize().as_bytes())
 }
 
 /// The nodes of the release `left` whose volumes `entered` wants snapshotted. A node that only `entered` has holds nothing yet.

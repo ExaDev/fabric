@@ -7,7 +7,7 @@ pub mod kvm_snapshot;
 pub mod loops;
 
 use fabric_schema::clock::BootTime;
-use fabric_schema::lease::{Digest32, StackReleaseSpec};
+use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
 use fabric_schema::runtime::CheckpointAbi;
 use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,19 @@ struct PersistedDag {
     /// Overlay depths, where not zero, of the checkpoints that left the ring, because a session can still build on one of them. A file without this field was written before any depth was kept.
     #[serde(default)]
     evicted_overlay_depths: BTreeMap<String, u32>,
+    /// The checkpoint of each session that clones can start from, by the session. It stays in the ring. A file without this field was written before there were any.
+    #[serde(default)]
+    templates: BTreeMap<String, String>,
+    /// Pins the trees of `templates`.
+    #[serde(default = "no_templates")]
+    template_roots: RootRefRecord,
+}
+
+/// The `root_id` of the `RootRef` records that pin templates.
+const TEMPLATE_ROOT_ID: [u8; 16] = *b"vm-templates/001";
+
+fn no_templates() -> RootRefRecord {
+    RootRefRecord::new(TEMPLATE_ROOT_ID)
 }
 
 /// The most `live-lower` overlays that one view can stack, each a live subscription to the tree below it (architecture section 6.8, `max_overlay_depth`).
@@ -90,6 +103,8 @@ impl CheckpointDag {
             nodes: BTreeMap::new(),
             order: Vec::new(),
             evicted_overlay_depths: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            template_roots: no_templates(),
         });
         Ok(Self { dag_path, inner })
     }
@@ -178,7 +193,68 @@ impl CheckpointDag {
         Ok(())
     }
 
-    /// Commit the snapshot of a `core.kvm` VM in the directory `snapshot` to `cas`, as the next checkpoint of the session `session_id`. The disks of the VM are not in it.
+    /// The template `id`, as long as it is not retired.
+    ///
+    /// # Errors
+    ///
+    /// `FabricError::Denied` for any other checkpoint: one that no guest agreed to can have connections and keys that a clone would share.
+    pub fn template(&self, id: &str) -> FabricResult<&CheckpointNode> {
+        let known = self.inner.templates.values().any(|template| template == id);
+        self.get(id)
+            .filter(|_| known)
+            .ok_or_else(|| FabricError::Denied(format!("{id} is not a template that clones can start from")))
+    }
+
+    /// What pins the trees of the templates that are not retired.
+    pub fn template_roots(&self) -> &RootRefRecord {
+        &self.inner.template_roots
+    }
+
+    /// Make `node`, which is in the graph, the template of its session. The one before it is one no more.
+    fn pin_template(&mut self, node: &CheckpointNode) {
+        self.inner.templates.insert(node.session_id.clone(), node.checkpoint_id.clone());
+        self.fold_templates();
+    }
+
+    fn fold_templates(&mut self) {
+        let templates = self.inner.templates.values();
+        let roots = templates.filter_map(|id| self.inner.nodes.get(id)).map(|node| node.cas_root).collect();
+        if let Some(next) = self.inner.template_roots.followed_by(roots) {
+            self.inner.template_roots = next;
+        }
+    }
+
+    /// Let clones start from the template `id` no more. Its checkpoint stays as long as any other.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::template`], and when the graph cannot be written.
+    pub async fn retire_template(&mut self, cas: &dyn CasLeaseStore, id: &str) -> FabricResult<()> {
+        self.update(cas, |dag, _| {
+            dag.template(id)?;
+            dag.inner.templates.retain(|_, template| template != id);
+            dag.fold_templates();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Commit the snapshot of a `core.kvm` VM like [`Self::commit_kvm_snapshot`], as the template that clones of the session start from, until another one takes its place or it is retired. The guest must have been made ready to be captured.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::commit_kvm_snapshot`].
+    pub async fn commit_kvm_template(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        snapshot: &Path,
+        session_id: &str,
+        metadata: BTreeMap<String, String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.commit(cas, snapshot, session_id, metadata, Self::pin_template).await
+    }
+
+    /// Commit the snapshot of a `core.kvm` VM in the directory `snapshot` to `cas`, as the next checkpoint of the session `session_id`. The disk of the VM is in it if the directory has it as [`kvm_snapshot::DISK`].
     ///
     /// # Errors
     ///
@@ -188,13 +264,27 @@ impl CheckpointDag {
         cas: &dyn CasLeaseStore,
         snapshot: &Path,
         session_id: &str,
+        metadata: BTreeMap<String, String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.commit(cas, snapshot, session_id, metadata, |_, _| ()).await
+    }
+
+    /// Commit a snapshot, and do `then` with its checkpoint before anything else changes the graph.
+    async fn commit(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        snapshot: &Path,
+        session_id: &str,
         mut metadata: BTreeMap<String, String>,
+        then: impl FnOnce(&mut Self, &CheckpointNode),
     ) -> FabricResult<CheckpointNode> {
         let cas_root = kvm_snapshot::ingest(cas, snapshot).await?;
         metadata.insert(CHECKPOINT_ABI.into(), format!("{:?}", CheckpointAbi::KvmDirtyRam));
         self.update(cas, |dag, fsync_epoch| {
             let parent = dag.latest_for_session(session_id).map(|node| node.checkpoint_id.clone());
-            dag.append(parent, session_id.into(), cas_root, fsync_epoch, None, None, metadata)
+            let node = dag.append(parent, session_id.into(), cas_root, fsync_epoch, None, None, metadata)?;
+            then(dag, &node);
+            Ok(node)
         })
         .await
     }
@@ -282,9 +372,9 @@ impl CheckpointDag {
         };
 
         self.inner.order.push(checkpoint_id.clone());
-        self.inner.nodes.insert(checkpoint_id, node.clone());
+        self.inner.nodes.insert(checkpoint_id.clone(), node.clone());
 
-        // Enforce checkpoint_ring_cap while never deleting nodes referenced as parents/overlays if above half cap.
+        // The oldest that is no parent of another goes first, and then the oldest. The new one and the templates stay.
         let mut protected: BTreeSet<String> = BTreeSet::new();
         for n in self.inner.nodes.values() {
             if let Some(p) = &n.parent_id {
@@ -292,7 +382,10 @@ impl CheckpointDag {
             }
         }
         while self.inner.order.len() > self.inner.ring_cap {
-            if let Some(pos) = self.inner.order.iter().position(|id| !protected.contains(id)) {
+            let may_go = |id: &String| *id != checkpoint_id && !self.inner.templates.values().any(|template| template == id);
+            let order = &self.inner.order;
+            let oldest = order.iter().position(|id| may_go(id) && !protected.contains(id)).or_else(|| order.iter().position(may_go));
+            if let Some(pos) = oldest {
                 let evicted = self.inner.order.remove(pos);
                 let depth = self.overlay_depth(&evicted);
                 self.inner.nodes.remove(&evicted);
@@ -605,6 +698,19 @@ mod tests {
         assert_eq!(dag.overlay_depth(&flat), 0);
         let next = record_overlay(&mut dag, &flat, "sess-next", "live-lower").unwrap();
         assert_eq!(dag.overlay_depth(&next), 1);
+    }
+
+    #[test]
+    fn the_ring_keeps_the_newest_checkpoint_of_a_long_session() {
+        const CAP: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), CAP).unwrap();
+        let mut head = record_plain(&mut dag, None, "sess").unwrap();
+        for _ in 0..2 * CAP {
+            head = record_plain(&mut dag, Some(&head), "sess").unwrap();
+            assert_eq!(dag.latest_for_session("sess").unwrap().checkpoint_id, head);
+        }
+        assert_eq!(dag.inner.nodes.len(), CAP);
     }
 
     #[test]

@@ -143,12 +143,56 @@ pub struct RootRefRecord {
 }
 
 impl RootRefRecord {
+    /// The record called `root_id` that pins nothing yet.
+    pub fn new(root_id: [u8; 16]) -> Self {
+        Self {
+            root_id,
+            cas_root: digest_of(&[]),
+            gc_epoch: 0,
+            g_commit: 0,
+            g_cleared: 0,
+            write_epoch: 0,
+            folded_roots: Vec::new(),
+            storage_roll_epoch: 0,
+            active_rolled_c1_signed: false,
+            barrier_cleared: false,
+            amnesia_until_boot: BootTime::from_millis(0),
+        }
+    }
+
+    /// The record that follows this one to pin `roots` and nothing else, or `None` if this one does that.
+    pub fn followed_by(&self, roots: BTreeSet<Digest32>) -> Option<Self> {
+        let folded_roots: Vec<Digest32> = roots.into_iter().collect();
+        if folded_roots == self.folded_roots {
+            return None;
+        }
+        let commit = self.gc_epoch + 1;
+        Some(Self {
+            cas_root: digest_of(&folded_roots),
+            gc_epoch: commit,
+            g_commit: commit,
+            write_epoch: self.write_epoch + 1,
+            folded_roots,
+            // What this record unpins is reclaimed once a barrier has passed that began after it.
+            barrier_cleared: false,
+            ..self.clone()
+        })
+    }
+
     /// Enforce the `gc_epoch >= G_cleared + 2` + `barrier_cleared` + `amnesia_until_boot` safety gate.
     pub fn can_reclaim_unreferenced_chunks(&self, now: BootTime) -> bool {
         self.barrier_cleared
             && self.gc_epoch >= self.g_cleared.saturating_add(2)
             && now.as_millis() >= self.amnesia_until_boot.as_millis()
     }
+}
+
+fn digest_of(roots: &[Digest32]) -> Digest32 {
+    let mut hasher = blake3::Hasher::new();
+    for root in roots {
+        hasher.update(&root.0);
+    }
+    Digest32(*hasher.finalize().as_bytes())
 }
 
 /// Policy controlling stateful volume behavior during `StackRelease` upgrades/rollbacks.
