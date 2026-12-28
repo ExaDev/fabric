@@ -239,6 +239,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 94 | `LedgerCheckpoint` | used |
 | 95 | `RamByDigest` | reserved for ExaDev/fabric#95 |
 | 96 | `LeaseAsk` | used |
+| 97 | `WorkspaceLatest` | used |
 
 ## `PeerMeta`
 

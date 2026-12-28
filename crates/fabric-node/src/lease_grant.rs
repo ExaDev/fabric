@@ -229,17 +229,17 @@ struct Grant {
 }
 
 impl Grant {
-    fn has_run_out(&self, policy: &LeaseTimingPolicy, now: BootTime) -> bool {
-        // Between two hosts a split looks the same as a crash from either side, so only the holder ends the lease.
-        if self.lease.authorities.current.len() < AUTHORITIES {
+    fn has_run_out(&self, kind: &TargetKind, policy: &LeaseTimingPolicy, now: BootTime) -> bool {
+        // Between two hosts a split looks the same as a crash from either side, so only the holder ends the lease of what runs. Whoever writes to a volume is refused by its token once there is a newer one.
+        if self.lease.authorities.current.len() < AUTHORITIES && *kind != TargetKind::Volume {
             return false;
         }
         let ttl_ms = if self.is_from_disk { policy.t_max_ms } else { self.lease.ttl_ms };
         now.saturating_sub_ms(BootTime::from_millis(self.contact_ms)) >= ttl_ms.saturating_add(policy.epsilon_ms)
     }
 
-    fn is_free_for(&self, host: HostId, policy: &LeaseTimingPolicy, now: BootTime) -> bool {
-        self.lease.is_released || self.lease.successor == Some(host) || self.has_run_out(policy, now)
+    fn is_free_for(&self, kind: &TargetKind, host: HostId, policy: &LeaseTimingPolicy, now: BootTime) -> bool {
+        self.lease.is_released || self.lease.successor == Some(host) || self.has_run_out(kind, policy, now)
     }
 }
 
@@ -343,7 +343,7 @@ impl GrantLedger {
             let is_holder = recorded.holder == wanted.holder && !recorded.is_released;
             // Without this authority, a majority recorded the step in between, so what this one has protects nobody any more.
             let is_outdated = wanted.authorities.step > recorded.authorities.step + 1;
-            if !is_holder && !is_outdated && !grant.is_free_for(wanted.holder, &self.policy, now) {
+            if !is_holder && !is_outdated && !grant.is_free_for(&key.kind, wanted.holder, &self.policy, now) {
                 return Verdict::Held;
             }
             // A renewal has the recorded token. Whoever takes the lease or moves it needs one that nobody had before.

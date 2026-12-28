@@ -53,8 +53,8 @@ pub(crate) fn vm_key(vm_name: &str) -> LeaseKey {
     LeaseKey { kind: TargetKind::ComputeSession, name: vm_name.to_owned() }
 }
 
-fn next_token(vm_name: &str, token: FencingToken) -> FabricResult<FencingToken> {
-    token.next_seq().map_err(|e| FabricError::InvalidState(format!("the token of the lease '{vm_name}': {e}")))
+pub(crate) fn next_token(name: &str, token: FencingToken) -> FabricResult<FencingToken> {
+    token.next_seq().map_err(|e| FabricError::InvalidState(format!("the token of the lease '{name}': {e}")))
 }
 
 /// Who decides on a lease, as hosts tell each other.
@@ -364,7 +364,7 @@ impl FabricDaemon {
         Ok(vote)
     }
 
-    fn lease_asker(&self) -> Arc<dyn AskAuthority> {
+    pub(crate) fn lease_asker(&self) -> Arc<dyn AskAuthority> {
         Arc::new(AsHost(self.clone()))
     }
 
@@ -580,27 +580,41 @@ impl FabricDaemon {
         }
     }
 
-    /// Have the authorities that the members of the fabric call for by now decide on the lease of `vm_name`, one step at a time. The renewal after this asks them.
+    /// The next step of a move of the lease `key` to the authorities that the members of the fabric call for by now, if there is one to take. This host has the lease with `token` from `authorities`, which `renewed` it last.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidState` when the key cannot be encoded.
+    pub(crate) async fn next_step(
+        &self,
+        key: &LeaseKey,
+        authorities: &Authorities,
+        token: FencingToken,
+        renewed: &Renewed,
+    ) -> FabricResult<Option<Authorities>> {
+        let Authorities { current, next, .. } = authorities;
+        let wanted = self.wanted_authorities(key)?;
+        // A lease that runs out does not go back to authorities that never let it.
+        let stays = wanted.len() < AUTHORITIES || wanted == *current;
+        Ok(match next {
+            Some(_) if renewed.may_finish_move => authorities.finish_move(),
+            // One of them has a higher token from a host that failed to take the lease, and grants no lower one.
+            Some(next) if *next == wanted => (renewed.highest > token).then(|| authorities.clone()),
+            // One of the next ones has left the fabric, and would never answer.
+            Some(_) if stays => Some(authorities.cancel_move()),
+            None if stays => None,
+            _ => self.can_all_vote(&wanted).await.then(|| authorities.begin_move(wanted)),
+        })
+    }
+
+    /// Take the next step of a move of the lease of `vm_name`. The renewal after this asks the authorities of that step.
     ///
     /// # Errors
     ///
     /// Those of recording the step, which is then not taken.
     async fn move_vm_lease_on(&self, vm_name: &str, held: &Held, renewed: &Renewed) -> FabricResult<()> {
-        let leases = &self.vm_leases;
-        let Authorities { current, next, .. } = &held.authorities;
-        let key = vm_key(vm_name);
-        let wanted = self.wanted_authorities(&key)?;
-        // A lease that runs out does not go back to authorities that never let it.
-        let stays = wanted.len() < AUTHORITIES || wanted == *current;
-        let authorities = match next {
-            Some(_) if renewed.may_finish_move => held.authorities.finish_move(),
-            // One of them has a higher token from a host that failed to take the lease, and grants no lower one.
-            Some(next) if *next == wanted => (renewed.highest > held.token).then(|| held.authorities.clone()),
-            // One of the next ones has left the fabric, and would never answer.
-            Some(_) if stays => Some(held.authorities.cancel_move()),
-            None if stays => None,
-            _ => self.can_all_vote(&wanted).await.then(|| held.authorities.begin_move(wanted)),
-        };
+        let (leases, key) = (&self.vm_leases, vm_key(vm_name));
+        let authorities = self.next_step(&key, &held.authorities, held.token, renewed).await?;
         let Some(authorities) = authorities else { return Ok(()) };
         // Neither a move of the microVM nor another take is under way, and none begins before this is recorded.
         let Ok(_changing) = leases.changing.try_lock() else { return Ok(()) };
@@ -623,7 +637,7 @@ impl FabricDaemon {
     }
 
     /// The authorities of `key` that the members of the fabric call for by now.
-    fn wanted_authorities(&self, key: &LeaseKey) -> FabricResult<Vec<HostId>> {
+    pub(crate) fn wanted_authorities(&self, key: &LeaseKey) -> FabricResult<Vec<HostId>> {
         let mut members = self.authorized_peers.all();
         members.insert(self.identity.host_id);
         authorities_of(key, &members)
@@ -775,4 +789,4 @@ impl FabricDaemon {
 
 #[cfg(all(test, unix))]
 #[path = "vm_lease/tests.rs"]
-mod tests;
+pub(crate) mod tests;

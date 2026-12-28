@@ -1516,6 +1516,9 @@ pub(crate) enum PeerFrameOp {
     /// Ask the receiver, as an authority of a lease, for its vote, a [`crate::lease_grant::LeaseAsk`]. Answered in kind with a [`crate::lease_grant::LeaseVote`].
     #[n(96)]
     LeaseAsk = 96,
+    /// Ask for the newest state that the receiver has of the workspace with this id. Answered in kind with an optional [`crate::workspace_lease::PublishedWorkspace`].
+    #[n(97)]
+    WorkspaceLatest = 97,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1644,6 +1647,9 @@ pub(crate) struct WorkspaceSyncPushReq {
     pub(crate) workspace_id: Option<String>,
     #[n(1)]
     pub(crate) manifest: WorkspaceBundleManifest,
+    /// `None` for a workspace without an id, and from an older peer.
+    #[n(2)]
+    pub(crate) publication: Option<crate::workspace_lease::Publication>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2310,6 +2316,7 @@ pub struct FabricDaemon {
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
     /// The leases without which no persistent microVM runs here, and what this host granted to others.
     pub(crate) vm_leases: Arc<crate::vm_lease::VmLeases>,
+    pub(crate) workspaces: Arc<crate::workspace_lease::SharedWorkspaces>,
     /// The hosts that this one does not reach, as if the network were split.
     #[cfg(test)]
     pub(crate) cut_off: Arc<std::sync::Mutex<BTreeSet<HostId>>>,
@@ -2606,6 +2613,7 @@ impl FabricDaemon {
             cluster_leases: Arc::new(AsyncMutex::new(dormant_leases)),
             sessions: Arc::new(sessions),
             vm_leases,
+            workspaces: Arc::default(),
             #[cfg(test)]
             cut_off: Arc::default(),
             swap_tier,
@@ -3748,23 +3756,7 @@ impl FabricDaemon {
                 let req: WorkspaceSyncPushReq = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode WorkspaceSyncPush: {e}"))
                 })?;
-                let targets: Vec<String> = self
-                    .vms
-                    .lock()
-                    .await
-                    .iter()
-                    .filter(|(_, v)| {
-                        v.workspace_dir.is_some()
-                            && (req.workspace_id.is_none()
-                                || v.info.workspace_id == req.workspace_id)
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                let mut total = 0u64;
-                for vid in targets {
-                    let count = self.hydrate_local_workspace(&vid, &req.manifest).await?;
-                    total = total.saturating_add(u64::from(count));
-                }
+                let total = self.take_workspace_push(req).await?;
                 let bytes = minicbor::to_vec(total)
                     .map_err(|e| FabricError::InvalidState(format!("encode sync count: {e}")))?;
                 Ok((PeerFrameOp::WorkspaceSyncPush, bytes))
@@ -7284,16 +7276,16 @@ impl FabricDaemon {
                     },
                     None => self.peers.lock().await.values().cloned().collect(),
                 };
-                let push_req = WorkspaceSyncPushReq {
-                    workspace_id: manifest.workspace_id.clone(),
-                    manifest,
+                let published = match (&manifest.workspace_id, push_targets.is_empty()) {
+                    (Some(id), false) => self.publish_workspace(vid, id, &manifest).await.map(|(turn, payload)| (Some(turn), payload)),
+                    _ => minicbor::to_vec(&WorkspaceSyncPushReq { workspace_id: None, manifest, publication: None })
+                        .map(|payload| (None, payload))
+                        .map_err(|e| FabricError::InvalidState(format!("encode WorkspaceSyncPush: {e}"))),
                 };
-                let payload = match minicbor::to_vec(&push_req) {
-                    Ok(p) => p,
+                let (turn, payload) = match published {
+                    Ok(published) => published,
                     Err(e) => {
-                        if let Ok(b) = send_resp(GuestFleetResp::Error {
-                            message: format!("encode WorkspaceSyncPush: {e}"),
-                        }) {
+                        if let Ok(b) = send_resp(GuestFleetResp::Error { message: e.to_string() }) {
                             let _ = write_framed_bytes(&mut stream, &b).await;
                         }
                         return Ok(());
@@ -7322,9 +7314,15 @@ impl FabricDaemon {
                             }) {
                                 let _ = write_framed_bytes(&mut stream, &b).await;
                             }
+                            if let Some(turn) = turn {
+                                turn.give_back().await;
+                            }
                             return Ok(());
                         }
                     }
+                }
+                if let Some(turn) = turn {
+                    turn.give_back().await;
                 }
                 if let Ok(b) = send_resp(GuestFleetResp::WorkspaceSynced {
                     files_synced: total_synced,
