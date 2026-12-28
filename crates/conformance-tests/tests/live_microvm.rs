@@ -1083,6 +1083,8 @@ async fn a_guest_is_a_template_once_it_is_warm_and_connected_to_nothing() {
     let thaw = GuestAgentReq::ThawWorkloads { unix_ms: u64::try_from(now.as_millis()).unwrap() };
     assert_eq!(host.ask_agent(&vm, &thaw), GuestAgentResp::Ack);
     host.sh(&vm, TICKS).await;
+    // The agent reaches its host again.
+    host.output(&vm, &["/bin/guest_probe", "export"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
