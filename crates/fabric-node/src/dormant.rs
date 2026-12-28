@@ -295,7 +295,7 @@ impl FabricDaemon {
     /// Enter a connection to `port` of the session of `vm`, which starts for it if it is dormant.
     pub(crate) async fn enter_session(&self, vm: &str, port: u16) -> FabricResult<Entered> {
         loop {
-            tokio::task::yield_now().await;
+            self.await_session(vm).await?;
             // The microVM of a session that woke has another id than before.
             let name = self.session_name(vm).await;
             if let Some(carried) = self.sessions.carry(&name) {
