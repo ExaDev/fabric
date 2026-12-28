@@ -115,7 +115,7 @@ impl OutputHold {
         self.state().is_dropped
     }
 
-    /// How many pieces of output are waiting, without those that [`crate::packet_hold`] leaves to the kernel.
+    /// How many pieces of output are waiting, without the packets that [`crate::packet_hold`] sees to.
     pub(crate) fn held(&self) -> u64 {
         self.state().held
     }

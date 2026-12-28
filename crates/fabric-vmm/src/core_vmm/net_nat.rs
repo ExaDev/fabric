@@ -1127,11 +1127,11 @@ impl CoreVmmNatGateway {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    fn build_guest_udp(
+    pub(in crate::core_vmm) fn build_guest_udp(
         src_ip: [u8; 4],
         src_port: u16,
         dst_ip: [u8; 4],

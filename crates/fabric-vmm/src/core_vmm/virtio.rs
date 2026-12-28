@@ -15,6 +15,7 @@ use fabric_schema::arm64_state::{
 };
 
 use crate::core_vmm::devices::GicSpiShadow;
+use crate::core_vmm::frame_hold::FrameHold;
 use crate::core_vmm::host_tree::{HostAttributes, HostFileKind, HostTree};
 use crate::core_vmm::memory::CoreVmmMemory;
 #[cfg(unix)]
@@ -677,12 +678,14 @@ pub struct VirtioNetDevice {
     #[cfg(unix)]
     rx_rem: Vec<u8>,
     nat: crate::core_vmm::net_nat::CoreVmmNatGateway,
+    frames: FrameHold,
 }
 
 impl VirtioNetDevice {
-    /// A network of the VM with the gateway alone, which passes questions for names to one of `nameservers`. `listener` takes connections that carry the frames of a further host, and does not block.
+    /// A network of the VM with the gateway alone, which gets what `frames` lets go of and passes questions for names to one of `nameservers`. `listener` takes connections that carry the frames of a further host, and does not block.
     pub fn new(
         mac: [u8; 6],
+        frames: FrameHold,
         #[cfg(unix)] listener: Option<UnixListener>,
         nameservers: impl FnMut() -> Vec<SocketAddr> + Send + 'static,
     ) -> Self {
@@ -696,6 +699,35 @@ impl VirtioNetDevice {
             #[cfg(unix)]
             rx_rem: Vec::new(),
             nat: crate::core_vmm::net_nat::CoreVmmNatGateway::new(nameservers),
+            frames,
+        }
+    }
+
+    /// Send on the frames that may leave, to the gateway or else to the further host.
+    fn send_due(&mut self) {
+        for eth in self.frames.take_due() {
+            if self.nat.handle_guest_tx(&eth, self.mac, &mut self.rx_queue) {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                let mut drop_sock = false;
+                if let Some(ref mut s) = self.sock {
+                    let len_b = (eth.len() as u32).to_le_bytes();
+                    let mut frame = Vec::with_capacity(4 + eth.len());
+                    frame.extend_from_slice(&len_b);
+                    frame.extend_from_slice(&eth);
+                    if let Err(e) = s.write_all(&frame) {
+                        if e.kind() != std::io::ErrorKind::WouldBlock {
+                            drop_sock = true;
+                        }
+                    }
+                }
+                if drop_sock {
+                    self.sock = None;
+                    self.rx_rem.clear();
+                }
+            }
         }
     }
 
@@ -820,27 +852,7 @@ impl VirtioDeviceBackend for VirtioNetDevice {
                         if let Some(arp_reply) = Self::maybe_build_arp_reply(eth) {
                             self.rx_queue.push_back(arp_reply);
                         }
-                        if !self.nat.handle_guest_tx(eth, self.mac, &mut self.rx_queue) {
-                            #[cfg(unix)]
-                            {
-                                let mut drop_sock = false;
-                                if let Some(ref mut s) = self.sock {
-                                    let len_b = (eth.len() as u32).to_le_bytes();
-                                    let mut frame = Vec::with_capacity(4 + eth.len());
-                                    frame.extend_from_slice(&len_b);
-                                    frame.extend_from_slice(eth);
-                                    if let Err(e) = s.write_all(&frame) {
-                                        if e.kind() != std::io::ErrorKind::WouldBlock {
-                                            drop_sock = true;
-                                        }
-                                    }
-                                }
-                                if drop_sock {
-                                    self.sock = None;
-                                    self.rx_rem.clear();
-                                }
-                            }
-                        }
+                        self.frames.send(eth);
                     }
                 }
                 q.push_used(mem, head, 0);
@@ -853,6 +865,7 @@ impl VirtioDeviceBackend for VirtioNetDevice {
     }
 
     fn poll_async(&mut self, queues: &mut [VirtQueue], mem: &CoreVmmMemory) -> bool {
+        self.send_due();
         self.nat.poll_rx(self.mac, &mut self.rx_queue);
         self.drain_host_rx();
         if self.rx_queue.is_empty() || queues.is_empty() {
@@ -2532,9 +2545,71 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::Duration;
 
     #[cfg(unix)]
     use crate::guest_owner::OwnerStore;
+
+    #[test]
+    fn a_packet_reaches_a_socket_of_the_host_only_once_its_epoch_is_there() {
+        use crate::core_vmm::frame_hold::FrameHoldChange;
+        use crate::core_vmm::net_nat::{NET_GUEST_IP, tests::build_guest_udp};
+
+        let outside = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // More than a packet between two sockets of one host ever takes.
+        outside.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.connect(outside.local_addr().unwrap()).unwrap();
+        let port = outside.local_addr().unwrap().port();
+        let frames = FrameHold::default();
+        let mut net = VirtioNetDevice::new(
+            [2; 6],
+            frames.clone(),
+            #[cfg(unix)]
+            None,
+            Vec::new,
+        );
+        let mem = CoreVmmMemory::new_mock(256 * 1024);
+        // The first queue is that of the guest to receive with, of which this uses nothing.
+        let mut queues = [setup_rx_ring(&mem, 0, 0), setup_rx_ring(&mem, 4, 512)];
+        let sending = queues[1].clone();
+        let mut sent = 0;
+        mem.write_u16(sending.avail_ring + 2, sent).unwrap();
+        let mut send = |payload: Option<&[u8]>| {
+            if let Some(payload) = payload {
+                let mut packet = vec![0; 12];
+                packet.extend(build_guest_udp(NET_GUEST_IP, 1000, [127, 0, 0, 1], port, payload));
+                let descriptor = sending.desc_table + u64::from(sent) * 16;
+                mem.write_guest(mem.read_u64(descriptor).unwrap(), &packet).unwrap();
+                mem.write_u32(descriptor + 8, packet.len() as u32).unwrap();
+                mem.write_u16(descriptor + 12, 0).unwrap();
+                sent += 1;
+                mem.write_u16(sending.avail_ring + 2, sent).unwrap();
+                net.handle_queue_notify(1, &mut queues, &mem);
+            } else {
+                net.poll_async(&mut queues, &mem);
+            }
+            // Sent after all that the gateway has sent, so it arrives last.
+            other.send(b"last").unwrap();
+            let mut arrived = Vec::new();
+            loop {
+                let mut packet = [0; 16];
+                let length = outside.recv(&mut packet).unwrap();
+                if &packet[..length] == b"last" {
+                    return arrived;
+                }
+                arrived.extend_from_slice(&packet[..length]);
+            }
+        };
+
+        assert_eq!(send(Some(b"free")), b"free");
+        frames.change(FrameHoldChange::Hold);
+        assert_eq!(send(Some(b"held")), b"");
+        frames.change(FrameHoldChange::Plug);
+        assert_eq!(send(None), b"");
+        frames.change(FrameHoldChange::Release);
+        assert_eq!(send(None), b"held");
+    }
 
     fn setup_rx_ring(mem: &CoreVmmMemory, slot_count: u16, buf_len: u32) -> VirtQueue {
         let base = mem.ram_base_gpa() + 0x1000;
