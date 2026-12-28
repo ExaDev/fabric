@@ -8,8 +8,6 @@ use fabric_schema::lease::Digest32;
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
-use crate::vm_lease::Decided;
-
 /// Default lease expiry window (`T_max`) before automatic failover triggers (`10 s`).
 pub const DEFAULT_VM_LEASE_TTL_MS: u64 = 10_000;
 /// How often the owner of a lease renews it with the peers.
@@ -70,10 +68,6 @@ pub struct ClusterVmLease {
     /// `None` while the VM is to run. A host that does not know this field takes the VM of a lost owner over and starts it.
     #[n(18)]
     pub phase: Option<SessionPhase>,
-    /// Who decides which host has the VM. None from a host that does not know of them.
-    #[n(19)]
-    #[serde(default)]
-    pub decided: Option<Decided>,
 }
 
 /// Deterministic Rendezvous (`HRW(wg_vip, epoch)`) selection over candidate hosts.
@@ -228,7 +222,6 @@ mod tests {
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
             phase: None,
-            decided: None,
         }
     }
 

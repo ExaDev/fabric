@@ -237,7 +237,7 @@ impl FabricDaemon {
 
     /// Send `leases` to every peer at once and take in what each knows. Returns those that answered.
     async fn tell_leases(&self, leases: Vec<ClusterVmLease>) -> BTreeSet<HostId> {
-        let news = ClusterLeaseSyncPayload { leases, vips: self.vips.records().await };
+        let news = ClusterLeaseSyncPayload { leases, vips: self.vips.records().await, decided: self.vm_leases.all_decided() };
         let news = match minicbor::to_vec(&news) {
             Ok(news) => news,
             Err(e) => {

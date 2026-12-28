@@ -36,7 +36,8 @@ use crate::failover::{
     ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, elect_standby_shadow,
     remote_lease_blocks_local_boot, should_take_over_expired_lease,
 };
-use crate::lease_grant::AUTHORITIES;
+use crate::lease_grant::{AUTHORITIES, LeaseKey};
+use crate::vm_lease::{Decided, vm_key};
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
 use crate::qos;
@@ -77,6 +78,9 @@ pub(crate) struct ClusterLeaseSyncPayload {
     pub leases: Vec<ClusterVmLease>,
     #[n(1)]
     pub vips: Vec<VipMovedRecord>,
+    /// Who decides on each lease that the sender knows of. None from a host that does not know of them.
+    #[cbor(n(2), default)]
+    pub decided: Vec<(LeaseKey, Decided)>,
 }
 
 impl FabricDaemon {
@@ -686,7 +690,7 @@ impl FabricDaemon {
     ) -> ClusterLeaseSyncPayload {
         let now_ms = BootTime::now().as_millis();
         self.vips.merge(sender_host_id, incoming.vips).await;
-        self.vm_leases.learn(incoming.leases.iter().filter_map(|lease| Some((lease.vm_name.clone(), lease.decided.clone()?)))).await;
+        self.vm_leases.learn(incoming.decided).await;
         {
             let mut leases = self.cluster_leases.lock().await;
             for cand in incoming.leases {
@@ -718,6 +722,7 @@ impl FabricDaemon {
         ClusterLeaseSyncPayload {
             leases: out_leases,
             vips: self.vips.records().await,
+            decided: self.vm_leases.all_decided(),
         }
     }
 
@@ -848,7 +853,6 @@ impl FabricDaemon {
                     active_vm_id_hex: Some(vm_id_hex.clone()),
                     workspace_manifest_cbor: ws_bytes,
                     phase: kept_phase,
-                    decided: self.vm_leases.decided(&vm_name),
                 };
                 leases.insert(vm_name.clone(), (lease, now_ms));
             }
@@ -877,7 +881,7 @@ impl FabricDaemon {
     /// Send `lease` to every peer, and return when each has it or did not answer.
     pub(crate) async fn tell_peers_of(&self, lease: ClusterVmLease) {
         let vm_name = lease.vm_name.clone();
-        let payload = ClusterLeaseSyncPayload { leases: vec![lease], vips: Vec::new() };
+        let payload = ClusterLeaseSyncPayload { leases: vec![lease], vips: Vec::new(), decided: Vec::new() };
         let bytes = match minicbor::to_vec(&payload) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -908,6 +912,7 @@ impl FabricDaemon {
                 .map(|(l, _)| l.clone())
                 .collect(),
             vips: self.vips.records().await,
+            decided: self.vm_leases.all_decided(),
         };
         let Ok(enc) = minicbor::to_vec(&payload_obj) else {
             return;
@@ -973,7 +978,7 @@ impl FabricDaemon {
                 elapsed,
             ) {
                 // Two hosts cannot tell a split from a crash, so neither takes over from the other.
-                if lease.decided.as_ref().is_some_and(|decided| decided.authorities.current.len() < AUTHORITIES) {
+                if self.vm_leases.decided(&vm_key(&lease.vm_name)).is_some_and(|decided| decided.authorities.current.len() < AUTHORITIES) {
                     continue;
                 }
                 if lease.phase.is_some() {
@@ -1040,7 +1045,6 @@ impl FabricDaemon {
             fencing_token: 1,
             lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
             active_vm_id_hex: Some(started),
-            decided: self.vm_leases.decided(&expired.vm_name),
             ..expired.clone()
         };
         self.cluster_leases
@@ -1048,7 +1052,8 @@ impl FabricDaemon {
             .await
             .insert(expired.vm_name.clone(), (new_lease.clone(), now_ms));
         // The connections that wait on the other hosts go on once those hear of it.
-        self.announce(&ClusterLeaseSyncPayload { leases: vec![new_lease], vips: vec![vip] }).await;
+        let taken_over = ClusterLeaseSyncPayload { leases: vec![new_lease], vips: vec![vip], decided: self.vm_leases.all_decided() };
+        self.announce(&taken_over).await;
         Ok(())
     }
 
@@ -1516,11 +1521,11 @@ mod tests {
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
             phase: None,
-            decided: None,
         };
         let payload = ClusterLeaseSyncPayload {
             leases: vec![lease.clone()],
             vips: Vec::new(),
+            decided: Vec::new(),
         };
         let _ = daemon.merge_cluster_lease_sync(owner, payload.clone()).await;
         let ts_initial = daemon

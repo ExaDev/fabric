@@ -392,9 +392,9 @@ impl FabricDaemon {
         if elected != known.meta.host_id {
             return None;
         }
-        // A host that is gone would hold the lease until it runs out.
-        let nothing = minicbor::to_vec(ClusterLeaseSyncPayload { leases: Vec::new(), vips: Vec::new() }).ok()?;
-        self.call_peer_entry(&known, PeerFrameOp::ClusterLeaseSync, nothing).await.ok()?;
+        // A host that is gone would hold the lease until it runs out, and the other one has to know whom to ask for it.
+        let news = ClusterLeaseSyncPayload { leases: Vec::new(), vips: Vec::new(), decided: self.vm_leases.all_decided() };
+        self.call_peer_entry(&known, PeerFrameOp::ClusterLeaseSync, minicbor::to_vec(news).ok()?).await.ok()?;
         Some(known)
     }
 
@@ -453,7 +453,7 @@ impl FabricDaemon {
     }
 
     async fn hear_of(&self, sender: HostId, lease: ClusterVmLease) {
-        let heard = ClusterLeaseSyncPayload { leases: vec![lease], vips: Vec::new() };
+        let heard = ClusterLeaseSyncPayload { leases: vec![lease], vips: Vec::new(), decided: Vec::new() };
         self.merge_cluster_lease_sync(sender, heard).await;
     }
 
@@ -492,7 +492,7 @@ impl FabricDaemon {
             *last_seen_ms = BootTime::now().as_millis();
             lease.clone()
         };
-        self.announce(&ClusterLeaseSyncPayload { leases: vec![changed.clone()], vips: Vec::new() }).await;
+        self.announce(&ClusterLeaseSyncPayload { leases: vec![changed.clone()], vips: Vec::new(), decided: Vec::new() }).await;
         Some(changed)
     }
 
@@ -544,11 +544,10 @@ impl FabricDaemon {
                 lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
                 active_vm_id_hex: Some(vm_id_hex.to_string()),
                 phase: None,
-                decided: self.vm_leases.decided(name),
                 ..woken.clone()
             };
             leases.insert(name.clone(), (lease.clone(), BootTime::now().as_millis()));
-            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip] }
+            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip], decided: self.vm_leases.all_decided() }
         };
         self.sessions.forget(name)?;
         self.announce(&running).await;
@@ -714,7 +713,7 @@ impl FabricDaemon {
             };
             self.sessions.keep(&expired.vm_name, Some(&lease))?;
             leases.insert(expired.vm_name.clone(), (lease.clone(), BootTime::now().as_millis()));
-            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip] }
+            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip], decided: Vec::new() }
         };
         self.announce(&adopted).await;
         Ok(())
@@ -815,6 +814,7 @@ mod tests {
     use crate::ingress::tests::{control, echo, free_address, serve_guest, until};
     use crate::offload::tests::without_boot_files;
     use crate::routes::Route;
+    use crate::vm_lease::vm_key;
     use crate::warm_vms::WarmBoot;
     use crate::workspace::LocalHostCapabilities;
 
@@ -921,7 +921,7 @@ mod tests {
         addresses: [SocketAddr; 2],
         vmm: Arc<FakeVmm>,
         session: String,
-        _witness: Option<FabricDaemon>,
+        witness: Option<FabricDaemon>,
         _dir: tempfile::TempDir,
     }
 
@@ -996,7 +996,7 @@ mod tests {
         for address in addresses {
             assert_eq!(ask(address).await.unwrap(), "question");
         }
-        Fleet { hosts, addresses, vmm, session, _witness: witness, _dir: dir }
+        Fleet { hosts, addresses, vmm, session, witness, _dir: dir }
     }
 
     impl Fleet {
@@ -1243,6 +1243,26 @@ mod tests {
 
         assert!(a.vms.lock().await.contains_key(&id));
         assert_eq!(fleet.lease(a).await.phase, None);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_takes_a_session_over_says_who_decides_on_its_lease() {
+        let fleet = fleet(false, true).await;
+        let [a, b] = &fleet.hosts;
+        let witness = fleet.witness.as_ref().unwrap();
+        let owner_on = async |host: &FabricDaemon| host.cluster_leases.lock().await.get(&fleet.session).map(|(lease, _)| lease.owner_host_id);
+        a.shutdown();
+        until("the third host hears of the new owner", async || {
+            if let Some((_, last_seen_ms)) = b.cluster_leases.lock().await.get_mut(&fleet.session) {
+                // As if the lease had run out.
+                *last_seen_ms = 0;
+            }
+            owner_on(witness).await == Some(b.identity().host_id)
+        })
+        .await;
+        // A host learns this before the lease of the same message, so it has not heard of the owner without it.
+        let decided = |host: &FabricDaemon| host.vm_leases.decided(&vm_key(&fleet.session)).unwrap();
+        assert_eq!(decided(witness), decided(b));
     }
 
     #[tokio::test]

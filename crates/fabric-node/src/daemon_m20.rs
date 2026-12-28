@@ -728,7 +728,6 @@ impl FabricDaemon {
                 active_vm_id_hex: Some(vm_id_hex.to_string()),
                 workspace_manifest_cbor: Vec::new(),
                 phase: None,
-                decided: self.vm_leases.decided(vm_name),
             };
             let now_ms = BootTime::now().as_millis();
             leases.insert(vm_name.to_string(), (lease.clone(), now_ms));
@@ -736,7 +735,7 @@ impl FabricDaemon {
                 .register_vm_endpoint(vm_name, vip6, self.identity.host_id);
             (lease, vip)
         };
-        self.announce(&ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip] }).await;
+        self.announce(&ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip], decided: self.vm_leases.all_decided() }).await;
     }
 
     /// Makes this host the owner of the address of `vm_name`, a microVM without a lease that starts here, and tells the peers. An address that goes with the lease of another host stays with that host.
@@ -751,7 +750,7 @@ impl FabricDaemon {
             let epoch = lease.map_or(0, |lease| lease.epoch);
             self.vips.take_over(vm_name, &self.identity.node_name, epoch).await
         };
-        self.announce(&ClusterLeaseSyncPayload { leases: Vec::new(), vips: vec![vip] }).await;
+        self.announce(&ClusterLeaseSyncPayload { leases: Vec::new(), vips: vec![vip], decided: Vec::new() }).await;
     }
 
     /// Sends `news` to every peer without waiting for it. One that does not get it learns it by gossip.
