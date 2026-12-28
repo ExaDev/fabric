@@ -87,7 +87,8 @@ struct Session {
 /// What this host knows of its sessions beyond their leases.
 #[derive(Debug)]
 pub(crate) struct Sessions {
-    starter: Arc<dyn StartVm>,
+    /// Starts a session that woke, or one whose host is lost.
+    pub(crate) starter: Arc<dyn StartVm>,
     by_name: Mutex<BTreeMap<String, Session>>,
     file: PathBuf,
     /// The leases of the dormant sessions of this host, as they are in `file`.
