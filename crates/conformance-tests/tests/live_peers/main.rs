@@ -9,4 +9,5 @@ mod offload;
 mod rootfs;
 mod shadow;
 mod support;
+mod template;
 mod wake;

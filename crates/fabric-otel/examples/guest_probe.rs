@@ -1,10 +1,13 @@
-//! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, both ends of a TCP connection, and one that holds a lock.
+//! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, both ends of a TCP connection, one that holds a lock, and one that draws random numbers.
 //!
-//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. `keep <address>` takes every connection and `hold <address>` makes one, and both keep them for as long as they run. An address has a port. `lock <path>` makes the file and holds a record lock on it until the file is gone.
+//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. `keep <address>` takes every connection and `hold <address>` makes one, and both keep them for as long as they run. An address has a port. `lock <path>` makes the file and holds a record lock on it until the file is gone. `draw <file>` prints a line with what the file has and a random number, again and again.
 
 use std::error::Error;
+use std::fs::{File, read_to_string};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::thread::sleep;
+use std::time::Duration;
 
 use opentelemetry::trace::{Span, Tracer, TracerProvider};
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
@@ -87,6 +90,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(unix)]
         ["lock", path] => hold_a_lock(path),
-        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address> | keep <address> | hold <address> | lock <path>".into()),
+        ["draw", file] => {
+            let mut generator = File::open("/dev/urandom")?;
+            loop {
+                let label = read_to_string(file)?;
+                // The kernel advances its generator once for one read of this size, and nothing else here has it advance. So two guests with the same generator draw the same numbers in the same order.
+                let mut number = [0; 16];
+                generator.read_exact(&mut number)?;
+                println!("{} {:032x}", label.trim(), u128::from_ne_bytes(number));
+                sleep(Duration::from_millis(1));
+            }
+        }
+        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address> | keep <address> | hold <address> | lock <path> | draw <file>".into()),
     }
 }

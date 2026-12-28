@@ -1,20 +1,27 @@
-//! Templates: checkpoints of warm microVMs that clones start from.
+//! Templates: checkpoints of warm microVMs that clones start from (`scale_from = checkpoint_cow`).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fabric_checkpoint::{CheckpointDag, CheckpointNode, kvm_snapshot};
-use fabric_schema::guest_rpc::GuestAgentReq;
+use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, NewHardwareAddress};
 use fabric_traits::{FabricError, FabricResult};
+use fabric_vmm::cloud_hypervisor::rename_nics;
 use minicbor::{Decode, Encode};
 use serde_json::Value;
 
-use crate::daemon::FabricDaemon;
+use crate::daemon::{DaemonVmInfo, FabricDaemon};
+use crate::daemon_m20::{LiveMigBeginReq, LiveMigStaging};
+use crate::host_sleep::ANSWER_LIMIT;
 use crate::workspace::WorkspaceBundleManifest;
 
 /// The file with a [`Parts`] in the snapshot of a template.
 const PARTS: &str = "template.cbor";
+
+/// The file with the configuration of the machine, as the VMM names it.
+const CONFIG: &str = "config.json";
 
 /// What a clone needs besides the machine itself.
 #[derive(Debug, Encode, Decode)]
@@ -24,6 +31,9 @@ struct Parts {
     #[n(1)]
     workspace: Option<WorkspaceBundleManifest>,
 }
+
+/// How long a guest may take to differ from its template. It waits up to six seconds for an address by DHCP.
+const DIVERGE_LIMIT: Duration = Duration::from_secs(15);
 
 /// The keys of the metadata of a template that say how much of a host a clone takes.
 const VCPUS: &str = "vcpus";
@@ -66,7 +76,7 @@ impl FabricDaemon {
         let _processors = self.claim_processors(vm_id).await?;
         self.tell_guest(&id_hex, &GuestAgentReq::PrepareTemplate).await?;
         let captured = self.capture_prepared(&id_hex, vm_id, info.rootfs_image.as_deref().map(Path::new)).await;
-        let thawed = self.thaw(&id_hex, crate::host_sleep::ANSWER_LIMIT).await;
+        let thawed = self.thaw(&id_hex, ANSWER_LIMIT).await;
         let snapshot = captured?;
         let committed = match thawed {
             Ok(()) => {
@@ -105,6 +115,113 @@ impl FabricDaemon {
             remove_snapshot(&snapshot)?;
         }
         completed.map(|()| snapshot)
+    }
+
+    /// Start the microVM `vm_name` on this host from the template `id`. It is a guest of its own before its workloads go on.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` if `id` is not a template, and when this host has no room, already runs a microVM of that name, or the guest does not start. Nothing of it is left then.
+    pub(crate) async fn scale_from(&self, id: String, vm_name: String) -> FabricResult<DaemonVmInfo> {
+        Self::validate_safe_vm_name(&vm_name)?;
+        if self.resolve_local_vm_id(&vm_name).await.is_some() {
+            return Err(FabricError::InvalidState(format!("vm '{vm_name}' is already running on this host")));
+        }
+        let template = self.with_checkpoints(move |_, _, dag| dag.template(&id).cloned()).await?;
+        let size = |key: &str| {
+            let text = template.metadata.get(key).map_or("", String::as_str);
+            text.parse::<u64>().map_err(|e| FabricError::InvalidState(format!("{key} of {}: {e}", template.checkpoint_id)))
+        };
+        let begin = LiveMigBeginReq {
+            mig_id: String::new(),
+            vm_name,
+            vcpus: u32::try_from(size(VCPUS)?).map_err(|e| FabricError::InvalidState(format!("{VCPUS}: {e}")))?,
+            memory_bytes: size(MEMORY_BYTES)?,
+            // It comes with the template.
+            disk_size: 0,
+            workspace_id: None,
+            persistent: false,
+            enable_gpu: false,
+            for_shadow: false,
+            shadow_peer_node: None,
+        };
+        let mut staged = self.stage_kvm_vm(self.identity.host_id, &begin).await?;
+        let (vm_id, workspace) = (staged.dst_vm_id, staged.workspace_dir.clone());
+        let disk = self.config.state_dir.join("disks").join(format!("ephemeral-{}.ext4", staged.dst_vm_id_hex));
+        if let Err(e) = self.start_clone(&mut staged, &disk, template.clone()).await {
+            self.slots.release(vm_id).await?;
+            let left = [fs::remove_dir_all(workspace), fs::remove_file(disk)];
+            for error in left.into_iter().filter_map(Result::err).filter(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                eprintln!("fabricd: what a clone that did not start left: {error}");
+            }
+            return Err(e);
+        }
+
+        let ephemeral = staged.disk_path.clone();
+        let mut info = self.track_restored_vm(staged, None, ephemeral).await;
+        info.last_snapshot_root = Some(template.cas_root);
+        if let Some(vm) = self.vms.lock().await.get_mut(&info.vm_id_hex) {
+            vm.info.last_snapshot_root = info.last_snapshot_root;
+        }
+        self.own_vip(&begin.vm_name).await;
+        if let Err(e) = self.thaw(&info.vm_id_hex, ANSWER_LIMIT).await {
+            self.stop_local_vm_internal(&info.vm_id_hex, false).await?;
+            return Err(FabricError::Transport(format!("the workloads of the clone did not start: {e}")));
+        }
+        Ok(info)
+    }
+
+    /// Start the guest of `template` as `staged`, with its disk at `disk`, and make it one of its own. Its workloads stay stopped, and nothing knows of it yet.
+    async fn start_clone(&self, staged: &mut LiveMigStaging, disk: &Path, template: CheckpointNode) -> FabricResult<()> {
+        let failed = |what: &'static str| move |e: std::io::Error| FabricError::Transport(format!("{what}: {e}"));
+        // The store makes the directory.
+        staged.snap_dir.set_file_name("template");
+        let snapshot = staged.snap_dir.clone();
+        self.with_checkpoints(move |daemon, runtime, _| {
+            runtime.block_on(CheckpointDag::materialise(daemon.cas.as_ref(), &template, &snapshot))
+        })
+        .await?;
+        let read = |name: &str| fs::read(staged.snap_dir.join(name)).map_err(failed("read a part of a template"));
+        let parts: Parts = minicbor::decode(&read(PARTS)?)
+            .map_err(|e| FabricError::InvalidState(format!("decode the parts of a template: {e}")))?;
+        let mut config: Value = serde_json::from_slice(&read(CONFIG)?)
+            .map_err(|e| FabricError::InvalidState(format!("decode the configuration of a template: {e}")))?;
+        let nics = rename_nics(&mut config, staged.dst_vm_id, &staged.net_taps);
+        fs::write(staged.snap_dir.join(CONFIG), config.to_string()).map_err(failed("write the configuration of a clone"))?;
+        if let Some(workspace) = &parts.workspace {
+            self.hydrate_workspace_dir(&staged.workspace_dir, crate::workspace::owner_store(true), workspace).await?;
+        }
+        let copy = staged.snap_dir.join(kvm_snapshot::DISK);
+        if copy.exists() {
+            if let Some(disks) = disk.parent() {
+                fs::create_dir_all(disks).map_err(failed("make the directory of the disks"))?;
+            }
+            fs::rename(copy, disk).map_err(failed("move the disk of a clone"))?;
+            staged.disk_path = Some(disk.to_owned());
+        }
+        self.restore_staged_vm(staged, true).await?;
+        // The VMM has read all of it.
+        remove_snapshot(&staged.snap_dir)?;
+
+        let mut seed = vec![0; 32];
+        getrandom::fill(&mut seed).map_err(|e| FabricError::Transport(format!("draw a seed for a clone: {e}")))?;
+        let addresses = nics.into_iter().map(|(from, to)| NewHardwareAddress { from, to }).collect();
+        let identity = GuestAgentReq::RotateIdentity {
+            fabric_id: self.identity.fabric_id,
+            hw_pubkey: self.identity.hw_pubkey.to_vec(),
+            session_id: staged.dst_vm_id.to_vec(),
+            workload_group: None,
+        };
+        // The last looks for connections again.
+        for request in [GuestAgentReq::Diverge { seed, addresses }, identity, GuestAgentReq::PrepareTemplate] {
+            let answer = tokio::time::timeout(DIVERGE_LIMIT, Self::ask_agent_at(&staged.vsock_socket, &request)).await;
+            match answer.map_err(|_| FabricError::Transport("the guest of a clone did not answer in time".into()))?? {
+                GuestAgentResp::Ack => {}
+                GuestAgentResp::Error { message } => return Err(FabricError::Transport(format!("the guest of a clone: {message}"))),
+                other => return Err(FabricError::Transport(format!("unexpected answer of the guest: {other:?}"))),
+            }
+        }
+        Ok(())
     }
 
     async fn commit_template(

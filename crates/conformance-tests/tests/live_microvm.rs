@@ -1040,6 +1040,74 @@ async fn a_warm_guest_is_captured_as_a_template_and_goes_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of this file"]
+async fn clones_of_a_template_run_beside_it_as_guests_of_their_own() {
+    let host = Host::with_tunnel("example-host").await;
+    let warm = host.boot_on("warm", None, "FABRIC_TEST_KERNEL_IPV6").await;
+    host.sh(&warm, TICKER).await;
+    // It draws random numbers all the time, and writes each behind the hardware address that the guest has then.
+    let nic = host.sh(&warm, "grep -l ^02:fa:b1: /sys/class/net/*/address").await;
+    let own = host.sh(&warm, &format!("cat {nic}")).await;
+    host.sh(&warm, &format!("/bin/guest_probe draw {} > /tmp/drawn 2>/dev/null & echo $! > /tmp/drawer", nic.trim())).await;
+    host.sh(&warm, &format!("touch {TEMPLATE_READY_PATH}")).await;
+    let captured = host.ask(DaemonControlReq::VmCaptureTemplate { vm: "warm".into() }).await;
+    let DaemonControlResp::VmTemplate { template, .. } = captured else { panic!("{captured:?}") };
+
+    let scale = async |template: &str, name: &str| {
+        host.ask(DaemonControlReq::VmScaleFrom { template: template.into(), vm_name: name.into() }).await
+    };
+    let mut guests = vec![("warm", warm)];
+    for name in ["first", "second"] {
+        let answer = scale(&template, name).await;
+        let DaemonControlResp::VmInfo(info) = answer else { panic!("{answer:?}") };
+        assert_eq!(info.vm_name.as_deref(), Some(name));
+        guests.push((name, info.vm_id_hex));
+    }
+
+    let mut machines = BTreeSet::new();
+    for (_, id) in &guests[1..] {
+        machines.insert(host.sh(id, "cat /etc/machine-id").await);
+    }
+    assert_eq!(machines.len(), 2, "{machines:?}");
+
+    // The workload goes on in each, without a start.
+    let mut nics = BTreeSet::new();
+    for (_, id) in &guests {
+        host.sh(id, TICKS).await;
+        nics.insert(host.sh(id, "grep -h ^02:fa:b1: /sys/class/net/*/address").await);
+    }
+    assert_eq!(nics.len(), guests.len(), "{nics:?}");
+
+    // What each clone drew once it was a guest of its own.
+    let mut drawn = Vec::new();
+    for (_, id) in &guests[1..] {
+        let enough = format!("while [ $(grep -vc '^{}' /tmp/drawn) -lt 500 ]; do sleep 0.05; done", own.trim());
+        host.sh(id, &format!("{enough}; kill $(cat /tmp/drawer)")).await;
+        let lines = host.sh(id, &format!("grep -v '^{}' /tmp/drawn | head -n 500", own.trim())).await;
+        drawn.push(lines.lines().map(|line| line.split(' ').nth(1).unwrap().to_owned()).collect::<BTreeSet<_>>());
+    }
+    let shared: Vec<_> = drawn[0].intersection(&drawn[1]).collect();
+    assert!(shared.is_empty(), "two clones draw the same random numbers: {shared:?}");
+
+    for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+        reaches(&host, &guests[from].1, &host.vip(guests[to].0).await).await;
+    }
+
+    // Two of one name cannot be told apart, and only a template that was not retired starts clones.
+    let refusal = async |template: &str, name: &str| match scale(template, name).await {
+        DaemonControlResp::Error { message } => message,
+        other => panic!("{other:?}"),
+    };
+    assert!(refusal(&template, "first").await.contains("already running"));
+    let retired = host.ask(DaemonControlReq::VmRetireTemplate { template: template.clone() }).await;
+    assert_eq!(retired, DaemonControlResp::Ack);
+    refusal(&template, "third").await;
+    let DaemonControlResp::VmList(running) = host.ask(DaemonControlReq::VmList).await else { panic!("no list") };
+    assert_eq!(running.len(), guests.len(), "{running:?}");
+    host.sh(&guests[1].1, TICKS).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM: see the head of this file"]
 async fn a_guest_is_a_template_once_it_is_warm_and_connected_to_nothing() {
     let host = Host::start(None).await;

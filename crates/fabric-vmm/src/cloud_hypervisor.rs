@@ -377,6 +377,21 @@ pub fn bridge_nic(vm_id: [u8; 16]) -> (String, String) {
     (format!("fbtap{}", crate::hex(&bytes[..3])), mac)
 }
 
+/// Give the network interfaces in `config`, that of a snapshot, the hardware addresses of the microVM `vm_id`, whose interfaces for bridges are `bridge_nics`. Returns each that changed, with its new one. The guest has the old ones until it changes them itself, since the VMM restores its devices with them.
+pub fn rename_nics(config: &mut Value, vm_id: [u8; 16], bridge_nics: &[(String, String)]) -> Vec<(String, String)> {
+    let mut others = bridge_nics.iter().map(|(_, mac)| mac.clone());
+    let mut changes = Vec::new();
+    for net in config.get_mut("net").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(old) = net["mac"].as_str().map(str::to_owned) else { continue };
+        let is_fabric = old.to_ascii_lowercase().starts_with(&fabric_nic_prefix());
+        if let Some(own) = if is_fabric { Some(fabric_nic(vm_id).1) } else { others.next() } {
+            net["mac"] = json!(own);
+            changes.push((old, own));
+        }
+    }
+    changes
+}
+
 /// Give the interfaces `nets` of a snapshot the taps of this host: `fabric_tap` to that of the fabric, and `others` in turn to the rest. The guest keeps its hardware addresses.
 fn replace_taps(nets: &mut [Value], fabric_tap: &str, others: &[(String, String)]) {
     let prefix = fabric_nic_prefix();
@@ -1520,6 +1535,20 @@ mod tests {
         replace_taps(&mut nets, "fabric", &[("bridge".into(), String::new())]);
         // The last one has no tap here, and the VMM says so.
         assert_eq!(nets, [net("fabric", &mac.to_uppercase()), net("bridge", bridge), net("old", bridge)]);
+    }
+
+    #[test]
+    fn a_clone_has_hardware_addresses_of_its_own() {
+        let (template, clone) = ([1; 16], [2; 16]);
+        let net = |mac: String| json!({ "tap": "tap", "mac": mac });
+        let macs = [bridge_nic(template).1, fabric_nic(template).1.to_uppercase(), "02:00:00:00:00:01".to_owned()];
+        let mut config = json!({ "net": macs.clone().map(net) });
+        let changes = rename_nics(&mut config, clone, &[bridge_nic(clone)]);
+        let own = [bridge_nic(clone).1, fabric_nic(clone).1];
+        // This host has no interface for the last one.
+        assert_eq!(changes, [(macs[0].clone(), own[0].clone()), (macs[1].clone(), own[1].clone())]);
+        assert_eq!(config["net"], json!([net(own[0].clone()), net(own[1].clone()), net(macs[2].clone())]));
+        assert_eq!(rename_nics(&mut json!({}), clone, &[]), []);
     }
 
     use tokio::net::UnixListener;
