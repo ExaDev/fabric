@@ -12,6 +12,7 @@ pub(crate) const fn class_of(op: PeerFrameOp) -> Option<QosClass> {
     match op {
         PeerFrameOp::LeaseRenewal | PeerFrameOp::LeaseAsk => Some(QosClass::P0UrgentControl),
         PeerFrameOp::LiveMigRamPages
+        | PeerFrameOp::RamByDigest
         | PeerFrameOp::LiveMigCutover
         | PeerFrameOp::ShadowEpochPush
         | PeerFrameOp::CoreVmmMigRamPages

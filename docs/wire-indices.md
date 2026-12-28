@@ -244,7 +244,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 92 | `PeeringOffer` | used |
 | 93 | `PeeringAccept` | used |
 | 94 | `LedgerCheckpoint` | used |
-| 95 | `RamByDigest` | reserved for ExaDev/fabric#95 |
+| 95 | `RamByDigest` | used |
 | 96 | `LeaseAsk` | used |
 | 97 | `WorkspaceLatest` | used |
 | 98 | `GangMember` | used |

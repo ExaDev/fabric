@@ -224,9 +224,10 @@ pub(crate) struct ShadowPromoteReq {
 struct Landed {
     response: LiveMigCutoverResp,
     manifest: Option<WorkspaceBundleManifest>,
-    /// The rounds in which its memory went, and how many pages those had.
+    /// The rounds in which its memory went, how many pages went whole, and how many as digests of what the receiver had.
     rounds: u32,
     pages: u64,
+    known_pages: u64,
     /// For how many milliseconds the VM was paused at most.
     paused: u64,
 }
@@ -635,6 +636,17 @@ impl FabricDaemon {
                     let out = minicbor::to_vec(&resp)
                         .map_err(|e| FabricError::InvalidState(format!("encode LiveMigBeginResp: {e}")))?;
                     Ok((PeerFrameOp::LiveMigBegin, out))
+                }
+                .await,
+            ),
+            PeerFrameOp::RamByDigest => Some(
+                async {
+                    let req = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode RamByDigest: {e}")))?;
+                    let answer = self.handle_ram_by_digest(sender, req).await?;
+                    let answer = minicbor::to_vec(&answer)
+                        .map_err(|e| FabricError::InvalidState(format!("encode RamByDigestResp: {e}")))?;
+                    Ok((PeerFrameOp::RamByDigest, answer))
                 }
                 .await,
             ),
@@ -1307,7 +1319,7 @@ impl FabricDaemon {
         if let Err(e) = vm.accept().await {
             eprintln!("fabricd: the VMM of a VM that has moved: {e}");
         }
-        let Landed { response: cut_resp, manifest, rounds: precopy_rounds, pages: dirty_pages_transferred, paused: pause_ms } = landed;
+        let Landed { response: cut_resp, manifest, rounds: precopy_rounds, pages: dirty_pages_transferred, known_pages, paused: pause_ms } = landed;
 
         let mut moved_info = src_info;
         moved_info.vm_id_hex = cut_resp.new_vm_id_hex.clone();
@@ -1345,6 +1357,7 @@ impl FabricDaemon {
             pause_ms: Some(pause_ms),
             restore_ms: Some(cut_resp.restore_ms),
             free_page_bytes: None,
+            known_page_bytes: Some(known_pages * RAM_PAGE_BYTES as u64),
         })
     }
 
@@ -1360,7 +1373,7 @@ impl FabricDaemon {
         mut disk_digests: Vec<Digest32>,
         disk: Option<PathBuf>,
     ) -> FabricResult<Landed> {
-        let (mut rounds, mut pages) = (0u32, 0u64);
+        let (mut rounds, mut pages, mut known_pages) = (0u32, 0u64, 0u64);
         let mut config_json = Vec::new();
         let state_json = loop {
             match vm.next().await? {
@@ -1372,9 +1385,14 @@ impl FabricDaemon {
                         if batch.is_empty() {
                             break;
                         }
+                        let count = batch.len();
+                        let batch = batch.into_iter().map(|(page_index, data)| RamPageEntry { page_index, data }).collect();
+                        let batch = self.place_known_pages(dst_peer, mig_id, batch).await?;
                         pages += batch.len() as u64;
-                        let ram_pages = batch.into_iter().map(|(page_index, data)| RamPageEntry { page_index, data }).collect();
-                        self.send_to_staged_vm(dst_peer, mig_id, rounds, ram_pages, None).await?;
+                        known_pages += (count - batch.len()) as u64;
+                        if !batch.is_empty() {
+                            self.send_to_staged_vm(dst_peer, mig_id, rounds, batch, None).await?;
+                        }
                     }
                     // Best effort: less is left to copy of a disk whose guest has written its cache back.
                     #[cfg(unix)]
@@ -1433,7 +1451,7 @@ impl FabricDaemon {
         let response: LiveMigCutoverResp = minicbor::decode(&answer.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode LiveMigCutoverResp: {e}")))?;
         let paused = u64::try_from((paused_before + t_state.elapsed()).as_millis()).unwrap_or(u64::MAX);
-        Ok(Landed { response, manifest, rounds, pages, paused })
+        Ok(Landed { response, manifest, rounds, pages, known_pages, paused })
     }
 
     async fn send_to_staged_vm(
