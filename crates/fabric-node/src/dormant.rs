@@ -29,7 +29,8 @@ use crate::daemon::{
 use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::durable_disk::write_atomic;
 use crate::failover::{
-    ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, SessionPhase, elect_standby_shadow, hrw_select_host,
+    ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, LEASE_RENEWAL_INTERVAL, SessionPhase, elect_standby_shadow,
+    hrw_select_host,
 };
 use crate::stack_members::AdmittedConnection;
 use crate::warm_vms::{StartWarmVm, WithHostKernel};
@@ -43,7 +44,7 @@ const WAKE_LIMIT: Duration =
 const ASK_AGAIN: Duration = Duration::from_millis(500);
 
 /// How long the owner of a lease can be silent before connections wait for another host to take the session over. An owner that renews the lease is heard once in each interval.
-const SILENT_AFTER: Duration = Duration::MAX;
+const SILENT_AFTER: Duration = LEASE_RENEWAL_INTERVAL;
 
 /// How many connections of this host wait for one session. Each holds a socket of the daemon.
 const MAX_WAITING: usize = 1_024;
