@@ -66,6 +66,8 @@ mod tests {
         // Whether this host takes it does not matter here.
         std::thread::spawn(move || told.send(connect().is_ok()));
         assert_eq!(tells.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Timeout));
+        // A host that does not answer holds a connection up for longer than that.
+        assert_eq!(lock().connecting, 0, "a connection began");
         release();
         tells.recv().unwrap();
     }
