@@ -1078,6 +1078,50 @@ mod darwin {
             Ok(())
         }
 
+        /// Evict the whole IPA granule that holds `gpa`: one `4 KiB` page when the VM has `4 KiB` granules, else the four sub-pages of a `16 KiB` granule, of which the last takes the `16 KiB` host page away. A part of a `16 KiB` granule cannot be unmapped alone, so a granule is never left half out.
+        pub fn evict_granule(&self, gpa: u64) -> Result<(), String> {
+            let granule = self.ipa_granule_bytes;
+            let base = gpa & !(granule - 1);
+            for sub in 0..granule / 4096 {
+                self.evict_4kb_subpage(base + sub * 4096)?;
+            }
+            Ok(())
+        }
+
+        /// Put the whole content of an evicted IPA granule back, `data` being the granule.
+        ///
+        /// With `16 KiB` granules the page is filled in the host mapping before `hv_vm_map` gives it to the guest, so no vCPU sees a granule of which only some sub-pages are back. Errors when `data` is not exactly one granule or the granule is mapped already.
+        pub fn fault_in_granule(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+            let granule = self.ipa_granule_bytes;
+            if data.len() as u64 != granule {
+                return Err(format!("fault_in_granule expects {granule} bytes, got {}", data.len()));
+            }
+            if granule == 4096 {
+                return self.fault_in_4kb_subpage(gpa, data);
+            }
+            let base = gpa & !(granule - 1);
+            let off = self.gpa_to_off(base, granule as usize)?;
+            let host_idx = off / 16_384;
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            if meta.host_16k_mapped[host_idx] {
+                return Err(format!("granule 0x{base:x} is mapped already"));
+            }
+            // SAFETY: `off` is a 16 KiB-aligned offset inside the guest RAM mapping, checked above.
+            let host_ptr = unsafe { self.ram_ptr.add(off) };
+            // SAFETY: Marks the evicted host page reusable before it is written.
+            let _ = unsafe { libc::madvise(host_ptr.cast(), 16_384, libc::MADV_FREE_REUSE) };
+            // SAFETY: `data` is 16 KiB and the destination is the host page of this granule.
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), host_ptr, 16_384) };
+            // SAFETY: Re-maps the filled host page into guest IPA space.
+            check_hv(
+                "hv_vm_map(16k-granule)",
+                unsafe { hv_vm_map(host_ptr.cast(), base, 16_384, HV_MEMORY_RWX) },
+            )?;
+            meta.host_16k_mapped[host_idx] = true;
+            meta.subpage_prot[host_idx * 4..host_idx * 4 + 4].fill(HV_MEMORY_RWX as u8);
+            Ok(())
+        }
+
         pub fn set_spi(&self, intid: u32, level: bool) -> Result<(), String> {
             // SAFETY: Thread-safe Hypervisor.framework SPI assertion call for INTID >= 32.
             check_hv("hv_gic_set_spi", unsafe { hv_gic_set_spi(intid, level) })

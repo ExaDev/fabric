@@ -761,28 +761,46 @@ mod linux_arm64 {
             Ok(())
         }
 
-        pub fn evict_4kb_page(&self, gpa: u64) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
+        /// Drop the backing of the host page that holds `gpa` (see [`KvmUserfaultfd::evict_page`]); `gpa` is in base RAM.
+        pub fn evict_host_page(&self, gpa: u64) -> Result<(), String> {
+            let page = self.host_page_size;
+            let off = self.gpa_to_off(gpa & !(page - 1), page as usize)?;
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            guard.as_ref().map_err(Clone::clone)?.evict_4kb_page((self.ram_ptr as usize) + off)
+            guard.as_ref().map_err(Clone::clone)?.evict_page((self.ram_ptr as usize) + off)
         }
 
+        /// The start of a host page that the guest faulted on, if one is waiting.
         pub fn poll_uffd_fault_gpa(&self) -> Result<Option<u64>, String> {
+            self.wait_uffd_fault_gpa(0)
+        }
+
+        /// Wait up to `timeout_ms` for a fault on an evicted host page and return the start of that page.
+        pub fn wait_uffd_fault_gpa(&self, timeout_ms: i32) -> Result<Option<u64>, String> {
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
             let Ok(uffd) = guard.as_ref() else {
                 return Ok(None);
             };
-            let Some(haddr) = uffd.poll_missing_fault()? else {
+            let Some(haddr) = uffd.wait_missing_fault(timeout_ms)? else {
                 return Ok(None);
             };
-            let off = haddr.saturating_sub(self.ram_ptr as u64);
+            let off = haddr
+                .checked_sub(self.ram_ptr as u64)
+                .filter(|&off| off < self.ram_len as u64)
+                .ok_or_else(|| format!("userfaultfd fault at 0x{haddr:x} is outside guest RAM"))?;
             Ok(Some(self.ram_base_gpa + off))
         }
 
+        /// Fill the evicted host page that holds `gpa` with `data`, the whole page, and wake whoever faulted on it.
         pub fn resolve_uffd_page(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
+            let page = self.host_page_size;
+            let off = self.gpa_to_off(gpa & !(page - 1), page as usize)?;
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            guard.as_ref().map_err(Clone::clone)?.resolve_4kb_page((self.ram_ptr as usize) + off, data)
+            guard.as_ref().map_err(Clone::clone)?.resolve_page((self.ram_ptr as usize) + off, data)
+        }
+
+        /// Whether guest faults on evicted pages can reach a fault server: a descriptor was opened, and it comes from `/dev/userfaultfd` so it sees the faults that the kernel takes for the guest.
+        pub fn uffd_serves_evictions(&self) -> bool {
+            self.uffd.lock().ok().is_some_and(|g| g.is_ok())
         }
 
         fn gic_get_u32(&self, group: u32, attr: u64) -> Result<u32, String> {
