@@ -13,7 +13,7 @@ use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -94,17 +94,30 @@ impl CheckpointDag {
         Ok(Self { dag_path, inner })
     }
 
-    /// Apply `change` to the graph as it is on disk now, and write the result. Other processes of this host write to it too, and wait meanwhile.
-    fn update<T>(&mut self, change: impl FnOnce(&mut Self) -> FabricResult<T>) -> FabricResult<T> {
-        let failed = |e| FabricError::Transport(format!("lock dag.json: {e}"));
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dag_path.with_extension("lock"))
-            .map_err(failed)?;
+    /// Apply `change` to the graph with the next fsync epoch of `cas`, and write the result. Other processes of this host write to the graph too, and wait meanwhile.
+    ///
+    /// The epoch is taken while they wait. If another checkpoint came between the epoch and the one that it is for, the graph would refuse that one as older than itself.
+    async fn update<T>(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        change: impl FnOnce(&mut Self, u64) -> FabricResult<T>,
+    ) -> FabricResult<T> {
+        let failed = |e: io::Error| FabricError::Transport(format!("lock dag.json: {e}"));
+        let path = self.dag_path.with_extension("lock");
+        // Whoever has the lock may be a task that needs this thread to go on.
+        let locked = tokio::task::spawn_blocking(move || {
+            let lock = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+            lock.lock()?;
+            Ok(lock)
+        });
         // Until the file is closed.
-        lock.lock().map_err(failed)?;
+        let _lock = locked.await.map_err(|e| failed(e.into()))?.map_err(failed)?;
+        let epoch = cas.advance_fsync_epoch().await?;
+        self.change_on_disk(|dag| change(dag, epoch))
+    }
+
+    /// Apply `change` to the graph as it is on disk now, and write the result. The caller has the lock.
+    fn change_on_disk<T>(&mut self, change: impl FnOnce(&mut Self) -> FabricResult<T>) -> FabricResult<T> {
         if let Some(current) = load(&self.dag_path)? {
             self.inner = current;
         }
@@ -178,12 +191,12 @@ impl CheckpointDag {
         mut metadata: BTreeMap<String, String>,
     ) -> FabricResult<CheckpointNode> {
         let cas_root = kvm_snapshot::ingest(cas, snapshot).await?;
-        let fsync_epoch = cas.advance_fsync_epoch().await?;
         metadata.insert(CHECKPOINT_ABI.into(), format!("{:?}", CheckpointAbi::KvmDirtyRam));
-        self.update(|dag| {
+        self.update(cas, |dag, fsync_epoch| {
             let parent = dag.latest_for_session(session_id).map(|node| node.checkpoint_id.clone());
             dag.append(parent, session_id.into(), cas_root, fsync_epoch, None, None, metadata)
         })
+        .await
     }
 
     /// Write the tree of `checkpoint` to the directory `target`, in the form that it was committed in.
@@ -200,19 +213,26 @@ impl CheckpointDag {
         Ok(())
     }
 
-    /// Append a checkpoint strictly enforcing `latest_fsync_epoch > checkpoint_epoch` and, for an overlay, `MAX_OVERLAY_DEPTH`.
+    /// Append a checkpoint of the tree `cas_root` at the next fsync epoch of `cas`.
+    ///
+    /// # Errors
+    ///
+    /// `FabricError::InvalidState` when that epoch is not above the one of the checkpoint, so that `cas` is older than the graph, and `FabricError::Denied` for an overlay beyond `MAX_OVERLAY_DEPTH`.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_checkpoint(
+    pub async fn record_checkpoint(
         &mut self,
+        cas: &dyn CasLeaseStore,
         parent_id: Option<String>,
         session_id: String,
         cas_root: Digest32,
-        latest_fsync_epoch: u64,
         overlay_of: Option<String>,
         overlay_mode: Option<String>,
         metadata: BTreeMap<String, String>,
     ) -> FabricResult<CheckpointNode> {
-        self.update(|dag| dag.append(parent_id, session_id, cas_root, latest_fsync_epoch, overlay_of, overlay_mode, metadata))
+        self.update(cas, |dag, fsync_epoch| {
+            dag.append(parent_id, session_id, cas_root, fsync_epoch, overlay_of, overlay_mode, metadata)
+        })
+        .await
     }
 
     /// [`Self::record_checkpoint`] within an update.
@@ -287,38 +307,47 @@ impl CheckpointDag {
     }
 
     /// Fork a checkpoint in $O(1)$ with `egress_blocked = true` and `vault_secret_ref*` metadata stripped.
-    pub fn fork_cow(
+    pub async fn fork_cow(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        source_id: &str,
+        new_session_id: String,
+        overlay_mode: Option<String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.update(cas, |dag, fsync_epoch| dag.append_fork(source_id, new_session_id, fsync_epoch, overlay_mode)).await
+    }
+
+    /// [`Self::fork_cow`] within an update.
+    fn append_fork(
         &mut self,
         source_id: &str,
         new_session_id: String,
         latest_fsync_epoch: u64,
         overlay_mode: Option<String>,
     ) -> FabricResult<CheckpointNode> {
-        self.update(|dag| {
-            let src = dag
-                .inner
-                .nodes
-                .get(source_id)
-                .cloned()
-                .ok_or_else(|| FabricError::NotFound(format!("unknown checkpoint {source_id}")))?;
-            let mut stripped_meta = src.metadata;
-            stripped_meta.retain(|k, _| !k.starts_with(StackReleaseSpec::VAULT_SECRET_REF_KEY_PREFIX));
+        let src = self
+            .inner
+            .nodes
+            .get(source_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound(format!("unknown checkpoint {source_id}")))?;
+        let mut stripped_meta = src.metadata;
+        stripped_meta.retain(|k, _| !k.starts_with(StackReleaseSpec::VAULT_SECRET_REF_KEY_PREFIX));
 
-            let mut forked = dag.append(
-                Some(source_id.into()),
-                new_session_id,
-                src.cas_root,
-                latest_fsync_epoch,
-                Some(src.session_id),
-                overlay_mode,
-                stripped_meta,
-            )?;
-            forked.egress_blocked = true;
-            if let Some(slot) = dag.inner.nodes.get_mut(&forked.checkpoint_id) {
-                slot.egress_blocked = true;
-            }
-            Ok(forked)
-        })
+        let mut forked = self.append(
+            Some(source_id.into()),
+            new_session_id,
+            src.cas_root,
+            latest_fsync_epoch,
+            Some(src.session_id),
+            overlay_mode,
+            stripped_meta,
+        )?;
+        forked.egress_blocked = true;
+        if let Some(slot) = self.inner.nodes.get_mut(&forked.checkpoint_id) {
+            slot.egress_blocked = true;
+        }
+        Ok(forked)
     }
 
     /// Build ordered chain `[good_id, ..., bad_id]` via `parent_id` links.
@@ -494,15 +523,17 @@ mod tests {
         parent: Option<&str>,
         session: &str,
     ) -> FabricResult<String> {
-        dag.record_checkpoint(
-            parent.map(Into::into),
-            session.into(),
-            Digest32([0u8; 32]),
-            u64::MAX,
-            None,
-            None,
-            BTreeMap::new(),
-        )
+        dag.change_on_disk(|dag| {
+            dag.append(
+                parent.map(Into::into),
+                session.into(),
+                Digest32([0u8; 32]),
+                u64::MAX,
+                None,
+                None,
+                BTreeMap::new(),
+            )
+        })
         .map(|node| node.checkpoint_id)
     }
 
@@ -512,15 +543,17 @@ mod tests {
         session: &str,
         mode: &str,
     ) -> FabricResult<String> {
-        dag.record_checkpoint(
-            Some(parent.into()),
-            session.into(),
-            Digest32([0u8; 32]),
-            u64::MAX,
-            Some(parent.into()),
-            Some(mode.into()),
-            BTreeMap::new(),
-        )
+        dag.change_on_disk(|dag| {
+            dag.append(
+                Some(parent.into()),
+                session.into(),
+                Digest32([0u8; 32]),
+                u64::MAX,
+                Some(parent.into()),
+                Some(mode.into()),
+                BTreeMap::new(),
+            )
+        })
         .map(|node| node.checkpoint_id)
     }
 
@@ -531,7 +564,7 @@ mod tests {
         let mut command = CheckpointDag::open(dir.path(), 64).unwrap();
         let first = record_plain(&mut daemon, None, "sess-daemon").unwrap();
         let second = record_plain(&mut command, None, "sess-command").unwrap();
-        let fork = daemon.fork_cow(&second, "sess-fork".into(), u64::MAX, None).unwrap().checkpoint_id;
+        let fork = daemon.change_on_disk(|dag| dag.append_fork(&second, "sess-fork".into(), u64::MAX, None)).unwrap().checkpoint_id;
 
         let reopened = CheckpointDag::open(dir.path(), 64).unwrap();
         for (session, id) in [("sess-daemon", first), ("sess-command", second), ("sess-fork", fork)] {
@@ -549,7 +582,7 @@ mod tests {
         let refused = record_overlay(&mut dag, &head, "sess-17", "live-lower");
         assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
         assert!(dag.latest_for_session("sess-17").is_none());
-        let forked = dag.fork_cow(&head, "sess-fork".into(), u64::MAX, Some("live-lower".into()));
+        let forked = dag.change_on_disk(|dag| dag.append_fork(&head, "sess-fork".into(), u64::MAX, Some("live-lower".into())));
         assert!(matches!(forked, Err(FabricError::Denied(_))), "{forked:?}");
     }
 

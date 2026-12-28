@@ -2410,20 +2410,20 @@ async fn dispatch(
 
             let _snap_report = guest.prepare_snapshot().map_err(|e| e.to_string())?;
             guest.restore().map_err(|e| e.to_string())?;
-            let fsync_epoch = cas.advance_fsync_epoch().await.map_err(|e| e.to_string())?;
             let mut meta = BTreeMap::new();
             meta.insert("runtime_id".into(), runtime.clone());
             meta.insert("exit_code".into(), exit_code.to_string());
             let ckpt = dag
                 .record_checkpoint(
+                    cas.as_ref(),
                     parent_ckpt_id,
                     session_id.clone(),
                     final_root,
-                    fsync_epoch,
                     overlay_of.clone(),
                     overlay_of.as_ref().map(|_| overlay_mode.as_str().to_string()),
                     meta,
                 )
+                .await
                 .map_err(|e| e.to_string())?;
 
             let liveness_label = format!("{:?}", vmm.capabilities().liveness_and_idle_source);
@@ -2492,17 +2492,17 @@ async fn dispatch(
                 .ingest_tree(&rec.workspace_dir)
                 .await
                 .map_err(|e| e.to_string())?;
-            let fsync_epoch = cas.advance_fsync_epoch().await.map_err(|e| e.to_string())?;
             let ckpt = dag
                 .record_checkpoint(
+                    cas.as_ref(),
                     rec.head_checkpoint_id.clone(),
                     rec.session_id.clone(),
                     new_root,
-                    fsync_epoch,
                     None,
                     None,
                     BTreeMap::from([("exit_code".into(), exit_code.to_string())]),
                 )
+                .await
                 .map_err(|e| e.to_string())?;
             rec.head_checkpoint_id = Some(ckpt.checkpoint_id.clone());
             save_session(state_dir, &rec)?;
@@ -2563,14 +2563,14 @@ async fn dispatch(
             let clone_id = rotate_clone_identity(fabric_id, &hw_pk, fork_id.as_bytes())
                 .map_err(|e| e.to_string())?;
 
-            let fsync_epoch = cas.advance_fsync_epoch().await.map_err(|e| e.to_string())?;
             let forked_ckpt = dag
                 .fork_cow(
+                    cas.as_ref(),
                     &parent_ckpt,
                     fork_id.clone(),
-                    fsync_epoch,
                     Some(overlay_mode.as_str().to_string()),
                 )
+                .await
                 .map_err(|e| e.to_string())?;
 
             let workspace_dir = state_dir.join("sessions").join(&fork_id).join("root");
