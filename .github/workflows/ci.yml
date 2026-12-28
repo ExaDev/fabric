@@ -178,7 +178,7 @@ jobs:
       - name: Run the tunnel between two daemons
         run: |
           set -euo pipefail
-          sudo env "FABRIC_TUNNEL_FILTER=$RUNNER_TEMP/filter/overwire-ebpf" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::the_virtual_machines_of_enrolled_hosts_reach_each_other --nocapture
+          sudo env "FABRIC_TUNNEL_FILTER=$RUNNER_TEMP/filter/overwire-ebpf" "$LIVE_TEST" --ignored --exact tunnel::linux::tests::the_virtual_machines_of_enrolled_hosts_reach_each_other tunnel::linux::tests::virtual_machines_of_two_fabrics_reach_each_other_under_grants --nocapture --test-threads=1
 
   # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository. The `live` job gets it as an artifact, because the cache drops what it has no room for, also while a run waits for a runner.
   guest-kernel:

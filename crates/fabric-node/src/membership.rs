@@ -130,7 +130,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    async fn restart(daemon: FabricDaemon) -> FabricDaemon {
+    pub(crate) async fn restart(daemon: FabricDaemon) -> FabricDaemon {
         daemon.shutdown();
         daemon.close_tunnel().await;
         FabricDaemon::start(daemon.config.clone()).await.unwrap()
@@ -152,7 +152,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let [a, b] = enrolled_pair(tmp.path()).await;
         let host = b.identity().host_id;
-        let address = |daemon: &FabricDaemon| daemon.vips.underlay_ula(host, "lan");
+        let address = |daemon: &FabricDaemon| daemon.vips.underlay_ula((host, daemon.identity().fabric_id), "lan");
         assert_ne!(address(&a), address(&b));
         let fabric = a.found_fabric().await.unwrap();
         b.join_fabric(fabric).await.unwrap();

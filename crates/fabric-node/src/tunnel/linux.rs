@@ -228,7 +228,8 @@ impl OpenTunnel {
         tokio::fs::write(FORWARDING, "1")
             .await
             .map_err(|error| FabricError::Transport(format!("{FORWARDING}: {error}")))?;
-        let local = daemon.identity().host_id;
+        let local = daemon.identity();
+        let local = (local.host_id, local.fabric_id);
         for (tier, id) in UNDERLAYS {
             let name = wireguard_name(id);
             set_wireguard(tier, id, &key, first_port, true, Vec::new())?;
@@ -293,7 +294,7 @@ impl OpenTunnel {
     async fn update(&mut self) -> FabricResult<()> {
         let peers = self.peers().await;
         self.connect(&peers).await?;
-        let hosts: Vec<_> = peers.iter().map(|peer| peer.host).collect();
+        let hosts: Vec<_> = peers.iter().map(TunnelPeer::identity).collect();
         let silent = self
             .supervisor
             .update(
@@ -384,7 +385,8 @@ impl OpenTunnel {
         let mut peers = Vec::new();
         for entry in self.daemon.tunnel_peers().await {
             let host = entry.meta.host_id;
-            let (Some(offer), Some(key)) = (entry.meta.tunnel, self.daemon.tunnel_keys.get(host)) else {
+            let key = self.daemon.tunnel_keys.get(host);
+            let (Some(fabric), Some(offer), Some(key)) = (entry.meta.fabric_id, entry.meta.tunnel, key) else {
                 continue;
             };
             let mut addresses = BTreeMap::new();
@@ -397,7 +399,7 @@ impl OpenTunnel {
                     addresses.extend(found.next().map(|addr| (underlay.tier, addr)));
                 }
             }
-            peers.push(TunnelPeer { host, offer, key, addresses });
+            peers.push(TunnelPeer { host, fabric, offer, key, addresses });
         }
         let sharing = sharing_a_key(&peers);
         peers.retain(|peer| !sharing.contains(&peer.host));
@@ -413,39 +415,43 @@ impl OpenTunnel {
     async fn connect(&mut self, peers: &[TunnelPeer]) -> FabricResult<()> {
         let mut routes = BTreeMap::new();
         for (tier, id) in UNDERLAYS {
-            let address = |host| self.daemon.vips.underlay_ula(host, id);
+            let address = |peer| self.daemon.vips.underlay_ula(peer, id);
             let wanted = wireguard_peers((tier, id), peers, address);
             let applied = self.wireguard.entry(tier).or_default();
             if let Some(change) = change(applied, &wanted) {
                 set_wireguard(tier, id, &self.key, self.port, change.replace, change.peers)?;
                 *applied = wanted;
             }
-            routes.extend(peers.iter().map(|peer| (address(peer.host), wireguard_name(id))));
+            routes.extend(peers.iter().map(|peer| (address(peer.identity()), wireguard_name(id))));
         }
         set_routes(&mut self.peer_routes, routes, |name| format!("dev {name}")).await
     }
 
-    /// Routes the addresses of the virtual machines that the peers own through the tunnel.
+    /// Routes the addresses of the virtual machines that the peers own through the tunnel, and those that a peer of another fabric granted.
     async fn route_to_vms(&mut self, peers: &[TunnelPeer]) -> FabricResult<()> {
         let identity = self.daemon.identity();
         let vips = &self.daemon.vips;
+        let own = |host| peers.iter().any(|peer| peer.host == host && peer.fabric == identity.fabric_id);
         let outer: BTreeMap<_, _> = peers
             .iter()
             .map(|peer| {
                 let id = peer.underlay(|id| self.supervisor.has_session(peer.host, id));
                 let [source, destination] =
-                    [identity.host_id, peer.host].map(|host| vips.underlay_ula(host, id));
+                    [(identity.host_id, identity.fabric_id), peer.identity()]
+                        .map(|host| vips.underlay_ula(host, id));
                 (peer.host, OuterHeader { source, destination })
             })
             .collect();
-        let routes = vips
+        // A host of another fabric has other addresses for the names that it tells of.
+        let owned = vips
             .records()
             .await
             .into_iter()
-            .filter_map(|record| {
-                let outer = outer.get(&record.owner_host_id)?.clone();
-                Some((derive_vm_vip(identity.fabric_id, &record.vm_name).0, outer))
-            })
+            .filter(|record| own(record.owner_host_id))
+            .map(|record| (derive_vm_vip(identity.fabric_id, &record.vm_name).0, record.owner_host_id));
+        let routes = owned
+            .chain(self.daemon.peering_grants.routes(unix_ms()?))
+            .filter_map(|(vip, host)| Some((vip, outer.get(&host)?.clone())))
             .collect();
         set_routes(&mut self.vip_routes, routes, |OuterHeader { source, destination }| {
             format!("encap ip6 dst {destination} src {source} hoplimit 64 dev {TUNNEL_DEVICE}")
@@ -620,6 +626,7 @@ mod tests {
     use std::process::{Command, Output};
 
     use super::*;
+    use crate::daemon::tests::enrolled_pair;
     use crate::membership::tests::pair_of_one_fabric;
 
     /// Virtual machine of this host, one of the peer, and one that nobody owns at first.
@@ -712,7 +719,7 @@ mod tests {
         assert!(answers(here_ns, vm, owned), "and the other way");
 
         // The answer has a way back, so only the filter is between the two.
-        let [here_ula, there_ula] = [here_id, there_id].map(|host| here.vips.underlay_ula(host, "lan"));
+        let [here_ula, there_ula] = [here_id, there_id].map(|host| here.vips.underlay_ula((host, fabric), "lan"));
         ip_in(
             here_ns,
             &format!("route add {stranger}/128 encap ip6 dst {there_ula} src {here_ula} hoplimit 64 dev {TUNNEL_DEVICE}"),
@@ -777,5 +784,54 @@ mod tests {
             daemon.close_tunnel().await;
         }
         assert!(!Path::new(&format!("/proc/{here_ns}")).exists());
+    }
+
+    // The same reason as above.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires root and FABRIC_TUNNEL_FILTER"]
+    async fn virtual_machines_of_two_fabrics_reach_each_other_under_grants() {
+        let state = tempfile::tempdir().unwrap();
+        let [here, there] = enrolled_pair(state.path()).await;
+        assert_ne!(here.identity().fabric_id, there.identity().fabric_id);
+        let [here_ns, there_ns] = [thread_id(&here).await, thread_id(&there).await];
+        let vm = derive_vm_vip(here.identity().fabric_id, HERE).0;
+        let [granted, stranger] =
+            [THERE, STRANGER].map(|name| derive_vm_vip(there.identity().fabric_id, name).0);
+        for (namespace, addresses) in [(here_ns, vec![vm]), (there_ns, vec![granted, stranger])] {
+            ip_in(namespace, "link add vms type dummy");
+            ip_in(namespace, "link set vms up");
+            for address in addresses {
+                ip_in(namespace, &format!("address add {address}/128 dev vms nodad"));
+            }
+        }
+        let grant = async |from: &FabricDaemon, to: &FabricDaemon, name: &str| {
+            let peer = crate::daemon::hex_encode(&to.identity().host_id.0);
+            let offered = from.offer_peering(&peer, name.into(), 3_600_000).await.unwrap();
+            to.accept_peering(&offered.grant_id_hex).await.unwrap();
+        };
+
+        grant(&here, &there, HERE).await;
+        assert!(!answers(there_ns, granted, vm), "the grant is for the other address");
+        grant(&there, &here, THERE).await;
+        eventually("the other fabric reaches the virtual machine", || answers(there_ns, granted, vm)).await;
+        assert!(answers(here_ns, vm, granted), "and the other way");
+
+        let local = here.identity();
+        let here_ula = here.vips.underlay_ula((local.host_id, local.fabric_id), "lan");
+        let peer = there.identity();
+        let there_ula = here.vips.underlay_ula((peer.host_id, peer.fabric_id), "lan");
+        // The answer has a way back, so only the filter is between the two.
+        ip_in(
+            here_ns,
+            &format!("route add {stranger}/128 encap ip6 dst {there_ula} src {here_ula} hoplimit 64 dev {TUNNEL_DEVICE}"),
+        );
+        assert!(!answers(there_ns, stranger, vm), "no grant names the address");
+
+        here.revoke_peer(peer.host_id).await.unwrap();
+        eventually("a host without a grant is not answered", || !answers(there_ns, granted, vm)).await;
+        for daemon in [&here, &there] {
+            daemon.shutdown();
+            daemon.close_tunnel().await;
+        }
     }
 }

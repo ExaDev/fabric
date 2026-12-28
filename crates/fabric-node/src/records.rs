@@ -153,7 +153,7 @@ fn newest<T: Encode<()>>(records: Vec<T>, room: &mut usize) -> FabricResult<(Vec
     Ok((kept.into(), omitted))
 }
 
-fn random_id() -> FabricResult<[u8; 16]> {
+pub(crate) fn random_id() -> FabricResult<[u8; 16]> {
     let mut id = [0u8; 16];
     getrandom::fill(&mut id)
         .map_err(|e| FabricError::InvalidState(format!("no randomness for a token: {e}")))?;

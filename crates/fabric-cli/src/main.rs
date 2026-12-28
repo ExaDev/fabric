@@ -5,6 +5,7 @@ mod egress_cmd;
 mod gang_cmd;
 mod ingress_cmd;
 mod owner_cmd;
+mod peering_cmd;
 mod records_cmd;
 mod stack_cmd;
 mod telemetry_cmd;
@@ -15,6 +16,7 @@ use gang_cmd::{GangSubCmd, run_gang_cmd};
 use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
 use records_cmd::{RecordsSubCmd, run_records_cmd};
 use owner_cmd::{OwnerSubCmd, run_owner_cmd, say_when_fabric_joins, signed_ownership};
+use peering_cmd::{PeeringSubCmd, run_peering_cmd};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
 use telemetry_cmd::{TelemetrySubCmd, run_telemetry_cmd};
 use fabric_checkpoint::CheckpointDag;
@@ -215,6 +217,11 @@ enum SubCmd {
     Gang {
         #[command(subcommand)]
         action: GangSubCmd,
+    },
+    /// Manage the grants between this host and hosts of other fabrics (offer, accept, list).
+    Peering {
+        #[command(subcommand)]
+        action: PeeringSubCmd,
     },
     /// Revoke an enrolled peer Ed25519 host key.
     RevokePeer { host_id_hex: String },
@@ -1226,6 +1233,7 @@ async fn dispatch_daemon_or_probe(
         SubCmd::Records { action } => run_records_cmd(socket_path, action, json).await,
         SubCmd::Telemetry { action } => run_telemetry_cmd(action, socket_path).await,
         SubCmd::Gang { action } => run_gang_cmd(action, socket_path).await,
+        SubCmd::Peering { action } => run_peering_cmd(action, socket_path, json).await,
         SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate, fabric } => {
             let signed = proof
                 .zip(certificate)
@@ -2315,6 +2323,7 @@ async fn dispatch(
         | SubCmd::Records { .. }
         | SubCmd::Telemetry { .. }
         | SubCmd::Gang { .. }
+        | SubCmd::Peering { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
             | SubCmd::Pool { .. }
@@ -3046,6 +3055,7 @@ async fn dispatch(
         | SubCmd::Records { .. }
         | SubCmd::Telemetry { .. }
         | SubCmd::Gang { .. }
+        | SubCmd::Peering { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
         | SubCmd::Pool { .. }
