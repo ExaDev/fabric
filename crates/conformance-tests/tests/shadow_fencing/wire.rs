@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
+use fabric_node::failover::ClusterVmLease;
 use fabric_schema::identity::HostId;
 use minicbor::{Decode, Encode};
 
@@ -15,6 +16,7 @@ const SIGN_DOMAIN: &[u8] = b"fabric/daemon-peer-rpc/v1";
 /// What a connection for renewals begins with. Every other connection begins with a frame.
 const RENEWALS: &[u8; 8] = b"FABRICP0";
 const ERROR: u8 = 8;
+const CLUSTER_LEASE_SYNC: u8 = 34;
 const WITNESS_LEASE_VOTE: u8 = 49;
 const LEASE_RENEWAL: u8 = 87;
 
@@ -139,6 +141,24 @@ pub struct Vote {
     pub reason: String,
 }
 
+/// The leases of persistent VMs that a host knows of.
+#[derive(Encode)]
+#[cbor(map)]
+struct LeaseNews<'a> {
+    #[n(0)]
+    leases: [&'a ClusterVmLease; 1],
+    /// The addresses of services that moved, of which there are none.
+    #[n(1)]
+    moved: [u8; 0],
+}
+
+#[derive(Decode)]
+#[cbor(map)]
+struct KnownLeases {
+    #[n(0)]
+    leases: Vec<ClusterVmLease>,
+}
+
 /// A peer of the daemon, which has no daemon itself.
 pub struct Host {
     key: SigningKey,
@@ -206,6 +226,21 @@ impl Host {
             mig_id: session.mig_id.clone(),
         };
         self.vote(voter, &request, PATIENCE).unwrap()
+    }
+
+    /// Tell `voter` of `lease`, and return the lease of that VM that it goes by from then on.
+    pub fn tell_lease(&self, voter: &Voter, lease: &ClusterVmLease) -> ClusterVmLease {
+        let known = self.try_tell_lease(voter, lease).expect("the daemon takes the news");
+        known.into_iter().find(|known| known.vm_name == lease.vm_name).expect("the daemon knows of the lease")
+    }
+
+    /// Every lease that `voter` knows of after the news of `lease`, or `None` if it does not take it.
+    pub fn try_tell_lease(&self, voter: &Voter, lease: &ClusterVmLease) -> Option<Vec<ClusterVmLease>> {
+        let mut stream = TcpStream::connect(voter.address).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let news = minicbor::to_vec(LeaseNews { leases: [lease], moved: [] }).unwrap();
+        let answer = self.exchange(&mut stream, voter.id, CLUSTER_LEASE_SYNC, news).ok()?;
+        (answer.op == CLUSTER_LEASE_SYNC).then(|| minicbor::decode::<KnownLeases>(&answer.payload).unwrap().leases)
     }
 
     fn vote(&self, voter: &Voter, request: &VoteReq, patience: Duration) -> io::Result<Vote> {
