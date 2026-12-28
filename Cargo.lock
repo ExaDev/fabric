@@ -645,6 +645,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "wire-mesh-kernel",
  "wire-mesh-tokio",
 ]
 

@@ -61,6 +61,7 @@ ocishim = { git = "https://github.com/ExaDev/ocishim.git", rev = "d70591df460e8f
 overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "f0bd15a36405bdfe9913b38f02878c45001a6c2e" }
 remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "144730e3d5ef1e4a0626eb608d380bc9de574055" }
+wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "3e3966233e4891ebc65b0d236a2f3e7e904cff57" }
 wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "3e3966233e4891ebc65b0d236a2f3e7e904cff57" }
 
 [workspace.lints.rust]

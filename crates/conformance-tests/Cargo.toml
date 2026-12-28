@@ -43,6 +43,7 @@ serde_json.workspace = true
 cascade-leasefs.workspace = true
 overwire.workspace = true
 remexec.workspace = true
+wire-mesh-kernel.workspace = true
 wire-mesh-tokio.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
