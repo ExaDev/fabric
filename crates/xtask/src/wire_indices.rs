@@ -12,15 +12,19 @@ use syn::{Attribute, Fields, Item, Meta, Token};
 pub const DOCUMENT: &str = "docs/wire-indices.md";
 
 const CONTROL: &str = "crates/fabric-node/src/daemon.rs";
+const LEASES: &str = "crates/fabric-node/src/failover.rs";
+const GOSSIP: &str = "crates/fabric-node/src/daemon_m16.rs";
 const GUEST: &str = "crates/fabric-schema/src/guest_rpc.rs";
 const WORKER: &str = "crates/fabric-vmm/src/core_vmm/protocol.rs";
 
-/// The types that the document lists, each with the file that has it: the requests and responses of the daemon, the guest and the VMM worker, and what hosts tell each other of themselves.
+/// The types that the document lists, each with the file that has it: the requests and responses of the daemon, the guest and the VMM worker, and what hosts tell each other of themselves and of their leases.
 const TYPES: &[(&str, &str)] = &[
     ("DaemonControlReq", CONTROL),
     ("DaemonControlResp", CONTROL),
     ("PeerFrameOp", CONTROL),
     ("PeerMeta", CONTROL),
+    ("ClusterVmLease", LEASES),
+    ("ClusterLeaseSyncPayload", GOSSIP),
     ("GuestAgentReq", GUEST),
     ("GuestAgentResp", GUEST),
     ("GuestFleetReq", GUEST),

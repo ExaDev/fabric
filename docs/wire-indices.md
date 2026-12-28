@@ -272,6 +272,42 @@ In `crates/fabric-node/src/daemon.rs`.
 | 24 | `storage_domain` | used |
 | 25 | `core_vmm` | used |
 
+## `ClusterVmLease`
+
+In `crates/fabric-node/src/failover.rs`.
+
+| Index | Name | State |
+|---|---|---|
+| 0 | `vm_name` | used |
+| 1 | `wg_vip` | used |
+| 2 | `owner_host_id` | used |
+| 3 | `owner_node` | used |
+| 4 | `owner_arch` | used |
+| 5 | `epoch` | used |
+| 6 | `fencing_token` | used |
+| 7 | `lease_ttl_ms` | used |
+| 8 | `standby_shadow_node` | used |
+| 9 | `latest_disk_root` | used |
+| 10 | `workspace_id` | used |
+| 11 | `persistent` | used |
+| 12 | `unmodified` | used |
+| 13 | `enable_gpu` | used |
+| 14 | `vcpus` | used |
+| 15 | `memory_bytes` | used |
+| 16 | `active_vm_id_hex` | used |
+| 17 | `workspace_manifest_cbor` | used |
+| 18 | `phase` | used |
+| 19 | `authorities` | used |
+
+## `ClusterLeaseSyncPayload`
+
+In `crates/fabric-node/src/daemon_m16.rs`.
+
+| Index | Name | State |
+|---|---|---|
+| 0 | `leases` | used |
+| 1 | `vips` | used |
+
 ## `GuestAgentReq`
 
 In `crates/fabric-schema/src/guest_rpc.rs`.
