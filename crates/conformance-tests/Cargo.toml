@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 description = "Golden vector round-trip tests and 17-trait contract verification suite for Fabric"
 
+# A process enters the jail of a VMM only while it has one thread.
+[[test]]
+name = "core_vmm_jail"
+harness = false
+
 [lints]
 workspace = true
 
