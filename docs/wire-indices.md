@@ -418,3 +418,4 @@ In `crates/fabric-vmm/src/core_vmm/protocol.rs`.
 | 5 | `Error` | used |
 | 6 | `DirtyDeltaDone` | used |
 | 7 | `MemoryStatus` | used |
+| 8 | `RamDumped` | used |
