@@ -8,13 +8,14 @@ use std::time::Duration;
 use fabric_checkpoint::{CheckpointDag, CheckpointNode, kvm_snapshot};
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, NewHardwareAddress};
 use fabric_traits::{FabricError, FabricResult};
-use fabric_vmm::cloud_hypervisor::rename_nics;
+use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, rename_nics};
 use minicbor::{Decode, Encode};
 use serde_json::Value;
 
 use crate::daemon::{DaemonVmInfo, FabricDaemon};
 use crate::daemon_m20::{LiveMigBeginReq, LiveMigStaging};
 use crate::host_sleep::ANSWER_LIMIT;
+use crate::net::host_bridge;
 use crate::workspace::WorkspaceBundleManifest;
 
 /// The file with a [`Parts`] in the snapshot of a template.
@@ -32,8 +33,8 @@ struct Parts {
     workspace: Option<WorkspaceBundleManifest>,
 }
 
-/// How long a guest may take to differ from its template. It waits up to six seconds for an address by DHCP.
-const DIVERGE_LIMIT: Duration = Duration::from_secs(15);
+/// How long the guest of a clone may take for one request. It waits up to six seconds for an address by DHCP.
+const CLONE_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 
 /// The keys of the metadata of a template that say how much of a host a clone takes.
 const VCPUS: &str = "vcpus";
@@ -199,6 +200,10 @@ impl FabricDaemon {
             fs::rename(copy, disk).map_err(failed("move the disk of a clone"))?;
             staged.disk_path = Some(disk.to_owned());
         }
+        // Until it has its own addresses, it would answer on the bridge to those of its template.
+        for (tap, _) in &staged.net_taps {
+            CloudHypervisorDriver::set_bridge_of(tap, None).await?;
+        }
         self.restore_staged_vm(staged, true).await?;
         // The VMM has read all of it.
         remove_snapshot(&staged.snap_dir)?;
@@ -212,16 +217,24 @@ impl FabricDaemon {
             session_id: staged.dst_vm_id.to_vec(),
             workload_group: None,
         };
-        // The last looks for connections again.
-        for request in [GuestAgentReq::Diverge { seed, addresses }, identity, GuestAgentReq::PrepareTemplate] {
-            let answer = tokio::time::timeout(DIVERGE_LIMIT, Self::ask_agent_at(&staged.vsock_socket, &request)).await;
-            match answer.map_err(|_| FabricError::Transport("the guest of a clone did not answer in time".into()))?? {
-                GuestAgentResp::Ack => {}
-                GuestAgentResp::Error { message } => return Err(FabricError::Transport(format!("the guest of a clone: {message}"))),
-                other => return Err(FabricError::Transport(format!("unexpected answer of the guest: {other:?}"))),
-            }
+        Self::tell_clone(staged, GuestAgentReq::Diverge { seed, addresses }).await?;
+        Self::tell_clone(staged, identity).await?;
+        for (tap, _) in &staged.net_taps {
+            CloudHypervisorDriver::set_bridge_of(tap, Some(&host_bridge())).await?;
         }
-        Ok(())
+        Self::tell_clone(staged, GuestAgentReq::RequestAddresses).await?;
+        // It looks for connections again.
+        Self::tell_clone(staged, GuestAgentReq::PrepareTemplate).await
+    }
+
+    /// Ask the guest of `staged`, which is not tracked yet, for something that it acknowledges.
+    async fn tell_clone(staged: &LiveMigStaging, request: GuestAgentReq) -> FabricResult<()> {
+        let answer = tokio::time::timeout(CLONE_ANSWER_LIMIT, Self::ask_agent_at(&staged.vsock_socket, &request)).await;
+        match answer.map_err(|_| FabricError::Transport("the guest of a clone did not answer in time".into()))?? {
+            GuestAgentResp::Ack => Ok(()),
+            GuestAgentResp::Error { message } => Err(FabricError::Transport(format!("the guest of a clone: {message}"))),
+            other => Err(FabricError::Transport(format!("unexpected answer of the guest: {other:?}"))),
+        }
     }
 
     async fn commit_template(

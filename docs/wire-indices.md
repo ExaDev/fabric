@@ -306,6 +306,7 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 27 | `ThawWorkloads` | used |
 | 28 | `PrepareTemplate` | used |
 | 29 | `Diverge` | used |
+| 30 | `RequestAddresses` | used |
 
 ## `GuestAgentResp`
 

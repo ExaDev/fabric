@@ -4,7 +4,7 @@
 
 use std::fmt::Display;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
@@ -118,7 +118,7 @@ pub fn configure(network: &GuestNetwork) -> io::Result<()> {
     Ok(())
 }
 
-/// Give each interface that `changes` names its new hardware address. The kernel lets go of the IPv6 addresses that an interface had, and of whom it knew there.
+/// Give each interface that `changes` names its new hardware address, and take its IP addresses away. The kernel also forgets whom it knew there.
 ///
 /// # Errors
 ///
@@ -128,12 +128,27 @@ pub fn change_hardware_addresses(changes: &[NewHardwareAddress]) -> io::Result<(
     // All are looked up first, since one can get the address that another had.
     let found: Vec<u32> = changes.iter().map(|change| index_with_mac(&change.from)).collect::<io::Result<_>>()?;
     for (change, index) in changes.iter().zip(found) {
+        // The kernel lets go of the IPv6 addresses of an interface that goes down.
         link_state(index, number::IFF_UP, 0).send(&socket, format_args!("take down {}", change.from))?;
+        remove_ipv4_addresses(&socket, index)?;
         link_message(index, number::IFF_UP)
             .attribute(number::IFLA_ADDRESS, &mac_octets(&change.to)?)
             .send(&socket, format_args!("change the hardware address {} to {}", change.from, change.to))?;
     }
     Ok(())
+}
+
+fn remove_ipv4_addresses(socket: &OwnedFd, interface: u32) -> io::Result<()> {
+    let mut header = vec![family(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0, 0, 0];
+    header.extend(interface.to_ne_bytes());
+    loop {
+        // Without an address in it, this is about the first one that the interface has.
+        match Message::new(number::RTM_DELADDR, 0, &header).send(socket, "remove an address") {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn route_message(route: &GuestRoute, interface: u32) -> Message {
