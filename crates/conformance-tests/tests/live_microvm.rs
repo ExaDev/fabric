@@ -10,10 +10,11 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use conformance_tests::process_tree::ProcessTree;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, DaemonStatusReport};
 use fabric_node::routes::{Route, RouteSecret, Secret};
@@ -44,24 +45,25 @@ fn path_from(name: &str) -> PathBuf {
 
 /// A `fabricd` of its own, which ends with the test.
 struct Host {
+    // Before the directory, which the microVMs still use.
+    fabricd: ProcessTree,
     dir: TempDir,
-    fabricd: Child,
     name: &'static str,
     /// Variable of the environment of `fabricd`.
     setting: Option<(&'static str, PathBuf)>,
 }
 
-fn spawn_fabricd(dir: &Path, name: &str, setting: Option<&(&'static str, PathBuf)>) -> Child {
-    Command::new(path_from("FABRIC_TEST_FABRICD"))
+fn spawn_fabricd(dir: &Path, name: &str, setting: Option<&(&'static str, PathBuf)>) -> ProcessTree {
+    let mut command = Command::new(path_from("FABRIC_TEST_FABRICD"));
+    command
         .arg("--state-dir")
         .arg(dir.join("state"))
         .arg("--socket")
         .arg(dir.join("fabricd.sock"))
         .args(["--listen", "127.0.0.1:0", "--node-name", name, "--ssh-proxy-listen", "off"])
         .envs(setting.map(|(name, value)| (name, value)))
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap()
+        .stdout(Stdio::null());
+    ProcessTree::spawn(&mut command)
 }
 
 /// What a command in a guest left.
@@ -78,8 +80,6 @@ impl Drop for Host {
             self.print_consoles();
             self.print_tunnel();
         }
-        drop(self.fabricd.kill());
-        drop(self.fabricd.wait());
     }
 }
 
@@ -110,8 +110,7 @@ impl Host {
 
     /// End `fabricd` as a crash would, and start it again.
     async fn restart(&mut self) {
-        self.fabricd.kill().unwrap();
-        self.fabricd.wait().unwrap();
+        self.fabricd.crash();
         self.fabricd = spawn_fabricd(self.dir.path(), self.name, self.setting.as_ref());
         self.is_ready().await;
     }
