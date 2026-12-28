@@ -71,7 +71,7 @@ enum End {
 struct Relay<S> {
     client: S,
     unacknowledged: Unacknowledged,
-    /// Number of the last bytes that the client was given.
+    /// Number of the last bytes that the client was given, or one more if the guest has said that there are no others.
     received: u64,
     // Each side can be done sending and still wait for the other.
     is_client_done: bool,
@@ -153,10 +153,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
                     }
                     Some(StreamRelayFrame::Fin) => {
                         self.is_guest_done = true;
+                        // It counts as one more after the last bytes. The guest keeps the stream until it knows that this arrived.
+                        self.received += 1;
+                        let sent = send(&mut to_guest, &StreamRelayFrame::Ack { ack_seq: self.received }).await;
                         if self.is_client_done || self.client.shutdown().await.is_err() {
                             return End::Stream;
                         }
-                        Ok(())
+                        sent
                     }
                 },
             };
@@ -212,8 +215,8 @@ mod tests {
     /// Long enough for any of these on a loaded machine. Only a test that fails waits for it.
     const HANG: Duration = Duration::from_secs(60);
 
-    /// Open `stream_id` to `address`, or resume it after the bytes numbered `received`.
-    async fn open(address: &str, stream_id: [u8; 16], received: Option<u64>) -> TcpStreamOrUnix {
+    /// Ask the agent to open `stream_id` to `address`, or to resume it after the bytes numbered `received`.
+    async fn ask(address: &str, stream_id: [u8; 16], received: Option<u64>) -> (UnixStream, GuestAgentResp) {
         let (mut host, guest) = UnixStream::pair().unwrap();
         let guest = guest.into_std().unwrap();
         guest.set_nonblocking(false).unwrap();
@@ -229,7 +232,13 @@ mod tests {
         };
         write_framed_bytes(&mut host, &minicbor::to_vec(&request).unwrap()).await.unwrap();
         let answer = read_framed_bytes(&mut host).await.unwrap();
-        assert_eq!(minicbor::decode::<GuestAgentResp>(&answer).unwrap(), GuestAgentResp::StreamReady);
+        (host, minicbor::decode(&answer).unwrap())
+    }
+
+    /// The same as [`ask`], of an agent that has to agree.
+    async fn open(address: &str, stream_id: [u8; 16], received: Option<u64>) -> TcpStreamOrUnix {
+        let (host, answer) = ask(address, stream_id, received).await;
+        assert_eq!(answer, GuestAgentResp::StreamReady);
         TcpStreamOrUnix::Unix(host.into())
     }
 
@@ -426,6 +435,65 @@ mod tests {
         let mut words = String::new();
         timeout(HANG, client.read_to_string(&mut words)).await.unwrap().unwrap();
         assert_eq!(words, "last words");
+    }
+
+    #[tokio::test]
+    async fn what_a_host_did_not_take_of_the_end_of_a_program_is_sent_again() {
+        async fn next(connection: &mut UnixStream) -> StreamRelayFrame {
+            let frame = timeout(HANG, read_framed_bytes(connection)).await.unwrap().unwrap();
+            minicbor::decode(&frame).unwrap()
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        // Neither the bytes nor the end, or the bytes only.
+        for taken in [0, 1] {
+            let stream_id = new_stream_id();
+            let (mut connection, opened) = ask(&address, stream_id, None).await;
+            assert_eq!(opened, GuestAgentResp::StreamReady);
+            let (mut program, _) = listener.accept().await.unwrap();
+            program.write_all(b"last words").await.unwrap();
+            drop(program);
+            let last_words = StreamRelayFrame::Data { seq: 1, ack_seq: 0, payload: b"last words".to_vec() };
+            assert_eq!(next(&mut connection).await, last_words);
+            assert_eq!(next(&mut connection).await, StreamRelayFrame::Fin);
+            if taken > 0 {
+                let taken = minicbor::to_vec(&StreamRelayFrame::Ack { ack_seq: taken }).unwrap();
+                write_framed_bytes(&mut connection, &taken).await.unwrap();
+            }
+            // The agent has read all of that when it closes the connection too.
+            connection.shutdown().await.unwrap();
+            assert!(timeout(HANG, read_framed_bytes(&mut connection)).await.unwrap().is_err());
+
+            let (mut connection, resumed) = ask(&address, stream_id, Some(taken)).await;
+            assert_eq!(resumed, GuestAgentResp::StreamReady, "after {taken}");
+            if taken == 0 {
+                assert_eq!(next(&mut connection).await, last_words);
+            }
+            assert_eq!(next(&mut connection).await, StreamRelayFrame::Fin);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_forgets_a_stream_once_the_host_has_the_end_of_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stream_id = new_stream_id();
+        let guest = open(&address, stream_id, None).await;
+        // The client stays, and has nothing more to send.
+        let (mut client, host) = duplex(1024);
+        tokio::spawn(relay(host, guest, no_reconnect));
+        let (mut program, _) = listener.accept().await.unwrap();
+        program.write_all(b"last words").await.unwrap();
+        drop(program);
+        let mut words = String::new();
+        timeout(HANG, client.read_to_string(&mut words)).await.unwrap().unwrap();
+        assert_eq!(words, "last words");
+        let forgotten = async {
+            while !matches!(ask(&address, stream_id, Some(1)).await.1, GuestAgentResp::Error { .. }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(HANG, forgotten).await.expect("the agent keeps the stream");
     }
 
     #[tokio::test]

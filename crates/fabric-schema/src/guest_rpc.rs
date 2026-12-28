@@ -1142,6 +1142,7 @@ pub enum StreamRelayFrame {
         #[n(0)]
         ack_seq: u64,
     },
+    /// The sender has nothing more to send. The host acknowledges that of the guest as one more after the last [`StreamRelayFrame::Data`], and the guest keeps the stream for a resume until then.
     #[n(2)]
     Fin,
 }
