@@ -508,6 +508,8 @@ enum VmSubCmd {
     },
     /// Stop and quiesce a microVM managed by fabricd.
     Stop { vm_id: String },
+    /// Let a persistent microVM go dormant. The next connection to it starts it again.
+    Dormant { vm_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2206,6 +2208,20 @@ async fn dispatch_daemon_or_probe(
                     }
                     DaemonControlResp::Error { message } => Err(message),
                     other => Err(format!("unexpected vm stop response: {other:?}")),
+                }
+            }
+            VmSubCmd::Dormant { vm_id } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmDormant { vm_id_hex: vm_id },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::Ack if json => Ok(serde_json::json!({ "dormant": true }).to_string()),
+                    DaemonControlResp::Ack => Ok("vm dormant".into()),
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm dormant response: {other:?}")),
                 }
             }
         },

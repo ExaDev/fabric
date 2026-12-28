@@ -81,6 +81,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 61 | `ExportTelemetry` | used |
 | 62 | `TelemetryExport` | used |
 | 63 | `ReportUplinkQuota` | used |
+| 64 | `VmDormant` | used |
 
 ## `DaemonControlResp`
 
@@ -225,6 +226,10 @@ In `crates/fabric-node/src/daemon.rs`.
 | 85 | `SessionShare` | used |
 | 86 | `ReadRecords` | used |
 | 87 | `LeaseRenewal` | used |
+| 88 | | reserved for ExaDev/fabric#373 |
+| 89 | | reserved for ExaDev/fabric#373 |
+| 90 | `VmDormantRemote` | used |
+| 91 | `SessionWake` | used |
 
 ## `PeerMeta`
 

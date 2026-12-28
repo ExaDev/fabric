@@ -556,6 +556,7 @@ pub(crate) mod tests {
     use tokio::sync::{Notify, Semaphore};
 
     use crate::daemon::PeerFrameOp;
+    use crate::dormant::StartVm;
     use crate::daemon::tests::{enrolled_pair_with, serve_fake_guest_to, track_fake_vm};
     use crate::offload::tests::{ID, flush, receive, run, without_boot_files};
 
@@ -594,6 +595,8 @@ pub(crate) mod tests {
         }
     }
 
+    impl StartVm for FakeWarmVms {}
+
     /// The daemons `a` and `b`, of which only `b` can start warm microVMs, up to `left` of them, and what these are asked.
     pub(crate) async fn pair_with_warm_vms(
         dir: &Path,
@@ -608,8 +611,8 @@ pub(crate) mod tests {
             gate: Semaphore::new(1),
             reached_gate: Notify::new(),
         });
-        let on_b = Arc::clone(&starter);
-        let pair = enrolled_pair_with(dir, [without_boot_files(), without_boot_files()], on_b).await;
+        let starters: [Arc<dyn StartVm>; 2] = [Arc::new(WithHostKernel), starter.clone()];
+        let pair = enrolled_pair_with(dir, [without_boot_files(), without_boot_files()], starters).await;
         (pair, starter, requests)
     }
 

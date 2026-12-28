@@ -14,6 +14,7 @@ pub mod daemon_m19;
 pub mod daemon_m20;
 pub mod daemon_m21;
 pub mod daemon_swap;
+mod dormant;
 pub mod durable_disk;
 #[cfg(unix)]
 mod egress;
