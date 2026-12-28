@@ -544,13 +544,16 @@ impl FabricDaemon {
         }
     }
 
-    /// Whether the persistent microVM `name` runs neither here nor, as far as this host can tell, elsewhere.
+    /// Whether the persistent microVM `name` is to run and runs neither here nor, as far as this host can tell, elsewhere. A dormant one waits for a connection.
     pub(crate) async fn is_free_to_start(&self, name: &str) -> bool {
         if self.vms.lock().await.values().any(|vm| vm.info.vm_name.as_deref() == Some(name)) {
             return false;
         }
         if self.sleep.may_run_elsewhere(name) {
             eprintln!("fabricd: persistent vm '{name}' does not start here, because a host that says nothing may have it");
+            return false;
+        }
+        if self.dormant_lease(name).await.is_some() {
             return false;
         }
         if self.startup_remote_lease_blocks_boot(name).await {

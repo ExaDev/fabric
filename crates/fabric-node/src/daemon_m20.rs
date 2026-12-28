@@ -728,6 +728,7 @@ impl FabricDaemon {
                 memory_bytes,
                 active_vm_id_hex: Some(vm_id_hex.to_string()),
                 workspace_manifest_cbor: Vec::new(),
+                phase: None,
             };
             let now_ms = BootTime::now().as_millis();
             leases.insert(vm_name.to_string(), (lease.clone(), now_ms));
@@ -754,7 +755,7 @@ impl FabricDaemon {
     }
 
     /// Sends `news` to every peer without waiting for it. One that does not get it learns it by gossip.
-    async fn announce(&self, news: &ClusterLeaseSyncPayload) {
+    pub(crate) async fn announce(&self, news: &ClusterLeaseSyncPayload) {
         if let Ok(enc) = minicbor::to_vec(news) {
             let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
             let daemon = self.clone();
@@ -2279,8 +2280,8 @@ impl FabricDaemon {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // Held until the connection ends.
-        let _admitted = match self.admit_ingress(vm_name_or_id, Some(port)).await {
-            Ok(admitted) => admitted,
+        let mut _entered = match self.enter_session(vm_name_or_id, port).await {
+            Ok(entered) => entered,
             Err(e) => {
                 eprintln!("fabricd: connection to {vm_name_or_id}:{port}: {e}");
                 return;
@@ -2297,6 +2298,17 @@ impl FabricDaemon {
         let mut first_backend = None;
         let mut last_err: Option<FabricError> = None;
         for attempt in 0..8 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                // The session may have gone dormant on another host, which this one learns by the gossip.
+                _entered = match self.enter_session(vm_name_or_id, port).await {
+                    Ok(entered) => entered,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                };
+            }
             match self
                 .open_resumable_backend_once(vm_name_or_id, port, stream_id, resume_key, false, 0)
                 .await
@@ -2305,12 +2317,7 @@ impl FabricDaemon {
                     first_backend = Some(b);
                     break;
                 }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 7 {
-                        tokio::time::sleep(Duration::from_millis(400)).await;
-                    }
-                }
+                Err(e) => last_err = Some(e),
             }
         }
         let Some(first_backend) = first_backend else {

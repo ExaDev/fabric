@@ -39,7 +39,7 @@ const SNAPSHOT_READS: usize = 5;
 /// One step of a rollout for one member, which is the name of a microVM.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum StackMemberReq {
-    /// Whether the microVM runs on any host of the fleet. Answered with `Running`.
+    /// Whether the microVM runs on any host of the fleet or is dormant. Answered with `Running`.
     #[n(0)]
     IsRunning(#[n(0)] String),
     /// Refuse new connections to the microVM and wait for those there are to end. Answered with `Drained`.
@@ -212,6 +212,13 @@ impl FabricDaemon {
             minicbor::to_vec(req)
                 .map_err(|e| FabricError::InvalidState(format!("encode StackMember: {e}")))
         };
+        if let StackMemberReq::DrainIngress(member)
+        | StackMemberReq::OpenIngress(member)
+        | StackMemberReq::SnapshotVolumes(member)
+        | StackMemberReq::Stop(member) = req
+        {
+            self.await_session(member).await?;
+        }
         let reply = match req {
             StackMemberReq::IsRunning(member) => {
                 return self.runs_on_the_fleet(member).await.map(StackMemberResp::Running);
@@ -291,6 +298,9 @@ impl FabricDaemon {
 
     /// An error if a host that may run the microVM does not answer.
     async fn runs_on_the_fleet(&self, vm_name: &str) -> FabricResult<bool> {
+        if self.dormant_lease(vm_name).await.is_some() {
+            return Ok(true);
+        }
         match self.resolve_vm_owner(vm_name).await {
             Ok(_) => return Ok(true),
             Err(FabricError::NotFound(_)) => {}

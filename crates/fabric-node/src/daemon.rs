@@ -39,6 +39,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::dormant::{Sessions, StartVm};
 use crate::durable_disk::DurableDiskStore;
 use crate::enrolled::EnrolledPeers;
 use crate::enrolment::SignedOwnership;
@@ -72,7 +73,7 @@ use crate::tunnel::{Tunnel, TunnelConfig, TunnelKeys, TunnelOffer};
 use crate::usage_receipts::{BootArtefact, UsageExchange, load_ledger_policy};
 use crate::vips::VipDirectory;
 use crate::vm_resources::BindRequest;
-use crate::warm_vms::{StartWarmVm, WarmVms, WithHostKernel};
+use crate::warm_vms::{WarmVms, WithHostKernel};
 use crate::workspace::{
     LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceState, owner_store,
 };
@@ -862,6 +863,12 @@ pub enum DaemonControlReq {
     /// Say how much the uplink of this host may still carry before its quota ends. Whoever knows it, such as the gateway of the site, says it again before the report is too old to go by. Answered with `Ack`.
     #[n(63)]
     ReportUplinkQuota(#[n(0)] crate::telemetry_export::UplinkQuota),
+    /// Let the session of a persistent microVM go dormant, on whichever host runs it. The next connection to it starts it again. Answered with `Ack`.
+    #[n(64)]
+    VmDormant {
+        #[n(0)]
+        vm_id_hex: String,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1455,6 +1462,12 @@ pub(crate) enum PeerFrameOp {
     /// The renewals of the leases that the sender has with this voter. Only on a connection of `crate::liveness`. Answered in kind.
     #[n(87)]
     LeaseRenewal = 87,
+    /// Let the session of a persistent microVM of the receiver go dormant. Holds its id. Answered with `Ack`.
+    #[n(90)]
+    VmDormantRemote = 90,
+    /// Have the dormant session run whose [`ClusterVmLease`] this holds. Answered in kind once it runs, or with the lease of another owner to ask.
+    #[n(91)]
+    SessionWake = 91,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2101,6 +2114,9 @@ impl PeerEntry {
     }
 }
 
+/// How long the agent of a guest has to answer after its boot, with the mount of its root file system.
+pub(crate) const GUEST_AGENT_LIMIT: Duration = Duration::from_secs(40);
+
 /// Final result of a blocking `core.vz` boot: the guest's serial output, or the driver error.
 type VzOutcome = Result<String, String>;
 
@@ -2263,6 +2279,7 @@ pub struct FabricDaemon {
     pub(crate) ledger: Arc<FabricLedger>,
     pub(crate) usage: Arc<UsageExchange>,
     pub(crate) sleep: Arc<crate::host_sleep::HostSleep>,
+    pub(crate) sessions: Arc<Sessions>,
     pub(crate) peers: Arc<AsyncMutex<BTreeMap<HostId, PeerEntry>>>,
     pub(crate) remote_vms: Arc<AsyncMutex<BTreeMap<String, RemoteVmRoute>>>,
     pub(crate) slots: Arc<VmSlots>,
@@ -2356,13 +2373,13 @@ impl FabricDaemon {
         Self::start_on_host(config, advertise_addr, extra_authorized_peers, host_caps, warm_vms).await
     }
 
-    /// Start `FabricDaemon` on a host that has `host_caps`, and on which `warm_vms` starts the warm microVMs.
+    /// Start `FabricDaemon` on a host that has `host_caps`, and on which `starter` starts the warm microVMs and the dormant sessions.
     pub(crate) async fn start_on_host(
         config: DaemonConfig,
         advertise_addr: Option<String>,
         extra_authorized_peers: Vec<HostId>,
         host_caps: LocalHostCapabilities,
-        warm_vms: Arc<dyn StartWarmVm>,
+        starter: Arc<dyn StartVm>,
     ) -> FabricResult<Self> {
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
@@ -2484,6 +2501,8 @@ impl FabricDaemon {
             eprintln!("fabricd: cannot read the underlays of this host: {error}");
         }
         let ssh_proxy = SshSessionProxy::new(identity.host_id);
+        let sessions = Sessions::open(&config.state_dir, Arc::clone(&starter))?;
+        let dormant_leases = sessions.leases(BootTime::now().as_millis());
 
         let output_holds = Arc::new(OutputHolds::default());
         let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas), Arc::clone(&output_holds))?);
@@ -2515,7 +2534,8 @@ impl FabricDaemon {
             tunnel_offer: tunnel.as_ref().map(TunnelConfig::offer),
             tunnel_keys: Arc::new(TunnelKeys::new()),
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
-            cluster_leases: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            cluster_leases: Arc::new(AsyncMutex::new(dormant_leases)),
+            sessions: Arc::new(sessions),
             swap_tier,
             swap_shards,
             warm_pool: Weak::new(),
@@ -2575,7 +2595,7 @@ impl FabricDaemon {
         };
         let warm_pool = Arc::new_cyclic(|warm_pool| {
             daemon.warm_pool = warm_pool.clone();
-            WarmPool::new(WarmVms::new(daemon.clone(), warm_vms))
+            WarmPool::new(WarmVms::new(daemon.clone(), starter))
         });
 
         // Everything below can boot a microVM, and one gets its interface for the fabric only as it boots.
@@ -3880,6 +3900,20 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode StackMember: {e}")))?;
                 Ok((PeerFrameOp::Ack, bytes))
             }
+            PeerFrameOp::VmDormantRemote => {
+                let vm_id_hex: String = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode VmDormantRemote: {e}")))?;
+                self.vm_dormant_local(&vm_id_hex).await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::SessionWake => {
+                let asked: ClusterVmLease = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode SessionWake: {e}")))?;
+                let lease = self.wake_for_peer(env.sender_host_id, asked).await?;
+                let bytes = minicbor::to_vec(&lease)
+                    .map_err(|e| FabricError::InvalidState(format!("encode SessionWake: {e}")))?;
+                Ok((PeerFrameOp::SessionWake, bytes))
+            }
             PeerFrameOp::VmStopRemote => {
                 let vm_id_hex: String = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmStopRemote: {e}")))?;
@@ -4107,7 +4141,10 @@ impl FabricDaemon {
                     message: e.to_string(),
                 },
             },
-            DaemonControlReq::VmList => DaemonControlResp::VmList(self.vm_list_fleet().await),
+            DaemonControlReq::VmList => {
+                let running = self.vm_list_fleet().await;
+                DaemonControlResp::VmList(self.with_dormant(running).await)
+            }
             DaemonControlReq::VmSnapshot {
                 vm_id_hex,
                 snap_name,
@@ -4135,6 +4172,7 @@ impl FabricDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonControlReq::VmDormant { vm_id_hex } => acknowledge(self.vm_dormant(&vm_id_hex).await),
             DaemonControlReq::VmStop { vm_id_hex } => match self.vm_stop(&vm_id_hex).await {
                 Ok(()) => DaemonControlResp::Ack,
                 Err(e) => DaemonControlResp::Error {
@@ -5747,8 +5785,8 @@ impl FabricDaemon {
             return Ok(info);
         }
 
-        // Wait up to 40s for the guest AF_VSOCK agent (plus optional ext4 rootfs mount) to answer Ping.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        // Wait for the guest AF_VSOCK agent (plus optional ext4 rootfs mount) to answer Ping.
+        let deadline = tokio::time::Instant::now() + GUEST_AGENT_LIMIT;
         let mut last_err = String::new();
         while tokio::time::Instant::now() < deadline {
             match self.vm_ping_local(&vm_id_hex).await {
@@ -6010,6 +6048,9 @@ impl FabricDaemon {
             {
                 return Ok(VmLocation::Remote(Box::new(route)));
             }
+        }
+        if self.dormant_lease(id_or_name).await.is_some() {
+            return Err(FabricError::InvalidState(format!("session '{id_or_name}' is dormant until a connection wakes it")));
         }
         Err(FabricError::NotFound(format!(
             "vm '{id_or_name}' not found on fleet"
@@ -8099,6 +8140,9 @@ impl FabricDaemon {
     }
 
     async fn vm_stop(&self, vm_id_hex: &str) -> FabricResult<()> {
+        if self.stop_dormant(vm_id_hex).await? {
+            return Ok(());
+        }
         let loc = self.resolve_vm_owner(vm_id_hex).await?;
         let exact_id = match &loc {
             VmLocation::Local(id) => id.clone(),
@@ -8108,6 +8152,9 @@ impl FabricDaemon {
     }
 
     async fn vm_stop_local(&self, vm_id_hex: &str) -> FabricResult<()> {
+        if self.stop_dormant_local(vm_id_hex).await? {
+            return Ok(());
+        }
         let resolved_id = self
             .resolve_local_vm_id(vm_id_hex)
             .await
@@ -8187,8 +8234,9 @@ impl FabricDaemon {
         if let Err(e) = self.share_guest_ports(vm_id_hex, &[]).await {
             eprintln!("fabricd: ports of the guest of microVM {vm_id_hex}: {e}");
         }
-        // A microVM that moved to another host is still reached by its name.
-        if graceful_guest_and_sync {
+        // A microVM that moved to another host is still reached by its name, and so is one that goes dormant.
+        let goes_dormant = vm.info.vm_name.as_deref().is_some_and(|name| self.sessions.is_moving(name));
+        if graceful_guest_and_sync && !goes_dormant {
             let name = vm.info.vm_name.as_deref().unwrap_or(vm_id_hex);
             if let Err(e) = self.unpublish_ports_of(name).await {
                 eprintln!("fabricd: ports of microVM {name}: {e}");
@@ -8246,7 +8294,8 @@ impl FabricDaemon {
         if let Some(ref eph) = vm.ephemeral_rootfs {
             let _ = fs::remove_file(eph);
         }
-        if graceful_guest_and_sync && vm.info.persistent == Some(true) {
+        // Whoever lets a session go dormant has to know whether its disk is stored, and so stores it.
+        if graceful_guest_and_sync && !goes_dormant && vm.info.persistent == Some(true) {
             if let Some(ref vm_name) = vm.info.vm_name {
                 let _ = self.sync_durable_disk_once(vm_name).await;
             }
@@ -10068,17 +10117,17 @@ pub(crate) mod tests {
         dir: &Path,
         host_caps: [LocalHostCapabilities; 2],
     ) -> [FabricDaemon; 2] {
-        enrolled_pair_with(dir, host_caps, Arc::new(WithHostKernel)).await
+        enrolled_pair_with(dir, host_caps, [Arc::new(WithHostKernel), Arc::new(WithHostKernel)]).await
     }
 
-    /// The same as [`enrolled_pair_on`], with `on_b` to start the warm microVMs of `b`.
+    /// The same as [`enrolled_pair_on`], with what starts the warm microVMs and dormant sessions of each.
     #[cfg(unix)]
     pub(crate) async fn enrolled_pair_with(
         dir: &Path,
         host_caps: [LocalHostCapabilities; 2],
-        on_b: Arc<dyn StartWarmVm>,
+        starters: [Arc<dyn StartVm>; 2],
     ) -> [FabricDaemon; 2] {
-        let start = |name: &str, host_caps, warm_vms| {
+        let start = |name: &str, host_caps, starter| {
             let config = DaemonConfig {
                 state_dir: dir.join(name),
                 node_name: name.into(),
@@ -10086,11 +10135,11 @@ pub(crate) mod tests {
                 socket_path: dir.join(format!("{name}.sock")),
                 bootstrap_peers: Vec::new(),
             };
-            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, warm_vms)
+            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, starter)
         };
         let [of_a, of_b] = host_caps;
-        let a = start("a", of_a, Arc::new(WithHostKernel)).await.unwrap();
-        let pair = [a, start("b", of_b, on_b).await.unwrap()];
+        let [on_a, on_b] = starters;
+        let pair = [start("a", of_a, on_a).await.unwrap(), start("b", of_b, on_b).await.unwrap()];
         let [a, b] = &pair;
         a.enroll_peer(b.identity().host_id).await.unwrap();
         b.enroll_peer(a.identity().host_id).await.unwrap();

@@ -74,6 +74,8 @@ pub const TELEMETRY_EXPORT: &str = "telemetry_export";
 pub const TUNNEL_KEYS: &str = "tunnel_keys";
 /// Votes on the lease renewals of `shadow_live` sessions.
 pub const LEASE_RENEWALS: &str = "lease_renewals";
+/// `VmDormant`, and dormant sessions that wake for a connection.
+pub const DORMANT_SESSIONS: &str = "dormant_sessions";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -157,6 +159,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (TELEMETRY_EXPORT, &[(61, None), (62, None), (63, None)], &[]),
     (TUNNEL_KEYS, &[], &[PeerFrameOp::TunnelKey, PeerFrameOp::TunnelKeyWanted]),
     (LEASE_RENEWALS, &[], &[PeerFrameOp::LeaseRenewal]),
+    (DORMANT_SESSIONS, &[(64, None)], &[PeerFrameOp::VmDormantRemote, PeerFrameOp::SessionWake]),
 ];
 
 /// Every name, as a daemon reports them.

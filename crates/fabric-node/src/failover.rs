@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 /// Default lease expiry window (`T_max`) before automatic failover triggers (`10 s`).
 pub const DEFAULT_VM_LEASE_TTL_MS: u64 = 10_000;
 
+/// What a persistent VM that does not run is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(index_only)]
+pub enum SessionPhase {
+    /// It starts for the next connection.
+    #[n(0)]
+    Dormant,
+    /// The owner of the lease was elected to start it.
+    #[n(1)]
+    Waking,
+}
+
 /// Gossiped cluster-wide lease anchoring a persistent VM to one active owner and one `standby_shadow`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -49,6 +61,9 @@ pub struct ClusterVmLease {
     pub active_vm_id_hex: Option<String>,
     #[cbor(n(17), with = "minicbor::bytes")]
     pub workspace_manifest_cbor: Vec<u8>,
+    /// `None` while the VM is to run. A host that does not know this field takes the VM of a lost owner over and starts it.
+    #[n(18)]
+    pub phase: Option<SessionPhase>,
 }
 
 /// Deterministic Rendezvous (`HRW(wg_vip, epoch)`) selection over candidate hosts.
@@ -125,6 +140,7 @@ impl ClusterVmLease {
             persistent: false,
             active_vm_id_hex: None,
             standby_shadow_node: None,
+            phase: None,
             ..self
         }
     }
@@ -201,6 +217,7 @@ mod tests {
             memory_bytes: 1_073_741_824,
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
+            phase: None,
         }
     }
 

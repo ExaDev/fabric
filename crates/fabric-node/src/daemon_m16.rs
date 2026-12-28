@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::net::UnixStream;
 
 use crate::daemon::{
-    FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp, read_framed_bytes,
+    DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp, read_framed_bytes,
     sign_peer_frame, write_framed_bytes,
 };
 use crate::durable_disk::{
@@ -782,6 +782,14 @@ impl FabricDaemon {
                     continue;
                 }
                 let prev = leases.get(&vm_name).map(|(l, _)| l.clone());
+                // A VM that wakes is there before its guest answers.
+                let phase = prev.as_ref().and_then(|lease| lease.phase);
+                let kept_phase = phase.filter(|_| self.sessions.is_moving(&vm_name));
+                if phase.is_some() && kept_phase.is_none() {
+                    if let Err(e) = self.sessions.forget(&vm_name) {
+                        eprintln!("fabricd: session '{vm_name}' runs and is still on record as dormant: {e}");
+                    }
+                }
                 let (ep, tok) = match prev {
                     Some(p) if p.owner_host_id == self.identity.host_id => {
                         self.vips.keep(&vm_name, &self.identity.node_name, p.epoch).await;
@@ -822,6 +830,7 @@ impl FabricDaemon {
                     memory_bytes: mem,
                     active_vm_id_hex: Some(vm_id_hex.clone()),
                     workspace_manifest_cbor: ws_bytes,
+                    phase: kept_phase,
                 };
                 leases.insert(vm_name.clone(), (lease, now_ms));
             }
@@ -844,11 +853,17 @@ impl FabricDaemon {
             *last_seen_ms = BootTime::now().as_millis();
             lease.clone()
         };
-        let payload = ClusterLeaseSyncPayload { leases: vec![revoked], vips: Vec::new() };
+        self.tell_peers_of(revoked).await;
+    }
+
+    /// Send `lease` to every peer, and return when each has it or did not answer.
+    pub(crate) async fn tell_peers_of(&self, lease: ClusterVmLease) {
+        let vm_name = lease.vm_name.clone();
+        let payload = ClusterLeaseSyncPayload { leases: vec![lease], vips: Vec::new() };
         let bytes = match minicbor::to_vec(&payload) {
             Ok(bytes) => bytes,
             Err(e) => {
-                eprintln!("fabricd: encode the revoked lease of '{vm_name}': {e}");
+                eprintln!("fabricd: encode the lease of '{vm_name}': {e}");
                 return;
             }
         };
@@ -857,7 +872,7 @@ impl FabricDaemon {
             let sent = self.call_peer_entry(&peer, PeerFrameOp::ClusterLeaseSync, bytes.clone());
             if let Err(e) = sent.await {
                 eprintln!(
-                    "fabricd: {} learns by gossip that the lease of '{vm_name}' is revoked: {e}",
+                    "fabricd: {} learns by gossip that the lease of '{vm_name}' has changed: {e}",
                     peer.meta.node_name
                 );
             }
@@ -939,6 +954,12 @@ impl FabricDaemon {
                 &live_peers,
                 elapsed,
             ) {
+                if lease.phase.is_some() {
+                    if let Err(e) = self.adopt_dormant(&lease, &live_peers).await {
+                        eprintln!("fabricd: take the lease of the dormant session '{}': {e}", lease.vm_name);
+                    }
+                    continue;
+                }
                 eprintln!(
                     "fabricd: T_max expired ({elapsed}ms >= {}ms) for '{}' on {}; initiating automatic failover",
                     lease.lease_ttl_ms, lease.vm_name, lease.owner_node
@@ -953,11 +974,11 @@ impl FabricDaemon {
         }
     }
 
-    /// Fails with `Denied` if this host has heard of a later lease than `expired`.
+    /// Fails with `Denied` if this host has heard that another one has a later lease than `expired`.
     pub(crate) async fn refuse_renewed(&self, expired: &ClusterVmLease) -> FabricResult<()> {
         let leases = self.cluster_leases.lock().await;
         match leases.get(&expired.vm_name) {
-            Some((lease, _)) if lease.replaces(expired) => {
+            Some((lease, _)) if lease.owner_host_id != self.identity.host_id && lease.replaces(expired) => {
                 Err(FabricError::Denied(format!("{} has renewed the lease of '{}'", lease.owner_node, lease.vm_name)))
             }
             _ => Ok(()),
@@ -975,54 +996,13 @@ impl FabricDaemon {
             return Ok(());
         }
         self.refuse_renewed(expired).await?;
-        let repaired = self.reconstruct_durable_disk(&expired.vm_name).await?;
-        eprintln!(
-            "fabricd: reconstructed {repaired} durable block(s) for failover vm '{}'",
-            expired.vm_name
-        );
-        let kernel = self.host_caps.default_kernel.clone().ok_or_else(|| {
-            FabricError::NotFound("no default kernel for failover boot".into())
-        })?;
-        let initrd = if expired.unmodified {
-            None
-        } else {
-            self.host_caps.default_initrd.clone()
-        };
-        let info = self
-            .vm_boot_interactive(
-                kernel,
-                initrd,
-                "quiet".to_string(),
-                expired.vcpus,
-                expired.memory_bytes,
-                None,
-                None,
-                expired.workspace_id.clone(),
-                false,
-                Some(expired.vm_name.clone()),
-                Some("auto".to_string()),
-                true,
-                expired.unmodified,
-                expired.enable_gpu,
-                None,
-            )
-            .await?;
+        let info = self.boot_from_lease(expired).await?;
 
         // The owner may have woken while this host read the disk and booted.
         if let Err(renewed) = self.refuse_renewed(expired).await {
             self.stop_local_vm_internal_mode(&info.vm_id_hex, false, false).await?;
             self.remove_persistent_vm_record(&expired.vm_name);
             return Err(renewed);
-        }
-
-        if !expired.workspace_manifest_cbor.is_empty() {
-            if let Ok(manifest) = minicbor::decode::<crate::workspace::WorkspaceBundleManifest>(
-                &expired.workspace_manifest_cbor,
-            ) {
-                let _ = self
-                    .hydrate_local_workspace(&info.vm_id_hex, &manifest)
-                    .await;
-            }
         }
 
         let now_ms = BootTime::now().as_millis();
@@ -1045,6 +1025,53 @@ impl FabricDaemon {
             .await
             .insert(expired.vm_name.clone(), (new_lease, now_ms));
         Ok(())
+    }
+
+    /// Start the microVM of `lease` here from its replicated disk and workspace, with the kernel of this host.
+    pub(crate) async fn boot_from_lease(&self, lease: &ClusterVmLease) -> FabricResult<DaemonVmInfo> {
+        let repaired = self.reconstruct_durable_disk(&lease.vm_name).await?;
+        eprintln!(
+            "fabricd: reconstructed {repaired} durable block(s) for failover vm '{}'",
+            lease.vm_name
+        );
+        let kernel = self.host_caps.default_kernel.clone().ok_or_else(|| {
+            FabricError::NotFound("no default kernel for failover boot".into())
+        })?;
+        let initrd = if lease.unmodified {
+            None
+        } else {
+            self.host_caps.default_initrd.clone()
+        };
+        let info = self
+            .vm_boot_interactive(
+                kernel,
+                initrd,
+                crate::dormant::LEASE_CMDLINE.to_string(),
+                lease.vcpus,
+                lease.memory_bytes,
+                None,
+                None,
+                lease.workspace_id.clone(),
+                false,
+                Some(lease.vm_name.clone()),
+                Some("auto".to_string()),
+                true,
+                lease.unmodified,
+                lease.enable_gpu,
+                None,
+            )
+            .await?;
+
+        if !lease.workspace_manifest_cbor.is_empty() {
+            if let Ok(manifest) = minicbor::decode::<crate::workspace::WorkspaceBundleManifest>(
+                &lease.workspace_manifest_cbor,
+            ) {
+                let _ = self
+                    .hydrate_local_workspace(&info.vm_id_hex, &manifest)
+                    .await;
+            }
+        }
+        Ok(info)
     }
 
     pub(crate) async fn startup_remote_lease_blocks_boot(&self, vm_name: &str) -> bool {
@@ -1165,8 +1192,8 @@ impl FabricDaemon {
             }
         };
         // Held until the connection ends.
-        let admitted = self.admit_ingress(&req.vm_name_or_id, Some(req.port)).await;
-        let target = if let Err(e) = &admitted {
+        let entered = self.enter_session(&req.vm_name_or_id, req.port).await;
+        let target = if let Err(e) = &entered {
             Err(FabricError::InvalidState(e.to_string()))
         } else if req.resume_key.is_some() {
             self.open_local_vm_tcp_resumable(&req.vm_name_or_id, req.port, &req)
@@ -1458,6 +1485,7 @@ mod tests {
             memory_bytes: 1_073_741_824,
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
+            phase: None,
         };
         let payload = ClusterLeaseSyncPayload {
             leases: vec![lease.clone()],
