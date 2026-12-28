@@ -994,14 +994,48 @@ fn refused(host: &Host, vm: &str) -> String {
     }
 }
 
+/// Ends once the workload that writes to `/tmp/ticks` has written again.
+const TICKS: &str = "before=$(wc -l < /tmp/ticks); while [ $(wc -l < /tmp/ticks) = $before ]; do sleep 0.05; done";
+const TICKER: &str = "(while :; do echo >> /tmp/ticks; sleep 0.02; done) >/dev/null 2>&1 &";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_warm_guest_is_captured_as_a_template_and_goes_on() {
+    let host = Host::start(None).await;
+    let vm = host.boot("warm").await;
+    host.sh(&vm, TICKER).await;
+    let capture = async || host.ask(DaemonControlReq::VmCaptureTemplate { vm: "warm".into() }).await;
+    let retire = async |template: &str| host.ask(DaemonControlReq::VmRetireTemplate { template: template.into() }).await;
+
+    let answer = capture().await;
+    let DaemonControlResp::Error { message } = &answer else { panic!("{answer:?}") };
+    assert!(message.contains(TEMPLATE_READY_PATH), "{message}");
+    host.sh(&vm, TICKS).await;
+
+    host.sh(&vm, &format!("touch {TEMPLATE_READY_PATH}")).await;
+    let mut templates = Vec::new();
+    for _ in 0..2 {
+        let answer = capture().await;
+        let DaemonControlResp::VmTemplate { template, .. } = answer else { panic!("{answer:?}") };
+        host.sh(&vm, TICKS).await;
+        templates.push(template);
+    }
+    let snapshots = host.state().join("ch-vms").join(&vm).join("snapshots");
+    assert_eq!(fs::read_dir(snapshots).unwrap().count(), 0, "the store has all of it");
+
+    // The second took the place of the first.
+    let answer = retire(&templates[0]).await;
+    assert!(matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
+    assert_eq!(retire(&templates[1]).await, DaemonControlResp::Ack);
+    assert!(matches!(retire(&templates[1]).await, DaemonControlResp::Error { .. }));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM: see the head of this file"]
 async fn a_guest_is_a_template_once_it_is_warm_and_connected_to_nothing() {
-    const TICKS: &str = "before=$(wc -l < /tmp/ticks); while [ $(wc -l < /tmp/ticks) = $before ]; do sleep 0.05; done";
-
     let host = Host::start(None).await;
     let vm = host.boot("template").await;
-    host.sh(&vm, "(while :; do echo >> /tmp/ticks; sleep 0.02; done) >/dev/null 2>&1 &").await;
+    host.sh(&vm, TICKER).await;
 
     // Only the workload can tell that it is warm.
     assert!(refused(&host, &vm).contains(TEMPLATE_READY_PATH));
