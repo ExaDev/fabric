@@ -78,6 +78,8 @@ pub const BALANCE_CHECKPOINTS: &str = "balance_checkpoints";
 pub const LEASE_RENEWALS: &str = "lease_renewals";
 /// `VmDormant`, and dormant sessions that wake for a connection.
 pub const DORMANT_SESSIONS: &str = "dormant_sessions";
+/// Holds copies and shards of the journals of peers.
+pub const WAL_JOURNAL: &str = "wal_journal";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -163,6 +165,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (BALANCE_CHECKPOINTS, &[], &[PeerFrameOp::LedgerCheckpoint]),
     (LEASE_RENEWALS, &[], &[PeerFrameOp::LeaseRenewal]),
     (DORMANT_SESSIONS, &[(64, None)], &[PeerFrameOp::VmDormantRemote, PeerFrameOp::SessionWake]),
+    (WAL_JOURNAL, &[], &[PeerFrameOp::WalStore, PeerFrameOp::WalStoreBackground]),
 ];
 
 /// Every name, as a daemon reports them.
