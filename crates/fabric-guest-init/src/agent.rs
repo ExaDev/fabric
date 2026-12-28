@@ -1602,6 +1602,13 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             let diverged = Err(io::Error::other(format!("only Linux takes a seed of {} bytes and {} addresses", seed.len(), addresses.len())));
             acknowledge(&mut stream, diverged)?;
         }
+        GuestAgentReq::RequestAddresses => {
+            #[cfg(target_os = "linux")]
+            let asked = crate::pid1::configure_guest_virtio_net();
+            #[cfg(not(target_os = "linux"))]
+            let asked = Err(io::Error::other("only a Linux guest has an interface for the bridge"));
+            acknowledge(&mut stream, asked)?;
+        }
         GuestAgentReq::PrepareTemplate => {
             #[cfg(target_os = "linux")]
             let prepared = crate::template::prepare(Path::new(fabric_schema::guest_rpc::TEMPLATE_READY_PATH));

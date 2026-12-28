@@ -8,7 +8,7 @@ use fabric_schema::guest_rpc::NewHardwareAddress;
 use crate::freeze::are_stopped;
 use crate::network::change_hardware_addresses;
 
-/// Have the kernel draw random numbers that depend on `seed`, and give the network interfaces their addresses in `addresses`. Those that had an address by DHCP ask for another one.
+/// Have the kernel draw random numbers that depend on `seed`, and give the network interfaces their hardware addresses in `addresses`. They have no IP addresses then.
 ///
 /// # Errors
 ///
@@ -21,7 +21,5 @@ pub fn diverge(seed: &[u8], addresses: &[NewHardwareAddress]) -> io::Result<()> 
         .try_into()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("a seed has {SEED_BYTES} bytes")))?;
     reseed(seed)?;
-    change_hardware_addresses(addresses)?;
-    crate::pid1::configure_guest_virtio_net();
-    Ok(())
+    change_hardware_addresses(addresses)
 }

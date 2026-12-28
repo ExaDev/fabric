@@ -27,6 +27,8 @@ pub const FABRIC_RUN_DIR: &str = "/run/fabric";
 pub const FABRIC_BIN_DIR: &str = "/run/fabric/bin";
 pub const FABRIC_LIB_DIR: &str = "/run/fabric/lib";
 pub const FABRIC_STUB_EXEC_PATH: &str = "/run/fabric/stub-exec";
+/// The busybox of the initramfs, which the guest still finds here once it has another root file system.
+pub const FABRIC_BUSYBOX_PATH: &str = "/run/fabric/busybox";
 pub const FABRIC_UPSTREAM_DNS_PATH: &str = "/run/fabric/upstream-dns";
 pub const FABRIC_RESOLV_CONF_PATH: &str = "/run/fabric/resolv.conf";
 pub const FABRIC_GPU_SYSFS_DIR: &str = "/run/fabric/sys/class/fabric-gpu";
@@ -73,12 +75,12 @@ pub fn send_fleet_rpc(req: &GuestFleetReq, unix_override: Option<&str>) -> io::R
     ask_fleet(connect_fleet(unix_override)?, req)
 }
 
-/// Handle `busybox udhcpc -s /init <event>` in pure Rust (zero shell scripts in repo).
+/// Handle an `<event>` of `busybox udhcpc -s` [`FABRIC_STUB_EXEC_PATH`] in pure Rust (zero shell scripts in repo).
 pub fn handle_udhcpc_event(event: &str) -> i32 {
     let iface = std::env::var("interface").unwrap_or_else(|_| "eth0".into());
     match event {
         "deconfig" => {
-            let _ = Command::new("/bin/busybox")
+            let _ = Command::new(FABRIC_BUSYBOX_PATH)
                 .args(["ifconfig", &iface, "0.0.0.0", "up"])
                 .status();
             0
@@ -89,17 +91,17 @@ pub fn handle_udhcpc_event(event: &str) -> i32 {
                 _ => return 0,
             };
             let mask = std::env::var("subnet").unwrap_or_else(|_| "255.255.255.0".into());
-            let _ = Command::new("/bin/busybox")
+            let _ = Command::new(FABRIC_BUSYBOX_PATH)
                 .args(["ifconfig", &iface, &ip, "netmask", &mask, "up"])
                 .status();
             if let Ok(router) = std::env::var("router") {
                 if let Some(gw) = router.split_whitespace().next() {
-                    let _ = Command::new("/bin/busybox")
+                    let _ = Command::new(FABRIC_BUSYBOX_PATH)
                         .args(["route", "del", "default", "dev", &iface])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
-                    let _ = Command::new("/bin/busybox")
+                    let _ = Command::new(FABRIC_BUSYBOX_PATH)
                         .args(["route", "add", "default", "gw", gw, "dev", &iface])
                         .status();
                 }

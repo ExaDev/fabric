@@ -14,6 +14,14 @@ use crate::stop_signal::StopSignal;
 
 pub const FABRIC_DNS_SUFFIX: &str = ".fabric.internal";
 pub const FABRIC_BRIDGE_DEFAULT: &str = "fabricbr0";
+
+/// The address of this host on that bridge, where its microVMs ask for names.
+pub const FABRIC_BRIDGE_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
+
+/// The bridge of this host that microVMs are on if it is there: `FABRIC_NET_BRIDGE`, or else [`FABRIC_BRIDGE_DEFAULT`].
+pub fn host_bridge() -> String {
+    std::env::var("FABRIC_NET_BRIDGE").unwrap_or_else(|_| FABRIC_BRIDGE_DEFAULT.to_string())
+}
 pub const FABRIC_BRIDGE_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
 pub const FABRIC_BRIDGE_SUBNET: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 pub const FABRIC_MAC_PREFIX: [u8; 3] = [0x02, 0xfa, 0xb0];

@@ -897,8 +897,7 @@ impl FabricDaemon {
             None
         };
 
-        let bridge = std::env::var("FABRIC_NET_BRIDGE")
-            .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
+        let bridge = crate::net::host_bridge();
         let net_taps = match self.slots.cloud_hypervisor().attach_bridge_tap(vm_id, &bridge).await {
             Ok(Some(pair)) => vec![pair],
             Ok(None) => Vec::new(),

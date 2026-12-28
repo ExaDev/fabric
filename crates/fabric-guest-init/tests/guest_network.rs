@@ -83,7 +83,8 @@ fn a_clone_changes_its_hardware_addresses() {
     sh("ip link add eth0 address 02:00:00:00:00:01 type veth peer name far0
         ip link add eth1 address 02:00:00:00:00:02 type veth peer name far1
         ip link set far0 up; ip link set far1 up; ip link set eth0 up; ip link set eth1 up
-        ip address add fd00::5/64 dev eth0 nodad");
+        ip address add fd00::5/64 dev eth0 nodad
+        ip address add 192.0.2.5/24 dev eth0; ip address add 198.51.100.5/24 dev eth0");
     let change = |from: &str, to: &str| NewHardwareAddress { from: from.into(), to: to.into() };
 
     // One takes the address that the other had.
@@ -93,8 +94,7 @@ fn a_clone_changes_its_hardware_addresses() {
         let link = sh(&format!("ip -o link show dev {name}"));
         assert!(link.contains(mac) && link.contains("UP"), "{link}");
     }
-    let addresses = sh("ip -o -6 address show dev eth0");
-    assert!(!addresses.contains("fd00::5"), "{addresses}");
+    assert_eq!(sh("ip -o address show dev eth0 scope global"), "");
 
     let refused = change_hardware_addresses(&[change("02:00:00:00:00:09", "02:00:00:00:00:0a")]).unwrap_err().to_string();
     assert!(refused.contains("02:00:00:00:00:09"), "{refused}");

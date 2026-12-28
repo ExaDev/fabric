@@ -567,6 +567,9 @@ fn stage_in_ram_fabric_seams() {
     if init_path.is_file() && fs::copy(init_path, stub_path).is_ok() {
         let _ = fs::set_permissions(stub_path, fs::Permissions::from_mode(0o755));
     }
+    if let Err(e) = fs::copy("/bin/busybox", crate::seams::FABRIC_BUSYBOX_PATH) {
+        eprintln!("stage busybox: {e}");
+    }
     for tool in ["fabric-offload", "fabric-ctl", "fabric-gpu", "fabric-pool", "nvidia-smi", "stub-exec"] {
         let link_path = Path::new(crate::seams::FABRIC_BIN_DIR).join(tool);
         let _ = fs::remove_file(&link_path);
@@ -634,21 +637,26 @@ fn stage_in_ram_fabric_seams() {
     let _ = fs::write("/etc/resolv.conf", "nameserver 127.0.0.53\noptions edns0\n");
 }
 
-/// Ask for an address on the interface that is not that of the fabric, if there is one. What it had goes.
+/// Ask for an address on the interface that is not that of the fabric, if there is one. What it had goes. It is no error when nobody offers an address.
+///
+/// # Errors
+///
+/// The programs for it cannot be started.
 #[cfg(target_os = "linux")]
-pub(crate) fn configure_guest_virtio_net() {
+pub(crate) fn configure_guest_virtio_net() -> io::Result<()> {
     // Nothing answers DHCP on the interface of the fabric, whose address comes from the host.
     let has_dhcp = |name| matches!(crate::fabric_net::is_fabric_nic(name), Ok(false));
     if has_dhcp("eth0") {
-        let _ = std::process::Command::new("/bin/busybox")
-            .args(["ifconfig", "eth0", "up"])
-            .status();
-        let _ = std::process::Command::new("/bin/busybox")
-            .args([
-                "udhcpc", "-f", "-q", "-n", "-t", "6", "-T", "1", "-i", "eth0", "-s", "/init",
-            ])
-            .status();
+        // Both were staged before the root file system of the guest took the place of the initramfs.
+        let busybox = crate::seams::FABRIC_BUSYBOX_PATH;
+        std::process::Command::new(busybox).args(["ifconfig", "eth0", "up"]).status()?;
+        let handler = crate::seams::FABRIC_STUB_EXEC_PATH;
+        fs::metadata(handler)?;
+        std::process::Command::new(busybox)
+            .args(["udhcpc", "-f", "-q", "-n", "-t", "6", "-T", "1", "-i", "eth0", "-s", handler])
+            .status()?;
     }
+    Ok(())
 }
 
 /// Run the guest init lifecycle: early mounts when PID 1, `pressure.sock` listener, readiness banner.
@@ -685,7 +693,9 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
                 eprintln!("loopback interface: {e}");
             }
             if !flags.network_given {
-                configure_guest_virtio_net();
+                if let Err(e) = configure_guest_virtio_net() {
+                    eprintln!("ask for an address: {e}");
+                }
             }
         }
         ws

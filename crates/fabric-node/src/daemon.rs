@@ -2739,12 +2739,11 @@ impl FabricDaemon {
         let dns_daemon = daemon.clone();
         let dns_shutdown = Arc::clone(&daemon.shutdown_notify);
         tokio::spawn(async move {
-            let bridge = std::env::var("FABRIC_NET_BRIDGE")
-                .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
+            let bridge = crate::net::host_bridge();
             if cfg!(target_os = "linux") {
                 let d_br = dns_daemon.clone();
                 let s_br = Arc::clone(&dns_shutdown);
-                let br_addr: SocketAddr = "10.200.0.1:53".parse().expect("valid bridge dns addr");
+                let br_addr = SocketAddr::from((crate::net::FABRIC_BRIDGE_ADDRESS, 53));
                 if let Err(e) = crate::net::spawn_fabric_dns_server(br_addr, s_br, move |name| {
                     let d = d_br.clone();
                     async move { d.resolve_fabric_dns(&name).await }
@@ -5675,8 +5674,7 @@ impl FabricDaemon {
                     .await?;
                 virtiofs_sockets.push(("workspace".to_string(), fs_sock));
             }
-            let bridge = std::env::var("FABRIC_NET_BRIDGE")
-                .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
+            let bridge = crate::net::host_bridge();
             let mut net_taps = if let Some(path) = &network_namespace {
                 match self.slots.cloud_hypervisor().attach_pod_network(id, path).await {
                     Ok(devices) => {

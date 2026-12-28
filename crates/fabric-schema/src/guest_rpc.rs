@@ -279,7 +279,7 @@ pub enum GuestAgentReq {
     /// Make the guest a template that clones can start from. Its workload has to be warm, which it says with the file [`TEMPLATE_READY_PATH`]. The agent stops the workloads as `FreezeWorkloads` does, takes back what is swapped to the host, closes the telemetry connections, and sees to it that nothing connects the guest with anything outside it, which a clone would share. Answered with `Ack` while the workloads are stopped, and they stay so until `ThawWorkloads`. After an `Error`, which names the connections that are open, the workloads go on if they did before. An agent that does not know this refuses it.
     #[n(28)]
     PrepareTemplate,
-    /// Make this guest differ from the one whose memory it was started from, while its workloads are stopped: the random numbers of its kernel depend on `seed` from now on, and its network interfaces have other hardware addresses, and by those other addresses. Answered with `Ack` once that is so. An agent that does not know this refuses it.
+    /// Make this guest differ from the one whose memory it was started from, while its workloads are stopped: the random numbers of its kernel depend on `seed` from now on, and its network interfaces have other hardware addresses and no IP addresses. Answered with `Ack` once that is so. An agent that does not know this refuses it.
     #[n(29)]
     Diverge {
         /// 32 random bytes that no other guest gets.
@@ -288,6 +288,9 @@ pub enum GuestAgentReq {
         #[n(1)]
         addresses: Vec<NewHardwareAddress>,
     },
+    /// Ask by DHCP for the addresses of the interface for the bridge of the host, if this guest has one. Answered with `Ack` when that is over, also when nobody offered an address, as at the boot.
+    #[n(30)]
+    RequestAddresses,
 }
 
 /// The file that a workload makes once it is warm, so that clones of its guest start warm.

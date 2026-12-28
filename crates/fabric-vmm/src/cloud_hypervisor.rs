@@ -853,17 +853,9 @@ impl CloudHypervisorDriver {
                     )));
                 }
             }
-            let master_out = Command::new("ip")
-                .args(["link", "set", &tap, "master", bridge_name])
-                .output()
-                .await
-                .map_err(|e| FabricError::Transport(format!("spawn ip link master {tap}: {e}")))?;
-            if !master_out.status.success() {
+            if let Err(e) = Self::set_bridge_of(&tap, Some(bridge_name)).await {
                 let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
-                return Err(FabricError::Transport(format!(
-                    "ip link set {tap} master {bridge_name} failed: {}",
-                    String::from_utf8_lossy(&master_out.stderr).trim()
-                )));
+                return Err(e);
             }
             let up_out = Command::new("ip")
                 .args(["link", "set", &tap, "up"])
@@ -894,6 +886,26 @@ impl CloudHypervisorDriver {
             let _ = (vm_id, bridge_name);
             Ok(None)
         }
+    }
+
+    /// Make `tap` a port of `bridge`, or of none, so that nothing reaches the VM behind it and the VM reaches nothing.
+    ///
+    /// # Errors
+    ///
+    /// When `ip` cannot do that.
+    pub async fn set_bridge_of(tap: &str, bridge: Option<&str>) -> FabricResult<()> {
+        let mut command = Command::new("ip");
+        command.args(["link", "set", tap]);
+        match bridge {
+            Some(bridge) => command.args(["master", bridge]),
+            None => command.arg("nomaster"),
+        };
+        let output = command.output().await.map_err(|e| FabricError::Transport(format!("run ip for {tap}: {e}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let reason = String::from_utf8_lossy(&output.stderr);
+        Err(FabricError::Transport(format!("set the bridge of {tap} to {bridge:?}: {}", reason.trim())))
     }
 
     pub async fn read_serial_log(&self, vm_id: [u8; 16]) -> FabricResult<String> {
