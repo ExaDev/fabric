@@ -57,6 +57,7 @@ cascade-leasefs = { git = "https://github.com/ExaDev/cascade.git", rev = "784817
 devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "79492eb97a6af8353861a62f9b37835fb54a62de" }
 fabric-stub-exec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "70ee0c93afaed90979f542fceb8ba5d18aa2bdf7" }
+ocishim = { git = "https://github.com/ExaDev/ocishim.git", rev = "d70591df460e8fd307edcbdac5a07adc7ebf1c29" }
 overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "f0bd15a36405bdfe9913b38f02878c45001a6c2e" }
 remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "144730e3d5ef1e4a0626eb608d380bc9de574055" }

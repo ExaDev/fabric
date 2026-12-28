@@ -21,13 +21,17 @@ fn each_library_implements_the_traits_of_this_workspace() {
 #[cfg(unix)]
 #[test]
 fn each_unix_library_implements_the_traits_of_this_workspace() {
-    use fabric_traits::{ExecutionRuntime, NodeBoundHandler, RemoteDeviceTransport, UnderlayDiscovery};
+    use fabric_traits::{
+        ContainerRuntime, ExecutionRuntime, NodeBoundHandler, RemoteDeviceTransport, UnderlayDiscovery,
+    };
 
+    fn container_runtime<T: ContainerRuntime>() {}
     fn execution_runtime<T: ExecutionRuntime>() {}
     fn node_bound_handler<T: NodeBoundHandler>() {}
     fn remote_device_transport<T: RemoteDeviceTransport>() {}
     fn underlay_discovery<T: UnderlayDiscovery>() {}
 
+    container_runtime::<ocishim::FabricDaemonRuntime>();
     execution_runtime::<devlease::AppleAcceleratorRuntime>();
     node_bound_handler::<devlease::LocalNodeBoundHandler>();
     remote_device_transport::<devlease::DevleaseEngine<devlease::LocalNodeBoundHandler>>();
