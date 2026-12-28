@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
 
 pub const L2_GUEST_MAC: [u8; 6] = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
 pub const L2_GW_MAC: [u8; 6] = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0xfe];
@@ -267,14 +268,25 @@ impl TxSeg {
     }
 }
 
+/// How a stream to a guest ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The client or the program ended it.
+    Whole,
+    /// The microVM was lost, and with it an unknown part of what was sent.
+    Lost,
+}
+
 /// Bridge an async client stream (`AsyncRead + AsyncWrite`) to guest `10.200.0.42:<dst_port>`
-/// over a reconnectable framed Ethernet transport (`[u32 LE len][eth frame]`).
-pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
+/// over a reconnectable framed Ethernet transport (`[u32 LE len][eth frame]`). `established_to` is told when the guest accepts the connection.
+pub(crate) async fn bridge_l2_tcp_stream<S, T, F, Fut>(
     mut client: S,
     dst_port: u16,
     initial_eth: T,
     mut reconnect: F,
-) where
+    mut established_to: Option<oneshot::Sender<()>>,
+) -> Ended
+where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     T: AsyncRead + AsyncWrite + Unpin + Send,
     F: FnMut() -> Fut + Send,
@@ -312,7 +324,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                 tokio::time::sleep(Duration::from_millis(RECONNECT_RETRY_MS)).await;
             }
             let Some(mut s) = restored else {
-                break;
+                return Ended::Lost;
             };
             // Upon reconnect, immediately re-transmit oldest un-acked segment or send a keepalive ACK
             // so the guest re-learns the active host path immediately.
@@ -351,7 +363,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
             _ = tick.tick() => {
                 if !established {
                     if syn_started.elapsed() > Duration::from_secs(SYN_TIMEOUT_SECS) {
-                        break;
+                        return Ended::Lost;
                     }
                     if last_syn_tx.elapsed() >= Duration::from_millis(SYN_RETRANSMIT_MS) {
                         let syn = build_eth_ipv4_tcp(src_port, dst_port, iss, 0, TCP_SYN, 65_535, &[]);
@@ -362,7 +374,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                     }
                 } else {
                     if last_peer_activity.elapsed() > Duration::from_secs(PEER_IDLE_TIMEOUT_SECS) {
-                        break;
+                        return Ended::Lost;
                     }
                     if let Some(front) = tx_q.front_mut() {
                         if front.last_sent.elapsed() >= Duration::from_millis(RETRANSMIT_MS) {
@@ -461,7 +473,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                 last_peer_activity = Instant::now();
                 peer_win = usize::from(seg.window);
                 if (seg.flags & TCP_RST) != 0 {
-                    break;
+                    return Ended::Lost;
                 }
                 if !established {
                     if (seg.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
@@ -470,6 +482,10 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                         snd_una = seg.ack;
                         rcv_nxt = seg.seq.wrapping_add(1);
                         established = true;
+                        if let Some(established_to) = established_to.take() {
+                            // Nobody may be waiting for it any more.
+                            let _ = established_to.send(());
+                        }
                         let ack_pkt = build_eth_ipv4_tcp(
                             src_port,
                             dst_port,
@@ -559,6 +575,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
             }
         }
     }
+    Ended::Whole
 }
 
 #[cfg(test)]
@@ -603,7 +620,7 @@ mod tests {
             bridge_l2_tcp_stream(cli_bridge, 22, eth_b1, move || {
                 let rc = Arc::clone(&r_clone);
                 async move { rc.lock().await.take() }
-            })
+            }, None)
             .await;
         });
 

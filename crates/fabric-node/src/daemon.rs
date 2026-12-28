@@ -9777,15 +9777,16 @@ pub(crate) mod tests {
                     certificates: vec![vec![7].into()],
                     protocols: vec!["h2".into()],
                 }),
-                vm: "v".into(),
+                vms: BTreeSet::from(["v".to_owned()]),
                 port: 80,
+                http: false,
             }),
             secret: None,
         };
         let route = [
-            &b"\x82\x01\x81\xa5\x00\x61r\x01\xa1\x58\x20"[..],
+            &b"\x82\x01\x81\xa6\x00\x61r\x01\xa1\x58\x20"[..],
             &[1; 32],
-            b"\x68[::]:443\x02\xa3\x00\x81\x61n\x01\x81\x41\x07\x02\x81\x62h2\x03\x61v\x04\x18\x50",
+            b"\x68[::]:443\x02\xa3\x00\x81\x61n\x01\x81\x41\x07\x02\x81\x62h2\x03\x61v\x04\x18\x50\x05\xf4",
         ]
         .concat();
         assert_eq!(wire_field(&ingress, 0), (41, route));
