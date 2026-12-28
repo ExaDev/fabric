@@ -255,3 +255,30 @@ async fn hosts_that_join_later_decide_on_a_vm_that_two_hosts_started() {
     until("the majority takes the microVM over", async || b.take_vm_lease(VM).await.is_ok()).await;
     assert_eq!(told.take(), ["pause"]);
 }
+
+#[tokio::test]
+async fn a_move_goes_on_to_others_when_a_host_that_was_to_decide_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = enrolled_pair(dir.path()).await;
+    let _vm = runs_vm(&pair[0], dir.path(), false).await;
+    let [a, b] = &pair;
+    let authorities = |host: &FabricDaemon| host.vm_leases.decided(VM).unwrap().authorities;
+    // It is connected, but no request reaches it.
+    let gone = HostId([0xee; 32]);
+    let mut peer = a.peers.lock().await[&b.identity.host_id].clone();
+    peer.meta.host_id = gone;
+    a.cut_off.lock().unwrap().insert(gone);
+    a.peers.lock().await.insert(gone, peer);
+    a.enroll_peer(gone).await.unwrap();
+    until("the move has begun", async || authorities(a).next.is_some()).await;
+
+    a.revoke_peer(gone).await.unwrap();
+    until("the move has ended", async || authorities(a).next.is_none()).await;
+    assert_eq!(authorities(a).current.len(), 2, "two hosts are left");
+    let _c = enrolled_witness(dir.path(), &pair).await;
+    until("three others decide", async || {
+        let Authorities { current, next, .. } = authorities(a);
+        next.is_none() && current.len() == AUTHORITIES && !current.contains(&gone)
+    })
+    .await;
+}

@@ -369,51 +369,93 @@ async fn a_move_waits_for_all_of_the_next_authorities_and_until_then_the_old_one
     renew_lease(&fabric.side(1, &[1]), &key(), &joint, token(2), TTL_MS, None).await.unwrap();
 }
 
-/// Whether the holder and another host both have the lease after a split in the second step of a move, of which so many authorities `heard`. The holder reaches those in `near`, and the other host the rest and, if it `has_old`, the host 1, which decided before the move.
-async fn both_have_it(heard: u8, near: u8, has_old: bool, is_holder_first: bool) -> bool {
+/// The hosts `n` for which the bit `n - 1` of `mask` is set.
+fn hosts_in(mask: u8) -> Vec<u8> {
+    (1..=4).filter(|id| mask & (1 << (id - 1)) != 0).collect()
+}
+
+/// The steps that a holder can be in, each with those before it and the fewest hosts that heard of each of them.
+fn chains() -> Vec<Vec<(Authorities, u8)>> {
+    let first = (of_three(), 0b0111);
+    let joint = moving(&[1, 2, 3], &[2, 3, 4]);
+    let other = joint.begin_move(vec![host(1), host(2), host(4)]);
+    let to = |step: Option<Authorities>| (step.unwrap(), 0);
+    vec![
+        vec![first.clone(), (joint.clone(), 0)],
+        vec![first.clone(), (joint.clone(), 0b1110), to(joint.finish_move())],
+        vec![first.clone(), (joint.clone(), 0b0011), (other.clone(), 0)],
+        vec![first.clone(), (joint.clone(), 0b0011), (other.clone(), 0b1011), to(other.finish_move())],
+        vec![first, (joint.clone(), 0b0011), (joint.cancel_move(), 0)],
+    ]
+}
+
+/// A fabric in which host 1 has the lease and has taken every step of `chain` but the last.
+async fn in_last_step(chain: &[(Authorities, u8)]) -> Arc<Fabric> {
     let fabric = Fabric::new();
     fabric.ledgers().insert(host(4), GrantLedger::default());
-    fabric.takes(1, &[1, 2, 3], 0).await.unwrap();
-    let joint = moving(&[1, 2, 3], &[2, 3, 4]);
-    let next = joint.finish_move().unwrap();
-    let begun = renew_lease(&fabric.side(1, &[1, 2, 3, 4]), &key(), &joint, token(2), TTL_MS, None).await.unwrap();
-    assert!(begun.may_finish_move);
-    let told: Vec<u8> = (2..2 + heard).collect();
-    // It has a majority or not. From here on the holder counts only the next ones.
-    drop(renew_lease(&fabric.side(1, &told), &key(), &next, token(3), TTL_MS, None).await);
-
-    let (mine, mut theirs): (Vec<u8>, Vec<u8>) = (2..=4).partition(|id| near & (1 << (id - 2)) != 0);
-    if has_old {
-        theirs.push(1);
+    let mut taken = chain[..chain.len() - 1].iter().zip(1..);
+    let ((first, heard), _) = taken.next().unwrap();
+    take_lease(&fabric.side(1, &hosts_in(*heard)), &key(), first, token(0), TTL_MS).await.unwrap();
+    for ((step, heard), seq) in taken {
+        renew_lease(&fabric.side(1, &hosts_in(*heard)), &key(), step, token(seq), TTL_MS, None).await.unwrap();
     }
-    fabric.set_now(run_out());
-    let holds = async || renew_lease(&fabric.side(1, &mine), &key(), &next, token(3), TTL_MS, None).await.is_ok();
-    let takes = async || {
-        let mut taken = false;
-        for asked in [of_three(), joint.clone(), next.clone()] {
-            taken |= take_lease(&fabric.side(9, &theirs), &key(), &asked, token(3), TTL_MS).await.is_ok();
-        }
-        taken
-    };
-    let (held, taken) = if is_holder_first {
-        (holds().await, takes().await)
-    } else {
-        let taken = takes().await;
-        (holds().await, taken)
-    };
-    held && taken
+    fabric
+}
+
+/// Whether host 9 gets the lease from `reaches` in any step of `chain`.
+async fn rival_takes(fabric: &Arc<Fabric>, reaches: &[u8], chain: &[(Authorities, u8)]) -> bool {
+    let mut taken = false;
+    for (step, _) in chain {
+        taken |= take_lease(&fabric.side(9, reaches), &key(), step, token(9), TTL_MS).await.is_ok();
+    }
+    taken
+}
+
+#[tokio::test]
+async fn a_step_that_no_authority_has_heard_of_lets_nobody_take_the_lease_early() {
+    for (n, chain) in chains().iter().enumerate() {
+        let fabric = in_last_step(chain).await;
+        assert!(!rival_takes(&fabric, &[1, 2, 3, 4], chain).await, "chain {n}");
+    }
 }
 
 #[tokio::test]
 async fn in_a_move_only_one_side_of_a_split_has_the_lease() {
-    for heard in 0..=3 {
-        for near in 0..8 {
-            for (has_old, is_holder_first) in [(false, false), (false, true), (true, false), (true, true)] {
-                let both = both_have_it(heard, near, has_old, is_holder_first).await;
-                assert!(!both, "{heard} {near:03b} {has_old} {is_holder_first}");
+    for (n, chain) in chains().iter().enumerate() {
+        let (last, seq) = chain.iter().zip(1..).last().unwrap();
+        for (heard, near) in (0..16).flat_map(|heard| (0..16).map(move |near| (heard, near))) {
+            for is_holder_first in [true, false] {
+                let fabric = in_last_step(chain).await;
+                let holds = async |reaches: &[u8]| {
+                    renew_lease(&fabric.side(1, reaches), &key(), &last.0, token(seq), TTL_MS, None).await.is_ok()
+                };
+                // It has a majority or not. From here on it counts only the authorities of this step.
+                holds(&hosts_in(heard)).await;
+                fabric.set_now(run_out());
+                let (mine, theirs) = (hosts_in(near), hosts_in(!near));
+                let (held, taken) = if is_holder_first {
+                    (holds(&mine).await, rival_takes(&fabric, &theirs, chain).await)
+                } else {
+                    let taken = rival_takes(&fabric, &theirs, chain).await;
+                    (holds(&mine).await, taken)
+                };
+                assert!(!(held && taken), "chain {n}, {heard:04b} {near:04b} {is_holder_first}");
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_host_that_failed_to_take_the_lease_does_not_stop_a_move() {
+    let fabric = in_last_step(&chains()[0]).await;
+    let joint = moving(&[1, 2, 3], &[2, 3, 4]);
+    assert!(!rival_takes(&fabric, &[4], &[(joint.clone(), 0)]).await);
+    let everybody = fabric.side(1, &[1, 2, 3, 4]);
+    let begun = renew_lease(&everybody, &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    assert!(!begun.may_finish_move);
+    assert_eq!(begun.highest, token(10));
+    let again = renew_lease(&everybody, &key(), &joint, token(11), TTL_MS, None).await.unwrap();
+    assert!(again.may_finish_move);
 }
 
 #[test]
