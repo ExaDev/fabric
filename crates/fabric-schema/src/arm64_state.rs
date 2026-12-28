@@ -625,6 +625,9 @@ pub struct MotherboardDeviceSnapshot {
     pub virtio_balloon_num_pages: Option<u32>,
     #[n(8)]
     pub virtio_mem_region_bytes: Option<u64>,
+    /// The number of the last request for free pages that `virtio-balloon` made. The driver answers no number twice.
+    #[n(9)]
+    pub virtio_balloon_free_page_request: Option<u32>,
 }
 
 /// Full portable cross-OS `core.vmm` ARM64 VM snapshot envelope.

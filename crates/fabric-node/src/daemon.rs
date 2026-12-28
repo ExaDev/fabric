@@ -1166,6 +1166,9 @@ pub enum DaemonControlResp {
         pause_ms: Option<u64>,
         #[n(10)]
         restore_ms: Option<u64>,
+        /// How much RAM the source did not send because the guest said that it does not use it. `None` if the runtime does not ask the guest.
+        #[n(11)]
+        free_page_bytes: Option<u64>,
     },
     #[n(21)]
     VmDiskSynced {
@@ -6696,6 +6699,7 @@ impl FabricDaemon {
             dirty_pages_transferred: None,
             pause_ms: None,
             restore_ms: None,
+            free_page_bytes: None,
         })
     }
 

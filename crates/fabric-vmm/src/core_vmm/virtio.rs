@@ -16,6 +16,7 @@ use fabric_schema::arm64_state::{
 
 use crate::core_vmm::devices::GicSpiShadow;
 use crate::core_vmm::frame_hold::FrameHold;
+use crate::core_vmm::free_pages::FreePages;
 use crate::core_vmm::host_tree::{HostAttributes, HostFileKind, HostTree};
 use crate::core_vmm::memory::CoreVmmMemory;
 #[cfg(unix)]
@@ -26,9 +27,11 @@ const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 const VIRTIO_MMIO_VERSION: u32 = 2;
 const VIRTIO_MMIO_VENDOR: u32 = 0x554d_4551;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+const VIRTIO_STATUS_DRIVER_OK: u32 = 4;
 const VIRTIO_STATUS_FEATURES_OK: u32 = 8;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
 const QUEUE_MAX_SIZE: u32 = 256;
 
 #[derive(Debug, Clone, Default)]
@@ -98,6 +101,11 @@ impl VirtQueue {
         }
         self.next_used = self.next_used.wrapping_add(1);
         mem.write_u16(self.used_ring + 2, self.next_used).is_ok()
+    }
+
+    /// Whether the driver wants an interrupt for the buffers that it gets back.
+    fn wants_interrupt(&self, mem: &CoreVmmMemory) -> bool {
+        mem.read_u16(self.avail_ring).is_ok_and(|flags| flags & VIRTQ_AVAIL_F_NO_INTERRUPT == 0)
     }
 
     pub fn snapshot(&self) -> VirtioQueueSnapshot {
@@ -192,6 +200,23 @@ pub trait VirtioDeviceBackend: Send {
     fn balloon_pages(&self) -> Option<u32> {
         None
     }
+    /// Ask a driver that accepted `driver_features` which pages of `mem` it does not use. Returns whether it can answer; its configuration has then changed.
+    fn request_free_pages(&mut self, _driver_features: u64, _mem: &CoreVmmMemory) -> bool {
+        false
+    }
+    /// Whether the driver has named every page that it does not use, since the request.
+    fn free_pages_complete(&self) -> bool {
+        false
+    }
+    /// End the request, and return the pages that the driver named. Its configuration has then changed, and it uses the pages again.
+    fn take_free_pages(&mut self) -> Option<FreePages> {
+        None
+    }
+    /// The number of the last request for free pages, if there was one.
+    fn free_page_request(&self) -> Option<u32> {
+        None
+    }
+    fn restore_free_page_request(&mut self, _request: u32) {}
     /// Feature bits that the driver has to accept: the transport refuses `FEATURES_OK` without them.
     fn required_driver_features(&self) -> u64 {
         0
@@ -248,6 +273,22 @@ impl VirtioMmioSlot {
         self.interrupt_status |= 2;
         self.spi
             .set_spi_level(CORE_VMM_VIRTIO_SPI_BASE + self.slot_index, true);
+    }
+
+    /// Ask the guest which pages it does not use. Returns whether the driver of this device runs and can answer.
+    pub fn request_free_pages(&mut self, mem: &CoreVmmMemory) -> bool {
+        let asked = self.status & VIRTIO_STATUS_DRIVER_OK != 0 && self.backend.request_free_pages(self.driver_features, mem);
+        if asked {
+            self.raise_config_irq();
+        }
+        asked
+    }
+
+    /// End [`Self::request_free_pages`], and return the pages that the guest named. It uses them again from now on.
+    pub fn take_free_pages(&mut self) -> Option<FreePages> {
+        let pages = self.backend.take_free_pages()?;
+        self.raise_config_irq();
+        Some(pages)
     }
 
     pub fn read(&self, off: u64, out: &mut [u8]) {
@@ -2376,6 +2417,17 @@ impl VirtioDeviceBackend for VirtioMemDevice {
 
 /// The driver has to tell the host before it uses a page that it gave back (VirtIO 1.2 section 5.5.3), so that the host can restore a frame that it took away.
 const VIRTIO_BALLOON_F_MUST_TELL_HOST: u64 = 1 << 0;
+/// The statistics queue. It is offered only for the number of the queue behind it: a Linux driver on MMIO gives no number to a queue that it does not have, so without this one the free page queue would be queue 2 for that driver and queue 3 for one that follows VirtIO 1.2 section 5.5.2.
+const VIRTIO_BALLOON_F_STATS_VQ: u64 = 1 << 1;
+/// The driver names its free pages on request (VirtIO 1.2 section 5.5.6.6).
+const VIRTIO_BALLOON_F_FREE_PAGE_HINT: u64 = 1 << 3;
+const BALLOON_INFLATE_QUEUE: usize = 0;
+const BALLOON_DEFLATE_QUEUE: usize = 1;
+const BALLOON_FREE_PAGE_QUEUE: usize = 3;
+/// `free_page_hint_cmd_id`: the driver stops naming pages, and keeps those that it named.
+const FREE_PAGES_STOP: u32 = 0;
+/// `free_page_hint_cmd_id`: the driver may use the pages that it named again.
+const FREE_PAGES_DONE: u32 = 1;
 /// A `virtio-balloon` PFN counts `4 KiB` pages whatever the page size of the guest (VirtIO 1.2 section 5.5.6).
 const VIRTIO_BALLOON_PFN_SHIFT: u32 = 12;
 const BALLOON_PAGE_BYTES: u64 = 1 << VIRTIO_BALLOON_PFN_SHIFT;
@@ -2387,6 +2439,14 @@ const BALLOON_PAGE_BYTES: u64 = 1 << VIRTIO_BALLOON_PFN_SHIFT;
 struct InflatedPages {
     /// Start address of a host frame, to a bit for each `4 KiB` page in it that the guest has given.
     frames: BTreeMap<u64, u64>,
+}
+
+/// What the driver has said to one request for free pages.
+struct FreePageRequest {
+    pages: FreePages,
+    /// Whether the buffers in the queue now answer this request, and not an earlier one.
+    answering: bool,
+    complete: bool,
 }
 
 impl InflatedPages {
@@ -2426,12 +2486,51 @@ impl InflatedPages {
 
 /// Pure-Rust VirtIO 1.2 `virtio-balloon` device that takes back the memory of the pages that the guest gives it (`M22-3`).
 ///
+/// It also asks the guest which pages it does not use ([`VirtioMmioSlot::request_free_pages`]). The host takes nothing for that, and a driver may leave the feature out.
+///
 /// The guest names pages by PFN, which is the guest physical address shifted right by 12 and so already holds the base of guest RAM. The host takes memory back in frames of its own page size, only once the guest has given every `4 KiB` page of a frame. `VIRTIO_BALLOON_F_MUST_TELL_HOST` is required, which makes the driver announce a deflate before it uses the pages and so gives the host the chance to restore a frame first. The pages that the guest gave before a snapshot are not carried over: the frames that were complete are empty in the destination's copy of RAM, and the others only wait for the guest to give the rest.
 #[derive(Default)]
 pub struct VirtioBalloonDevice {
     num_pages: u32,
     actual: u32,
     inflated: InflatedPages,
+    /// The number of the last request for free pages, or zero.
+    free_page_request: u32,
+    asked: Option<FreePageRequest>,
+}
+
+impl VirtioBalloonDevice {
+    fn free_page_command(&self) -> u32 {
+        match (self.free_page_request, &self.asked) {
+            (0, _) => FREE_PAGES_STOP,
+            (request, Some(_)) => request,
+            (_, None) => FREE_PAGES_DONE,
+        }
+    }
+
+    /// Take what the driver put in the free page queue: the number of a request, then a buffer for each run of free pages, then [`FREE_PAGES_STOP`].
+    ///
+    /// Every buffer goes back at once, those that come too late too, because the driver names no more pages than fit in the queue. The device writes to none of them.
+    fn read_free_pages(&mut self, queue: &mut VirtQueue, mem: &CoreVmmMemory) -> bool {
+        let mut used = false;
+        while let Some((head, chain)) = queue.pop_chain(mem) {
+            if let Some(asked) = &mut self.asked {
+                if let Some(command) = read_chain_readable(mem, &chain).ok().and_then(|raw| raw.first_chunk().copied()) {
+                    let command = u32::from_le_bytes(command);
+                    asked.complete |= asked.answering && command == FREE_PAGES_STOP;
+                    asked.answering = command == self.free_page_request;
+                }
+                if asked.answering {
+                    for run in chain.iter().filter(|part| part.is_write) {
+                        asked.pages.insert(run.addr, u64::from(run.len));
+                    }
+                }
+            }
+            queue.push_used(mem, head, 0);
+            used = true;
+        }
+        used && queue.wants_interrupt(mem)
+    }
 }
 
 impl VirtioDeviceBackend for VirtioBalloonDevice {
@@ -2440,7 +2539,7 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
     }
 
     fn device_features(&self) -> u64 {
-        VIRTIO_BALLOON_F_MUST_TELL_HOST
+        VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ | VIRTIO_BALLOON_F_FREE_PAGE_HINT
     }
 
     fn required_driver_features(&self) -> u64 {
@@ -2448,13 +2547,14 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
     }
 
     fn queue_count(&self) -> usize {
-        2 // 0 = inflate, 1 = deflate
+        BALLOON_FREE_PAGE_QUEUE + 1
     }
 
     fn read_config(&self, off: u64, out: &mut [u8]) {
-        let mut cfg = [0u8; 8];
+        let mut cfg = [0u8; 12];
         cfg[0..4].copy_from_slice(&self.num_pages.to_le_bytes());
         cfg[4..8].copy_from_slice(&self.actual.to_le_bytes());
+        cfg[8..12].copy_from_slice(&self.free_page_command().to_le_bytes());
         for (i, b) in out.iter_mut().enumerate() {
             *b = cfg.get((off as usize).saturating_add(i)).copied().unwrap_or(0);
         }
@@ -2475,6 +2575,12 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
         let Some(q) = queues.get_mut(queue_idx) else {
             return false;
         };
+        match queue_idx {
+            BALLOON_INFLATE_QUEUE | BALLOON_DEFLATE_QUEUE => {}
+            BALLOON_FREE_PAGE_QUEUE => return self.read_free_pages(q, mem),
+            // The driver leaves one buffer in the statistics queue and refills it each time that the device gives it back, which is how a device asks for statistics.
+            _ => return false,
+        }
         let host_page_size = mem.host_page_size();
         let mut used = false;
         while let Some((head, chain)) = q.pop_chain(mem) {
@@ -2484,7 +2590,7 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
                     .0
                     .iter()
                     .map(|&chunk| u64::from(u32::from_le_bytes(chunk)) << VIRTIO_BALLOON_PFN_SHIFT);
-                if queue_idx == 0 {
+                if queue_idx == BALLOON_INFLATE_QUEUE {
                     for page_gpa in pages {
                         // A page outside the RAM that the host may reclaim is not tracked: a guest could otherwise grow the table without bound.
                         if mem.reclaimable_frame_containing(page_gpa).is_none() {
@@ -2518,6 +2624,11 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
     fn reset(&mut self, mem: &CoreVmmMemory) {
         self.inflated.clear();
         self.actual = 0;
+        // What the driver named stays free until something writes to it, and nothing more comes.
+        if let Some(asked) = &mut self.asked {
+            asked.answering = false;
+            asked.complete = true;
+        }
         if let Err(e) = mem.restore_all_reclaimed_frames() {
             eprintln!("core.vmm virtio-balloon restore after reset failed: {e}");
         }
@@ -2534,6 +2645,34 @@ impl VirtioDeviceBackend for VirtioBalloonDevice {
 
     fn balloon_pages(&self) -> Option<u32> {
         Some(self.num_pages)
+    }
+
+    fn request_free_pages(&mut self, driver_features: u64, mem: &CoreVmmMemory) -> bool {
+        // Without the statistics queue the driver may have put the free page queue where the device does not look.
+        let needed = VIRTIO_BALLOON_F_STATS_VQ | VIRTIO_BALLOON_F_FREE_PAGE_HINT;
+        if driver_features & needed != needed {
+            return false;
+        }
+        // The driver does not answer the number that it answered last. The numbers up to `FREE_PAGES_DONE` are commands.
+        self.free_page_request = self.free_page_request.checked_add(1).unwrap_or_default().max(FREE_PAGES_DONE + 1);
+        self.asked = Some(FreePageRequest { pages: FreePages::none_of(mem), answering: false, complete: false });
+        true
+    }
+
+    fn free_pages_complete(&self) -> bool {
+        self.asked.as_ref().is_some_and(|asked| asked.complete)
+    }
+
+    fn take_free_pages(&mut self) -> Option<FreePages> {
+        self.asked.take().map(|asked| asked.pages)
+    }
+
+    fn free_page_request(&self) -> Option<u32> {
+        (self.free_page_request != 0).then_some(self.free_page_request)
+    }
+
+    fn restore_free_page_request(&mut self, request: u32) {
+        self.free_page_request = request;
     }
 }
 
@@ -3146,6 +3285,135 @@ mod tests {
         let mut out = [0u8; 4];
         slot.read(0x010, &mut out);
         assert_eq!(u32::from_le_bytes(out) & 1, 1);
+    }
+
+    /// The four queues of a balloon whose driver accepted free page hints, and the device.
+    fn asked_balloon(mem: &CoreVmmMemory) -> (VirtioBalloonDevice, Vec<VirtQueue>) {
+        let queues = [0x1000u64, 0x10000, 0x20000, 0x30000].map(|offset| {
+            let base = mem.ram_base_gpa() + offset;
+            VirtQueue { size: 16, ready: true, desc_table: base, avail_ring: base + 0x1000, used_ring: base + 0x2000, ..VirtQueue::default() }
+        });
+        let mut dev = VirtioBalloonDevice::default();
+        assert!(dev.request_free_pages(!0, mem));
+        (dev, queues.to_vec())
+    }
+
+    fn free_page_command(dev: &VirtioBalloonDevice) -> u32 {
+        let mut command = [0; 4];
+        dev.read_config(8, &mut command);
+        u32::from_le_bytes(command)
+    }
+
+    /// Put a command, or a run of free pages, in the free page queue. Returns whether the device interrupts for it.
+    fn say(dev: &mut VirtioBalloonDevice, queues: &mut [VirtQueue], mem: &CoreVmmMemory, part: Result<u32, (u64, u32)>) -> bool {
+        let slot = queues[3].next_avail;
+        offer_pfns(mem, &queues[3], slot, &[]);
+        let desc = queues[3].desc_table + u64::from(slot) * 16;
+        let (gpa, len, flags) = match part {
+            Ok(command) => {
+                let gpa = queues[3].desc_table + 0x800;
+                mem.write_u32(gpa, command).unwrap();
+                (gpa, 4, 0)
+            }
+            Err((gpa, len)) => (gpa, len, VIRTQ_DESC_F_WRITE),
+        };
+        mem.write_u64(desc, gpa).unwrap();
+        mem.write_u32(desc + 8, len).unwrap();
+        mem.write_u16(desc + 12, flags).unwrap();
+        let interrupts = dev.handle_queue_notify(3, queues, mem);
+        assert_eq!(queues[3].next_used, slot + 1, "the buffer goes back");
+        interrupts
+    }
+
+    #[test]
+    fn free_pages_count_only_between_the_number_of_the_request_and_the_stop() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let (mut dev, mut queues) = asked_balloon(&mem);
+        let request = free_page_command(&dev);
+        assert!(request > FREE_PAGES_DONE);
+        let run = |page: u64| Err((mem.ram_base_gpa() + 0x80000 + page * 4096, 4096));
+        for part in [run(0), Ok(request + 1), run(1), Ok(FREE_PAGES_STOP)] {
+            say(&mut dev, &mut queues, &mem, part);
+            assert!(!dev.free_pages_complete());
+        }
+        for part in [Ok(request), run(2), run(3), Ok(FREE_PAGES_STOP), run(4)] {
+            say(&mut dev, &mut queues, &mem, part);
+        }
+        assert!(dev.free_pages_complete());
+        let pages = dev.take_free_pages().unwrap();
+        assert_eq!(pages.bytes(), 2 * 4096);
+        assert!(pages.covers(mem.ram_base_gpa() + 0x82000, 2 * 4096));
+        assert_eq!(free_page_command(&dev), FREE_PAGES_DONE);
+
+        // What comes after the end is of no request, not of the next one either.
+        say(&mut dev, &mut queues, &mem, run(5));
+        assert!(dev.request_free_pages(!0, &mem));
+        assert_ne!(free_page_command(&dev), request);
+        say(&mut dev, &mut queues, &mem, run(6));
+        assert_eq!(dev.take_free_pages().unwrap().bytes(), 0);
+    }
+
+    #[test]
+    fn the_numbers_of_free_page_requests_are_never_commands() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let mut dev = VirtioBalloonDevice::default();
+        dev.restore_free_page_request(u32::MAX);
+        for _ in 0..2 {
+            assert!(dev.request_free_pages(!0, &mem));
+            assert!(free_page_command(&dev) > FREE_PAGES_DONE);
+        }
+    }
+
+    #[test]
+    fn a_reset_ends_the_request_for_free_pages() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let (mut dev, mut queues) = asked_balloon(&mem);
+        let request = free_page_command(&dev);
+        say(&mut dev, &mut queues, &mem, Ok(request));
+        say(&mut dev, &mut queues, &mem, Err((mem.ram_base_gpa() + 0x80000, 4096)));
+        dev.reset(&mem);
+        assert!(dev.free_pages_complete());
+        say(&mut dev, &mut queues, &mem, Err((mem.ram_base_gpa() + 0x90000, 4096)));
+        assert_eq!(dev.take_free_pages().unwrap().bytes(), 4096);
+    }
+
+    /// Linux has no handler for this queue and says so. It fills it once for each run of pages.
+    #[test]
+    fn the_free_page_queue_interrupts_only_a_driver_that_wants_it() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let (mut dev, mut queues) = asked_balloon(&mem);
+        assert!(say(&mut dev, &mut queues, &mem, Ok(FREE_PAGES_STOP)));
+        mem.write_u16(queues[3].avail_ring, VIRTQ_AVAIL_F_NO_INTERRUPT).unwrap();
+        assert!(!say(&mut dev, &mut queues, &mem, Ok(FREE_PAGES_STOP)));
+    }
+
+    /// A driver refills the statistics queue whenever it gets its buffer back, without end.
+    #[test]
+    fn the_balloon_keeps_the_buffer_of_the_statistics_queue() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let (mut dev, mut queues) = asked_balloon(&mem);
+        let page = mem.ram_base_gpa() + 0x80000;
+        fill(&mem, page, 4096, 0xaa);
+        inflate(&mut dev, &mut queues, &mem, &[page]);
+        offer_pfns(&mem, &queues[2], 0, &[page]);
+        assert!(!dev.handle_queue_notify(2, &mut queues, &mem));
+        assert_eq!((queues[2].next_avail, queues[2].next_used), (0, 0));
+        assert!(mem.is_frame_reclaimed(page), "statistics are no deflate");
+    }
+
+    /// A snapshot of a balloon that had two queues and asked for no free pages is restored as one that a driver without the feature uses.
+    #[test]
+    fn a_balloon_of_two_queues_is_restored_and_not_asked() {
+        let mem = CoreVmmMemory::new_mock(1 << 20);
+        let mut bound = slot_with(Box::new(VirtioBalloonDevice::default()));
+        status_after_features_ok(&mut bound, &mem, 1);
+        bound.write(0x070, &0xfu32.to_le_bytes(), &mem);
+        bound.queues = balloon_queues(&mem);
+        let mut restored = slot_with(Box::new(VirtioBalloonDevice::default()));
+        restored.restore(&bound.snapshot());
+        assert!(restored.queues[1].ready && !restored.queues[3].ready);
+        assert!(!restored.request_free_pages(&mem));
+        assert_eq!(restored.interrupt_status, 0);
     }
 
     #[test]

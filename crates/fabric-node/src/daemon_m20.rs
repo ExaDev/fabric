@@ -1296,6 +1296,7 @@ impl FabricDaemon {
             dirty_pages_transferred: Some(dirty_pages_transferred),
             pause_ms: Some(pause_ms),
             restore_ms: Some(cut_resp.restore_ms),
+            free_page_bytes: None,
         })
     }
 

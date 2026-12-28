@@ -1905,6 +1905,7 @@ async fn dispatch_daemon_or_probe(
                         dirty_pages_transferred,
                         pause_ms,
                         restore_ms,
+                        free_page_bytes,
                     } => {
                         if json {
                             Ok(serde_json::json!({
@@ -1919,16 +1920,18 @@ async fn dispatch_daemon_or_probe(
                                 "dirty_pages_transferred": dirty_pages_transferred,
                                 "pause_ms": pause_ms,
                                 "restore_ms": restore_ms,
+                                "free_page_bytes": free_page_bytes,
                             })
                             .to_string())
                         } else {
                             Ok(format!(
-                                "vm migrated {old_vm_id_hex} ({source_node}) -> {new_vm_id_hex} ({target_node}) live={} rounds={:?} dirty_pages={:?} pause_ms={:?} restore_ms={:?} files={files_migrated} root={workspace_root_hex}",
+                                "vm migrated {old_vm_id_hex} ({source_node}) -> {new_vm_id_hex} ({target_node}) live={} rounds={:?} dirty_pages={:?} pause_ms={:?} restore_ms={:?} free_page_bytes={:?} files={files_migrated} root={workspace_root_hex}",
                                 live_precopy.unwrap_or(false),
                                 precopy_rounds,
                                 dirty_pages_transferred,
                                 pause_ms,
                                 restore_ms,
+                                free_page_bytes,
                             ))
                         }
                     }

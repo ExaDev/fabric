@@ -132,7 +132,7 @@ fn handle_req(
         }
         CoreVmmWorkerReq::DumpRamLive { .. } => match inst {
             Some(vm) => match vm.dump_ram_live(files) {
-                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Ok(free_page_bytes) => (CoreVmmWorkerResp::RamDumped { free_page_bytes }, false),
                 Err(e) => (CoreVmmWorkerResp::Error(e), false),
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),

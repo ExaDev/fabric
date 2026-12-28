@@ -11,6 +11,7 @@ pub mod devices;
 pub mod driver;
 pub mod fdt;
 pub mod frame_hold;
+pub mod free_pages;
 pub mod host_tree;
 pub mod memory;
 #[cfg(unix)]
