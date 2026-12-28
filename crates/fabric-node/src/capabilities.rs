@@ -92,6 +92,8 @@ pub const WORKSPACE_LATEST: &str = "workspace_latest";
 pub const GANG_RESERVATIONS: &str = "gang_reservations";
 /// Attaches a device to a session of another host, and makes no call of such a session without.
 pub const DEVICE_ATTACH: &str = "device_attach";
+/// Takes the digests of the pages of a microVM that moves in place of those it has.
+pub const RAM_BY_DIGEST: &str = "ram_by_digest";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -188,6 +190,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
         &[(68, None), (69, None), (70, None)],
         &[PeerFrameOp::PeeringOffer, PeerFrameOp::PeeringAccept],
     ),
+    (RAM_BY_DIGEST, &[], &[PeerFrameOp::RamByDigest]),
 ];
 
 /// Every name, as a daemon reports them.

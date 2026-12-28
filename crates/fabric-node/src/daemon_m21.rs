@@ -1599,7 +1599,7 @@ impl FabricDaemon {
         let _ = call_worker(&api_sock, &CoreVmmWorkerReq::EnableDirtyLog)?;
 
         let mut precopy_rounds = 1u32;
-        let mut dirty_pages_transferred = 0u64;
+        let (mut dirty_pages_transferred, mut known_pages) = (0u64, 0u64);
 
         // Round 1: the live RAM without pausing vCPUs, except what the guest does not use.
         let r1_path = slot_dir.join("precopy-r1.raw");
@@ -1626,21 +1626,10 @@ impl FabricDaemon {
         let _ = fs::remove_file(&r1_path);
         let _ = fs::remove_file(&r1_hp_path);
         for chunk in r1_pages.chunks(CORE_VMM_PAGES_PER_BATCH) {
-            let frame = CoreVmmMigRamPagesReq {
-                mig_id: mig_id.clone(),
-                round: 1,
-                pages: chunk.to_vec(),
-                disk_blocks: None,
-                virtio_mem_chunk: None,
-            };
-            self.call_peer_entry(
-                dst_peer,
-                PeerFrameOp::CoreVmmMigRamPages,
-                minicbor::to_vec(&frame)
-                    .map_err(|e| FabricError::InvalidState(format!("encode r1 pages: {e}")))?,
-            )
-            .await?;
-            dirty_pages_transferred = dirty_pages_transferred.saturating_add(chunk.len() as u64);
+            let left = self.place_known_pages(dst_peer, &mig_id, chunk.to_vec()).await?;
+            known_pages += (chunk.len() - left.len()) as u64;
+            dirty_pages_transferred += left.len() as u64;
+            self.send_core_vmm_pages(dst_peer, &mig_id, 1, left).await?;
         }
 
         // Rounds 2..=4: live dirty-page deltas without pausing vCPUs.
@@ -1664,21 +1653,10 @@ impl FabricDaemon {
             precopy_rounds = round;
             let total_dirty = pages.len();
             for chunk in pages.chunks(CORE_VMM_PAGES_PER_BATCH) {
-                let frame = CoreVmmMigRamPagesReq {
-                    mig_id: mig_id.clone(),
-                    round,
-                    pages: chunk.to_vec(),
-                    disk_blocks: None,
-                    virtio_mem_chunk: None,
-                };
-                self.call_peer_entry(
-                    dst_peer,
-                    PeerFrameOp::CoreVmmMigRamPages,
-                    minicbor::to_vec(&frame)
-                        .map_err(|e| FabricError::InvalidState(format!("encode r{round} pages: {e}")))?,
-                )
-                .await?;
-                dirty_pages_transferred = dirty_pages_transferred.saturating_add(chunk.len() as u64);
+                let left = self.place_known_pages(dst_peer, &mig_id, chunk.to_vec()).await?;
+                known_pages += (chunk.len() - left.len()) as u64;
+                dirty_pages_transferred += left.len() as u64;
+                self.send_core_vmm_pages(dst_peer, &mig_id, round, left).await?;
             }
             if total_dirty <= 128 {
                 break;
@@ -1746,24 +1724,10 @@ impl FabricDaemon {
             let mut send_final = final_pages;
             if send_final.len() > CORE_VMM_PAGES_PER_BATCH {
                 let tail = send_final.split_off(CORE_VMM_PAGES_PER_BATCH);
+                // The guest waits, and has only just written these, so the target is not asked for them first.
                 for chunk in tail.chunks(CORE_VMM_PAGES_PER_BATCH) {
-                    let frame = CoreVmmMigRamPagesReq {
-                        mig_id: mig_id.clone(),
-                        round: precopy_rounds.saturating_add(1),
-                        pages: chunk.to_vec(),
-                        disk_blocks: None,
-                        virtio_mem_chunk: None,
-                    };
-                    self.call_peer_entry(
-                        dst_peer,
-                        PeerFrameOp::CoreVmmMigRamPages,
-                        minicbor::to_vec(&frame).map_err(|e| {
-                            FabricError::InvalidState(format!("encode tail pages: {e}"))
-                        })?,
-                    )
-                    .await?;
-                    dirty_pages_transferred =
-                        dirty_pages_transferred.saturating_add(chunk.len() as u64);
+                    self.send_core_vmm_pages(dst_peer, &mig_id, precopy_rounds.saturating_add(1), chunk.to_vec()).await?;
+                    dirty_pages_transferred += chunk.len() as u64;
                 }
             }
             dirty_pages_transferred =
@@ -1856,7 +1820,25 @@ impl FabricDaemon {
             pause_ms: Some(pause_ms),
             restore_ms: Some(cut_resp.restore_ms),
             free_page_bytes: Some(free_page_bytes),
+            known_page_bytes: Some(known_pages * RAM_PAGE_BYTES as u64),
         })
+    }
+
+    async fn send_core_vmm_pages(
+        &self,
+        dst_peer: &PeerEntry,
+        mig_id: &str,
+        round: u32,
+        pages: Vec<RamPageEntry>,
+    ) -> FabricResult<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let frame = CoreVmmMigRamPagesReq { mig_id: mig_id.to_owned(), round, pages, disk_blocks: None, virtio_mem_chunk: None };
+        let frame = minicbor::to_vec(&frame)
+            .map_err(|e| FabricError::InvalidState(format!("encode CoreVmmMigRamPages: {e}")))?;
+        self.call_peer_entry(dst_peer, PeerFrameOp::CoreVmmMigRamPages, frame).await?;
+        Ok(())
     }
 
     async fn handle_core_vmm_shadow_epoch_push(

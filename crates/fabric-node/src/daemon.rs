@@ -1233,6 +1233,9 @@ pub enum DaemonControlResp {
         /// How much RAM the source did not send because the guest said that it does not use it. `None` if the runtime does not ask the guest.
         #[n(11)]
         free_page_bytes: Option<u64>,
+        /// How much RAM the source sent the digests of only, because the target had its contents. `None` if the VM did not move while it ran.
+        #[n(12)]
+        known_page_bytes: Option<u64>,
     },
     #[n(21)]
     VmDiskSynced {
@@ -1556,6 +1559,9 @@ pub(crate) enum PeerFrameOp {
     /// Sign the next balance checkpoint, or say whether one is committed, a [`crate::ledger_rollup::CheckpointCall`]. Answered in kind.
     #[n(94)]
     LedgerCheckpoint = 94,
+    /// Put the pages of memory with these digests into a microVM that the sender moves here, a [`crate::ram_by_digest::RamByDigestReq`]. Answered with those that this host does not have.
+    #[n(95)]
+    RamByDigest = 95,
     /// Ask the receiver, as an authority of a lease, for its vote, a [`crate::lease_grant::LeaseAsk`]. Answered in kind with a [`crate::lease_grant::LeaseVote`].
     #[n(96)]
     LeaseAsk = 96,
@@ -6934,6 +6940,7 @@ impl FabricDaemon {
             pause_ms: None,
             restore_ms: None,
             free_page_bytes: None,
+            known_page_bytes: None,
         })
     }
 

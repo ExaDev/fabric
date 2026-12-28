@@ -63,6 +63,7 @@ mod remote_device;
 mod resumable;
 mod published;
 mod qos;
+mod ram_by_digest;
 pub mod records;
 pub mod roaming;
 pub mod routes;
