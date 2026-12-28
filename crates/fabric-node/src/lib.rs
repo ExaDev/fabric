@@ -32,6 +32,7 @@ pub mod hw_identity;
 #[cfg(unix)]
 mod ingress;
 pub mod l2_tcp_bridge;
+mod ledger_rollup;
 #[cfg(unix)]
 mod link_cost;
 mod liveness;

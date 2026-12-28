@@ -230,6 +230,9 @@ In `crates/fabric-node/src/daemon.rs`.
 | 89 | `WalStoreBackground` | reserved for ExaDev/fabric#373 |
 | 90 | `VmDormantRemote` | used |
 | 91 | `SessionWake` | used |
+| 92 | `PeeringOffer` | reserved for ExaDev/fabric#375 |
+| 93 | `PeeringAccept` | reserved for ExaDev/fabric#375 |
+| 94 | `LedgerCheckpoint` | used |
 
 ## `PeerMeta`
 
