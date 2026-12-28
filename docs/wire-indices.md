@@ -297,7 +297,7 @@ In `crates/fabric-node/src/failover.rs`.
 | 16 | `active_vm_id_hex` | used |
 | 17 | `workspace_manifest_cbor` | used |
 | 18 | `phase` | used |
-| 19 | `authorities` | used |
+| 19 | `decided` | used |
 
 ## `ClusterLeaseSyncPayload`
 

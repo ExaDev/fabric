@@ -686,8 +686,7 @@ impl FabricDaemon {
     ) -> ClusterLeaseSyncPayload {
         let now_ms = BootTime::now().as_millis();
         self.vips.merge(sender_host_id, incoming.vips).await;
-        let decided = incoming.leases.iter().filter(|lease| !lease.authorities.is_empty());
-        self.vm_leases.learn(decided.map(|lease| (lease.vm_name.clone(), lease.authorities.clone()))).await;
+        self.vm_leases.learn(incoming.leases.iter().filter_map(|lease| Some((lease.vm_name.clone(), lease.decided.clone()?)))).await;
         {
             let mut leases = self.cluster_leases.lock().await;
             for cand in incoming.leases {
@@ -849,7 +848,7 @@ impl FabricDaemon {
                     active_vm_id_hex: Some(vm_id_hex.clone()),
                     workspace_manifest_cbor: ws_bytes,
                     phase: kept_phase,
-                    authorities: self.vm_leases.authorities(&vm_name),
+                    decided: self.vm_leases.decided(&vm_name),
                 };
                 leases.insert(vm_name.clone(), (lease, now_ms));
             }
@@ -974,7 +973,7 @@ impl FabricDaemon {
                 elapsed,
             ) {
                 // Two hosts cannot tell a split from a crash, so neither takes over from the other.
-                if (1..AUTHORITIES).contains(&lease.authorities.len()) {
+                if lease.decided.as_ref().is_some_and(|decided| decided.authorities.current.len() < AUTHORITIES) {
                     continue;
                 }
                 if lease.phase.is_some() {
@@ -1041,7 +1040,7 @@ impl FabricDaemon {
             fencing_token: 1,
             lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
             active_vm_id_hex: Some(started),
-            authorities: self.vm_leases.authorities(&expired.vm_name),
+            decided: self.vm_leases.decided(&expired.vm_name),
             ..expired.clone()
         };
         self.cluster_leases
@@ -1517,7 +1516,7 @@ mod tests {
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
             phase: None,
-            authorities: Vec::new(),
+            decided: None,
         };
         let payload = ClusterLeaseSyncPayload {
             leases: vec![lease.clone()],

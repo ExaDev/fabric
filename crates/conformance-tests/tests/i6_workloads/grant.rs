@@ -37,7 +37,8 @@ fn members(size: u8) -> BTreeSet<HostId> {
 /// How often each host was asked before `from` had the lease that `ledgers` know of, and those ledgers afterwards.
 async fn grant(from: u8, size: u8, ledgers: BTreeMap<HostId, GrantLedger>, now: BootTime) -> (Vec<usize>, BTreeMap<HostId, GrantLedger>) {
     let key = LeaseKey { kind: TargetKind::ComputeSession, name: "app".into() };
-    let authorities = authorities_of(&key, &members(size)).unwrap();
+    let picked = authorities_of(&key, &members(size)).unwrap();
+    let authorities = picked.clone().into();
     let hosts = Arc::new(Hosts { from: HostId([from; 32]), now, ledgers: Mutex::new(ledgers), asked: Mutex::default() });
     let asker: Arc<dyn AskAuthority> = hosts.clone();
     take_lease(&asker, &key, &authorities, FencingToken::new(0, 0), TTL_MS).await.unwrap();
@@ -47,7 +48,7 @@ async fn grant(from: u8, size: u8, ledgers: BTreeMap<HostId, GrantLedger>, now: 
         tokio::task::yield_now().await;
     }
     let asked = std::mem::take(&mut *hosts.asked.lock().unwrap());
-    assert!(asked.keys().all(|host| authorities.contains(host)), "a host that is no authority was asked");
+    assert!(asked.keys().all(|host| picked.contains(host)), "a host that is no authority was asked");
     let ledgers = std::mem::take(&mut *hosts.ledgers.lock().unwrap());
     (asked.into_values().collect(), ledgers)
 }

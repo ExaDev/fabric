@@ -196,7 +196,7 @@ fn gate_m16_vip_proxy_and_failover_invariants() {
         active_vm_id_hex: None,
         workspace_manifest_cbor: Vec::new(),
         phase: None,
-        authorities: Vec::new(),
+        decided: None,
     };
     let surviving = vec![
         (HostId([2; 32]), "node-b".into(), "aarch64".into()),

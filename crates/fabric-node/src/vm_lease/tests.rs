@@ -226,11 +226,32 @@ async fn what_a_host_knows_of_its_leases_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let load = || VmLeases::load(dir.path(), BootTime::now()).unwrap();
     let leases = load();
-    let hosts = |ids: &[u8]| ids.iter().map(|id| HostId([*id; 32])).collect::<Vec<_>>();
-    leases.learn([(VM.to_owned(), hosts(&[1, 2, 3]))].into_iter()).await;
-    leases.learn([(VM.to_owned(), hosts(&[4, 5, 6]))].into_iter()).await;
+    let decided = |ids: [u8; 3], seq| Decided { authorities: ids.map(|id| HostId([id; 32])).to_vec().into(), token: FencingToken::new(0, seq) };
+    for heard in [decided([1, 2, 3], 2), decided([4, 5, 6], 1), decided([7, 8, 9], 3)] {
+        leases.learn([(VM.to_owned(), heard)].into_iter()).await;
+    }
     leases.set_held(VM, true).await.unwrap();
     let restarted = load();
-    assert_eq!(restarted.authorities(VM), hosts(&[1, 2, 3]), "the first authorities stay");
+    assert_eq!(restarted.decided(VM), Some(decided([7, 8, 9], 3)), "the newest counts");
     assert!(lock(&restarted.known)[VM].is_held);
+}
+
+#[tokio::test]
+async fn hosts_that_join_later_decide_on_a_vm_that_two_hosts_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = enrolled_pair(dir.path()).await;
+    let (_, told) = runs_vm(&pair[0], dir.path(), false).await;
+    let c = enrolled_witness(dir.path(), &pair).await;
+    let [a, b] = &pair;
+    // Until the others have recorded that the three decide alone, the owner may still count on the two that never take the microVM from each other.
+    until("the three hosts decide", async || {
+        [b, &c].iter().all(|host| {
+            let recorded = lock(&host.vm_leases.ledger).recorded(&key_of(VM)).cloned();
+            recorded.is_some_and(|lease| lease.authorities.current.len() == AUTHORITIES && lease.authorities.next.is_none())
+        })
+    })
+    .await;
+    split(a, &[b, &c], true);
+    until("the majority takes the microVM over", async || b.take_vm_lease(VM).await.is_ok()).await;
+    assert_eq!(told.take(), ["pause"]);
 }
