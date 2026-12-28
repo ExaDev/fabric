@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use fabric_schema::clock::BootTime;
-use fabric_schema::identity::HostId;
+use fabric_schema::identity::{FabricId, HostId};
 use fabric_traits::FabricResult;
 use overwire::linux_netlink::{WgAllowedIp, WgPeerSnapshot};
 use overwire::{OverwireController, PskWatchdogAction, WG_INTERFACE_PREFIX};
@@ -49,7 +49,7 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
-    /// Brings the filter and the watchdog of the keys up to date. `hosts` are the peers of this host, and `inner_mtu` is that of the tunnel.
+    /// Brings the filter and the watchdog of the keys up to date. `hosts` are the peers of this host with the fabric of each, and `inner_mtu` is that of the tunnel.
     ///
     /// Returns the hosts that traffic goes to and no handshake answers, which need a new key. An interface that cannot be read holds up nothing else.
     ///
@@ -60,7 +60,7 @@ impl Supervisor {
         &mut self,
         kernel: &mut impl TunnelKernel,
         vips: &VipDirectory,
-        hosts: &[HostId],
+        hosts: &[(HostId, FabricId)],
         inner_mtu: u16,
         now: BootTime,
     ) -> FabricResult<Vec<HostId>> {
@@ -76,11 +76,12 @@ impl Supervisor {
                 }
             };
             for peer in &link.peers {
-                let Some((host, underlay_id)) = host_of(vips, &link, peer, hosts) else {
+                let Some(((host, fabric), underlay_id)) = host_of(vips, &link, peer, hosts) else {
                     continue;
                 };
                 let underlay = Underlay {
                     id: underlay_id,
+                    fabric,
                     iface: &link.name,
                     wg_mtu: link.mtu,
                     inner_mtu,
@@ -138,8 +139,8 @@ fn host_of<'a>(
     vips: &VipDirectory,
     link: &'a WireGuardLink,
     peer: &WgPeerSnapshot,
-    hosts: &[HostId],
-) -> Option<(HostId, &'a str)> {
+    hosts: &[(HostId, FabricId)],
+) -> Option<((HostId, FabricId), &'a str)> {
     let underlay_id = link.name.strip_prefix(WG_INTERFACE_PREFIX)?;
     let host = hosts.iter().find(|host| {
         let ula = vips.underlay_ula(**host, underlay_id);
@@ -150,7 +151,7 @@ fn host_of<'a>(
 
 #[cfg(test)]
 mod tests {
-    use fabric_schema::identity::{FabricId, derive_underlay_ula};
+    use fabric_schema::identity::derive_underlay_ula;
     use fabric_traits::FabricError;
     use overwire::{IPPROTO_IPV6_ENCAP, IngressPacket, derive_vm_vip};
 
@@ -159,6 +160,7 @@ mod tests {
     const FABRIC: FabricId = FabricId([9; 5]);
     const LOCAL: HostId = HostId([1; 32]);
     const PEER: HostId = HostId([2; 32]);
+    const PEERS: [(HostId, FabricId); 1] = [(PEER, FABRIC)];
     const STRANGER: HostId = HostId([3; 32]);
     const VM: &str = "web";
     const INNER_MTU: u16 = 1280;
@@ -249,7 +251,8 @@ mod tests {
 
         let mut supervisor = Supervisor::default();
         assert!(!admits(&vips, PEER, "lan"));
-        for (hosts, admitted) in [(vec![STRANGER], false), (vec![PEER, STRANGER], true)] {
+        for (hosts, admitted) in [(vec![STRANGER], false), (vec![PEER, STRANGER], true)]
+            .map(|(hosts, admitted)| (hosts.into_iter().map(|host| (host, FABRIC)).collect::<Vec<_>>(), admitted)) {
             supervisor
                 .update(&mut kernel, &vips, &hosts, INNER_MTU, BootTime::now())
                 .await
@@ -262,7 +265,7 @@ mod tests {
         // An underlay that comes later carries the address too.
         kernel.plug("usb", peer(PEER, "usb"));
         supervisor
-            .update(&mut kernel, &vips, &[PEER], INNER_MTU, BootTime::now())
+            .update(&mut kernel, &vips, &PEERS, INNER_MTU, BootTime::now())
             .await
             .unwrap();
         assert!(admits(&vips, PEER, "usb"));
@@ -287,7 +290,7 @@ mod tests {
                 kernel.plug(id, state);
             }
             let due = supervisor
-                .update(&mut kernel, &vips, &[PEER], INNER_MTU, now)
+                .update(&mut kernel, &vips, &PEERS, INNER_MTU, now)
                 .await
                 .unwrap();
             if !due.is_empty() {
@@ -328,7 +331,7 @@ mod tests {
             .update(
                 &mut kernel,
                 &directory().await,
-                &[PEER],
+                &PEERS,
                 INNER_MTU,
                 BootTime::now(),
             )

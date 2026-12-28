@@ -74,6 +74,8 @@ pub const TELEMETRY_EXPORT: &str = "telemetry_export";
 pub const TUNNEL_KEYS: &str = "tunnel_keys";
 /// Signs balance checkpoints with a host of another owner, so that both can reclaim the receipts between them.
 pub const BALANCE_CHECKPOINTS: &str = "balance_checkpoints";
+/// `OfferPeering`, `AcceptPeering` and `PeeringGrants`, and a tunnel to a host of another fabric under a grant.
+pub const PEERING_GRANTS: &str = "peering_grants";
 /// Votes on the lease renewals of `shadow_live` sessions.
 pub const LEASE_RENEWALS: &str = "lease_renewals";
 /// `VmDormant`, and dormant sessions that wake for a connection.
@@ -181,6 +183,11 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (WORKSPACE_LATEST, &[], &[PeerFrameOp::WorkspaceLatest]),
     (GANG_RESERVATIONS, &[(71, None), (72, None)], &[PeerFrameOp::GangMember]),
     (DEVICE_ATTACH, &[], &[PeerFrameOp::DeviceAttach]),
+    (
+        PEERING_GRANTS,
+        &[(68, None), (69, None), (70, None)],
+        &[PeerFrameOp::PeeringOffer, PeerFrameOp::PeeringAccept],
+    ),
 ];
 
 /// Every name, as a daemon reports them.

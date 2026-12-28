@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv6Addr, SocketAddr};
 
 use fabric_control::key_agreement::AgreedKey;
-use fabric_schema::identity::HostId;
+use fabric_schema::identity::{FabricId, HostId};
 use overwire::UnderlayTier;
 use overwire::linux_netlink::{WgAllowedIp, WgPeerGenlConfig};
 
@@ -22,10 +22,11 @@ const KEEPALIVE_SECS: u16 = 25;
 /// Peers of a WireGuard interface, by public key.
 pub(super) type WireGuardPeers = BTreeMap<[u8; 32], WgPeerGenlConfig>;
 
-/// A peer of the same fabric that has a tunnel.
+/// A peer that has a tunnel, of this fabric or of one with a `PeeringGrant`.
 #[derive(Clone)]
 pub(super) struct TunnelPeer {
     pub(super) host: HostId,
+    pub(super) fabric: FabricId,
     pub(super) offer: TunnelOffer,
     pub(super) key: AgreedKey,
     /// Where the peer is on the underlays on which this host may reach it.
@@ -33,6 +34,11 @@ pub(super) struct TunnelPeer {
 }
 
 impl TunnelPeer {
+    /// What the addresses of the peer on the underlays are derived from.
+    pub(super) fn identity(&self) -> (HostId, FabricId) {
+        (self.host, self.fabric)
+    }
+
     /// Where the interface of the peer for `tier` listens.
     fn endpoint(&self, tier: UnderlayTier) -> Option<SocketAddr> {
         let mut endpoint = *self.addresses.get(&tier)?;
@@ -67,7 +73,7 @@ pub(super) fn sharing_a_key(peers: &[TunnelPeer]) -> BTreeSet<HostId> {
 pub(super) fn wireguard_peers(
     (tier, underlay_id): (UnderlayTier, &str),
     peers: &[TunnelPeer],
-    address: impl Fn(HostId) -> Ipv6Addr,
+    address: impl Fn((HostId, FabricId)) -> Ipv6Addr,
 ) -> WireGuardPeers {
     let config = |peer: &TunnelPeer| {
         let endpoint = peer.endpoint(tier);
@@ -76,7 +82,7 @@ pub(super) fn wireguard_peers(
             preshared_key: Some(*blake3::keyed_hash(&peer.key, underlay_id.as_bytes()).as_bytes()),
             endpoint,
             persistent_keepalive_secs: if endpoint.is_some() { KEEPALIVE_SECS } else { 0 },
-            allowed_ips: vec![WgAllowedIp::host_ula_128(address(peer.host))],
+            allowed_ips: vec![WgAllowedIp::host_ula_128(address(peer.identity()))],
         }
     };
     peers.iter().map(|peer| (peer.offer.public_key, config(peer))).collect()
@@ -113,13 +119,14 @@ mod tests {
     fn peer(id: u8, addresses: &[(UnderlayTier, &str)]) -> TunnelPeer {
         TunnelPeer {
             host: HostId([id; 32]),
+            fabric: FabricId([1; 5]),
             offer: TunnelOffer { public_key: [id; 32], port: 9471 },
             key: AgreedKey::new([id; 32]),
             addresses: addresses.iter().map(|(tier, addr)| (*tier, addr.parse().unwrap())).collect(),
         }
     }
 
-    fn address(host: HostId) -> Ipv6Addr {
+    fn address((host, _): (HostId, FabricId)) -> Ipv6Addr {
         Ipv6Addr::from([host.0[0]; 16])
     }
 
@@ -133,11 +140,11 @@ mod tests {
 
     #[test]
     fn a_peer_is_on_every_interface_with_the_address_it_has_there() {
-        let peers = [peer(1, &[(UnderlayTier::DirectLan, "192.0.2.1:9471")])];
+        let peers_of_one = [peer(1, &[(UnderlayTier::DirectLan, "192.0.2.1:9471")])];
         let endpoint = |tier| {
-            let peers = wireguard_peers((tier, "lan"), &peers, address);
+            let peers = wireguard_peers((tier, "lan"), &peers_of_one, address);
             let peer = &peers[&[1; 32]];
-            assert_eq!(peer.allowed_ips, [WgAllowedIp::host_ula_128(address(HostId([1; 32])))]);
+            assert_eq!(peer.allowed_ips, [WgAllowedIp::host_ula_128(address(peers_of_one[0].identity()))]);
             assert_eq!(peer.persistent_keepalive_secs > 0, peer.endpoint.is_some());
             peer.endpoint
         };

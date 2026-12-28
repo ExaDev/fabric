@@ -33,13 +33,15 @@ struct State {
     offered: BTreeMap<String, u64>,
     /// The underlays that the controller knows of each host.
     #[cfg(any(target_os = "linux", test))]
-    underlays: BTreeSet<(HostId, String)>,
+    underlays: BTreeSet<(HostId, FabricId, String)>,
 }
 
 /// A WireGuard interface, on which each host has one address.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) struct Underlay<'a> {
     pub(crate) id: &'a str,
+    /// The fabric of the host, from whose id its address on the interface is derived.
+    pub(crate) fabric: FabricId,
     pub(crate) iface: &'a str,
     pub(crate) wg_mtu: u16,
     /// MTU of the tunnel above it.
@@ -148,14 +150,13 @@ impl VipDirectory {
         self.changed.subscribe()
     }
 
-    /// The address of `host` on an underlay, by which WireGuard authenticates it.
+    /// The address of `host`, which is of the fabric `fabric`, on an underlay. WireGuard authenticates the host by it.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn underlay_ula(&self, host: HostId, underlay_id: &str) -> Ipv6Addr {
-        self.controller
-            .derive_ula_ip(self.fabric_id, host, underlay_id)
+    pub(crate) fn underlay_ula(&self, (host, fabric): (HostId, FabricId), underlay_id: &str) -> Ipv6Addr {
+        self.controller.derive_ula_ip(fabric, host, underlay_id)
     }
 
-    /// Lets the packets of `host` come through `underlay` too, from the addresses that it owns now and later.
+    /// Lets the packets of `host` come through `underlay` too, from the addresses that it owns now and later. A host of another fabric owns none here, and sends only from those of a `PeeringGrant`.
     ///
     /// # Errors
     ///
@@ -167,22 +168,23 @@ impl VipDirectory {
         underlay: Underlay<'_>,
     ) -> FabricResult<()> {
         let mut state = self.state.lock().await;
-        let key = (host, underlay.id.to_owned());
+        let key = (host, underlay.fabric, underlay.id.to_owned());
         if state.underlays.contains(&key) {
             return Ok(());
         }
         let Underlay {
             id,
+            fabric,
             iface,
             wg_mtu,
             inner_mtu,
         } = underlay;
         let bound = self
             .controller
-            .bind_underlay_peer(host, id, iface, wg_mtu, inner_mtu)?;
+            .bind_foreign_underlay_peer(fabric, host, id, iface, wg_mtu, inner_mtu)?;
         // The controller gives an address only the underlays that the owner has at that time.
         for (vm_name, (owner, _)) in &state.admitted {
-            if *owner == host {
+            if *owner == host && fabric == self.fabric_id {
                 let (wg_vip, _) = derive_vm_vip(self.fabric_id, vm_name);
                 self.controller
                     .associate_vip(bound.peer_underlay_ula, wg_vip)?;
@@ -218,9 +220,13 @@ impl VipDirectory {
         state.owners.apply_vip_moved(record);
     }
 
-    /// Lets only the owner in `record` send from the address, unless an owner of the same or a later epoch is admitted. An address of another fabric is not admitted, because this one has another for the same name. When two hosts claim an address under one epoch, the first stays admitted until one of them claims it again.
+    /// Lets only the owner in `record` send from the address, unless an owner of the same or a later epoch is admitted. A host of another fabric cannot become the owner. An address of another fabric is not admitted, because this one has another for the same name. When two hosts claim an address under one epoch, the first stays admitted until one of them claims it again.
     async fn admit(&self, state: &mut State, record: &VipMovedRecord) -> FabricResult<()> {
         let (owner, epoch) = (record.owner_host_id, record.epoch);
+        #[cfg(any(target_os = "linux", test))]
+        if state.underlays.iter().any(|(host, fabric, _)| *host == owner && *fabric != self.fabric_id) {
+            return Ok(());
+        }
         let before = state.admitted.get(&record.vm_name).copied();
         if before.is_some_and(|(_, admitted)| epoch <= admitted) {
             return Ok(());
@@ -367,6 +373,29 @@ mod tests {
 
         here.merge(B, vec![record]).await;
         assert_eq!(senders(&here), [B]);
+    }
+
+    #[tokio::test]
+    async fn a_host_of_another_fabric_owns_no_address_of_this_one() {
+        let other = FabricId([7; 5]);
+        let underlay = || Underlay {
+            id: "lan",
+            fabric: other,
+            iface: "wg-lan",
+            wg_mtu: 1420,
+            inner_mtu: 1380,
+        };
+        let admits = |vips: &VipDirectory| {
+            let outer = derive_underlay_ula(other, &B, "lan").octets();
+            vips.controller.admission_rules(0).unwrap().keys().any(|rule| rule.outer == outer)
+        };
+        // Whether it claims the address before or after the tunnel is there.
+        let here = directory(A);
+        here.merge(B, vec![here.record(VM, B, "b", 1)]).await;
+        here.bind_underlay(B, underlay()).await.unwrap();
+        assert!(!admits(&here));
+        here.merge(B, vec![here.record(VM, B, "b", 2), here.record("other", B, "b", 1)]).await;
+        assert!(!admits(&here));
     }
 
     #[tokio::test]

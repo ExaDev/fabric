@@ -59,6 +59,16 @@ Environment=FABRIC_TUNNEL_FILTER=/usr/lib/fabric/overwire-ebpf
 
 It needs `ip` of iproute2 and the kernel modules `wireguard` and `ip6_tunnel`. WireGuard listens on three UDP ports, which start at the number of the TCP port of `fabricd`. `fabricd` therefore has to listen on an address that the other hosts reach.
 
+A microVM of one fabric sends to a host of another only under a grant that both hosts have signed. The hosts enrol each other first. The host of the microVM offers the grant, the other one accepts it, and each side grants one of its own when two microVMs are to reach each other:
+
+```sh
+fabric peering offer <host of the other fabric> <name of the microVM> --hours 24
+fabric peering list                 # on the other host, which shows the id of the offer
+fabric peering accept <id>
+```
+
+A grant is for the address of one microVM and for the two hosts that signed it, and it ends at its time or when either host revokes the other.
+
 ---
 
 ## Documentation

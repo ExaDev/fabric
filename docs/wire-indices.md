@@ -85,9 +85,9 @@ In `crates/fabric-node/src/daemon.rs`.
 | 65 | `VmCaptureTemplate` | used |
 | 66 | `VmRetireTemplate` | used |
 | 67 | `VmScaleFrom` | used |
-| 68 | `OfferPeering` | reserved for ExaDev/fabric#375 |
-| 69 | `AcceptPeering` | reserved for ExaDev/fabric#375 |
-| 70 | `PeeringGrants` | reserved for ExaDev/fabric#375 |
+| 68 | `OfferPeering` | used |
+| 69 | `AcceptPeering` | used |
+| 70 | `PeeringGrants` | used |
 | 71 | `GangReserve` | used |
 | 72 | `GangRelease` | used |
 
@@ -141,7 +141,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 41 | `Records` | used |
 | 42 | `TelemetryExport` | used |
 | 43 | `VmTemplate` | used |
-| 44 | `PeeringGrants` | reserved for ExaDev/fabric#375 |
+| 44 | `PeeringGrants` | used |
 | 45 | `GangReserved` | used |
 
 ## `PeerFrameOp`
@@ -241,8 +241,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 89 | `WalStoreBackground` | used |
 | 90 | `VmDormantRemote` | used |
 | 91 | `SessionWake` | used |
-| 92 | `PeeringOffer` | reserved for ExaDev/fabric#375 |
-| 93 | `PeeringAccept` | reserved for ExaDev/fabric#375 |
+| 92 | `PeeringOffer` | used |
+| 93 | `PeeringAccept` | used |
 | 94 | `LedgerCheckpoint` | used |
 | 95 | `RamByDigest` | reserved for ExaDev/fabric#95 |
 | 96 | `LeaseAsk` | used |

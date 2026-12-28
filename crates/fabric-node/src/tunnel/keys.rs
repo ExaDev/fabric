@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
+use crate::enrolment::unix_ms;
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 
 const TUNNEL_KEY: &str = "fabric-node tunnel key v1";
@@ -190,14 +191,26 @@ impl FabricDaemon {
         Ok(())
     }
 
-    /// The peers of the same fabric that have a tunnel, when this host has one too.
+    /// The peers that have a tunnel, when this host has one too: those of the same fabric, and those of another with which it has a `PeeringGrant`.
     pub(super) async fn tunnel_peers(&self) -> Vec<PeerEntry> {
         if !self.has_tunnel() {
             return Vec::new();
         }
+        let now = match unix_ms() {
+            Ok(now) => now,
+            Err(e) => {
+                eprintln!("fabricd: no peering grant holds: {e}");
+                u64::MAX
+            }
+        };
         let peers = self.peers.lock().await;
-        let fabric = Some(self.identity.fabric_id);
-        let has_tunnel = |peer: &&PeerEntry| peer.meta.fabric_id == fabric && peer.meta.tunnel.is_some();
+        let may_connect = |peer: &PeerEntry| {
+            peer.meta.fabric_id.is_some_and(|fabric| {
+                fabric == self.identity.fabric_id
+                    || self.peering_grants.is_between(peer.meta.host_id, fabric, now)
+            })
+        };
+        let has_tunnel = |peer: &&PeerEntry| peer.meta.tunnel.is_some() && may_connect(peer);
         peers.values().filter(has_tunnel).cloned().collect()
     }
 

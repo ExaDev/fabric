@@ -55,6 +55,7 @@ use crate::offload::OffloadTarget;
 use crate::output_hold::HeldStream;
 use crate::output_hold::OutputHolds;
 use crate::peer_paths::PeerPaths;
+use crate::peering::PeeringGrants;
 use crate::qos;
 #[cfg(unix)]
 use crate::daemon_m19::PoolOutcome;
@@ -165,7 +166,7 @@ pub struct PeerMeta {
     /// What the host still takes; absent from a daemon older than the field, which takes what it has.
     #[n(21)]
     pub guests: Option<GuestOffer>,
-    /// The fabric whose addresses the host uses; absent from a daemon that does not say it. Only hosts of one fabric have a tunnel between them.
+    /// The fabric whose addresses the host uses; absent from a daemon that does not say it. Only hosts of one fabric, and those with a `PeeringGrant`, have a tunnel between them.
     #[n(22)]
     pub fabric_id: Option<FabricId>,
     /// How to reach the WireGuard interfaces of the host; absent from one without a tunnel.
@@ -895,6 +896,27 @@ pub enum DaemonControlReq {
         #[n(1)]
         vm_name: String,
     },
+    /// Offer a host of another fabric that a microVM of this host may send to it. Answered with `PeeringGrants`, which has the offer alone.
+    #[n(68)]
+    OfferPeering {
+        /// The name or the start of the id of the host.
+        #[n(0)]
+        peer: String,
+        #[n(1)]
+        vm_name: String,
+        /// How long the grant holds from now on, whenever it is accepted.
+        #[n(2)]
+        valid_ms: u64,
+    },
+    /// Accept the offer of a host of another fabric. Answered with `PeeringGrants`, which has the grant alone.
+    #[n(69)]
+    AcceptPeering {
+        #[n(0)]
+        grant_id_hex: String,
+    },
+    /// List the grants and offers of this host. Answered in kind.
+    #[n(70)]
+    PeeringGrants,
     /// Hold room on several hosts for microVMs that start together, or on none. Answered with `GangReserved`.
     #[n(71)]
     GangReserve(#[n(0)] crate::gang::GangRequest),
@@ -1312,6 +1334,9 @@ pub enum DaemonControlResp {
         #[n(1)]
         cas_root: Digest32,
     },
+    /// Answer to `OfferPeering`, `AcceptPeering` and `PeeringGrants`.
+    #[n(44)]
+    PeeringGrants(#[n(0)] Vec<crate::peering::PeeringGrantInfo>),
     /// Answer to `GangReserve`.
     #[n(45)]
     GangReserved(#[n(0)] crate::gang::GangPlacement),
@@ -1522,6 +1547,12 @@ pub(crate) enum PeerFrameOp {
     /// Have the dormant session run whose [`ClusterVmLease`] this holds. Answered in kind once it runs, or with the lease of another owner to ask.
     #[n(91)]
     SessionWake = 91,
+    /// Offer that a microVM of the sender, which is of another fabric, may send to the receiver.
+    #[n(92)]
+    PeeringOffer = 92,
+    /// Return an offered `PeeringGrant` with the signature of the sender, who accepts it.
+    #[n(93)]
+    PeeringAccept = 93,
     /// Sign the next balance checkpoint, or say whether one is committed, a [`crate::ledger_rollup::CheckpointCall`]. Answered in kind.
     #[n(94)]
     LedgerCheckpoint = 94,
@@ -2402,6 +2433,7 @@ pub struct FabricDaemon {
     pub(crate) telemetry: OtelRingStore,
     pub(crate) telemetry_export: Arc<crate::telemetry_export::TelemetryExport>,
     pub(crate) session_tenants: Arc<crate::records::SessionTenants>,
+    pub(crate) peering_grants: Arc<PeeringGrants>,
     pub(crate) routes: Arc<RouteStore>,
     #[cfg(unix)]
     pub(crate) egress_roots: Arc<std::sync::OnceLock<rustls::RootCertStore>>,
@@ -2587,6 +2619,7 @@ impl FabricDaemon {
             identity.node_name.clone(),
         );
         let vips = VipDirectory::new(identity.fabric_id, identity.host_id, controller.clone());
+        let peering_grants = PeeringGrants::open(&config.state_dir, identity.host_id, &vips)?;
         let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays));
         // The first peers are to hear of the direct links, which the monitor would find only later.
         if let Err(error) = monitor.refresh().await {
@@ -2686,6 +2719,7 @@ impl FabricDaemon {
             telemetry,
             telemetry_export: Arc::default(),
             session_tenants,
+            peering_grants: Arc::new(peering_grants),
             routes,
             #[cfg(unix)]
             egress_roots: Arc::default(),
@@ -3222,6 +3256,7 @@ impl FabricDaemon {
             removed.map(|p| p.meta.node_name)
         };
         self.paths.forget(host_id);
+        self.peering_grants.forget(host_id)?;
         if let Some(name) = removed_name {
             self.remote_vms
                 .lock()
@@ -3321,7 +3356,7 @@ impl FabricDaemon {
         let known = peers.insert(host, peer).map(|known| known.meta.fabric_id);
         if let Some(fabric) = fabric.filter(|id| *id != self.identity.fabric_id && known != Some(Some(*id))) {
             eprintln!(
-                "fabricd: {name} is of the fabric {} and this host of {}, so there is no tunnel between them",
+                "fabricd: {name} is of the fabric {} and this host of {}, so there is no tunnel between them without a peering grant",
                 fabric.to_hex(),
                 self.identity.fabric_id.to_hex()
             );
@@ -3751,6 +3786,14 @@ impl FabricDaemon {
             }
             PeerFrameOp::TunnelKeyWanted => {
                 self.renew_tunnel_key(env.sender_host_id).await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::PeeringOffer => {
+                self.take_peering_offer(env.sender_host_id, &env.payload).await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::PeeringAccept => {
+                self.take_accepted_peering(env.sender_host_id, &env.payload)?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
             PeerFrameOp::ListenerSync => {
@@ -4706,6 +4749,17 @@ impl FabricDaemon {
             | DaemonControlReq::VmRetireTemplate { .. }
             | DaemonControlReq::VmScaleFrom { .. } => {
                 DaemonControlResp::Error { message: "only core.kvm has templates, which needs Linux".into() }
+            }
+            DaemonControlReq::OfferPeering { peer, vm_name, valid_ms } => {
+                let offered = self.offer_peering(&peer, vm_name, valid_ms).await;
+                answer_with(offered.map(|grant| vec![grant]), DaemonControlResp::PeeringGrants)
+            }
+            DaemonControlReq::AcceptPeering { grant_id_hex } => {
+                let accepted = self.accept_peering(&grant_id_hex).await;
+                answer_with(accepted.map(|grant| vec![grant]), DaemonControlResp::PeeringGrants)
+            }
+            DaemonControlReq::PeeringGrants => {
+                answer_with(self.list_peering_grants(), DaemonControlResp::PeeringGrants)
             }
             DaemonControlReq::RevokePeer { host_id_hex } => {
                 match parse_host_id_hex(&host_id_hex) {

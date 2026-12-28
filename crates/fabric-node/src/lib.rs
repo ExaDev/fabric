@@ -52,6 +52,7 @@ mod output_hold;
 mod packet_hold;
 pub mod packaging;
 mod peer_paths;
+pub mod peering;
 mod placement;
 #[cfg(unix)]
 pub mod plugin_files;
