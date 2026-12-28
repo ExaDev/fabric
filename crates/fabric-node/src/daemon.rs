@@ -43,7 +43,7 @@ use crate::dormant::{Sessions, StartVm};
 use crate::durable_disk::DurableDiskStore;
 use crate::enrolled::EnrolledPeers;
 use crate::enrolment::SignedOwnership;
-use crate::failover::ClusterVmLease;
+use crate::failover::{ClusterVmLease, LEASE_RENEWAL_INTERVAL};
 use crate::gpu_rpc::GpuSessions;
 use crate::gpu_session::{GpuCommand, GpuDevices};
 use crate::host_sandbox::{GpuRequest, HostCommand, HostSandbox, MAX_COMMAND_TIME};
@@ -2764,7 +2764,7 @@ impl FabricDaemon {
             loop {
                 tokio::select! {
                     () = failover_daemon.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_secs(2)) => {
+                    () = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
                         failover_daemon.gossip_and_check_failover_once().await;
                     }
                 }
