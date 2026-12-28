@@ -996,10 +996,18 @@ impl ResumableStreamInner {
         }
     }
 
-    /// Tell the host, if it is connected, that the program is done sending. Returns whether it was told.
-    fn send_fin(&mut self) -> bool {
-        let Some(tx) = &mut self.active_tx else { return false };
-        write_frame(&mut **tx, &StreamRelayFrame::Fin).and_then(|()| tx.flush()).is_ok()
+    /// Tell the host, if it is connected, that the program is done sending. That it was sent does not mean that the host has it.
+    fn send_fin(&mut self) {
+        if let Some(tx) = &mut self.active_tx {
+            if write_frame(&mut **tx, &StreamRelayFrame::Fin).and_then(|()| tx.flush()).is_err() {
+                self.active_tx = None;
+            }
+        }
+    }
+
+    /// Whether a host that has everything up to `ack_seq` was told that the program is done, which counts as one more after its last bytes. That host does not resume the stream.
+    fn is_end_known(&self, ack_seq: u64) -> bool {
+        self.is_program_done && ack_seq >= self.tx_next_seq
     }
 }
 
@@ -1056,13 +1064,10 @@ fn run_resumable_tcp_reader(entry: Arc<ResumableGuestStream>) {
         }
         match tcp_r.read(&mut buf) {
             Ok(0) | Err(_) => {
-                let is_told = entry.inner.lock().is_ok_and(|mut g| {
-                    g.is_program_done = true;
-                    g.send_fin()
-                });
                 // A host that is not connected now is told when it resumes the stream.
-                if is_told {
-                    remove_resumable_stream(&entry.stream_id);
+                if let Ok(mut g) = entry.inner.lock() {
+                    g.is_program_done = true;
+                    g.send_fin();
                 }
                 return;
             }
@@ -1161,8 +1166,8 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                 }
                 if ok && tx_writer.flush().is_ok() {
                     g.active_tx = Some(tx_writer);
-                    if g.is_program_done && g.send_fin() {
-                        remove_resumable_stream(&stream_id);
+                    if g.is_program_done {
+                        g.send_fin();
                     }
                 }
             }
@@ -1265,10 +1270,14 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
                 }
             }
             StreamRelayFrame::Ack { ack_seq: host_ack } => {
-                if let Ok(mut g) = entry.inner.lock() {
+                let is_end_known = entry.inner.lock().is_ok_and(|mut g| {
                     g.acknowledge(host_ack);
-                }
+                    g.is_end_known(host_ack)
+                });
                 entry.changed.notify_all();
+                if is_end_known {
+                    remove_resumable_stream(&stream_id);
+                }
             }
             StreamRelayFrame::Fin => {
                 let is_over = entry.inner.lock().is_ok_and(|mut g| {
