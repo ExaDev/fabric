@@ -46,6 +46,7 @@ remexec.workspace = true
 wire-mesh-tokio.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+ocishim.workspace = true
 sockbridge.workspace = true
 devlease.workspace = true
 linkd-fabric.workspace = true
