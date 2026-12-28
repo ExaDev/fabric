@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
+#[cfg(unix)]
+use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
@@ -553,7 +555,7 @@ impl FabricDaemon {
     ///
     /// # Errors
     ///
-    /// When the session has a connection, a device or a directory of its host, when it is on the move, and when its volumes cannot be stored. It runs on then.
+    /// When the session has a connection, a device or a directory of its host, when its guest holds a record lock or does not say whether it does, when it is on the move, and when its volumes cannot be stored. It runs on then.
     pub(crate) async fn vm_dormant(&self, vm: &str) -> FabricResult<()> {
         match self.resolve_vm_owner(vm).await? {
             VmLocation::Local(id) => self.vm_dormant_local(&id).await,
@@ -599,6 +601,8 @@ impl FabricDaemon {
         // Most of the disk is stored while the session runs, and so is found whether it can be.
         self.sync_durable_disk_once(name).await?;
         self.refresh_local_persistent_leases().await;
+        #[cfg(unix)]
+        self.refuse_locked(vm_id_hex).await?;
         let workspace = {
             let vms = self.vms.lock().await;
             vms.get(vm_id_hex).and_then(|vm| vm.workspace_dir.clone().map(|dir| (dir, owner_store(vm.live_ch))))
@@ -632,6 +636,29 @@ impl FabricDaemon {
         };
         self.tell_peers_of(lease).await;
         Ok(())
+    }
+
+    /// Fails while the programs of the guest hold record locks, which would be gone after the next start. An agent that does not say is refused too. A guest without an agent has nobody to ask, and goes dormant.
+    ///
+    /// The programs run on, so one that takes a lock after the answer loses it, as at any other stop.
+    #[cfg(unix)]
+    async fn refuse_locked(&self, vm_id_hex: &str) -> FabricResult<()> {
+        if self.vms.lock().await.get(vm_id_hex).is_none_or(|vm| vm.vsock_socket.is_none()) {
+            return Ok(());
+        }
+        let asked = self.send_guest_agent_rpc(vm_id_hex, &GuestAgentReq::Telemetry);
+        let answer = tokio::time::timeout(GUEST_AGENT_LIMIT, asked).await.map_err(|_| {
+            FabricError::Transport(format!("the guest of vm {vm_id_hex} does not answer whether it holds POSIX locks"))
+        })??;
+        match answer {
+            GuestAgentResp::Telemetry { posix_locks: Some(0), .. } => Ok(()),
+            GuestAgentResp::Telemetry { posix_locks: Some(held), .. } => {
+                Err(FabricError::Denied(format!("the guest of vm {vm_id_hex} holds {held} POSIX locks")))
+            }
+            _ => Err(FabricError::Unsupported(format!(
+                "the guest of vm {vm_id_hex} does not say whether it holds POSIX locks"
+            ))),
+        }
     }
 
     /// Put the lease of a session of this host that has just stopped into the phase [`SessionPhase::Dormant`].
@@ -764,7 +791,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use fabric_proxy::ingress::IngressRoute;
-    use fabric_schema::guest_rpc::{GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp};
+    use fabric_schema::guest_rpc::GUEST_AGENT_VSOCK_PORT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpStream, UnixListener};
     use tokio::sync::Semaphore;
