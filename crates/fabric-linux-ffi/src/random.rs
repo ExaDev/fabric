@@ -20,7 +20,7 @@ struct PoolInfo {
     pool: [u8; SEED_BYTES],
 }
 
-/// Add `seed`, which nobody else knows, to what the generator goes by, and have every number after this depend on it. Two guests with the same memory draw the same numbers until each has done this. It takes root.
+/// Add `seed`, which nobody else knows, to what the generator goes by, and have every number after this depend on it. Two guests with the same memory draw the same numbers until each has done this, or until their kernel has: one with `CONFIG_VMGENID` does soon after a VMM with such a device tells it. It takes root.
 ///
 /// # Errors
 ///
