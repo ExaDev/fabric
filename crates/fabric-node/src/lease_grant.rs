@@ -324,8 +324,58 @@ pub trait AskAuthority: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Taken {
     pub token: FencingToken,
+    /// Who granted it. These are not those that were asked first if the lease already had others.
+    pub authorities: Vec<HostId>,
     /// When this host asked for it. The time that the lease lasts counts from here for the holder, which is earlier than for any authority.
     pub asked_at: BootTime,
+}
+
+/// Why a holder did not get its lease renewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotRenewed {
+    /// So many authorities refused that no majority grants this token any more, however often it is asked. Otherwise too few of them answered.
+    pub is_lost: bool,
+    /// The lease with the highest token that an authority has recorded.
+    pub recorded: Option<Box<GrantedLease>>,
+}
+
+/// Renew the lease `key` with exactly `token`, and let `successor` take it from now on.
+///
+/// A holder never asks for a higher token by itself, because it could not tell whether another host had the lease in between.
+///
+/// Returns when this host asked, from which the renewed lease lasts.
+///
+/// # Errors
+///
+/// [`NotRenewed`] when no majority grants it.
+pub async fn renew_lease(
+    asker: &Arc<dyn AskAuthority>,
+    key: &LeaseKey,
+    authorities: &[HostId],
+    token: FencingToken,
+    ttl_ms: u64,
+    successor: Option<HostId>,
+) -> Result<BootTime, NotRenewed> {
+    let ask = LeaseAsk::Take { key: key.clone(), token, ttl_ms, authorities: authorities.to_vec(), successor };
+    let round = ask_all(asker, authorities, &ask).await;
+    if round.granted >= majority(authorities.len()) {
+        return Ok(round.asked_at);
+    }
+    let refused = round.votes.len() - round.granted;
+    let recorded = round.votes.into_iter().filter_map(|vote| vote.recorded).max_by_key(|lease| lease.token);
+    Err(NotRenewed { is_lost: refused >= read_quorum(authorities.len()), recorded: recorded.map(Box::new) })
+}
+
+/// Give the lease `key` back to every one of `authorities` that answers. At the others it runs out.
+pub async fn release_lease(asker: &Arc<dyn AskAuthority>, key: &LeaseKey, authorities: &[HostId], token: FencingToken) {
+    let asks = authorities.iter().map(|&authority| {
+        let (asker, ask) = (Arc::clone(asker), LeaseAsk::Release { key: key.clone(), token });
+        tokio::spawn(async move { asker.ask(authority, ask).await })
+    });
+    for asked in asks.collect::<Vec<_>>() {
+        // One that did not hear this lets the lease run out.
+        let _ = asked.await;
+    }
 }
 
 /// The votes of one round.
@@ -370,7 +420,7 @@ async fn ask_all(asker: &Arc<dyn AskAuthority>, authorities: &[HostId], ask: &Le
 
 /// Take the lease `key` for `ttl_ms` with a token above `known`, the highest that this host has heard of.
 ///
-/// One round is enough unless an authority has a higher token than `known`. Then a second one asks for a token above the highest that a read quorum has.
+/// One round is enough unless an authority has a higher token than `known`. Then a second one asks for a token above the highest that a read quorum has. If the lease already has other authorities than `authorities`, those are asked instead.
 ///
 /// # Errors
 ///
@@ -387,21 +437,31 @@ pub async fn take_lease(
     };
     let mut token = above(known)?;
     let mut is_second = false;
+    let mut authorities = authorities.to_vec();
+    let mut has_moved = false;
     loop {
         let ask = LeaseAsk::Take {
             key: key.clone(),
             token,
             ttl_ms,
-            authorities: authorities.to_vec(),
+            authorities: authorities.clone(),
             successor: None,
         };
-        let round = ask_all(asker, authorities, &ask).await;
+        let round = ask_all(asker, &authorities, &ask).await;
         if round.granted >= majority(authorities.len()) {
-            return Ok(Taken { token, asked_at: round.asked_at });
+            return Ok(Taken { token, authorities, asked_at: round.asked_at });
         }
         if round.granted > 0 {
             // Without this a minority of the authorities would refuse everybody until the lease runs out.
-            ask_all(asker, authorities, &LeaseAsk::Release { key: key.clone(), token }).await;
+            release_lease(asker, key, &authorities, token).await;
+        }
+        let elsewhere = round.votes.iter().filter(|vote| vote.verdict == Verdict::OtherAuthorities);
+        let elsewhere = elsewhere.filter_map(|vote| vote.recorded.as_ref()).max_by_key(|lease| lease.token);
+        if let Some(lease) = elsewhere.filter(|lease| !has_moved && lease.authorities != authorities) {
+            token = above(lease.token.max(token))?;
+            authorities.clone_from(&lease.authorities);
+            has_moved = true;
+            continue;
         }
         let is_stale = round.votes.iter().any(|vote| vote.verdict == Verdict::StaleToken);
         let highest = round.votes.iter().filter_map(|vote| vote.recorded.as_ref()).map(|lease| lease.token).max();

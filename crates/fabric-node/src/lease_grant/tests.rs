@@ -231,10 +231,17 @@ impl Fabric {
         *self.now.lock().unwrap() = now;
     }
 
-    async fn takes(self: &Arc<Self>, from: u8, reaches: &[u8], known: u64) -> FabricResult<Taken> {
+    fn side(self: &Arc<Self>, from: u8, reaches: &[u8]) -> Arc<dyn AskAuthority> {
         let reaches = reaches.iter().copied().map(host).collect();
-        let side: Arc<dyn AskAuthority> = Arc::new(Side { fabric: Arc::clone(self), from: host(from), reaches });
-        take_lease(&side, &key(), &[host(1), host(2), host(3)], token(known), TTL_MS).await
+        Arc::new(Side { fabric: Arc::clone(self), from: host(from), reaches })
+    }
+
+    async fn takes(self: &Arc<Self>, from: u8, reaches: &[u8], known: u64) -> FabricResult<Taken> {
+        take_lease(&self.side(from, reaches), &key(), &[host(1), host(2), host(3)], token(known), TTL_MS).await
+    }
+
+    async fn renews(self: &Arc<Self>, from: u8, reaches: &[u8], seq: u64) -> Result<BootTime, NotRenewed> {
+        renew_lease(&self.side(from, reaches), &key(), &[host(1), host(2), host(3)], token(seq), TTL_MS, None).await
     }
 }
 
@@ -280,4 +287,35 @@ async fn a_host_that_heard_of_no_token_reads_it_from_a_quorum() {
     fabric.set_now(run_out());
     let second = fabric.takes(2, &[2, 3], 0).await.unwrap();
     assert!(second.token > first.token, "{second:?}");
+}
+
+#[tokio::test]
+async fn a_holder_learns_whether_it_has_lost_its_lease_or_only_its_authorities() {
+    let fabric = Fabric::new();
+    let first = fabric.takes(1, &[1, 2, 3], 0).await.unwrap().token.seq;
+    fabric.renews(1, &[1, 2], first).await.unwrap();
+    let silent = fabric.renews(1, &[1], first).await.unwrap_err();
+    assert!(!silent.is_lost, "the others may still renew it: {silent:?}");
+
+    fabric.set_now(run_out());
+    let second = fabric.takes(2, &[2, 3], first).await.unwrap();
+    let lost = fabric.renews(1, &[1, 2, 3], first).await.unwrap_err();
+    assert!(lost.is_lost);
+    assert_eq!(lost.recorded.unwrap().token, second.token);
+
+    // The microVM ran elsewhere in between, so the old token stays worth nothing after that host gave the lease back.
+    release_lease(&fabric.side(2, &[2, 3]), &key(), &[host(1), host(2), host(3)], second.token).await;
+    assert!(fabric.renews(1, &[1, 2, 3], first).await.unwrap_err().is_lost);
+}
+
+#[tokio::test]
+async fn a_host_that_picks_other_authorities_asks_those_that_the_lease_has() {
+    let fabric = Fabric::new();
+    let first = fabric.takes(1, &[1, 2, 3], 0).await.unwrap();
+    fabric.ledgers().insert(host(4), GrantLedger::default());
+    fabric.set_now(run_out());
+    let picked = [host(2), host(3), host(4)];
+    let taken = take_lease(&fabric.side(4, &[1, 2, 3, 4]), &key(), &picked, token(0), TTL_MS).await.unwrap();
+    assert_eq!(taken.authorities, [host(1), host(2), host(3)]);
+    assert!(taken.token > first.token);
 }
