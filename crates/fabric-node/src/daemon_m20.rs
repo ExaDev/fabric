@@ -728,6 +728,7 @@ impl FabricDaemon {
                 active_vm_id_hex: Some(vm_id_hex.to_string()),
                 workspace_manifest_cbor: Vec::new(),
                 phase: None,
+                authorities: self.vm_leases.authorities(vm_name),
             };
             let now_ms = BootTime::now().as_millis();
             leases.insert(vm_name.to_string(), (lease.clone(), now_ms));
@@ -1012,6 +1013,8 @@ impl FabricDaemon {
         gpu: Option<GpuLease>,
         resume: bool,
     ) -> FabricResult<(DaemonVmInfo, u64)> {
+        // Before anything of the VM runs here, since its source runs until this host has the lease.
+        let _lease = if st.persistent { Some(self.take_vm_lease(&st.vm_name).await?) } else { None };
         let restore_ms = self.restore_staged_vm(&st, resume).await?;
         let (workspace_id, persistent, enable_gpu) = (st.workspace_id.clone(), st.persistent, st.enable_gpu);
         let info = self.track_restored_vm(st, gpu, None).await;
@@ -1132,8 +1135,11 @@ impl FabricDaemon {
                 .ok_or_else(|| FabricError::NotFound("this host sends no such live migration".into()))?
         };
         let vm_id = st.dst_vm_id;
+        let vm_name = st.vm_name.clone();
+        let _lease = self.vm_leases.busy(&vm_name);
         let landed = self.land_kvm_vm(st, req).await;
         if landed.is_err() {
+            self.hand_vm_lease_back(&vm_name, sender).await;
             // The VM runs on at its source, and nothing else names this slot.
             if let Err(e) = self.slots.release(vm_id).await {
                 eprintln!("fabricd: release the slot of a VM that did not arrive: {e}");
@@ -1284,6 +1290,15 @@ impl FabricDaemon {
         let landed = match landed {
             Ok(landed) => landed,
             Err(e) => {
+                if !self.regain_vm_lease(&vm_name).await {
+                    // The VM may run at its receiver, and this VMM would let it run here as well.
+                    if let Err(e) = vm.accept().await {
+                        eprintln!("fabricd: end the VMM of a VM that may have moved: {e}");
+                    }
+                    self.end_vm_without_lease(&vm_name, "its move failed, and no majority says that it did not arrive").await;
+                    return Err(e);
+                }
+                self.vm_leases.runs(&vm_name);
                 // Without the connection, the VMM lets the VM run again.
                 drop(vm);
                 return Err(self.slots.cloud_hypervisor().after_failed_departure(src_vm_id, e).await);
@@ -1413,6 +1428,8 @@ impl FabricDaemon {
         };
         let cutover = minicbor::to_vec(&cutover)
             .map_err(|e| FabricError::InvalidState(format!("encode LiveMigCutover: {e}")))?;
+        let vm_name = self.vms.lock().await.get(vm_id_hex).and_then(|vm| vm.info.vm_name.clone()).unwrap_or_else(|| vm_id_hex.to_owned());
+        self.pass_vm_lease_on(&vm_name, dst_peer.meta.host_id).await?;
         let answer = self.call_peer_entry(dst_peer, PeerFrameOp::LiveMigCutover, cutover).await?;
         let response: LiveMigCutoverResp = minicbor::decode(&answer.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode LiveMigCutoverResp: {e}")))?;
@@ -1578,6 +1595,16 @@ impl FabricDaemon {
         });
     }
 
+    /// Whether what this host has staged as the shadow of `vm_name` is of a persistent VM.
+    async fn is_shadow_persistent(&self, vm_name: &str) -> bool {
+        let mig_id = self.shadow_sessions.lock().await.get(vm_name).map(|st| st.mig_id.clone());
+        let Some(mig_id) = mig_id else { return false };
+        if let Some(staged) = self.core_vmm_mig_staging.lock().await.get(&mig_id) {
+            return staged.persistent;
+        }
+        self.live_mig_staging.lock().await.get(&mig_id).is_some_and(|staged| staged.persistent)
+    }
+
     /// Start the shadow of `vm_name` on this host. The caller holds the votes of a majority for it.
     pub(crate) async fn promote_shadow_vm_live(
         &self,
@@ -1585,6 +1612,8 @@ impl FabricDaemon {
         fail_ref_boot_ms: Option<u64>,
     ) -> FabricResult<ShadowLiveStatus> {
         let t_start = BootTime::now().as_millis();
+        // While the shadow is still whole, so that a refusal leaves it to be promoted later.
+        let _lease = if self.is_shadow_persistent(vm_name).await { Some(self.take_vm_lease(vm_name).await?) } else { None };
         if self
             .vms
             .lock()

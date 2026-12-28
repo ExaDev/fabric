@@ -1513,6 +1513,9 @@ pub(crate) enum PeerFrameOp {
     /// Sign the next balance checkpoint, or say whether one is committed, a [`crate::ledger_rollup::CheckpointCall`]. Answered in kind.
     #[n(94)]
     LedgerCheckpoint = 94,
+    /// Ask the receiver, as an authority of a lease, for its vote, a [`crate::lease_grant::LeaseAsk`]. Answered in kind with a [`crate::lease_grant::LeaseVote`].
+    #[n(96)]
+    LeaseAsk = 96,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2305,6 +2308,11 @@ pub struct FabricDaemon {
     pub(crate) tunnel_keys: Arc<TunnelKeys>,
     pub(crate) dhcp_leases: Arc<std::sync::Mutex<crate::net::DhcpLeaseTable>>,
     pub(crate) cluster_leases: Arc<AsyncMutex<BTreeMap<String, (ClusterVmLease, u64)>>>,
+    /// The leases without which no persistent microVM runs here, and what this host granted to others.
+    pub(crate) vm_leases: Arc<crate::vm_lease::VmLeases>,
+    /// The hosts that this one does not reach, as if the network were split.
+    #[cfg(test)]
+    pub(crate) cut_off: Arc<std::sync::Mutex<BTreeSet<HostId>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
     pub(crate) swap_shards: Arc<crate::swap_tier::SwapShardHost>,
     /// The warm microVMs for the commands of peers. The task that maintains them owns the pool, which has a clone of this daemon.
@@ -2568,6 +2576,7 @@ impl FabricDaemon {
         let authorized_peers = Arc::new(EnrolledPeers::new(config.state_dir.clone(), authorized_set));
         let peers = Arc::new(AsyncMutex::new(BTreeMap::new()));
         let witness_leases = Arc::new(std::sync::Mutex::new(WitnessLedger::load(&config.state_dir, BootTime::now())?));
+        let vm_leases = Arc::new(crate::vm_lease::VmLeases::load(&config.state_dir, BootTime::now())?);
         let shutdown_notify = Arc::new(StopSignal::default());
         let core = LivenessCore::new(
             identity.clone(),
@@ -2596,6 +2605,9 @@ impl FabricDaemon {
             dhcp_leases: Arc::new(std::sync::Mutex::new(crate::net::DhcpLeaseTable::default())),
             cluster_leases: Arc::new(AsyncMutex::new(dormant_leases)),
             sessions: Arc::new(sessions),
+            vm_leases,
+            #[cfg(test)]
+            cut_off: Arc::default(),
             swap_tier,
             swap_shards,
             warm_pool: Weak::new(),
@@ -2819,6 +2831,8 @@ impl FabricDaemon {
         daemon.spawn_swap_maintenance();
         daemon.spawn_wal_maintenance();
         daemon.spawn_gpu_session_renewal();
+
+        daemon.spawn_vm_lease_keeper();
 
         let failover_daemon = daemon.clone();
         tokio::spawn(async move {
@@ -5301,6 +5315,13 @@ impl FabricDaemon {
     ) -> FabricResult<DaemonVmInfo> {
         if let Some(ref name) = vm_name {
             Self::validate_safe_vm_name(name)?;
+        }
+        // Before anything reads the disk, which the holder of the lease may still write.
+        let _lease = match vm_name.as_deref().filter(|_| persistent) {
+            Some(name) => Some(self.take_vm_lease(name).await?),
+            None => None,
+        };
+        if let Some(ref name) = vm_name {
             if self
                 .vms
                 .lock()
@@ -8288,6 +8309,12 @@ impl FabricDaemon {
         forget_persistent: bool,
         graceful_guest_and_sync: bool,
     ) -> FabricResult<()> {
+        let leased = {
+            let vms = self.vms.lock().await;
+            vms.get(vm_id_hex).and_then(|vm| vm.info.vm_name.clone().filter(|_| vm.info.persistent == Some(true)))
+        };
+        // Its lease is renewed until nothing of it runs any more.
+        let _lease = leased.as_deref().map(|name| self.vm_leases.busy(name));
         let vm = self
             .vms
             .lock()
@@ -8381,6 +8408,14 @@ impl FabricDaemon {
         if graceful_guest_and_sync && !goes_dormant && vm.info.persistent == Some(true) {
             if let Some(ref vm_name) = vm.info.vm_name {
                 let _ = self.sync_durable_disk_once(vm_name).await;
+            }
+        }
+        if let Some(name) = leased {
+            if forget_persistent {
+                self.give_up_vm_lease(&name).await;
+            } else if !(graceful_guest_and_sync && goes_dormant) {
+                // After a stop of the daemon the microVM starts here again, and otherwise another host may have it. Whoever lets a session go dormant still writes its disk.
+                self.vm_leases.stop_renewing(&name, graceful_guest_and_sync).await;
             }
         }
         res.and(swap).and(gpu)

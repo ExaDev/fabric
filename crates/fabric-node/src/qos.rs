@@ -10,7 +10,7 @@ use crate::daemon::PeerFrameOp;
 /// The class of a request to a peer, if it is one that others may have to wait behind.
 pub(crate) const fn class_of(op: PeerFrameOp) -> Option<QosClass> {
     match op {
-        PeerFrameOp::LeaseRenewal => Some(QosClass::P0UrgentControl),
+        PeerFrameOp::LeaseRenewal | PeerFrameOp::LeaseAsk => Some(QosClass::P0UrgentControl),
         PeerFrameOp::LiveMigRamPages
         | PeerFrameOp::LiveMigCutover
         | PeerFrameOp::ShadowEpochPush

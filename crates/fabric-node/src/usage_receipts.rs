@@ -619,19 +619,35 @@ impl FabricDaemon {
     }
 
     /// Stop or start the processors of a microVM of this host, which nothing else does meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when they are to start and this host has lost the lease of the microVM. They start once the lease is back.
     pub(crate) async fn order_processors(&self, vm_id: [u8; 16], run: bool) -> FabricResult<()> {
-        let (name, worker, vz, live_ch) = {
+        let id_hex = hex_encode(&vm_id);
+        let name = self.vms.lock().await.get(&id_hex).and_then(|vm| vm.info.vm_name.clone()).unwrap_or(id_hex);
+        if run {
+            self.vm_leases.check_start(&name)?;
+        } else {
+            // A shadow starts the processors again after each of its epochs.
+            self.disarm_active_shadow_session(&name, "throttled").await?;
+        }
+        self.set_processors(vm_id, run).await?;
+        if run {
+            self.vm_leases.runs(&name);
+        }
+        Ok(())
+    }
+
+    /// Stop or start the processors of a microVM of this host, whatever its leases and its shadow say.
+    pub(crate) async fn set_processors(&self, vm_id: [u8; 16], run: bool) -> FabricResult<()> {
+        let (worker, vz, live_ch) = {
             let vms = self.vms.lock().await;
             let vm = vms
                 .get(&hex_encode(&vm_id))
                 .ok_or_else(|| FabricError::NotFound("the microVM is gone".into()))?;
-            (vm.info.vm_name.clone(), vm.live_core_vmm_sock.clone(), vm.live_vz.clone(), vm.live_ch)
+            (vm.live_core_vmm_sock.clone(), vm.live_vz.clone(), vm.live_ch)
         };
-        if !run {
-            // A shadow starts the processors again after each of its epochs.
-            let name = name.unwrap_or_else(|| hex_encode(&vm_id));
-            self.disarm_active_shadow_session(&name, "throttled").await?;
-        }
         if live_ch {
             let client = self.slots.cloud_hypervisor().api_client(vm_id).await?;
             return if run { client.vm_resume().await } else { client.vm_pause().await };

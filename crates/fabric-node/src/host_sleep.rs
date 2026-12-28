@@ -376,6 +376,7 @@ impl FabricDaemon {
         self.order_processors(guest.vm_id, false).await?;
         if let Some(name) = &guest.lease_name {
             self.take_lease_back(name, vm_id_hex, limits).await?;
+            self.confirm_vm_lease(name, limits.lease, limits.again).await?;
         }
         if self.usage.is_throttled(guest.vm_id) {
             // It runs again when its receipts are signed.
@@ -510,7 +511,7 @@ impl fabric_macos_ffi::system_power::HostSleepHandler for OfDaemon {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
@@ -537,14 +538,14 @@ mod tests {
 
     /// What the guest and the program that runs it were told, in this order.
     #[derive(Clone, Default)]
-    struct Told(Arc<Mutex<Vec<&'static str>>>);
+    pub(crate) struct Told(Arc<Mutex<Vec<&'static str>>>);
 
     impl Told {
         fn note(&self, what: &'static str) {
             lock(&self.0).push(what);
         }
 
-        fn take(&self) -> Vec<&'static str> {
+        pub(crate) fn take(&self) -> Vec<&'static str> {
             std::mem::take(&mut lock(&self.0))
         }
     }
@@ -559,7 +560,7 @@ mod tests {
     }
 
     /// The program that runs a microVM. It cannot stop the processors if `stuck`.
-    fn serve_worker(socket: &Path, told: Told, stuck: bool) {
+    pub(crate) fn serve_worker(socket: &Path, told: Told, stuck: bool) {
         let listener = UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
