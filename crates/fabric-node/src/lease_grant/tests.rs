@@ -226,7 +226,7 @@ fn only_a_decision_is_worth_a_write() {
 
 #[test]
 fn requests_and_votes_survive_the_wire() {
-    for ask in [take(1), release(1)] {
+    for ask in [take(1), release(1), LeaseAsk::Read { key: key(), authorities: of_three() }] {
         let received: LeaseAsk = minicbor::decode(&minicbor::to_vec(&ask).unwrap()).unwrap();
         assert_eq!(received, ask);
     }
@@ -505,4 +505,43 @@ fn a_host_refuses_authorities_that_contradict_what_it_heard_of() {
     assert!(!ledger.contradicts(&take(1), Some(&of_three())));
     assert!(!ledger.contradicts(&take(1), None));
     assert!(!granted().contradicts(&take(1), Some(&known)), "what it recorded itself counts");
+}
+
+#[tokio::test]
+async fn a_read_names_the_holder_only_with_a_majority() {
+    let fabric = Fabric::new();
+    let read = async |from, reaches: &[u8]| {
+        let lease = read_lease(&fabric.side(from, reaches), &key(), &of_three()).await;
+        lease.map(|lease| lease.map(|lease| lease.holder))
+    };
+    assert_eq!(read(3, &[1, 2, 3]).await.unwrap(), None);
+    let first = fabric.takes(1, &[1, 2], 0).await.unwrap();
+    assert_eq!(read(3, &[1, 2, 3]).await.unwrap(), Some(host(1)), "one authority has not heard of it");
+    read(3, &[1]).await.unwrap_err();
+    read(3, &[2, 3]).await.unwrap_err();
+
+    fabric.set_now(run_out());
+    assert_eq!(read(3, &[1, 2, 3]).await.unwrap(), None);
+    fabric.takes(2, &[2, 3], first.token.seq).await.unwrap();
+    assert_eq!(read(3, &[1, 2, 3]).await.unwrap(), Some(host(2)), "the first authority has the old one");
+}
+
+#[tokio::test]
+async fn a_read_follows_a_lease_to_its_later_authorities() {
+    let fabric = Fabric::new();
+    for id in 4..=6 {
+        fabric.ledgers().insert(host(id), GrantLedger::default());
+    }
+    let everybody = fabric.side(1, &[1, 2, 3, 4, 5, 6]);
+    fabric.takes(1, &[1, 2, 3], 0).await.unwrap();
+    let joint = moving(&[1, 2, 3], &[4, 5, 6]);
+    renew_lease(&everybody, &key(), &joint, token(2), TTL_MS, None, None).await.unwrap();
+    let next = joint.finish_move().unwrap();
+    renew_lease(&everybody, &key(), &next, token(3), TTL_MS, None, None).await.unwrap();
+    // What the old ones have recorded runs out, but the lease is held.
+    fabric.set_now(run_out());
+    renew_lease(&everybody, &key(), &next, token(3), TTL_MS, None, None).await.unwrap();
+    let lease = read_lease(&everybody, &key(), &of_three()).await.unwrap().unwrap();
+    assert_eq!((lease.holder, lease.token), (host(1), token(3)));
+    read_lease(&fabric.side(1, &[1, 2, 3]), &key(), &of_three()).await.unwrap_err();
 }

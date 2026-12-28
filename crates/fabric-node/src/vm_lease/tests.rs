@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::daemon::tests::{enrolled_pair, enrolled_witness, track_fake_vm};
 use crate::host_sleep::tests::{Told, serve_worker};
+use crate::membership::tests::found_one_fabric;
 
 const VM: &str = "app";
 
@@ -300,4 +301,34 @@ async fn the_authorities_record_which_host_keeps_the_disk_warm() {
         standby.is_some_and(|standby| [b, c].iter().all(|host| recorded(host) == Some(standby.identity.host_id)))
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_address_goes_only_to_the_host_that_has_the_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    // No host admits an address of another fabric.
+    found_one_fabric(dir.path(), &["a", "b", "c"]);
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    let _vm = runs_vm(a, dir.path(), false).await;
+    b.vm_leases.learn(a.vm_leases.all_decided()).await;
+    let host = |daemon: &FabricDaemon| daemon.identity.host_id;
+    let has_address = async |epoch: u64| {
+        a.refresh_local_persistent_leases().await;
+        b.merge_vips(host(a), a.vips.records().await).await;
+        let admitted = b.vips.admitted(VM).await;
+        assert_ne!(admitted, Some(host(c)), "it does not have the lease");
+        admitted == Some(host(a)) && b.vips.owner(VM).await.is_some_and(|owner| owner.owner_host_id == host(a) && owner.epoch > epoch)
+    };
+    until("the owner has the address", async || has_address(0).await).await;
+
+    // A later epoch than that of the owner, as after a split in which this host went on alone.
+    let claim = c.vips.take_over(VM, &c.identity.node_name, 40).await;
+    for host in [a, b] {
+        host.merge_vips(c.identity.host_id, vec![claim.clone()]).await;
+    }
+    assert!(!b.is_home_of(VM, host(c)).await);
+    until("requests go to the owner again", async || has_address(claim.epoch).await).await;
+
+    split(b, &[a, c], true);
+    assert!(!b.is_home_of(VM, host(a)).await, "one of three authorities cannot tell");
 }
