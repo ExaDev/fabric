@@ -1575,18 +1575,18 @@ impl FabricDaemon {
         let mut precopy_rounds = 1u32;
         let mut dirty_pages_transferred = 0u64;
 
-        // Round 1: full live RAM dump without pausing vCPUs.
+        // Round 1: the live RAM without pausing vCPUs, except what the guest does not use.
         let r1_path = slot_dir.join("precopy-r1.raw");
-        match call_worker(
+        let free_page_bytes = match call_worker(
             &api_sock,
             &CoreVmmWorkerReq::DumpRamLive {
                 out_path: r1_path.display().to_string(),
             },
         )? {
-            CoreVmmWorkerResp::Ack => {}
+            CoreVmmWorkerResp::RamDumped { free_page_bytes } => free_page_bytes,
             CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
             other => return Err(FabricError::InvalidState(format!("unexpected DumpRamLive: {other:?}"))),
-        }
+        };
         let r1_path_c = r1_path.clone();
         let r1_hp_path = r1_path.with_file_name("virtio-mem.bin");
         let r1_hp_c = r1_hp_path.clone();
@@ -1827,6 +1827,7 @@ impl FabricDaemon {
             dirty_pages_transferred: Some(dirty_pages_transferred),
             pause_ms: Some(pause_ms),
             restore_ms: Some(cut_resp.restore_ms),
+            free_page_bytes: Some(free_page_bytes),
         })
     }
 

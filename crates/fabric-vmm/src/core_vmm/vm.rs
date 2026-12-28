@@ -12,13 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 ))]
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "aarch64")
-))]
-use std::thread;
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use fabric_schema::arm64_state::{
     Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_HOTPLUG_PAGE_BIT, CORE_VMM_PL011_BASE,
@@ -58,6 +53,7 @@ use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
 ))]
 use crate::core_vmm::memory::InMemoryRamPager;
 use crate::core_vmm::frame_hold::FrameHold;
+use crate::core_vmm::free_pages::FreePages;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::nameservers::Nameservers;
 use crate::core_vmm::plan::{VmPlan, boot_cmdline, plan_boot, plan_restore};
@@ -179,6 +175,7 @@ impl Motherboard {
             .virtio
             .iter()
             .find_map(|s| s.backend.balloon_pages());
+        let virtio_balloon_free_page_request = self.virtio.iter().find_map(|s| s.backend.free_page_request());
         MotherboardDeviceSnapshot {
             pl011: self.pl011.snapshot(),
             pl031: self.pl031.snapshot(),
@@ -189,6 +186,7 @@ impl Motherboard {
             virtio_mem_plugged_bitmap,
             virtio_balloon_num_pages,
             virtio_mem_region_bytes,
+            virtio_balloon_free_page_request,
         }
     }
 
@@ -219,6 +217,11 @@ impl Motherboard {
                 if slot.backend.device_id() == 5 {
                     let _ = slot.backend.set_balloon_pages(pages);
                 }
+            }
+        }
+        if let Some(request) = s.virtio_balloon_free_page_request {
+            for slot in &mut self.virtio {
+                slot.backend.restore_free_page_request(request);
             }
         }
         Ok(())
@@ -284,6 +287,8 @@ pub struct CoreVmmInstance {
     io_thread: Option<JoinHandle<()>>,
     shares: HostShares,
     frames: FrameHold,
+    /// Whether every write to guest RAM since [`Self::enable_dirty_log`] is in the next [`Self::take_dirty_4kb_pages`].
+    dirty_log: AtomicBool,
 }
 
 #[cfg_attr(
@@ -322,14 +327,32 @@ struct SavedRam {
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+/// How long a guest has to name its free pages. A guest that answers late or not at all delays the move by this much, and what it has named by then counts.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const FREE_PAGES_WAIT: Duration = Duration::from_secs(2);
+
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn is_all_zero_chunk(buf: &[u8]) -> bool {
     let (chunks, rem) = buf.as_chunks::<8>();
     chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
 }
 
+/// Read the guest RAM from `gpa` on into `buf`, with zeros for the pages of `free`. `None` if that is nothing but zeros.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn write_guest_ram_sparse(memory: &CoreVmmMemory, mut f: File) -> Result<u64, String> {
+fn read_used_ram<'a>(memory: &CoreVmmMemory, gpa: u64, buf: &'a mut [u8], free: Option<&FreePages>) -> Result<Option<&'a [u8]>, String> {
+    if free.is_some_and(|free| free.covers(gpa, buf.len())) {
+        return Ok(None);
+    }
+    memory.read_guest(gpa, buf)?;
+    if let Some(free) = free {
+        free.blank(gpa, buf);
+    }
+    Ok((!is_all_zero_chunk(buf)).then_some(buf))
+}
+
+/// Write the base RAM to `f`, with a hole for each chunk of nothing but zeros. The pages of `free` count as zeros.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn write_guest_ram_sparse(memory: &CoreVmmMemory, mut f: File, free: Option<&FreePages>) -> Result<u64, String> {
     f.set_len(0).map_err(|e| format!("empty the memory file: {e}"))?;
     let base = memory.ram_base_gpa();
     let ram_len = memory.ram_len();
@@ -337,13 +360,12 @@ fn write_guest_ram_sparse(memory: &CoreVmmMemory, mut f: File) -> Result<u64, St
     let mut off = 0usize;
     while off < ram_len {
         let take = (ram_len - off).min(STREAM_CHUNK_BYTES);
-        memory.read_guest(base + off as u64, &mut buf[..take])?;
-        if is_all_zero_chunk(&buf[..take]) {
-            f.seek(SeekFrom::Current(take as i64))
-                .map_err(|e| format!("seek the memory file: {e}"))?;
-        } else {
-            f.write_all(&buf[..take])
-                .map_err(|e| format!("write the memory file: {e}"))?;
+        match read_used_ram(memory, base + off as u64, &mut buf[..take], free)? {
+            None => {
+                f.seek(SeekFrom::Current(take as i64))
+                    .map_err(|e| format!("seek the memory file: {e}"))?;
+            }
+            Some(used) => f.write_all(used).map_err(|e| format!("write the memory file: {e}"))?,
         }
         off += take;
     }
@@ -391,7 +413,7 @@ fn read_ram_sparse_into_guest(
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn write_virtio_mem_bin(memory: &CoreVmmMemory, mut f: File) -> Result<u64, String> {
+fn write_virtio_mem_bin(memory: &CoreVmmMemory, mut f: File, free: Option<&FreePages>) -> Result<u64, String> {
     f.set_len(0).map_err(|e| format!("empty virtio-mem.bin: {e}"))?;
     let hp_len = memory.hotplug_len();
     if hp_len == 0 {
@@ -412,12 +434,11 @@ fn write_virtio_mem_bin(memory: &CoreVmmMemory, mut f: File) -> Result<u64, Stri
     let mut written = 0u64;
     for idx in plugged_indices {
         let gpa = base + (idx as u64) * (bs as u64);
-        memory.read_guest(gpa, &mut buf)?;
-        if !is_all_zero_chunk(&buf) {
+        if let Some(used) = read_used_ram(memory, gpa, &mut buf, free)? {
             let off = (idx as u64) * (bs as u64);
             f.seek(SeekFrom::Start(off))
                 .map_err(|e| format!("seek virtio-mem.bin: {e}"))?;
-            f.write_all(&buf)
+            f.write_all(used)
                 .map_err(|e| format!("write virtio-mem block: {e}"))?;
             written = written.saturating_add(bs as u64);
         }
@@ -1322,6 +1343,7 @@ impl CoreVmmInstance {
                 io_thread: Some(io_thread),
                 shares,
                 frames,
+                dirty_log: AtomicBool::new(false),
             })
         }
     }
@@ -1455,11 +1477,13 @@ impl CoreVmmInstance {
     pub fn enable_dirty_log(&self) -> Result<(), String> {
         match self.memory.backend() {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            BackendRam::Hvf(vm) => vm.enable_dirty_log(),
+            BackendRam::Hvf(vm) => vm.enable_dirty_log()?,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            BackendRam::Kvm(vm) => vm.enable_dirty_log(),
-            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => Ok(()),
+            BackendRam::Kvm(vm) => vm.enable_dirty_log()?,
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => {}
         }
+        self.dirty_log.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn take_dirty_4kb_pages(&self) -> Result<Vec<u64>, String> {
@@ -1502,11 +1526,34 @@ impl CoreVmmInstance {
         Ok((self.memory.evicted_count(), self.memory.fault_in_count(), ok, detail))
     }
 
-    /// Write full live guest RAM without pausing vCPUs (Round 1 pre-copy), streamed in 4 MiB chunks.
-    pub fn dump_ram_live(&self, mut files: HostFiles) -> Result<(), String> {
-        let _ = write_guest_ram_sparse(&self.memory, files.file(HostFile::Ram)?)?;
-        let _ = write_virtio_mem_bin(&self.memory, files.file(HostFile::HotplugRam)?)?;
-        Ok(())
+    /// Ask the guest which pages it does not use, and wait up to [`FREE_PAGES_WAIT`] for what it names. `None` if it cannot say.
+    ///
+    /// The guest uses the pages again when this returns. The dirty log has run since before the guest named the first of them, so the next [`Self::take_dirty_4kb_pages`] has every write that came after.
+    fn free_pages(&self) -> Result<Option<FreePages>, String> {
+        if !self.dirty_log.load(Ordering::SeqCst) || self.ctrl.pause.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let lock = || self.mb.lock().map_err(|_| "mb lock".to_string());
+        let asked = lock()?.virtio.iter_mut().position(|slot| slot.request_free_pages(&self.memory));
+        let Some(balloon) = asked else {
+            return Ok(None);
+        };
+        let deadline = Instant::now() + FREE_PAGES_WAIT;
+        while !lock()?.virtio[balloon].backend.free_pages_complete() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let pages = lock()?.virtio[balloon].take_free_pages();
+        Ok(pages)
+    }
+
+    /// Write the live guest RAM without pausing vCPUs (Round 1 pre-copy), streamed in 4 MiB chunks, and return how many bytes were left out because the guest does not use them.
+    ///
+    /// Pages are left out only after [`Self::enable_dirty_log`]: a page that the guest takes into use again has to be in a later round.
+    pub fn dump_ram_live(&self, mut files: HostFiles) -> Result<u64, String> {
+        let free = self.free_pages()?;
+        write_guest_ram_sparse(&self.memory, files.file(HostFile::Ram)?, free.as_ref())?;
+        write_virtio_mem_bin(&self.memory, files.file(HostFile::HotplugRam)?, free.as_ref())?;
+        Ok(free.map_or(0, |free| free.bytes()))
     }
 
     fn write_dirty_delta_file(&self, mut out: File) -> Result<(u64, u64), String> {
@@ -1653,8 +1700,8 @@ impl CoreVmmInstance {
                 .map_err(|e| format!("write core-vmm-state.cbor: {e}"))?;
 
             let (ram_bytes, hp_bytes) = if full_ram {
-                let len = write_guest_ram_sparse(&self.memory, files.file(HostFile::Ram)?)?;
-                let hp = write_virtio_mem_bin(&self.memory, files.file(HostFile::HotplugRam)?)?;
+                let len = write_guest_ram_sparse(&self.memory, files.file(HostFile::Ram)?, None)?;
+                let hp = write_virtio_mem_bin(&self.memory, files.file(HostFile::HotplugRam)?, None)?;
                 let _ = self.take_dirty_4kb_pages();
                 (len, hp)
             } else {
@@ -1859,5 +1906,375 @@ mod tests {
             let refused = motherboard(lacking).restore(&snapshot, &mem).unwrap_err();
             assert!(refused.contains("device 27 in slot 1"), "{refused}");
         }
+    }
+}
+
+/// The free pages of a guest, from a driver that does what `drivers/virtio/virtio_balloon.c` of Linux does, to the files that a live move sends.
+#[cfg(test)]
+mod free_page_tests {
+    use super::*;
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+
+    use crate::core_vmm::plan::tests::host;
+    use crate::core_vmm::protocol::CoreVmmWorkerReq;
+
+    const PAGE: u64 = 4096;
+    const MIB: u64 = 1 << 20;
+    const RAM_BYTES: usize = 32 * MIB as usize;
+    const HOTPLUG_BYTES: usize = 2 * CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+
+    const MUST_TELL_HOST: u32 = 1 << 0;
+    const STATS_VQ: u32 = 1 << 1;
+    const FREE_PAGE_HINT: u32 = 1 << 3;
+    const ALL: u32 = MUST_TELL_HOST | STATS_VQ | FREE_PAGE_HINT;
+
+    const FREE_PAGE_QUEUE: u32 = 3;
+    const QUEUE_SIZE: u64 = 8;
+    const STOP: u32 = 0;
+    const DONE: u32 = 1;
+    const DEVICE_WRITES: u16 = 2;
+
+    /// A VM of `mem` without vCPUs, whose first device is a balloon.
+    fn vm(mem: &Arc<CoreVmmMemory>) -> CoreVmmInstance {
+        let spi = GicSpiShadow::new(Arc::new(|_, _| Ok(())));
+        let balloon = VirtioMmioSlot::new(0, Box::new(VirtioBalloonDevice::default()), Arc::clone(&spi));
+        let profile = host(40, 8);
+        CoreVmmInstance {
+            memory: Arc::clone(mem),
+            mb: Arc::new(Mutex::new(Motherboard {
+                pl011: Pl011Uart::new(None, Arc::clone(&spi)),
+                pl031: Pl031Rtc::new(Arc::clone(&spi)),
+                vmgenid: VmGenIdDevice::new([0; 16], Arc::clone(&spi)),
+                timer_mem: ArmV7TimerMem::new(1, Arc::clone(&spi)),
+                virtio: vec![balloon],
+            })),
+            spi,
+            ctrl: Arc::new(SharedControl {
+                vcpus_count: 0,
+                stop: AtomicBool::new(false),
+                pause: AtomicBool::new(false),
+                snap_seq: AtomicU64::new(0),
+                pause_lock: Mutex::new(PauseState::default()),
+                pause_cv: Condvar::new(),
+                hvf_handles: Mutex::new(Vec::new()),
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                slicer: None,
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                sleep: crate::core_vmm::clock::SleepOfHost::since(fabric_macos_ffi::hvf_vmm::host_asleep()),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                kvm_pthreads: Mutex::new(Vec::new()),
+            }),
+            baseline: profile.id_aa64,
+            profile,
+            fdt_bytes: Vec::new(),
+            fdt_gpa: 0,
+            level0_unmodified: false,
+            threads: Vec::new(),
+            io_thread: None,
+            shares: HostShares::default(),
+            frames: FrameHold::default(),
+            dirty_log: AtomicBool::new(false),
+        }
+    }
+
+    /// The kernel of a guest.
+    struct Guest {
+        mem: Arc<CoreVmmMemory>,
+        mb: Arc<Mutex<Motherboard>>,
+        /// The request that it answers or has answered.
+        active: u32,
+        /// The number that the device showed last.
+        received: u32,
+        offered: u16,
+        /// The runs of pages that the kernel can allocate, as start and length.
+        free: Vec<(u64, u64)>,
+        /// The runs that it has named and holds until the device is done.
+        held: Vec<(u64, u64)>,
+        /// Whether it says when it has named everything.
+        stops: bool,
+    }
+
+    impl Guest {
+        /// Bind the driver to the balloon of `vm`, and accept `features`.
+        fn boot(vm: &CoreVmmInstance, features: u32, free: &[(u64, u64)]) -> Self {
+            let guest = Self {
+                mem: Arc::clone(&vm.memory),
+                mb: Arc::clone(&vm.mb),
+                active: STOP,
+                received: STOP,
+                offered: 0,
+                free: free.to_vec(),
+                held: Vec::new(),
+                stops: true,
+            };
+            guest.set(0x014, 0);
+            assert_eq!(features & !guest.get(0x010), 0, "a driver accepts only what the device offers");
+            guest.set(0x024, 0);
+            guest.set(0x020, features);
+            guest.set(0x024, 1);
+            guest.set(0x020, 1);
+            guest.set(0x070, 1 | 2 | 8);
+            assert_eq!(guest.get(0x070) & 8, 8);
+            for queue in 0..=FREE_PAGE_QUEUE {
+                guest.set(0x030, queue);
+                guest.set(0x038, QUEUE_SIZE as u32);
+                for (register, part) in [(0x080, 0), (0x090, 0x1000), (0x0a0, 0x2000)] {
+                    let gpa = guest.rings(queue) + part;
+                    guest.set(register, gpa as u32);
+                    guest.set(register + 4, (gpa >> 32) as u32);
+                }
+                guest.set(0x044, 1);
+            }
+            guest.set(0x070, 1 | 2 | 8 | 4);
+            guest
+        }
+
+        fn rings(&self, queue: u32) -> u64 {
+            self.mem.ram_base_gpa() + u64::from(queue) * 0x1_0000
+        }
+
+        fn set(&self, register: u64, value: u32) {
+            let mut mb = self.mb.lock().unwrap();
+            mb.mmio_write(CORE_VMM_VIRTIO_MMIO_BASE + register, &value.to_le_bytes(), &self.mem);
+        }
+
+        fn get(&self, register: u64) -> u32 {
+            let mut value = [0; 4];
+            self.mb.lock().unwrap().mmio_read(CORE_VMM_VIRTIO_MMIO_BASE + register, &mut value);
+            u32::from_le_bytes(value)
+        }
+
+        /// The number that the device shows, which the driver reads only after an interrupt.
+        fn request(&mut self) -> u32 {
+            if self.get(0x060) & 2 != 0 {
+                self.set(0x064, 2);
+                self.received = self.get(0x100 + 8);
+            }
+            self.received
+        }
+
+        fn offer(&mut self, gpa: u64, len: u64, flags: u16) {
+            let rings = self.rings(FREE_PAGE_QUEUE);
+            let index = u64::from(self.offered) % QUEUE_SIZE;
+            let descriptor = rings + 16 * index;
+            self.mem.write_u64(descriptor, gpa).unwrap();
+            self.mem.write_u32(descriptor + 8, len as u32).unwrap();
+            self.mem.write_u32(descriptor + 12, u32::from(flags)).unwrap();
+            self.mem.write_u16(rings + 0x1000 + 4 + 2 * index, index as u16).unwrap();
+            self.offered = self.offered.wrapping_add(1);
+            self.mem.write_u16(rings + 0x1002, self.offered).unwrap();
+            self.set(0x050, FREE_PAGE_QUEUE);
+            assert_eq!(self.mem.read_u16(rings + 0x2002), Ok(self.offered), "the buffer is back");
+        }
+
+        fn send(&mut self, command: u32) {
+            let gpa = self.rings(FREE_PAGE_QUEUE) + 0x3000;
+            self.mem.write_u32(gpa, command).unwrap();
+            self.offer(gpa, 4, 0);
+        }
+
+        /// Do what the device asks for. Returns the runs that the kernel has back.
+        fn work(&mut self) -> Vec<(u64, u64)> {
+            let request = self.request();
+            if request == DONE {
+                let back = std::mem::take(&mut self.held);
+                self.free.extend(&back);
+                return back;
+            }
+            if request != STOP && request != self.active {
+                self.active = request;
+                self.send(request);
+                while self.request() == self.active {
+                    let Some((gpa, len)) = self.free.pop() else { break };
+                    self.offer(gpa, len, DEVICE_WRITES);
+                    self.held.push((gpa, len));
+                }
+                if self.stops {
+                    self.send(STOP);
+                }
+            }
+            Vec::new()
+        }
+    }
+
+    fn pages(runs: &[(u64, u64)]) -> BTreeSet<u64> {
+        runs.iter().flat_map(|(gpa, len)| (*gpa..gpa + len).step_by(PAGE as usize)).collect()
+    }
+
+    fn page(mem: &CoreVmmMemory, gpa: u64) -> Vec<u8> {
+        let mut content = vec![0; PAGE as usize];
+        mem.read_guest(gpa, &mut content).unwrap();
+        content
+    }
+
+    /// Dump the RAM of `vm` while its guest runs, and return the answer, the base RAM and the hotplug RAM.
+    fn dump(vm: &CoreVmmInstance, dir: &Path) -> (u64, Vec<u8>, Vec<u8>) {
+        let path = dir.join("ram");
+        let files = HostFiles::open(&CoreVmmWorkerReq::DumpRamLive { out_path: path.display().to_string() }).unwrap();
+        let free_page_bytes = vm.dump_ram_live(files).unwrap();
+        (free_page_bytes, fs::read(&path).unwrap(), fs::read(dir.join("virtio-mem.bin")).unwrap())
+    }
+
+    /// [`dump`] while `guest` works, which does `with_runs` with the runs that it gets back. The guest works until the dump has ended and once more, so it has seen all that the device told it.
+    fn dump_with(
+        vm: &CoreVmmInstance,
+        dir: &Path,
+        mut guest: Guest,
+        mut with_runs: impl FnMut(&Guest, Vec<(u64, u64)>) + Send + 'static,
+    ) -> (u64, Vec<u8>, Vec<u8>) {
+        let over = Arc::new(AtomicBool::new(false));
+        let is_over = Arc::clone(&over);
+        let kernel = thread::spawn(move || loop {
+            let is_last = is_over.load(Ordering::SeqCst);
+            let runs = guest.work();
+            with_runs(&guest, runs);
+            if is_last {
+                break;
+            }
+        });
+        let dumped = dump(vm, dir);
+        over.store(true, Ordering::SeqCst);
+        kernel.join().unwrap();
+        dumped
+    }
+
+    /// Memory whose every page has content of its own, with one of two hotplug blocks plugged in.
+    fn memory() -> Arc<CoreVmmMemory> {
+        let mem = CoreVmmMemory::new_mock_with_hotplug(RAM_BYTES, HOTPLUG_BYTES);
+        mem.plug_hotplug_range(mem.hotplug_base_gpa(), HOTPLUG_BYTES / 2).unwrap();
+        for (start, len) in [(mem.ram_base_gpa() + MIB, RAM_BYTES as u64 - MIB), (mem.hotplug_base_gpa(), HOTPLUG_BYTES as u64 / 2)] {
+            for gpa in (start..start + len).step_by(PAGE as usize) {
+                mem.write_guest(gpa, &gpa.to_le_bytes().repeat(PAGE as usize / 8)).unwrap();
+            }
+        }
+        mem
+    }
+
+    /// Two whole chunks of the dump, a part of one, and a part of a hotplug block.
+    fn runs(mem: &CoreVmmMemory) -> Vec<(u64, u64)> {
+        let ram = mem.ram_base_gpa();
+        vec![(ram + 8 * MIB, 4 * MIB), (ram + 16 * MIB, 4 * MIB), (ram + 25 * MIB, 64 * 1024), (mem.hotplug_base_gpa() + MIB, MIB / 2)]
+    }
+
+    #[test]
+    fn a_move_leaves_the_free_pages_out_and_carries_what_the_guest_then_writes_to_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = memory();
+        let vm = vm(&mem);
+        let named = runs(&mem);
+        let guest = Guest::boot(&vm, ALL, &named);
+        vm.enable_dirty_log().unwrap();
+
+        // The guest uses the first page of each run again as soon as it has the run back, which can be while the dump is being written.
+        let (told, tells) = std::sync::mpsc::channel();
+        let (free_page_bytes, ram, hotplug) = dump_with(&vm, dir.path(), guest, move |guest, runs| {
+            for (gpa, _) in runs {
+                let content = [0xa5; PAGE as usize];
+                guest.mem.write_guest(gpa, &content).unwrap();
+                told.send((gpa, content.to_vec())).unwrap();
+            }
+        });
+        let later_round: BTreeMap<u64, Vec<u8>> = tells.iter().collect();
+
+        assert_eq!(later_round.len(), named.len(), "the guest has every run back");
+        assert_eq!(free_page_bytes, named.iter().map(|(_, len)| len).sum::<u64>());
+        let named = pages(&named);
+        for (start, content) in [(mem.ram_base_gpa(), &ram), (mem.hotplug_base_gpa(), &hotplug)] {
+            for (index, sent) in content.chunks(PAGE as usize).enumerate() {
+                let gpa = start + index as u64 * PAGE;
+                if gpa < mem.ram_base_gpa() + MIB {
+                    continue; // The rings change while the dump is written.
+                }
+                if named.contains(&gpa) {
+                    assert!(sent.iter().all(|byte| *byte == 0), "0x{gpa:x} is free and was sent");
+                } else {
+                    assert!(sent == page(&mem, gpa), "0x{gpa:x} is in use and was not sent");
+                }
+            }
+        }
+        for (gpa, content) in later_round {
+            assert!(content == page(&mem, gpa));
+        }
+        assert_eq!((ram.len(), hotplug.len()), (RAM_BYTES, HOTPLUG_BYTES));
+    }
+
+    #[test]
+    fn a_guest_that_has_moved_answers_the_next_request_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = memory();
+        let named: u64 = runs(&mem).iter().map(|(_, len)| len).sum();
+        let source = vm(&mem);
+        let mut guest = Guest::boot(&source, ALL, &runs(&mem));
+        let mut current = source;
+        for _ in 0..3 {
+            current.enable_dirty_log().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            let kernel = thread::spawn(move || {
+                while !stopped.load(Ordering::SeqCst) {
+                    guest.work();
+                }
+                guest
+            });
+            let (free_page_bytes, ..) = dump(&current, dir.path());
+            stop.store(true, Ordering::SeqCst);
+            guest = kernel.join().unwrap();
+            assert_eq!(free_page_bytes, named);
+
+            // The guest may not have seen the end of the request before it moves, and must see it after.
+            let destination = vm(&mem);
+            let devices = current.mb.lock().unwrap().snapshot();
+            destination.mb.lock().unwrap().restore(&devices, &mem).unwrap();
+            guest.mb = Arc::clone(&destination.mb);
+            guest.work();
+            assert_eq!((guest.get(0x100 + 8), guest.held.len()), (DONE, 0));
+            current = destination;
+        }
+    }
+
+    #[test]
+    fn only_a_guest_that_can_answer_is_asked_and_only_while_its_writes_are_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = memory();
+        let check = |features: u32, prepare: fn(&CoreVmmInstance)| {
+            let vm = vm(&mem);
+            let guest = Guest::boot(&vm, features, &runs(&mem));
+            prepare(&vm);
+            let (free_page_bytes, ram, _) = dump(&vm, dir.path());
+            assert_eq!((free_page_bytes, guest.get(0x060), guest.get(0x100 + 8)), (0, 0, STOP));
+            let used = 8 * MIB;
+            assert!(ram[used as usize..][..PAGE as usize] == page(&mem, mem.ram_base_gpa() + used));
+        };
+        let log = |vm: &CoreVmmInstance| vm.enable_dirty_log().unwrap();
+        check(MUST_TELL_HOST, log);
+        check(MUST_TELL_HOST | STATS_VQ, log);
+        check(MUST_TELL_HOST | FREE_PAGE_HINT, log);
+        check(ALL, |_| {});
+        check(ALL, |vm| {
+            vm.enable_dirty_log().unwrap();
+            vm.ctrl.pause.store(true, Ordering::SeqCst);
+        });
+        check(ALL, |vm| {
+            vm.enable_dirty_log().unwrap();
+            vm.mb.lock().unwrap().virtio[0].write(0x070, &0u32.to_le_bytes(), &vm.memory);
+        });
+    }
+
+    #[test]
+    fn a_guest_that_does_not_finish_holds_the_move_up_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = memory();
+        let vm = vm(&mem);
+        let named: u64 = runs(&mem).iter().map(|(_, len)| len).sum();
+        let mut guest = Guest::boot(&vm, ALL, &runs(&mem));
+        guest.stops = false;
+        vm.enable_dirty_log().unwrap();
+        let (told, tells) = std::sync::mpsc::channel();
+        let dumped = dump_with(&vm, dir.path(), guest, move |_, runs| told.send(runs.len()).unwrap());
+        assert_eq!(dumped.0, named);
+        assert_eq!(tells.iter().sum::<usize>(), runs(&mem).len(), "the guest has every run back");
     }
 }

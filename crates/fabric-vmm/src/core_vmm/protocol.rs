@@ -126,6 +126,7 @@ pub enum CoreVmmWorkerReq {
     },
     #[n(11)]
     Shutdown,
+    /// Write the RAM of the running VM, without the pages that its guest says it does not use if [`Self::EnableDirtyLog`] came before. [`CoreVmmWorkerResp::RamDumped`] answers it.
     #[n(12)]
     DumpRamLive {
         #[n(0)]
@@ -237,5 +238,11 @@ pub enum CoreVmmWorkerResp {
         max_bytes: u64,
         #[n(4)]
         balloon_bytes: u64,
+    },
+    #[n(8)]
+    RamDumped {
+        /// How much RAM was left out because the guest does not use it.
+        #[n(0)]
+        free_page_bytes: u64,
     },
 }
