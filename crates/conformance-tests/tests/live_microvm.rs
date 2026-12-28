@@ -1107,6 +1107,44 @@ async fn clones_of_a_template_run_beside_it_as_guests_of_their_own() {
     host.sh(&guests[1].1, TICKS).await;
 }
 
+/// The benchmark of gate I6 for clones of a template. It prints how long they take, which depends on the machine, and holds them to the work that makes them fast: none boots a kernel or starts its workload.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn i6_a_clone_of_a_ready_template_goes_on_without_a_boot() {
+    const CLONES: usize = 20;
+    /// What a kernel prints first.
+    const BOOTED: &str = "Linux version ";
+
+    let host = Host::start(None).await;
+    let vm = host.boot("warm").await;
+    let console = |id: &str| {
+        let text = fs::read(host.state().join("ch-vms").join(id).join("serial.log")).unwrap();
+        String::from_utf8_lossy(&text).into_owned()
+    };
+    assert!(console(&vm).contains(BOOTED), "the console does not show a boot");
+    host.sh(&vm, &format!("{TICKER} echo $! > /tmp/ticker; touch {TEMPLATE_READY_PATH}")).await;
+    let captured = host.ask(DaemonControlReq::VmCaptureTemplate { vm }).await;
+    let DaemonControlResp::VmTemplate { template, .. } = captured else { panic!("{captured:?}") };
+
+    let mut waits = Vec::new();
+    for number in 0..CLONES {
+        let asked = std::time::Instant::now();
+        let request = DaemonControlReq::VmScaleFrom { template: template.clone(), vm_name: format!("clone-{number}") };
+        let answer = host.ask(request).await;
+        waits.push(asked.elapsed());
+        let DaemonControlResp::VmInfo(info) = answer else { panic!("{answer:?}") };
+        // The process that was warm at the capture is the one that runs.
+        host.sh(&info.vm_id_hex, &format!("kill -0 $(cat /tmp/ticker); {TICKS}")).await;
+        let shown = console(&info.vm_id_hex);
+        assert!(!shown.contains(BOOTED), "{shown}");
+        let stopped = host.ask(DaemonControlReq::VmStop { vm_id_hex: info.vm_id_hex }).await;
+        assert_eq!(stopped, DaemonControlResp::Ack);
+    }
+    waits.sort();
+    let at = |percent: usize| waits[(CLONES * percent).div_ceil(100) - 1];
+    println!("scale_from of a ready template, {CLONES} clones: p50 {:?}, p99 {:?}", at(50), at(99));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM: see the head of this file"]
 async fn a_guest_is_a_template_once_it_is_warm_and_connected_to_nothing() {
