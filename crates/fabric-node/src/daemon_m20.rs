@@ -803,6 +803,27 @@ impl FabricDaemon {
             }
         }
         self.drop_shadow(&req.vm_name, |_| true).await;
+        let staged = self.stage_kvm_vm(sender, &req).await?;
+        let dst_vm_id_hex = staged.dst_vm_id_hex.clone();
+        let existing_disk_hashes = staged
+            .disk_path
+            .as_deref()
+            .and_then(|p| hash_disk_blocks_1mb(p).ok())
+            .map(|(_, h)| h)
+            .unwrap_or_default();
+        self.live_mig_staging.lock().await.insert(req.mig_id.clone(), staged);
+        if req.for_shadow {
+            let primary = (req.shadow_peer_node.as_deref().unwrap_or_default(), sender);
+            self.begin_shadow(&req.vm_name, &req.mig_id, primary).await?;
+        }
+        Ok(LiveMigBeginResp {
+            dst_vm_id_hex,
+            existing_disk_hashes,
+        })
+    }
+
+    /// Set up all that a VM has on this host besides its own state, which `source_host` provides. When this fails, the VM has no slot.
+    pub(crate) async fn stage_kvm_vm(&self, source_host: HostId, req: &LiveMigBeginReq) -> FabricResult<LiveMigStaging> {
         let room = self
             .admit_guest(Some(&req.vm_name), req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024))
             .await?;
@@ -817,6 +838,20 @@ impl FabricDaemon {
                 req.memory_bytes.max(64 * 1024 * 1024),
             )
             .await?;
+        let staged = self.stage_in_slot(vm_id, room, source_host, req).await;
+        if staged.is_err() {
+            self.slots.release(vm_id).await?;
+        }
+        staged
+    }
+
+    async fn stage_in_slot(
+        &self,
+        vm_id: [u8; 16],
+        room: GuestRoom,
+        source_host: HostId,
+        req: &LiveMigBeginReq,
+    ) -> FabricResult<LiveMigStaging> {
         let dst_vm_id_hex = hex_encode(&vm_id);
         let slot_dir = self.slots.cloud_hypervisor().slot_dir(vm_id).await?;
         let snap_dir = slot_dir.join("mig-snap");
@@ -861,11 +896,6 @@ impl FabricDaemon {
         } else {
             None
         };
-        let existing_disk_hashes = disk_path
-            .as_deref()
-            .and_then(|p| hash_disk_blocks_1mb(p).ok())
-            .map(|(_, h)| h)
-            .unwrap_or_default();
 
         let bridge = std::env::var("FABRIC_NET_BRIDGE")
             .unwrap_or_else(|_| crate::net::FABRIC_BRIDGE_DEFAULT.to_string());
@@ -882,39 +912,28 @@ impl FabricDaemon {
         let _ = self.slots.cloud_hypervisor().spawn_waiting_ch(vm_id, false).await?;
         let serial_log = slot_dir.join("serial.log");
 
-        self.live_mig_staging.lock().await.insert(
-            req.mig_id.clone(),
-            LiveMigStaging {
-                source_host: sender,
-                for_shadow: req.for_shadow,
-                dst_vm_id: vm_id,
-                room,
-                dst_vm_id_hex: dst_vm_id_hex.clone(),
-                vm_name: req.vm_name.clone(),
-                vcpus: req.vcpus.max(1),
-                memory_bytes: req.memory_bytes.max(64 * 1024 * 1024),
-                disk_size: req.disk_size,
-                workspace_id: req.workspace_id,
-                persistent: req.persistent,
-                enable_gpu: req.enable_gpu,
-                snap_dir,
-                disk_path,
-                workspace_dir: ws_dir,
-                virtiofs_socks,
-                net_taps,
-                vsock_socket,
-                fleet_socket,
-                fleet_listener,
-                serial_log,
-            },
-        );
-        if req.for_shadow {
-            let primary = (req.shadow_peer_node.as_deref().unwrap_or_default(), sender);
-            self.begin_shadow(&req.vm_name, &req.mig_id, primary).await?;
-        }
-        Ok(LiveMigBeginResp {
+        Ok(LiveMigStaging {
+            source_host,
+            for_shadow: req.for_shadow,
+            dst_vm_id: vm_id,
+            room,
             dst_vm_id_hex,
-            existing_disk_hashes,
+            vm_name: req.vm_name.clone(),
+            vcpus: req.vcpus.max(1),
+            memory_bytes: req.memory_bytes.max(64 * 1024 * 1024),
+            disk_size: req.disk_size,
+            workspace_id: req.workspace_id.clone(),
+            persistent: req.persistent,
+            enable_gpu: req.enable_gpu,
+            snap_dir,
+            disk_path,
+            workspace_dir: ws_dir,
+            virtiofs_socks,
+            net_taps,
+            vsock_socket,
+            fleet_socket,
+            fleet_listener,
+            serial_log,
         })
     }
 
@@ -994,6 +1013,25 @@ impl FabricDaemon {
         gpu: Option<GpuLease>,
         resume: bool,
     ) -> FabricResult<(DaemonVmInfo, u64)> {
+        let restore_ms = self.restore_staged_vm(&st, resume).await?;
+        let (workspace_id, persistent, enable_gpu) = (st.workspace_id.clone(), st.persistent, st.enable_gpu);
+        let info = self.track_restored_vm(st, gpu, None).await;
+        self.publish_vip_and_lease(
+            info.vm_name.as_deref().unwrap_or(&info.vm_id_hex),
+            &info.vm_id_hex,
+            info.vcpus,
+            info.memory_bytes,
+            workspace_id,
+            persistent,
+            enable_gpu,
+            None,
+        )
+        .await;
+        Ok((info, restore_ms))
+    }
+
+    /// Start the VMM of `st` from its snapshot. Returns how many milliseconds that took.
+    pub(crate) async fn restore_staged_vm(&self, st: &LiveMigStaging, resume: bool) -> FabricResult<u64> {
         let t0 = Instant::now();
         let disk_paths: Vec<PathBuf> = st.disk_path.iter().cloned().collect();
         self.slots
@@ -1009,8 +1047,16 @@ impl FabricDaemon {
                 resume,
             )
             .await?;
-        let restore_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        Ok(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
 
+    /// Count the VM of `st`, which was started from its snapshot, among those of this host, and serve its guest. `ephemeral_rootfs` is its disk if that goes with it.
+    pub(crate) async fn track_restored_vm(
+        &self,
+        st: LiveMigStaging,
+        gpu: Option<GpuLease>,
+        ephemeral_rootfs: Option<PathBuf>,
+    ) -> DaemonVmInfo {
         let fleet_shutdown = Arc::new(StopSignal::default());
         let last_local_ws_hash = compute_local_ws_hash(&st.workspace_dir, owner_store(true)).ok();
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
@@ -1051,7 +1097,7 @@ impl FabricDaemon {
                 fleet_socket: Some(st.fleet_socket),
                 fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
                 workspace_dir: Some(st.workspace_dir.clone()),
-                ephemeral_rootfs: None,
+                ephemeral_rootfs,
                 interactive: true,
                 binds: crate::daemon::VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
@@ -1069,18 +1115,7 @@ impl FabricDaemon {
             );
         }
         self.watch_workspace(&st.dst_vm_id_hex).await;
-        self.publish_vip_and_lease(
-            &st.vm_name,
-            &st.dst_vm_id_hex,
-            st.vcpus,
-            st.memory_bytes,
-            st.workspace_id,
-            st.persistent,
-            st.enable_gpu,
-            None,
-        )
-        .await;
-        Ok((info, restore_ms))
+        info
     }
 
     async fn handle_live_mig_cutover(&self, sender: HostId, req: LiveMigCutoverReq) -> FabricResult<LiveMigCutoverResp> {
