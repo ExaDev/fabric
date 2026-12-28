@@ -61,13 +61,21 @@ impl Stamp {
 /// What stops and starts the processors of a VM.
 #[async_trait]
 pub(crate) trait VmPower: Send + Sync {
+    /// Have the VM run, or not. It is no error if it does that already.
     async fn set_running(&self, run: bool) -> FabricResult<()>;
 }
 
 #[async_trait]
 impl VmPower for ChApiClient {
     async fn set_running(&self, run: bool) -> FabricResult<()> {
-        if run { self.vm_resume().await } else { self.vm_pause().await }
+        let set = if run { self.vm_resume().await } else { self.vm_pause().await };
+        let Err(refused) = set else { return Ok(()) };
+        // The VMM refuses to stop a VM that is stopped, as a snapshot leaves it, and to start one that runs.
+        let wanted = if run { "Running" } else { "Paused" };
+        match self.vm_info().await {
+            Ok(info) if info["state"] == wanted => Ok(()),
+            Ok(_) | Err(_) => Err(refused),
+        }
     }
 }
 
@@ -252,7 +260,7 @@ impl PrimaryLease {
             // The snapshot stopped the VM, and `keep_fenced` starts it when it can.
             (Ok(_), Err(e)) => Err(e),
             (Err(e), set) => {
-                // The snapshot may have failed before it stopped the VM, and a VM that runs cannot be started. One that must not run is stopped by `keep_fenced`.
+                // The snapshot may have failed before it stopped the VM. One that must not run is stopped by `keep_fenced`.
                 *stopped = !run && set.is_ok();
                 Err(e)
             }
@@ -499,5 +507,57 @@ pub(crate) mod tests {
         lease.first_majority(Duration::from_millis(1)).await.unwrap_err();
         lease.acknowledge(VOTERS[1], BootTime::now());
         lease.first_majority(Duration::from_secs(60)).await.unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod vmm_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    /// A VMM that answers as cloud-hypervisor does. It never changes the state of its VM if `stuck`.
+    async fn serve_vmm(listener: UnixListener, stuck: bool) {
+        let mut runs = true;
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            let (status, body) = if request.contains("vm.info") {
+                ("200 OK", if runs { r#"{"state":"Running"}"# } else { r#"{"state":"Paused"}"# })
+            } else {
+                let run = request.contains("vm.resume");
+                if stuck || run == runs {
+                    ("500 Internal Server Error", r#"["Invalid transition"]"#)
+                } else {
+                    runs = run;
+                    ("200 OK", "{}")
+                }
+            };
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vm_that_is_as_it_should_be_is_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let vmm = |name: &str, stuck| {
+            let socket = dir.path().join(name);
+            tokio::spawn(serve_vmm(UnixListener::bind(&socket).unwrap(), stuck));
+            ChApiClient::new(socket)
+        };
+        let vm = vmm("vmm.sock", false);
+        for run in [true, false, false, true, true] {
+            vm.set_running(run).await.unwrap();
+            assert_eq!(vm.vm_info().await.unwrap()["state"], if run { "Running" } else { "Paused" });
+        }
+        let stuck = vmm("stuck.sock", true);
+        stuck.set_running(true).await.unwrap();
+        stuck.set_running(false).await.unwrap_err();
     }
 }
