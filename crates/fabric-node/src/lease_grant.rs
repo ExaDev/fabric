@@ -247,8 +247,8 @@ struct Grant {
 
 impl Grant {
     fn has_run_out(&self, kind: &TargetKind, policy: &LeaseTimingPolicy, now: BootTime) -> bool {
-        // Between two hosts a split looks the same as a crash from either side, so only the holder ends the lease of what runs. Whoever writes to a volume is refused by its token once there is a newer one.
-        if self.lease.authorities.current.len() < AUTHORITIES && *kind != TargetKind::Volume {
+        // Between two hosts a split looks the same as a crash from either side, so only the holder ends the lease of what runs. Every other holder acts on hosts that refuse its token once there is a newer one.
+        if self.lease.authorities.current.len() < AUTHORITIES && *kind == TargetKind::ComputeSession {
             return false;
         }
         let ttl_ms = if self.is_from_disk { policy.t_max_ms } else { self.lease.ttl_ms };

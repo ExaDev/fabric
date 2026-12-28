@@ -70,6 +70,18 @@ impl HeldLease {
         self.age_ms() < RENEW_AFTER_MS || self.renew().await.is_ok() || self.is_valid()
     }
 
+    /// Have the lease with the higher `token` from now on.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when no majority of the authorities agrees.
+    pub(crate) async fn raise(&mut self, token: FencingToken) -> FabricResult<()> {
+        self.token = token;
+        self.renew().await?;
+        self.tell_who_decides().await;
+        Ok(())
+    }
+
     pub(crate) async fn give_back(self) {
         release_lease(&self.daemon.lease_asker(), &self.key, &self.authorities, self.token).await;
     }
