@@ -1146,19 +1146,20 @@ mod tests {
         .await;
         std::fs::rename(&moved, &disk).unwrap();
 
-        // The client came to the other host, and the one that runs the session has to know of it.
-        let mut client = TcpStream::connect(fleet.addresses[1]).await.unwrap();
-        client.write_all(b"question").await.unwrap();
-        until("the connection is there", async || {
-            lock(&a.sessions.by_name).get(&fleet.session).is_some_and(|session| session.carried == 1)
-        })
-        .await;
-        let refused = a.vm_dormant(&fleet.session).await;
-        assert!(matches!(&refused, Err(FabricError::InvalidState(why)) if why.contains("open connections")), "{refused:?}");
-        client.shutdown().await.unwrap();
-        let mut answer = String::new();
-        client.read_to_string(&mut answer).await.unwrap();
-        assert_eq!(answer, "question");
+        let carried = || lock(&a.sessions.by_name).get(&fleet.session).map_or(0, |session| session.carried);
+        // The host that runs the session has to know of a client that came to another host too.
+        for address in fleet.addresses {
+            until("no client is left", async || carried() == 0).await;
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(b"question").await.unwrap();
+            until("the connection is there", async || carried() == 1).await;
+            let refused = a.vm_dormant(&fleet.session).await;
+            assert!(matches!(&refused, Err(FabricError::InvalidState(why)) if why.contains("open connections")), "{refused:?}");
+            client.shutdown().await.unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            assert_eq!(answer, "question");
+        }
         assert!(fleet.vmm.started().is_empty());
     }
 
