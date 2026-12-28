@@ -1,11 +1,15 @@
 //! Public ingress: connections from outside the fabric, passed on to the port of a microVM wherever it runs.
 //!
 //! A host that serves a route keeps nothing about its connections that another one needs, so any of them can take any connection and the loss of one ends only those that it held.
+//!
+//! The microVMs of a route are replicas of each other. A replica that is lost gets no new connection, and a route that knows its requests gives those that are idempotent to another one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +22,19 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer};
 use rustls::server::Acceptor;
 use rustls::ServerConfig;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::OnceCell;
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite};
+use tokio::sync::{watch, OnceCell};
 use tokio::time::timeout;
 use tokio_rustls::LazyConfigAcceptor;
 use zeroize::Zeroizing;
 
 use crate::is_route_name;
+
+mod replicas;
+mod requests;
+
+pub use replicas::{Ejections, EJECTED_FOR};
+use replicas::Replicas;
 
 /// How long a client may take for a TLS handshake. One that sends nothing would hold its connection forever.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,12 +51,15 @@ pub struct IngressRoute {
     /// `None` to pass the bytes of a connection on as they are, whatever they are.
     #[n(2)]
     pub tls: Option<IngressTls>,
-    /// Name of the microVM. Its connections follow it to another host.
-    #[n(3)]
-    pub vm: String,
-    /// TCP port in the microVM.
+    /// Names of the microVMs, each of which can answer any client. The connections of one follow it to another host. A connection goes to another microVM only before the first byte of the client was passed on, except as [`Self::http`] says.
+    #[cbor(n(3), with = "names")]
+    pub vms: BTreeSet<String>,
+    /// TCP port in the microVMs.
     #[n(4)]
     pub port: u16,
+    /// Whether the clients speak HTTP. Each request then goes to a replica of its own, and one that is lost before it answers a `GET`, `HEAD`, `OPTIONS` or a request with an `Idempotency-Key` is replaced by another. Any other request that it was given is answered with status 502.
+    #[cbor(n(5), default)]
+    pub http: bool,
 }
 
 /// How the TLS of a route is terminated. The microVM gets the bytes without it.
@@ -62,6 +75,33 @@ pub struct IngressTls {
     /// Protocols that the server in the microVM speaks, the preferred one first, such as `h2` and `http/1.1`. Empty for one that clients do not have to agree on.
     #[n(2)]
     pub protocols: Vec<String>,
+}
+
+/// One name as its text, and any other number of them as an array.
+mod names {
+    use super::BTreeSet;
+    use minicbor::data::Type;
+    use minicbor::decode::{Decoder, Error as DecodeError};
+    use minicbor::encode::{Encoder, Error as EncodeError, Write};
+    use minicbor::{Decode, Encode};
+
+    pub(super) fn encode<C, W: Write>(
+        names: &BTreeSet<String>,
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), EncodeError<W::Error>> {
+        match names.first() {
+            Some(name) if names.len() == 1 => name.encode(e, ctx),
+            _ => names.encode(e, ctx),
+        }
+    }
+
+    pub(super) fn decode<C>(d: &mut Decoder<'_>, ctx: &mut C) -> Result<BTreeSet<String>, DecodeError> {
+        match d.datatype()? {
+            Type::String => Ok(BTreeSet::from([String::decode(d, ctx)?])),
+            _ => BTreeSet::decode(d, ctx),
+        }
+    }
 }
 
 /// A [`SocketAddr`] as the text of it.
@@ -96,6 +136,9 @@ impl IngressRoute {
         }
         if self.listeners.is_empty() {
             return invalid(format!("route '{}' has no host to listen", self.name));
+        }
+        if self.vms.is_empty() || self.vms.contains("") {
+            return invalid(format!("route '{}' needs a name for each of its microVMs", self.name));
         }
         if self.port == 0 || self.listeners.values().any(|address| address.port() == 0) {
             return invalid(format!("route '{}' has port 0", self.name));
@@ -156,10 +199,13 @@ impl IngressTls {
     }
 }
 
-/// The connection of a client, after its TLS.
+/// The connection of a client after its TLS, or a stream to a replica.
 pub trait ClientStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> ClientStream for T {}
+
+/// Opens the stream to a replica that runs.
+pub type Opening<'a> = Pin<Box<dyn Future<Output = Result<ReplicaStream, NotOpened>> + Send + 'a>>;
 
 /// What an [`IngressListener`] needs of its host.
 #[async_trait]
@@ -167,19 +213,41 @@ pub trait IngressBackend: Send + Sync {
     /// The private key of `route` in DER.
     async fn private_key(&self, route: &IngressRoute) -> FabricResult<Zeroizing<Vec<u8>>>;
 
-    /// Pass everything between `client` and the port of the microVM that `route` names, until both sides are done.
-    async fn forward(&self, route: &IngressRoute, client: Box<dyn ClientStream>);
+    /// How many clients the microVM `vm` is to get compared with others, by how near it is. With 0 it gets those that no other takes.
+    async fn weight(&self, vm: &str) -> u32;
+
+    /// Have `vm` run, which is one of the microVMs of `route`, and return what opens a stream to its port without trying again. This takes as long as the start of a microVM that sleeps, and a client for which it fails does not try it again. What it returns is given up after a few seconds.
+    async fn enter<'a>(&'a self, route: &'a IngressRoute, vm: &'a str) -> Result<Opening<'a>, NotOpened>;
+
+    /// Wait while the host of `vm` is silent, until it is heard again or another host has started `vm`. Returns whether to try `vm` once more, which is no use if its host was not silent or if nobody started it in time.
+    async fn await_respawn(&self, vm: &str) -> bool;
+}
+
+/// A stream to a program in a replica.
+pub struct ReplicaStream {
+    /// It fails with an error when the replica is lost, and ends only when the program ended it.
+    pub stream: Box<dyn ClientStream>,
+    /// Whether the connection below the stream is lost. The stream goes on if the replica is found again, such as on another host.
+    pub interrupted: watch::Receiver<bool>,
+}
+
+/// Why a replica took no stream.
+#[derive(Debug)]
+pub enum NotOpened {
+    /// It is to stop, and only finishes what it has.
+    Drained,
+    Failed(FabricError),
 }
 
 struct Served {
-    route: IngressRoute,
+    route: Arc<IngressRoute>,
     /// Made for the first client, since the hosts with the shares of the key may start later than this one. Kept in memory from then on, for as long as the route stays as it is.
     tls: OnceCell<Arc<ServerConfig>>,
 }
 
 /// The routes that share one address of this host.
 pub struct IngressListener {
-    backend: Arc<dyn IngressBackend>,
+    replicas: Replicas,
     served: Vec<Served>,
 }
 
@@ -191,21 +259,20 @@ impl fmt::Debug for IngressListener {
 }
 
 impl IngressListener {
-    /// `routes` do not conflict on this host.
-    pub fn new(routes: Vec<IngressRoute>, backend: Arc<dyn IngressBackend>) -> Self {
-        let served = routes.into_iter().map(|route| Served { route, tls: OnceCell::new() }).collect();
-        Self { backend, served }
+    /// `routes` do not conflict on this host, whose listeners all share `ejections`.
+    pub fn new(routes: Vec<IngressRoute>, backend: Arc<dyn IngressBackend>, ejections: Arc<Ejections>) -> Self {
+        let served = routes.into_iter().map(|route| Served { route: Arc::new(route), tls: OnceCell::new() }).collect();
+        Self { replicas: Replicas { backend, ejections }, served }
     }
 
     pub fn routes(&self) -> impl Iterator<Item = &IngressRoute> {
-        self.served.iter().map(|served| &served.route)
+        self.served.iter().map(|served| &*served.route)
     }
 
-    /// Serve one connection of a client until it ends.
-    pub async fn serve_connection<S: ClientStream + 'static>(&self, client: S) -> FabricResult<()> {
-        if let Some(plain) = self.routes().find(|route| route.tls.is_none()) {
-            self.backend.forward(plain, Box::new(client)).await;
-            return Ok(());
+    /// Serve one connection of the client at `from` until it ends.
+    pub async fn serve_connection<S: ClientStream + 'static>(&self, client: S, from: SocketAddr) -> FabricResult<()> {
+        if let Some(plain) = self.served.iter().find(|served| served.route.tls.is_none()) {
+            return self.pass_on(&plain.route, Box::new(client), from).await;
         }
         let handshake = |e: io::Error| FabricError::Transport(format!("TLS handshake: {e}"));
         let (route, client) = timeout(HANDSHAKE_TIMEOUT, async {
@@ -225,12 +292,28 @@ impl IngressListener {
         })
         .await
         .map_err(|_| FabricError::Transport("TLS handshake: the client took too long".into()))??;
-        self.backend.forward(route, Box::new(client)).await;
+        self.pass_on(route, Box::new(client), from).await
+    }
+
+    async fn pass_on(&self, route: &Arc<IngressRoute>, mut client: Box<dyn ClientStream>, from: SocketAddr) -> FabricResult<()> {
+        if route.http {
+            requests::serve(self.replicas.clone(), Arc::clone(route), client, from).await;
+            return Ok(());
+        }
+        let (vm, mut replica) = self
+            .replicas
+            .open(route, from, &BTreeSet::new())
+            .await
+            .ok_or_else(|| FabricError::Transport(format!("no microVM of route '{}' takes a connection", route.name)))?;
+        // A client whose replica is lost gets the end of its connection without that of its TLS, so it can tell an answer that broke off from a whole one.
+        copy_bidirectional(&mut client, &mut replica.stream)
+            .await
+            .map_err(|e| FabricError::Transport(format!("connection to '{vm}': {e}")))?;
         Ok(())
     }
 
     async fn open(&self, route: &IngressRoute, tls: &IngressTls) -> FabricResult<Arc<ServerConfig>> {
-        let key = self.backend.private_key(route).await?;
+        let key = self.replicas.backend.private_key(route).await?;
         tls.server_config(&key).map(Arc::new)
     }
 }
@@ -250,8 +333,9 @@ mod tests {
                 certificates: Vec::new(),
                 protocols: Vec::new(),
             }),
-            vm: "web".into(),
+            vms: BTreeSet::from(["web".to_owned()]),
             port: 80,
+            http: false,
         }
     }
 
@@ -268,6 +352,8 @@ mod tests {
             IngressRoute { listeners: BTreeMap::new(), ..route(&["a.example"]) },
             IngressRoute { listeners: port_zero, ..route(&["a.example"]) },
             IngressRoute { port: 0, ..route(&["a.example"]) },
+            IngressRoute { vms: BTreeSet::new(), ..route(&["a.example"]) },
+            IngressRoute { vms: BTreeSet::from([String::new()]), ..route(&["a.example"]) },
         ] {
             assert!(refused.validate().is_err(), "{refused:?}");
         }
@@ -287,8 +373,11 @@ mod tests {
 
     #[test]
     fn a_route_is_the_same_after_encoding() {
-        let sent = route(&["a.example"]);
-        let bytes = minicbor::to_vec(&sent).unwrap();
-        assert_eq!(minicbor::decode::<IngressRoute>(&bytes).unwrap(), sent);
+        let one = route(&["a.example"]);
+        let two = IngressRoute { vms: ["a", "b"].map(str::to_owned).into(), http: true, ..one.clone() };
+        for sent in [one, two] {
+            let bytes = minicbor::to_vec(&sent).unwrap();
+            assert_eq!(minicbor::decode::<IngressRoute>(&bytes).unwrap(), sent);
+        }
     }
 }

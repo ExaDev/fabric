@@ -28,12 +28,15 @@ pub struct PutArgs {
     /// Host that serves the route and the address it listens on, as <HOST_ID>=<ADDRESS>:<PORT>. Give two or more hosts in different places, so that the route outlasts the loss of one.
     #[arg(long = "listen", required = true, value_parser = parse_listener)]
     listeners: Vec<(HostId, SocketAddr)>,
-    /// Name of the microVM that the connections go to.
-    #[arg(long)]
-    vm: String,
+    /// Name of the microVM that the connections go to. Give it again for each replica of it, so that the route outlasts the loss of one.
+    #[arg(long = "vm", required = true)]
+    vms: Vec<String>,
     /// TCP port in the microVM.
     #[arg(long)]
     port: u16,
+    /// The clients speak HTTP. Each request goes to a replica of its own, and one that can be repeated goes to another when its replica is lost before it answers.
+    #[arg(long)]
+    http: bool,
     /// PEM file with the certificate of the server and those between it and its authority. Without it, the bytes of a connection are passed on as they are.
     #[arg(long, requires_all = ["server_names", "holders", "threshold"])]
     certificate: Option<PathBuf>,
@@ -81,8 +84,9 @@ fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> 
         name: args.name,
         listeners: args.listeners.into_iter().collect(),
         tls,
-        vm: args.vm,
+        vms: args.vms.into_iter().collect(),
         port: args.port,
+        http: args.http,
     };
     Ok(DaemonControlReq::ProxyRoutePut { route: Route::Ingress(route), secret })
 }
@@ -94,7 +98,9 @@ fn describe(route: &Route) -> Option<String> {
         Some(tls) => tls.server_names.iter().map(String::as_str).collect::<Vec<_>>().join(","),
         None => "without TLS".into(),
     };
-    Some(format!("{} {} ({names}) to {}:{}", route.name, addresses.join(","), route.vm, route.port))
+    let vms: Vec<&str> = route.vms.iter().map(String::as_str).collect();
+    let kind = if route.http { " by request" } else { "" };
+    Some(format!("{} {} ({names}) to {}:{}{kind}", route.name, addresses.join(","), vms.join(","), route.port))
 }
 
 pub async fn run_ingress_cmd(action: IngressSubCmd, socket: &Path) -> Result<String, String> {

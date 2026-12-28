@@ -26,6 +26,9 @@ use crate::durable_disk::CasHasChunksReq;
 use crate::hw_identity::HostIdentityAnchor;
 use crate::qos;
 
+/// How long a peer may take to answer a request that it can answer from memory.
+const ANSWER_LIMIT: Duration = Duration::from_secs(2);
+
 /// A link to a peer that is nearer than [`DIRECT_LINK_RTT`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DirectPath {
@@ -122,6 +125,17 @@ impl PeerPaths {
             &peer.listen_addr,
             BootTime::now(),
         )
+    }
+
+    /// Whether `peer` answers a request at any of its addresses.
+    pub(crate) async fn answers(&self, peer: &PeerEntry) -> bool {
+        for addr in self.candidates(peer) {
+            if let Ok(Ok(_)) = tokio::time::timeout(ANSWER_LIMIT, self.probe.open(peer.meta.host_id, &addr)).await {
+                return true;
+            }
+            self.record_failure(peer.meta.host_id, &addr);
+        }
+        false
     }
 
     pub(crate) fn record_success(&self, peer: HostId, addr: &str, rtt: Duration) {

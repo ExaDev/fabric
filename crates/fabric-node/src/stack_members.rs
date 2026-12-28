@@ -24,6 +24,9 @@ use crate::workspace::{WorkspaceBundleManifest, WorkspaceState, WorkspaceTree, o
 /// The port of the sessions that the SSH proxy opens. They are operators at work, not frontend traffic.
 const SSH_PORT: u16 = 22;
 
+/// What a host says of a microVM that gets no new connections, to clients and to peers.
+pub(crate) const IS_DRAINED: &str = "is drained for a rollout";
+
 /// How long a drain waits for the connections of a member to end.
 const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
@@ -147,7 +150,7 @@ impl IngressGate {
             }
         });
         if !admitted {
-            return Err(FabricError::Denied(format!("vm {vm_id_hex} is drained for a rollout")));
+            return Err(FabricError::Denied(format!("vm {vm_id_hex} {IS_DRAINED}")));
         }
         Ok(AdmittedConnection { gate: self.clone(), vm_id_hex: vm_id_hex.to_string() })
     }

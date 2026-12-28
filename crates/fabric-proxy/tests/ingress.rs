@@ -7,18 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fabric_proxy::ingress::{ClientStream, IngressBackend, IngressListener, IngressRoute, IngressTls};
+use fabric_proxy::ingress::{IngressBackend, IngressListener, IngressRoute, IngressTls, NotOpened, Opening, ReplicaStream};
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 mod support;
 use support::Authority;
+
+const CLIENT: &str = "192.0.2.9:4000";
 
 /// Answers a client with the name of its route and what it sent, once it is done sending.
 #[derive(Default)]
@@ -37,13 +40,26 @@ impl IngressBackend for Fabric {
         key.map(Zeroizing::new).ok_or_else(|| FabricError::Denied("0 of 1 shares".into()))
     }
 
-    async fn forward(&self, route: &IngressRoute, mut client: Box<dyn ClientStream>) {
+    async fn weight(&self, _vm: &str) -> u32 {
+        1
+    }
+
+    async fn enter<'a>(&'a self, route: &'a IngressRoute, _vm: &'a str) -> Result<Opening<'a>, NotOpened> {
         self.forwarded.fetch_add(1, Ordering::SeqCst);
-        let mut sent = Vec::new();
-        client.read_to_end(&mut sent).await.unwrap();
-        client.write_all(format!("{}:", route.name).as_bytes()).await.unwrap();
-        client.write_all(&sent).await.unwrap();
-        client.shutdown().await.unwrap();
+        let (stream, mut program) = duplex(1024);
+        let name = route.name.clone();
+        tokio::spawn(async move {
+            let mut sent = Vec::new();
+            program.read_to_end(&mut sent).await.unwrap();
+            program.write_all(format!("{name}:").as_bytes()).await.unwrap();
+            program.write_all(&sent).await.unwrap();
+        });
+        let opened = ReplicaStream { stream: Box::new(stream), interrupted: watch::channel(false).1 };
+        Ok(Box::pin(async { Ok(opened) }))
+    }
+
+    async fn await_respawn(&self, _vm: &str) -> bool {
+        false
     }
 }
 
@@ -52,8 +68,9 @@ fn plain(name: &str) -> IngressRoute {
         name: name.into(),
         listeners: BTreeMap::from([(HostId([1; 32]), "192.0.2.1:443".parse().unwrap())]),
         tls: None,
-        vm: "web".into(),
+        vms: BTreeSet::from(["web".to_owned()]),
         port: 80,
+        http: false,
     }
 }
 
@@ -69,10 +86,14 @@ fn with_tls(name: &str, server_name: &str, authority: &Authority, fabric: &Fabri
     IngressRoute { tls: Some(tls), ..plain(name) }
 }
 
+fn listen(routes: Vec<IngressRoute>, fabric: &Arc<Fabric>) -> Arc<IngressListener> {
+    Arc::new(IngressListener::new(routes, Arc::clone(fabric) as Arc<dyn IngressBackend>, Arc::default()))
+}
+
 fn connect(listener: &Arc<IngressListener>) -> (DuplexStream, JoinHandle<FabricResult<()>>) {
     let (client, host) = duplex(64 * 1024);
     let listener = Arc::clone(listener);
-    (client, tokio::spawn(async move { listener.serve_connection(host).await }))
+    (client, tokio::spawn(async move { listener.serve_connection(host, CLIENT.parse().unwrap()).await }))
 }
 
 /// Ask for `server_name` over TLS, and return the protocol that was agreed on with the answer to `question`.
@@ -104,7 +125,7 @@ async fn any_host_of_a_route_serves_it_without_the_others() {
     let authority = Authority::new();
     let fabric = Arc::new(Fabric::default());
     let route = with_tls("web", "web.example", &authority, &fabric);
-    let host = || Arc::new(IngressListener::new(vec![route.clone()], Arc::clone(&fabric) as Arc<dyn IngressBackend>));
+    let host = || listen(vec![route.clone()], &fabric);
     let [first, second] = [host(), host()];
     for listener in [&first, &second, &first] {
         let (protocol, answer) = ask(listener, &authority, "web.example", "hello").await.unwrap();
@@ -124,7 +145,7 @@ async fn the_name_that_a_client_asks_for_picks_the_route() {
         with_tls("a", "a.example", &authority, &fabric),
         with_tls("b", "b.example", &authority, &fabric),
     ];
-    let listener = Arc::new(IngressListener::new(routes, Arc::clone(&fabric) as Arc<dyn IngressBackend>));
+    let listener = listen(routes, &fabric);
     assert_eq!(ask(&listener, &authority, "b.example", "").await.unwrap().1, "b:");
     assert_eq!(ask(&listener, &authority, "A.Example", "").await.unwrap().1, "a:");
     ask(&listener, &authority, "c.example", "").await.unwrap_err();
@@ -133,7 +154,7 @@ async fn the_name_that_a_client_asks_for_picks_the_route() {
     // A key that could not be opened is tried again for the next client.
     let key = fabric.keys.lock().unwrap().remove("a").unwrap();
     let routes = listener.routes().cloned().collect();
-    let restarted = Arc::new(IngressListener::new(routes, Arc::clone(&fabric) as Arc<dyn IngressBackend>));
+    let restarted = listen(routes, &fabric);
     ask(&restarted, &authority, "a.example", "").await.unwrap_err();
     fabric.keys.lock().unwrap().insert("a".into(), key);
     assert_eq!(ask(&restarted, &authority, "a.example", "").await.unwrap().1, "a:");
@@ -142,7 +163,7 @@ async fn the_name_that_a_client_asks_for_picks_the_route() {
 #[tokio::test]
 async fn the_bytes_of_a_route_without_tls_are_not_changed() {
     let fabric = Arc::new(Fabric::default());
-    let listener = Arc::new(IngressListener::new(vec![plain("ssh")], Arc::clone(&fabric) as Arc<dyn IngressBackend>));
+    let listener = listen(vec![plain("ssh")], &fabric);
     let (mut client, serving) = connect(&listener);
     client.write_all(b"\x16\x03\x01 not a handshake").await.unwrap();
     client.shutdown().await.unwrap();
@@ -157,7 +178,7 @@ async fn a_client_that_never_finishes_its_handshake_is_dropped() {
     let authority = Authority::new();
     let fabric = Arc::new(Fabric::default());
     let route = with_tls("web", "web.example", &authority, &fabric);
-    let listener = Arc::new(IngressListener::new(vec![route], Arc::clone(&fabric) as Arc<dyn IngressBackend>));
+    let listener = listen(vec![route], &fabric);
     let (mut client, serving) = connect(&listener);
     client.write_all(b"\x16\x03\x01").await.unwrap();
     // The clock of this test is paused and only moves when nothing else is left to do, so this minute passes only if no timer of the listener ends the connection first.
