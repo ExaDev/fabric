@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::net::Ipv6Addr;
 
+use ed25519_dalek::VerifyingKey;
+use fabric_schema::cose::CoseSignEnvelope;
 use fabric_schema::identity::{
     EndpointRecord, EndpointState, EntityId, FabricId, FaultDomainTuple, HostId, MemberId,
 };
@@ -191,6 +193,24 @@ impl VipDirectory {
             }
         }
         state.underlays.insert(key);
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    /// Lets the one of `signers` whose fabric owns the address of the `PeeringGrant` in `envelope` send from it until the grant expires.
+    ///
+    /// # Errors
+    ///
+    /// When a signature is missing, the grant expired at `now_ms`, or it does not name the fabric of this host.
+    pub(crate) fn install_peering_grant(
+        &self,
+        envelope: &CoseSignEnvelope,
+        signers: [(HostId, VerifyingKey); 2],
+        now_ms: u64,
+    ) -> FabricResult<()> {
+        let hosts = signers.map(|(host, _)| host);
+        self.controller
+            .install_peering_grant(envelope, &signers.into(), &hosts, now_ms)?;
         self.changed.send_replace(());
         Ok(())
     }
