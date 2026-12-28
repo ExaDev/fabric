@@ -1289,6 +1289,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prost",
  "rcgen",
+ "rustix",
  "rustls",
  "ruzstd",
  "serde",

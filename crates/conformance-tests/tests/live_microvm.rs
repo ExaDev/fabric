@@ -1127,3 +1127,31 @@ async fn a_guest_uses_some_of_its_vcpus_while_all_stay_online() {
     assert_eq!(host.ask_agent(&vm, &GuestAgentReq::SetOnlineVcpus { count: 3 }), GuestAgentResp::Ack);
     assert_eq!(host.sh(&vm, online).await, "0-2\n");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn the_agent_of_a_guest_counts_the_record_locks_that_its_programs_hold() {
+    let host = Host::start(None).await;
+    let vm = host.boot("locker").await;
+    let locks = || match host.ask_agent(&vm, &GuestAgentReq::Telemetry) {
+        GuestAgentResp::Telemetry { posix_locks, .. } => posix_locks,
+        other => panic!("{other:?}"),
+    };
+    let become_held = async |expected| {
+        let limit = Duration::from_secs(60);
+        let counted = tokio::time::timeout(limit, async {
+            while locks() != Some(expected) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(counted.await.is_ok(), "{:?} instead of {expected}", locks());
+    };
+
+    assert_eq!(locks(), Some(0));
+    host.sh(&vm, "for name in one two; do /bin/guest_probe lock /tmp/$name >/dev/null 2>&1 & done").await;
+    become_held(2).await;
+    host.sh(&vm, "rm /tmp/one").await;
+    become_held(1).await;
+    host.sh(&vm, "rm /tmp/two").await;
+    become_held(0).await;
+}

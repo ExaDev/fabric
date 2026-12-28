@@ -36,3 +36,6 @@ ruzstd = "0.9.1"
 [dev-dependencies]
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client", "gzip-tonic", "gzip-http"] }
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }

@@ -1,6 +1,6 @@
-//! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, and both ends of a TCP connection.
+//! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, both ends of a TCP connection, and one that holds a lock.
 //!
-//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. `keep <address>` takes every connection and `hold <address>` makes one, and both keep them for as long as they run. An address has a port.
+//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. `keep <address>` takes every connection and `hold <address>` makes one, and both keep them for as long as they run. An address has a port. `lock <path>` makes the file and holds a record lock on it until the file is gone.
 
 use std::error::Error;
 use std::io::{Read, Write};
@@ -47,6 +47,17 @@ fn export_to_every_endpoint() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The lock is one of `fcntl`, not the one of `flock` that [`std::fs::File::lock`] takes.
+#[cfg(unix)]
+fn hold_a_lock(path: &str) -> Result<(), Box<dyn Error>> {
+    let file = std::fs::File::create(path)?;
+    rustix::fs::fcntl_lock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+    while std::fs::exists(path)? {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -74,6 +85,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 std::thread::park();
             }
         }
-        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address> | keep <address> | hold <address>".into()),
+        #[cfg(unix)]
+        ["lock", path] => hold_a_lock(path),
+        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address> | keep <address> | hold <address> | lock <path>".into()),
     }
 }
