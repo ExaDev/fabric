@@ -712,16 +712,51 @@ pub fn mints_credit(provider_owner: Option<&PrincipalId>, consumer_owner: Option
     matches!((provider_owner, consumer_owner), (Some(provider), Some(consumer)) if provider != consumer)
 }
 
-/// Mutual-credit bilateral balance checkpoint with anti-hoarding credit/debit limits.
+/// Domain separation of `BalanceCheckpoint` signatures (the `COSE_Sign` external AAD).
+pub const BALANCE_CHECKPOINT_AAD: &[u8] = b"fabric/ledger/balance-checkpoint/v1";
+
+/// Content type of a signed `BalanceCheckpoint` payload.
+pub const BALANCE_CHECKPOINT_CONTENT_TYPE: &str = "application/fabric-balance-checkpoint+cbor";
+
+/// The newest receipt of one chain that a [`BalanceCheckpoint`] covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct CoveredChain {
+    #[n(1)]
+    pub provider_host_id: HostId,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub workload_id: [u8; 16],
+    #[n(3)]
+    pub receipt_seq: u64,
+    /// [`UsageReceipt::chain_hash`] of that receipt.
+    #[n(4)]
+    pub receipt_hash: Digest32,
+}
+
+/// The newest storage settlement of one storer that a [`BalanceCheckpoint`] covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct CoveredSettlement {
+    #[n(1)]
+    pub storer_host_id: HostId,
+    #[n(2)]
+    pub pos_challenge_epoch: u64,
+}
+
+/// What two hosts owe each other after the receipts and settlements that it covers, exchanged as a `COSE_Sign` envelope that both hosts or a quorum sign.
+///
+/// Once a ledger has committed it, the balance follows from it and from later records alone, so what it covers can be reclaimed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct BalanceCheckpoint {
+    /// Position in the chain of checkpoints of the two hosts, starting at `FIRST_EPOCH`.
     #[n(1)]
     pub checkpoint_epoch: u64,
     #[n(2)]
     pub creditor_host: HostId,
     #[n(3)]
     pub debtor_host: HostId,
+    /// What the debtor owes, never negative.
     #[n(4)]
     pub net_balance_units: i64,
     #[n(5)]
@@ -730,6 +765,26 @@ pub struct BalanceCheckpoint {
     pub max_debit: u64,
     #[n(7)]
     pub k_factor: u32,
+    /// [`Self::chain_hash`] of the checkpoint before this one, or `CHAIN_START` for the first.
+    #[n(8)]
+    pub prev_checkpoint_hash: Digest32,
+    /// Every chain between the two hosts, in strictly ascending order of provider and workload.
+    #[n(9)]
+    pub covered_chains: Vec<CoveredChain>,
+    /// By each of the two hosts that stored for the other, in strictly ascending order.
+    #[n(10)]
+    pub covered_settlements: Vec<CoveredSettlement>,
+}
+
+impl BalanceCheckpoint {
+    pub const FIRST_EPOCH: u64 = 1;
+    pub const CHAIN_START: Digest32 = Digest32([0; 32]);
+
+    /// Digest that the next checkpoint of the same two hosts carries as `prev_checkpoint_hash`.
+    pub fn chain_hash(&self) -> Result<Digest32, SchemaError> {
+        let bytes = minicbor::to_vec(self).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
+        Ok(Digest32(*blake3::hash(&bytes).as_bytes()))
+    }
 }
 
 /// One lender's share of a borrow-drain plan.

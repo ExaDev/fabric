@@ -5,10 +5,13 @@
 //! - Usage between two fabrics admitted only under a `PeeringGrant` that is in force
 //! - Credit minted only when `provider_owner_principal != consumer_root_owner_principal` and both are known
 //! - Proxy wall-clock & TEE `SecureTSC`/`PMC` upper-bound validation
-//! - Bilateral `max_bilateral_credit` + `K * max_debit` anti-wash-trading caps & `BalanceCheckpoint`
+//! - Bilateral `max_bilateral_credit` + `K * max_debit` anti-wash-trading caps
+//! - `BalanceCheckpoint` rollups ([`checkpoint`]) that both hosts or a quorum sign, after which Loop 1 reclaims the records that they cover
 //! - `StorageSettlementReceipt` settlement (credit follows the same owner rule as `UsageReceipt`), `reciprocity_boost`, `requeue_waive`, & `fabric drain --borrow`
 //! - Metering windows ([`windows`]) that throttle a workload whose consumer does not counter-sign within `T_receipt_grace`
 
+pub mod checkpoint;
+mod wal;
 pub mod windows;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +21,7 @@ use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
-    BalanceCheckpoint, BorrowAllocation, BorrowDrainPlan, CoseSignEnvelope, LedgerLogRecord,
+    BorrowAllocation, BorrowDrainPlan, CoseSignEnvelope, LedgerLogRecord,
     PeeringGrant, ResourceUsage, StorageSettlementReceipt, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE,
     UsageReceipt, mints_credit,
 };
@@ -27,6 +30,10 @@ use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, UsageLedger};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
+
+use checkpoint::{Checkpoints, Covered, Uncovered};
+use wal::Wal;
+pub use wal::Reclaimed;
 
 /// Quantitative bounds enforced on every metered window receipt and bilateral balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +95,7 @@ pub struct WorkloadMeter {
 }
 
 /// Newest admitted receipt of one `(provider_host_id, workload_id)` chain.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChainHead {
     seq: u64,
     hash: Digest32,
@@ -108,9 +115,9 @@ struct LedgerState {
     seen_settlements: BTreeSet<[u8; 16]>,
     /// Oriented bilateral net credit: `balances[(a, b)]` > 0 means `a` has net credit owed by `b`.
     bilateral_balances: BTreeMap<(HostId, HostId), i64>,
-    last_checkpoint_epoch: BTreeMap<(HostId, HostId), u64>,
+    checkpoints: Checkpoints,
     last_pos_epoch: BTreeMap<(HostId, HostId), u64>,
-    wal: Vec<LedgerLogRecord>,
+    wal: Wal,
     audit: Vec<LedgerAuditEntry>,
 }
 
@@ -243,7 +250,7 @@ impl FabricLedger {
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
-        append_wal_and_audit(
+        let seq = append_wal_and_audit(
             &mut guard,
             "requeue_waive",
             provider,
@@ -253,6 +260,8 @@ impl FabricLedger {
             at_boot,
             workload_id.to_vec(),
         );
+        let waiver = Uncovered { seq, earner: provider, units: 0, covered_by: Covered::Next };
+        guard.checkpoints.add(waiver, consumer);
         Ok(())
     }
 
@@ -348,12 +357,13 @@ impl FabricLedger {
         })
     }
 
+    /// The records that are not reclaimed, oldest first.
     pub fn wal_records(&self) -> FabricResult<Vec<LedgerLogRecord>> {
         let guard = self
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
-        Ok(guard.wal.clone())
+        Ok(guard.wal.records())
     }
 
     pub fn audit_log(&self) -> FabricResult<Vec<LedgerAuditEntry>> {
@@ -364,23 +374,13 @@ impl FabricLedger {
         Ok(guard.audit.clone())
     }
 
-    /// Cryptographically verify the entire BLAKE3-linked WAL chain (`prev_record_digest` integrity).
+    /// Verify that every record links to the one before it (`prev_record_digest`), across what was reclaimed. Returns how many records there are.
     pub fn verify_wal_chain(&self) -> FabricResult<usize> {
         let guard = self
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
-        let mut expected_prev = Digest32([0u8; 32]);
-        for rec in &guard.wal {
-            if rec.prev_record_digest != expected_prev {
-                return Err(FabricError::InvalidState(format!(
-                    "WAL prev_record_digest mismatch at seq {}",
-                    rec.seq
-                )));
-            }
-            expected_prev = hash_wal_record(rec);
-        }
-        Ok(guard.wal.len())
+        guard.wal.verify()
     }
 
     /// Admit a receipt as [`UsageLedger::record_window_receipt`] does, with `now` as the time on the boot clock of this host.
@@ -443,7 +443,7 @@ impl FabricLedger {
                 hash: receipt_hash,
             },
         );
-        append_wal_and_audit(
+        let seq = append_wal_and_audit(
             &mut guard,
             "usage_receipt",
             provider,
@@ -453,6 +453,9 @@ impl FabricLedger {
             receipt.window_end_boot,
             signed_envelope_cbor,
         );
+        let head = ChainHead { seq: receipt.receipt_seq, hash: receipt_hash };
+        let covered_by = Covered::Receipt { workload_id: receipt.workload_id, head };
+        guard.checkpoints.add(Uncovered { seq, earner: provider, units, covered_by }, consumer);
         Ok(())
     }
 }
@@ -492,55 +495,8 @@ impl UsageLedger for FabricLedger {
         Ok(env)
     }
 
-    async fn commit_balance_checkpoint(&self, checkpoint: BalanceCheckpoint) -> FabricResult<()> {
-        if checkpoint.net_balance_units.unsigned_abs() > checkpoint.max_bilateral_credit {
-            return Err(FabricError::Denied(
-                "BalanceCheckpoint exceeds max_bilateral_credit".into(),
-            ));
-        }
-        let max_agg = u64::from(checkpoint.k_factor).saturating_mul(checkpoint.max_debit);
-        if checkpoint.net_balance_units.unsigned_abs() > max_agg {
-            return Err(FabricError::Denied(
-                "BalanceCheckpoint exceeds K * max_debit".into(),
-            ));
-        }
-
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
-        let pair = (checkpoint.creditor_host, checkpoint.debtor_host);
-        let prev_epoch = guard.last_checkpoint_epoch.get(&pair).copied().unwrap_or(0);
-        if checkpoint.checkpoint_epoch <= prev_epoch {
-            return Err(FabricError::InvalidState(format!(
-                "non-monotonic BalanceCheckpoint epoch {} <= {prev_epoch}",
-                checkpoint.checkpoint_epoch
-            )));
-        }
-        guard
-            .last_checkpoint_epoch
-            .insert(pair, checkpoint.checkpoint_epoch);
-        guard
-            .bilateral_balances
-            .insert((checkpoint.creditor_host, checkpoint.debtor_host), checkpoint.net_balance_units);
-        guard.bilateral_balances.insert(
-            (checkpoint.debtor_host, checkpoint.creditor_host),
-            -checkpoint.net_balance_units,
-        );
-
-        let raw_cbor = minicbor::to_vec(&checkpoint)
-            .map_err(|e| FabricError::InvalidState(format!("encode BalanceCheckpoint: {e}")))?;
-        append_wal_and_audit(
-            &mut guard,
-            "balance_checkpoint",
-            checkpoint.creditor_host,
-            checkpoint.debtor_host,
-            checkpoint.net_balance_units,
-            false,
-            BootTime::now(),
-            raw_cbor,
-        );
-        Ok(())
+    async fn commit_balance_checkpoint(&self, envelope: CoseSignEnvelope) -> FabricResult<()> {
+        self.commit_checkpoint(&envelope)
     }
 
     async fn settle_storage_byte_hours(
@@ -604,7 +560,7 @@ impl UsageLedger for FabricLedger {
 
         let raw_cbor = minicbor::to_vec(&settlement)
             .map_err(|e| FabricError::InvalidState(format!("encode settlement: {e}")))?;
-        append_wal_and_audit(
+        let seq = append_wal_and_audit(
             &mut guard,
             "storage_settlement",
             settlement.storer_host_id,
@@ -613,6 +569,11 @@ impl UsageLedger for FabricLedger {
             false,
             BootTime::now(),
             raw_cbor,
+        );
+        let covered_by = Covered::Settlement { pos_challenge_epoch: settlement.pos_challenge_epoch };
+        guard.checkpoints.add(
+            Uncovered { seq, earner: settlement.storer_host_id, units, covered_by },
+            settlement.owner_host_id,
         );
         Ok(())
     }
@@ -760,16 +721,7 @@ fn enforce_caps_locked(
     Ok(())
 }
 
-fn hash_wal_record(rec: &LedgerLogRecord) -> Digest32 {
-    let mut h = blake3::Hasher::new();
-    h.update(b"fabric/ledger/wal/v1");
-    h.update(&rec.seq.to_le_bytes());
-    h.update(&rec.recorded_at_boot.as_millis().to_le_bytes());
-    h.update(&rec.prev_record_digest.0);
-    h.update(&rec.signed_envelope_cbor);
-    Digest32(*h.finalize().as_bytes())
-}
-
+/// Returns the number of the record.
 #[allow(clippy::too_many_arguments)]
 fn append_wal_and_audit(
     state: &mut LedgerState,
@@ -780,18 +732,8 @@ fn append_wal_and_audit(
     requeue_waive: bool,
     recorded_at_boot: BootTime,
     signed_envelope_cbor: Vec<u8>,
-) {
-    let seq = u64::try_from(state.wal.len()).unwrap_or(u64::MAX).saturating_add(1);
-    let prev_record_digest = state
-        .wal
-        .last()
-        .map_or(Digest32([0u8; 32]), hash_wal_record);
-    state.wal.push(LedgerLogRecord {
-        seq,
-        recorded_at_boot,
-        prev_record_digest,
-        signed_envelope_cbor,
-    });
+) -> u64 {
+    let seq = state.wal.append(recorded_at_boot, signed_envelope_cbor);
     state.audit.push(LedgerAuditEntry {
         seq,
         kind: kind.to_string(),
@@ -801,6 +743,7 @@ fn append_wal_and_audit(
         requeue_waive,
         recorded_at_boot,
     });
+    seq
 }
 
 /// Record the key and the fabric of a host, `None` for the fabric of this ledger.
