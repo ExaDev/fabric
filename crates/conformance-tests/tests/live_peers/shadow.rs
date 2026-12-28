@@ -11,7 +11,7 @@ const EPOCH_MS: u64 = 50;
 /// Writes over the same data a few times, so that later epochs have to carry pages that earlier ones had, and leaves a digest of the last.
 const REWRITE: &str = "for i in 1 2 3 4; do dd if=/dev/urandom of=/run/data bs=1M count=8 conv=notrunc 2> /dev/null; sleep 0.2; done; sha256sum /run/data";
 
-async fn shadow_of_session(node: &Node) -> Option<ShadowLiveStatus> {
+pub async fn shadow_of_session(node: &Node) -> Option<ShadowLiveStatus> {
     match node.ask(DaemonControlReq::VmShadowStatus { vm_name: Some(SESSION.into()) }).await {
         DaemonControlResp::VmShadowStatus(sessions) => sessions.into_iter().next(),
         other => panic!("{}: {other:?}", node.name),
