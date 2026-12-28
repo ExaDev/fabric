@@ -104,8 +104,13 @@ impl Node {
 
     /// End `fabricd` at once, as a host that goes down does. The microVMs that it started go on until the test ends.
     pub fn stop(&self) {
-        let killed = Command::new("kill").args(["-KILL", &self.fabricd.id().to_string()]).status().unwrap();
-        assert!(killed.success(), "{}: {killed}", self.name);
+        self.signal("KILL");
+    }
+
+    /// Send `fabricd` the signal called `name`.
+    pub fn signal(&self, name: &str) {
+        let sent = Command::new("kill").args([&format!("-{name}"), &self.fabricd.id().to_string()]).status().unwrap();
+        assert!(sent.success(), "{}: {name}: {sent}", self.name);
     }
 
     pub fn socket(&self) -> PathBuf {
