@@ -102,6 +102,7 @@ fn gate_m20_guest_resumable_stream_survives_vsock_disconnect() {
         assert_eq!(&second, b"PING");
         sock.write_all(b"PONG").unwrap();
         sock.flush().unwrap();
+        assert_eq!(sock.read(&mut second).unwrap(), 0, "the host is done sending");
     });
 
     let stream_id = [0x42u8; 16];
@@ -218,7 +219,10 @@ fn gate_m20_guest_resumable_stream_survives_vsock_disconnect() {
     }
     assert!(got_pong);
     write_frame(&mut host2, &StreamRelayFrame::Fin).unwrap();
-    let _ = agent2.join();
+    // The server closes only now, and the host drops its connection once both are done.
+    while !matches!(read_frame::<_, StreamRelayFrame>(&mut host2).unwrap(), StreamRelayFrame::Fin) {}
+    drop(host2);
+    agent2.join().unwrap();
     srv.join().unwrap();
 }
 
