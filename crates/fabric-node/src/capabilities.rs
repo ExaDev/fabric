@@ -80,6 +80,8 @@ pub const LEASE_RENEWALS: &str = "lease_renewals";
 pub const DORMANT_SESSIONS: &str = "dormant_sessions";
 /// Holds copies and shards of the journals of peers.
 pub const WAL_JOURNAL: &str = "wal_journal";
+/// Templates that clones of a microVM start from.
+pub const VM_TEMPLATES: &str = "vm_templates";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -166,6 +168,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (LEASE_RENEWALS, &[], &[PeerFrameOp::LeaseRenewal]),
     (DORMANT_SESSIONS, &[(64, None)], &[PeerFrameOp::VmDormantRemote, PeerFrameOp::SessionWake]),
     (WAL_JOURNAL, &[], &[PeerFrameOp::WalStore, PeerFrameOp::WalStoreBackground]),
+    (VM_TEMPLATES, &[(65, None), (66, None)], &[]),
 ];
 
 /// Every name, as a daemon reports them.

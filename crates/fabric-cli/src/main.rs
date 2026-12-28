@@ -510,6 +510,23 @@ enum VmSubCmd {
     Stop { vm_id: String },
     /// Let a persistent microVM go dormant. The next connection to it starts it again.
     Dormant { vm_id: String },
+    /// Templates that clones of a microVM start from.
+    #[command(subcommand)]
+    Template(TemplateSubCmd),
+}
+
+#[derive(Subcommand, Debug)]
+enum TemplateSubCmd {
+    /// Capture a microVM of this host as the template of its name, which takes the place of the one before it. Its workload has to have made /run/fabric/template-ready, and nothing outside may be connected to it.
+    Capture {
+        /// The id or the name of the microVM.
+        vm: String,
+    },
+    /// Let clones start from a template no more. Those that run go on.
+    Retire {
+        /// The template, as `capture` prints it.
+        template: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2192,6 +2209,26 @@ async fn dispatch_daemon_or_probe(
                     }
                     DaemonControlResp::Error { message } => Err(message),
                     other => Err(format!("unexpected vm snapshot response: {other:?}")),
+                }
+            }
+            VmSubCmd::Template(command) => {
+                let request = match command {
+                    TemplateSubCmd::Capture { vm } => DaemonControlReq::VmCaptureTemplate { vm },
+                    TemplateSubCmd::Retire { template } => DaemonControlReq::VmRetireTemplate { template },
+                };
+                match send_daemon_request(socket_path, &request).await.map_err(|e| e.to_string())? {
+                    DaemonControlResp::VmTemplate { template, cas_root } => {
+                        let root = hex(&cas_root.0);
+                        Ok(if json {
+                            serde_json::json!({ "template": template, "cas_root": root }).to_string()
+                        } else {
+                            format!("vm template {template} root={root}")
+                        })
+                    }
+                    DaemonControlResp::Ack if json => Ok(serde_json::json!({ "retired": true }).to_string()),
+                    DaemonControlResp::Ack => Ok("vm template retired".into()),
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm template response: {other:?}")),
                 }
             }
             VmSubCmd::Stop { vm_id } => {
