@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use fabric_schema::guest_rpc::{GuestInterface, GuestNetwork, GuestRoute};
+use fabric_schema::guest_rpc::{GuestInterface, GuestNetwork, GuestRoute, NewHardwareAddress};
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 
 /// Where the kernel lists the interfaces.
@@ -30,6 +30,7 @@ pub(crate) mod number {
     pub const RTM_NEWNEIGH: u16 = 28;
 
     pub const IFF_UP: u32 = 1;
+    pub const IFLA_ADDRESS: u16 = 1;
     pub const IFLA_IFNAME: u16 = 3;
     pub const IFLA_MTU: u16 = 4;
 
@@ -117,6 +118,24 @@ pub fn configure(network: &GuestNetwork) -> io::Result<()> {
     Ok(())
 }
 
+/// Give each interface that `changes` names its new hardware address. The kernel lets go of the IPv6 addresses that an interface had, and of whom it knew there.
+///
+/// # Errors
+///
+/// An interface is not there or the kernel refuses. Those before it have their new address then.
+pub fn change_hardware_addresses(changes: &[NewHardwareAddress]) -> io::Result<()> {
+    let socket = route_socket()?;
+    // All are looked up first, since one can get the address that another had.
+    let found: Vec<u32> = changes.iter().map(|change| index_with_mac(&change.from)).collect::<io::Result<_>>()?;
+    for (change, index) in changes.iter().zip(found) {
+        link_state(index, number::IFF_UP, 0).send(&socket, format_args!("take down {}", change.from))?;
+        link_message(index, number::IFF_UP)
+            .attribute(number::IFLA_ADDRESS, &mac_octets(&change.to)?)
+            .send(&socket, format_args!("change the hardware address {} to {}", change.from, change.to))?;
+    }
+    Ok(())
+}
+
 fn route_message(route: &GuestRoute, interface: u32) -> Message {
     let flags = if route.on_link { number::RTNH_F_ONLINK } else { 0 };
     let mut header = vec![
@@ -160,10 +179,15 @@ fn route_message(route: &GuestRoute, interface: u32) -> Message {
 
 /// A message about the interface `index` that brings it up if `up` is [`number::IFF_UP`], and leaves that as it is for 0.
 pub(crate) fn link_message(index: u32, up: u32) -> Message {
+    link_state(index, up, up)
+}
+
+/// A message about the interface `index` that gives those of its flags that are in `changed` their values in `flags`.
+fn link_state(index: u32, changed: u32, flags: u32) -> Message {
     let mut header = vec![0; 4];
     header.extend(index.to_ne_bytes());
-    header.extend(up.to_ne_bytes());
-    header.extend(up.to_ne_bytes());
+    header.extend(flags.to_ne_bytes());
+    header.extend(changed.to_ne_bytes());
     Message::new(number::RTM_NEWLINK, 0, &header)
 }
 

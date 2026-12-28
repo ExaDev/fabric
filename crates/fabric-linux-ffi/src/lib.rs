@@ -14,6 +14,8 @@ pub mod ns_exec;
 pub mod pinned_file;
 pub mod process_state;
 #[cfg(target_os = "linux")]
+pub mod random;
+#[cfg(target_os = "linux")]
 pub mod readiness;
 pub mod root_dir;
 pub mod seccomp;

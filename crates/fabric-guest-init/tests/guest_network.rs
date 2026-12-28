@@ -8,9 +8,10 @@ use std::os::unix::net::UnixStream;
 use std::process::Command;
 
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
-use fabric_guest_init::network::bring_up_loopback;
+use fabric_guest_init::network::{bring_up_loopback, change_hardware_addresses};
 use fabric_schema::guest_rpc::{
     GuestAddress, GuestAgentReq, GuestAgentResp, GuestInterface, GuestNeighbour, GuestNetwork, GuestRoute,
+    NewHardwareAddress,
 };
 
 /// Set for the run of the test inside namespaces of its own.
@@ -56,21 +57,55 @@ fn route(destination: &str, prefix: u8, gateway: Option<&str>, interface: &str) 
     }
 }
 
+/// Run the test `name` again in namespaces of its own, unless this is that run already. Returns whether it is.
+fn in_namespaces(name: &str) -> bool {
+    if std::env::var_os(IN_NAMESPACE).is_some() {
+        sh("mount -t sysfs sysfs /sys");
+        return true;
+    }
+    let again = Command::new("unshare")
+        .args(["--net", "--mount", "--propagation", "private"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--ignored", "--nocapture", name])
+        .env(IN_NAMESPACE, "1")
+        .status()
+        .unwrap();
+    assert!(again.success());
+    false
+}
+
+#[test]
+#[ignore = "takes root"]
+fn a_clone_changes_its_hardware_addresses() {
+    if !in_namespaces("a_clone_changes_its_hardware_addresses") {
+        return;
+    }
+    sh("ip link add eth0 address 02:00:00:00:00:01 type veth peer name far0
+        ip link add eth1 address 02:00:00:00:00:02 type veth peer name far1
+        ip link set far0 up; ip link set far1 up; ip link set eth0 up; ip link set eth1 up
+        ip address add fd00::5/64 dev eth0 nodad");
+    let change = |from: &str, to: &str| NewHardwareAddress { from: from.into(), to: to.into() };
+
+    // One takes the address that the other had.
+    let swapped = [change("02:00:00:00:00:01", "02:00:00:00:00:02"), change("02:00:00:00:00:02", "02:00:00:00:00:03")];
+    change_hardware_addresses(&swapped).unwrap();
+    for (name, mac) in [("eth0", "02:00:00:00:00:02"), ("eth1", "02:00:00:00:00:03")] {
+        let link = sh(&format!("ip -o link show dev {name}"));
+        assert!(link.contains(mac) && link.contains("UP"), "{link}");
+    }
+    let addresses = sh("ip -o -6 address show dev eth0");
+    assert!(!addresses.contains("fd00::5"), "{addresses}");
+
+    let refused = change_hardware_addresses(&[change("02:00:00:00:00:09", "02:00:00:00:00:0a")]).unwrap_err().to_string();
+    assert!(refused.contains("02:00:00:00:00:09"), "{refused}");
+}
+
 #[test]
 #[ignore = "takes root"]
 fn a_guest_takes_over_the_network_it_is_given() {
-    if std::env::var_os(IN_NAMESPACE).is_none() {
-        let again = Command::new("unshare")
-            .args(["--net", "--mount", "--propagation", "private"])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "--ignored", "--nocapture", "a_guest_takes_over_the_network_it_is_given"])
-            .env(IN_NAMESPACE, "1")
-            .status()
-            .unwrap();
-        assert!(again.success());
+    if !in_namespaces("a_guest_takes_over_the_network_it_is_given") {
         return;
     }
-    sh("mount -t sysfs sysfs /sys");
 
     bring_up_loopback().unwrap();
     let loopback = sh("ip -o address show dev lo");

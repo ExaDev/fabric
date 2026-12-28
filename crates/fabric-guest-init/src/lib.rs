@@ -8,6 +8,8 @@ pub mod active_vcpus;
 pub mod agent;
 #[cfg(unix)]
 pub mod binds;
+#[cfg(target_os = "linux")]
+mod clone;
 #[cfg(unix)]
 mod commands;
 pub mod cvm_restore;

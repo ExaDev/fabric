@@ -30,6 +30,16 @@ pub const ROOTFS_IMAGE_READ_BYTES: u32 = 128 * 1024;
 #[cbor(transparent)]
 pub struct GuestExecId(#[cbor(with = "minicbor::bytes")] pub [u8; 16]);
 
+/// A network interface that gets another hardware address, both as six hexadecimal bytes with colons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct NewHardwareAddress {
+    #[n(1)]
+    pub from: String,
+    #[n(2)]
+    pub to: String,
+}
+
 /// Request sent from host `fabricd` to the guest `AF_VSOCK` agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub enum GuestAgentReq {
@@ -269,6 +279,15 @@ pub enum GuestAgentReq {
     /// Make the guest a template that clones can start from. Its workload has to be warm, which it says with the file [`TEMPLATE_READY_PATH`]. The agent stops the workloads as `FreezeWorkloads` does, takes back what is swapped to the host, closes the telemetry connections, and sees to it that nothing connects the guest with anything outside it, which a clone would share. Answered with `Ack` while the workloads are stopped, and they stay so until `ThawWorkloads`. After an `Error`, which names the connections that are open, the workloads go on if they did before. An agent that does not know this refuses it.
     #[n(28)]
     PrepareTemplate,
+    /// Make this guest differ from the one whose memory it was started from, while its workloads are stopped: the random numbers of its kernel depend on `seed` from now on, and its network interfaces have other hardware addresses, and by those other addresses. Answered with `Ack` once that is so. An agent that does not know this refuses it.
+    #[n(29)]
+    Diverge {
+        /// 32 random bytes that no other guest gets.
+        #[cbor(n(0), with = "minicbor::bytes")]
+        seed: Vec<u8>,
+        #[n(1)]
+        addresses: Vec<NewHardwareAddress>,
+    },
 }
 
 /// The file that a workload makes once it is warm, so that clones of its guest start warm.

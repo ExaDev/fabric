@@ -634,8 +634,9 @@ fn stage_in_ram_fabric_seams() {
     let _ = fs::write("/etc/resolv.conf", "nameserver 127.0.0.53\noptions edns0\n");
 }
 
+/// Ask for an address on the interface that is not that of the fabric, if there is one. What it had goes.
 #[cfg(target_os = "linux")]
-fn configure_guest_virtio_net() {
+pub(crate) fn configure_guest_virtio_net() {
     // Nothing answers DHCP on the interface of the fabric, whose address comes from the host.
     let has_dhcp = |name| matches!(crate::fabric_net::is_fabric_nic(name), Ok(false));
     if has_dhcp("eth0") {
