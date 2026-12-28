@@ -642,6 +642,7 @@ fn serve_shell_session_pty<S: DuplexStream>(
     let (prog, args) = chosen
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
+    let _served = Served::session(prog);
     let start_argument = command.start_argument(&admission)?;
 
     let init_pty = (|| -> io::Result<(std::fs::File, String, std::fs::File)> {
@@ -860,6 +861,7 @@ fn serve_shell_session<S: DuplexStream>(
     let (prog, args) = chosen
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty shell argv"))?;
+    let _served = Served::session(prog);
 
     let mut cmd_sh = Command::new(prog);
     cmd_sh
@@ -1011,8 +1013,48 @@ impl ResumableStreamInner {
     }
 }
 
+/// What each [`Served`] is.
+static SERVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Something outside that a program of this guest talks with through the agent, for as long as it does.
+struct Served(String);
+
+impl Served {
+    fn new(what: String) -> Self {
+        SERVED.lock().unwrap_or_else(PoisonError::into_inner).push(what.clone());
+        Self(what)
+    }
+
+    /// A connection to the program at `address`.
+    fn dial(address: &str) -> Self {
+        Self::new(format!("a connection from outside to {address}"))
+    }
+
+    /// A session that runs `program`.
+    fn session(program: &str) -> Self {
+        Self::new(format!("a session that runs {program}"))
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(this) = served.iter().position(|what| *what == self.0) {
+            served.swap_remove(this);
+        }
+    }
+}
+
+/// Everything outside that a program of this guest talks with through the agent, in words. A connection whose host is away and may resume it is among them.
+#[cfg(target_os = "linux")]
+pub(crate) fn served() -> Vec<String> {
+    SERVED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 struct ResumableGuestStream {
     stream_id: [u8; 16],
+    /// Until the program has closed the connection. The host may not know that yet.
+    served: Mutex<Option<Served>>,
     tcp: TcpStream,
     /// Held from the moment that bytes of the host count as received until the program was sent them. A connection that was replaced can still wait for the program, and what the next one brings goes after that.
     writing: Mutex<()>,
@@ -1066,6 +1108,7 @@ fn run_resumable_tcp_reader(entry: Arc<ResumableGuestStream>) {
             Ok(0) | Err(_) => {
                 // A host that is not connected now is told when it resumes the stream.
                 if let Ok(mut g) = entry.inner.lock() {
+                    entry.served.lock().unwrap_or_else(PoisonError::into_inner).take();
                     g.is_program_done = true;
                     g.send_fin();
                 }
@@ -1190,6 +1233,7 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
         let tx_writer: Box<dyn Write + Send> = Box::new(stream.try_clone_stream()?);
         let entry = Arc::new(ResumableGuestStream {
             stream_id,
+            served: Mutex::new(Some(Served::dial(addr))),
             tcp,
             writing: Mutex::new(()),
             inner: Mutex::new(ResumableStreamInner {
@@ -1297,6 +1341,7 @@ fn serve_tcp_dial_resumable<S: DuplexStream>(
 }
 
 fn serve_tcp_dial<S: DuplexStream>(mut stream: S, addr: &str) -> io::Result<()> {
+    let _served = Served::dial(addr);
     let mut tcp = match TcpStream::connect(addr) {
         Ok(t) => t,
         Err(e) => {
@@ -1544,10 +1589,17 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
         }
         GuestAgentReq::ThawWorkloads { unix_ms } => {
             #[cfg(target_os = "linux")]
-            let thawed = crate::freeze::thaw_workloads(unix_ms);
+            let thawed = crate::template::thaw(unix_ms);
             #[cfg(not(target_os = "linux"))]
             let thawed = Err(io::Error::other(format!("only Linux starts its workloads again, at {unix_ms}")));
             acknowledge(&mut stream, thawed)?;
+        }
+        GuestAgentReq::PrepareTemplate => {
+            #[cfg(target_os = "linux")]
+            let prepared = crate::template::prepare(Path::new(fabric_schema::guest_rpc::TEMPLATE_READY_PATH));
+            #[cfg(not(target_os = "linux"))]
+            let prepared = Err(io::Error::other("only Linux makes a template of itself"));
+            acknowledge(&mut stream, prepared)?;
         }
         GuestAgentReq::Telemetry => {
             let (online_vcpus, total_vcpus) = {
@@ -2121,11 +2173,7 @@ fn send_fleet_unix(_path: &str, _req: &GuestFleetReq) -> io::Result<GuestFleetRe
 
 #[cfg(target_os = "linux")]
 fn send_fleet_vsock(req: &GuestFleetReq) -> io::Result<GuestFleetResp> {
-    use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
-    let mut s = vsock::VsockStream::connect_with_cid_port(
-        vsock::VMADDR_CID_HOST,
-        HOST_FLEET_VSOCK_PORT,
-    )?;
+    let mut s = crate::host_link::connect()?;
     write_frame(&mut s, req)?;
     if matches!(
         req,
@@ -2184,6 +2232,33 @@ mod tests {
         std::fs::create_dir(root.path().join("etc")).unwrap();
         std::fs::write(root.path().join("etc/passwd"), PASSWD).unwrap();
         assert_eq!(Account::of(1000, root.path()).home, "/srv/app");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_that_is_away_is_served_until_the_program_closes_the_connection() {
+        let program = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = program.local_addr().unwrap().to_string();
+        let stream_id = *b"closed by itself";
+        let (mut host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let dialled = address.clone();
+        let agent = std::thread::spawn(move || {
+            serve_tcp_dial_resumable(guest, &dialled, stream_id, [0; 32], false, 0, [0; 32])
+        });
+        assert_eq!(read_frame::<_, GuestAgentResp>(&mut host).unwrap(), GuestAgentResp::StreamReady);
+        let (connection, _) = program.accept().unwrap();
+        drop(host);
+        agent.join().unwrap().unwrap();
+        let is_served = || served().contains(&format!("a connection from outside to {address}"));
+        assert!(is_served());
+
+        drop(connection);
+        // The host can still come back for the end of the stream, so the stream itself stays.
+        let stream = Arc::clone(&resumable_streams().lock().unwrap()[&stream_id]);
+        while !stream.inner.lock().unwrap().is_program_done {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!is_served());
     }
 
     #[test]

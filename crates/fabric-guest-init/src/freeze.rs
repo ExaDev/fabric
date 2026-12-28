@@ -35,6 +35,25 @@ pub fn thaw_workloads(unix_ms: u64) -> io::Result<()> {
     rustix::fs::sync();
     let caches = Path::new("/proc/sys/vm/drop_caches");
     in_file(caches, fs::write(caches, "3"))?;
+    start_workloads()
+}
+
+/// Whether every workload was stopped and not started again since.
+pub(crate) fn are_stopped() -> io::Result<bool> {
+    for group in workloads()? {
+        if !is_frozen(&group)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Start the workloads again in a guest that went on running, whose clock and caches are right.
+///
+/// # Errors
+///
+/// A control group did not take it. Some workloads may be stopped still.
+pub fn start_workloads() -> io::Result<()> {
     for group in workloads()? {
         set_frozen(&group, false)?;
     }
