@@ -765,18 +765,57 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use fabric_proxy::ingress::IngressRoute;
+    use fabric_schema::guest_rpc::{GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
+    use tokio::net::{TcpStream, UnixListener};
     use tokio::sync::Semaphore;
     use tokio::task::JoinSet;
 
     use crate::daemon::tests::{enrolled_pair_with, track_fake_vm};
-    use crate::daemon::{BindState, DaemonControlReq, DaemonControlResp, HeldBind};
+    use crate::daemon::{
+        BindState, DaemonControlReq, DaemonControlResp, HeldBind, read_framed_bytes, write_framed_bytes,
+    };
     use crate::ingress::tests::{control, echo, free_address, serve_guest, until};
     use crate::offload::tests::without_boot_files;
     use crate::routes::Route;
     use crate::warm_vms::WarmBoot;
     use crate::workspace::LocalHostCapabilities;
+
+    /// Like [`serve_guest`], but for the telemetry, in which the agent would count the locks of the machine that runs the test.
+    fn serve_guest_with(vsock: &Path, locks: Arc<Mutex<Option<u32>>>) {
+        let agent = vsock.with_extension("agent");
+        serve_guest(&agent);
+        let listener = UnixListener::bind(vsock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut host, _)) = listener.accept().await {
+                let (agent, locks) = (agent.clone(), locks.clone());
+                tokio::spawn(async move {
+                    let mut connect = [0; b"CONNECT 5000\n".len()];
+                    host.read_exact(&mut connect).await.unwrap();
+                    host.write_all(b"OK 5000\n").await.unwrap();
+                    let asked = read_framed_bytes(&mut host).await.unwrap();
+                    if minicbor::decode(&asked).is_ok_and(|asked: GuestAgentReq| matches!(asked, GuestAgentReq::Telemetry)) {
+                        let telemetry = GuestAgentResp::Telemetry {
+                            online_vcpus: 1,
+                            total_vcpus: 1,
+                            mem_total_bytes: 0,
+                            mem_available_bytes: 0,
+                            swap_total_bytes: 0,
+                            swap_used_bytes: 0,
+                            psi_cpu_bp: 0,
+                            psi_mem_bp: 0,
+                            posix_locks: *lock(&locks),
+                        };
+                        return write_framed_bytes(&mut host, &minicbor::to_vec(&telemetry).unwrap()).await.unwrap();
+                    }
+                    let mut guest = FabricDaemon::vsock_connect_stream(&agent, GUEST_AGENT_VSOCK_PORT).await.unwrap();
+                    write_framed_bytes(&mut guest, &asked).await.unwrap();
+                    // Either side can end the connection.
+                    let _ = tokio::io::copy_bidirectional(&mut host, &mut guest).await;
+                });
+            }
+        });
+    }
 
     /// Runs the agent of a guest in place of a microVM.
     #[derive(Debug)]
@@ -787,6 +826,8 @@ mod tests {
         /// A guest comes up only while this has a permit.
         gate: Semaphore,
         broken: AtomicBool,
+        /// What the agents of the guests say of the locks that their programs hold.
+        locks: Arc<Mutex<Option<u32>>>,
     }
 
     impl FakeVmm {
@@ -796,7 +837,7 @@ mod tests {
 
         async fn run(&self, daemon: &FabricDaemon, name: &str, number: u8) -> String {
             let vsock = self.dir.join(format!("guest-{number}.sock"));
-            serve_guest(&vsock);
+            serve_guest_with(&vsock, self.locks.clone());
             let id = track_fake_vm(daemon, [number; 16], Some(name), vsock).await;
             let mut vms = daemon.vms.lock().await;
             let vm = vms.get_mut(&id).unwrap();
@@ -852,6 +893,7 @@ mod tests {
             started: Mutex::default(),
             gate: Semaphore::new(1),
             broken: AtomicBool::new(false),
+            locks: Arc::new(Mutex::new(Some(0))),
         });
         let caps = || LocalHostCapabilities {
             default_kernel: portable.then(|| "kernel".into()),
@@ -1053,6 +1095,28 @@ mod tests {
         assert_eq!(on_record()[&fleet.session].0, fleet.lease(a).await);
         ask(fleet.addresses[0]).await.unwrap();
         assert!(on_record().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_guest_holds_a_lock_goes_dormant_once_that_is_released() {
+        let fleet = fleet(false).await;
+        let [a, _] = &fleet.hosts;
+        // The second is an agent that does not say what locks there are.
+        for (locks, reason) in [(Some(2), "holds 2 POSIX locks"), (None, "does not say whether it holds POSIX locks")] {
+            *lock(&fleet.vmm.locks) = locks;
+            // The connections of the clients before can take a moment to end.
+            until(reason, async || {
+                let refused = a.vm_dormant(&fleet.session).await.expect_err("the session goes dormant");
+                refused.to_string().contains(reason)
+            })
+            .await;
+            assert_eq!(fleet.lease(a).await.phase, None);
+            assert_eq!(ask(fleet.addresses[1]).await.unwrap(), "question");
+        }
+        assert!(fleet.vmm.started().is_empty(), "the session ran on");
+
+        *lock(&fleet.vmm.locks) = Some(0);
+        fleet.go_dormant().await;
     }
 
     #[tokio::test]
