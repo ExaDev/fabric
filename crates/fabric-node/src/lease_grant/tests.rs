@@ -16,6 +16,10 @@ fn at(ms: u64) -> BootTime {
     BootTime::from_millis(1_000_000 + ms)
 }
 
+fn of_three() -> Authorities {
+    vec![host(1), host(2), host(3)].into()
+}
+
 fn token(seq: u64) -> FencingToken {
     FencingToken::new(0, seq)
 }
@@ -26,7 +30,7 @@ fn run_out() -> BootTime {
 }
 
 fn take_from(authorities: &[HostId], seq: u64) -> LeaseAsk {
-    LeaseAsk::Take { key: key(), token: token(seq), ttl_ms: TTL_MS, authorities: authorities.to_vec(), successor: None }
+    LeaseAsk::Take { key: key(), token: token(seq), ttl_ms: TTL_MS, authorities: authorities.to_vec().into(), successor: None }
 }
 
 fn take(seq: u64) -> LeaseAsk {
@@ -118,7 +122,7 @@ fn only_the_successor_that_the_holder_named_takes_a_lease_that_has_not_run_out()
         key: key(),
         token: token(1),
         ttl_ms: TTL_MS,
-        authorities: vec![host(1), host(2), host(3)],
+        authorities: vec![host(1), host(2), host(3)].into(),
         successor: Some(host(3)),
     };
     assert_eq!(vote(&mut ledger, 2, &naming, at(1)), Verdict::Granted);
@@ -144,7 +148,7 @@ fn no_lease_is_longer_than_the_longest_or_has_an_authority_twice() {
         key: key(),
         token: token(1),
         ttl_ms,
-        authorities: authorities.iter().copied().map(host).collect(),
+        authorities: authorities.iter().copied().map(host).collect::<Vec<_>>().into(),
         successor: None,
     };
     let longest = LeaseTimingPolicy::default().t_max_ms;
@@ -237,11 +241,11 @@ impl Fabric {
     }
 
     async fn takes(self: &Arc<Self>, from: u8, reaches: &[u8], known: u64) -> FabricResult<Taken> {
-        take_lease(&self.side(from, reaches), &key(), &[host(1), host(2), host(3)], token(known), TTL_MS).await
+        take_lease(&self.side(from, reaches), &key(), &of_three(), token(known), TTL_MS).await
     }
 
-    async fn renews(self: &Arc<Self>, from: u8, reaches: &[u8], seq: u64) -> Result<BootTime, NotRenewed> {
-        renew_lease(&self.side(from, reaches), &key(), &[host(1), host(2), host(3)], token(seq), TTL_MS, None).await
+    async fn renews(self: &Arc<Self>, from: u8, reaches: &[u8], seq: u64) -> Result<Renewed, NotRenewed> {
+        renew_lease(&self.side(from, reaches), &key(), &of_three(), token(seq), TTL_MS, None).await
     }
 }
 
@@ -304,7 +308,7 @@ async fn a_holder_learns_whether_it_has_lost_its_lease_or_only_its_authorities()
     assert_eq!(lost.recorded.unwrap().token, second.token);
 
     // The microVM ran elsewhere in between, so the old token stays worth nothing after that host gave the lease back.
-    release_lease(&fabric.side(2, &[2, 3]), &key(), &[host(1), host(2), host(3)], second.token).await;
+    release_lease(&fabric.side(2, &[2, 3]), &key(), &of_three(), second.token).await;
     assert!(fabric.renews(1, &[1, 2, 3], first).await.unwrap_err().is_lost);
 }
 
@@ -314,8 +318,122 @@ async fn a_host_that_picks_other_authorities_asks_those_that_the_lease_has() {
     let first = fabric.takes(1, &[1, 2, 3], 0).await.unwrap();
     fabric.ledgers().insert(host(4), GrantLedger::default());
     fabric.set_now(run_out());
-    let picked = [host(2), host(3), host(4)];
+    let picked = vec![host(2), host(3), host(4)].into();
     let taken = take_lease(&fabric.side(4, &[1, 2, 3, 4]), &key(), &picked, token(0), TTL_MS).await.unwrap();
-    assert_eq!(taken.authorities, [host(1), host(2), host(3)]);
+    assert_eq!(taken.authorities, of_three());
     assert!(taken.token > first.token);
+}
+
+/// The authorities `current`, and those that the lease moves to.
+fn moving(current: &[u8], next: &[u8]) -> Authorities {
+    let hosts = |ids: &[u8]| ids.iter().copied().map(host).collect::<Vec<_>>();
+    Authorities::from(hosts(current)).begin_move(hosts(next))
+}
+
+/// A fabric that host 1 began alone, with the lease of it, and that the hosts 2, 3 and 4 have joined.
+async fn grown() -> Arc<Fabric> {
+    let fabric = Fabric::new();
+    fabric.ledgers().insert(host(4), GrantLedger::default());
+    take_lease(&fabric.side(1, &[1]), &key(), &vec![host(1)].into(), token(0), TTL_MS).await.unwrap();
+    fabric
+}
+
+#[tokio::test]
+async fn a_lease_that_one_host_decided_on_moves_to_three_that_let_it_run_out() {
+    let fabric = grown().await;
+    let everybody = fabric.side(1, &[1, 2, 3, 4]);
+    let joint = moving(&[1], &[2, 3, 4]);
+    let begun = renew_lease(&everybody, &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    assert!(begun.may_finish_move);
+    let next = joint.finish_move().unwrap();
+    renew_lease(&everybody, &key(), &next, token(3), TTL_MS, None).await.unwrap();
+
+    let other = fabric.side(2, &[2, 3, 4]);
+    take_lease(&other, &key(), &next, token(3), TTL_MS).await.unwrap_err();
+    fabric.set_now(run_out());
+    take_lease(&other, &key(), &next, token(3), TTL_MS).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_move_waits_for_all_of_the_next_authorities_and_until_then_the_old_ones_decide() {
+    let fabric = grown().await;
+    let joint = moving(&[1], &[2, 3, 4]);
+    let begun = renew_lease(&fabric.side(1, &[1, 2, 3]), &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    assert!(!begun.may_finish_move, "host 4 has not heard of it");
+    // A lease that one host decided on does not run out, so those that it moves to cannot take it without the old one.
+    fabric.set_now(run_out());
+    let others = fabric.side(2, &[2, 3, 4]);
+    for asked in [joint.clone(), vec![host(2), host(3), host(4)].into()] {
+        take_lease(&others, &key(), &asked, token(2), TTL_MS).await.unwrap_err();
+    }
+    renew_lease(&fabric.side(1, &[1]), &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+}
+
+/// Whether the holder and another host both have the lease after a split in the second step of a move, of which so many authorities `heard`. The holder reaches those in `near`, and the other host the rest and, if it `has_old`, the host 1, which decided before the move.
+async fn both_have_it(heard: u8, near: u8, has_old: bool, is_holder_first: bool) -> bool {
+    let fabric = Fabric::new();
+    fabric.ledgers().insert(host(4), GrantLedger::default());
+    fabric.takes(1, &[1, 2, 3], 0).await.unwrap();
+    let joint = moving(&[1, 2, 3], &[2, 3, 4]);
+    let next = joint.finish_move().unwrap();
+    let begun = renew_lease(&fabric.side(1, &[1, 2, 3, 4]), &key(), &joint, token(2), TTL_MS, None).await.unwrap();
+    assert!(begun.may_finish_move);
+    let told: Vec<u8> = (2..2 + heard).collect();
+    // It has a majority or not. From here on the holder counts only the next ones.
+    drop(renew_lease(&fabric.side(1, &told), &key(), &next, token(3), TTL_MS, None).await);
+
+    let (mine, mut theirs): (Vec<u8>, Vec<u8>) = (2..=4).partition(|id| near & (1 << (id - 2)) != 0);
+    if has_old {
+        theirs.push(1);
+    }
+    fabric.set_now(run_out());
+    let holds = async || renew_lease(&fabric.side(1, &mine), &key(), &next, token(3), TTL_MS, None).await.is_ok();
+    let takes = async || {
+        let mut taken = false;
+        for asked in [of_three(), joint.clone(), next.clone()] {
+            taken |= take_lease(&fabric.side(9, &theirs), &key(), &asked, token(3), TTL_MS).await.is_ok();
+        }
+        taken
+    };
+    let (held, taken) = if is_holder_first {
+        (holds().await, takes().await)
+    } else {
+        let taken = takes().await;
+        (holds().await, taken)
+    };
+    held && taken
+}
+
+#[tokio::test]
+async fn in_a_move_only_one_side_of_a_split_has_the_lease() {
+    for heard in 0..=3 {
+        for near in 0..8 {
+            for (has_old, is_holder_first) in [(false, false), (false, true), (true, false), (true, true)] {
+                let both = both_have_it(heard, near, has_old, is_holder_first).await;
+                assert!(!both, "{heard} {near:03b} {has_old} {is_holder_first}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_authority_that_missed_a_move_takes_part_in_the_next_one() {
+    // It has a lease of its own from before, which nothing ends.
+    let mut ledger = GrantLedger::default();
+    assert_eq!(vote(&mut ledger, 2, &take_from(&[host(1), host(2)], 1), at(0)), Verdict::Granted);
+    let moved = Authorities::from(vec![host(1), host(2)]).begin_move(vec![host(2), host(3), host(4)]).finish_move().unwrap();
+    let back = moved.begin_move(vec![host(1), host(2), host(3)]);
+    let ask = LeaseAsk::Take { key: key(), token: token(9), ttl_ms: TTL_MS, authorities: back, successor: None };
+    assert_eq!(vote(&mut ledger, 3, &ask, at(1)), Verdict::Granted);
+    assert_eq!(vote(&mut ledger, 2, &take_from(&[host(1), host(2)], 10), at(2)), Verdict::OtherAuthorities);
+}
+
+#[test]
+fn a_host_refuses_authorities_that_contradict_what_it_heard_of() {
+    let known = Authorities::from(vec![host(7)]);
+    let ledger = GrantLedger::default();
+    assert!(ledger.contradicts(&take(1), Some(&known)));
+    assert!(!ledger.contradicts(&take(1), Some(&of_three())));
+    assert!(!ledger.contradicts(&take(1), None));
+    assert!(!granted().contradicts(&take(1), Some(&known)), "what it recorded itself counts");
 }

@@ -544,7 +544,7 @@ impl FabricDaemon {
                 lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
                 active_vm_id_hex: Some(vm_id_hex.to_string()),
                 phase: None,
-                authorities: self.vm_leases.authorities(name),
+                decided: self.vm_leases.decided(name),
                 ..woken.clone()
             };
             leases.insert(name.clone(), (lease.clone(), BootTime::now().as_millis()));

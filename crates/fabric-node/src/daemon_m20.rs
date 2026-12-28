@@ -728,7 +728,7 @@ impl FabricDaemon {
                 active_vm_id_hex: Some(vm_id_hex.to_string()),
                 workspace_manifest_cbor: Vec::new(),
                 phase: None,
-                authorities: self.vm_leases.authorities(vm_name),
+                decided: self.vm_leases.decided(vm_name),
             };
             let now_ms = BootTime::now().as_millis();
             leases.insert(vm_name.to_string(), (lease.clone(), now_ms));
