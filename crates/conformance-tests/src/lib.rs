@@ -6,7 +6,8 @@ use ed25519_dalek::SigningKey;
 use fabric_schema::clock::LeaseTimingPolicy;
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::{
-    CoseSign1Envelope, CoseSignEnvelope, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt,
+    BALANCE_CHECKPOINT_AAD, BalanceCheckpoint, CoseSign1Envelope, CoseSignEnvelope, USAGE_RECEIPT_AAD,
+    USAGE_RECEIPT_CONTENT_TYPE, UsageReceipt,
 };
 use fabric_schema::exec::{
     DroppedCapabilities, HermeticMemoizeKey, MemoizeOutput, MemoizeStdin, MemoizeTarget,
@@ -678,8 +679,16 @@ impl UsageLedger for InMemoryUsageLedger {
 
     async fn commit_balance_checkpoint(
         &self,
-        _checkpoint: fabric_schema::cose::BalanceCheckpoint,
+        envelope: CoseSignEnvelope,
     ) -> FabricResult<()> {
+        let checkpoint: BalanceCheckpoint = minicbor::decode(&envelope.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode BalanceCheckpoint: {e}")))?;
+        let (creditor, debtor) = (checkpoint.creditor_host, checkpoint.debtor_host);
+        let keys = self.parties.iter().map(|(id, party)| (*id, party.signing_key.verifying_key())).collect();
+        envelope.verify_ed25519_all(&keys, &[creditor, debtor], BALANCE_CHECKPOINT_AAD)?;
+        if self.query_balance(creditor, debtor).await? != checkpoint.net_balance_units {
+            return Err(FabricError::Denied("the checkpoint states another balance".into()));
+        }
         Ok(())
     }
 

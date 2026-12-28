@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use fabric_schema::clock::{BootTime, ClockSourceKind};
 use fabric_schema::cose::{
-    BalanceCheckpoint, CoseSign1Envelope, CoseSignEnvelope, StorageSettlementReceipt, UsageReceipt,
+    CoseSign1Envelope, CoseSignEnvelope, StorageSettlementReceipt, UsageReceipt,
 };
 use fabric_schema::exec::{
     HermeticMemoizeKey, MemoizeEntry, MemoizeOutput, MemoizeStdin, MemoizeTarget, ProcessAttributes,
@@ -690,7 +690,10 @@ pub trait UsageLedger: Send + Sync {
         receipt: &UsageReceipt,
         counter_signer: HostId,
     ) -> FabricResult<CoseSignEnvelope>;
-    async fn commit_balance_checkpoint(&self, checkpoint: BalanceCheckpoint) -> FabricResult<()>;
+    /// Commit a `BalanceCheckpoint` payload signed under `BALANCE_CHECKPOINT_AAD` by the two hosts it is between, or by a quorum.
+    ///
+    /// It states the balance that this ledger has after the records it covers, so a commit changes no balance. An envelope that is refused leaves the ledger unchanged.
+    async fn commit_balance_checkpoint(&self, envelope: CoseSignEnvelope) -> FabricResult<()>;
     async fn settle_storage_byte_hours(&self, settlement: StorageSettlementReceipt) -> FabricResult<()>;
     async fn query_balance(&self, a: HostId, b: HostId) -> FabricResult<i64>;
     async fn check_bilateral_and_debit_caps(&self, a: HostId, b: HostId, delta: i64) -> FabricResult<bool>;
