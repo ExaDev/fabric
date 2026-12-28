@@ -1,9 +1,11 @@
 //! What a small object costs the disks of the three hosts that journal it, by the count of the kernel. That count is of the whole process, which runs the three daemons, so this file has one test.
 #![cfg(target_os = "linux")]
 
+mod journal_hosts;
+
 use std::fs;
 
-use fabric_node::daemon::{DaemonConfig, FabricDaemon};
+use journal_hosts::enrolled;
 
 const OBJECT: usize = 4096;
 const OBJECTS: u64 = 128;
@@ -29,23 +31,7 @@ async fn a_small_object_costs_the_same_however_many_came_before_it() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // The path of a socket is short.
     let sockets = tempfile::tempdir().unwrap();
-    let mut daemons: Vec<FabricDaemon> = Vec::new();
-    for name in ["a", "b", "c"] {
-        let config = DaemonConfig {
-            state_dir: dir.path().join(name),
-            node_name: name.into(),
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            socket_path: sockets.path().join(name),
-            bootstrap_peers: Vec::new(),
-        };
-        let daemon = FabricDaemon::start(config).await.unwrap();
-        for other in &daemons {
-            other.enroll_peer(daemon.identity().host_id).await.unwrap();
-            daemon.enroll_peer(other.identity().host_id).await.unwrap();
-            daemon.join_peer(&other.listen_addr().to_string()).await.unwrap();
-        }
-        daemons.push(daemon);
-    }
+    let daemons = enrolled(3, dir.path(), sockets.path()).await;
 
     let mut costs = Vec::new();
     for object in 0..OBJECTS {
