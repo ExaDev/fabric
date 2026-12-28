@@ -22,6 +22,8 @@ pub mod freeze;
 #[cfg(unix)]
 pub mod held_connection;
 #[cfg(target_os = "linux")]
+mod host_link;
+#[cfg(target_os = "linux")]
 pub mod intercept;
 #[cfg(unix)]
 pub mod loopback;
@@ -50,7 +52,11 @@ pub mod rootfs;
 pub mod seams;
 #[cfg(unix)]
 pub mod secrets;
+#[cfg(target_os = "linux")]
+pub mod sock_diag;
 pub mod swap;
+#[cfg(target_os = "linux")]
+pub mod template;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{EntityId, FabricId, MemberId, derive_entity_id, derive_wg_vip};

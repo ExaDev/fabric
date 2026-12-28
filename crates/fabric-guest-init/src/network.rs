@@ -242,7 +242,7 @@ pub(crate) struct Message {
 
 impl Message {
     /// Length of the header of a netlink message.
-    const HEADER: usize = 16;
+    pub(crate) const HEADER: usize = 16;
 
     pub(crate) fn new(kind: u16, flags: u16, header: &[u8]) -> Self {
         let mut body = header.to_vec();
@@ -259,9 +259,8 @@ impl Message {
         self.attribute(kind, &[value.as_bytes(), &[0]].concat())
     }
 
-    /// Send it and wait until the kernel has done what `what` names.
-    pub(crate) fn send(self, socket: &OwnedFd, what: impl Display) -> io::Result<()> {
-        let failed = |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    /// Send it without waiting for the answer. Returns how many bytes it has.
+    pub(crate) fn ask(self, socket: &OwnedFd) -> io::Result<usize> {
         let length = u32::try_from(Self::HEADER + self.body.len()).map_err(io::Error::other)?;
         let mut bytes = length.to_ne_bytes().to_vec();
         bytes.extend(self.kind.to_ne_bytes());
@@ -269,10 +268,15 @@ impl Message {
         // The sequence number and the sender. There is only one request at a time, and the kernel fills in the sender.
         bytes.extend([0; 8]);
         bytes.extend(self.body);
-        rustix::net::send(socket, &bytes, SendFlags::empty()).map_err(|e| failed(e.into()))?;
+        Ok(rustix::net::send(socket, &bytes, SendFlags::empty())?)
+    }
 
+    /// Send it and wait until the kernel has done what `what` names.
+    pub(crate) fn send(self, socket: &OwnedFd, what: impl Display) -> io::Result<()> {
+        let failed = |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+        let sent = self.ask(socket).map_err(failed)?;
         // The answer to a failed request has that request in it.
-        let mut answer = vec![0; bytes.len() + 1024];
+        let mut answer = vec![0; sent + 1024];
         let (received, _) =
             rustix::net::recv(socket, &mut answer[..], RecvFlags::empty()).map_err(|e| failed(e.into()))?;
         let unexpected = || failed(io::Error::new(io::ErrorKind::InvalidData, "an unknown answer of the kernel"));
