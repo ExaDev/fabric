@@ -158,10 +158,12 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .new_cas_root;
 
     let base_ckpt = dag
-        .record_checkpoint(None, "sla".into(), root, 2, None, None, BTreeMap::new())
+        .record_checkpoint(&cas, None, "sla".into(), root, None, None, BTreeMap::new())
+        .await
         .unwrap();
     let fork_ckpt = dag
-        .fork_cow(&base_ckpt.checkpoint_id, "sla-fork".into(), 3, None)
+        .fork_cow(&cas, &base_ckpt.checkpoint_id, "sla-fork".into(), None)
+        .await
         .unwrap();
     // Copy-on-write is structural: the fork records the same CAS root (no extent is copied)
     // and links back to its source, so its cost does not scale with the checkpoint's size.
@@ -204,23 +206,24 @@ async fn gate_i6_quantitative_sla_benchmarks() {
     // 4. Nested overlay depth `<= 16` bound check & fixed $O(1)$ OTel ring under 1000-record flood
     let max_overlay_depth = fabric_checkpoint::MAX_OVERLAY_DEPTH;
     let mut prev = Some(base_ckpt.checkpoint_id);
-    for d in 1..=max_overlay_depth {
+    for _ in 0..max_overlay_depth {
         let node = dag
             .record_checkpoint(
+                &cas,
                 prev.clone(),
                 "sla-depth".into(),
                 root,
-                u64::from(d) + 10,
                 prev,
                 Some("live-lower".into()),
                 BTreeMap::new(),
             )
+            .await
             .unwrap();
         prev = Some(node.checkpoint_id);
     }
     let deepest = prev.unwrap();
     assert_eq!(dag.overlay_depth(&deepest), max_overlay_depth);
-    let refused = dag.fork_cow(&deepest, "sla-too-deep".into(), 1_000, Some("live-lower".into()));
+    let refused = dag.fork_cow(&cas, &deepest, "sla-too-deep".into(), Some("live-lower".into())).await;
     assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
 
     let otel = OtelRingStore::open(tmp.path(), 32).unwrap();

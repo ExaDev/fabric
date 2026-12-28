@@ -4,9 +4,11 @@ use cascade_leasefs::LocalCasLeaseStore;
 use fabric_checkpoint::kvm_snapshot::PIECE_BYTES;
 use fabric_checkpoint::{CHECKPOINT_ABI, CheckpointDag};
 use fabric_schema::clock::LeaseTimingPolicy;
+use fabric_schema::lease::Digest32;
 use fabric_traits::CasLeaseStore;
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::Arc;
 
 const COMMITS: usize = 12;
 const FIRST_BAD: usize = 5;
@@ -16,41 +18,39 @@ async fn bisect_finds_the_first_bad_checkpoint_of_a_history() {
     let dir = tempfile::tempdir().unwrap();
     let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
     let cas: &dyn CasLeaseStore = &store;
+    // The first epoch belongs to the store itself.
+    cas.advance_fsync_epoch().await.unwrap();
     let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
     let workspace = dir.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
 
     let mut ids: Vec<String> = Vec::new();
-    let mut epoch = 10;
     for step in 0..COMMITS {
         let state = if step >= FIRST_BAD { "BUG" } else { "ok" };
         fs::write(workspace.join("app.txt"), format!("step={step} {state}\n")).unwrap();
         fs::write(workspace.join("ignore.tmp"), b"noise").unwrap();
         let root = cas.ingest_tree(&workspace).await.unwrap();
-        epoch += 1;
         let node = dag
             .record_checkpoint(
+                cas,
                 ids.last().cloned(),
                 "sess-main".into(),
                 root,
-                epoch,
                 None,
                 None,
                 BTreeMap::from([("vault_secret_ref/api".into(), "secret://k/1".into())]),
             )
+            .await
             .unwrap();
         ids.push(node.checkpoint_id);
     }
 
-    let stale = dag.record_checkpoint(
-        ids.last().cloned(),
-        "sess-main".into(),
-        dag.get(&ids[0]).unwrap().cas_root,
-        1,
-        None,
-        None,
-        BTreeMap::new(),
-    );
+    let older_dir = tempfile::tempdir().unwrap();
+    let older = LocalCasLeaseStore::open(older_dir.path(), LeaseTimingPolicy::default()).unwrap();
+    let root = dag.get(&ids[0]).unwrap().cas_root;
+    let stale = dag
+        .record_checkpoint(&older, ids.last().cloned(), "sess-main".into(), root, None, None, BTreeMap::new())
+        .await;
     assert!(stale.is_err(), "an fsync epoch behind the checkpoints must be refused");
 
     let found = dag
@@ -85,10 +85,52 @@ async fn bisect_finds_the_first_bad_checkpoint_of_a_history() {
     assert!(!view.join("ignore.tmp").exists());
 
     let fork = dag
-        .fork_cow(&ids[FIRST_BAD], "sess-fork".into(), epoch + 1, Some("snapshot".into()))
+        .fork_cow(cas, &ids[FIRST_BAD], "sess-fork".into(), Some("snapshot".into()))
+        .await
         .unwrap();
     assert!(fork.egress_blocked);
     assert!(!fork.metadata.contains_key("vault_secret_ref/api"));
+}
+
+/// Each writer has a graph of its own, as another process would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkpoints_that_are_recorded_at_the_same_time_are_all_kept() {
+    const WRITERS: usize = 8;
+    const RECORDS: usize = 25;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap());
+    store.advance_fsync_epoch().await.unwrap();
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let store = Arc::clone(&store);
+            let mut dag = CheckpointDag::open(dir.path(), 2 * WRITERS * RECORDS).unwrap();
+            tokio::spawn(async move {
+                let mut parent = None;
+                for _ in 0..RECORDS {
+                    let (session, root) = (format!("sess-{writer}"), Digest32([0; 32]));
+                    let node = dag
+                        .record_checkpoint(store.as_ref(), parent, session, root, None, None, BTreeMap::new())
+                        .await
+                        .unwrap();
+                    parent = Some(node.checkpoint_id);
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap();
+    }
+
+    let dag = CheckpointDag::open(dir.path(), 2 * WRITERS * RECORDS).unwrap();
+    for writer in 0..WRITERS {
+        let mut next = dag.latest_for_session(&format!("sess-{writer}"));
+        let mut recorded = 0;
+        while let Some(node) = next {
+            recorded += 1;
+            next = node.parent_id.as_deref().and_then(|parent| dag.get(parent));
+        }
+        assert_eq!(recorded, RECORDS, "of writer {writer}");
+    }
 }
 
 /// Checkpoints of the snapshots of one VM, whose guest writes to one page between two of them.
