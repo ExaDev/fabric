@@ -5,6 +5,7 @@
 //! - [`node_bound`]: moves of `core.kvm` sessions between hosts, and the devices passed through to them
 //! - [`RoamingSessionManager`](roaming::RoamingSessionManager) (`fabric untether` / `fabric tether` + `@offline` reconciliation)
 
+pub mod arbiter_lease;
 pub mod bundle;
 mod capabilities;
 pub mod daemon;
