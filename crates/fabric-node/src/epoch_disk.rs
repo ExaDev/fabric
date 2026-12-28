@@ -50,7 +50,7 @@ impl EpochDisk {
             if known == Some(stamp) {
                 return Ok(None);
             }
-            let is_settled = stamp.1.elapsed().is_ok_and(|age| age > LONGEST_TICK);
+            let is_settled = is_settled(stamp.1, SystemTime::now());
             let copy = copy_at_once(&disk, &path);
             Ok(Some((disk, copy, is_settled.then_some(stamp))))
         });
@@ -79,6 +79,11 @@ impl EpochDisk {
         changes.add_disk_blocks(blocks);
         Ok(())
     }
+}
+
+/// Whether every write after `now` gives a file that was `modified` then another modification time.
+fn is_settled(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified).is_ok_and(|age| age > LONGEST_TICK)
 }
 
 async fn in_background<T: Send + 'static>(work: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> FabricResult<T> {
@@ -162,14 +167,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.ext4");
         fs::write(&path, vec![1; BLOCK]).unwrap();
-        let now = SystemTime::now();
-        let set_time = |time| File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
-        set_time(now);
+        // However long this takes, the tick is not over.
+        let tick = SystemTime::now() + Duration::from_secs(3600);
+        let set_time = || File::options().write(true).open(&path).unwrap().set_modified(tick).unwrap();
+        set_time();
         let mut disk = EpochDisk::new(path.clone(), Vec::new());
         assert_eq!(epoch(&mut disk, || ()).await, [(0, 1)]);
         write(&path, 0, 2);
-        set_time(now);
+        set_time();
         assert_eq!(epoch(&mut disk, || ()).await, [(0, 2)]);
+    }
+
+    #[test]
+    fn a_time_is_settled_once_its_tick_is_over() {
+        let modified = SystemTime::now();
+        assert!(!is_settled(modified, modified - Duration::from_secs(1)));
+        assert!(!is_settled(modified, modified));
+        assert!(!is_settled(modified, modified + LONGEST_TICK));
+        assert!(is_settled(modified, modified + LONGEST_TICK + Duration::from_millis(1)));
     }
 
     #[tokio::test]
