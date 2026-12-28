@@ -289,6 +289,18 @@ pub fn attach_nbd_device<B: NbdBackend>(
     }
 }
 
+/// Bring what is swapped to `dev_path` back into memory, and swap to it no more.
+///
+/// # Errors
+///
+/// `OutOfMemory` when the memory has no room for it. The device stays in use then.
+#[cfg(target_os = "linux")]
+pub fn swapoff_device(dev_path: &str) -> io::Result<()> {
+    let path = std::ffi::CString::new(dev_path)?;
+    // SAFETY: `path` is a valid NUL-terminated C string that outlives the call.
+    if unsafe { libc::swapoff(path.as_ptr()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Enable Linux swap directly via `swapon(2)` without needing external `swapon` or `busybox`.
 pub fn swapon_device(dev_path: &str, discard_pages: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]

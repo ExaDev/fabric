@@ -55,10 +55,11 @@ mod linux_swap {
     use std::fs::OpenOptions;
     use std::io::{self, Read, Seek, SeekFrom, Write};
     use std::process::Command;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     use fabric_linux_ffi::nbd::{NBD_BLOCK_SIZE, NbdBackend, attach_nbd_device, build_swap_v1_header};
-    use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, HOST_FLEET_VSOCK_PORT};
+    use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
 
     use crate::agent::{read_frame, write_frame};
 
@@ -77,10 +78,7 @@ mod linux_swap {
 
         fn ensure_stream(&mut self) -> io::Result<&mut vsock::VsockStream> {
             if self.stream.is_none() {
-                let mut s = vsock::VsockStream::connect_with_cid_port(
-                    vsock::VMADDR_CID_HOST,
-                    HOST_FLEET_VSOCK_PORT,
-                )?;
+                let mut s = crate::host_link::connect()?;
                 write_frame(&mut s, &GuestFleetReq::SwapStream)?;
                 match read_frame::<_, GuestFleetResp>(&mut s)? {
                     GuestFleetResp::StreamReady => {
@@ -159,6 +157,92 @@ mod linux_swap {
         }
     }
 
+    /// The stream to the memory of the fleet, which is there while something is swapped.
+    #[derive(Clone)]
+    struct SharedBackend(Arc<Mutex<VsockSwapBackend>>);
+
+    impl SharedBackend {
+        fn close(&self) {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).stream = None;
+        }
+    }
+
+    impl NbdBackend for SharedBackend {
+        fn read(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).read(offset, len)
+        }
+
+        fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).write(offset, data)
+        }
+
+        fn trim(&mut self, offset: u64, len: usize) -> io::Result<()> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).trim(offset, len)
+        }
+    }
+
+    /// What this guest swaps to.
+    struct Swap {
+        device: String,
+        size_bytes: u64,
+        /// There for the device that has a stream behind it, and not for a disk.
+        backend: Option<SharedBackend>,
+        is_on: bool,
+    }
+
+    impl Swap {
+        fn turn_on(&mut self) -> Result<(), String> {
+            swap_on(&self.device, self.size_bytes, self.backend.is_none())?;
+            self.is_on = true;
+            Ok(())
+        }
+    }
+
+    static SWAP: Mutex<Option<Swap>> = Mutex::new(None);
+
+    /// Swap to `device`, whose contents go, until [`suspend`]. It is the only one that the agent swaps to.
+    ///
+    /// # Errors
+    ///
+    /// The device cannot be written, or the kernel does not take it.
+    pub fn swap_to(device: &str, size_bytes: u64) -> Result<(), String> {
+        begin(device, size_bytes, None)
+    }
+
+    fn begin(device: &str, size_bytes: u64, backend: Option<SharedBackend>) -> Result<(), String> {
+        // Held until the swap is on, so that a suspension finds all of it or nothing.
+        let mut swap = SWAP.lock().unwrap_or_else(PoisonError::into_inner);
+        swap.insert(Swap { device: device.to_owned(), size_bytes, backend, is_on: false }).turn_on()
+    }
+
+    /// Bring everything that this guest has swapped to its host back into its memory, and close the stream that it went through.
+    ///
+    /// # Errors
+    ///
+    /// The memory has no room for it, and the guest swaps on.
+    pub fn suspend() -> io::Result<()> {
+        let mut swap = SWAP.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(swap) = swap.as_mut().filter(|swap| swap.is_on) {
+            fabric_linux_ffi::nbd::swapoff_device(&swap.device)
+                .map_err(|e| io::Error::new(e.kind(), format!("take back what is swapped to the host: {e}")))?;
+            swap.is_on = false;
+            if let Some(backend) = &swap.backend {
+                backend.close();
+            }
+        }
+        Ok(())
+    }
+
+    /// Swap again after [`suspend`]. The host has nothing of this guest then, so the device starts empty.
+    ///
+    /// # Errors
+    ///
+    /// The device cannot be written, and the guest has no swap.
+    pub fn resume() -> Result<(), String> {
+        let mut swap = SWAP.lock().unwrap_or_else(PoisonError::into_inner);
+        swap.as_mut().filter(|swap| !swap.is_on).map_or(Ok(()), Swap::turn_on)
+    }
+
     impl NbdBackend for VsockSwapBackend {
         fn read(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
             match self.read_once(offset, len) {
@@ -203,7 +287,7 @@ mod linux_swap {
     }
 
     /// Load `nbd.ko` and attach `/dev/nbd0` over `AF_VSOCK`.
-    fn attach_nbd(size_bytes: u64) -> Result<(), String> {
+    fn attach_nbd(size_bytes: u64) -> Result<SharedBackend, String> {
         let ko = if Path::new("/run/fabric/lib/nbd.ko").is_file() {
             "/run/fabric/lib/nbd.ko"
         } else {
@@ -223,9 +307,10 @@ mod linux_swap {
         if !Path::new(REMOTE_SWAP_DEVICE).exists() {
             return Err("nbd device missing".into());
         }
-        attach_nbd_device(REMOTE_SWAP_DEVICE, size_bytes, NBD_BLOCK_SIZE, VsockSwapBackend::new())
+        let backend = SharedBackend(Arc::new(Mutex::new(VsockSwapBackend::new())));
+        attach_nbd_device(REMOTE_SWAP_DEVICE, size_bytes, NBD_BLOCK_SIZE, backend.clone())
             .map_err(|e| format!("attach_nbd_device failed: {e}"))?;
-        Ok(())
+        Ok(backend)
     }
 
     /// Write a Linux swap v1 header to `device`, which works with or without mkswap, and swap on it.
@@ -249,14 +334,15 @@ mod linux_swap {
                 .map(|s| parse_cmdline_swap_bytes(&s))
                 .unwrap_or(REMOTE_SWAP_SIZE_BYTES);
             let disk = swap_disk(Path::new("/sys/block")).map(|name| format!("/dev/{name}"));
-            let (device, ready) = match &disk {
-                Some(disk) => (disk.as_str(), swap_on(disk, size_bytes, true)),
+            let (device, backend) = match disk {
+                Some(disk) => (disk, Ok(None)),
                 None => {
                     std::thread::sleep(Duration::from_millis(300));
-                    let attached = attach_nbd(size_bytes);
-                    (REMOTE_SWAP_DEVICE, attached.and_then(|()| swap_on(REMOTE_SWAP_DEVICE, size_bytes, false)))
+                    (REMOTE_SWAP_DEVICE.to_owned(), attach_nbd(size_bytes).map(Some))
                 }
             };
+            let ready = backend.and_then(|backend| begin(&device, size_bytes, backend));
+            let device = device.as_str();
             match ready {
                 Ok(()) => {
                     write_status(device, true, size_bytes, "remote-swap-active");
@@ -268,6 +354,9 @@ mod linux_swap {
         });
     }
 }
+
+#[cfg(target_os = "linux")]
+pub use linux_swap::{resume, suspend, swap_to};
 
 /// Start to set up swap in the memory of the fleet on Linux guests, without waiting for it.
 pub fn spawn_remote_swap() {

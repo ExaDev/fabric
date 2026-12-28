@@ -300,6 +300,7 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 25 | `JoinFabric` | used |
 | 26 | `FreezeWorkloads` | used |
 | 27 | `ThawWorkloads` | used |
+| 28 | `PrepareTemplate` | used |
 
 ## `GuestAgentResp`
 

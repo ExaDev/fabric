@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind, Read, Write};
 
 use ext4_view::Ext4Read;
 use fabric_schema::guest_rpc::{
-    GuestFleetReq, GuestFleetResp, HOST_FLEET_VSOCK_PORT, ROOTFS_IMAGE_READ_BYTES,
+    GuestFleetReq, GuestFleetResp, ROOTFS_IMAGE_READ_BYTES,
 };
 
 use crate::agent::{read_frame, write_frame};
@@ -26,11 +26,7 @@ pub struct RemoteImage<S> {
 impl RemoteImage<vsock::VsockStream> {
     /// The disk of the snapshot with `epoch`, from the host of this microVM.
     pub(super) fn of_host(epoch: u64) -> io::Result<Self> {
-        let host = vsock::VsockStream::connect_with_cid_port(
-            vsock::VMADDR_CID_HOST,
-            HOST_FLEET_VSOCK_PORT,
-        )?;
-        Self::request(host, epoch)
+        Self::request(crate::host_link::connect()?, epoch)
     }
 }
 
