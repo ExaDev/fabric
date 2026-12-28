@@ -36,7 +36,7 @@ use tokio::net::{UnixListener, UnixStream};
 type FleetListener = UnixListener;
 #[cfg(not(unix))]
 type FleetListener = ();
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 use crate::node_bound::size_of_disk;
 use crate::daemon::{
@@ -49,7 +49,7 @@ use crate::daemon_m20::{
     apply_disk_blocks_1mb, apply_ram_pages_to_file, clone_base_disk_if_missing,
     hash_disk_blocks_1mb, read_dirty_disk_blocks_1mb, write_atomic_local,
 };
-use crate::l2_tcp_bridge::bridge_l2_tcp_stream;
+use crate::l2_tcp_bridge::{Ended, bridge_l2_tcp_stream};
 use crate::daemon_swap::{HandoverExtent, SwapHandover};
 use crate::epoch_disk::EpochDisk;
 use crate::gpu_rpc::GpuLease;
@@ -2383,37 +2383,32 @@ impl FabricDaemon {
         Ok(EpochSent { dirty_bytes, collecting, sending })
     }
 
+    /// Whether the microVM is one whose network this host has to speak to, since its guest runs no agent.
+    ///
+    /// Only a microVM that this host knows nothing of has every peer asked, so that a peer that does not answer holds up no stream to a microVM of another.
     pub(crate) async fn can_bridge_core_vmm_net(&self, vm_name_or_id: &str) -> bool {
+        let has_no_agent = |info: &DaemonVmInfo| info.runtime_id == "core.vmm" && info.unmodified == Some(true);
+        let is_it =
+            |info: &&DaemonVmInfo| info.vm_id_hex == vm_name_or_id || info.vm_name.as_deref() == Some(vm_name_or_id);
         if let Some(id) = self.resolve_local_vm_id(vm_name_or_id).await {
-            if self
-                .vms
-                .lock()
-                .await
-                .get(&id)
-                .is_some_and(|v| v.core_vmm_net_socket.is_some() && v.info.unmodified == Some(true))
-            {
-                return true;
-            }
+            return self.vms.lock().await.get(&id).is_some_and(|vm| has_no_agent(&vm.info));
         }
-        if self
-            .remote_vms
-            .lock()
-            .await
-            .values()
-            .any(|r| {
-                (r.info.vm_id_hex == vm_name_or_id
-                    || r.info.vm_name.as_deref() == Some(vm_name_or_id))
-                    && r.info.runtime_id == "core.vmm"
-                    && r.info.unmodified == Some(true)
-            })
-        {
+        if self.remote_vms.lock().await.values().map(|vm| &vm.info).filter(is_it).any(has_no_agent) {
             return true;
         }
-        self.vm_list_fleet().await.iter().any(|info| {
-            (info.vm_id_hex == vm_name_or_id || info.vm_name.as_deref() == Some(vm_name_or_id))
-                && info.runtime_id == "core.vmm"
-                && info.unmodified == Some(true)
-        })
+        if let Some(record) = self.vips.owner(vm_name_or_id).await {
+            let owner = self.peers.lock().await.get(&record.owner_host_id).cloned();
+            if let Some(owner) = owner {
+                let Ok(reply) = self.call_peer_entry(&owner, PeerFrameOp::VmListRemote, Vec::new()).await else {
+                    return false;
+                };
+                let Ok(vms) = minicbor::decode::<Vec<DaemonVmInfo>>(&reply.payload) else { return false };
+                if let Some(info) = vms.iter().find(is_it) {
+                    return has_no_agent(info);
+                }
+            }
+        }
+        self.vm_list_fleet().await.iter().filter(is_it).any(has_no_agent)
     }
 
     /// Connect to the network of a local microVM. What its guest sends there is held in the worker.
@@ -2431,7 +2426,7 @@ impl FabricDaemon {
     }
 
     #[cfg(unix)]
-    async fn open_core_vmm_net_once(
+    pub(crate) async fn open_core_vmm_net_once(
         &self,
         vm_name_or_id: &str,
     ) -> Option<crate::daemon_m16::TcpStreamOrUnix> {
@@ -2566,67 +2561,27 @@ impl FabricDaemon {
         Ok(())
     }
 
+    /// Pass everything between `client` and `port` of a guest without an agent, over `network`, the connection to its network. `interrupted` is told when that is lost and when there is another, and `accepted` when the guest takes the connection of the client.
     #[cfg(unix)]
     pub(crate) async fn bridge_core_vmm_l2_tcp<S>(
         &self,
-        client: S,
+        client: &mut S,
         vm_name_or_id: &str,
         port: u16,
-    ) where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        network: crate::daemon_m16::TcpStreamOrUnix,
+        interrupted: &watch::Sender<bool>,
+        accepted: Option<oneshot::Sender<()>>,
+    ) -> Ended
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let Some(initial) = self.open_core_vmm_net_once(vm_name_or_id).await else {
-            return;
+        let reconnect = || async move {
+            interrupted.send_replace(true);
+            let network = self.open_core_vmm_net_once(vm_name_or_id).await?;
+            interrupted.send_replace(false);
+            Some(BridgeEthStream::from(network))
         };
-        let daemon = self.clone();
-        let vm = vm_name_or_id.to_string();
-        match initial {
-            crate::daemon_m16::TcpStreamOrUnix::Unix(u) => {
-                // Unify into TcpStreamOrUnix enum wrapper implementing AsyncRead+AsyncWrite.
-                bridge_l2_tcp_stream(
-                    client,
-                    port,
-                    BridgeEthStream::Unix(u),
-                    move || {
-                        let d = daemon.clone();
-                        let v = vm.clone();
-                        async move {
-                            d.open_core_vmm_net_once(&v).await.map(|s| match s {
-                                crate::daemon_m16::TcpStreamOrUnix::Unix(us) => {
-                                    BridgeEthStream::Unix(us)
-                                }
-                                crate::daemon_m16::TcpStreamOrUnix::Tcp(ts) => {
-                                    BridgeEthStream::Tcp(ts)
-                                }
-                            })
-                        }
-                    },
-                )
-                .await;
-            }
-            crate::daemon_m16::TcpStreamOrUnix::Tcp(t) => {
-                bridge_l2_tcp_stream(
-                    client,
-                    port,
-                    BridgeEthStream::Tcp(t),
-                    move || {
-                        let d = daemon.clone();
-                        let v = vm.clone();
-                        async move {
-                            d.open_core_vmm_net_once(&v).await.map(|s| match s {
-                                crate::daemon_m16::TcpStreamOrUnix::Unix(us) => {
-                                    BridgeEthStream::Unix(us)
-                                }
-                                crate::daemon_m16::TcpStreamOrUnix::Tcp(ts) => {
-                                    BridgeEthStream::Tcp(ts)
-                                }
-                            })
-                        }
-                    },
-                )
-                .await;
-            }
-        }
+        bridge_l2_tcp_stream(client, port, network.into(), reconnect, accepted).await
     }
 
     pub(crate) async fn test_local_core_vmm_paging(
@@ -2712,6 +2667,16 @@ impl FabricDaemon {
 enum BridgeEthStream {
     Unix(HeldStream),
     Tcp(TcpStream),
+}
+
+#[cfg(unix)]
+impl From<crate::daemon_m16::TcpStreamOrUnix> for BridgeEthStream {
+    fn from(stream: crate::daemon_m16::TcpStreamOrUnix) -> Self {
+        match stream {
+            crate::daemon_m16::TcpStreamOrUnix::Unix(stream) => Self::Unix(stream),
+            crate::daemon_m16::TcpStreamOrUnix::Tcp(stream) => Self::Tcp(stream),
+        }
+    }
 }
 
 #[cfg(unix)]

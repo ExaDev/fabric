@@ -25,6 +25,8 @@ mod epoch_memory;
 pub mod failover;
 mod gpu_rpc;
 mod gpu_session;
+#[cfg(unix)]
+mod guest_streams;
 mod host_sandbox;
 mod host_sleep;
 pub mod host_scheduler;

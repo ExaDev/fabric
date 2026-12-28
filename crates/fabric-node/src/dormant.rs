@@ -759,6 +759,7 @@ mod tests {
 
     use super::*;
 
+    use std::collections::BTreeSet;
     use std::io;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -897,8 +898,9 @@ mod tests {
             name: "web".into(),
             listeners: hosts.each_ref().map(|host| host.identity().host_id).into_iter().zip(addresses).collect(),
             tls: None,
-            vm: session.clone(),
+            vms: BTreeSet::from([session.clone()]),
             port: echo().await,
+            http: false,
         };
         let put = DaemonControlReq::ProxyRoutePut { route: Route::Ingress(route), secret: None };
         assert_eq!(control(a, &put).await, DaemonControlResp::ProxyRouteChanged { unreached: Vec::new() });
@@ -986,6 +988,30 @@ mod tests {
         })
         .await;
         assert!(fleet.lease(b).await.epoch > slept.epoch);
+    }
+
+    #[tokio::test]
+    async fn a_dormant_replica_sleeps_on_while_another_takes_the_clients() {
+        const CLIENTS: usize = 20;
+        let fleet = fleet(false).await;
+        let [a, _] = &fleet.hosts;
+        fleet.go_dormant().await;
+        fleet.vmm.run(a, "awake", 9).await;
+        let address = free_address();
+        let route = IngressRoute {
+            name: "both".into(),
+            listeners: [(a.identity().host_id, address)].into(),
+            tls: None,
+            vms: BTreeSet::from([fleet.session.clone(), "awake".into()]),
+            port: echo().await,
+            http: false,
+        };
+        let put = DaemonControlReq::ProxyRoutePut { route: Route::Ingress(route), secret: None };
+        assert_eq!(control(a, &put).await, DaemonControlResp::ProxyRouteChanged { unreached: Vec::new() });
+        for _ in 0..CLIENTS {
+            assert_eq!(ask(address).await.unwrap(), "question");
+        }
+        assert!(fleet.vmm.started().is_empty());
     }
 
     #[tokio::test]

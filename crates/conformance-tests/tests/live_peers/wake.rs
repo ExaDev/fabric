@@ -69,8 +69,9 @@ async fn addresses(fleet: &Fleet) -> [SocketAddr; 3] {
         name: "wake".into(),
         listeners: listeners.into_iter().collect(),
         tls: None,
-        vm: APP.into(),
+        vms: BTreeSet::from([APP.into()]),
         port: PORT,
+        http: false,
     });
     let put = fleet.app.ask(DaemonControlReq::ProxyRoutePut { route, secret: None }).await;
     assert!(matches!(&put, DaemonControlResp::ProxyRouteChanged { unreached } if unreached.is_empty()), "{put:?}");

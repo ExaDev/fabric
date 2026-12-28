@@ -2,6 +2,9 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use fabric_schema::guest_rpc::StreamRelayFrame;
 use fabric_traits::{FabricError, FabricResult};
@@ -11,9 +14,13 @@ use tokio::task::JoinSet;
 
 use crate::daemon::{read_framed_bytes, write_framed_bytes};
 use crate::daemon_m16::TcpStreamOrUnix;
+use crate::l2_tcp_bridge::Ended;
 
 /// How much of what the client sent is kept until the guest has it. The client waits while there is more.
 const UNACKNOWLEDGED_MAX_BYTES: usize = 512 * 1024;
+
+/// How long nothing arrives over a connection before its other end is asked whether it is still there.
+const ASK_AFTER: Duration = Duration::from_secs(5);
 
 /// Names a stream to the agent of a guest, which may have streams from several hosts.
 pub(crate) fn new_stream_id() -> [u8; 16] {
@@ -68,8 +75,8 @@ enum End {
     Connection,
 }
 
-struct Relay<S> {
-    client: S,
+struct Relay<'a, S> {
+    client: &'a mut S,
     unacknowledged: Unacknowledged,
     /// Number of the last bytes that the client was given, or one more if the guest has said that there are no others.
     received: u64,
@@ -78,11 +85,19 @@ struct Relay<S> {
     is_guest_done: bool,
 }
 
-/// Pass bytes both ways between `client` and the stream that `guest` was opened for. When that connection is lost, `reconnect` is given the number of the last bytes that arrived and returns another connection for the same stream, or `None` to give up.
-pub(crate) async fn relay<S, F>(client: S, guest: TcpStreamOrUnix, mut reconnect: impl FnMut(u64) -> F)
+/// Pass bytes both ways between `client` and the stream that `guest` was opened for. When that connection is lost, `reconnect` is given the number of the last bytes that arrived and returns another connection for the same stream, or `None` to give up. A connection that is silent for long is taken for lost as well if `answers` says that its other end does not answer.
+///
+/// The client is told that the stream is over only if it ended as a whole. Whoever has the client tells it about a loss.
+pub(crate) async fn relay<S, F, A>(
+    client: &mut S,
+    guest: TcpStreamOrUnix,
+    mut reconnect: impl FnMut(u64) -> F,
+    mut answers: impl FnMut() -> A,
+) -> Ended
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: Future<Output = Option<TcpStreamOrUnix>>,
+    A: Future<Output = bool>,
 {
     let mut relay = Relay {
         client,
@@ -93,17 +108,36 @@ where
     };
     let mut next = Some(guest);
     while let Some(guest) = next {
+        // Without its `Fin`, the program was not done with its answer.
+        if relay.run_over(guest, &mut answers).await == End::Stream || relay.is_guest_done {
+            let _ = relay.client.shutdown().await;
+            return Ended::Whole;
+        }
         // A guest does not keep a stream of which one side is done.
-        if relay.run_over(guest).await == End::Stream || relay.is_client_done || relay.is_guest_done {
+        if relay.is_client_done {
             break;
         }
         next = reconnect(relay.received).await;
     }
-    let _ = relay.client.shutdown().await;
+    Ended::Lost
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
-    async fn run_over(&mut self, guest: TcpStreamOrUnix) -> End {
+/// Return once nothing was `heard` for [`ASK_AFTER`] and the other end does not answer either.
+async fn silence<A: Future<Output = bool>>(heard: &AtomicBool, answers: &mut impl FnMut() -> A) {
+    loop {
+        tokio::time::sleep(ASK_AFTER).await;
+        if !heard.swap(false, Ordering::Relaxed) && !answers().await && !heard.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Relay<'_, S> {
+    async fn run_over<A: Future<Output = bool>>(
+        &mut self,
+        guest: TcpStreamOrUnix,
+        answers: &mut impl FnMut() -> A,
+    ) -> End {
         let (from_guest, mut to_guest) = guest.split();
         // Frames are read whatever this side waits for, or both sides could wait for the other to read. The guest sends no more than it may have unacknowledged, which bounds the channel. The task ends with the set.
         let (sender, mut frames) = mpsc::unbounded_channel();
@@ -116,6 +150,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
                 return End::Connection;
             }
         }
+        let heard = AtomicBool::new(false);
+        let mut silence = pin!(silence(&heard, answers));
         let mut buffer = vec![0; 16 * 1024];
         loop {
             let may_send = !self.is_client_done && self.unacknowledged.bytes < UNACKNOWLEDGED_MAX_BYTES;
@@ -136,7 +172,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
                     }
                     Err(_) => return abandon(&mut to_guest).await,
                 },
-                frame = frames.recv() => match frame {
+                () = &mut silence => return End::Connection,
+                frame = frames.recv() => match frame.inspect(|_| heard.store(true, Ordering::Relaxed)) {
                     None => return End::Connection,
                     Some(StreamRelayFrame::Data { seq, ack_seq, payload }) => {
                         self.unacknowledged.acknowledge(ack_seq);
@@ -246,6 +283,10 @@ mod tests {
         None
     }
 
+    async fn there() -> bool {
+        true
+    }
+
     /// `length` bytes that differ from any part of themselves that is moved.
     fn bytes(length: usize) -> Vec<u8> {
         (0..length).map(|at| (at / 251 + at) as u8).collect()
@@ -255,8 +296,8 @@ mod tests {
     async fn an_answer_arrives_after_the_client_is_done_sending() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let guest = open(&listener.local_addr().unwrap().to_string(), new_stream_id(), None).await;
-        let (mut client, host) = duplex(1024);
-        let relayed = tokio::spawn(relay(host, guest, no_reconnect));
+        let (mut client, mut host) = duplex(1024);
+        let relayed = tokio::spawn(async move { relay(&mut host, guest, no_reconnect, there).await });
 
         let (mut program, _) = listener.accept().await.unwrap();
         client.write_all(b"question").await.unwrap();
@@ -276,8 +317,8 @@ mod tests {
     async fn a_client_can_go_on_after_the_program_is_done_sending() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let guest = open(&listener.local_addr().unwrap().to_string(), new_stream_id(), None).await;
-        let (mut client, host) = duplex(1024);
-        tokio::spawn(relay(host, guest, no_reconnect));
+        let (mut client, mut host) = duplex(1024);
+        tokio::spawn(async move { relay(&mut host, guest, no_reconnect, there).await });
 
         let (mut program, _) = listener.accept().await.unwrap();
         program.shutdown().await.unwrap();
@@ -293,8 +334,8 @@ mod tests {
     async fn a_program_sees_that_the_client_is_gone() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let guest = open(&listener.local_addr().unwrap().to_string(), new_stream_id(), None).await;
-        let (client, host) = duplex(1024);
-        let relayed = tokio::spawn(relay(host, guest, no_reconnect));
+        let (client, mut host) = duplex(1024);
+        let relayed = tokio::spawn(async move { relay(&mut host, guest, no_reconnect, there).await });
         let (mut program, _) = listener.accept().await.unwrap();
         drop(client);
         assert_eq!(timeout(HANG, program.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
@@ -310,10 +351,10 @@ mod tests {
         let guest = open(&address, new_stream_id(), None).await;
         let (mut program, _) = listener.accept().await.unwrap();
         let client = TcpStream::connect(&address).await.unwrap();
-        let (host, _) = listener.accept().await.unwrap();
+        let (mut host, _) = listener.accept().await.unwrap();
         client.set_zero_linger().unwrap();
         drop(client);
-        timeout(HANG, relay(host, guest, no_reconnect)).await.unwrap();
+        assert_eq!(timeout(HANG, relay(&mut host, guest, no_reconnect, there)).await.unwrap(), Ended::Whole);
         // The agent would keep a stream for a host that is to come back.
         assert_eq!(timeout(HANG, program.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
     }
@@ -378,15 +419,16 @@ mod tests {
 
         let reconnects = Arc::new(AtomicUsize::new(0));
         let first = breaking(open(&address, stream_id, None).await, 300_000).await;
-        let (client, host) = duplex(64 * 1024);
+        let (client, mut host) = duplex(64 * 1024);
         let count = Arc::clone(&reconnects);
-        tokio::spawn(relay(host, first, move |received| {
+        let reconnect = move |received| {
             let (address, attempt) = (address.clone(), count.fetch_add(1, Ordering::SeqCst));
             async move {
                 let guest = open(&address, stream_id, Some(received)).await;
                 Some(if attempt < 3 { breaking(guest, 900_000).await } else { guest })
             }
-        }));
+        };
+        tokio::spawn(async move { relay(&mut host, first, reconnect, there).await });
         let (program, _) = listener.accept().await.unwrap();
 
         /// Send [`LENGTH`] bytes, and only end that once everything arrived on both sides, since a stream with one side done is not resumed.
@@ -427,14 +469,29 @@ mod tests {
         program.write_all(b"last words").await.unwrap();
         drop(program);
 
-        let (mut client, host) = duplex(1024);
-        tokio::spawn(relay(host, TcpStreamOrUnix::Unix(connection), move |received| {
+        let (mut client, mut host) = duplex(1024);
+        let reconnect = move |received| {
             let address = address.clone();
             async move { Some(open(&address, stream_id, Some(received)).await) }
-        }));
+        };
+        let last = TcpStreamOrUnix::Unix(connection);
+        tokio::spawn(async move { relay(&mut host, last, reconnect, there).await });
         let mut words = String::new();
         timeout(HANG, client.read_to_string(&mut words)).await.unwrap().unwrap();
         assert_eq!(words, "last words");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_is_lost_only_when_its_other_end_does_not_answer() {
+        let (_client, mut host) = duplex(1024);
+        let (connection, _guest) = UnixStream::pair().unwrap();
+        let asked = AtomicUsize::new(0);
+        let answers = || {
+            let answers = asked.fetch_add(1, Ordering::SeqCst) < 3;
+            async move { answers }
+        };
+        let ended = relay(&mut host, TcpStreamOrUnix::Unix(connection.into()), no_reconnect, answers).await;
+        assert_eq!((ended, asked.load(Ordering::SeqCst)), (Ended::Lost, 4));
     }
 
     #[tokio::test]
@@ -480,8 +537,8 @@ mod tests {
         let stream_id = new_stream_id();
         let guest = open(&address, stream_id, None).await;
         // The client stays, and has nothing more to send.
-        let (mut client, host) = duplex(1024);
-        tokio::spawn(relay(host, guest, no_reconnect));
+        let (mut client, mut host) = duplex(1024);
+        tokio::spawn(async move { relay(&mut host, guest, no_reconnect, there).await });
         let (mut program, _) = listener.accept().await.unwrap();
         program.write_all(b"last words").await.unwrap();
         drop(program);
