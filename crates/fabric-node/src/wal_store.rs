@@ -1,10 +1,10 @@
-//! The `1 + m` journal of the CAS objects of this host, with its peers as the other holders, and the part of Loop 1 that compacts it into `(k, m)` stripes (Architecture Layer 2, 1b.2).
+//! The `1 + m` journal of the CAS objects of this host, with its peers as the other holders, and the parts of Loop 1 that compact it into `(k, m)` stripes and repair those (Architecture Layer 2, 1b.2).
 
 use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cascade_leasefs::wal::{Compaction, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
+use cascade_leasefs::wal::{Compaction, Look, Repair, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
@@ -12,13 +12,19 @@ use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::{FabricDaemon, PeerFrameOp};
 
+/// How long an absent host may take to come back before its shards are made up for, while a stripe has more than one parity shard left.
+const TRANSIENT_REBOOT_GRACE_MS: u64 = 30 * 60 * 1_000;
+
 const POLICY: WalPolicy = WalPolicy {
     compact_after_ms: 5 * 60 * 1_000,
     // The longest reboot that Loop 1 waits for before it does the work of a host.
     take_over_after_ms: 60 * 60 * 1_000,
+    repair_after_ms: TRANSIENT_REBOOT_GRACE_MS,
 };
 /// Time between two passes. Short in the tests of this crate, which wait for one.
 const PASS_INTERVAL: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(60) };
+/// Time between two passes that read every shard, to find those whose bytes have changed.
+const SCRUB_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a peer may take for one request, which has a stripe of data at most.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -97,24 +103,37 @@ impl FabricDaemon {
         self.wal.compact(&peers, now).await
     }
 
-    pub(crate) fn spawn_wal_compaction(&self) {
+    /// Make up for the lost shards of the stripes that it is for this host to repair.
+    pub async fn repair_stripes_once(&self, look: Look, now: BootTime) -> FabricResult<Repair> {
+        let peers = DaemonWalPeers { daemon: self, op: PeerFrameOp::WalStoreBackground };
+        self.wal.repair(&peers, look, now).await
+    }
+
+    pub(crate) fn spawn_wal_maintenance(&self) {
         let daemon = self.clone();
         tokio::spawn(async move {
+            let mut scrubbed: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     () = daemon.shutdown_notify.notified() => break,
                     () = tokio::time::sleep(PASS_INTERVAL) => {
-                        daemon.compact_wal_in_background(link_is_metered().await, BootTime::now()).await;
+                        // The first pass reads the shards, since a host may never run for a whole interval.
+                        let is_due = scrubbed.is_none_or(|at| at.elapsed() >= SCRUB_INTERVAL);
+                        let look = if is_due { Look::Contents } else { Look::Presence };
+                        let passed = daemon.maintain_wal(link_is_metered().await, look, BootTime::now()).await;
+                        if passed && look == Look::Contents {
+                            scrubbed = Some(tokio::time::Instant::now());
+                        }
                     }
                 }
             }
         });
     }
 
-    /// Compact unless `metered`, since the shards go to other hosts.
-    async fn compact_wal_in_background(&self, metered: bool, now: BootTime) {
+    /// Compact and repair unless `metered`, since the shards go to other hosts. Returns whether the repair looked at every stripe that it is for this host to repair.
+    async fn maintain_wal(&self, metered: bool, look: Look, now: BootTime) -> bool {
         if metered {
-            return;
+            return false;
         }
         match self.compact_wal_once(now).await {
             Ok(pass) if pass.damaged > 0 => {
@@ -122,6 +141,17 @@ impl FabricDaemon {
             }
             Ok(_) => {}
             Err(e) => eprintln!("fabricd: compact the journal: {e}"),
+        }
+        match self.repair_stripes_once(look, now).await {
+            Ok(pass) if pass.unreadable > 0 => {
+                eprintln!("fabricd: repair stripes: {} have too few shards on the hosts that answer", pass.unreadable);
+                true
+            }
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("fabricd: repair stripes: {e}");
+                false
+            }
         }
     }
 
@@ -232,6 +262,60 @@ mod tests {
         }
     }
 
+    /// The files of the shards that a daemon holds.
+    fn shard_files(daemon: &FabricDaemon) -> Vec<std::path::PathBuf> {
+        let dir = daemon.config.state_dir.join("cas/wal/shards");
+        std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_running_daemon_puts_a_lost_shard_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 4).await;
+        daemons[0].cas_put(&payload(0, 300_000)).await.unwrap();
+        let lost = shard_files(&daemons[2]).remove(0);
+        std::fs::remove_file(&lost).unwrap();
+        let restored = async {
+            while !lost.exists() {
+                tokio::time::sleep(PASS_INTERVAL).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), restored).await.expect("a pass of the daemon");
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_survives_two_losses_after_a_host_is_gone_and_its_stripe_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 5).await;
+        let write = payload(0, 300_000);
+        let (digest, _, _) = daemons[0].cas_put(&write).await.unwrap();
+        let old = shard_files(&daemons[0]).remove(0);
+        let old = old.file_name().unwrap();
+        daemons[0].shutdown();
+        // The old shards go only once the new stripe is durable.
+        let has_a_new_shard = |daemon: &FabricDaemon| {
+            let shards = shard_files(daemon);
+            !shards.is_empty() && shards.iter().all(|shard| shard.file_name() != Some(old))
+        };
+        let repaired = async {
+            while !daemons[1..].iter().all(has_a_new_shard) {
+                tokio::time::sleep(PASS_INTERVAL).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), repaired).await.expect("a pass of the daemons");
+        daemons[1].shutdown();
+        daemons[2].shutdown();
+        for reader in &daemons[3..] {
+            assert!(reader.cas_get(digest).await.unwrap() == write);
+        }
+        for daemon in &daemons[3..] {
+            daemon.shutdown();
+        }
+    }
+
     #[tokio::test]
     async fn no_pass_runs_over_a_metered_link() {
         let tmp = tempfile::tempdir().unwrap();
@@ -241,11 +325,11 @@ mod tests {
         // To the passes that the daemons run themselves, the entries are young.
         let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
         for daemon in &daemons {
-            daemon.compact_wal_in_background(true, aged).await;
+            assert!(!daemon.maintain_wal(true, Look::Contents, aged).await);
         }
         assert!(journal_bytes(&daemons) >= 3 * write.len() as u64);
         for daemon in &daemons {
-            daemon.compact_wal_in_background(false, aged).await;
+            assert!(daemon.maintain_wal(false, Look::Contents, aged).await);
         }
         assert_eq!(journal_bytes(&daemons), 0);
         for daemon in &daemons {

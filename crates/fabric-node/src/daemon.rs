@@ -2774,7 +2774,7 @@ impl FabricDaemon {
         });
 
         daemon.spawn_swap_maintenance();
-        daemon.spawn_wal_compaction();
+        daemon.spawn_wal_maintenance();
         daemon.spawn_gpu_session_renewal();
 
         let failover_daemon = daemon.clone();
