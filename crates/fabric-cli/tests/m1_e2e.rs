@@ -246,3 +246,48 @@ fn a_run_on_a_full_live_lower_stack_is_refused_before_its_command_starts() {
     assert!(stderr.contains("max_overlay_depth"), "{stderr}");
     assert!(!marker.exists(), "the command ran before the overlay was refused");
 }
+
+/// The session below keeps running commands of its own, so nothing that its overlay does may hold it up or reach it.
+#[test]
+fn a_live_overlay_shows_what_the_session_below_writes_while_its_command_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("fabric-state");
+    let fabric = |args: &[&str], script: &str| {
+        let mut command = Command::new(fabric_bin());
+        command.args(["--state-dir", state.to_str().unwrap(), "--json"]).args(args);
+        command.args(["--", "sh", "-c", script]);
+        command
+    };
+    let session_of = |mut command: Command| {
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["session_id"].as_str().unwrap().to_string()
+    };
+    let below = session_of(fabric(&["run"], "echo 1 > shared; echo 1 > deleted; echo 1 > written"));
+    let live = ["run", "--overlay-of", &below, "--overlay-mode", "live-lower"];
+
+    // It waits for what the session below has yet to write, and gives up if that never arrives.
+    let started = dir.path().join("started");
+    let script = format!(
+        "rm deleted; echo above > written; touch '{}'
+        for _ in $(seq 600); do grep -q 2 shared && test -e added && exit 0; sleep 0.1; done; exit 1",
+        started.display()
+    );
+    let mut above = fabric(&live, &script).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    while !started.exists() {
+        assert!(above.try_wait().unwrap().is_none(), "the overlay ended before its command started");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    session_of(fabric(&["exec", &below], "echo 2 > shared; echo 2 > added; echo 2 > deleted; echo 2 > written"));
+    let above = above.wait_with_output().unwrap();
+    assert!(above.status.success(), "the overlay never showed the change below");
+    let above: serde_json::Value = serde_json::from_slice(&above.stdout).unwrap();
+    let above = above["session_id"].as_str().unwrap();
+
+    // Each has its own changes, and the overlay goes on showing those below.
+    let unchanged = "test $(cat shared added deleted written | tr -d '\\n') = 2222; echo 3 > shared; echo 3 > deleted";
+    session_of(fabric(&["exec", &below], unchanged));
+    let own = "test $(cat shared added | tr -d '\\n') = 32 && test ! -e deleted && grep -q above written";
+    session_of(fabric(&["exec", above], own));
+}
