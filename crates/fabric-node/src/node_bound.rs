@@ -192,6 +192,8 @@ pub(crate) mod tests {
             a.vm_migrate(&vm, "b").await.map(drop),
             a.handle_peer_envelope(frame).await.map(drop),
             devices.evacuate_to_host(session, b.identity().host_id).await,
+            // It would lose the device in the same way if it stopped to start on a connection.
+            a.vm_dormant(&vm).await,
         ] {
             let names_device = matches!(&refused, Err(FabricError::HeldNodeBound(why)) if why.contains(GPU));
             assert!(names_device, "{refused:?}");

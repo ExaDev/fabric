@@ -770,7 +770,7 @@ mod tests {
     use tokio::task::JoinSet;
 
     use crate::daemon::tests::{enrolled_pair_with, track_fake_vm};
-    use crate::daemon::{DaemonControlReq, DaemonControlResp};
+    use crate::daemon::{BindState, DaemonControlReq, DaemonControlResp, HeldBind};
     use crate::ingress::tests::{control, echo, free_address, serve_guest, until};
     use crate::offload::tests::without_boot_files;
     use crate::routes::Route;
@@ -1079,6 +1079,31 @@ mod tests {
         let lease = fleet.lease(b).await;
         assert_eq!(lease.owner_host_id, b.identity().host_id);
         assert!(lease.epoch > before);
+    }
+
+    #[tokio::test]
+    async fn a_session_tied_to_its_host_does_not_go_dormant() {
+        let fleet = fleet(false).await;
+        let a = &fleet.hosts[0];
+        let id = a.resolve_local_vm_id(&fleet.session).await.unwrap();
+        let moving = a.begin_vm_migration_guard(&fleet.session).unwrap();
+        let refused = a.vm_dormant(&id).await;
+        assert!(matches!(&refused, Err(FabricError::InvalidState(why)) if why.contains("migration")), "{refused:?}");
+        drop(moving);
+
+        let directory =
+            HeldBind { name: "bind-0".into(), target: "/data".into(), root: None, state: BindState::Mounted };
+        a.vms.lock().await.get_mut(&id).unwrap().binds.held.push(directory);
+        let refused = a.vm_dormant(&id).await;
+        assert!(matches!(&refused, Err(FabricError::Denied(why)) if why.contains("directory")), "{refused:?}");
+        a.vms.lock().await.get_mut(&id).unwrap().binds.held.clear();
+
+        a.vms.lock().await.get_mut(&id).unwrap().info.persistent = None;
+        let refused = a.vm_dormant(&id).await;
+        assert!(matches!(&refused, Err(FabricError::Unsupported(why)) if why.contains("not persistent")), "{refused:?}");
+
+        assert!(a.vms.lock().await.contains_key(&id));
+        assert_eq!(fleet.lease(a).await.phase, None);
     }
 
     #[tokio::test]
