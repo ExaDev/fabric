@@ -197,6 +197,13 @@ fn handle_req(
             }
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
+        CoreVmmWorkerReq::HoldFrames { change } => match inst {
+            Some(vm) => {
+                vm.frames().change(change);
+                (CoreVmmWorkerResp::Ack, false)
+            }
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
         CoreVmmWorkerReq::DetachShare { name } => match inst {
             Some(vm) => match vm.shares().detach(&name) {
                 Ok(()) => (CoreVmmWorkerResp::Ack, false),

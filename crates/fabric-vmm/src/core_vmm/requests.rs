@@ -144,7 +144,8 @@ impl HostFiles {
             | CoreVmmWorkerReq::ResizeMemory { .. }
             | CoreVmmWorkerReq::SetBalloon { .. }
             | CoreVmmWorkerReq::MemoryStatus
-            | CoreVmmWorkerReq::DetachShare { .. } => {}
+            | CoreVmmWorkerReq::DetachShare { .. }
+            | CoreVmmWorkerReq::HoldFrames { .. } => {}
         }
         Ok(files)
     }

@@ -47,6 +47,7 @@ use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
     all(target_os = "linux", target_arch = "aarch64")
 ))]
 use crate::core_vmm::memory::InMemoryRamPager;
+use crate::core_vmm::frame_hold::FrameHold;
 use crate::core_vmm::memory::{BackendRam, CoreVmmMemory, RemoteRamPager};
 use crate::core_vmm::nameservers::Nameservers;
 use crate::core_vmm::pmem::VirtioPmemDevice;
@@ -265,6 +266,7 @@ pub struct CoreVmmInstance {
     threads: Vec<JoinHandle<()>>,
     io_thread: Option<JoinHandle<()>>,
     shares: HostShares,
+    frames: FrameHold,
 }
 
 #[cfg_attr(
@@ -502,6 +504,15 @@ fn listener(files: &mut HostFiles, what: HostFile) -> Result<Option<UnixListener
     Ok(Some(listener))
 }
 
+/// What the devices of a VM have in common with the rest of it.
+#[derive(Default)]
+struct DeviceLinks {
+    shares: HostShares,
+    frames: FrameHold,
+    /// The thread that looks after the devices.
+    device_thread: DeviceThread,
+}
+
 #[cfg_attr(
     not(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -513,8 +524,7 @@ fn build_virtio_devices(
     spec: &CoreVmmBootSpec,
     spi: &Arc<GicSpiShadow>,
     hotplug_len: u64,
-    shares: &HostShares,
-    device_thread: &DeviceThread,
+    links: &DeviceLinks,
     dax_image: Option<VirtioPmemDevice>,
     files: &mut HostFiles,
 ) -> Result<Vec<VirtioMmioSlot>, String> {
@@ -537,7 +547,7 @@ fn build_virtio_devices(
         let mac = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
         let mut nameservers = Nameservers::new(files.file(HostFile::Nameservers)?.into())
             .map_err(|e| format!("nameservers: {e}"))?;
-        let net = VirtioNetDevice::new(mac, listener(files, HostFile::Net)?, move || nameservers.latest());
+        let net = VirtioNetDevice::new(mac, links.frames.clone(), listener(files, HostFile::Net)?, move || nameservers.latest());
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(net), Arc::clone(spi)));
         next_slot += 1;
     }
@@ -571,13 +581,13 @@ fn build_virtio_devices(
     }
     // This and what follows come last, so that the other devices keep the slots by which a snapshot of a VM without these names them. Only a guest with an agent can mount what is shared.
     if spec.enable_vsock {
-        let binds = HostSharesDevice::new(BINDS_TAG, shares.clone());
+        let binds = HostSharesDevice::new(BINDS_TAG, links.shares.clone());
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(binds), Arc::clone(spi)));
         next_slot += 1;
     }
     if let Some(capacity) = spec.swap_bytes {
         let streams = files.file(HostFile::Swap)?.into();
-        let swap = VirtioSwapDevice::new(capacity, streams, device_thread.clone()).map_err(|e| format!("swap: {e}"))?;
+        let swap = VirtioSwapDevice::new(capacity, streams, links.device_thread.clone()).map_err(|e| format!("swap: {e}"))?;
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(swap), Arc::clone(spi)));
         next_slot += 1;
     }
@@ -738,8 +748,7 @@ impl CoreVmmInstance {
                 effective_hotplug_len as usize,
             );
             let spi = GicSpiShadow::new(spi_sink);
-            let shares = HostShares::default();
-            let device_thread = DeviceThread::default();
+            let links = DeviceLinks::default();
             let dax_image = match files.take(HostFile::DaxImage).map(File::from) {
                 Some(image) => {
                     let gpa = CORE_VMM_VIRTIO_MEM_BASE_GPA + effective_hotplug_len;
@@ -754,11 +763,11 @@ impl CoreVmmInstance {
                 spec,
                 &spi,
                 effective_hotplug_len,
-                &shares,
-                &device_thread,
+                &links,
                 dax_image,
                 &mut files,
             )?;
+            let DeviceLinks { shares, frames, device_thread } = links;
             let slot_count = virtio.len();
 
             let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram)) = restore {
@@ -1197,6 +1206,7 @@ impl CoreVmmInstance {
                 threads,
                 io_thread: Some(io_thread),
                 shares,
+                frames,
             })
         }
     }
@@ -1225,6 +1235,11 @@ impl CoreVmmInstance {
     /// The files and directories of the host that the guest finds in its virtio-fs device [`BINDS_TAG`].
     pub fn shares(&self) -> &HostShares {
         &self.shares
+    }
+
+    /// What becomes of the frames that the guest sends.
+    pub fn frames(&self) -> &FrameHold {
+        &self.frames
     }
 
     /// Update `virtio-balloon` inflation target in bytes.
@@ -1645,8 +1660,7 @@ mod tests {
             let hotplug = CORE_VMM_VIRTIO_MEM_SECTION_BYTES;
             let mut files = HostFiles::open(&CoreVmmWorkerReq::Boot { spec: spec.clone() }).unwrap();
             let image = VirtioPmemDevice::new(CORE_VMM_VIRTIO_MEM_BASE_GPA + hotplug, pmem::IMAGE_ALIGN_BYTES);
-            let thread = DeviceThread::default();
-            build_virtio_devices(spec, &spi, hotplug, &HostShares::default(), &thread, Some(image), &mut files).unwrap()
+            build_virtio_devices(spec, &spi, hotplug, &DeviceLinks::default(), Some(image), &mut files).unwrap()
         };
 
         let slots = devices(&spec);

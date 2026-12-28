@@ -24,6 +24,7 @@ use fabric_traits::{
 };
 use tokio::sync::Mutex;
 
+use crate::core_vmm::frame_hold::FrameHoldChange;
 use crate::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
 #[cfg(unix)]
 use crate::core_vmm::requests::{HostFiles, listen_privately, read_frame, send_request};
@@ -239,6 +240,11 @@ impl CoreVmmDriver {
     /// Take the entry `name` of that device away from the VM.
     pub async fn detach_share(&self, api_socket: &Path, name: String) -> FabricResult<()> {
         Self::tell_worker(api_socket, CoreVmmWorkerReq::DetachShare { name }).await
+    }
+
+    /// Change what becomes of the frames that the guest of the running VM sends.
+    pub async fn hold_frames(api_socket: &Path, change: FrameHoldChange) -> FabricResult<()> {
+        Self::tell_worker(api_socket, CoreVmmWorkerReq::HoldFrames { change }).await
     }
 
     /// Send a request that the worker answers with `Ack`.

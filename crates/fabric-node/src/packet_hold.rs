@@ -1,23 +1,22 @@
-//! The packets that a guest under `shadow_live` sends through a TAP device, which stay on this host until its shadow has an epoch that covers them, as [`crate::output_hold`] says.
+//! The packets that a guest under `shadow_live` sends through a network interface, which stay on this host until its shadow has an epoch that covers them, as [`crate::output_hold`] says.
 //!
-//! An `ifb` device takes what arrives from the TAP device, and hands it back to that once its `plug` queue lets it go. The queue has one plug at a time: what is in it before the plug leaves with [`PacketHold::unplug`], and what comes later waits for the next one.
+//! Those of a guest of `core.vmm` stay in its worker, which has the gateway of the guest in it. For a TAP device, an `ifb` device takes what arrives from the TAP device, and hands it back to that once its `plug` queue lets it go. The queue has one plug at a time: what is in it before the plug leaves with [`PacketHold::unplug`], and what comes later waits for the next one.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use fabric_linux_ffi::network_namespace::NetworkNamespace;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::{bridge_nic, fabric_nic};
+use fabric_vmm::core_vmm::CoreVmmDriver;
+use fabric_vmm::core_vmm::frame_hold::{FrameHoldChange, HELD_LIMIT};
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::daemon::FabricDaemon;
 use crate::output_hold::OutputHold;
-
-/// What the queue of one TAP device keeps at most, in bytes. It drops what comes beyond that, as a full queue of any network does.
-const HELD_LIMIT: usize = 16 << 20;
 
 /// Where the devices of a host are listed.
 const DEVICES: &str = "/sys/class/net";
@@ -83,6 +82,55 @@ impl Tap {
     }
 }
 
+/// What holds the packets of a VM.
+#[derive(Debug)]
+enum Queue {
+    Tap(Tap),
+    /// The worker of `core.vmm` that takes requests at this socket.
+    Worker(PathBuf),
+}
+
+impl Queue {
+    fn name(&self) -> String {
+        match self {
+            Self::Tap(tap) => tap.name.clone(),
+            Self::Worker(socket) => socket.display().to_string(),
+        }
+    }
+
+    /// Put a plug behind what is there.
+    async fn plug(&self) -> FabricResult<()> {
+        match self {
+            Self::Tap(tap) => tap.set_plug("block").await,
+            Self::Worker(socket) => CoreVmmDriver::hold_frames(socket, FrameHoldChange::Plug).await,
+        }
+    }
+
+    /// Let go of what is before the plug.
+    async fn unplug(&self) -> FabricResult<()> {
+        match self {
+            Self::Tap(tap) => tap.set_plug("release").await,
+            Self::Worker(socket) => CoreVmmDriver::hold_frames(socket, FrameHoldChange::Release).await,
+        }
+    }
+
+    /// Let everything pass again.
+    async fn restore(&self) -> FabricResult<()> {
+        match self {
+            Self::Tap(tap) => tap.restore().await,
+            Self::Worker(socket) => CoreVmmDriver::hold_frames(socket, FrameHoldChange::Pass).await,
+        }
+    }
+
+    /// Throw away what is held and all that comes.
+    async fn cut(&self) -> FabricResult<()> {
+        match self {
+            Self::Tap(tap) => tap.cut().await,
+            Self::Worker(socket) => CoreVmmDriver::hold_frames(socket, FrameHoldChange::Drop).await,
+        }
+    }
+}
+
 /// The devices of `namespace`, by their names.
 async fn devices(namespace: Option<&NetworkNamespace>) -> FabricResult<BTreeMap<String, u32>> {
     let listed = run(namespace, "ip -json link show").await?;
@@ -110,7 +158,7 @@ async fn run(namespace: Option<&NetworkNamespace>, line: &str) -> FabricResult<V
 struct State {
     /// The sessions that have begun and not ended. A later one of the same VM can begin before the end of the one before is dealt with.
     sessions: u32,
-    taps: Vec<Tap>,
+    queues: Vec<Queue>,
     /// The mark of the output that the plug covers.
     plugged: Option<u64>,
 }
@@ -144,11 +192,11 @@ impl PacketHold {
         }
         let devices = devices(namespace.as_ref()).await?;
         let index = *devices.get(name).ok_or_else(|| FabricError::NotFound(format!("no network device {name}")))?;
-        if state.taps.iter().any(|tap| tap.name == name && tap.index == index) {
+        if state.queues.iter().any(|queue| matches!(queue, Queue::Tap(tap) if tap.name == name && tap.index == index)) {
             return Ok(());
         }
         // A VMM that starts its guest again makes a new device of the same name.
-        state.taps.retain(|tap| tap.name != name);
+        state.queues.retain(|queue| !matches!(queue, Queue::Tap(tap) if tap.name == name));
         let tap = Tap { namespace, name: name.to_owned(), index };
         if devices.contains_key(&tap.queue()) {
             tap.cut().await?;
@@ -158,7 +206,24 @@ impl PacketHold {
             let _ = tap.cut().await;
             return Err(e);
         }
-        state.taps.push(tap);
+        state.queues.push(Queue::Tap(tap));
+        Ok(())
+    }
+
+    /// The same as [`Self::take`] for the frames in the worker of `core.vmm` at `socket`.
+    ///
+    /// # Errors
+    ///
+    /// When the worker does not hold them.
+    async fn take_worker(&self, socket: PathBuf) -> FabricResult<()> {
+        let mut state = self.state.lock().await;
+        if state.sessions == 0 || state.queues.iter().any(|queue| matches!(queue, Queue::Worker(known) if *known == socket)) {
+            return Ok(());
+        }
+        if self.output.is_holding() {
+            CoreVmmDriver::hold_frames(&socket, FrameHoldChange::Hold).await?;
+        }
+        state.queues.push(Queue::Worker(socket));
         Ok(())
     }
 
@@ -171,11 +236,11 @@ impl PacketHold {
     /// When a queue does not take the plug, so that packets could leave too early.
     pub(crate) async fn plug(self: &Arc<Self>, mark: u64) -> FabricResult<()> {
         let mut state = self.state.lock().await;
-        if state.taps.is_empty() || state.plugged.is_some() {
+        if state.queues.is_empty() || state.plugged.is_some() {
             return Ok(());
         }
-        for tap in &state.taps {
-            tap.set_plug("block").await?;
+        for queue in &state.queues {
+            queue.plug().await?;
         }
         state.plugged = Some(mark);
         let hold = Arc::clone(self);
@@ -191,9 +256,9 @@ impl PacketHold {
     /// The epoch of the plug is there.
     async fn unplug(&self) {
         let mut state = self.state.lock().await;
-        for tap in &state.taps {
-            if let Err(e) = tap.set_plug("release").await {
-                eprintln!("fabricd: packets of {} go on waiting: {e}", tap.name);
+        for queue in &state.queues {
+            if let Err(e) = queue.unplug().await {
+                eprintln!("fabricd: packets of {} go on waiting: {e}", queue.name());
             }
         }
         state.plugged = None;
@@ -211,17 +276,19 @@ impl PacketHold {
         if state.sessions > 0 || (self.output.is_holding() && !is_dropped) {
             return;
         }
-        for tap in std::mem::take(&mut state.taps) {
-            let done = if is_dropped { tap.cut().await } else { tap.restore().await };
+        for queue in std::mem::take(&mut state.queues) {
+            let done = if is_dropped { queue.cut().await } else { queue.restore().await };
             if let Err(e) = done {
-                eprintln!("fabricd: the packets of {}: {e}", tap.name);
+                eprintln!("fabricd: the packets of {}: {e}", queue.name());
             }
         }
     }
 
     /// The VM is gone, and what it sent last with it.
     async fn forget(&self) {
-        for tap in std::mem::take(&mut self.state.lock().await.taps) {
+        for queue in std::mem::take(&mut self.state.lock().await.queues) {
+            // A worker has ended with its VM.
+            let Queue::Tap(tap) = queue else { continue };
             if let Err(e) = tap.cut().await {
                 eprintln!("fabricd: the packets of {}: {e}", tap.name);
             }
@@ -260,13 +327,23 @@ impl FabricDaemon {
     /// When they cannot be held. The session has not begun then.
     pub(crate) async fn hold_packets(&self, vm_id_hex: &str) -> FabricResult<Arc<PacketHold>> {
         let hold = self.packets_of(vm_id_hex);
-        let vm_id = self.vms.lock().await.get(vm_id_hex).filter(|vm| vm.live_ch).map(|vm| vm.vm_id);
+        let (vm_id, worker) = match self.vms.lock().await.get(vm_id_hex) {
+            Some(vm) => (vm.live_ch.then_some(vm.vm_id), vm.live_core_vmm_sock.clone()),
+            None => (None, None),
+        };
         hold.begin().await;
-        if let Some(vm_id) = vm_id {
-            if let Err(e) = self.take_taps(&hold, vm_id).await {
-                hold.end().await;
-                return Err(e);
+        let taken = async {
+            if let Some(socket) = worker {
+                hold.take_worker(socket).await?;
             }
+            match vm_id {
+                Some(vm_id) => self.take_taps(&hold, vm_id).await,
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = taken.await {
+            hold.end().await;
+            return Err(e);
         }
         Ok(hold)
     }
@@ -294,6 +371,85 @@ impl FabricDaemon {
         if let Some(hold) = hold {
             hold.forget().await;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod worker_tests {
+    use std::sync::mpsc::Receiver;
+    use std::time::Duration;
+
+    use fabric_vmm::core_vmm::CoreVmmWorkerReq;
+
+    use super::*;
+    use crate::daemon::tests::{enrolled_pair_without_rootfs, track_fake_vm};
+    use crate::node_bound::tests::short_dir;
+    use crate::shadow_lease::FIRST_HELD_EPOCH;
+    use crate::vm_resources::tests::serve_fake_worker;
+
+    /// More than a worker on this host ever takes to be told.
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    /// The next change that the worker is told of.
+    async fn next(requests: &Receiver<CoreVmmWorkerReq>) -> FrameHoldChange {
+        let told = async {
+            loop {
+                match requests.try_recv() {
+                    Ok(CoreVmmWorkerReq::HoldFrames { change }) => return change,
+                    Ok(other) => panic!("{other:?}"),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        };
+        tokio::time::timeout(LIMIT, told).await.expect("the worker is not told")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_worker_lets_go_of_frames_with_the_epoch_that_covers_them() {
+        let tmp = short_dir();
+        let [daemon, _peer] = &enrolled_pair_without_rootfs(tmp.path()).await;
+        let vm = track_fake_vm(daemon, [1; 16], Some("app"), tmp.path().join("guest.sock")).await;
+        let socket = tmp.path().join("worker.sock");
+        let requests = serve_fake_worker(&socket);
+        daemon.vms.lock().await.get_mut(&vm).unwrap().live_core_vmm_sock = Some(socket);
+
+        let hold = daemon.hold_packets(&vm).await.unwrap();
+        // The shadow has no epoch yet that it could run from.
+        assert!(requests.try_recv().is_err());
+        hold.plug(hold.output.seal(FIRST_HELD_EPOCH)).await.unwrap();
+        // What the guest sent before the first epoch is not held.
+        assert_eq!(next(&requests).await, FrameHoldChange::Plug);
+        assert_eq!(next(&requests).await, FrameHoldChange::Release);
+        hold.plug(hold.output.seal(FIRST_HELD_EPOCH + 1)).await.unwrap();
+        assert_eq!(next(&requests).await, FrameHoldChange::Plug);
+        // One plug at a time.
+        hold.plug(hold.output.seal(FIRST_HELD_EPOCH + 2)).await.unwrap();
+        assert!(requests.try_recv().is_err());
+        hold.output.commit_epoch_ack(FIRST_HELD_EPOCH + 1);
+        assert_eq!(next(&requests).await, FrameHoldChange::Release);
+
+        // A session that begins before the output of the last one is let go keeps what that held.
+        hold.end().await;
+        let hold = daemon.hold_packets(&vm).await.unwrap();
+        hold.output.release();
+        hold.end().await;
+        assert_eq!(next(&requests).await, FrameHoldChange::Pass);
+
+        let hold = daemon.hold_packets(&vm).await.unwrap();
+        hold.output.seal(FIRST_HELD_EPOCH);
+        hold.output.drop_held();
+        hold.end().await;
+        assert_eq!(next(&requests).await, FrameHoldChange::Drop);
+    }
+
+    #[tokio::test]
+    async fn a_session_is_refused_when_the_worker_does_not_hold_frames() {
+        let tmp = short_dir();
+        let [daemon, _peer] = &enrolled_pair_without_rootfs(tmp.path()).await;
+        let vm = track_fake_vm(daemon, [1; 16], Some("app"), tmp.path().join("guest.sock")).await;
+        daemon.vms.lock().await.get_mut(&vm).unwrap().live_core_vmm_sock = Some(tmp.path().join("gone"));
+        daemon.packets_of(&vm).output().seal(FIRST_HELD_EPOCH);
+        daemon.hold_packets(&vm).await.unwrap_err();
     }
 }
 

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use fabric_schema::arm64_state::{CoreVmmHostProfile, CoreVmmSnapshot};
 
+use crate::core_vmm::frame_hold::FrameHoldChange;
+
 /// Boot specification for one unified `core.vmm` ARM64 microVM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -156,6 +158,12 @@ pub enum CoreVmmWorkerReq {
     DetachShare {
         #[n(0)]
         name: String,
+    },
+    /// Change what becomes of the frames that the guest sends.
+    #[n(20)]
+    HoldFrames {
+        #[n(0)]
+        change: FrameHoldChange,
     },
 }
 

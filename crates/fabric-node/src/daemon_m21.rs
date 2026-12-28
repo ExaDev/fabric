@@ -2352,6 +2352,7 @@ impl FabricDaemon {
         })
     }
 
+    /// Connect to the network of a local microVM. What its guest sends there is held in the worker.
     #[cfg(unix)]
     async fn open_local_core_vmm_net(&self, vm_name_or_id: &str) -> Option<HeldStream> {
         let id = self.resolve_local_vm_id(vm_name_or_id).await?;
@@ -2362,7 +2363,7 @@ impl FabricDaemon {
             .get(&id)
             .and_then(|v| v.core_vmm_net_socket.clone())?;
         let stream = UnixStream::connect(&sock).await.ok()?;
-        Some(HeldStream::new(stream, self.output_holds.of(&id)))
+        Some(HeldStream::from(stream))
     }
 
     #[cfg(unix)]

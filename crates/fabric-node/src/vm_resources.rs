@@ -346,7 +346,7 @@ async fn run_blocking(call: impl FnOnce() -> Result<(), String> + Send + 'static
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use fabric_schema::guest_rpc::{GuestExecId, GuestNeighbour};
@@ -443,7 +443,7 @@ mod tests {
     }
 
     /// Answer the requests to a worker of `core.vmm` on `socket` with `Ack`, passing each one on.
-    fn serve_fake_worker(socket: &Path) -> std::sync::mpsc::Receiver<CoreVmmWorkerReq> {
+    pub(crate) fn serve_fake_worker(socket: &Path) -> std::sync::mpsc::Receiver<CoreVmmWorkerReq> {
         serve_fake_worker_with(socket, |_| CoreVmmWorkerResp::Ack)
     }
 

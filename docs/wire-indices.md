@@ -398,6 +398,7 @@ In `crates/fabric-vmm/src/core_vmm/protocol.rs`.
 | 17 | `MemoryStatus` | used |
 | 18 | `AttachShare` | used |
 | 19 | `DetachShare` | used |
+| 20 | `HoldFrames` | used |
 
 ## `CoreVmmWorkerResp`
 
