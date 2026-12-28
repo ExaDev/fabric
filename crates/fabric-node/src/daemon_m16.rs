@@ -996,11 +996,11 @@ impl FabricDaemon {
             return Ok(());
         }
         self.refuse_renewed(expired).await?;
-        let info = self.boot_from_lease(expired).await?;
+        let started = self.sessions.starter.start_session(self, expired, None).await?;
 
         // The owner may have woken while this host read the disk and booted.
         if let Err(renewed) = self.refuse_renewed(expired).await {
-            self.stop_local_vm_internal_mode(&info.vm_id_hex, false, false).await?;
+            self.stop_local_vm_internal_mode(&started, false, false).await?;
             self.remove_persistent_vm_record(&expired.vm_name);
             return Err(renewed);
         }
@@ -1017,13 +1017,15 @@ impl FabricDaemon {
             epoch: vip.epoch,
             fencing_token: 1,
             lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
-            active_vm_id_hex: Some(info.vm_id_hex.clone()),
+            active_vm_id_hex: Some(started),
             ..expired.clone()
         };
         self.cluster_leases
             .lock()
             .await
-            .insert(expired.vm_name.clone(), (new_lease, now_ms));
+            .insert(expired.vm_name.clone(), (new_lease.clone(), now_ms));
+        // The connections that wait on the other hosts go on once those hear of it.
+        self.announce(&ClusterLeaseSyncPayload { leases: vec![new_lease], vips: vec![vip] }).await;
         Ok(())
     }
 

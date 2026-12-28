@@ -64,6 +64,9 @@ use fabric_vmm::guest_owner::OwnerStore;
 pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
 const RAM_PAGES_PER_BATCH: usize = 256;
+/// How often a connection is tried before its session counts as unreachable, and the pause between two tries.
+const CONNECT_ATTEMPTS: u32 = 8;
+const CONNECT_AGAIN: Duration = Duration::from_millis(400);
 
 static M20_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2297,9 +2300,10 @@ impl FabricDaemon {
 
         let mut first_backend = None;
         let mut last_err: Option<FabricError> = None;
-        for attempt in 0..8 {
+        let mut attempt = 0;
+        while attempt < CONNECT_ATTEMPTS {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(CONNECT_AGAIN).await;
                 // The session may have gone dormant on another host, which this one learns by the gossip.
                 _entered = match self.enter_session(vm_name_or_id, port).await {
                     Ok(entered) => entered,
@@ -2318,6 +2322,15 @@ impl FabricDaemon {
                     break;
                 }
                 Err(e) => last_err = Some(e),
+            }
+            attempt += 1;
+            if attempt == CONNECT_ATTEMPTS {
+                // The host of the session may be gone, and another one about to start it.
+                match self.await_respawn(vm_name_or_id).await {
+                    Ok(true) => attempt = 1,
+                    Ok(false) => {}
+                    Err(e) => last_err = Some(e),
+                }
             }
         }
         let Some(first_backend) = first_backend else {

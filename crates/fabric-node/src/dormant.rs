@@ -6,7 +6,9 @@
 //! 2. The owner gives the lease to the first of `HRW(wg_vip, epoch)` among itself and the standby, in the phase [`SessionPhase::Waking`] and under the next epoch.
 //! 3. The new owner starts the microVM, and its lease has no phase from then on.
 //!
-//! When the owner is gone, the lease goes to another host the way that of a running microVM does, but the session stays dormant until a connection wakes it.
+//! A session that runs is started again by another host when its own is gone, and the connections that arrive meanwhile wait for that too.
+//!
+//! When the owner of a dormant session is gone, the lease goes to another host the way that of a running microVM does, but the session stays dormant until a connection wakes it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +41,9 @@ const WAKE_LIMIT: Duration =
 
 /// How long to wait before asking again for a session whose owner did not answer.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
+
+/// How long the owner of a lease can be silent before connections wait for another host to take the session over. An owner that renews the lease is heard once in each interval.
+const SILENT_AFTER: Duration = Duration::MAX;
 
 /// How many connections of this host wait for one session. Each holds a socket of the daemon.
 const MAX_WAITING: usize = 1_024;
@@ -290,6 +295,37 @@ impl FabricDaemon {
         tokio::time::timeout(WAKE_LIMIT, running)
             .await
             .map_err(|_| FabricError::Transport(format!("session '{name}' did not wake in time")))?
+    }
+
+    /// Wait while the host that runs the session of `vm` is silent, until it is heard again or another host has started the session. Returns whether to connect once more, which is no use when the host was not silent, or when nobody took the session over in time.
+    ///
+    /// # Errors
+    ///
+    /// When too many connections of this host wait for the session already.
+    pub(crate) async fn await_respawn(&self, vm: &str) -> FabricResult<bool> {
+        let name = self.session_name(vm).await;
+        if !self.is_orphaned(&name).await {
+            return Ok(false);
+        }
+        let _queued = self.sessions.queue(&name)?;
+        let taken_over = async {
+            while self.is_orphaned(&name).await {
+                tokio::time::sleep(ASK_AGAIN).await;
+            }
+        };
+        Ok(tokio::time::timeout(WAKE_LIMIT, taken_over).await.is_ok())
+    }
+
+    /// Whether the session `name` runs on another host that has stopped to renew its lease.
+    async fn is_orphaned(&self, name: &str) -> bool {
+        let leases = self.cluster_leases.lock().await;
+        leases.get(name).is_some_and(|(lease, last_seen_ms)| {
+            let silent = Duration::from_millis(BootTime::now().as_millis().saturating_sub(*last_seen_ms));
+            lease.persistent
+                && lease.phase.is_none()
+                && lease.owner_host_id != self.identity.host_id
+                && silent > SILENT_AFTER
+        })
     }
 
     /// Enter a connection to `port` of the session of `vm`, which starts for it if it is dormant.
@@ -1011,6 +1047,36 @@ mod tests {
 
         assert_eq!(ask(fleet.addresses[1]).await.unwrap(), "question");
         assert_eq!(fleet.vmm.started(), ["b"]);
+    }
+
+    #[tokio::test]
+    async fn connections_wait_while_another_host_starts_the_session_of_a_lost_one() {
+        let fleet = fleet(false).await;
+        let [a, b] = &fleet.hosts;
+        let before = fleet.lease(b).await.epoch;
+        let closed = fleet.vmm.gate.acquire().await.unwrap();
+        a.shutdown();
+        until("the other host starts the session", async || {
+            if let Some((_, last_seen_ms)) = b.cluster_leases.lock().await.get_mut(&fleet.session) {
+                // As if the lease had run out.
+                *last_seen_ms = 0;
+            }
+            !fleet.vmm.started().is_empty()
+        })
+        .await;
+
+        let client = tokio::spawn(ask(fleet.addresses[1]));
+        until("the client has tried in vain and waits", async || {
+            assert!(!client.is_finished(), "the connection was given up");
+            lock(&b.sessions.by_name).get(&fleet.session).is_some_and(|session| session.waiting == 1)
+        })
+        .await;
+        drop(closed);
+        assert_eq!(client.await.unwrap().unwrap(), "question");
+        assert_eq!(fleet.vmm.started(), ["b"]);
+        let lease = fleet.lease(b).await;
+        assert_eq!(lease.owner_host_id, b.identity().host_id);
+        assert!(lease.epoch > before);
     }
 
     #[tokio::test]

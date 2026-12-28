@@ -1,6 +1,8 @@
 //! `standby_shadow` `P3` election, gossiped `ClusterVmLease` records, `T_max` automatic host-loss
 //! failover, and startup anti-split-brain arbitration.
 
+use std::time::Duration;
+
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use minicbor::{Decode, Encode};
@@ -8,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// Default lease expiry window (`T_max`) before automatic failover triggers (`10 s`).
 pub const DEFAULT_VM_LEASE_TTL_MS: u64 = 10_000;
+/// How often the owner of a lease renews it with the peers.
+pub(crate) const LEASE_RENEWAL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// What a persistent VM that does not run is waiting for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
