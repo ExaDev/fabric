@@ -32,6 +32,12 @@ pub(crate) struct DirectPath {
     pub(crate) rtt_us: u64,
 }
 
+/// How often [`PeerPaths::measure`] measures a peer that answers too slowly. A delay only ever adds to the length of a link, so the shortest round trip is the nearest to it.
+const MEASUREMENTS: u32 = 10;
+
+/// The pause between two measurements, so that they do not all fall into one moment in which a host is busy.
+const MEASUREMENT_PAUSE: Duration = Duration::from_millis(100);
+
 /// The direct links that a shadow of a microVM needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShadowLinks {
@@ -145,7 +151,7 @@ impl PeerPaths {
         self.router().forget_peer(peer);
     }
 
-    /// Measures every direct address of each of `peers` at the same time, and returns for each the nearest one that is closer than [`DIRECT_LINK_RTT`], in the same order.
+    /// Measures every direct address of each of `peers` at the same time, and returns for each the nearest one that is closer than [`DIRECT_LINK_RTT`], in the same order. A peer that answers too slowly is measured again for a while, because one of the hosts may be busy.
     ///
     /// The medium of an address decides whether it is direct, since a tunnel to a host nearby also answers quickly. A loopback address that this host is connected at is direct as well, although no interface leads to it.
     pub(crate) async fn measure(
@@ -159,10 +165,24 @@ impl PeerPaths {
                 underlays: self.measurable(peer),
             })
             .collect();
+        let mut outcomes = self.probe(&peers).await?;
+        for _ in 1..MEASUREMENTS {
+            let slow: Vec<_> = peers.iter().filter_map(|peer| slow_addresses(peer, &outcomes)).collect();
+            if slow.is_empty() {
+                break;
+            }
+            tokio::time::sleep(MEASUREMENT_PAUSE).await;
+            outcomes.extend(self.probe(&slow).await?);
+        }
+        Ok(peers.iter().map(|peer| nearest(peer, &outcomes)).collect())
+    }
+
+    /// Measures every direct address of each of `peers` once, at the same time.
+    async fn probe(&self, peers: &[PeerUnderlays]) -> FabricResult<Vec<ProbeOutcome>> {
         let now = BootTime::now();
         // A router without any history has every direct address measured.
         let outcomes = DirectLinkProber::new(Arc::default(), Arc::clone(&self.probe))
-            .run_once(&peers, now)
+            .run_once(peers, now)
             .await?;
         let mut router = self.router();
         for outcome in &outcomes {
@@ -171,7 +191,7 @@ impl PeerPaths {
                 Err(_) => router.record_failure(outcome.peer, &outcome.addr, now),
             }
         }
-        Ok(peers.iter().map(|peer| nearest(peer, &outcomes)).collect())
+        Ok(outcomes)
     }
 
     /// The addresses at which this host may reach `peer`.
@@ -201,6 +221,18 @@ impl PeerPaths {
         // Each call leaves a complete router behind, so one that panicked did not leave half a change.
         self.router.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The addresses at which `peer` answered, but none of them within [`DIRECT_LINK_RTT`]. `None` if there are none, or one was near enough.
+fn slow_addresses(peer: &PeerUnderlays, outcomes: &[ProbeOutcome]) -> Option<PeerUnderlays> {
+    if nearest(peer, outcomes).is_some() {
+        return None;
+    }
+    let answered = |known: &&UnderlayAddr| {
+        outcomes.iter().any(|outcome| outcome.peer == peer.peer && outcome.addr == known.addr && outcome.rtt.is_ok())
+    };
+    let underlays: Vec<_> = peer.underlays.iter().filter(answered).cloned().collect();
+    (!underlays.is_empty()).then_some(PeerUnderlays { peer: peer.peer, underlays })
 }
 
 /// The nearest address of `peer` in `outcomes` that is closer than [`DIRECT_LINK_RTT`].
@@ -650,6 +682,43 @@ pub(crate) mod tests {
             now.fetch_sub(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    /// A peer that answers late until a moment, because it is busy, and at once from then on.
+    struct BusyUntil(tokio::time::Instant);
+
+    #[async_trait]
+    impl DirectLinkProbe for BusyUntil {
+        async fn open(&self, _: HostId, _: &str) -> FabricResult<Box<dyn ProbeSession>> {
+            Ok(Box::new(Self(self.0)))
+        }
+    }
+
+    #[async_trait]
+    impl ProbeSession for BusyUntil {
+        async fn round_trip(&mut self) -> FabricResult<()> {
+            if tokio::time::Instant::now() < self.0 {
+                tokio::time::sleep(2 * DIRECT_LINK_RTT).await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_near_peer_that_is_busy_for_a_moment_is_still_near() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        let peer = only_peer(&a, Vec::new()).await;
+        tokio::time::pause();
+        // Longer than all the round trips of one probe take.
+        let busy = 2 * PROBE_ROUND_TRIPS * 2 * DIRECT_LINK_RTT;
+        a.paths.probe = Arc::new(BusyUntil(tokio::time::Instant::now() + busy));
+        let links = a.shadow_links(&peer).await.unwrap();
+        assert!(links.shadow.rtt_us < micros(DIRECT_LINK_RTT), "{links:?}");
+
+        // One that is as slow every time is far away.
+        a.paths.probe = Arc::new(BusyUntil(tokio::time::Instant::now() + Duration::from_secs(3_600)));
+        assert!(matches!(a.shadow_links(&peer).await, Err(FabricError::Denied(_))));
     }
 
     /// Finds every address at once, whatever its port.
