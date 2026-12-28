@@ -1595,6 +1595,13 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
             let thawed = Err(io::Error::other(format!("only Linux starts its workloads again, at {unix_ms}")));
             acknowledge(&mut stream, thawed)?;
         }
+        GuestAgentReq::Diverge { seed, addresses } => {
+            #[cfg(target_os = "linux")]
+            let diverged = crate::clone::diverge(&seed, &addresses);
+            #[cfg(not(target_os = "linux"))]
+            let diverged = Err(io::Error::other(format!("only Linux takes a seed of {} bytes and {} addresses", seed.len(), addresses.len())));
+            acknowledge(&mut stream, diverged)?;
+        }
         GuestAgentReq::PrepareTemplate => {
             #[cfg(target_os = "linux")]
             let prepared = crate::template::prepare(Path::new(fabric_schema::guest_rpc::TEMPLATE_READY_PATH));
