@@ -58,7 +58,7 @@ devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "79492eb97a6a
 fabric-stub-exec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "70ee0c93afaed90979f542fceb8ba5d18aa2bdf7" }
 ocishim = { git = "https://github.com/ExaDev/ocishim.git", rev = "d70591df460e8fd307edcbdac5a07adc7ebf1c29" }
-overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "2846b30798a56557c448920a904fa4562f351633" }
+overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b" }
 remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "144730e3d5ef1e4a0626eb608d380bc9de574055" }
 wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "3e3966233e4891ebc65b0d236a2f3e7e904cff57" }

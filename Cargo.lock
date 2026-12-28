@@ -2547,7 +2547,7 @@ dependencies = [
 [[package]]
 name = "overwire"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/overwire.git?rev=2846b30798a56557c448920a904fa4562f351633#2846b30798a56557c448920a904fa4562f351633"
+source = "git+https://github.com/ExaDev/overwire.git?rev=470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b#470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2571,7 +2571,7 @@ dependencies = [
 [[package]]
 name = "overwire-common"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/overwire.git?rev=2846b30798a56557c448920a904fa4562f351633#2846b30798a56557c448920a904fa4562f351633"
+source = "git+https://github.com/ExaDev/overwire.git?rev=470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b#470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b"
 dependencies = [
  "aya",
 ]

@@ -3256,7 +3256,7 @@ impl FabricDaemon {
             removed.map(|p| p.meta.node_name)
         };
         self.paths.forget(host_id);
-        self.peering_grants.forget(host_id)?;
+        self.peering_grants.forget(host_id, &self.vips)?;
         if let Some(name) = removed_name {
             self.remote_vms
                 .lock()

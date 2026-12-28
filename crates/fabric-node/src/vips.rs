@@ -215,6 +215,13 @@ impl VipDirectory {
         Ok(())
     }
 
+    /// Withdraws a grant that [`Self::install_peering_grant`] installed. One that is not installed is no error.
+    pub(crate) fn remove_peering_grant(&self, grant_id: [u8; 16]) -> FabricResult<()> {
+        self.controller.remove_peering_grant(grant_id)?;
+        self.changed.send_replace(());
+        Ok(())
+    }
+
     fn record(&self, vm_name: &str, owner: HostId, node: &str, epoch: u64) -> VipMovedRecord {
         let (wg_vip, nat46_v4) = derive_vm_vip(self.fabric_id, vm_name);
         VipMovedRecord {

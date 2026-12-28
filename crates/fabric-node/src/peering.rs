@@ -182,10 +182,15 @@ impl PeeringGrants {
             .collect()
     }
 
-    /// Forgets every grant and offer between this host and `peer`.
-    pub(crate) fn forget(&self, peer: HostId) -> FabricResult<()> {
-        if self.lock().values().all(|held| held.peer != peer) {
+    /// Forgets every grant and offer between this host and `peer`, and has the tunnel admit nothing under them.
+    pub(crate) fn forget(&self, peer: HostId, vips: &VipDirectory) -> FabricResult<()> {
+        let held = self.lock().clone();
+        let of_peer: Vec<_> = held.values().filter(|held| held.peer == peer).collect();
+        if of_peer.is_empty() {
             return Ok(());
+        }
+        for held in of_peer {
+            vips.remove_peering_grant(held.grant.grant_id)?;
         }
         self.change(|held| {
             held.retain(|_, held| held.peer != peer);
