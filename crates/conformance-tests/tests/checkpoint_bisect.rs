@@ -1,11 +1,11 @@
 //! `CheckpointDag` over a `CasLeaseStore`: bisecting a history, comparing its ends and forking from it.
 
 use cascade_leasefs::LocalCasLeaseStore;
-use fabric_checkpoint::kvm_snapshot::PIECE_BYTES;
+use fabric_checkpoint::kvm_snapshot::{DISK, PIECE_BYTES};
 use fabric_checkpoint::{CHECKPOINT_ABI, CheckpointDag};
 use fabric_schema::clock::LeaseTimingPolicy;
 use fabric_schema::lease::Digest32;
-use fabric_traits::CasLeaseStore;
+use fabric_traits::{CasLeaseStore, FabricError};
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
@@ -213,4 +213,57 @@ async fn the_snapshots_of_a_vm_share_the_memory_that_its_guest_left_alone() {
     .await
     .unwrap();
     assert!(seen == [images[1].clone()], "the memory is not the one of the snapshot");
+}
+
+/// A template is what clones start from, so nothing takes it away until it is retired or another one takes its place.
+#[tokio::test]
+async fn only_a_template_that_is_not_retired_is_kept_for_clones() {
+    const CAP: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+    store.advance_fsync_epoch().await.unwrap();
+    let mut dag = CheckpointDag::open(dir.path(), CAP).unwrap();
+    let snapshot = dir.path().join("snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("memory-ranges"), [7; 100]).unwrap();
+    let disk = [vec![0; PIECE_BYTES], vec![5; 10]].concat();
+    fs::write(snapshot.join(DISK), &disk).unwrap();
+
+    let first = dag.commit_kvm_template(&store, &snapshot, "app", BTreeMap::new()).await.unwrap();
+    let restored = dir.path().join("restored");
+    CheckpointDag::materialise(&store, dag.template(&first.checkpoint_id).unwrap(), &restored).await.unwrap();
+    assert!(fs::read(restored.join(DISK)).unwrap() == disk, "the disk is not the one of the snapshot");
+    assert_eq!(fs::read_dir(&restored).unwrap().count(), 2);
+
+    let overflow = async |dag: &mut CheckpointDag, id: &str| {
+        for _ in 0..2 * CAP {
+            dag.commit_kvm_snapshot(&store, &snapshot, "app", BTreeMap::new()).await.unwrap();
+        }
+        dag.get(id).is_some()
+    };
+    assert!(overflow(&mut dag, &first.checkpoint_id).await);
+    let reopened = CheckpointDag::open(dir.path(), CAP).unwrap();
+    assert_eq!(reopened.template(&first.checkpoint_id).unwrap(), &first);
+    assert_eq!(reopened.template_roots().folded_roots, [first.cas_root]);
+
+    // A checkpoint that is no template, and a fork of one that is.
+    let plain = dag.latest_for_session("app").unwrap().checkpoint_id.clone();
+    let fork = dag.fork_cow(&store, &first.checkpoint_id, "fork".into(), None).await.unwrap().checkpoint_id;
+    for id in [&plain, &fork] {
+        assert!(matches!(dag.template(id), Err(FabricError::Denied(_))), "{id}");
+        assert!(dag.retire_template(&store, id).await.is_err(), "{id}");
+    }
+
+    // The next template of the session takes the place of the first.
+    fs::write(snapshot.join("memory-ranges"), [8; 100]).unwrap();
+    let second = dag.commit_kvm_template(&store, &snapshot, "app", BTreeMap::new()).await.unwrap();
+    assert!(dag.template(&first.checkpoint_id).is_err());
+    let pinned = dag.template_roots().clone();
+    assert_eq!(pinned.folded_roots, [second.cas_root]);
+
+    dag.retire_template(&store, &second.checkpoint_id).await.unwrap();
+    assert!(dag.template(&second.checkpoint_id).is_err());
+    assert_eq!(dag.template_roots().folded_roots, []);
+    assert!(dag.template_roots().gc_epoch > pinned.gc_epoch);
+    assert!(!overflow(&mut dag, &second.checkpoint_id).await, "a retired template leaves the ring");
 }
