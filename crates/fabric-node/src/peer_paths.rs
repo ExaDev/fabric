@@ -715,10 +715,38 @@ pub(crate) mod tests {
         a.paths.probe = Arc::new(BusyUntil(tokio::time::Instant::now() + busy));
         let links = a.shadow_links(&peer).await.unwrap();
         assert!(links.shadow.rtt_us < micros(DIRECT_LINK_RTT), "{links:?}");
+    }
 
-        // One that is as slow every time is far away.
-        a.paths.probe = Arc::new(BusyUntil(tokio::time::Instant::now() + Duration::from_secs(3_600)));
-        assert!(matches!(a.shadow_links(&peer).await, Err(FabricError::Denied(_))));
+    /// A peer at the end of a link that takes [`DIRECT_LINK_RTT`] every time, and how often it was measured.
+    struct Far(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl DirectLinkProbe for Far {
+        async fn open(&self, _: HostId, _: &str) -> FabricResult<Box<dyn ProbeSession>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Self(Arc::clone(&self.0))))
+        }
+    }
+
+    #[async_trait]
+    impl ProbeSession for Far {
+        async fn round_trip(&mut self) -> FabricResult<()> {
+            tokio::time::sleep(DIRECT_LINK_RTT).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_too_far_is_refused_however_often_it_is_measured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        let peer = only_peer(&a, Vec::new()).await;
+        tokio::time::pause();
+        let measured = Arc::new(AtomicUsize::new(0));
+        a.paths.probe = Arc::new(Far(Arc::clone(&measured)));
+        let refused = a.shadow_links(&peer).await;
+        assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
+        assert_eq!(measured.load(Ordering::SeqCst), MEASUREMENTS as usize);
     }
 
     /// Finds every address at once, whatever its port.
