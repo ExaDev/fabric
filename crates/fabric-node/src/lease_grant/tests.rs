@@ -169,6 +169,19 @@ fn two_hosts_never_take_a_lease_from_each_other() {
 }
 
 #[test]
+fn the_lease_of_a_volume_runs_out_with_two_hosts_too() {
+    let volume = |seq| {
+        let LeaseAsk::Take { token, ttl_ms, authorities, successor, .. } = take_from(&[host(1), host(2)], seq) else { unreachable!() };
+        let key = LeaseKey { kind: TargetKind::Volume, name: "app".into() };
+        LeaseAsk::Take { key, token, ttl_ms, authorities, successor }
+    };
+    let mut ledger = GrantLedger::default();
+    assert_eq!(vote(&mut ledger, 2, &volume(1), at(0)), Verdict::Granted);
+    assert_eq!(vote(&mut ledger, 1, &volume(2), at(1)), Verdict::Held);
+    assert_eq!(vote(&mut ledger, 1, &volume(2), run_out()), Verdict::Granted);
+}
+
+#[test]
 fn a_restarted_authority_waits_for_the_longest_lease() {
     let dir = tempfile::tempdir().unwrap();
     let start = at(1_000_000);

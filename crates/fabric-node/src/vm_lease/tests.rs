@@ -10,7 +10,7 @@ const VM: &str = "app";
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// Three hosts, each of which is an authority of every lease and connected to the others.
-async fn three_hosts(dir: &Path) -> [FabricDaemon; 3] {
+pub(crate) async fn three_hosts(dir: &Path) -> [FabricDaemon; 3] {
     let pair = enrolled_pair(dir).await;
     let c = enrolled_witness(dir, &pair).await;
     let [a, b] = pair;
@@ -27,7 +27,7 @@ async fn three_hosts(dir: &Path) -> [FabricDaemon; 3] {
     hosts
 }
 
-async fn until(what: &str, holds: impl AsyncFn() -> bool) {
+pub(crate) async fn until(what: &str, holds: impl AsyncFn() -> bool) {
     let waited = timeout(LIMIT, async {
         while !holds().await {
             sleep(Duration::from_millis(20)).await;
@@ -52,7 +52,7 @@ async fn runs_vm(host: &FabricDaemon, dir: &Path, stuck: bool) -> (String, Told)
 }
 
 /// Split the network between `one` and `others`, or join it again.
-fn split(one: &FabricDaemon, others: &[&FabricDaemon], is_split: bool) {
+pub(crate) fn split(one: &FabricDaemon, others: &[&FabricDaemon], is_split: bool) {
     let set = |host: &FabricDaemon, peers: BTreeSet<HostId>| *host.cut_off.lock().unwrap() = peers;
     let far = if is_split { others.iter().map(|host| host.identity.host_id).collect() } else { BTreeSet::new() };
     set(one, far);

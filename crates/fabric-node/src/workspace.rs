@@ -73,6 +73,25 @@ impl WorkspaceBundleManifest {
         let root_digest = manifest_digest(owner, dirs.as_deref().unwrap_or_default(), &files);
         Self { workspace_id, root_digest, files, dirs, owner }
     }
+
+    /// This state without what is as it was in `base` and is there in `local`. It keeps its digest, by which it is known.
+    pub(crate) fn since(&self, base: &Self, local: &WorkspaceState) -> Self {
+        let was_file: BTreeMap<&str, &WorkspaceFileEntry> = base.files.iter().map(|file| (file.rel_path.as_str(), file)).collect();
+        let was_dir: BTreeMap<&str, &WorkspaceDirEntry> = base.dirs.iter().flatten().map(|dir| (dir.rel_path.as_str(), dir)).collect();
+        let is_new_file = |file: &&WorkspaceFileEntry| {
+            was_file.get(file.rel_path.as_str()) != Some(file) || !local.files.contains_key(&file.rel_path)
+        };
+        let is_new_dir = |dir: &&WorkspaceDirEntry| {
+            was_dir.get(dir.rel_path.as_str()) != Some(dir) || !local.dirs.contains_key(&dir.rel_path)
+        };
+        Self {
+            workspace_id: self.workspace_id.clone(),
+            root_digest: self.root_digest,
+            files: self.files.iter().filter(is_new_file).cloned().collect(),
+            dirs: self.dirs.as_ref().map(|dirs| dirs.iter().filter(is_new_dir).cloned().collect()),
+            owner: self.owner.filter(|_| self.owner != base.owner),
+        }
+    }
 }
 
 /// Cached local host capabilities advertised in `PeerMeta`.

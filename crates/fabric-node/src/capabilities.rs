@@ -84,6 +84,8 @@ pub const WAL_JOURNAL: &str = "wal_journal";
 pub const VM_TEMPLATES: &str = "vm_templates";
 /// Votes, as an authority, on who has a lease.
 pub const LEASE_GRANTS: &str = "lease_grants";
+/// Says what state of a shared workspace it has.
+pub const WORKSPACE_LATEST: &str = "workspace_latest";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -172,6 +174,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (WAL_JOURNAL, &[], &[PeerFrameOp::WalStore, PeerFrameOp::WalStoreBackground]),
     (VM_TEMPLATES, &[(65, None), (66, None), (67, None)], &[]),
     (LEASE_GRANTS, &[], &[PeerFrameOp::LeaseAsk]),
+    (WORKSPACE_LATEST, &[], &[PeerFrameOp::WorkspaceLatest]),
 ];
 
 /// Every name, as a daemon reports them.

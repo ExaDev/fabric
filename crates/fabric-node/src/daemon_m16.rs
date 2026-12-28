@@ -299,6 +299,16 @@ impl FabricDaemon {
                 }
                 .await,
             ),
+            PeerFrameOp::WorkspaceLatest => Some(
+                async {
+                    let id: String = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode WorkspaceLatest: {e}")))?;
+                    let out = minicbor::to_vec(self.latest_workspace(&id).await)
+                        .map_err(|e| FabricError::InvalidState(format!("encode PublishedWorkspace: {e}")))?;
+                    Ok((PeerFrameOp::WorkspaceLatest, out))
+                }
+                .await,
+            ),
             _ => None,
         }
     }

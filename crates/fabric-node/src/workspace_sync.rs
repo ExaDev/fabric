@@ -14,8 +14,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::daemon::{FabricDaemon, PeerFrameOp, WorkspaceSyncPushReq};
+use crate::daemon::{FabricDaemon, PeerFrameOp};
 use crate::stop_signal::StopSignal;
+use crate::workspace_lease::WorkspaceTurn;
 use crate::workspace::{
     FetchedWorkspace, WorkspaceBundleManifest, WorkspaceFileEntry, WorkspaceState, WorkspaceTree,
     owner_store,
@@ -40,6 +41,17 @@ impl FabricDaemon {
         vm_id_hex: &str,
         manifest: &WorkspaceBundleManifest,
     ) -> FabricResult<u32> {
+        self.hydrate_workspace_since(vm_id_hex, manifest, None, false).await
+    }
+
+    /// The same for a state that follows `common`. What was the same in that one and is there stays as the guest left it. With `send_again`, whatever is there afterwards counts as a local change.
+    pub(crate) async fn hydrate_workspace_since(
+        &self,
+        vm_id_hex: &str,
+        manifest: &WorkspaceBundleManifest,
+        common: Option<&WorkspaceBundleManifest>,
+        send_again: bool,
+    ) -> FabricResult<u32> {
         let (ws_dir, owners, last_synced, last_local) = {
             let vms = self.vms.lock().await;
             let vm = vms
@@ -59,14 +71,21 @@ impl FabricDaemon {
         if *last_synced == Some(manifest.root_digest) {
             return Ok(0);
         }
-        let fetched = self.fetch_workspace(manifest).await?;
+        // A microVM that has neither sent nor taken a state yet may have anything.
+        let since = match common.filter(|_| last_synced.is_some()) {
+            Some(common) => Some(manifest.since(common, &WorkspaceState::read(&ws_dir, owners)?)),
+            None => None,
+        };
+        let fetched = self.fetch_workspace(since.as_ref().unwrap_or(manifest)).await?;
 
         let mut state = WorkspaceState::read(&ws_dir, owners)?;
         let mut last_local = last_local.lock().await;
         let all_sent = *last_local == Some(state.hash());
         let outcome = fetched.write(&ws_dir, owners, None, &mut state);
         // From what was there and what the manifest has, not from the directory: a change made in the meantime must not be taken for a sent one.
-        if all_sent {
+        if send_again {
+            *last_local = None;
+        } else if all_sent {
             *last_local = Some(state.hash());
         }
         let written = outcome?;
@@ -191,15 +210,32 @@ struct WorkspaceWatcher {
 /// The state of a workspace after its last local change, and who does not have it yet.
 struct Unsent {
     manifest: WorkspaceBundleManifest,
-    payload: Vec<u8>,
     siblings: BTreeSet<String>,
     peers: BTreeMap<HostId, Attempt>,
+    /// What each peer gets, once this host may publish the state.
+    payload: Option<Vec<u8>>,
+    /// When to ask for that.
+    publishing: Attempt,
+    /// The lease, until every peer of `untried` has been sent the state once. Another host that publishes before that would not have it yet.
+    turn: Option<WorkspaceTurn>,
+    untried: BTreeSet<HostId>,
 }
 
-/// When to try a peer next, and how long to wait after that attempt fails.
+/// When to try something next, and how long to wait after that attempt fails.
 struct Attempt {
     due: Instant,
     wait: Duration,
+}
+
+impl Attempt {
+    fn now() -> Self {
+        Self { due: Instant::now(), wait: WATCH_INTERVAL }
+    }
+
+    fn put_off(&mut self) {
+        self.due = Instant::now() + self.wait;
+        self.wait = (self.wait * 2).min(LONGEST_RETRY_WAIT);
+    }
 }
 
 impl WorkspaceWatcher {
@@ -241,11 +277,11 @@ impl WorkspaceWatcher {
             let Some(unsent) = self.unsent.as_mut().filter(|u| u.manifest.root_digest == root) else {
                 continue;
             };
+            unsent.untried.remove(&host);
             if arrived {
                 unsent.peers.remove(&host);
             } else if let Some(attempt) = unsent.peers.get_mut(&host) {
-                attempt.due = Instant::now() + attempt.wait;
-                attempt.wait = (attempt.wait * 2).min(LONGEST_RETRY_WAIT);
+                attempt.put_off();
             }
         }
     }
@@ -254,8 +290,14 @@ impl WorkspaceWatcher {
     async fn pack_change(&mut self) {
         let mut last_synced = self.last_synced.lock().await;
         // A peer sent a newer state, which this one would take back.
-        if self.unsent.as_ref().is_some_and(|u| *last_synced != Some(u.manifest.root_digest)) {
-            self.unsent = None;
+        if let Some(unsent) = self.unsent.take_if(|unsent| *last_synced != Some(unsent.manifest.root_digest)) {
+            // What nobody was told of is found again as a change of the newer state.
+            if unsent.payload.is_none() {
+                *self.last_local.lock().await = None;
+            }
+            if let Some(turn) = unsent.turn {
+                turn.give_back().await;
+            }
         }
         let Ok(state) = WorkspaceState::read(&self.ws_dir, self.owners) else { return };
         if *self.last_local.lock().await == Some(state.hash()) {
@@ -264,11 +306,11 @@ impl WorkspaceWatcher {
         let Ok(manifest) = self.daemon.pack_local_workspace(&self.vm_id_hex).await else {
             return;
         };
-        let request = WorkspaceSyncPushReq {
-            workspace_id: Some(self.ws_id.clone()),
-            manifest: manifest.clone(),
-        };
-        let Ok(payload) = minicbor::to_vec(&request) else { return };
+        // The files are those of the state that a peer sent.
+        if *last_synced == Some(manifest.root_digest) {
+            *self.last_local.lock().await = Some(state.hash());
+            return;
+        }
         let siblings = self
             .daemon
             .vms
@@ -282,18 +324,15 @@ impl WorkspaceWatcher {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let now = Instant::now();
-        let peers = self
-            .daemon
-            .peers
-            .lock()
-            .await
-            .keys()
-            .map(|host| (*host, Attempt { due: now, wait: WATCH_INTERVAL }))
-            .collect();
+        let untried: BTreeSet<HostId> = self.daemon.peers.lock().await.keys().copied().collect();
+        let peers = untried.iter().map(|host| (*host, Attempt::now())).collect();
         *self.last_local.lock().await = Some(state.hash());
         *last_synced = Some(manifest.root_digest);
-        self.unsent = Some(Unsent { manifest, payload, siblings, peers });
+        let publishing = Attempt::now();
+        let before = self.unsent.replace(Unsent { manifest, siblings, peers, payload: None, publishing, turn: None, untried });
+        if let Some(turn) = before.and_then(|before| before.turn) {
+            turn.give_back().await;
+        }
     }
 
     /// Give the unsent state to every microVM and peer that is due for it.
@@ -307,19 +346,46 @@ impl WorkspaceWatcher {
             }
         }
         let now = Instant::now();
+        if unsent.payload.is_none() && !unsent.peers.is_empty() && unsent.publishing.due <= now {
+            match self.daemon.delegate_workspace(&self.ws_id).await {
+                Ok((turn, false)) => match turn.publish(&unsent.manifest).await {
+                    Ok(payload) => (unsent.payload, unsent.turn) = (Some(payload), Some(turn)),
+                    Err(e) => {
+                        eprintln!("fabricd: publish the workspace '{}': {e}", self.ws_id);
+                        turn.give_back().await;
+                        unsent.publishing.put_off();
+                    }
+                },
+                // The next look packs what the workspace has become.
+                Ok((turn, true)) => turn.give_back().await,
+                // The other hosts get the changes once there is a majority again.
+                Err(_) => unsent.publishing.put_off(),
+            }
+        }
         for (host, attempt) in &unsent.peers {
+            let Some(payload) = unsent.payload.clone() else { break };
             if attempt.due > now || self.pushes.contains_key(host) {
                 continue;
             }
             let Some(peer) = self.daemon.peers.lock().await.get(host).cloned() else {
+                unsent.untried.remove(host);
                 continue;
             };
-            let (daemon, payload) = (self.daemon.clone(), unsent.payload.clone());
+            let daemon = self.daemon.clone();
             let push = tokio::spawn(async move {
                 let push = daemon.call_peer_entry(&peer, PeerFrameOp::WorkspaceSyncPush, payload);
                 matches!(tokio::time::timeout(PUSH_LIMIT, push).await, Ok(Ok(_)))
             });
             self.pushes.insert(*host, (unsent.manifest.root_digest, push));
+        }
+        if unsent.untried.is_empty() {
+            if let Some(turn) = unsent.turn.take() {
+                turn.give_back().await;
+            }
+        } else if let Some(turn) = &mut unsent.turn {
+            if !turn.keep().await {
+                unsent.turn = None;
+            }
         }
         if unsent.siblings.is_empty() && unsent.peers.is_empty() {
             self.unsent = None;
@@ -331,7 +397,12 @@ impl WorkspaceWatcher {
 mod tests {
     use super::*;
     use crate::daemon::compute_local_ws_hash;
-    use crate::daemon::tests::{enrolled_pair, track_fake_vm};
+    use crate::daemon::WorkspaceSyncPushReq;
+    use crate::daemon::tests::{enrolled_pair, enrolled_witness, track_fake_vm};
+    use crate::lease_grant::AUTHORITIES;
+    use crate::vm_lease::tests::{split, three_hosts, until};
+    use crate::workspace_lease::{Publication, PublishedWorkspace};
+    use fabric_schema::lease::FencingToken;
     use std::path::Path;
 
     /// What a change may take to arrive. Each push syncs every chunk to the disk of both nodes, on a disk that the other tests use too, so this only ends a test whose change never arrives.
@@ -429,6 +500,168 @@ mod tests {
 
         b.enroll_peer(a.identity().host_id).await.unwrap();
         arrives(&vm_b.dir, "file", "one").await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_was_cut_off_keeps_its_changes_and_takes_nothing_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = three_hosts(tmp.path()).await;
+        let mut vms = Vec::new();
+        for (n, host) in (1..).zip(&hosts) {
+            let vm = FakeVm::start(host, n, tmp.path().join(format!("ws-{n}"))).await;
+            vm.watch(host).await;
+            vms.push(vm);
+        }
+        let ([a, b, c], [vm_a, vm_b, vm_c]) = (&hosts, &vms[..]) else { unreachable!() };
+        vm_a.write("theirs", "one");
+        vm_a.write("mine", "one");
+        for vm in [vm_b, vm_c] {
+            arrives(&vm.dir, "theirs", "one").await;
+            arrives(&vm.dir, "mine", "one").await;
+        }
+
+        split(a, &[b, c], true);
+        vm_a.write("mine", "two");
+        vm_b.write("theirs", "two");
+        arrives(&vm_c.dir, "theirs", "two").await;
+        a.delegate_workspace(SHARED).await.map(drop).unwrap_err();
+        assert_eq!(fs::read_to_string(vm_c.dir.join("mine")).unwrap(), "one");
+
+        split(a, &[b, c], false);
+        for vm in [vm_b, vm_c] {
+            arrives(&vm.dir, "mine", "two").await;
+        }
+        arrives(&vm_a.dir, "theirs", "two").await;
+        for vm in &vms {
+            assert_eq!(fs::read_to_string(vm.dir.join("theirs")).unwrap(), "two", "{}", vm.dir.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_with_an_older_token_or_none_is_not_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
+        let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
+        let mut states = Vec::new();
+        for (seq, text) in [(1, "old"), (2, "new")] {
+            vm_a.write("file", text);
+            let manifest = a.pack_local_workspace(&vm_a.id).await.unwrap();
+            let token = FencingToken::new(0, seq);
+            let publication = Publication { token, includes: [(a.identity.host_id, token)].into() };
+            states.push(PublishedWorkspace { publication, manifest });
+        }
+        let old = states.remove(0);
+        let new = states.remove(0);
+        assert_eq!(b.accept_workspace(SHARED, new.clone()).await.unwrap(), Some(1));
+        assert_eq!(b.accept_workspace(SHARED, new).await.unwrap(), None);
+        assert_eq!(b.accept_workspace(SHARED, old.clone()).await.unwrap(), None);
+        let without = WorkspaceSyncPushReq { workspace_id: Some(SHARED.into()), manifest: old.manifest, publication: None };
+        assert!(matches!(b.take_workspace_push(without).await, Err(FabricError::Denied(_))));
+        assert_eq!(fs::read_to_string(vm_b.dir.join("file")).unwrap(), "new");
+    }
+
+    /// Publish the workspace of `vm` as the watcher of `host` does, but without telling anybody. Returns the state.
+    async fn publish(host: &FabricDaemon, vm: &FakeVm) -> PublishedWorkspace {
+        let (turn, _) = host.delegate_workspace(SHARED).await.unwrap();
+        let manifest = host.pack_local_workspace(&vm.id).await.unwrap();
+        turn.publish(&manifest).await.unwrap();
+        *vm.last_synced.lock().await = Some(manifest.root_digest);
+        *vm.last_local.lock().await = Some(compute_local_ws_hash(&vm.dir, OwnerStore::Recorded).unwrap());
+        turn.give_back().await;
+        host.latest_workspace(SHARED).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_host_takes_the_state_that_it_missed_before_it_publishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
+        let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
+        vm_a.write("theirs", "one");
+        vm_a.write("mine", "one");
+        let common = publish(a, &vm_a).await;
+        b.accept_workspace(SHARED, common).await.unwrap();
+
+        vm_a.write("theirs", "two");
+        let missed = publish(a, &vm_a).await;
+        vm_b.write("mine", "two");
+        // Nobody watches these microVMs, so no later push makes up for a state that is not taken here.
+        let published = publish(b, &vm_b).await;
+        assert_eq!(published.publication.includes.get(&a.identity.host_id), Some(&missed.publication.token));
+        assert_eq!(fs::read_to_string(vm_b.dir.join("theirs")).unwrap(), "two");
+        assert_eq!(fs::read_to_string(vm_b.dir.join("mine")).unwrap(), "two");
+    }
+
+    /// The state of `vm` that `host` publishes after `last` when it cannot ask for that one and has only `common`.
+    async fn published_without(host: &FabricDaemon, vm: &FakeVm, last: &PublishedWorkspace, common: Option<&PublishedWorkspace>) -> PublishedWorkspace {
+        let manifest = host.pack_local_workspace(&vm.id).await.unwrap();
+        let token = last.publication.token.next_seq().unwrap();
+        let mut includes = common.map(|common| common.publication.includes.clone()).unwrap_or_default();
+        includes.insert(host.identity.host_id, token);
+        PublishedWorkspace { publication: Publication { token, includes }, manifest }
+    }
+
+    #[tokio::test]
+    async fn a_state_that_no_other_host_got_is_sent_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
+        let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
+        vm_a.write("theirs", "one");
+        let mut common = None;
+        // The other host has the first two, so it is the second one that says what only this host has changed.
+        for text in ["one", "two"] {
+            vm_a.write("mine", text);
+            let state = publish(a, &vm_a).await;
+            b.accept_workspace(SHARED, state.clone()).await.unwrap();
+            common = Some(state);
+        }
+        vm_a.write("mine", "three");
+        let lost = publish(a, &vm_a).await;
+        assert!(!vm_a.has_unsent_change().await);
+
+        vm_b.write("theirs", "two");
+        let newer = published_without(b, &vm_b, &lost, common.as_ref()).await;
+        a.accept_workspace(SHARED, newer).await.unwrap();
+        assert_eq!(fs::read_to_string(vm_a.dir.join("mine")).unwrap(), "three");
+        assert_eq!(fs::read_to_string(vm_a.dir.join("theirs")).unwrap(), "two");
+        assert!(vm_a.has_unsent_change().await);
+    }
+
+    #[tokio::test]
+    async fn a_first_state_that_no_other_host_got_is_sent_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
+        let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
+        vm_a.write("mine", "one");
+        let lost = publish(a, &vm_a).await;
+        vm_b.write("theirs", "one");
+        let newer = published_without(b, &vm_b, &lost, None).await;
+        a.accept_workspace(SHARED, newer).await.unwrap();
+        assert_eq!(fs::read_to_string(vm_a.dir.join("mine")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(vm_a.dir.join("theirs")).unwrap(), "one");
+        assert!(vm_a.has_unsent_change().await);
+    }
+
+    #[tokio::test]
+    async fn one_host_publishes_at_a_time_and_a_third_decides_once_it_has_joined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pair = enrolled_pair(tmp.path()).await;
+        let [a, b] = &pair;
+        let (turn, _) = a.delegate_workspace(SHARED).await.unwrap();
+        b.delegate_workspace(SHARED).await.map(drop).unwrap_err();
+        turn.give_back().await;
+        let _c = enrolled_witness(tmp.path(), &pair).await;
+        until("three hosts decide", async || {
+            if let Ok((turn, _)) = b.delegate_workspace(SHARED).await {
+                turn.give_back().await;
+            }
+            let known = b.vm_leases.all_decided();
+            known.iter().any(|(_, decided)| decided.authorities.current.len() == AUTHORITIES && decided.authorities.next.is_none())
+        })
+        .await;
     }
 
     #[tokio::test]

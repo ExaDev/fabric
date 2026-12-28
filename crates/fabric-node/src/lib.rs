@@ -88,4 +88,5 @@ mod vm_slots;
 mod wal_store;
 mod warm_vms;
 pub mod workspace;
+mod workspace_lease;
 mod workspace_sync;
