@@ -37,6 +37,7 @@ mod ledger_rollup;
 #[cfg(unix)]
 mod link_cost;
 mod liveness;
+pub mod live_lower;
 pub mod local_cas;
 pub mod macos_pkg;
 mod membership;

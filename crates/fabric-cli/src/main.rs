@@ -28,6 +28,7 @@ use fabric_node::daemon::{
 };
 #[cfg(unix)]
 use fabric_schema::guest_rpc::ShellFrame;
+use fabric_node::live_lower::{LiveLower, LiveSession};
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::session_attach::SessionAttachController;
@@ -554,6 +555,9 @@ struct SessionRecord {
     /// Variables that give the commands of a fork its own identity. Empty for a session that is no fork.
     #[serde(default)]
     identity_env: BTreeMap<String, String>,
+    /// Only of a session that is a live overlay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_lower: Option<LiveLower>,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -2301,11 +2305,9 @@ async fn dispatch(
         return dispatch_daemon_or_probe(state_dir, socket_path, cmd, json).await;
     }
 
-    let cas: Box<dyn CasLeaseStore> = Box::new(
-        fabric_node::local_cas::open(state_dir)
-            .await
-            .map_err(|e| e.to_string())?,
-    );
+    let cas = fabric_node::local_cas::open(state_dir)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut dag = CheckpointDag::open(state_dir, CheckpointDag::DEFAULT_RING_CAP)
         .map_err(|e| e.to_string())?;
     let otel = OtelRingStore::open(state_dir, OtelRingStore::DEFAULT_RING_CAPACITY)
@@ -2379,11 +2381,24 @@ async fn dispatch(
             let workspace_dir = state_dir.join("sessions").join(&session_id).join("root");
             fs::create_dir_all(&workspace_dir).map_err(|e| e.to_string())?;
 
-            if let Some(ref base_sess_id) = overlay_of {
-                let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
-                cas.materialise_tree(base_root, &workspace_dir)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let session = LiveSession { cas: &cas, session_id: &session_id, workspace: &workspace_dir };
+            let mut live_lower = None;
+            if let Some(ref base) = overlay_of {
+                let base_root = resolve_cas_root(state_dir, &dag, base)?;
+                match overlay_mode {
+                    OverlayModeArg::Snapshot => cas
+                        .materialise_tree(base_root, &workspace_dir)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    OverlayModeArg::LiveLower => {
+                        // A checkpoint never changes, so its volume is made when something is first laid on it.
+                        if dag.get(base).is_some() {
+                            cas.publish_volume(base, base_root).map_err(|e| e.to_string())?;
+                        }
+                        let made = session.create(base, include_globs.clone(), exclude_globs.clone());
+                        live_lower = Some(made.await.map_err(|e| e.to_string())?);
+                    }
+                }
             }
 
             let level = if unikernel.is_some() {
@@ -2447,21 +2462,32 @@ async fn dispatch(
             let claim_latency_ms = u64::try_from(claim_start.elapsed().as_millis()).unwrap_or(0);
 
             let mut guest = GuestLifecycleMachine::new(false);
-            let exit_code = run_sandbox_cmd(&workspace_dir, &command, &BTreeMap::new())?;
+            let exit_code = match live_lower.as_mut() {
+                Some(live) => {
+                    let (workspace, command) = (workspace_dir.clone(), command.clone());
+                    let run = move || run_sandbox_cmd(&workspace, &command, &BTreeMap::new());
+                    session.run(live, run).await.map_err(|e| e.to_string())??
+                }
+                None => run_sandbox_cmd(&workspace_dir, &command, &BTreeMap::new())?,
+            };
 
-            // Optionally apply overlay include/exclude filtering when reconciling workspace changes.
-            let raw_root = cas
-                .ingest_tree(&workspace_dir)
-                .await
-                .map_err(|e| e.to_string())?;
-            let final_root = if let Some(ref base_sess_id) = overlay_of {
-                let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
-                cas.reconcile_merkle(base_root, raw_root, &include_globs, &exclude_globs)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .new_cas_root
+            let final_root = if let Some(live) = live_lower.as_mut() {
+                session.commit(live).await.map_err(|e| e.to_string())?
             } else {
-                raw_root
+                let raw_root = cas
+                    .ingest_tree(&workspace_dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // Optionally apply overlay include/exclude filtering when reconciling workspace changes.
+                if let Some(ref base_sess_id) = overlay_of {
+                    let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
+                    cas.reconcile_merkle(base_root, raw_root, &include_globs, &exclude_globs)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .new_cas_root
+                } else {
+                    raw_root
+                }
             };
 
             let _snap_report = guest.prepare_snapshot().map_err(|e| e.to_string())?;
@@ -2471,7 +2497,7 @@ async fn dispatch(
             meta.insert("exit_code".into(), exit_code.to_string());
             let ckpt = dag
                 .record_checkpoint(
-                    cas.as_ref(),
+                    &cas,
                     parent_ckpt_id,
                     session_id.clone(),
                     final_root,
@@ -2481,6 +2507,9 @@ async fn dispatch(
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+            if live_lower.is_none() {
+                cas.publish_volume(&session_id, final_root).map_err(|e| e.to_string())?;
+            }
 
             let liveness_label = format!("{:?}", vmm.capabilities().liveness_and_idle_source);
             let rec = SessionRecord {
@@ -2496,6 +2525,7 @@ async fn dispatch(
                 overlay_mode: Some(overlay_mode.as_str().to_string()),
                 vault_secret_refs: BTreeMap::from([("vault_secret_ref/default".into(), "secret://local/dev".into())]),
                 identity_env: BTreeMap::new(),
+                live_lower,
             };
             save_session(state_dir, &rec)?;
             vmm.quiesce(&handle).await.map_err(|e| e.to_string())?;
@@ -2543,14 +2573,19 @@ async fn dispatch(
             command,
         } => {
             let mut rec = load_session(state_dir, &session_id)?;
-            let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command, &rec.identity_env)?;
-            let new_root = cas
-                .ingest_tree(&rec.workspace_dir)
-                .await
-                .map_err(|e| e.to_string())?;
+            let session = LiveSession { cas: &cas, session_id: &session_id, workspace: &rec.workspace_dir };
+            let (exit_code, new_root) = if let Some(live) = rec.live_lower.as_mut() {
+                let (workspace, command, env) = (rec.workspace_dir.clone(), command.clone(), rec.identity_env.clone());
+                let run = move || run_sandbox_cmd(&workspace, &command, &env);
+                let exit_code = session.run(live, run).await.map_err(|e| e.to_string())??;
+                (exit_code, session.commit(live).await.map_err(|e| e.to_string())?)
+            } else {
+                let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command, &rec.identity_env)?;
+                (exit_code, cas.ingest_tree(&rec.workspace_dir).await.map_err(|e| e.to_string())?)
+            };
             let ckpt = dag
                 .record_checkpoint(
-                    cas.as_ref(),
+                    &cas,
                     rec.head_checkpoint_id.clone(),
                     rec.session_id.clone(),
                     new_root,
@@ -2560,6 +2595,9 @@ async fn dispatch(
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+            if rec.live_lower.is_none() {
+                cas.publish_volume(&session_id, new_root).map_err(|e| e.to_string())?;
+            }
             rec.head_checkpoint_id = Some(ckpt.checkpoint_id.clone());
             save_session(state_dir, &rec)?;
 
@@ -2599,8 +2637,8 @@ async fn dispatch(
         SubCmd::Fork {
             session_id,
             overlay_mode,
-            include_globs: _,
-            exclude_globs: _,
+            include_globs,
+            exclude_globs,
         } => {
             let mut node = load_or_init_node(state_dir, None)?;
             let parent_rec = load_session(state_dir, &session_id)?;
@@ -2621,7 +2659,7 @@ async fn dispatch(
 
             let forked_ckpt = dag
                 .fork_cow(
-                    cas.as_ref(),
+                    &cas,
                     &parent_ckpt,
                     fork_id.clone(),
                     Some(overlay_mode.as_str().to_string()),
@@ -2630,9 +2668,20 @@ async fn dispatch(
                 .map_err(|e| e.to_string())?;
 
             let workspace_dir = state_dir.join("sessions").join(&fork_id).join("root");
-            cas.materialise_tree(forked_ckpt.cas_root, &workspace_dir)
-                .await
-                .map_err(|e| e.to_string())?;
+            let live_lower = match overlay_mode {
+                OverlayModeArg::Snapshot => {
+                    cas.materialise_tree(forked_ckpt.cas_root, &workspace_dir)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    cas.publish_volume(&fork_id, forked_ckpt.cas_root).map_err(|e| e.to_string())?;
+                    None
+                }
+                OverlayModeArg::LiveLower => {
+                    let session = LiveSession { cas: &cas, session_id: &fork_id, workspace: &workspace_dir };
+                    let made = session.create(&session_id, include_globs, exclude_globs);
+                    Some(made.await.map_err(|e| e.to_string())?)
+                }
+            };
 
             let fork_rec = SessionRecord {
                 session_id: fork_id.clone(),
@@ -2647,6 +2696,7 @@ async fn dispatch(
                 overlay_mode: Some(overlay_mode.as_str().to_string()),
                 vault_secret_refs: BTreeMap::new(), // vault_secret_ref stripped on fork!
                 identity_env: clone_id.environment().map(|(name, value)| (name.into(), value)).into(),
+                live_lower,
             };
             save_session(state_dir, &fork_rec)?;
 
@@ -2703,7 +2753,7 @@ async fn dispatch(
             fs::create_dir_all(&work_root).map_err(|e| e.to_string())?;
 
             let res = dag
-                .bisect_chain(cas.as_ref(), &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
+                .bisect_chain(&cas, &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
                     let status = Command::new(&command[0])
                         .args(&command[1..])
                         .current_dir(mat_dir)
