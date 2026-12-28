@@ -1,6 +1,7 @@
 //! Balance checkpoints: who has to sign one, what one may state, and when the records that it covers are reclaimed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use ed25519_dalek::SigningKey;
 use fabric_ledger::{FabricLedger, LedgerPolicy, Reclaimed};
@@ -25,7 +26,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let ledger = FabricLedger::new(LedgerPolicy::default());
+    fixture_of(FabricLedger::new(LedgerPolicy::default()))
+}
+
+/// The hosts, known to `ledger`.
+fn fixture_of(ledger: FabricLedger) -> Fixture {
     let mut keys = BTreeMap::new();
     let mut host = |seed: u8| {
         let key = SigningKey::from_bytes(&[seed; 32]);
@@ -324,6 +329,112 @@ async fn hosts_that_are_not_checkpointed_do_not_hold_back_the_others() {
     f.commit(&f.proposal()).await.unwrap();
     assert_eq!(f.reclaim(), (3, 2));
     assert_eq!(f.ledger.query_balance(carol, f.bob).await.unwrap(), 10);
+}
+
+/// The ledger whose log is in `dir`, as after a restart.
+fn opened(dir: &Path) -> Fixture {
+    fixture_of(FabricLedger::open(LedgerPolicy::default(), dir).unwrap())
+}
+
+#[tokio::test]
+async fn a_restart_changes_nothing_at_any_step_of_a_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = opened(dir.path());
+    let mut checkpoints = Vec::new();
+    let mut last = f.admit_chain(f.alice, 7, 100, 3).await;
+    for round in 1..=3_u8 {
+        for step in 0..5 {
+            let audited = f.ledger.audit_log().unwrap();
+            let unchanged = (f.ledger.wal_records().unwrap(), f.ledger.verify_wal_chain().unwrap());
+            let proposal = f.proposal();
+            let newest = f.ledger.newest_checkpoint(f.alice, f.bob).unwrap();
+            f = opened(dir.path());
+            assert_eq!((f.ledger.wal_records().unwrap(), f.ledger.verify_wal_chain().unwrap()), unchanged);
+            assert!(f.ledger.audit_log().unwrap().iter().all(|entry| audited.contains(entry)));
+            assert_eq!((f.proposal(), f.ledger.newest_checkpoint(f.alice, f.bob).unwrap()), (proposal, newest));
+            match step {
+                0 => {
+                    f.settle(f.bob, f.alice, round, u64::from(round), 100).await;
+                    let waived = (f.alice, f.bob, [round; 16], BootTime::from_millis(1));
+                    f.ledger.record_preempted_requeue_waiver(waived.0, waived.1, waived.2, waived.3).unwrap();
+                }
+                1 => {
+                    f.commit(&f.proposal()).await.unwrap();
+                    checkpoints.push(f.ledger.checkpoint_roots().unwrap());
+                }
+                2 => {
+                    // The checkpoint does not cover this one.
+                    last = next(&last);
+                    f.admit(&last).await.unwrap();
+                }
+                3 => assert_eq!(f.reclaim().0, 2),
+                4 => {
+                    assert!(matches!(f.admit(&last).await, Err(FabricError::AlreadyExists(_))));
+                    let head = f.ledger.newest_receipt(f.alice, last.workload_id).unwrap();
+                    assert_eq!(head, Some((last.receipt_seq, last.chain_hash().unwrap())));
+                    let settled_before = StorageSettlementReceipt {
+                        settlement_id: [round; 16],
+                        storer_host_id: f.bob,
+                        owner_host_id: f.alice,
+                        byte_hours: 100,
+                        pos_challenge_epoch: u64::from(round),
+                    };
+                    f.ledger.settle_storage_byte_hours(settled_before).await.unwrap_err();
+                    last = next(&last);
+                    f.admit(&last).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        // Two receipts and one settlement the other way.
+        assert_eq!(f.balance().await, 300 + 100 * i64::from(round));
+    }
+    checkpoints.dedup();
+    assert_eq!(checkpoints.len(), 3);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_chain_whose_receipts_were_all_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = opened(dir.path());
+    let last = f.admit_chain(f.alice, 7, 100, 2).await;
+    f.commit(&f.proposal()).await.unwrap();
+    assert_eq!(f.reclaim(), (1, 2));
+
+    let f = opened(dir.path());
+    let head = f.ledger.newest_receipt(f.alice, last.workload_id).unwrap();
+    assert_eq!(head, Some((last.receipt_seq, last.chain_hash().unwrap())));
+    assert!(matches!(f.admit(&last).await, Err(FabricError::AlreadyExists(_))));
+    f.admit(&next(&last)).await.unwrap();
+}
+
+/// Each host has a ledger of its own, and the two agree on one envelope.
+#[tokio::test]
+async fn two_ledgers_commit_the_same_checkpoint() {
+    let [ours, theirs] = [fixture(), fixture()];
+    for f in [&ours, &theirs] {
+        f.admit_chain(f.alice, 7, 100, 2).await;
+    }
+    let (alice, bob) = (ours.alice, ours.bob);
+    let proposed = ours.ledger.sign_balance_checkpoint(&ours.proposal(), &[alice]).unwrap();
+    for (proposer, signer) in [(bob, alice), (alice, ours.voters[0])] {
+        theirs.ledger.counter_sign_checkpoint(proposer, proposed.clone(), signer).unwrap_err();
+    }
+    let signed = theirs.ledger.counter_sign_checkpoint(alice, proposed, bob).unwrap();
+    for f in [&ours, &theirs] {
+        assert!(f.ledger.has_uncovered(alice, bob).unwrap() && !f.ledger.has_reclaimable(bob, alice).unwrap());
+        f.ledger.commit_balance_checkpoint(signed.clone()).await.unwrap();
+        assert!(!f.ledger.has_uncovered(alice, bob).unwrap() && f.ledger.has_reclaimable(bob, alice).unwrap());
+        assert_eq!(f.ledger.checkpoint_peers(bob).unwrap(), [alice]);
+    }
+    let [a, b] = [&ours, &theirs].map(|f| f.ledger.newest_checkpoint(alice, bob).unwrap());
+    assert_eq!(a, b);
+    assert_eq!(a.unwrap().1, signed);
+
+    // A receipt that only one of them has cannot be in the next one.
+    ours.admit_chain(alice, 8, 100, 1).await;
+    let proposed = ours.ledger.sign_balance_checkpoint(&ours.proposal(), &[alice]).unwrap();
+    theirs.ledger.counter_sign_checkpoint(alice, proposed, bob).unwrap_err();
 }
 
 #[tokio::test]

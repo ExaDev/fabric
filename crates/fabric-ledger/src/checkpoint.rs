@@ -13,7 +13,7 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::{Digest32, RootRefRecord};
 use fabric_traits::{FabricError, FabricResult};
 
-use crate::{ChainHead, FabricLedger, LedgerPolicy, LedgerState, Reclaimed, append_wal_and_audit};
+use crate::{ChainHead, FabricLedger, LedgerPolicy, LedgerState, Reclaimed, append_wal_and_audit, kind};
 
 type ChainId = (HostId, [u8; 16]);
 
@@ -91,8 +91,8 @@ impl Pair {
         self.last.as_ref().map_or_else(Default::default, |last| heads(&last.checkpoint))
     }
 
-    /// Check that `checkpoint` follows the last one and states what the records of this ledger give. Returns, in the order of `uncovered`, whether it covers each record.
-    fn check(&self, checkpoint: &BalanceCheckpoint, policy: &LedgerPolicy) -> FabricResult<Vec<bool>> {
+    /// Check that `checkpoint` follows the last one and states what the records of this ledger give.
+    fn check(&self, checkpoint: &BalanceCheckpoint, policy: &LedgerPolicy) -> FabricResult<()> {
         let creditor = checkpoint.creditor_host;
         let hosts = [creditor, checkpoint.debtor_host];
         if hosts[0] == hosts[1] {
@@ -145,51 +145,55 @@ impl Pair {
                 return Err(refused("leaves out settlements that the last one covers"));
             }
         }
-        let covers: Vec<bool> = self
-            .uncovered
-            .iter()
-            .map(|record| match record.covered_by {
+        let covers = |record: &&Uncovered| record.is_covered(&chain_heads, &settled);
+        for record in self.uncovered.iter().filter(covers) {
+            match record.covered_by {
                 Covered::Receipt { workload_id, head } => {
-                    let chain = (record.earner, workload_id);
-                    let covered = chain_heads.get(&chain).is_some_and(|newest| head.seq <= newest.seq);
-                    if covered {
-                        known_chains.insert(chain, head);
-                    }
-                    covered
+                    known_chains.insert((record.earner, workload_id), head);
                 }
                 Covered::Settlement { pos_challenge_epoch } => {
-                    let covered =
-                        settled.get(&record.earner).is_some_and(|newest| pos_challenge_epoch <= *newest);
-                    if covered {
-                        known_settled.insert(record.earner, pos_challenge_epoch);
-                    }
-                    covered
+                    known_settled.insert(record.earner, pos_challenge_epoch);
                 }
-                Covered::Next => true,
-            })
-            .collect();
+                Covered::Next => {}
+            }
+        }
         if known_chains != chain_heads || known_settled != settled {
             return Err(refused("covers a record that this ledger does not have"));
         }
 
-        let towards_creditor = |earner: HostId, units: i64| {
-            let units = i128::from(units);
-            if earner == creditor { units } else { -units }
-        };
         let before = self.last.as_ref().map_or(0, |last| {
-            towards_creditor(last.checkpoint.creditor_host, last.checkpoint.net_balance_units)
+            towards(creditor, last.checkpoint.creditor_host, last.checkpoint.net_balance_units)
         });
         let earned: i128 = self
             .uncovered
             .iter()
-            .zip(&covers)
-            .filter(|(_, covered)| **covered)
-            .map(|(record, _)| towards_creditor(record.earner, record.units))
+            .filter(covers)
+            .map(|record| towards(creditor, record.earner, record.units))
             .sum();
         if before + earned != i128::from(checkpoint.net_balance_units) {
             return Err(refused("states another balance than its records give"));
         }
-        Ok(covers)
+        Ok(())
+    }
+}
+
+/// `units` that `earner` has earned, as credit of `creditor`, which is one of the two hosts.
+fn towards(creditor: HostId, earner: HostId, units: i64) -> i128 {
+    let units = i128::from(units);
+    if earner == creditor { units } else { -units }
+}
+
+impl Uncovered {
+    fn is_covered(&self, chains: &BTreeMap<ChainId, ChainHead>, settled: &BTreeMap<HostId, u64>) -> bool {
+        match self.covered_by {
+            Covered::Receipt { workload_id, head } => {
+                chains.get(&(self.earner, workload_id)).is_some_and(|newest| head.seq <= newest.seq)
+            }
+            Covered::Settlement { pos_challenge_epoch } => {
+                settled.get(&self.earner).is_some_and(|newest| pos_challenge_epoch <= *newest)
+            }
+            Covered::Next => true,
+        }
     }
 }
 
@@ -320,42 +324,88 @@ impl FabricLedger {
         let mut guard = lock(self)?;
         // Signatures first: nothing in the payload is trusted before them.
         let signers = envelope.verify_ed25519_all(&guard.trusted_verifiers, &[], BALANCE_CHECKPOINT_AAD)?;
-        let checkpoint: BalanceCheckpoint = minicbor::decode(&envelope.payload)
-            .map_err(|e| FabricError::InvalidState(format!("decode BalanceCheckpoint: {e}")))?;
+        let checkpoint = checkpoint_in(envelope)?;
         if !enough_signed(&guard.checkpoints, &checkpoint, &signers.into_iter().collect()) {
             return Err(refused("is signed neither by both hosts nor by a quorum"));
         }
         let hosts = pair_of(checkpoint.creditor_host, checkpoint.debtor_host);
-        let covers = guard.checkpoints.pairs.entry(hosts).or_default().check(&checkpoint, &self.policy)?;
-        let hash = checkpoint.chain_hash()?;
+        guard.checkpoints.pairs.entry(hosts).or_default().check(&checkpoint, &self.policy)?;
         let stored = minicbor::to_vec(envelope)
             .map_err(|e| FabricError::InvalidState(format!("encode BalanceCheckpoint envelope: {e}")))?;
-        let root = Digest32(*blake3::hash(&stored).as_bytes());
 
         let seq = append_wal_and_audit(
             &mut guard,
-            "balance_checkpoint",
+            kind::CHECKPOINT,
             checkpoint.creditor_host,
             checkpoint.debtor_host,
             // The balance follows from records that the audit log has already.
             0,
             false,
             BootTime::now(),
-            stored,
-        );
-        let pair = guard.checkpoints.pairs.entry(hosts).or_default();
-        let superseded = pair.last.replace(Committed { checkpoint, hash, seq }).map(|last| last.seq);
-        let mut seqs: Vec<u64> = superseded.into_iter().collect();
-        let mut covers = covers.into_iter();
-        pair.uncovered.retain(|record| {
-            let covered = covers.next().is_some_and(|covered| covered);
-            if covered {
-                seqs.push(record.seq);
-            }
-            !covered
+            stored.clone(),
+        )?;
+        guard.enter_checkpoint(seq, checkpoint, &stored)
+    }
+
+    /// Add the signature of `signer`, whose key the ledger must hold, to a checkpoint between it and `proposer`, who signed it. Fails as a commit does if it does not follow from the records of this ledger.
+    pub fn counter_sign_checkpoint(
+        &self,
+        proposer: HostId,
+        mut envelope: CoseSignEnvelope,
+        signer: HostId,
+    ) -> FabricResult<CoseSignEnvelope> {
+        let guard = lock(self)?;
+        envelope.verify_ed25519_all(&guard.trusted_verifiers, &[proposer], BALANCE_CHECKPOINT_AAD)?;
+        let checkpoint = checkpoint_in(&envelope)?;
+        let hosts = pair_of(checkpoint.creditor_host, checkpoint.debtor_host);
+        if hosts != pair_of(proposer, signer) {
+            return Err(refused("is between other hosts than the two that sign it"));
+        }
+        let none = Pair::default();
+        guard.checkpoints.pairs.get(&hosts).unwrap_or(&none).check(&checkpoint, &self.policy)?;
+        let key = guard
+            .signing_keys
+            .get(&signer)
+            .ok_or_else(|| FabricError::NotFound("signing key of a checkpoint signer missing".into()))?;
+        envelope.add_ed25519_signature((signer, key), BALANCE_CHECKPOINT_AAD)?;
+        Ok(envelope)
+    }
+
+    /// The hosts that `host` has records or a checkpoint with.
+    pub fn checkpoint_peers(&self, host: HostId) -> FabricResult<Vec<HostId>> {
+        let guard = lock(self)?;
+        let others = guard.checkpoints.pairs.keys().filter_map(|&[a, b]| match host {
+            _ if host == a => Some(b),
+            _ if host == b => Some(a),
+            _ => None,
         });
-        pair.reclaimable.push(Batch { root, seqs });
-        Ok(())
+        Ok(others.collect())
+    }
+
+    /// The newest checkpoint between `a` and `b`, by the digest that a `RootRef` pins it by and as both signed it.
+    pub fn newest_checkpoint(&self, a: HostId, b: HostId) -> FabricResult<Option<(Digest32, CoseSignEnvelope)>> {
+        let guard = lock(self)?;
+        let Some(last) = guard.checkpoints.pairs.get(&pair_of(a, b)).and_then(|pair| pair.last.as_ref()) else {
+            return Ok(None);
+        };
+        let record = guard.wal.record(last.seq).ok_or_else(|| {
+            FabricError::InvalidState("the newest BalanceCheckpoint is not in the log".into())
+        })?;
+        let envelope = minicbor::decode(&record.signed_envelope_cbor)
+            .map_err(|e| FabricError::InvalidState(format!("decode BalanceCheckpoint envelope: {e}")))?;
+        Ok(Some((root_of(&record.signed_envelope_cbor), envelope)))
+    }
+
+    /// Whether there are records between `a` and `b` that no checkpoint covers.
+    pub fn has_uncovered(&self, a: HostId, b: HostId) -> FabricResult<bool> {
+        Ok(lock(self)?.checkpoints.pairs.get(&pair_of(a, b)).is_some_and(|pair| !pair.uncovered.is_empty()))
+    }
+
+    /// Whether a checkpoint between `a` and `b` covers records that are still in the log.
+    pub fn has_reclaimable(&self, a: HostId, b: HostId) -> FabricResult<bool> {
+        let guard = lock(self)?;
+        let pair = guard.checkpoints.pairs.get(&pair_of(a, b));
+        Ok(pair.is_some_and(|pair| pair.reclaimable.iter().any(|batch| !batch.seqs.is_empty())))
     }
 
     /// The digest of the newest checkpoint of every two hosts as it is stored, for a `RootRef` to pin.
@@ -393,6 +443,58 @@ impl FabricLedger {
             pair.reclaimable.drain(..done);
         }
         Ok(reclaimed)
+    }
+}
+
+/// The checkpoint in `envelope`. Its signatures are not checked.
+pub fn checkpoint_in(envelope: &CoseSignEnvelope) -> FabricResult<BalanceCheckpoint> {
+    minicbor::decode(&envelope.payload)
+        .map_err(|e| FabricError::InvalidState(format!("decode BalanceCheckpoint: {e}")))
+}
+
+/// What a `RootRef` pins a checkpoint by that is `stored` in the log.
+fn root_of(stored: &[u8]) -> Digest32 {
+    Digest32(*blake3::hash(stored).as_bytes())
+}
+
+impl LedgerState {
+    /// Make `checkpoint` the last one between its hosts. What it states stands for the records that it covers, of which a restart may find none.
+    pub(crate) fn enter_checkpoint(
+        &mut self,
+        seq: u64,
+        checkpoint: BalanceCheckpoint,
+        stored: &[u8],
+    ) -> FabricResult<()> {
+        let (creditor, debtor) = (checkpoint.creditor_host, checkpoint.debtor_host);
+        let other = |host: HostId| if host == creditor { debtor } else { creditor };
+        let (chains, settled) = heads(&checkpoint);
+        for (chain, head) in &chains {
+            let newest = self.receipt_chains.entry(*chain).or_insert(*head);
+            if newest.seq < head.seq {
+                *newest = *head;
+            }
+        }
+        for (storer, epoch) in &settled {
+            let newest = self.last_pos_epoch.entry((*storer, other(*storer))).or_insert(*epoch);
+            *newest = (*newest).max(*epoch);
+        }
+
+        let hash = checkpoint.chain_hash()?;
+        let net = i128::from(checkpoint.net_balance_units);
+        let pair = self.checkpoints.pairs.entry(pair_of(creditor, debtor)).or_default();
+        let superseded = pair.last.replace(Committed { checkpoint, hash, seq }).map(|last| last.seq);
+        let (covered, uncovered): (Vec<_>, Vec<_>) =
+            pair.uncovered.drain(..).partition(|record| record.is_covered(&chains, &settled));
+        pair.uncovered = uncovered;
+        let seqs = superseded.into_iter().chain(covered.iter().map(|record| record.seq)).collect();
+        pair.reclaimable.push(Batch { root: root_of(stored), seqs });
+
+        let since: i128 = pair.uncovered.iter().map(|r| towards(creditor, r.earner, r.units)).sum();
+        let owed = i64::try_from(net + since)
+            .map_err(|_| FabricError::InvalidState("the balance of two hosts exceeds the ledger range".into()))?;
+        self.bilateral_balances.insert((creditor, debtor), owed);
+        self.bilateral_balances.insert((debtor, creditor), -owed);
+        Ok(())
     }
 }
 

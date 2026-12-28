@@ -8,13 +8,16 @@
 //! - Bilateral `max_bilateral_credit` + `K * max_debit` anti-wash-trading caps
 //! - `BalanceCheckpoint` rollups ([`checkpoint`]) that both hosts or a quorum sign, after which Loop 1 reclaims the records that they cover
 //! - `StorageSettlementReceipt` settlement (credit follows the same owner rule as `UsageReceipt`), `reciprocity_boost`, `requeue_waive`, & `fabric drain --borrow`
+//! - A log on disk ([`FabricLedger::open`]) that a ledger comes back from after a restart
 //! - Metering windows ([`windows`]) that throttle a workload whose consumer does not counter-sign within `T_receipt_grace`
 
 pub mod checkpoint;
+pub mod root;
 mod wal;
 pub mod windows;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -47,6 +50,8 @@ pub struct LedgerPolicy {
     pub t_receipt_max_ms: u64,
     /// `T_receipt_grace`: how long after the end of a window its receipt may be counter-signed. Shorter than `T_receipt`, which [`windows::ReceiptWindows::new`] checks.
     pub t_receipt_grace_ms: u64,
+    /// How long two hosts let receipts gather before they sign the next `BalanceCheckpoint`.
+    pub t_checkpoint_ms: u64,
 }
 
 impl Default for LedgerPolicy {
@@ -59,8 +64,17 @@ impl Default for LedgerPolicy {
             max_vcpus_per_host: 64,
             t_receipt_max_ms: 60_000,
             t_receipt_grace_ms: 15_000,
+            t_checkpoint_ms: 3_600_000,
         }
     }
+}
+
+/// What [`LedgerAuditEntry::kind`] is for each kind of record.
+mod kind {
+    pub(crate) const RECEIPT: &str = "usage_receipt";
+    pub(crate) const SETTLEMENT: &str = "storage_settlement";
+    pub(crate) const WAIVER: &str = "requeue_waive";
+    pub(crate) const CHECKPOINT: &str = "balance_checkpoint";
 }
 
 /// Structured audit entry stored alongside WAL records for `fabric audit`.
@@ -140,6 +154,21 @@ impl FabricLedger {
             policy,
             state: Mutex::new(LedgerState::default()),
         }
+    }
+
+    /// Open the ledger whose log is in `dir`, which is created if it is not there. Every balance, chain and checkpoint is as it was. Keys, owners, meters and grants are not in the log and have to be given again.
+    ///
+    /// # Errors
+    /// `FabricError::InvalidState` if a file of the log is missing or damaged.
+    pub fn open(policy: LedgerPolicy, dir: &Path) -> FabricResult<Self> {
+        let (wal, audit) = Wal::open(dir)?;
+        let mut state = LedgerState::default();
+        for (record, entry) in wal.records().zip(audit) {
+            state.replay(record, &entry)?;
+            state.audit.push(entry);
+        }
+        state.wal = wal;
+        Ok(Self { policy, state: Mutex::new(state) })
     }
 
     pub const fn policy(&self) -> LedgerPolicy {
@@ -252,16 +281,15 @@ impl FabricLedger {
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
         let seq = append_wal_and_audit(
             &mut guard,
-            "requeue_waive",
+            kind::WAIVER,
             provider,
             consumer,
             0,
             true,
             at_boot,
             workload_id.to_vec(),
-        );
-        let waiver = Uncovered { seq, earner: provider, units: 0, covered_by: Covered::Next };
-        guard.checkpoints.add(waiver, consumer);
+        )?;
+        guard.enter_waiver(seq, provider, consumer);
         Ok(())
     }
 
@@ -363,7 +391,7 @@ impl FabricLedger {
             .state
             .lock()
             .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
-        Ok(guard.wal.records())
+        Ok(guard.wal.records().cloned().collect())
     }
 
     pub fn audit_log(&self) -> FabricResult<Vec<LedgerAuditEntry>> {
@@ -430,32 +458,95 @@ impl FabricLedger {
         let signed_envelope_cbor = minicbor::to_vec(&envelope)
             .map_err(|e| FabricError::InvalidState(format!("encode UsageReceipt envelope: {e}")))?;
 
-        if units > 0 {
-            let pb = guard.bilateral_balances.entry((provider, consumer)).or_insert(0);
-            *pb = pb.saturating_add(units);
-            let cb = guard.bilateral_balances.entry((consumer, provider)).or_insert(0);
-            *cb = cb.saturating_sub(units);
-        }
-        guard.receipt_chains.insert(
-            chain,
-            ChainHead {
-                seq: receipt.receipt_seq,
-                hash: receipt_hash,
-            },
-        );
         let seq = append_wal_and_audit(
             &mut guard,
-            "usage_receipt",
+            kind::RECEIPT,
             provider,
             consumer,
             units,
             false,
             receipt.window_end_boot,
             signed_envelope_cbor,
-        );
-        let head = ChainHead { seq: receipt.receipt_seq, hash: receipt_hash };
-        let covered_by = Covered::Receipt { workload_id: receipt.workload_id, head };
-        guard.checkpoints.add(Uncovered { seq, earner: provider, units, covered_by }, consumer);
+        )?;
+        guard.enter_receipt(seq, consumer, &receipt, receipt_hash, units);
+        Ok(())
+    }
+
+    /// Admit a receipt as [`UsageLedger::record_window_receipt`] does.
+    pub fn record_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()> {
+        self.record_window_receipt_at(envelope, BootTime::now())
+    }
+
+    /// The number and the hash of the newest receipt of `workload_id` on `provider`, also once it was reclaimed.
+    pub fn newest_receipt(&self, provider: HostId, workload_id: [u8; 16]) -> FabricResult<Option<(u64, Digest32)>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
+        Ok(guard.receipt_chains.get(&(provider, workload_id)).map(|head| (head.seq, head.hash)))
+    }
+}
+
+/// What a record changes once it is in the log. A restart does the same with each record of the log.
+impl LedgerState {
+    fn credit(&mut self, earner: HostId, other: HostId, units: i64) {
+        if units > 0 {
+            let earned = self.bilateral_balances.entry((earner, other)).or_insert(0);
+            *earned = earned.saturating_add(units);
+            let owed = self.bilateral_balances.entry((other, earner)).or_insert(0);
+            *owed = owed.saturating_sub(units);
+        }
+    }
+
+    fn enter_receipt(&mut self, seq: u64, consumer: HostId, receipt: &UsageReceipt, hash: Digest32, units: i64) {
+        let (earner, workload_id) = (receipt.provider_host_id, receipt.workload_id);
+        self.credit(earner, consumer, units);
+        let head = ChainHead { seq: receipt.receipt_seq, hash };
+        self.receipt_chains.insert((earner, workload_id), head);
+        let covered_by = Covered::Receipt { workload_id, head };
+        self.checkpoints.add(Uncovered { seq, earner, units, covered_by }, consumer);
+    }
+
+    fn enter_settlement(&mut self, seq: u64, settlement: &StorageSettlementReceipt, units: i64) {
+        let (storer, owner) = (settlement.storer_host_id, settlement.owner_host_id);
+        self.credit(storer, owner, units);
+        self.last_pos_epoch.insert((storer, owner), settlement.pos_challenge_epoch);
+        self.seen_settlements.insert(settlement.settlement_id);
+        let covered_by = Covered::Settlement { pos_challenge_epoch: settlement.pos_challenge_epoch };
+        self.checkpoints.add(Uncovered { seq, earner: storer, units, covered_by }, owner);
+    }
+
+    fn enter_waiver(&mut self, seq: u64, provider: HostId, consumer: HostId) {
+        let waiver = Uncovered { seq, earner: provider, units: 0, covered_by: Covered::Next };
+        self.checkpoints.add(waiver, consumer);
+    }
+
+    /// Enter a record that was in the log before. The units are those of the time it was recorded, whoever owns the hosts now.
+    fn replay(&mut self, record: &LedgerLogRecord, entry: &LedgerAuditEntry) -> FabricResult<()> {
+        let (seq, stored) = (record.seq, record.signed_envelope_cbor.as_slice());
+        let invalid = |e: minicbor::decode::Error| {
+            FabricError::InvalidState(format!("decode {} record {seq}: {e}", entry.kind))
+        };
+        let envelope = || minicbor::decode::<CoseSignEnvelope>(stored).map_err(invalid);
+        match entry.kind.as_str() {
+            kind::RECEIPT => {
+                let receipt: UsageReceipt = minicbor::decode(&envelope()?.payload).map_err(invalid)?;
+                let hash = receipt.chain_hash()?;
+                self.enter_receipt(seq, entry.actor_b, &receipt, hash, entry.units_delta);
+            }
+            kind::SETTLEMENT => {
+                let settlement = minicbor::decode(stored).map_err(invalid)?;
+                self.enter_settlement(seq, &settlement, entry.units_delta);
+            }
+            kind::WAIVER => self.enter_waiver(seq, entry.actor_a, entry.actor_b),
+            kind::CHECKPOINT => {
+                let checkpoint = minicbor::decode(&envelope()?.payload).map_err(invalid)?;
+                self.enter_checkpoint(seq, checkpoint, stored)?;
+            }
+            other => {
+                return Err(FabricError::InvalidState(format!("record {seq} is of an unknown kind '{other}'")));
+            }
+        }
         Ok(())
     }
 }
@@ -463,7 +554,7 @@ impl FabricLedger {
 #[async_trait]
 impl UsageLedger for FabricLedger {
     async fn record_window_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()> {
-        self.record_window_receipt_at(envelope, BootTime::now())
+        self.record_receipt(envelope)
     }
 
     async fn counter_sign_receipt(
@@ -540,41 +631,19 @@ impl UsageLedger for FabricLedger {
                 units,
             )?;
         }
-        guard
-            .last_pos_epoch
-            .insert(pair, settlement.pos_challenge_epoch);
-        guard.seen_settlements.insert(settlement.settlement_id);
-
-        if units > 0 {
-            let sb = guard
-                .bilateral_balances
-                .entry((settlement.storer_host_id, settlement.owner_host_id))
-                .or_insert(0);
-            *sb = sb.saturating_add(units);
-            let ob = guard
-                .bilateral_balances
-                .entry((settlement.owner_host_id, settlement.storer_host_id))
-                .or_insert(0);
-            *ob = ob.saturating_sub(units);
-        }
-
         let raw_cbor = minicbor::to_vec(&settlement)
             .map_err(|e| FabricError::InvalidState(format!("encode settlement: {e}")))?;
         let seq = append_wal_and_audit(
             &mut guard,
-            "storage_settlement",
+            kind::SETTLEMENT,
             settlement.storer_host_id,
             settlement.owner_host_id,
             units,
             false,
             BootTime::now(),
             raw_cbor,
-        );
-        let covered_by = Covered::Settlement { pos_challenge_epoch: settlement.pos_challenge_epoch };
-        guard.checkpoints.add(
-            Uncovered { seq, earner: settlement.storer_host_id, units, covered_by },
-            settlement.owner_host_id,
-        );
+        )?;
+        guard.enter_settlement(seq, &settlement, units);
         Ok(())
     }
 
@@ -721,7 +790,7 @@ fn enforce_caps_locked(
     Ok(())
 }
 
-/// Returns the number of the record.
+/// Returns the number of the record, which is durable then. Nothing changes if it fails.
 #[allow(clippy::too_many_arguments)]
 fn append_wal_and_audit(
     state: &mut LedgerState,
@@ -732,9 +801,8 @@ fn append_wal_and_audit(
     requeue_waive: bool,
     recorded_at_boot: BootTime,
     signed_envelope_cbor: Vec<u8>,
-) -> u64 {
-    let seq = state.wal.append(recorded_at_boot, signed_envelope_cbor);
-    state.audit.push(LedgerAuditEntry {
+) -> FabricResult<u64> {
+    let entry = state.wal.append(recorded_at_boot, signed_envelope_cbor, |seq| LedgerAuditEntry {
         seq,
         kind: kind.to_string(),
         actor_a,
@@ -742,8 +810,10 @@ fn append_wal_and_audit(
         units_delta,
         requeue_waive,
         recorded_at_boot,
-    });
-    seq
+    })?;
+    let seq = entry.seq;
+    state.audit.push(entry);
+    Ok(seq)
 }
 
 /// Record the key and the fabric of a host, `None` for the fabric of this ledger.
