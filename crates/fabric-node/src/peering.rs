@@ -468,8 +468,11 @@ mod tests {
         let [a, b] = enrolled_pair(tmp.path()).await;
         let offered = offer(&a, &b).await;
         b.accept_peering(&offered.grant_id_hex).await.unwrap();
+        connect(&b, &a).await;
+        assert!(admits(&b, &a, &a));
         b.revoke_peer(a.identity().host_id).await.unwrap();
         assert!(!is_between(&b, &a));
+        assert!(!admits(&b, &a, &a), "it may enrol again, and still not send under the grant");
         assert_eq!(b.list_peering_grants().unwrap(), []);
     }
 

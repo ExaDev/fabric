@@ -16,8 +16,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
-use crate::enrolment::unix_ms;
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
+use crate::enrolment::unix_ms;
 
 const TUNNEL_KEY: &str = "fabric-node tunnel key v1";
 /// `REKEY_AFTER_TIME` of WireGuard, after which it makes a new session. So no two sessions have the same key.
