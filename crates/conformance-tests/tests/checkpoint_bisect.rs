@@ -133,6 +133,37 @@ async fn checkpoints_that_are_recorded_at_the_same_time_are_all_kept() {
     }
 }
 
+#[tokio::test]
+async fn a_checkpoint_that_waits_for_the_graph_takes_its_epoch_after_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+    store.advance_fsync_epoch().await.unwrap();
+    let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+    // What another process has while it changes the graph.
+    let graph = fs::File::create(dir.path().join("checkpoints/dag.lock")).unwrap();
+    graph.lock().unwrap();
+
+    let mut checkpoint = std::pin::pin!(dag.record_checkpoint(
+        &store,
+        None,
+        "sess-main".into(),
+        Digest32([0; 32]),
+        None,
+        None,
+        BTreeMap::new(),
+    ));
+    // One poll takes it as far as it gets without the graph, because the store advances its epoch without a wait.
+    tokio::select! {
+        biased;
+        early = &mut checkpoint => panic!("the graph is locked: {early:?}"),
+        () = std::future::ready(()) => {}
+    }
+    let of_the_other = store.advance_fsync_epoch().await.unwrap();
+    drop(graph);
+    let node = checkpoint.await.unwrap();
+    assert!(node.fsync_epoch > of_the_other, "{} is not after {of_the_other}", node.fsync_epoch);
+}
+
 /// Checkpoints of the snapshots of one VM, whose guest writes to one page between two of them.
 #[tokio::test]
 async fn the_snapshots_of_a_vm_share_the_memory_that_its_guest_left_alone() {
