@@ -116,9 +116,14 @@ impl Authorities {
         wanted.step > self.step || self == wanted
     }
 
-    /// The first step of a move to `next`.
+    /// The first step of a move to `next`, also when these are already in one to others. The holder has to have these from a majority of the current ones.
     pub(crate) fn begin_move(&self, next: Vec<HostId>) -> Self {
         Self { current: self.current.clone(), next: Some(next), step: self.step + 1 }
+    }
+
+    /// The current ones go on to decide alone. The holder has to have these from a majority of them.
+    pub(crate) fn cancel_move(&self) -> Self {
+        Self { current: self.current.clone(), next: None, step: self.step + 1 }
     }
 
     /// The second step of the move that these are in, if they are in one.
@@ -426,6 +431,8 @@ pub struct Renewed {
     pub asked_at: BootTime,
     /// All of the authorities that the lease moves to have it recorded, so they can have it alone.
     pub may_finish_move: bool,
+    /// The highest token that an authority has recorded. It is above that of the holder where another host failed to take the lease.
+    pub highest: FencingToken,
 }
 
 /// Renew the lease `key` with exactly `token`, and let `successor` take it from now on. A holder moves the lease with other `authorities` and a higher token than before.
@@ -449,7 +456,9 @@ pub async fn renew_lease(
     let round = ask_all(asker, authorities, &ask, is_enough).await;
     if authorities.holds_with(&round.granted) {
         let may_finish_move = authorities.next.as_ref().is_some_and(|next| count(next, &round.granted) == next.len());
-        return Ok(Renewed { asked_at: round.asked_at, may_finish_move });
+        let recorded = round.votes.iter().filter_map(|vote| vote.recorded.as_ref());
+        let highest = recorded.map(|lease| lease.token).fold(token, FencingToken::max);
+        return Ok(Renewed { asked_at: round.asked_at, may_finish_move, highest });
     }
     let is_lost = count(&authorities.current, &round.refused) >= read_quorum(authorities.current.len());
     let recorded = round.votes.into_iter().filter_map(|vote| vote.recorded).max_by_key(|lease| lease.token);

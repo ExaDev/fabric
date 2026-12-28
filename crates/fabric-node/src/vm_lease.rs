@@ -18,7 +18,7 @@ use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use tokio::time::{sleep, timeout};
 
-use crate::daemon::{FabricDaemon, PeerFrameOp, write_state_file};
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, write_state_file};
 use crate::failover::DEFAULT_VM_LEASE_TTL_MS;
 use crate::lease_grant::{
     AUTHORITIES, AskAuthority, Authorities, GrantLedger, LeaseAsk, LeaseKey, LeaseVote, Renewed, Verdict, authorities_of, release_lease, renew_lease, take_lease,
@@ -388,9 +388,7 @@ impl FabricDaemon {
         let (authorities, token) = match known {
             Some(known) => (known.authorities, known.token),
             None => {
-                let mut members = self.authorized_peers.all();
-                members.insert(self.identity.host_id);
-                (authorities_of(&key, &members)?.into(), FencingToken::new(0, 0))
+                (self.wanted_authorities(vm_name)?.into(), FencingToken::new(0, 0))
             }
         };
         let asker = self.lease_asker();
@@ -580,10 +578,18 @@ impl FabricDaemon {
     /// Those of recording the step, which is then not taken.
     async fn move_vm_lease_on(&self, vm_name: &str, held: &Held, renewed: &Renewed) -> FabricResult<()> {
         let leases = &self.vm_leases;
-        let authorities = match &held.authorities.next {
-            Some(_) if !renewed.may_finish_move => return Ok(()),
-            Some(_) => held.authorities.finish_move(),
-            None => self.next_authorities(vm_name, &held.authorities.current).await?.map(|next| held.authorities.begin_move(next)),
+        let Authorities { current, next, .. } = &held.authorities;
+        let wanted = self.wanted_authorities(vm_name)?;
+        // A lease that runs out does not go back to authorities that never let it.
+        let stays = wanted.len() < AUTHORITIES || wanted == *current;
+        let authorities = match next {
+            Some(_) if renewed.may_finish_move => held.authorities.finish_move(),
+            // One of them has a higher token from a host that failed to take the lease, and grants no lower one.
+            Some(next) if *next == wanted => (renewed.highest > held.token).then(|| held.authorities.clone()),
+            // One of the next ones has left the fabric, and would never answer.
+            Some(_) if stays => Some(held.authorities.cancel_move()),
+            None if stays => None,
+            _ => self.can_all_vote(&wanted).await.then(|| held.authorities.begin_move(wanted)),
         };
         let Some(authorities) = authorities else { return Ok(()) };
         // Neither a move of the microVM nor another take is under way, and none begins before this is recorded.
@@ -592,7 +598,7 @@ impl FabricDaemon {
         if !is_same {
             return Ok(());
         }
-        let token = next_token(vm_name, held.token)?;
+        let token = next_token(vm_name, renewed.highest)?;
         let before = lock(&leases.known).insert(vm_name.to_owned(), Known { authorities: authorities.clone(), token, is_held: true });
         // Before any authority hears of it, because after a restart this host has to ask those that may have it alone by then.
         if let Err(e) = leases.save_known().await {
@@ -606,18 +612,20 @@ impl FabricDaemon {
         Ok(())
     }
 
-    /// The authorities that `vm_name` gets instead of `current`, if all of them are connected. They are never fewer than [`AUTHORITIES`].
-    async fn next_authorities(&self, vm_name: &str, current: &[HostId]) -> FabricResult<Option<Vec<HostId>>> {
-        let me = self.identity.host_id;
+    /// The authorities that the members of the fabric call for by now.
+    fn wanted_authorities(&self, vm_name: &str) -> FabricResult<Vec<HostId>> {
         let mut members = self.authorized_peers.all();
-        members.insert(me);
-        let next = authorities_of(&key_of(vm_name), &members)?;
-        if next.len() < AUTHORITIES || next == current {
-            return Ok(None);
-        }
+        members.insert(self.identity.host_id);
+        authorities_of(&key_of(vm_name), &members)
+    }
+
+    /// Whether each of `hosts` is connected and knows of leases.
+    async fn can_all_vote(&self, hosts: &[HostId]) -> bool {
         let peers = self.peers.lock().await;
-        let votes = |host: &HostId| *host == me || peers.get(host).is_some_and(|peer| peer.check_understands(PeerFrameOp::LeaseAsk).is_ok());
-        Ok(next.iter().all(votes).then_some(next.clone()))
+        hosts.iter().all(|host| {
+            let understands = |peer: &PeerEntry| peer.check_understands(PeerFrameOp::LeaseAsk).is_ok();
+            *host == self.identity.host_id || peers.get(host).is_some_and(understands)
+        })
     }
 
     /// This host has the lease of `vm_name` again, with another token than before.
