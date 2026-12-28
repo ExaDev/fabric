@@ -228,12 +228,16 @@ async fn what_a_host_knows_of_its_leases_survives_a_restart() {
     let leases = load();
     let decided = |ids: [u8; 3], seq| Decided { authorities: ids.map(|id| HostId([id; 32])).to_vec().into(), token: FencingToken::new(0, seq) };
     for heard in [decided([1, 2, 3], 2), decided([4, 5, 6], 1), decided([7, 8, 9], 3)] {
-        leases.learn([(VM.to_owned(), heard)].into_iter()).await;
+        leases.learn(vec![(vm_key(VM), heard)]).await;
     }
+    let other = LeaseKey { kind: TargetKind::Volume, name: VM.to_owned() };
+    leases.learn(vec![(other.clone(), decided([4, 5, 6], 9))]).await;
     leases.set_held(VM, true).await.unwrap();
     let restarted = load();
-    assert_eq!(restarted.decided(VM), Some(decided([7, 8, 9], 3)), "the newest counts");
-    assert!(lock(&restarted.known)[VM].is_held);
+    assert_eq!(restarted.decided(&vm_key(VM)), Some(decided([7, 8, 9], 3)), "the newest counts");
+    assert!(lock(&restarted.known)[&vm_key(VM)].is_held);
+    assert_eq!(restarted.decided(&other), Some(decided([4, 5, 6], 9)), "a lease of another kind has the same name");
+    assert!(!lock(&restarted.known)[&other].is_held);
 }
 
 #[tokio::test]
@@ -246,7 +250,7 @@ async fn hosts_that_join_later_decide_on_a_vm_that_two_hosts_started() {
     // Until the others have recorded that the three decide alone, the owner may still count on the two that never take the microVM from each other.
     until("the three hosts decide", async || {
         [b, &c].iter().all(|host| {
-            let recorded = lock(&host.vm_leases.ledger).recorded(&key_of(VM)).cloned();
+            let recorded = lock(&host.vm_leases.ledger).recorded(&vm_key(VM)).cloned();
             recorded.is_some_and(|lease| lease.authorities.current.len() == AUTHORITIES && lease.authorities.next.is_none())
         })
     })
@@ -262,7 +266,7 @@ async fn a_move_goes_on_to_others_when_a_host_that_was_to_decide_leaves() {
     let pair = enrolled_pair(dir.path()).await;
     let _vm = runs_vm(&pair[0], dir.path(), false).await;
     let [a, b] = &pair;
-    let authorities = |host: &FabricDaemon| host.vm_leases.decided(VM).unwrap().authorities;
+    let authorities = |host: &FabricDaemon| host.vm_leases.decided(&vm_key(VM)).unwrap().authorities;
     // It is connected, but no request reaches it.
     let gone = HostId([0xee; 32]);
     let mut peer = a.peers.lock().await[&b.identity.host_id].clone();

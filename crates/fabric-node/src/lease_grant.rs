@@ -65,7 +65,7 @@ pub fn authorities_of(key: &LeaseKey, members: &BTreeSet<HostId>) -> FabricResul
 }
 
 /// Who decides on a lease.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct Authorities {
     #[n(0)]

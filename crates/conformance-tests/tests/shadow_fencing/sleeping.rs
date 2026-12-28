@@ -31,7 +31,6 @@ fn held(vm_name: &str, owner: HostId) -> ClusterVmLease {
         active_vm_id_hex: Some("a0".into()),
         workspace_manifest_cbor: Vec::new(),
         phase: None,
-        decided: None,
     }
 }
 

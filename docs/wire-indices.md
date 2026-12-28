@@ -297,7 +297,6 @@ In `crates/fabric-node/src/failover.rs`.
 | 16 | `active_vm_id_hex` | used |
 | 17 | `workspace_manifest_cbor` | used |
 | 18 | `phase` | used |
-| 19 | `decided` | used |
 
 ## `ClusterLeaseSyncPayload`
 
@@ -307,6 +306,7 @@ In `crates/fabric-node/src/daemon_m16.rs`.
 |---|---|---|
 | 0 | `leases` | used |
 | 1 | `vips` | used |
+| 2 | `decided` | used |
 
 ## `GuestAgentReq`
 
