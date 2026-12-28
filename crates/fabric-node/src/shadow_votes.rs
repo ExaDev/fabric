@@ -15,7 +15,7 @@ use minicbor::{Decode, Encode};
 
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, hex_encode, write_state_file};
 use crate::liveness::Renewal;
-use crate::shadow_lease::{PrimaryLease, Stamp, TIMING, VmPower};
+use crate::shadow_lease::{PrimaryLease, Stamp, TIMING, VmPower, renewal_interval};
 use crate::shadow_live::{FenceEvidence, ShadowLiveStatus};
 
 /// How long a voter has to answer a promotion or the end of a session, and a majority the first renewal.
@@ -569,13 +569,26 @@ impl FabricDaemon {
         Ok(FenceEvidence::WitnessMajority)
     }
 
-    /// End the session for `reason`, because its shadow no longer keeps up. Without a result the session has to go on.
-    pub(crate) async fn fence_for_degrading(&self, voters: &ShadowVoters, reason: &str) -> Option<FenceEvidence> {
-        match self.end_shadow_lease(voters, reason).await {
-            Ok(evidence) => Some(evidence),
-            Err(refused) => {
-                eprintln!("fabricd: '{}' keeps its shadow: {refused}", voters.vm_name);
-                None
+    /// End the session of `lease` for `reason`, because its shadow no longer keeps up. Without a result the session has to go on.
+    ///
+    /// A voter may have ended the session although its answer was lost, and then renews the lease no more. So while this host has no lease, it asks again.
+    pub(crate) async fn fence_for_degrading(&self, voters: &ShadowVoters, lease: &PrimaryLease, reason: &str) -> Option<FenceEvidence> {
+        let mut is_told = false;
+        loop {
+            match self.end_shadow_lease(voters, reason).await {
+                Ok(evidence) => return Some(evidence),
+                Err(refused) if !is_told => {
+                    eprintln!("fabricd: '{}' keeps its shadow: {refused}", voters.vm_name);
+                    is_told = true;
+                }
+                Err(_) => {}
+            }
+            if !lease.is_fenced(BootTime::now()) {
+                return None;
+            }
+            tokio::select! {
+                _ = lease.finished() => return None,
+                () = tokio::time::sleep(renewal_interval()) => {}
             }
         }
     }
@@ -944,6 +957,8 @@ mod daemon_tests {
     use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     use crate::daemon_swap::{HandoverExtent, SwapHandoverReq};
     use crate::node_bound::tests::{app, short_dir, staged_app, staged_core_vmm_app};
+    use crate::shadow_lease::FIRST_HELD_EPOCH;
+    use crate::shadow_lease::tests::RecordedPower;
     use crate::swap_tier::{SWAP_EXTENT_BYTES, swap_device_of_vm};
     use crate::workspace::LocalHostCapabilities;
 
@@ -1234,7 +1249,8 @@ mod daemon_tests {
         let voters = ShadowVoters { vm_name: "app".into(), mig_id: "m".into(), shadow: "b".into(), witnesses: vec!["gone".into()] };
         // Another host has the lease at `b`, so `b` answers, and does not grant the end.
         b.witness_ledger().renew(ELSEWHERE, &renewal(HostId([8; 32]), "x", 1), BootTime::now()).unwrap();
-        assert_eq!(a.fence_for_degrading(&voters, "test").await, None);
+        let lease = lease_of_app(b);
+        assert_eq!(a.fence_for_degrading(&voters, &lease, "test").await, None);
         session(a, "active", a.identity().host_id, &["gone"]).await;
         a.disarm_active_shadow_session("app", "test").await.unwrap_err();
         assert!(a.shadow_sessions.lock().await.contains_key("app"));
@@ -1243,8 +1259,38 @@ mod daemon_tests {
         a.disarm_active_shadow_session("app", "test").await.unwrap();
         assert!(a.shadow_sessions.lock().await.is_empty());
         let two_are_gone = ShadowVoters { witnesses: vec!["gone".into(), "gone too".into()], ..voters.clone() };
-        assert_eq!(a.fence_for_degrading(&two_are_gone, "test").await, None);
-        assert_eq!(a.fence_for_degrading(&voters, "test").await, Some(FenceEvidence::WitnessMajority));
+        assert_eq!(a.fence_for_degrading(&two_are_gone, &lease, "test").await, None);
+        assert_eq!(a.fence_for_degrading(&voters, &lease, "test").await, Some(FenceEvidence::WitnessMajority));
+    }
+
+    /// The lease of a session of `app` whose shadow is on `shadow`.
+    fn lease_of_app(shadow: &FabricDaemon) -> PrimaryLease {
+        let (shadow, witness) = (shadow.identity().host_id, HostId([9; 32]));
+        PrimaryLease::new(("app", "m"), shadow, [shadow, witness], false, Arc::new(RecordedPower::default()), Arc::default())
+    }
+
+    #[tokio::test]
+    async fn a_primary_without_a_lease_asks_until_a_majority_has_ended_its_session() {
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let voters = ShadowVoters { vm_name: "app".into(), mig_id: "m".into(), shadow: "b".into(), witnesses: vec!["gone".into()] };
+        let in_the_way = || b.witness_ledger().renew(ELSEWHERE, &renewal(HostId([8; 32]), "x", 1), BootTime::now()).unwrap();
+        in_the_way();
+        let lease = lease_of_app(b);
+        lease.commit(FIRST_HELD_EPOCH, 1);
+        assert!(lease.is_fenced(BootTime::now()));
+        let clear = async {
+            tokio::time::sleep(5 * renewal_interval()).await;
+            *b.witness_ledger() = WitnessLedger::default();
+        };
+        let (ended, ()) = tokio::join!(a.fence_for_degrading(&voters, &lease, "test"), clear);
+        assert_eq!(ended, Some(FenceEvidence::WitnessMajority));
+
+        // The shadow has taken over, so there is nothing left to end.
+        *b.witness_ledger() = WitnessLedger::default();
+        in_the_way();
+        lease.supersede();
+        assert_eq!(a.fence_for_degrading(&voters, &lease, "test").await, None);
     }
 
     #[tokio::test]

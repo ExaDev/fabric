@@ -2158,7 +2158,7 @@ impl FabricDaemon {
                                         .join(&loop_vid)
                                         .join("shadow-snap"),
                                 );
-                                let fence = loop_daemon.fence_for_degrading(&voters, &e.to_string()).await;
+                                let fence = loop_daemon.fence_for_degrading(&voters, &lease, &e.to_string()).await;
                                 if let Some(st) = loop_daemon.shadow_sessions.lock().await.get_mut(&loop_name) {
                                     if st.mig_id == mig_id && st.divergence.try_degrade_to_default(fence).is_ok() {
                                         st.degraded_reason = Some(e.to_string());
