@@ -693,14 +693,40 @@ impl FabricDaemon {
         Ok(repaired)
     }
 
+    /// Take the addresses that `sender` says it has or passes on. It gets that of a microVM with a lease only once a majority of the authorities says that it has the lease.
+    pub(crate) async fn merge_vips(&self, sender: HostId, records: Vec<VipMovedRecord>) {
+        let mut others = Vec::with_capacity(records.len());
+        for record in records {
+            let has_lease = self.vm_leases.decided(&vm_key(&record.vm_name)).is_some();
+            if !has_lease || !self.vips.would_admit(sender, &record).await {
+                others.push(record);
+                continue;
+            }
+            self.vips.hear(record.clone()).await;
+            // Apart from this, because an authority that does not answer would hold up the gossip.
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                if daemon.is_home_of(&record.vm_name, sender).await {
+                    daemon.vips.merge(sender, vec![record]).await;
+                }
+            });
+        }
+        self.vips.merge(sender, others).await;
+    }
+
+    /// Whether another host claims the address of `vm_name` with a later epoch although this host has the lease. This host then has to claim it with a later one still, since hosts send requests to the latest.
+    async fn is_outbid(&self, vm_name: &str) -> bool {
+        self.vm_leases.has(vm_name) && self.vips.owner(vm_name).await.is_some_and(|owner| owner.owner_host_id != self.identity.host_id)
+    }
+
     pub(crate) async fn merge_cluster_lease_sync(
         &self,
         sender_host_id: HostId,
         incoming: ClusterLeaseSyncPayload,
     ) -> ClusterLeaseSyncPayload {
         let now_ms = BootTime::now().as_millis();
-        self.vips.merge(sender_host_id, incoming.vips).await;
         self.vm_leases.learn(incoming.decided).await;
+        self.merge_vips(sender_host_id, incoming.vips).await;
         {
             let mut leases = self.cluster_leases.lock().await;
             for cand in incoming.leases {
@@ -823,7 +849,7 @@ impl FabricDaemon {
                     }
                 }
                 let (ep, tok) = match prev {
-                    Some(p) if p.owner_host_id == self.identity.host_id => {
+                    Some(p) if p.owner_host_id == self.identity.host_id && !self.is_outbid(&vm_name).await => {
                         self.vips.keep(&vm_name, &self.identity.node_name, p.epoch).await;
                         (p.epoch, p.fencing_token.saturating_add(1))
                     }

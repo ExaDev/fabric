@@ -188,6 +188,15 @@ pub enum LeaseAsk {
         #[n(1)]
         token: FencingToken,
     },
+    /// Say who has the lease. Changes nothing.
+    #[n(2)]
+    Read {
+        #[n(0)]
+        key: LeaseKey,
+        /// Those that the sender knows of.
+        #[n(1)]
+        authorities: Authorities,
+    },
 }
 
 /// Why an authority answers as it does.
@@ -208,6 +217,9 @@ pub enum Verdict {
     /// No lease of this fabric is as long as that, or has that many authorities.
     #[n(4)]
     Invalid,
+    /// As far as this authority knows, nobody has the lease. Only a request to read it is answered so.
+    #[n(5)]
+    Free,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -330,6 +342,7 @@ impl GrantLedger {
                 (key, self.take(me, key, wanted, now))
             }
             LeaseAsk::Release { key, token } => (key, self.release(sender, key, *token)),
+            LeaseAsk::Read { key, authorities } => (key, self.read(key, authorities, now)),
         };
         LeaseVote { verdict, recorded: self.recorded(key).cloned() }
     }
@@ -366,6 +379,14 @@ impl GrantLedger {
         self.grants.insert(key.clone(), grant);
         self.revision += 1;
         Verdict::Granted
+    }
+
+    fn read(&self, key: &LeaseKey, authorities: &Authorities, now: BootTime) -> Verdict {
+        match self.grants.get(key) {
+            Some(grant) if grant.lease.authorities.step > authorities.step => Verdict::OtherAuthorities,
+            Some(grant) if !grant.lease.is_released && !grant.has_run_out(&key.kind, &self.policy, now) => Verdict::Held,
+            _ => Verdict::Free,
+        }
     }
 
     /// Whether a lease that this host has nothing recorded of has other authorities, as far as `known` says, than the host that asks for it picked.
@@ -463,12 +484,12 @@ pub async fn renew_lease(
     let round = ask_all(asker, authorities, &ask, is_enough).await;
     if authorities.holds_with(&round.granted) {
         let may_finish_move = authorities.next.as_ref().is_some_and(|next| count(next, &round.granted) == next.len());
-        let recorded = round.votes.iter().filter_map(|vote| vote.recorded.as_ref());
+        let recorded = round.votes.values().filter_map(|vote| vote.recorded.as_ref());
         let highest = recorded.map(|lease| lease.token).fold(token, FencingToken::max);
         return Ok(Renewed { asked_at: round.asked_at, may_finish_move, highest });
     }
     let is_lost = count(&authorities.current, &round.refused) >= read_quorum(authorities.current.len());
-    let recorded = round.votes.into_iter().filter_map(|vote| vote.recorded).max_by_key(|lease| lease.token);
+    let recorded = round.votes.into_values().filter_map(|vote| vote.recorded).max_by_key(|lease| lease.token);
     Err(NotRenewed { is_lost, recorded: recorded.map(Box::new) })
 }
 
@@ -489,7 +510,7 @@ struct Round {
     asked_at: BootTime,
     granted: BTreeSet<HostId>,
     refused: BTreeSet<HostId>,
-    votes: Vec<LeaseVote>,
+    votes: BTreeMap<HostId, LeaseVote>,
     /// Why each of the others gave no vote or no grant.
     refusals: Vec<String>,
 }
@@ -505,7 +526,7 @@ async fn ask_all(
         asked_at: BootTime::now(),
         granted: BTreeSet::new(),
         refused: BTreeSet::new(),
-        votes: Vec::new(),
+        votes: BTreeMap::new(),
         refusals: Vec::new(),
     };
     let (answers, mut answered) = unbounded_channel();
@@ -528,7 +549,7 @@ async fn ask_all(
                     round.refused.insert(authority);
                     round.refusals.push(format!("{:?}", vote.verdict));
                 }
-                round.votes.push(vote);
+                round.votes.insert(authority, vote);
             }
             Some((_, Err(e))) => round.refusals.push(e.to_string()),
             None => break,
@@ -540,6 +561,48 @@ async fn ask_all(
 /// How many of `set` did not answer.
 fn silent(set: &[HostId], round: &Round) -> usize {
     set.len() - count(set, &round.granted) - count(set, &round.refused)
+}
+
+/// Who has the lease `key`, or `None` if nobody does. `authorities` are those that this host knows of. If the lease has moved on, the later ones are asked.
+///
+/// # Errors
+///
+/// `Denied` when too few of the authorities answer to tell, or they disagree because the lease is changing hands.
+pub async fn read_lease(
+    asker: &Arc<dyn AskAuthority>,
+    key: &LeaseKey,
+    authorities: &Authorities,
+) -> FabricResult<Option<GrantedLease>> {
+    let mut authorities = authorities.clone();
+    loop {
+        let ask = LeaseAsk::Read { key: key.clone(), authorities: authorities.clone() };
+        let round = ask_all(asker, &authorities, &ask, |_| false).await;
+        // Every move is recorded by a majority of the authorities before it, so a read quorum of those tells of it.
+        let recorded = round.votes.values().filter_map(|vote| vote.recorded.as_ref());
+        let later = recorded.map(|lease| &lease.authorities).filter(|later| later.step > authorities.step).max_by_key(|later| later.step);
+        if let Some(later) = later.cloned() {
+            authorities = later;
+            continue;
+        }
+        let with = |is_one: &dyn Fn(&LeaseVote) -> bool| -> BTreeSet<HostId> {
+            round.votes.iter().filter(|(_, vote)| is_one(vote)).map(|(host, _)| *host).collect()
+        };
+        if authorities.is_taken_with(&with(&|vote| vote.verdict == Verdict::Free)) {
+            return Ok(None);
+        }
+        let answered = authorities.sets().all(|set| set.len() - silent(set, &round) >= read_quorum(set.len()));
+        let held = round.votes.values().filter(|vote| vote.verdict == Verdict::Held).filter_map(|vote| vote.recorded.as_ref());
+        for lease in held {
+            let is_same = |vote: &LeaseVote| {
+                let recorded = vote.recorded.as_ref().is_some_and(|other| (other.holder, other.token) == (lease.holder, lease.token));
+                vote.verdict == Verdict::Held && recorded
+            };
+            if answered && authorities.holds_with(&with(&is_same)) {
+                return Ok(Some(lease.clone()));
+            }
+        }
+        return Err(FabricError::Denied(format!("no majority of the authorities says who has the lease of '{}'", key.name)));
+    }
 }
 
 /// Take the lease `key` for `ttl_ms` with a token above `known`, the highest that this host has heard of.
@@ -580,7 +643,7 @@ pub async fn take_lease(
             // Without this a minority of the authorities would refuse everybody until the lease runs out.
             release_lease(asker, key, &authorities, token).await;
         }
-        let elsewhere = round.votes.iter().filter(|vote| vote.verdict == Verdict::OtherAuthorities);
+        let elsewhere = round.votes.values().filter(|vote| vote.verdict == Verdict::OtherAuthorities);
         let elsewhere = elsewhere.filter_map(|vote| vote.recorded.as_ref()).max_by_key(|lease| (lease.authorities.step, lease.token));
         if let Some(lease) = elsewhere.filter(|lease| !has_moved && lease.authorities != authorities) {
             token = above(lease.token.max(token))?;
@@ -588,8 +651,8 @@ pub async fn take_lease(
             (has_moved, is_second) = (true, false);
             continue;
         }
-        let is_stale = round.votes.iter().any(|vote| vote.verdict == Verdict::StaleToken);
-        let highest = round.votes.iter().filter_map(|vote| vote.recorded.as_ref()).map(|lease| lease.token).max();
+        let is_stale = round.votes.values().any(|vote| vote.verdict == Verdict::StaleToken);
+        let highest = round.votes.values().filter_map(|vote| vote.recorded.as_ref()).map(|lease| lease.token).max();
         match highest {
             Some(highest) if is_stale && !is_second && authorities.sets().all(|set| set.len() - silent(set, &round) >= read_quorum(set.len())) => {
                 token = above(highest.max(token))?;

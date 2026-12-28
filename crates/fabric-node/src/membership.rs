@@ -119,6 +119,16 @@ pub(crate) mod tests {
         [a, b]
     }
 
+    /// Make the daemons called `names`, which have not started yet and keep their state in `dir`, one fabric.
+    #[cfg(unix)]
+    pub(crate) fn found_one_fabric(dir: &Path, names: &[&str]) {
+        for name in names {
+            let state_dir = dir.join(name);
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::write(state_dir.join(FABRIC_ID_FILE), FabricId([0xfa, 0xb0, 1, 2, 3]).to_hex()).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     async fn restart(daemon: FabricDaemon) -> FabricDaemon {
         daemon.shutdown();

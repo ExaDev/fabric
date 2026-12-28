@@ -21,7 +21,7 @@ use tokio::time::{sleep, timeout};
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, write_state_file};
 use crate::failover::DEFAULT_VM_LEASE_TTL_MS;
 use crate::lease_grant::{
-    AUTHORITIES, AskAuthority, Authorities, GrantLedger, LeaseAsk, LeaseKey, LeaseVote, Renewed, Verdict, authorities_of, release_lease, renew_lease, take_lease,
+    AUTHORITIES, AskAuthority, Authorities, GrantLedger, LeaseAsk, LeaseKey, LeaseVote, Renewed, Verdict, authorities_of, read_lease, release_lease, renew_lease, take_lease,
 };
 
 /// The file in the state directory that has who decides on each lease, and which of them this host has.
@@ -196,6 +196,11 @@ impl VmLeases {
         lock(&self.held).get(vm_name).is_some_and(|held| !held.is_valid(BootTime::now()))
     }
 
+    /// Whether nobody but this host has `vm_name` now. This is not so for a microVM without a lease, of which nobody can tell.
+    pub(crate) fn has(&self, vm_name: &str) -> bool {
+        lock(&self.held).get(vm_name).is_some_and(|held| held.is_valid(BootTime::now()))
+    }
+
     /// # Errors
     ///
     /// `Denied` when this host has lost the lease of `vm_name`.
@@ -355,7 +360,7 @@ impl FabricDaemon {
     pub(crate) async fn vote_on_lease(&self, sender: HostId, ask: &LeaseAsk) -> FabricResult<LeaseVote> {
         let known = match ask {
             LeaseAsk::Take { key, .. } => self.vm_leases.decided(key),
-            LeaseAsk::Release { .. } => None,
+            LeaseAsk::Release { .. } | LeaseAsk::Read { .. } => None,
         };
         let vote = {
             let mut ledger = lock(&self.vm_leases.ledger);
@@ -369,6 +374,17 @@ impl FabricDaemon {
             lock(&self.vm_leases.ledger).answered(key, BootTime::now());
         }
         Ok(vote)
+    }
+
+    /// Whether the address of `vm_name` may go to `host`: that one has the lease of the microVM, or nobody has it, as with a microVM that is not persistent.
+    pub(crate) async fn is_home_of(&self, vm_name: &str, host: HostId) -> bool {
+        let key = vm_key(vm_name);
+        let Some(decided) = self.vm_leases.decided(&key) else { return true };
+        match read_lease(&self.lease_asker(), &key, &decided.authorities).await {
+            Ok(lease) => lease.is_none_or(|lease| lease.holder == host),
+            // The host claims the address again with its next gossip.
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn lease_asker(&self) -> Arc<dyn AskAuthority> {

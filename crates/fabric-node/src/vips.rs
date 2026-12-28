@@ -98,6 +98,26 @@ impl VipDirectory {
         self.set(&mut state, record, held == Some(self.local)).await;
     }
 
+    /// Whether [`Self::merge`] would let `sender` send from the address in `record`, which it could not do before.
+    pub(crate) async fn would_admit(&self, sender: HostId, record: &VipMovedRecord) -> bool {
+        let state = self.state.lock().await;
+        let admitted = state.admitted.get(&record.vm_name);
+        record.owner_host_id == sender
+            && sender != self.local
+            && admitted.is_none_or(|(owner, epoch)| *owner != sender && record.epoch > *epoch)
+    }
+
+    /// Takes `record` for where to send a request only.
+    pub(crate) async fn hear(&self, record: VipMovedRecord) {
+        self.set(&mut *self.state.lock().await, record, false).await;
+    }
+
+    /// The host that may send from the address of `vm_name`.
+    #[cfg(test)]
+    pub(crate) async fn admitted(&self, vm_name: &str) -> Option<HostId> {
+        self.state.lock().await.admitted.get(vm_name).map(|(owner, _)| *owner)
+    }
+
     /// Takes the records that `sender` signed for, its own and those it only passes on.
     pub(crate) async fn merge(&self, sender: HostId, records: Vec<VipMovedRecord>) {
         let mut state = self.state.lock().await;
