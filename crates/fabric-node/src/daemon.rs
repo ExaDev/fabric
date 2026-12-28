@@ -1462,6 +1462,12 @@ pub(crate) enum PeerFrameOp {
     /// The renewals of the leases that the sender has with this voter. Only on a connection of `crate::liveness`. Answered in kind.
     #[n(87)]
     LeaseRenewal = 87,
+    /// A request of the journal of the sender, a [`cascade_leasefs::wal::WalRequest`], that a caller waits for. Answered in kind.
+    #[n(88)]
+    WalStore = 88,
+    /// `WalStore` for the compaction, which others may go before.
+    #[n(89)]
+    WalStoreBackground = 89,
     /// Let the session of a persistent microVM of the receiver go dormant. Holds its id. Answered with `Ack`.
     #[n(90)]
     VmDormantRemote = 90,
@@ -2240,6 +2246,7 @@ pub struct FabricDaemon {
     pub(crate) identity: HostIdentityAnchor,
     pub(crate) host_caps: Arc<LocalHostCapabilities>,
     pub(crate) cas: Arc<dyn CasLeaseStore>,
+    pub(crate) wal: Arc<cascade_leasefs::wal::WalStore>,
     /// The generation the store took when this daemon opened it, which grows with every restart.
     cas_persisted_gen: u64,
     pub(crate) disk_store: Arc<DurableDiskStore>,
@@ -2422,6 +2429,7 @@ impl FabricDaemon {
         let store = crate::local_cas::open(&config.state_dir).await?;
         let cas_persisted_gen = store.persisted_gen()?;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
+        let wal = Arc::new(crate::wal_store::open(&config.state_dir, identity.host_id)?);
 
         let routes = Arc::new(RouteStore::open(&config.state_dir)?);
         let telemetry =
@@ -2526,6 +2534,7 @@ impl FabricDaemon {
             identity,
             host_caps: Arc::new(host_caps),
             cas,
+            wal,
             cas_persisted_gen,
             disk_store,
             paths,
@@ -2757,6 +2766,7 @@ impl FabricDaemon {
         });
 
         daemon.spawn_swap_maintenance();
+        daemon.spawn_wal_compaction();
         daemon.spawn_gpu_session_renewal();
 
         let failover_daemon = daemon.clone();
@@ -3225,18 +3235,12 @@ impl FabricDaemon {
         self.paths.set_peers(peers.values());
     }
 
-    /// Store the chunks of `data` and return them with the encoded manifest that lists them.
-    async fn store_manifest_level(
-        &self,
-        magic: [u8; 4],
-        data: &[u8],
-    ) -> FabricResult<(Vec<u8>, Vec<Digest32>)> {
-        let mut chunks = Vec::new();
-        for slice in data.chunks(CAS_CHUNK_BYTES) {
-            chunks.push(self.cas.put_chunk(slice).await?);
-        }
+    /// The encoded manifest that lists the chunks of `data`.
+    fn manifest_of(magic: [u8; 4], data: &[u8]) -> FabricResult<Vec<u8>> {
+        let digest = |chunk: &[u8]| Digest32(*blake3::hash(chunk).as_bytes());
+        let mut chunks: Vec<_> = data.chunks(CAS_CHUNK_BYTES).map(digest).collect();
         if chunks.is_empty() {
-            chunks.push(self.cas.put_chunk(&[]).await?);
+            chunks.push(digest(&[]));
         }
         let manifest = CasObjectManifest {
             magic,
@@ -3245,39 +3249,29 @@ impl FabricDaemon {
             payload_digest: Digest32(*blake3::hash(data).as_bytes()),
             chunks,
         };
-        let encoded = minicbor::to_vec(&manifest)
-            .map_err(|e| FabricError::InvalidState(format!("encode cas manifest: {e}")))?;
-        Ok((encoded, manifest.chunks))
+        minicbor::to_vec(&manifest)
+            .map_err(|e| FabricError::InvalidState(format!("encode cas manifest: {e}")))
     }
 
-    /// Store payload as `4 KB` BLAKE3 chunks + manifest locally and replicate to connected peers. A manifest longer than one chunk is stored the same way, below a manifest of its own.
+    /// Store `data` as chunks of [`CAS_CHUNK_BYTES`] and a manifest, in the journal or in stripes of this host and its peers. A manifest longer than one chunk is stored the same way, below a manifest of its own.
+    ///
+    /// Returns the digests of the manifest and of `data`, and how many peers have a part of each chunk.
     pub async fn cas_put(&self, data: &[u8]) -> FabricResult<(Digest32, Digest32, u32)> {
-        let payload_digest = Digest32(*blake3::hash(data).as_bytes());
-        let (mut manifest, mut all_digests) =
-            self.store_manifest_level(MANIFEST_MAGIC, data).await?;
+        let digest = |bytes: &[u8]| Digest32(*blake3::hash(bytes).as_bytes());
+        let mut manifest = Self::manifest_of(MANIFEST_MAGIC, data)?;
+        let mut below = Vec::new();
         while manifest.len() > CAS_CHUNK_BYTES {
-            let (above, chunks) = self
-                .store_manifest_level(MANIFEST_INDEX_MAGIC, &manifest)
-                .await?;
-            manifest = above;
-            all_digests.extend(chunks);
+            let above = Self::manifest_of(MANIFEST_INDEX_MAGIC, &manifest)?;
+            below.push(std::mem::replace(&mut manifest, above));
         }
-        let manifest_digest = self.cas.put_chunk(&manifest).await?;
+        let mut records: Vec<&[u8]> = data.chunks(CAS_CHUNK_BYTES).collect();
+        records.extend(below.iter().flat_map(|part| part.chunks(CAS_CHUNK_BYTES)));
+        records.push(&manifest);
+        let holders = self.wal.store(&self.wal_peers(), &records).await?;
         self.cas.advance_fsync_epoch().await?;
-
-        let peers_snapshot: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
-        all_digests.push(manifest_digest);
-        let mut replicated_peers = 0u32;
-        for peer in peers_snapshot {
-            if self
-                .replicate_chunks_batched_to_peer(&peer, &all_digests)
-                .await
-                .is_ok()
-            {
-                replicated_peers = replicated_peers.saturating_add(1);
-            }
-        }
-        Ok((manifest_digest, payload_digest, replicated_peers))
+        let holders = u32::try_from(holders)
+            .map_err(|_| FabricError::InvalidState("too many holders to count".into()))?;
+        Ok((digest(&manifest), digest(data), holders))
     }
 
     pub(crate) async fn push_chunk_to_addr(
@@ -3299,15 +3293,16 @@ impl FabricDaemon {
     }
 
     async fn fetch_verified_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
-        match self.cas.get_chunk(digest).await {
-            Err(FabricError::NotFound(_)) => {}
+        match self.chunk_here(digest).await {
+            Err(FabricError::NotFound(_) | FabricError::Transport(_)) => {}
             found_or_corrupt => return found_or_corrupt,
         }
 
         let peers_snapshot: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
         let req_bytes = minicbor::to_vec(digest)
             .map_err(|e| FabricError::InvalidState(format!("encode CasGetChunk: {e}")))?;
-        for peer in peers_snapshot {
+        // Asked twice, because a chunk can move from the journal of a peer that comes later into a stripe that one before it knows.
+        for peer in peers_snapshot.iter().chain(&peers_snapshot) {
             if let Ok(resp) = self
                 .call_peer_addr(&peer.connect_addr, PeerFrameOp::CasGetChunk, req_bytes.clone())
                 .await
@@ -3641,7 +3636,7 @@ impl FabricDaemon {
             PeerFrameOp::CasGetChunk => {
                 let digest: Digest32 = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode CasGetChunk: {e}")))?;
-                let data = self.cas.get_chunk(digest).await?;
+                let data = self.chunk_here(digest).await?;
                 Ok((PeerFrameOp::CasGetChunk, data))
             }
             PeerFrameOp::VaultKey => {
@@ -3968,6 +3963,9 @@ impl FabricDaemon {
                 let bytes = minicbor::to_vec(&records)
                     .map_err(|e| FabricError::InvalidState(format!("encode records: {e}")))?;
                 Ok((PeerFrameOp::ReadRecords, bytes))
+            }
+            PeerFrameOp::WalStore | PeerFrameOp::WalStoreBackground => {
+                self.handle_wal_peer_op(env.sender_host_id, env.op, &env.payload)
             }
             other => {
                 if let Some(res) = self
@@ -9516,7 +9514,7 @@ pub(crate) mod tests {
         assert_eq!(payload_digest, Digest32(*blake3::hash(&payload).as_bytes()));
         assert!(a.cas_get(digest).await.unwrap() == payload);
         for chunk in a.read_cas_object(digest).await.unwrap().chunks {
-            assert!(a.cas.get_chunk(chunk).await.unwrap().len() <= CAS_CHUNK_BYTES);
+            assert!(a.chunk_here(chunk).await.unwrap().len() <= CAS_CHUNK_BYTES);
         }
 
         assert!(b.cas_get(digest).await.unwrap() == payload);

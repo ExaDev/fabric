@@ -437,16 +437,16 @@ mod tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
         let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
-        let chunks = a.config.state_dir.join("cas/chunks");
-        assert!(chunks.is_dir());
-        let aside = tmp.path().join("chunks");
-        fs::rename(&chunks, &aside).unwrap();
+        let journal = a.config.state_dir.join("cas/wal/journal");
+        assert!(journal.is_dir());
+        let aside = tmp.path().join("journal");
+        fs::rename(&journal, &aside).unwrap();
         vm_a.watch(a).await;
 
         vm_a.write("file", "one");
         // Long enough for the look that fails, as above.
         tokio::time::sleep(WATCH_INTERVAL * 3).await;
-        fs::rename(&aside, &chunks).unwrap();
+        fs::rename(&aside, &journal).unwrap();
         arrives(&vm_b.dir, "file", "one").await;
     }
 

@@ -1,0 +1,264 @@
+//! The `1 + m` journal of the CAS objects of this host, with its peers as the other holders, and the part of Loop 1 that compacts it into `(k, m)` stripes (Architecture Layer 2, 1b.2).
+
+use std::path::Path;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use cascade_leasefs::wal::{Compaction, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_traits::{FabricError, FabricResult};
+
+use crate::daemon::{FabricDaemon, PeerFrameOp};
+
+const POLICY: WalPolicy = WalPolicy {
+    compact_after_ms: 5 * 60 * 1_000,
+    // The longest reboot that Loop 1 waits for before it does the work of a host.
+    take_over_after_ms: 60 * 60 * 1_000,
+};
+/// Time between two passes. Short in the tests of this crate, which wait for one.
+const PASS_INTERVAL: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(60) };
+/// How long a peer may take for one request, which has a stripe of data at most.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Open the journal of `host` in the store below `state_dir`.
+pub(crate) fn open(state_dir: &Path, host: HostId) -> FabricResult<WalStore> {
+    WalStore::open(state_dir.join("cas"), host, POLICY)
+}
+
+/// Whether the system says that the link of this host is metered. Many servers cannot say, and they do the work, since they would keep whole copies for ever otherwise.
+#[cfg(unix)]
+async fn link_is_metered() -> bool {
+    matches!(crate::link_cost::is_metered().await, Ok(true))
+}
+
+/// This daemon asks no Windows host about its link, so such a host does the work whatever its link costs.
+#[cfg(not(unix))]
+async fn link_is_metered() -> bool {
+    false
+}
+
+/// The enrolled peers of a daemon as holders of copies and shards.
+pub(crate) struct DaemonWalPeers<'a> {
+    daemon: &'a FabricDaemon,
+    /// The request that carries those of the journal, which decides their class.
+    op: PeerFrameOp,
+}
+
+#[async_trait]
+impl WalPeers for DaemonWalPeers<'_> {
+    async fn hosts(&self) -> Vec<HostId> {
+        let peers = self.daemon.peers.lock().await;
+        let holders = peers.iter().filter(|(_, peer)| peer.check_understands(self.op).is_ok());
+        holders.map(|(host, _)| *host).collect()
+    }
+
+    async fn call(&self, host: HostId, request: WalRequest) -> FabricResult<WalAnswer> {
+        let peer = self.daemon.peers.lock().await.get(&host).cloned();
+        let peer = peer.ok_or_else(|| FabricError::Transport("the holder is no peer any more".into()))?;
+        let payload = minicbor::to_vec(&request)
+            .map_err(|e| FabricError::InvalidState(format!("encode a journal request: {e}")))?;
+        let answer = tokio::time::timeout(CALL_TIMEOUT, self.daemon.call_peer_entry(&peer, self.op, payload))
+            .await
+            .map_err(|_| FabricError::Transport(format!("no answer from peer {}", peer.meta.node_name)))??;
+        minicbor::decode(&answer.payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode a journal answer: {e}")))
+    }
+}
+
+impl FabricDaemon {
+    /// The peers for what a caller waits for.
+    pub(crate) const fn wal_peers(&self) -> DaemonWalPeers<'_> {
+        DaemonWalPeers { daemon: self, op: PeerFrameOp::WalStore }
+    }
+
+    /// The chunk `digest` from what this host has: its chunks, its journal, or a stripe that it knows, whose shards can be on peers.
+    pub(crate) async fn chunk_here(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        match self.cas.get_chunk(digest).await {
+            Err(FabricError::NotFound(_)) => {}
+            found_or_corrupt => return found_or_corrupt,
+        }
+        // The journal has no empty records.
+        if digest.0 == *blake3::hash(&[]).as_bytes() {
+            return Ok(Vec::new());
+        }
+        self.wal.read(&self.wal_peers(), digest).await
+    }
+
+    /// Bytes on the disk of this host for the journal and for the stripes.
+    pub fn wal_stored_bytes(&self) -> FabricResult<WalBytes> {
+        self.wal.stored_bytes()
+    }
+
+    /// One pass of the compaction on this host, with `now` as the time that the age of an entry is measured at.
+    pub async fn compact_wal_once(&self, now: BootTime) -> FabricResult<Compaction> {
+        let peers = DaemonWalPeers { daemon: self, op: PeerFrameOp::WalStoreBackground };
+        self.wal.compact(&peers, now).await
+    }
+
+    pub(crate) fn spawn_wal_compaction(&self) {
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = daemon.shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(PASS_INTERVAL) => {
+                        daemon.compact_wal_in_background(link_is_metered().await, BootTime::now()).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Compact unless `metered`, since the shards go to other hosts.
+    async fn compact_wal_in_background(&self, metered: bool, now: BootTime) {
+        if metered {
+            return;
+        }
+        match self.compact_wal_once(now).await {
+            Ok(pass) if pass.damaged > 0 => {
+                eprintln!("fabricd: compact the journal: {} damaged entries stay as they are", pass.damaged);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("fabricd: compact the journal: {e}"),
+        }
+    }
+
+    pub(crate) fn handle_wal_peer_op(
+        &self,
+        sender: HostId,
+        op: PeerFrameOp,
+        payload: &[u8],
+    ) -> FabricResult<(PeerFrameOp, Vec<u8>)> {
+        let request = minicbor::decode(payload)
+            .map_err(|e| FabricError::InvalidState(format!("decode a journal request: {e}")))?;
+        let answer = minicbor::to_vec(self.wal.serve(sender, request)?)
+            .map_err(|e| FabricError::InvalidState(format!("encode a journal answer: {e}")))?;
+        Ok((op, answer))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::daemon::DaemonConfig;
+
+    /// Daemons that are all enrolled with each other.
+    async fn enrolled(dir: &Path, count: usize) -> Vec<FabricDaemon> {
+        let mut daemons: Vec<FabricDaemon> = Vec::new();
+        for node in 0..count {
+            let config = DaemonConfig {
+                state_dir: dir.join(format!("n{node}")),
+                node_name: format!("n{node}"),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                socket_path: dir.join(format!("{node}.sock")),
+                bootstrap_peers: Vec::new(),
+            };
+            let daemon = FabricDaemon::start(config).await.unwrap();
+            for other in &daemons {
+                other.enroll_peer(daemon.identity().host_id).await.unwrap();
+                daemon.enroll_peer(other.identity().host_id).await.unwrap();
+                daemon.join_peer(&other.listen_addr().to_string()).await.unwrap();
+            }
+            daemons.push(daemon);
+        }
+        daemons
+    }
+
+    fn payload(seed: u64, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&seed.to_le_bytes());
+        hasher.finalize_xof().fill(&mut bytes);
+        bytes
+    }
+
+    fn journal_bytes(daemons: &[FabricDaemon]) -> u64 {
+        daemons.iter().map(|daemon| daemon.wal_stored_bytes().unwrap().journal).sum()
+    }
+
+    #[tokio::test]
+    async fn aged_writes_are_compacted_into_stripes_and_read_back_without_two_hosts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 5).await;
+        let writes: Vec<_> = (0..20).map(|seed| payload(seed, 30_000)).collect();
+        let written: u64 = writes.iter().map(|write| write.len() as u64).sum();
+        let mut objects = Vec::new();
+        for write in &writes {
+            let (digest, _, replicated) = daemons[0].cas_put(write).await.unwrap();
+            assert_eq!(replicated, 2, "a small write has 1 + 2 copies");
+            objects.push(digest);
+        }
+        assert!(journal_bytes(&daemons) >= 3 * written);
+
+        let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+        for daemon in &daemons {
+            daemon.compact_wal_once(aged).await.unwrap();
+        }
+        assert_eq!(journal_bytes(&daemons), 0, "every copy is released");
+        let stored: u64 = daemons.iter().map(|daemon| daemon.wal_stored_bytes().unwrap().total()).sum();
+        // (3, 2) over five hosts is 5/3, and the manifests and headers stay below another 1/6.
+        assert!(stored * 6 < written * 11, "{stored} bytes for {written} bytes of data");
+
+        daemons[0].shutdown();
+        daemons[1].shutdown();
+        for reader in &daemons[2..] {
+            for (digest, write) in objects.iter().zip(&writes) {
+                assert!(reader.cas_get(*digest).await.unwrap() == *write);
+            }
+        }
+        for daemon in &daemons[2..] {
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_running_daemon_compacts_by_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 4).await;
+        // More than a stripe of entries, so that their age does not matter.
+        for seed in 0..6 {
+            daemons[0].cas_put(&payload(seed, 200_000)).await.unwrap();
+        }
+        let compacted = async {
+            while daemons[0].wal_stored_bytes().unwrap().shards == 0 {
+                tokio::time::sleep(PASS_INTERVAL).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), compacted).await.expect("a pass of the daemon");
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn no_pass_runs_over_a_metered_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 4).await;
+        let write = payload(0, 30_000);
+        daemons[0].cas_put(&write).await.unwrap();
+        // To the passes that the daemons run themselves, the entries are young.
+        let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+        for daemon in &daemons {
+            daemon.compact_wal_in_background(true, aged).await;
+        }
+        assert!(journal_bytes(&daemons) >= 3 * write.len() as u64);
+        for daemon in &daemons {
+            daemon.compact_wal_in_background(false, aged).await;
+        }
+        assert_eq!(journal_bytes(&daemons), 0);
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_object_is_read_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 1).await;
+        let (digest, _, _) = daemons[0].cas_put(&[]).await.unwrap();
+        assert!(daemons[0].cas_get(digest).await.unwrap().is_empty());
+        daemons[0].shutdown();
+    }
+}

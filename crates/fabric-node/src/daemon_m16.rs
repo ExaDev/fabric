@@ -140,7 +140,7 @@ impl FabricDaemon {
             for group in missing.chunks(MAX_CAS_BATCH_CHUNKS) {
                 let mut entries = Vec::with_capacity(group.len());
                 for &d in group {
-                    let data = self.cas.get_chunk(d).await?;
+                    let data = self.chunk_here(d).await?;
                     entries.push(CasChunkEntry { digest: d, data });
                 }
                 let count = entries.len() as u32;
@@ -155,7 +155,7 @@ impl FabricDaemon {
         }
 
         for &d in &missing {
-            let raw = self.cas.get_chunk(d).await?;
+            let raw = self.chunk_here(d).await?;
             self.push_chunk_to_addr(&peer.connect_addr, d, raw).await?;
         }
         Ok(missing.len() as u32)
@@ -213,7 +213,7 @@ impl FabricDaemon {
                     })?;
                     let mut entries = Vec::new();
                     for d in req.digests {
-                        if let Ok(data) = self.cas.get_chunk(d).await {
+                        if let Ok(data) = self.chunk_here(d).await {
                             entries.push(CasChunkEntry { digest: d, data });
                         }
                     }
