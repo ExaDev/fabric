@@ -1917,7 +1917,7 @@ pub(crate) fn record_owners(ledger: &FabricLedger, owners: &MachineOwnershipRegi
     owners.revoked_hosts().try_for_each(|host| ledger.remove_owner_principal(*host))
 }
 
-/// Atomically write `<state_dir>/<name>` (`0600` on Unix).
+/// Atomically write `<state_dir>/<name>` (`0600` on Unix). On Unix it also survives a power cut once this returns.
 pub(crate) fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> FabricResult<()> {
     fs::create_dir_all(state_dir)
         .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
@@ -1940,7 +1940,13 @@ pub(crate) fn write_state_file(state_dir: &Path, name: &str, body: &[u8]) -> Fab
             .map_err(|e| FabricError::Transport(format!("chmod {name}.tmp: {e}")))?;
     }
     fs::rename(&tmp, state_dir.join(name))
-        .map_err(|e| FabricError::Transport(format!("rename {name}: {e}")))
+        .map_err(|e| FabricError::Transport(format!("rename {name}: {e}")))?;
+    // The rename is a change to the directory, which the sync of the file does not cover.
+    #[cfg(unix)]
+    fs::File::open(state_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| FabricError::Transport(format!("sync the directory of {name}: {e}")))?;
+    Ok(())
 }
 
 fn parse_authorized_peers_env(raw: &str) -> FabricResult<BTreeSet<HostId>> {
