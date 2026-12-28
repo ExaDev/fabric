@@ -1043,12 +1043,17 @@ async fn a_warm_guest_is_captured_as_a_template_and_goes_on() {
 #[ignore = "boots microVMs: see the head of this file"]
 async fn clones_of_a_template_run_beside_it_as_guests_of_their_own() {
     let host = Host::with_tunnel("example-host").await;
-    let warm = host.boot_on("warm", None, "FABRIC_TEST_KERNEL_IPV6").await;
+    // A kernel with this driver reseeds its generator when the VMM says that the guest is a copy. A guest may have a kernel without it.
+    let without_driver = "initcall_blacklist=vmgenid_plaform_driver_init";
+    let warm = host.boot_with("warm", None, "FABRIC_TEST_KERNEL_IPV6", 1, without_driver).await;
+    host.sh(&warm, "test -d /sys/bus/platform/drivers && test ! -e /sys/bus/platform/drivers/vmgenid").await;
     host.sh(&warm, TICKER).await;
     // It draws random numbers all the time, and writes each behind the hardware address that the guest has then.
     let nic = host.sh(&warm, "grep -l ^02:fa:b1: /sys/class/net/*/address").await;
     let own = host.sh(&warm, &format!("cat {nic}")).await;
     host.sh(&warm, &format!("/bin/guest_probe draw {} > /tmp/drawn 2>/dev/null & echo $! > /tmp/drawer", nic.trim())).await;
+    // The kernel also reseeds on its own, each time after half the uptime in whole seconds and at least one second. From any start in the first two seconds, that is before 44 seconds and not again before 63. In between, only what a clone is given can make it draw other numbers. The clock of a clone also counts the time since the capture.
+    host.sh(&warm, "while [ $(cut -d. -f1 /proc/uptime) -lt 44 ]; do sleep 1; done").await;
     host.sh(&warm, &format!("touch {TEMPLATE_READY_PATH}")).await;
     let captured = host.ask(DaemonControlReq::VmCaptureTemplate { vm: "warm".into() }).await;
     let DaemonControlResp::VmTemplate { template, .. } = captured else { panic!("{captured:?}") };
