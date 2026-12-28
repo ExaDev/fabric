@@ -94,6 +94,36 @@ async fn a_running_session_moves_to_another_node_and_goes_on_there() {
     assert!(fleet.peer.state().join("cas/trees").join(tree + ".cbor").exists());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of main.rs"]
+async fn a_session_that_returns_to_a_node_is_sent_less_than_half_as_much_as_at_first() {
+    /// `docs/architecture.md`, Section 3, estimates that digests spare a move at least one page in this many.
+    const SPARED: u64 = 2;
+
+    /// Move the session from `from` to `to`, and return its id there and how many pages went whole.
+    async fn go(from: &Node, to: &Node, vm: String) -> (String, u64) {
+        let moved = from.ask(DaemonControlReq::VmMigrate { vm_id_hex: vm, target_peer: to.name.clone() }).await;
+        let DaemonControlResp::VmMigrated { new_vm_id_hex, dirty_pages_transferred, known_page_bytes, .. } = moved else {
+            panic!("{moved:?}");
+        };
+        println!("{} pages went whole, and the digests of {} bytes", dirty_pages_transferred.unwrap(), known_page_bytes.unwrap());
+        (new_vm_id_hex, dirty_pages_transferred.unwrap())
+    }
+
+    let fleet = Fleet::start().await;
+    let session = start(&fleet).await;
+    let (at_peer, first) = go(&fleet.app, &fleet.peer, session.id.clone()).await;
+    // The peer puts the memory in its store after it has started the session.
+    until("the checkpoint of the move", || checkpoint(&fleet.peer).is_some()).await;
+    let (at_home, _) = go(&fleet.peer, &fleet.app, at_peer).await;
+    let (at_peer, again) = go(&fleet.app, &fleet.peer, at_home).await;
+    assert!(again * SPARED < first, "{first} pages at first, and {again} on the return");
+
+    // What it was not sent is what it had.
+    assert_eq!(boot_id(&fleet.peer, &at_peer).await, session.boot_id);
+    eventually("the count to go on", || async { count(&fleet.peer, &at_peer).await.is_some_and(|count| count > session.count) }).await;
+}
+
 /// Move the session, do `disturb` to the directory in which the target receives it as soon as that is there, and so before the move can end, and see that the session goes on at its node.
 async fn goes_on_after_a_failed_move(fleet: &Fleet, disturb: impl FnOnce(&Path)) -> Session {
     let session = start(fleet).await;
