@@ -465,7 +465,7 @@ impl FabricDaemon {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::daemon::tests::{enrolled_pair, enrolled_pair_on};
+    use crate::daemon::tests::{enrolled_pair, enrolled_pair_on, track_fake_vm};
     use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
     use crate::enrolment::tests::{enrol_for, set_budget};
     use crate::peer_paths::tests::none_near;
@@ -511,6 +511,11 @@ mod tests {
         }
     }
 
+    fn commit_call(host: &FabricDaemon, id: u8, arbiter_epoch: u64, vm_name: &str) -> GangCall {
+        let step = Step::Commit { vm_name: vm_name.into(), hold_ms: HOLD_MS };
+        GangCall { step, ..lock_call(host, id, arbiter_epoch) }
+    }
+
     #[tokio::test]
     async fn only_the_majority_side_of_a_split_reserves_a_gang() {
         let dir = tempfile::tempdir().unwrap();
@@ -538,12 +543,12 @@ mod tests {
         denied(a.tell_member(host, lock_call(b, 1, epoch)).await, "another host arbitrates");
         denied(c.tell_member(host, lock_call(b, 1, epoch + 1)).await, "no epoch of the arbiter");
         c.tell_member(host, lock_call(b, 1, epoch)).await.unwrap();
+        denied(a.tell_member(host, commit_call(b, 1, epoch, "one")).await, "the lock of another host");
         arbiter.give_back().await;
 
         // None of the refused epochs shuts out the next arbiter, and that one replaces the last.
         a.reserve_gang(&request(a, &["one", "two", "three"])).await.unwrap();
-        let commit = Step::Commit { vm_name: "late".into(), hold_ms: HOLD_MS };
-        denied(c.tell_member(host, GangCall { step: commit, ..lock_call(b, 1, epoch) }).await, "a replaced arbiter");
+        denied(c.tell_member(host, commit_call(b, 1, epoch, "late")).await, "a replaced arbiter");
         assert_eq!([a, b, c].map(used), [1_000; 3]);
     }
 
@@ -551,17 +556,38 @@ mod tests {
     async fn a_gang_of_which_one_member_has_no_room_takes_none() {
         let dir = tempfile::tempdir().unwrap();
         let [a, b, c] = &three_hosts(dir.path()).await;
+        leave_one_processor(b).await;
         leave_one_processor(c).await;
         let taken = c.admit_guest(None, 1, MEMORY).await.unwrap();
         // `a` has not heard of the budget, so it asks `c`.
         denied(a.reserve_gang(&request(a, &["one", "two", "three"])).await, "a full host");
         assert_eq!([a, b, c].map(used), [0, 0, 1_000]);
 
-        // The others are still free, and the gang does without the full one.
+        // The others are free at once, and the gang does without the full one.
+        drop(b.admit_guest(None, 1, MEMORY).await.unwrap());
         let placed = a.reserve_gang(&request(a, &["one", "two"])).await.unwrap();
         assert!(!placed.nodes.contains(&"c".to_owned()), "{placed:?}");
+        a.release_gang(placed.gang_id).await.unwrap();
         drop(taken);
         a.reserve_gang(&request(a, &["four", "five", "six"])).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_gang_of_which_one_member_cannot_be_held_takes_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(dir.path()).await;
+        let names = ["one", "two"];
+        // Room for both names is on `b`, which `a` does not know, so `b` has no name left for its member.
+        let arbiter = b.wait_for_arbiter().await.unwrap();
+        let (host, epoch) = (b.identity.host_id, arbiter.epoch().unwrap());
+        for (id, name) in (1..).zip(names) {
+            b.take_gang_step(host, lock_call(b, id, epoch)).await.unwrap();
+            b.take_gang_step(host, commit_call(b, id, epoch, name)).await.unwrap();
+        }
+        arbiter.give_back().await;
+
+        a.reserve_gang(&request(a, &names)).await.unwrap_err();
+        assert_eq!([a, b].map(used), [0, 2_000]);
     }
 
     #[tokio::test]
@@ -579,13 +605,15 @@ mod tests {
 
         denied(a.admit_guest(Some("stranger"), 1, MEMORY).await, "the room of another");
         denied(a.admit_guest(Some(here), 2, MEMORY).await, "more than there is");
-        let room = a.admit_guest(Some(here), 1, MEMORY).await.unwrap();
+        let member = track_fake_vm(a, [1; 16], Some(here), dir.path().join("guest.sock")).await;
         assert_eq!(used(a), 1_000);
         // A member that runs makes no way, and its gang is no longer waiting for it.
         denied(a.admit_guest(Some("stranger"), 1, MEMORY).await, "the room of a member that runs");
         a.release_gang(placed.gang_id).await.unwrap();
         assert_eq!(used(a), 1_000);
-        drop(room);
+        // It ends with an error, because this microVM never had a slot.
+        drop(a.stop_local_vm_internal(&member, false).await);
+        assert_eq!(used(a), 0);
 
         let short = GangRequest { hold_ms: 1, ..request(a, &["app", "other"]) };
         a.reserve_gang(&short).await.unwrap();
