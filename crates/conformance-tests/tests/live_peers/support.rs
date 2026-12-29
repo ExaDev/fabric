@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
@@ -72,7 +73,7 @@ pub struct Node {
 impl Drop for Node {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.print_consoles();
+            eprintln!("the microVMs of {}:\n{}", self.name, microvm_logs(&self.state()));
         }
     }
 }
@@ -124,20 +125,6 @@ impl Node {
     /// The directory of the warm microVM that takes the commands that name the microVM `vm_name` of another node as their root file system.
     pub fn warm_workspace(&self, vm_name: &str) -> PathBuf {
         self.state().join("workspaces").join(format!("warm-exec-{vm_name}"))
-    }
-
-    /// Print the end of the console of every microVM. The hypervisor makes these files for its own user only, which is the one of this test.
-    fn print_consoles(&self) {
-        let machines = fs::read_dir(self.state().join("ch-vms")).into_iter().flatten().flatten();
-        for console in machines.map(|machine| machine.path().join("serial.log")) {
-            match fs::read(&console) {
-                Ok(text) => {
-                    let end = &text[text.len().saturating_sub(8000)..];
-                    eprintln!("== {} {}\n{}", self.name, console.display(), String::from_utf8_lossy(end));
-                }
-                Err(e) => eprintln!("== {} {}: {e}", self.name, console.display()),
-            }
-        }
     }
 
     pub async fn ask(&self, request: DaemonControlReq) -> DaemonControlResp {

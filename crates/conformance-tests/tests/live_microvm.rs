@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, DaemonStatusReport};
@@ -77,7 +78,7 @@ struct Output {
 impl Drop for Host {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.print_consoles();
+            eprintln!("{}", microvm_logs(&self.state()));
             self.print_tunnel();
         }
     }
@@ -131,20 +132,6 @@ impl Host {
 
     fn state(&self) -> PathBuf {
         self.dir.path().join("state")
-    }
-
-    /// Print the end of the console of every microVM. The hypervisor makes these files for its own user only, which is the one of this test.
-    fn print_consoles(&self) {
-        let machines = fs::read_dir(self.state().join("ch-vms")).into_iter().flatten().flatten();
-        for console in machines.map(|machine| machine.path().join("serial.log")) {
-            match fs::read(&console) {
-                Ok(text) => {
-                    let end = &text[text.len().saturating_sub(8000)..];
-                    eprintln!("== {}\n{}", console.display(), String::from_utf8_lossy(end));
-                }
-                Err(e) => eprintln!("== {}: {e}", console.display()),
-            }
-        }
     }
 
     /// Print what the kernel knows in the network namespace of the tunnel, which one thread of `fabricd` is in.
@@ -337,6 +324,28 @@ impl Host {
             other => panic!("{other:?}"),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn the_console_of_a_guest_says_why_a_connection_to_its_agent_failed() {
+    let host = Host::start(None).await;
+    let vm = host.boot("silent").await;
+    let machine = host.state().join("ch-vms").join(&vm);
+    let mut stream = UnixStream::connect(machine.join("vmm.vsock")).unwrap();
+    stream.write_all(b"CONNECT 5000\n").unwrap();
+    let mut accepted = [0; 3];
+    stream.read_exact(&mut accepted).unwrap();
+    assert_eq!(&accepted, b"OK ");
+    // It goes without a request.
+    drop(stream);
+    for _ in 0..TRIES {
+        if String::from_utf8_lossy(&fs::read(machine.join("serial.log")).unwrap()).contains("failed: read the request: ") {
+            return;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("the console does not say it");
 }
 
 #[tokio::test(flavor = "multi_thread")]
