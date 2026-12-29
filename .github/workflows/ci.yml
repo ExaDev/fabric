@@ -191,9 +191,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/guest-kernel
-          key: guest-kernel-ipv6-${{ env.KERNEL_COMMIT }}-1
+          key: guest-kernel-ipv6-nbd-${{ env.KERNEL_COMMIT }}-1
       - if: steps.cache.outputs.cache-hit != 'true'
-        name: Build the kernel with IPv6
+        name: Build the kernel with IPv6 and network block devices
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -204,9 +204,10 @@ jobs:
           git -C "$source" checkout --quiet FETCH_HEAD
           cd "$source"
           make ch_defconfig
-          scripts/config --enable IPV6
+          scripts/config --enable IPV6 --enable BLK_DEV_NBD
           make olddefconfig
           grep --line-regexp CONFIG_IPV6=y .config
+          grep --line-regexp CONFIG_BLK_DEV_NBD=y .config
           make -j"$(nproc)" bzImage
           mkdir "$RUNNER_TEMP/guest-kernel"
           cp arch/x86/boot/bzImage "$RUNNER_TEMP/guest-kernel/bzImage"
