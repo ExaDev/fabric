@@ -275,6 +275,11 @@ fn make_root_file_system(dir: &Path) -> PathBuf {
 impl Fleet {
     /// Start both nodes, which enrol each other, and the microVM [`APP`] on the first.
     pub async fn start() -> Self {
+        Self::start_with(&[]).await
+    }
+
+    /// [`Fleet::start`] with `settings` in the environment of the first node.
+    pub async fn start_with(settings: &[(&str, &Path)]) -> Self {
         let assets = tempfile::tempdir().unwrap();
         let initrd = assets.path().join("initrd.cpio");
         let archive = build_guest_initrd_cpio_with_extras(
@@ -294,7 +299,7 @@ impl Fleet {
             ("FABRIC_DEFAULT_ROOTFS", image.as_path()),
         ];
         let peer = Node::start("node-b", &defaults).await;
-        let app = Node::start("node-a", &[("FABRIC_DEFAULT_ROOTFS", image.as_path())]).await;
+        let app = Node::start("node-a", &[&defaults[2..], settings].concat()).await;
         app.join(&peer).await;
 
         let workspace = tempfile::tempdir().unwrap();
