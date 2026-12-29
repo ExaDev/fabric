@@ -500,6 +500,14 @@ fn is_running(word: &str) -> bool {
     !processes(word).is_empty()
 }
 
+/// The process that runs `program` itself with `word` among its arguments. The shells and helpers that start it have both words as well, but run another program, and have no arguments at all for a moment while they replace themselves with it.
+fn running_as(program: &str, word: &str) -> Option<PathBuf> {
+    processes(word).into_iter().find(|process| {
+        let arguments = std::fs::read(process.join("cmdline")).unwrap_or_default();
+        arguments.split(|&byte| byte == 0).next() == Some(program.as_bytes())
+    })
+}
+
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     for _ in 0..1000 {
         if condition() {
@@ -598,10 +606,7 @@ impl Container {
         let script = r#"sleep "$1" & exec sleep "$2""#;
         let run = Run::new(&["sh", "-c", script, "sh", &child, &marker]).with_own_pids().named(id);
         let running = run.in_background(start);
-        let last = |word: &str| processes(word).into_iter().find(|process| {
-            // Not the shell, which has the words among its arguments as well.
-            std::fs::read(process.join("cmdline")).is_ok_and(|line| line.starts_with(b"sleep"))
-        });
+        let last = |word: &str| running_as("sleep", word);
         wait_until("a container has started", || last(&marker).is_some() && last(&child).is_some());
         // The agent may not have it under its name yet.
         signal_running(id, SIGCONT, false);
@@ -726,8 +731,12 @@ fn a_client_that_reads_nothing_does_not_hold_up_the_end_of_what_its_command_join
         let answer: GuestAgentResp = read_frame(&mut client).unwrap();
         assert_eq!(answer, GuestAgentResp::StreamReady);
         // Whatever is between the command and the client fills up, and then the command completes no more of its small writes.
-        wait_until("the command has started", || is_running("if=/dev/zero"));
-        let command = processes("if=/dev/zero").remove(0);
+        let mut command = None;
+        wait_until("the command has started", || {
+            command = running_as("dd", "if=/dev/zero");
+            command.is_some()
+        });
+        let command = command.unwrap();
         let written = || {
             let report = std::fs::read_to_string(command.join("io")).unwrap();
             field(&report, "wchar:")[0].parse::<u64>().unwrap()
