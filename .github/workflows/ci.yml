@@ -292,6 +292,12 @@ jobs:
           preserved=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_KERNEL_IPV6,FABRIC_TEST_CNI_PLUGINS,FABRIC_TEST_BUSYBOX,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_GUEST_PROBE,FABRIC_TEST_TUNNEL_FILTER,FABRIC_LIVE_PHASE1_KERNEL,FABRIC_LIVE_PHASE1_INITRD
           for name in live_microvm live_peers; do
             sudo --preserve-env="$preserved" "$(binary "$name")" --ignored --test-threads=1 --show-output
+            echo "load after $name: $(cat /proc/loadavg)"
+            # A microVM that a test leaves behind slows down the tests after it. The kernel keeps 15 characters of the name of a process.
+            if pgrep --exact --list-full 'cloud-hyperviso|virtiofsd'; then
+              echo "::error::$name left these processes behind"
+              exit 1
+            fi
           done
           # A stock Windows image may not be redistributed, so its test needs one that an operator has.
           sudo --preserve-env="$preserved" "$(binary firmware_boot)" --ignored --test-threads=1 --nocapture --skip stock_windows
