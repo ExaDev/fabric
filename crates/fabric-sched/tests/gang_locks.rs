@@ -236,3 +236,49 @@ fn a_gang_stays_within_its_site() {
     let reservation = reserve(&mut sched, &gang(1, 2), &claim(1, [1, 2]), at(0)).unwrap();
     assert_eq!(BTreeSet::from_iter(reservation.hosts), BTreeSet::from([host(1), host(2)]));
 }
+
+/// A host that records only itself, as each member of a gang does.
+fn lock_member(sched: &mut FabricScheduler, spec: &GangPlacementSpec, arbiter_epoch: u64, now: BootTime) -> FabricResult<()> {
+    let claim = ArbiterClaim { arbiter: host(9), arbiter_epoch, reservation_ttl_ms: TTL_MS };
+    sched.lock_gang_member(host(1), spec, &claim, &PlacementScope::default(), now)
+}
+
+fn reserved_here(id: u8, arbiter_epoch: u64) -> GangReservation {
+    GangReservation { gang_id: [id; 16], runtime_id: runtime(), arbiter_epoch, hosts: vec![host(1)] }
+}
+
+#[test]
+fn a_member_locks_its_own_host_and_commits_it() {
+    let mut sched = scheduler([1]);
+    lock_member(&mut sched, &gang(1, 2), 5, at(0)).unwrap();
+    assert!(matches!(place(&mut sched, 9, 1, at(0)), Err(FabricError::Denied(_))));
+    assert!(matches!(lock_member(&mut sched, &gang(2, 2), 5, at(0)), Err(FabricError::Denied(_))));
+
+    sched.commit_gang(&reserved_here(1, 5), "tenant", &[entity(1)], at(1)).unwrap();
+    assert!(sched.is_gang_member(&entity(1)));
+    assert!(matches!(lock_member(&mut sched, &gang(1, 2), 6, at(1)), Err(FabricError::AlreadyExists(_))));
+    sched.finish(entity(1)).unwrap();
+    assert!(!sched.is_gang_member(&entity(1)));
+}
+
+#[test]
+fn a_member_refuses_an_earlier_arbiter_and_drops_its_lock() {
+    let mut sched = scheduler([1]);
+    lock_member(&mut sched, &gang(1, 1), 5, at(0)).unwrap();
+    lock_member(&mut sched, &gang(2, 1), 6, at(0)).unwrap();
+    assert!(matches!(lock_member(&mut sched, &gang(3, 1), 5, at(0)), Err(FabricError::StaleFence { .. })));
+    let deposed = sched.commit_gang(&reserved_here(1, 5), "tenant", &[entity(1)], at(0));
+    assert!(matches!(deposed, Err(FabricError::StaleFence { .. })));
+    sched.commit_gang(&reserved_here(2, 6), "tenant", &[entity(1)], at(0)).unwrap();
+}
+
+#[test]
+fn a_host_that_does_not_qualify_locks_nothing() {
+    let mut sched = scheduler([1]);
+    let elsewhere = GangPlacementSpec { site_id: "elsewhere".into(), ..gang(1, 1) };
+    let too_large = GangPlacementSpec { per_member_cpu: HOST_CPU + 1, ..gang(1, 1) };
+    for spec in [elsewhere, too_large] {
+        assert!(matches!(lock_member(&mut sched, &spec, 5, at(0)), Err(FabricError::Denied(_))));
+    }
+    place(&mut sched, 9, HOST_CPU, at(0)).unwrap();
+}

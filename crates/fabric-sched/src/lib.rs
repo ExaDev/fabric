@@ -813,6 +813,46 @@ pub struct GangReservation {
     pub hosts: Vec<HostId>,
 }
 
+/// What one member of a gang asks of its host.
+fn member_ask<'a>(
+    spec: &GangPlacementSpec,
+    chain: &'a [&'a CapacityGrant],
+    scope: &'a PlacementScope,
+    now: BootTime,
+) -> Ask<'a> {
+    Ask {
+        // The reservation does not say whose the gang is, so every tenant counts as another.
+        tenant_id: "",
+        demand: Demand {
+            cpu_millis: spec.per_member_cpu,
+            mem_bytes: spec.per_member_mem,
+        },
+        class: SynchronicityClass::GangBulkSynchronous,
+        chain,
+        scope,
+        now,
+        gang_id: Some(spec.gang_id),
+    }
+}
+
+/// The lock that holds what one member of a gang asks of its host.
+const fn member_lock(
+    spec: &GangPlacementSpec,
+    claim: &ArbiterClaim,
+    scope: &PlacementScope,
+    expires_at: BootTime,
+) -> GangLock {
+    GangLock {
+        arbiter_epoch: claim.arbiter_epoch,
+        expires_at,
+        demand: Demand {
+            cpu_millis: spec.per_member_cpu,
+            mem_bytes: spec.per_member_mem,
+        },
+        grant: scope.grant,
+    }
+}
+
 impl FabricScheduler {
     /// Lock capacity for all members of a gang, one on each of `gang_size` hosts within `site_id`, or for none of them.
     ///
@@ -865,15 +905,7 @@ impl FabricScheduler {
         }
 
         let hosts = self.rank_gang_hosts(spec, scope, now_boot)?;
-        let lock = GangLock {
-            arbiter_epoch: claim.arbiter_epoch,
-            expires_at,
-            demand: Demand {
-                cpu_millis: spec.per_member_cpu,
-                mem_bytes: spec.per_member_mem,
-            },
-            grant: scope.grant,
-        };
+        let lock = member_lock(spec, claim, scope, expires_at);
         for host in &site {
             let locks = self.gang_locks.entry(*host).or_default();
             if hosts.contains(host) {
@@ -888,6 +920,55 @@ impl FabricScheduler {
             arbiter_epoch: claim.arbiter_epoch,
             hosts,
         })
+    }
+
+    /// Lock capacity on `host_id` for one member of a gang that the host of `claim` arbitrates. For a host that decides on its own room.
+    ///
+    /// A lock of the same gang replaces the earlier one. The caller has checked who arbitrates, which takes the hosts of the whole site.
+    ///
+    /// Fails with `StaleFence` when the host follows a later arbiter, with `AlreadyExists` for a gang that has been committed, with `NotFound` for a host without a profile, and with `Denied` when the host does not qualify. The host follows a valid claim of a later epoch even then.
+    pub fn lock_gang_member(
+        &mut self,
+        host_id: HostId,
+        spec: &GangPlacementSpec,
+        claim: &ArbiterClaim,
+        scope: &PlacementScope,
+        now_boot: BootTime,
+    ) -> FabricResult<()> {
+        if self.placed_gangs.contains(&spec.gang_id) {
+            return Err(FabricError::AlreadyExists(
+                "the gang has been committed".into(),
+            ));
+        }
+        let expires_at = now_boot.checked_add_ms(claim.reservation_ttl_ms)?;
+        self.gang_locks
+            .entry(host_id)
+            .or_default()
+            .follow(claim.arbiter_epoch, now_boot)?;
+        let chain = scope
+            .grant
+            .map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
+        let host = self
+            .hosts
+            .get(&host_id)
+            .ok_or_else(|| FabricError::NotFound("the scheduler does not know the host".into()))?;
+        if !self.takes_member(host, spec, &member_ask(spec, &chain, scope, now_boot)) {
+            return Err(FabricError::Denied(format!(
+                "{} does not take a member of the gang",
+                host.fault_domain.host
+            )));
+        }
+        let lock = member_lock(spec, claim, scope, expires_at);
+        self.gang_locks
+            .entry(host_id)
+            .or_default()
+            .lock(spec.gang_id, lock, now_boot)
+    }
+
+    /// Whether the workload is a member of a gang, which cannot run without it.
+    #[must_use]
+    pub fn is_gang_member(&self, entity_id: &EntityId) -> bool {
+        self.gang_of.contains_key(entity_id)
     }
 
     /// Turn a reservation into placements of `members`, the first on the first host of the reservation and so on, and return the hosts.
@@ -963,6 +1044,14 @@ impl FabricScheduler {
         Ok(())
     }
 
+    /// Whether `host` qualifies for the gang of `spec` and has the room for a member that asks for `ask`.
+    fn takes_member(&self, host: &HostCapacityProfile, spec: &GangPlacementSpec, ask: &Ask<'_>) -> bool {
+        host.fault_domain.site == spec.site_id
+            && (spec.residency_allow.is_empty() || spec.residency_allow.contains(&host.region))
+            && host.supported_runtimes.contains(&spec.runtime_id)
+            && self.admits(host, ask)
+    }
+
     /// The `gang_size` best ranked hosts of the site that have the room for one member each.
     fn rank_gang_hosts(
         &self,
@@ -973,33 +1062,10 @@ impl FabricScheduler {
         let chain = scope
             .grant
             .map_or(Ok(Vec::new()), |grant| self.grants.chain(grant))?;
-        let ask = Ask {
-            // The reservation does not say whose the gang is, so every tenant counts as another.
-            tenant_id: "",
-            demand: Demand {
-                cpu_millis: spec.per_member_cpu,
-                mem_bytes: spec.per_member_mem,
-            },
-            class: SynchronicityClass::GangBulkSynchronous,
-            chain: &chain,
-            scope,
-            now: now_boot,
-            gang_id: Some(spec.gang_id),
-        };
+        let ask = member_ask(spec, &chain, scope, now_boot);
         let mut eligible: Vec<(u64, HostId)> = Vec::new();
         for host in self.hosts.values() {
-            if host.fault_domain.site != spec.site_id {
-                continue;
-            }
-            if !spec.residency_allow.is_empty()
-                && !spec.residency_allow.iter().any(|r| r == &host.region)
-            {
-                continue;
-            }
-            if !host.supported_runtimes.iter().any(|r| r == &spec.runtime_id) {
-                continue;
-            }
-            if !self.admits(host, &ask) {
+            if !self.takes_member(host, spec, &ask) {
                 continue;
             }
             let mut hasher = blake3::Hasher::new();
