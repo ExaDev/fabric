@@ -57,6 +57,7 @@ mod placement;
 pub mod plugin_files;
 #[cfg(unix)]
 pub mod plugin_supervisor;
+mod remote_device;
 #[cfg(unix)]
 mod resumable;
 mod published;

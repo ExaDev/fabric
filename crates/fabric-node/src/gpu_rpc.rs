@@ -1,10 +1,10 @@
 //! The GPU calls of a guest: CUDA driver calls and Metal compute. `devlease` makes them on the host that has the GPU, and this module takes them there.
 //!
-//! What a microVM allocates with CUDA calls belongs to a session of its own, so that no guest reaches the GPU memory of another. The session stays on one host, because its pointers mean nothing on another, and follows the microVM when that moves. The host of the microVM renews it, and the host with the GPU ends a session that nobody renews.
+//! What a microVM allocates with CUDA calls belongs to a session of its own, so that no guest reaches the GPU memory of another. The session stays on one host, because its pointers mean nothing on another, and follows the microVM when that moves. The host of the microVM renews it, and the host with the GPU ends a session that nobody renews. For a session of another host the GPU has to be attached first, see [`crate::remote_device`].
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use devlease::ApplePreemptGate;
@@ -16,7 +16,8 @@ use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use tokio::task::JoinSet;
 
-use crate::daemon::{FabricDaemon, PeerFrameOp};
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
+use crate::remote_device::RemoteDevices;
 
 /// How often the host of a microVM renews its session.
 const RENEW_INTERVAL: Duration = Duration::from_secs(60);
@@ -24,15 +25,14 @@ const RENEW_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a session lives without a renewal or a call. Several renewals have to fail before it ends.
 const LEASE: Duration = Duration::from_secs(5 * 60);
 
-#[cfg(unix)]
-const CUDA_RUNTIME: &str = "ext.nvidia/cuda-rpc";
+pub(crate) const CUDA_RUNTIME: &str = "ext.nvidia/cuda-rpc";
 #[cfg(unix)]
 const METAL_RUNTIME: &str = "ext.apple/metal-objc2";
 
 /// Names a session to the host that serves it. Only who knows the name can use the session, so it is random and never logged.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
 #[cbor(transparent)]
-pub(crate) struct SessionName(#[cbor(with = "minicbor::bytes")] [u8; 16]);
+pub(crate) struct SessionName(#[cbor(with = "minicbor::bytes")] pub(crate) [u8; 16]);
 
 impl fmt::Debug for SessionName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -59,7 +59,7 @@ pub(crate) struct GpuLease {
 /// What a host asks of the one that has the GPU.
 #[derive(Debug, Encode, Decode)]
 pub(crate) enum GpuSessionReq {
-    /// Make a call. One without a session leaves nothing behind.
+    /// Make a call. One without a session leaves nothing behind. Answered with `None`, and not made, when the GPU is not attached to the session.
     #[n(0)]
     Call {
         #[n(0)]
@@ -84,24 +84,23 @@ pub(crate) enum GpuSessionReq {
 struct Served {
     session: Arc<GpuRpcSession>,
     renewed: Instant,
+    /// Another host may use it.
+    is_attached: bool,
 }
 
 type OpenCuda = Arc<dyn Fn() -> FabricResult<CudaSession> + Send + Sync>;
 
 /// The GPU sessions that this host has to do with.
+#[derive(Default)]
 pub(crate) struct GpuSessions {
     /// Of the microVMs on this host, by their id.
     leases: Mutex<BTreeMap<String, GpuLease>>,
     /// On the GPU of this host.
     served: Mutex<BTreeMap<SessionName, Served>>,
-    open_cuda: OpenCuda,
+    devices: RemoteDevices,
+    /// The driver of this host, unless a test has set another.
+    open_cuda: OnceLock<OpenCuda>,
     preempt: Arc<ApplePreemptGate>,
-}
-
-impl Default for GpuSessions {
-    fn default() -> Self {
-        Self::with_cuda(CudaSession::open)
-    }
 }
 
 /// A panic elsewhere leaves these maps whole, since no change of them spans a call that can panic.
@@ -110,15 +109,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl GpuSessions {
-    fn with_cuda(open_cuda: impl Fn() -> FabricResult<CudaSession> + Send + Sync + 'static) -> Self {
-        Self {
-            leases: Mutex::default(),
-            served: Mutex::default(),
-            open_cuda: Arc::new(open_cuda),
-            preempt: Arc::default(),
-        }
-    }
-
     /// The lease of a microVM of this host, to go with it to another.
     pub(crate) fn lease_of(&self, vm_id_hex: &str) -> Option<GpuLease> {
         lock(&self.leases).get(vm_id_hex).copied()
@@ -142,13 +132,42 @@ impl GpuSessions {
         let entry = served.entry(name).or_insert_with(|| Served {
             session: Arc::new(self.open(node_name, name)),
             renewed: now,
+            is_attached: false,
         });
         entry.renewed = now;
         Arc::clone(&entry.session)
     }
 
+    /// The session `name` of another host, or `None` if the GPU is not attached to it.
+    fn attached(&self, name: SessionName, now: Instant) -> Option<Arc<GpuRpcSession>> {
+        let mut served = lock(&self.served);
+        let entry = served.get_mut(&name).filter(|entry| entry.is_attached)?;
+        entry.renewed = now;
+        Some(Arc::clone(&entry.session))
+    }
+
+    /// Attach the GPU of this host to the session `name` of another one. A session that a microVM took there from here keeps what it has on the GPU.
+    pub(crate) async fn attach(&self, node_name: &str, name: SessionName, arbiter_epoch: u64) -> FabricResult<()> {
+        self.devices.attach(name, CUDA_RUNTIME, arbiter_epoch).await?;
+        self.serving(node_name, name, Instant::now());
+        if let Some(served) = lock(&self.served).get_mut(&name) {
+            served.is_attached = true;
+        }
+        Ok(())
+    }
+
+    /// Free what the session `name` had, and detach the GPU from it.
+    async fn end(&self, name: SessionName, served: Served) -> FabricResult<()> {
+        let is_attached = served.is_attached;
+        free(served).await?;
+        if is_attached {
+            self.devices.detach(name, CUDA_RUNTIME).await?;
+        }
+        Ok(())
+    }
+
     fn open(&self, node_name: &str, name: SessionName) -> GpuRpcSession {
-        let open_cuda = Arc::clone(&self.open_cuda);
+        let open_cuda = Arc::clone(self.open_cuda.get_or_init(|| Arc::new(CudaSession::open)));
         GpuRpcSession::with_cuda(node_name, name.0, Arc::clone(&self.preempt), move || open_cuda())
     }
 
@@ -159,11 +178,10 @@ impl GpuSessions {
     }
 
     /// Take out the sessions that nobody has renewed for [`LEASE`]. `Instant` may stand still while this host sleeps, when no renewal reaches it either.
-    fn take_expired(&self, now: Instant) -> Vec<Served> {
+    fn take_expired(&self, now: Instant) -> Vec<(SessionName, Served)> {
         let mut served = lock(&self.served);
         served
             .extract_if(.., |_, served| now.saturating_duration_since(served.renewed) >= LEASE)
-            .map(|(_, served)| served)
             .collect()
     }
 }
@@ -176,13 +194,17 @@ async fn free<T: Send + 'static>(served: T) -> FabricResult<()> {
 }
 
 impl FabricDaemon {
-    /// Do what `request` asks on the GPU of this host. Only a call has an answer.
-    async fn serve_gpu_session(&self, request: GpuSessionReq) -> FabricResult<Option<GuestFleetResp>> {
+    /// Do what `request` asks on the GPU of this host, for another host if it is `from_peer`. Only a call has an answer.
+    async fn serve_gpu_session(&self, request: GpuSessionReq, from_peer: bool) -> FabricResult<Option<GuestFleetResp>> {
         let node_name = &self.identity.node_name;
         let sessions = &self.gpu_sessions;
         match request {
             GpuSessionReq::Call { session, request } => {
                 let session = match session {
+                    Some(name) if from_peer => match sessions.attached(name, Instant::now()) {
+                        Some(session) => session,
+                        None => return Ok(None),
+                    },
                     Some(name) => sessions.serving(node_name, name, Instant::now()),
                     None => Arc::new(sessions.open(node_name, SessionName::random()?)),
                 };
@@ -196,25 +218,35 @@ impl FabricDaemon {
             }
             GpuSessionReq::End { session } => {
                 let ended = lock(&sessions.served).remove(&session);
-                free(ended).await.map(|()| None)
+                if let Some(ended) = ended {
+                    sessions.end(session, ended).await?;
+                }
+                Ok(None)
             }
         }
     }
 
-    /// Ask `host`, which may be this one.
+    /// Ask `host`, which may be this one. Its GPU is attached to the session of a call first, if it is not yet.
     async fn ask_gpu_host(&self, host: HostId, request: GpuSessionReq) -> FabricResult<Option<GuestFleetResp>> {
         if host == self.identity.host_id {
-            return self.serve_gpu_session(request).await;
+            return self.serve_gpu_session(request, false).await;
         }
         let peer = self.peers.lock().await.get(&host).cloned();
         let peer = peer.ok_or_else(|| {
             FabricError::NotFound("the host of this GPU session is not a peer any more".into())
         })?;
-        let op = PeerFrameOp::GpuSession;
-        peer.check_understands(op)?;
-        let payload = minicbor::to_vec(&request)
+        let answer = self.ask_gpu_peer(&peer, &request).await?;
+        if let (None, GpuSessionReq::Call { session: Some(session), .. }) = (&answer, &request) {
+            self.attach_device(&peer, *session, CUDA_RUNTIME).await?;
+            return self.ask_gpu_peer(&peer, &request).await;
+        }
+        Ok(answer)
+    }
+
+    async fn ask_gpu_peer(&self, peer: &PeerEntry, request: &GpuSessionReq) -> FabricResult<Option<GuestFleetResp>> {
+        let payload = minicbor::to_vec(request)
             .map_err(|e| FabricError::InvalidState(format!("encode GpuSessionReq: {e}")))?;
-        let reply = self.call_peer_entry(&peer, op, payload).await?;
+        let reply = self.call_peer_entry(peer, PeerFrameOp::GpuSession, payload).await?;
         minicbor::decode(&reply.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode the answer of a GPU host: {e}")))
     }
@@ -230,7 +262,7 @@ impl FabricDaemon {
         if matches!(request, GpuSessionReq::Call { .. }) {
             self.refuse_overdue_consumer(sender)?;
         }
-        let answer = minicbor::to_vec(self.serve_gpu_session(request).await?)
+        let answer = minicbor::to_vec(self.serve_gpu_session(request, true).await?)
             .map_err(|e| FabricError::InvalidState(format!("encode the answer of a GPU host: {e}")))?;
         Ok((PeerFrameOp::GpuSession, answer))
     }
@@ -262,7 +294,7 @@ impl FabricDaemon {
                 };
                 (host, None)
             }
-            _ => (self.host_with(METAL_RUNTIME).await?, None),
+            _ => (self.host_with(METAL_RUNTIME, &[PeerFrameOp::GpuSession]).await?, None),
         };
         self.ask_gpu_host(host, GpuSessionReq::Call { session, request: Box::new(request) })
             .await?
@@ -279,7 +311,9 @@ impl FabricDaemon {
                 return Ok(lease);
             }
         }
-        let new = GpuLease { host: self.host_with(CUDA_RUNTIME).await?, session: SessionName::random()? };
+        // A host that does not know of attachments would serve this one without a lease.
+        let ops = [PeerFrameOp::GpuSession, PeerFrameOp::DeviceAttach];
+        let new = GpuLease { host: self.host_with(CUDA_RUNTIME, &ops).await?, session: SessionName::random()? };
         // Held for the insertion, so that a microVM that stops meanwhile leaves no lease behind.
         let vms = self.vms.lock().await;
         if !vms.contains_key(vm_id_hex) {
@@ -294,20 +328,21 @@ impl FabricDaemon {
         Ok(new)
     }
 
-    /// This host if it has `runtime`, or else a peer that has it and serves sessions.
+    /// This host if it has `runtime`, or else a peer that has it and understands `ops`.
     #[cfg(unix)]
-    async fn host_with(&self, runtime: &str) -> FabricResult<HostId> {
+    async fn host_with(&self, runtime: &str, ops: &[PeerFrameOp]) -> FabricResult<HostId> {
         let has_it = |meta: &crate::daemon::PeerMeta| meta.runtimes.iter().flatten().any(|id| id == runtime);
         if has_it(&self.local_meta()) {
             return Ok(self.identity.host_id);
         }
+        let understands = |peer: &PeerEntry| ops.iter().try_for_each(|op| peer.check_understands(*op));
         let peers = self.peers.lock().await;
         let with_it: Vec<_> = peers.values().filter(|peer| has_it(&peer.meta)).collect();
-        if let Some(peer) = with_it.iter().find(|peer| peer.check_understands(PeerFrameOp::GpuSession).is_ok()) {
+        if let Some(peer) = with_it.iter().find(|peer| understands(peer).is_ok()) {
             return Ok(peer.meta.host_id);
         }
         // If there are only older ones, say what they lack.
-        with_it.first().map_or(Ok(()), |peer| peer.check_understands(PeerFrameOp::GpuSession))?;
+        with_it.first().map_or(Ok(()), |peer| understands(peer))?;
         Err(FabricError::NotFound(format!("no fleet node exposes {runtime}")))
     }
 
@@ -318,7 +353,7 @@ impl FabricDaemon {
         };
         let end = GpuSessionReq::End { session };
         if host == self.identity.host_id {
-            return self.serve_gpu_session(end).await.map(drop);
+            return self.serve_gpu_session(end, false).await.map(drop);
         }
         let daemon = self.clone();
         tokio::spawn(async move {
@@ -358,7 +393,12 @@ impl FabricDaemon {
             let daemon = self.clone();
             renewals.spawn(async move { daemon.ask_gpu_host(host, GpuSessionReq::Renew { session }).await });
         }
-        free(self.gpu_sessions.take_expired(now)).await?;
+        for (name, served) in self.gpu_sessions.take_expired(now) {
+            // The others end all the same, and are renewed.
+            if let Err(e) = self.gpu_sessions.end(name, served).await {
+                eprintln!("fabricd: end a GPU session that nobody renewed: {e}");
+            }
+        }
         for renewed in renewals.join_all().await {
             if let Err(e) = renewed {
                 eprintln!("fabricd: renew a GPU session on another host: {e}");
@@ -376,11 +416,12 @@ mod tests {
 
     use devlease::cuda::{CudaDriver, CudaError, CudaResult, DeviceRange};
     use fabric_schema::guest_rpc::{CudaKernelArg, CudaRpcOp, CudaRpcReply};
-    use tokio::net::TcpListener;
 
     use super::*;
-    use crate::daemon::tests::{enrolled_pair_on, track_fake_vm};
+    use crate::daemon::tests::{enrolled_pair_on, enrolled_witness, track_fake_vm};
     use crate::offload::tests::ask;
+    use crate::remote_device::DeviceAttach;
+    use crate::vm_lease::tests::{split, until};
     use crate::workspace::LocalHostCapabilities;
 
     /// The memory of a GPU, by the address of each allocation. Every session of the GPU is on the same memory, as on a real one.
@@ -389,11 +430,19 @@ mod tests {
 
     impl FakeGpu {
         fn sessions(&self) -> Arc<GpuSessions> {
+            let sessions: Arc<GpuSessions> = Arc::default();
+            self.serve(&sessions);
+            sessions
+        }
+
+        /// Be the GPU of the host that has `sessions`.
+        fn serve(&self, sessions: &GpuSessions) {
             let gpu = self.clone();
-            Arc::new(GpuSessions::with_cuda(move || {
+            let open: OpenCuda = Arc::new(move || {
                 let context = FakeContext { gpu: gpu.clone(), allocations: BTreeSet::new() };
                 CudaSession::with_driver(move || Ok(context))
-            }))
+            });
+            assert!(sessions.open_cuda.set(open).is_ok(), "the host has used its driver already");
         }
 
         fn is_empty(&self) -> bool {
@@ -495,26 +544,9 @@ mod tests {
 
     /// The host `a` without a GPU, and the host `b` with `gpu`.
     async fn hosts(dir: &Path, gpu: &FakeGpu) -> [FabricDaemon; 2] {
-        let [a, mut b] = enrolled_pair_on(dir, [with_runtimes(&[]), with_runtimes(&[CUDA_RUNTIME])]).await;
-        b.gpu_sessions = gpu.sessions();
-        // What `b` listens with since its start does not have the fake GPU.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let host = b.clone();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let host = host.clone();
-                tokio::spawn(async move { host.serve_peer_stream(stream).await });
-            }
-        });
-        let id = b.identity.host_id;
-        let mut peers = a.peers.lock().await;
-        let peer = peers.get_mut(&id).unwrap();
-        peer.meta.underlays = None;
-        peer.meta.listen_addr.clone_from(&addr);
-        peer.connect_addr = addr;
-        drop(peers);
-        [a, b]
+        let hosts = enrolled_pair_on(dir, [with_runtimes(&[]), with_runtimes(&[CUDA_RUNTIME])]).await;
+        gpu.serve(&hosts[1].gpu_sessions);
+        hosts
     }
 
     async fn vm(host: &FabricDaemon, dir: &Path, id: u8) -> String {
@@ -686,6 +718,158 @@ mod tests {
         // Neither a host without Metal nor one with it takes this shader.
         refused(&ask(a, None, &request).await, "");
         assert!(lock(&b.gpu_sessions.served).is_empty());
+    }
+
+    /// The host `c`, which knows both of `pair` and has no GPU.
+    async fn third_host(dir: &Path, pair: &[FabricDaemon; 2]) -> FabricDaemon {
+        let c = enrolled_witness(dir, pair).await;
+        let all = [&pair[0], &pair[1], &c];
+        until("everybody is connected", async || {
+            for host in all {
+                if host.peers.lock().await.len() < 2 {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        c
+    }
+
+    #[tokio::test]
+    async fn only_the_majority_side_of_a_split_attaches_a_gpu() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let pair = hosts(tmp.path(), &gpu).await;
+        let c = &third_host(tmp.path(), &pair).await;
+        let [a, b] = &pair;
+        let (on_a, on_c) = (vm(a, tmp.path(), 1).await, vm(c, tmp.path(), 3).await);
+        split(a, &[b, c], true);
+        refused(&ask(a, Some(&on_a), &GET_INFO).await, "");
+        let dev_ptr = store_secret(c, &on_c).await;
+        assert_eq!(cuda(c, &on_c, read(dev_ptr)).await, secret_from("b"));
+        assert_eq!(lock(&b.gpu_sessions.served).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_reaches_the_gpu_but_no_majority_attaches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let [a, b] = &hosts(tmp.path(), &gpu).await;
+        // Hosts that are enrolled and never there, until two of the three authorities are among them.
+        let here = [a, b].map(|host| host.identity.host_id);
+        let key = crate::arbiter_lease::arbiter_key(crate::host_scheduler::SITE);
+        let is_gone = |host: &HostId| !here.contains(host);
+        for id in 1..=u8::MAX {
+            if a.wanted_authorities(&key).unwrap().iter().filter(|host| is_gone(host)).count() > 1 {
+                break;
+            }
+            for host in [a, b] {
+                host.enroll_peer(HostId([id; 32])).await.unwrap();
+            }
+        }
+        let on_a = vm(a, tmp.path(), 1).await;
+        refused(&ask(a, Some(&on_a), &GET_INFO).await, "lease");
+        assert!(lock(&b.gpu_sessions.served).is_empty());
+        // The host of the GPU asks nobody about its own microVM.
+        let on_b = vm(b, tmp.path(), 2).await;
+        store_secret(b, &on_b).await;
+    }
+
+    /// Ask `peer` to attach its GPU in `arbiter_epoch`, whoever arbitrates.
+    async fn ask_to_attach(host: &FabricDaemon, peer: &FabricDaemon, arbiter_epoch: u64) -> FabricResult<()> {
+        let ask = DeviceAttach { session: SessionName([1; 16]), device_id: CUDA_RUNTIME.into(), arbiter_epoch };
+        let peer = host.peers.lock().await[&peer.identity.host_id].clone();
+        host.ask_to_attach(&peer, ask).await
+    }
+
+    #[tokio::test]
+    async fn the_host_of_a_gpu_attaches_it_for_nobody_but_the_arbiter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let pair = hosts(tmp.path(), &gpu).await;
+        let c = &third_host(tmp.path(), &pair).await;
+        let [a, b] = &pair;
+        let denied = |asked: FabricResult<()>, what: &str| {
+            assert!(matches!(asked, Err(FabricError::Denied(_))), "{what}: {asked:?}");
+        };
+        denied(ask_to_attach(a, b, u64::MAX).await, "nobody arbitrates");
+        let arbiter = c.wait_for_arbiter().await.unwrap();
+        let epoch = arbiter.epoch().unwrap();
+        denied(ask_to_attach(a, b, epoch).await, "another host arbitrates");
+        denied(ask_to_attach(c, b, epoch + 1).await, "no epoch of the arbiter");
+        ask_to_attach(c, b, epoch).await.unwrap();
+        denied(ask_to_attach(c, a, epoch).await, "a host without a GPU");
+        arbiter.give_back().await;
+        // None of the refused epochs shuts out the next arbiter.
+        let on_a = vm(a, tmp.path(), 1).await;
+        store_secret(a, &on_a).await;
+        denied(ask_to_attach(c, b, epoch).await, "a replaced arbiter");
+    }
+
+    #[tokio::test]
+    async fn the_gpu_is_attached_in_the_epoch_of_the_arbiter_and_detached_with_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let [a, b] = &hosts(tmp.path(), &gpu).await;
+        let (first, second) = (vm(a, tmp.path(), 1).await, vm(a, tmp.path(), 2).await);
+        store_secret(a, &first).await;
+        store_secret(a, &second).await;
+        // The second arbiter had a later epoch than this, whoever checked the first one.
+        let earlier = b.gpu_sessions.attach("b", SessionName([1; 16]), 1).await;
+        assert!(matches!(earlier, Err(FabricError::StaleFence { .. })), "{earlier:?}");
+
+        let detached = || b.gpu_sessions.devices.detachments();
+        assert_eq!(detached(), 0);
+        let _ = a.stop_local_vm_internal(&first, false).await;
+        until("the first session ends", async || detached() == 1).await;
+        b.renew_gpu_sessions_once(Instant::now() + LEASE).await.unwrap();
+        assert_eq!(detached(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_attaches_no_device_is_given_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let [a, b] = &hosts(tmp.path(), &gpu).await;
+        let on_a = vm(a, tmp.path(), 1).await;
+        if let Some(peer) = a.peers.lock().await.get_mut(&b.identity.host_id) {
+            peer.meta.capabilities.as_mut().unwrap().retain(|name| name != crate::capabilities::DEVICE_ATTACH);
+        }
+        refused(&ask(a, Some(&on_a), &GET_INFO).await, crate::capabilities::DEVICE_ATTACH);
+        // It has not settled on that host, so it looks for another at the next call.
+        assert!(lock(&a.gpu_sessions.leases).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_of_a_session_without_the_gpu_is_not_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let [a, b] = &hosts(tmp.path(), &gpu).await;
+        let peer = a.peers.lock().await[&b.identity.host_id].clone();
+        let request = Box::new(GuestFleetReq::CudaRpc { op: CudaRpcOp::MemAlloc { size: 1 } });
+        let call = GpuSessionReq::Call { session: Some(SessionName([1; 16])), request };
+        assert!(a.ask_gpu_peer(&peer, &call).await.unwrap().is_none());
+        assert!(gpu.is_empty());
+        assert!(lock(&b.gpu_sessions.served).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attachment_outlives_the_arbiter_that_made_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let [a, b] = &hosts(tmp.path(), &gpu).await;
+        let (first, second) = (vm(a, tmp.path(), 1).await, vm(a, tmp.path(), 2).await);
+        let of_first = store_secret(a, &first).await;
+        let of_second = store_secret(a, &second).await;
+        assert_eq!(cuda(a, &first, read(of_first)).await, secret_from("b"));
+        let _ = a.stop_local_vm_internal(&first, false).await;
+        until("the first session ends", async || lock(&b.gpu_sessions.served).len() == 1).await;
+        assert_eq!(cuda(a, &second, read(of_second)).await, secret_from("b"));
+        // The daemon with the GPU starts again, which ends what was on it.
+        let served = std::mem::take(&mut *lock(&b.gpu_sessions.served));
+        free(served).await.unwrap();
+        store_secret(a, &second).await;
     }
 
     #[test]

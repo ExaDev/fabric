@@ -88,6 +88,8 @@ pub const LEASE_GRANTS: &str = "lease_grants";
 pub const WORKSPACE_LATEST: &str = "workspace_latest";
 /// `GangReserve` and `GangRelease`, and room for a member of the gang of a peer.
 pub const GANG_RESERVATIONS: &str = "gang_reservations";
+/// Attaches a device to a session of another host, and makes no call of such a session without.
+pub const DEVICE_ATTACH: &str = "device_attach";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -178,6 +180,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (LEASE_GRANTS, &[], &[PeerFrameOp::LeaseAsk]),
     (WORKSPACE_LATEST, &[], &[PeerFrameOp::WorkspaceLatest]),
     (GANG_RESERVATIONS, &[(71, None), (72, None)], &[PeerFrameOp::GangMember]),
+    (DEVICE_ATTACH, &[], &[PeerFrameOp::DeviceAttach]),
 ];
 
 /// Every name, as a daemon reports them.

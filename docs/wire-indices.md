@@ -248,6 +248,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 96 | `LeaseAsk` | used |
 | 97 | `WorkspaceLatest` | used |
 | 98 | `GangMember` | used |
+| 99 | `DeviceAttach` | used |
 
 ## `PeerMeta`
 

@@ -24,9 +24,6 @@ use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 use crate::failover::DEFAULT_VM_LEASE_TTL_MS;
 use crate::host_scheduler::{GuestRoom, SITE, demand, runtime};
 
-/// How long to wait before asking again for the lease that another arbiter has.
-const ARBITER_RETRY: Duration = Duration::from_millis(250);
-
 /// Room for one microVM on each of as many hosts as there are members.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -122,8 +119,8 @@ struct Placed {
 /// The gangs that this host has to do with.
 #[derive(Debug, Default)]
 pub(crate) struct Gangs {
-    /// Held by the one request that this host arbitrates.
-    arbitrating: AsyncMutex<()>,
+    /// Held by the one request, of a gang or for a device, that this host arbitrates. It would replace its own lease for another.
+    pub(crate) arbitrating: AsyncMutex<()>,
     /// On this host, by the names of the members.
     held: Arc<Mutex<BTreeMap<String, Held>>>,
     placed: Mutex<BTreeMap<[u8; 16], Placed>>,
@@ -260,21 +257,6 @@ impl FabricDaemon {
         let peers: Vec<PeerEntry> = self.peer_entries().await.into_iter().filter(takes_part).collect();
         let links = self.paths.measure(&peers).await?;
         Ok(peers.into_iter().zip(links).filter_map(|(peer, link)| link.map(|_| peer)).collect())
-    }
-
-    /// Become the arbiter of the fleet. Another one, even if its host has gone, has the lease for no longer than its time to live.
-    async fn wait_for_arbiter(&self) -> FabricResult<ArbiterLease> {
-        let mut site = self.authorized_peers.all();
-        site.insert(self.identity.host_id);
-        let started = BootTime::now();
-        loop {
-            match self.take_arbiter(SITE, &site).await {
-                Err(FabricError::Denied(_)) if BootTime::now().saturating_sub_ms(started) < DEFAULT_VM_LEASE_TTL_MS => {
-                    tokio::time::sleep(ARBITER_RETRY).await;
-                }
-                taken => return taken,
-            }
-        }
     }
 
     /// Lock room for `request` on some of this host and `candidates`, and have it held.

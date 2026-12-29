@@ -1534,6 +1534,9 @@ pub(crate) enum PeerFrameOp {
     /// A step of the reservation of a gang that the sender arbitrates, a [`crate::gang::GangCall`]. Answered with `Ack`.
     #[n(98)]
     GangMember = 98,
+    /// Attach a device of the receiver to a session of the sender, a [`crate::remote_device::DeviceAttach`]. Answered with `Ack`.
+    #[n(99)]
+    DeviceAttach = 99,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -4039,6 +4042,11 @@ impl FabricDaemon {
                 let call = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode GangCall: {e}")))?;
                 self.take_gang_step(env.sender_host_id, call).await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
+            PeerFrameOp::DeviceAttach => {
+                self.refuse_work_if_closed()?;
+                self.handle_device_attach(env.sender_host_id, &env.payload).await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
             PeerFrameOp::GpuSession => {
