@@ -858,23 +858,28 @@ fn run_vsock_daemon_loop(is_pid1: bool, workspace_mounted: bool, kernel: &str) -
             return Ok(());
         }
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let tx = shutdown_tx.clone();
                 let k = kernel.to_string();
                 std::thread::spawn(move || {
-                    let _ = crate::agent::serve_guest_agent_stream(
+                    let served = crate::agent::serve_guest_agent_stream(
                         stream,
                         workspace_mounted,
                         &k,
                         Some(tx),
                     );
+                    // The host only sees that the connection ends.
+                    if let Err(e) = served {
+                        eprintln!("the connection of {peer} to the agent failed: {e}");
+                    }
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
+            Err(e) => {
+                eprintln!("accept a connection to the agent: {e}");
                 std::thread::sleep(Duration::from_millis(25));
             }
         }

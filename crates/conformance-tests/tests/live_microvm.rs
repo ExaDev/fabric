@@ -341,6 +341,28 @@ impl Host {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM: see the head of this file"]
+async fn the_console_of_a_guest_says_why_a_connection_to_its_agent_failed() {
+    let host = Host::start(None).await;
+    let vm = host.boot("silent").await;
+    let machine = host.state().join("ch-vms").join(&vm);
+    let mut stream = UnixStream::connect(machine.join("vmm.vsock")).unwrap();
+    stream.write_all(b"CONNECT 5000\n").unwrap();
+    let mut accepted = [0; 3];
+    stream.read_exact(&mut accepted).unwrap();
+    assert_eq!(&accepted, b"OK ");
+    // It goes without a request.
+    drop(stream);
+    for _ in 0..TRIES {
+        if String::from_utf8_lossy(&fs::read(machine.join("serial.log")).unwrap()).contains("failed: read the request: ") {
+            return;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("the console does not say it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
 async fn a_program_exports_to_every_otlp_endpoint_of_its_guest() {
     let host = Host::start(None).await;
     let vm = host.boot("exporter").await;
