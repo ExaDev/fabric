@@ -7,9 +7,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use fabric_schema::clock::BootTime;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, timeout};
 
 use super::{IngressBackend, IngressRoute, NotOpened, ReplicaStream};
 
@@ -24,33 +25,50 @@ const ROUNDS: u32 = 8;
 const PAUSE: Duration = Duration::from_millis(400);
 
 /// The replicas that streams were lost to, for all routes of a host. It outlasts the listeners, which are made again when a route changes.
-#[derive(Debug, Default)]
-pub struct Ejections(Mutex<BTreeMap<(String, u16), Instant>>);
+#[derive(Debug)]
+pub struct Ejections {
+    /// When each of them was last left out.
+    since: Mutex<BTreeMap<(String, u16), BootTime>>,
+    now: fn() -> BootTime,
+}
+
+impl Default for Ejections {
+    fn default() -> Self {
+        Self::with_clock(BootTime::now)
+    }
+}
 
 impl Ejections {
-    fn until(&self) -> MutexGuard<'_, BTreeMap<(String, u16), Instant>> {
+    /// Measure how long a replica is left out with `now`.
+    pub fn with_clock(now: fn() -> BootTime) -> Self {
+        Self { since: Mutex::default(), now }
+    }
+
+    fn since(&self) -> MutexGuard<'_, BTreeMap<(String, u16), BootTime>> {
         // Every change is one insertion or removal, so a panic leaves none half done.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.since.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether `port` of `vm` is left out while another replica takes its streams.
     pub fn contains(&self, vm: &str, port: u16) -> bool {
-        self.until().get(&(vm.to_owned(), port)).is_some_and(|until| *until > Instant::now())
+        self.since().get(&(vm.to_owned(), port)).is_some_and(|since| {
+            Duration::from_millis((self.now)().saturating_sub_ms(*since)) < EJECTED_FOR
+        })
     }
 
     fn eject(&self, vm: &str, port: u16) {
-        self.until().insert((vm.to_owned(), port), Instant::now() + EJECTED_FOR);
+        self.since().insert((vm.to_owned(), port), (self.now)());
     }
 
     /// Leave a replica that was ejected before to the one stream that tries it now.
     fn try_again(&self, vm: &str, port: u16) {
-        if let Some(until) = self.until().get_mut(&(vm.to_owned(), port)) {
-            *until = Instant::now() + EJECTED_FOR;
+        if let Some(since) = self.since().get_mut(&(vm.to_owned(), port)) {
+            *since = (self.now)();
         }
     }
 
     fn admit(&self, vm: &str, port: u16) {
-        self.until().remove(&(vm.to_owned(), port));
+        self.since().remove(&(vm.to_owned(), port));
     }
 }
 
