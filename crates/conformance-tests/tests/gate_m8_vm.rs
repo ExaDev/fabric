@@ -163,12 +163,10 @@ async fn gate_m8_live_kvm_linux() {
     let info = client.vm_info().await.unwrap();
     assert_eq!(info["state"], "Running");
 
-    // Pause, take a real 4 KB BLAKE3 CAS snapshot, and resume before clean poweroff.
-    client.vm_pause().await.unwrap();
+    // Take a real 4 KB BLAKE3 CAS snapshot of the running VM before clean poweroff.
     let (snap_dir, manifest) = driver.snapshot_to_4kb_cas(vm_id, "m8-live").await.unwrap();
     assert!(!manifest.files.is_empty(), "empty snapshot manifest");
     assert!(snap_dir.join("cas-4kb").is_dir());
-    client.vm_resume().await.unwrap();
 
     let exited = driver.wait_exit(vm_id, Duration::from_secs(30)).await.unwrap();
     let serial = driver.read_serial_log(vm_id).await.unwrap();

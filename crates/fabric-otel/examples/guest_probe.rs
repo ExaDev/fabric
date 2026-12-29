@@ -1,6 +1,6 @@
 //! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, and both ends of a TCP connection.
 //!
-//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. An address has a port.
+//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. `keep <address>` takes every connection and `hold <address>` makes one, and both keep them for as long as they run. An address has a port.
 
 use std::error::Error;
 use std::io::{Read, Write};
@@ -61,6 +61,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             print!("{answer}");
             Ok(())
         }
-        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address>".into()),
+        ["keep", address] => {
+            let clients = TcpListener::bind(address)?;
+            let mut kept = Vec::new();
+            loop {
+                kept.push(clients.accept()?);
+            }
+        }
+        ["hold", address] => {
+            let _held = TcpStream::connect(address)?;
+            loop {
+                std::thread::park();
+            }
+        }
+        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address> | keep <address> | hold <address>".into()),
     }
 }

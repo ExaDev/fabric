@@ -82,6 +82,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 62 | `TelemetryExport` | used |
 | 63 | `ReportUplinkQuota` | used |
 | 64 | `VmDormant` | used |
+| 65 | `VmCaptureTemplate` | used |
+| 66 | `VmRetireTemplate` | used |
 
 ## `DaemonControlResp`
 
@@ -132,6 +134,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 40 | `ReadGrant` | used |
 | 41 | `Records` | used |
 | 42 | `TelemetryExport` | used |
+| 43 | `VmTemplate` | used |
 
 ## `PeerFrameOp`
 
@@ -300,6 +303,7 @@ In `crates/fabric-schema/src/guest_rpc.rs`.
 | 25 | `JoinFabric` | used |
 | 26 | `FreezeWorkloads` | used |
 | 27 | `ThawWorkloads` | used |
+| 28 | `PrepareTemplate` | used |
 
 ## `GuestAgentResp`
 

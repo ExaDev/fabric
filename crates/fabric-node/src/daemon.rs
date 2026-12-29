@@ -870,6 +870,20 @@ pub enum DaemonControlReq {
         #[n(0)]
         vm_id_hex: String,
     },
+    /// Capture a microVM of this host as the template that clones of its name start from, in the place of the one before. The microVM goes on. Only `core.kvm` does that. The workload has to have made `/run/fabric/template-ready`, and nothing outside may be connected to the guest. Answered with `VmTemplate`.
+    #[n(65)]
+    VmCaptureTemplate {
+        /// The id or the name of the microVM.
+        #[n(0)]
+        vm: String,
+    },
+    /// Let clones start from a template no more. Those that run go on. Answered with `Ack`.
+    #[n(66)]
+    VmRetireTemplate {
+        /// `template` of `VmTemplate`.
+        #[n(0)]
+        template: String,
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1268,6 +1282,16 @@ pub enum DaemonControlResp {
     /// Answer to the request of the same name, with `None` if the host has no collector.
     #[n(42)]
     TelemetryExport(#[n(0)] Option<crate::telemetry_export::ExportStatus>),
+    /// Answer to `VmCaptureTemplate`.
+    #[n(43)]
+    VmTemplate {
+        /// The checkpoint, as `fabric` commands name it.
+        #[n(0)]
+        template: String,
+        /// The root of its tree in the store.
+        #[n(1)]
+        cas_root: Digest32,
+    },
 }
 
 #[repr(u8)]
@@ -4603,6 +4627,19 @@ impl FabricDaemon {
             DaemonControlReq::ReportUplinkQuota(quota) => {
                 self.report_uplink_quota(quota);
                 DaemonControlResp::Ack
+            }
+            #[cfg(unix)]
+            DaemonControlReq::VmCaptureTemplate { vm } => {
+                answer_with(self.capture_template(&vm).await, |node| DaemonControlResp::VmTemplate {
+                    template: node.checkpoint_id,
+                    cas_root: node.cas_root,
+                })
+            }
+            #[cfg(unix)]
+            DaemonControlReq::VmRetireTemplate { template } => acknowledge(self.retire_template(template).await),
+            #[cfg(not(unix))]
+            DaemonControlReq::VmCaptureTemplate { .. } | DaemonControlReq::VmRetireTemplate { .. } => {
+                DaemonControlResp::Error { message: "only core.kvm has templates, which needs Linux".into() }
             }
             DaemonControlReq::RevokePeer { host_id_hex } => {
                 match parse_host_id_hex(&host_id_hex) {

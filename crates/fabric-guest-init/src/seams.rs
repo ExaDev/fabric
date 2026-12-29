@@ -52,12 +52,7 @@ pub(crate) fn connect_fleet(unix_override: Option<&str>) -> io::Result<Box<dyn F
     }
     #[cfg(target_os = "linux")]
     {
-        use fabric_schema::guest_rpc::HOST_FLEET_VSOCK_PORT;
-        let stream = vsock::VsockStream::connect_with_cid_port(
-            vsock::VMADDR_CID_HOST,
-            HOST_FLEET_VSOCK_PORT,
-        )?;
-        Ok(Box::new(stream))
+        Ok(Box::new(crate::host_link::connect()?))
     }
     #[cfg(not(target_os = "linux"))]
     {

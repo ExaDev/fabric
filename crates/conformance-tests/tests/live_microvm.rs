@@ -21,7 +21,7 @@ use fabric_node::routes::{Route, RouteSecret, Secret};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::egress::{EgressRoute, Injection};
 use fabric_guest_init::agent::{read_frame, write_frame};
-use fabric_schema::guest_rpc::{ACTIVE_VCPUS_FLAG, GuestAgentReq, GuestAgentResp, SecretFile};
+use fabric_schema::guest_rpc::{ACTIVE_VCPUS_FLAG, GuestAgentReq, GuestAgentResp, SecretFile, TEMPLATE_READY_PATH};
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::route::LoopbackScope;
 use fabric_schema::runtime::RuntimeId;
@@ -314,6 +314,11 @@ impl Host {
 
     /// Ask the agent in the microVM `vm` itself, as `fabricd` does.
     fn ask_agent(&self, vm: &str, request: &GuestAgentReq) -> GuestAgentResp {
+        self.begin_with_agent(vm, request).1
+    }
+
+    /// The answer to `request`, and the connection that it came on.
+    fn begin_with_agent(&self, vm: &str, request: &GuestAgentReq) -> (UnixStream, GuestAgentResp) {
         let mut stream = UnixStream::connect(self.state().join("ch-vms").join(vm).join("vmm.vsock")).unwrap();
         stream.write_all(b"CONNECT 5000\n").unwrap();
         let mut byte = [0];
@@ -321,7 +326,8 @@ impl Host {
             stream.read_exact(&mut byte).unwrap();
         }
         write_frame(&mut stream, request).unwrap();
-        read_frame(&mut stream).unwrap()
+        let answer = read_frame(&mut stream).unwrap();
+        (stream, answer)
     }
 
     async fn publish(&self, vm: &str, guest_port: u16, scope: LoopbackScope) -> u16 {
@@ -968,6 +974,117 @@ async fn the_workloads_of_a_guest_stop_until_its_clock_and_caches_are_right() {
     let clock: u64 = host.sh(&vm, "date +%s").await.trim().parse().unwrap();
     assert!((LATER..LATER + 600).contains(&clock), "{clock}");
     host.sh(&vm, "before=$(wc -l < /tmp/ticks); while [ $(wc -l < /tmp/ticks) = $before ]; do sleep 0.05; done").await;
+}
+
+/// A script that starts `guest_probe` with `arguments` and leaves its process id in `/tmp/<name>`.
+fn started(name: &str, arguments: &str) -> String {
+    format!("/bin/guest_probe {arguments} >/dev/null 2>&1 & echo $! > /tmp/{name}")
+}
+
+/// A script that waits until a program at `port` of the guest has a connection.
+fn established(port: u16) -> String {
+    format!("while ! grep -q ':{port:04X} [0-9A-F:]* 01 ' /proc/net/tcp; do sleep 0.05; done")
+}
+
+/// What the agent answers to `PrepareTemplate` when it refuses.
+fn refused(host: &Host, vm: &str) -> String {
+    match host.ask_agent(vm, &GuestAgentReq::PrepareTemplate) {
+        GuestAgentResp::Error { message } => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Ends once the workload that writes to `/tmp/ticks` has written again.
+const TICKS: &str = "before=$(wc -l < /tmp/ticks); while [ $(wc -l < /tmp/ticks) = $before ]; do sleep 0.05; done";
+const TICKER: &str = "(while :; do echo >> /tmp/ticks; sleep 0.02; done) >/dev/null 2>&1 &";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_warm_guest_is_captured_as_a_template_and_goes_on() {
+    let host = Host::start(None).await;
+    let vm = host.boot("warm").await;
+    host.sh(&vm, TICKER).await;
+    let capture = async || host.ask(DaemonControlReq::VmCaptureTemplate { vm: "warm".into() }).await;
+    let retire = async |template: &str| host.ask(DaemonControlReq::VmRetireTemplate { template: template.into() }).await;
+
+    let answer = capture().await;
+    let DaemonControlResp::Error { message } = &answer else { panic!("{answer:?}") };
+    assert!(message.contains(TEMPLATE_READY_PATH), "{message}");
+    host.sh(&vm, TICKS).await;
+
+    host.sh(&vm, &format!("touch {TEMPLATE_READY_PATH}")).await;
+    let mut templates = Vec::new();
+    for _ in 0..2 {
+        let answer = capture().await;
+        let DaemonControlResp::VmTemplate { template, .. } = answer else { panic!("{answer:?}") };
+        host.sh(&vm, TICKS).await;
+        templates.push(template);
+    }
+    let snapshots = host.state().join("ch-vms").join(&vm).join("snapshots");
+    assert_eq!(fs::read_dir(snapshots).unwrap().count(), 0, "the store has all of it");
+
+    // The second took the place of the first.
+    let answer = retire(&templates[0]).await;
+    assert!(matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
+    assert_eq!(retire(&templates[1]).await, DaemonControlResp::Ack);
+    assert!(matches!(retire(&templates[1]).await, DaemonControlResp::Error { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_guest_is_a_template_once_it_is_warm_and_connected_to_nothing() {
+    let host = Host::start(None).await;
+    let vm = host.boot("template").await;
+    host.sh(&vm, TICKER).await;
+
+    // Only the workload can tell that it is warm.
+    assert!(refused(&host, &vm).contains(TEMPLATE_READY_PATH));
+    host.sh(&vm, &format!("mkdir {TEMPLATE_READY_PATH}")).await;
+    assert!(refused(&host, &vm).contains("is not a file"));
+    host.sh(&vm, &format!("rmdir {TEMPLATE_READY_PATH}; touch {TEMPLATE_READY_PATH}")).await;
+
+    // Something outside has a connection to a program of the guest.
+    host.sh(&vm, &started("server", "keep 127.0.0.1:8080")).await;
+    let port = host.publish(&vm, 8080, LoopbackScope::Isolated).await;
+    let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+    host.sh(&vm, &established(8080)).await;
+    let listed = refused(&host, &vm);
+    assert!(listed.contains("from outside to") && listed.contains(":8080"), "{listed}");
+    host.sh(&vm, TICKS).await;
+    drop(client);
+    host.sh(&vm, "kill $(cat /tmp/server)").await;
+
+    // Somebody outside uses a program of the guest.
+    let cat = GuestAgentReq::ShellStart { argv: vec!["cat".into()], cwd: None, tty: Some(false), rows: None, cols: None };
+    let (session, answer) = host.begin_with_agent(&vm, &cat);
+    assert_eq!(answer, GuestAgentResp::StreamReady);
+    let listed = refused(&host, &vm);
+    assert!(listed.contains("a session that runs cat"), "{listed}");
+    drop(session);
+
+    // A program of the guest is about to reach something outside, which never answers.
+    host.sh(&vm, "route add -net 192.0.2.0 netmask 255.255.255.0 dev lo").await;
+    host.sh(&vm, &started("client", "hold 192.0.2.1:80")).await;
+    host.sh(&vm, "while ! grep -q ' 010200C0:0050 02 ' /proc/net/tcp; do sleep 0.05; done").await;
+    let listed = refused(&host, &vm);
+    assert!(listed.contains("tcp") && listed.contains("192.0.2.1:80"), "{listed}");
+    host.sh(&vm, "kill $(cat /tmp/client)").await;
+
+    // One that listens is no connection, and neither is one within the guest. What the agent has open for telemetry it closes.
+    host.sh(&vm, &started("server", "keep 127.0.0.1:8081")).await;
+    host.sh(&vm, &started("client", "hold 127.0.0.1:8081")).await;
+    host.sh(&vm, &started("exporter", "hold 127.0.0.1:4317")).await;
+    host.sh(&vm, &format!("{}; {}", established(8081), established(4317))).await;
+    assert_eq!(host.ask_agent(&vm, &GuestAgentReq::PrepareTemplate), GuestAgentResp::Ack);
+    let held = tokio::time::timeout(Duration::from_secs(3), host.sh(&vm, "sleep 0.5; echo ran")).await;
+    assert!(held.is_err(), "a workload runs: {held:?}");
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let thaw = GuestAgentReq::ThawWorkloads { unix_ms: u64::try_from(now.as_millis()).unwrap() };
+    assert_eq!(host.ask_agent(&vm, &thaw), GuestAgentResp::Ack);
+    host.sh(&vm, TICKS).await;
+    // The agent reaches its host again.
+    host.output(&vm, &["/bin/guest_probe", "export"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

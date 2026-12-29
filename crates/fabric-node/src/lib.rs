@@ -75,6 +75,8 @@ pub mod swap_tier;
 #[cfg(unix)]
 mod telemetry;
 pub mod telemetry_export;
+#[cfg(unix)]
+mod template;
 mod tunnel;
 mod usage_receipts;
 mod vips;

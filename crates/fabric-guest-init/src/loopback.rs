@@ -95,7 +95,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, HOST_FLEET_VSOCK_PORT};
+    use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
     use sockbridge::{
         BpfLoaderError, BpfObjects, LoopbackBridge, PeerDialer, PeerStream, SockbridgeBpf,
         UnixBpfEvent,
@@ -180,8 +180,7 @@ mod linux {
         type Stream = FleetStream;
 
         fn dial(&self, peer: &FleetPeer, addr: SocketAddr) -> io::Result<FleetStream> {
-            let mut stream =
-                VsockStream::connect_with_cid_port(vsock::VMADDR_CID_HOST, HOST_FLEET_VSOCK_PORT)?;
+            let mut stream = crate::host_link::connect()?;
             let request = GuestFleetReq::FleetTcpConnect {
                 peer: peer.owner_node.clone(),
                 vm_id: Some(peer.vm_id_hex.clone()),

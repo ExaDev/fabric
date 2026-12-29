@@ -1,6 +1,6 @@
 //! The snapshot of a `core.kvm` VM in a `CasLeaseStore`.
 //!
-//! A store reads a file whole to put it into a tree, for which the memory of a guest is too large. So the memory goes to the store piece by piece, and an index of the pieces stands for it in the tree. Pieces that an earlier snapshot had are there already, and pieces of zeros are left out.
+//! A store reads a file whole to put it into a tree, for which the memory and the disk of a guest are too large. So these go to the store piece by piece, and an index of the pieces stands for each in the tree. Pieces that an earlier snapshot had are there already, and pieces of zeros are left out.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -13,15 +13,17 @@ use minicbor::{Decode, Encode};
 
 /// The file with the memory in a snapshot of Cloud Hypervisor.
 const MEMORY: &str = "memory-ranges";
-/// What stands for it in a tree.
-const INDEX: &str = "memory-ranges.index";
+/// The file with the disk of the VM, in a snapshot that has one.
+pub const DISK: &str = "disk";
+/// The files that go to the store in pieces.
+const LARGE: [&str; 2] = [MEMORY, DISK];
 
 /// The size of a piece, which is the most that a store takes at once.
 pub const PIECE_BYTES: usize = CAS_CHUNK_BYTES;
 
 #[derive(Debug, Encode, Decode)]
 #[cbor(map)]
-struct MemoryIndex {
+struct PieceIndex {
     #[n(1)]
     bytes: u64,
     /// The size of every piece but the last.
@@ -38,20 +40,7 @@ struct MemoryIndex {
 ///
 /// When the snapshot cannot be read or the store does not take it.
 pub(crate) async fn ingest(cas: &dyn CasLeaseStore, snapshot: &Path) -> FabricResult<Digest32> {
-    let mut memory = File::open(snapshot.join(MEMORY)).map_err(failed("open the memory of a snapshot"))?;
-    let bytes = memory.metadata().map_err(failed("look at the memory of a snapshot"))?.len();
-    let mut pieces = Vec::new();
-    let mut left = bytes;
-    while left > 0 {
-        let mut piece = vec![0; usize::try_from(left).map_or(PIECE_BYTES, |left| left.min(PIECE_BYTES))];
-        memory.read_exact(&mut piece).map_err(failed("read the memory of a snapshot"))?;
-        left -= piece.len() as u64;
-        pieces.push(if piece.iter().all(|&byte| byte == 0) { None } else { Some(cas.put_chunk(&piece).await?) });
-    }
-    let index = minicbor::to_vec(MemoryIndex { bytes, piece_bytes: PIECE_BYTES as u64, pieces })
-        .map_err(|e| FabricError::InvalidState(format!("encode the index of a memory: {e}")))?;
-
-    // The tree is made of a directory that has the index where the snapshot has the memory.
+    // The tree is made of a directory that has an index where the snapshot has a large file.
     let tree = snapshot.join("tree");
     match fs::remove_dir_all(&tree) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed("remove an earlier tree")(e)),
@@ -59,11 +48,17 @@ pub(crate) async fn ingest(cas: &dyn CasLeaseStore, snapshot: &Path) -> FabricRe
     }
     for entry in fs::read_dir(snapshot).map_err(failed("list a snapshot"))? {
         let entry = entry.map_err(failed("list a snapshot"))?;
-        if entry.path().is_file() && entry.file_name() != MEMORY {
+        if entry.path().is_file() && !LARGE.iter().any(|large| entry.file_name() == *large) {
             fs::copy(entry.path(), tree.join(entry.file_name())).map_err(failed("copy a part of a snapshot"))?;
         }
     }
-    fs::write(tree.join(INDEX), index).map_err(failed("write the index of a memory"))?;
+    for name in LARGE {
+        let file = match File::open(snapshot.join(name)) {
+            Err(e) if e.kind() == ErrorKind::NotFound && name != MEMORY => continue,
+            opened => opened.map_err(failed("open a large file of a snapshot"))?,
+        };
+        fs::write(tree.join(index_of(name)), put_pieces(cas, file).await?).map_err(failed("write the index of a file"))?;
+    }
     let root = cas.ingest_tree(&tree).await?;
     fs::remove_dir_all(&tree).map_err(failed("remove a tree"))?;
     Ok(root)
@@ -73,22 +68,47 @@ pub(crate) async fn ingest(cas: &dyn CasLeaseStore, snapshot: &Path) -> FabricRe
 ///
 /// # Errors
 ///
-/// When a piece of the memory is not in `cas`, or the snapshot cannot be written.
+/// When a piece of a large file is not in `cas`, or the snapshot cannot be written.
 pub(crate) async fn complete(cas: &dyn CasLeaseStore, dir: &Path) -> FabricResult<()> {
-    let index = fs::read(dir.join(INDEX)).map_err(failed("read the index of a memory"))?;
-    let index: MemoryIndex =
-        minicbor::decode(&index).map_err(|e| FabricError::InvalidState(format!("decode the index of a memory: {e}")))?;
-    let mut memory = File::create(dir.join(MEMORY)).map_err(failed("make the memory of a snapshot"))?;
-    memory.set_len(index.bytes).map_err(failed("make the memory of a snapshot"))?;
-    for (number, piece) in (0u64..).zip(index.pieces) {
-        let Some(digest) = piece else { continue };
-        let contents = cas.get_chunk(digest).await?;
-        memory
-            .seek(SeekFrom::Start(number * index.piece_bytes))
-            .and_then(|_| memory.write_all(&contents))
-            .map_err(failed("write the memory of a snapshot"))?;
+    for name in LARGE {
+        let index = match fs::read(dir.join(index_of(name))) {
+            Err(e) if e.kind() == ErrorKind::NotFound && name != MEMORY => continue,
+            read => read.map_err(failed("read the index of a file"))?,
+        };
+        let index: PieceIndex =
+            minicbor::decode(&index).map_err(|e| FabricError::InvalidState(format!("decode the index of a file: {e}")))?;
+        let mut file = File::create(dir.join(name)).map_err(failed("make a large file of a snapshot"))?;
+        file.set_len(index.bytes).map_err(failed("make a large file of a snapshot"))?;
+        for (number, piece) in (0u64..).zip(index.pieces) {
+            let Some(digest) = piece else { continue };
+            let contents = cas.get_chunk(digest).await?;
+            file.seek(SeekFrom::Start(number * index.piece_bytes))
+                .and_then(|_| file.write_all(&contents))
+                .map_err(failed("write a large file of a snapshot"))?;
+        }
+        fs::remove_file(dir.join(index_of(name))).map_err(failed("remove the index of a file"))?;
     }
-    fs::remove_file(dir.join(INDEX)).map_err(failed("remove the index of a memory"))
+    Ok(())
+}
+
+/// What stands in a tree for the file `name` of a snapshot.
+fn index_of(name: &str) -> String {
+    format!("{name}.index")
+}
+
+/// Put `file` into `cas` in pieces, and return their index.
+async fn put_pieces(cas: &dyn CasLeaseStore, mut file: File) -> FabricResult<Vec<u8>> {
+    let bytes = file.metadata().map_err(failed("look at a large file of a snapshot"))?.len();
+    let mut pieces = Vec::new();
+    let mut left = bytes;
+    while left > 0 {
+        let mut piece = vec![0; usize::try_from(left).map_or(PIECE_BYTES, |left| left.min(PIECE_BYTES))];
+        file.read_exact(&mut piece).map_err(failed("read a large file of a snapshot"))?;
+        left -= piece.len() as u64;
+        pieces.push(if piece.iter().all(|&byte| byte == 0) { None } else { Some(cas.put_chunk(&piece).await?) });
+    }
+    minicbor::to_vec(PieceIndex { bytes, piece_bytes: PIECE_BYTES as u64, pieces })
+        .map_err(|e| FabricError::InvalidState(format!("encode the index of a file: {e}")))
 }
 
 fn failed(what: &'static str) -> impl Fn(std::io::Error) -> FabricError {

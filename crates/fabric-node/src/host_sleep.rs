@@ -36,10 +36,13 @@ struct Limits {
     again: Duration,
 }
 
+/// How long an answer of a guest or of a peer may take.
+pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
 const LIMITS: Limits = Limits {
     before_sleep: Duration::from_secs(25),
     move_ends: Duration::from_secs(2),
-    answer: Duration::from_secs(5),
+    answer: ANSWER_LIMIT,
     lease: Duration::from_millis(3 * DEFAULT_VM_LEASE_TTL_MS),
     again: Duration::from_secs(1),
 };
@@ -405,7 +408,7 @@ impl FabricDaemon {
     }
 
     /// Give a guest that runs the time of this host, and start its workloads.
-    async fn thaw(&self, vm_id_hex: &str, limit: Duration) -> FabricResult<()> {
+    pub(crate) async fn thaw(&self, vm_id_hex: &str, limit: Duration) -> FabricResult<()> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let now = now.map_err(|e| FabricError::InvalidState(format!("read the clock of this host: {e}")))?;
         let unix_ms = now.as_secs() * 1_000 + u64::from(now.subsec_millis());

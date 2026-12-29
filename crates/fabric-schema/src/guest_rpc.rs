@@ -266,7 +266,13 @@ pub enum GuestAgentReq {
         #[n(0)]
         unix_ms: u64,
     },
+    /// Make the guest a template that clones can start from. Its workload has to be warm, which it says with the file [`TEMPLATE_READY_PATH`]. The agent stops the workloads as `FreezeWorkloads` does, takes back what is swapped to the host, closes the telemetry connections, and sees to it that nothing connects the guest with anything outside it, which a clone would share. Answered with `Ack` while the workloads are stopped, and they stay so until `ThawWorkloads`. After an `Error`, which names the connections that are open, the workloads go on if they did before. An agent that does not know this refuses it.
+    #[n(28)]
+    PrepareTemplate,
 }
+
+/// The file that a workload makes once it is warm, so that clones of its guest start warm.
+pub const TEMPLATE_READY_PATH: &str = "/run/fabric/template-ready";
 
 /// On the command line of a kernel, before a number: what runs in the guest uses that many of its vCPUs, which are all online, until [`GuestAgentReq::SetActiveVcpus`] says another.
 pub const ACTIVE_VCPUS_FLAG: &str = "fabric.vcpus=";

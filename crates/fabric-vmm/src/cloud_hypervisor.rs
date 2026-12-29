@@ -1152,25 +1152,52 @@ impl CloudHypervisorDriver {
         Ok(client)
     }
 
+    /// Write the state and the memory of a VM that runs to a directory for `name`, whose contents are replaced, and with `disk` also a copy of the file that comes first in it, under the name that comes second. The processors stand still meanwhile and run again afterwards, whether this succeeds or not. The caller sees to it that the guest writes nothing back to the disk then.
+    ///
+    /// # Errors
+    ///
+    /// When `name` is not the name of a directory, the VMM refuses, or the files cannot be written. The directory is not there then.
+    pub async fn capture(&self, vm_id: [u8; 16], name: &str, disk: Option<(&Path, &str)>) -> FabricResult<PathBuf> {
+        let mut parts = Path::new(name).components();
+        if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(only)), None) if only == name) {
+            return Err(FabricError::InvalidState(format!("'{name}' cannot be the name of a snapshot")));
+        }
+        let dir = self.slot_dir(vm_id).await?.join("snapshots").join(name);
+        let client = self.api_client(vm_id).await?;
+        // The VMM writes only files that are not there.
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(FabricError::Transport(format!("remove an earlier snapshot: {e}")));
+            }
+            _ => fs::create_dir_all(&dir).map_err(|e| FabricError::Transport(format!("mkdir snapshot dir: {e}")))?,
+        }
+        client.vm_pause().await?;
+        let written = async {
+            client.vm_snapshot(&dir).await?;
+            let Some((disk, copy)) = disk else { return Ok(()) };
+            let (disk, copy) = (disk.to_owned(), dir.join(copy));
+            tokio::task::spawn_blocking(move || fs::copy(disk, copy))
+                .await
+                .map_err(std::io::Error::from)
+                .and_then(|copied| copied)
+                .map(|_| ())
+                .map_err(|e| FabricError::Transport(format!("copy the disk of a VM: {e}")))
+        }
+        .await;
+        let captured = client.vm_resume().await.and(written);
+        if captured.is_err() {
+            fs::remove_dir_all(&dir).map_err(|e| FabricError::Transport(format!("remove a snapshot: {e}")))?;
+        }
+        captured.map(|()| dir)
+    }
+
     /// Snapshot live VM via `vm.snapshot` and chunk resulting snapshot artifacts into 4 KB BLAKE3 CAS.
     pub async fn snapshot_to_4kb_cas(
         &self,
         vm_id: [u8; 16],
         snap_name: &str,
     ) -> FabricResult<(PathBuf, CasSnapshotManifest)> {
-        let (client, snap_dir) = {
-            let slots = self.slots.lock().await;
-            let s = slots
-                .get(&vm_id)
-                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
-            (
-                ChApiClient::new(&s.api_socket),
-                s.slot_dir.join("snapshots").join(snap_name),
-            )
-        };
-        fs::create_dir_all(&snap_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir snapshot dir: {e}")))?;
-        client.vm_snapshot(&snap_dir).await?;
+        let snap_dir = self.capture(vm_id, snap_name, None).await?;
         let manifest = chunk_directory_4kb_cas(&snap_dir)?;
         Ok((snap_dir, manifest))
     }
