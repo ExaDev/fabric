@@ -1,6 +1,7 @@
 //! Clients connect to a route whose microVMs are replicas of each other, some of which refuse, hang, or are lost while they work.
 #![allow(clippy::unwrap_used)]
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
@@ -14,6 +15,7 @@ use async_trait::async_trait;
 use fabric_proxy::ingress::{
     Ejections, IngressBackend, IngressListener, IngressRoute, NotOpened, Opening, ReplicaStream, EJECTED_FOR,
 };
+use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use http::{header, Method, Request, Response, StatusCode, Version};
@@ -26,7 +28,7 @@ use hyper_util::server::conn::auto;
 use tokio::io::{duplex, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{watch, Barrier};
 use tokio::task::JoinSet;
-use tokio::time::{advance, sleep, timeout};
+use tokio::time::{advance, sleep, timeout, Instant};
 use zeroize::Zeroizing;
 
 const PORT: u16 = 80;
@@ -268,6 +270,19 @@ fn route(vms: &[&str], http: bool) -> IngressRoute {
     }
 }
 
+thread_local! {
+    /// When the test of this thread began. The paused time of one test says nothing about that of another.
+    static BEGAN: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Ejections that end as the paused time of the test goes on.
+fn none_lost() -> Arc<Ejections> {
+    BEGAN.set(Some(Instant::now()));
+    Arc::new(Ejections::with_clock(|| {
+        BootTime::from_millis(BEGAN.get().unwrap().elapsed().as_millis().try_into().unwrap())
+    }))
+}
+
 fn listen(route: IngressRoute, fabric: &Arc<Fabric>, ejections: &Arc<Ejections>) -> Arc<IngressListener> {
     let backend = Arc::clone(fabric) as Arc<dyn IngressBackend>;
     Arc::new(IngressListener::new(vec![route], backend, Arc::clone(ejections)))
@@ -312,7 +327,7 @@ async fn ask(
 /// A route over two replicas, one of which runs `program`: the one that the client of [`ask`] is given first.
 async fn first_runs(program: Program) -> (Arc<Fabric>, Arc<IngressListener>, &'static str, &'static str) {
     let fabric = Fabric::new(&[("a", Program::Answers), ("b", Program::Answers)]);
-    let listener = listen(route(&["a", "b"], true), &fabric, &Arc::default());
+    let listener = listen(route(&["a", "b"], true), &fabric, &none_lost());
     let (_, answer) = ask(&listener, request(Method::GET, b"")).await;
     let (first, second) = if answer.unwrap() == b"a" { ("a", "b") } else { ("b", "a") };
     fabric.set(first, program);
@@ -324,7 +339,7 @@ async fn first_runs(program: Program) -> (Arc<Fabric>, Arc<IngressListener>, &'s
 #[tokio::test(start_paused = true)]
 async fn a_replica_that_refuses_is_left_out_and_later_tried_by_one_client() {
     let fabric = Fabric::new(&[("a", Program::Refuses), ("b", Program::Answers)]);
-    let listener = listen(route(&["a", "b"], false), &fabric, &Arc::default());
+    let listener = listen(route(&["a", "b"], false), &fabric, &none_lost());
     for expected in 1..=2 {
         for client in 0..CLIENTS {
             assert_eq!(who_answers(&listener, client).await, "b");
@@ -344,7 +359,7 @@ async fn a_replica_that_refuses_is_left_out_and_later_tried_by_one_client() {
 #[tokio::test(start_paused = true)]
 async fn a_replica_that_does_not_say_whether_it_takes_a_stream_is_left_out() {
     let fabric = Fabric::new(&[("a", Program::Hangs), ("b", Program::Answers)]);
-    let ejections = Arc::default();
+    let ejections = none_lost();
     let listener = listen(route(&["a", "b"], false), &fabric, &ejections);
     for client in 0..CLIENTS {
         assert_eq!(timeout(PATIENCE, who_answers(&listener, client)).await.unwrap(), "b");
@@ -359,7 +374,7 @@ async fn a_replica_that_does_not_say_whether_it_takes_a_stream_is_left_out() {
 #[tokio::test(start_paused = true)]
 async fn a_replica_that_sleeps_starts_only_for_a_client_that_no_other_takes() {
     let fabric = Fabric::new(&[("a", Program::Sleeps), ("b", Program::Answers)]);
-    let listener = listen(route(&["a", "b"], false), &fabric, &Arc::default());
+    let listener = listen(route(&["a", "b"], false), &fabric, &none_lost());
     for client in 0..CLIENTS {
         assert_eq!(who_answers(&listener, client).await, "b");
     }
@@ -372,7 +387,7 @@ async fn a_replica_that_sleeps_starts_only_for_a_client_that_no_other_takes() {
 #[tokio::test(start_paused = true)]
 async fn a_client_does_not_start_a_replica_again_that_did_not_start() {
     let fabric = Fabric::new(&[("a", Program::SleepsForGood)]);
-    let listener = listen(route(&["a"], false), &fabric, &Arc::default());
+    let listener = listen(route(&["a"], false), &fabric, &none_lost());
     assert_eq!(who_answers(&listener, 0).await, "");
     assert_eq!(fabric.woken.load(Ordering::SeqCst), 1);
 }
@@ -380,7 +395,7 @@ async fn a_client_does_not_start_a_replica_again_that_did_not_start() {
 #[tokio::test(start_paused = true)]
 async fn only_one_of_many_clients_at_once_waits_for_a_replica_that_was_left_out() {
     let fabric = Fabric::new(&[("a", Program::Refuses), ("b", Program::Answers)]);
-    let ejections = Arc::default();
+    let ejections = none_lost();
     let listener = listen(route(&["a", "b"], false), &fabric, &ejections);
     for client in 0..CLIENTS {
         assert_eq!(who_answers(&listener, client).await, "b");
@@ -404,7 +419,7 @@ async fn only_one_of_many_clients_at_once_waits_for_a_replica_that_was_left_out(
 #[tokio::test(start_paused = true)]
 async fn a_drained_replica_gets_no_client_and_is_back_at_once() {
     let fabric = Fabric::new(&[("a", Program::Drained), ("b", Program::Answers)]);
-    let ejections = Arc::default();
+    let ejections = none_lost();
     let listener = listen(route(&["a", "b"], false), &fabric, &ejections);
     for client in 0..CLIENTS {
         assert_eq!(who_answers(&listener, client).await, "b");
@@ -423,7 +438,7 @@ async fn a_drained_replica_gets_no_client_and_is_back_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_client_waits_for_the_only_replica_to_start() {
     let fabric = Fabric::new(&[("a", Program::RefusesFirst(5))]);
-    let listener = listen(route(&["a"], false), &fabric, &Arc::default());
+    let listener = listen(route(&["a"], false), &fabric, &none_lost());
     assert_eq!(who_answers(&listener, 1).await, "a");
     assert_eq!(fabric.asked("a"), 6);
 
@@ -434,7 +449,7 @@ async fn a_client_waits_for_the_only_replica_to_start() {
 #[tokio::test(start_paused = true)]
 async fn a_client_waits_for_a_replica_that_starts_on_another_host_if_no_other_takes_it() {
     let fabric = Fabric::new(&[("a", Program::LostWithItsHost), ("b", Program::Answers)]);
-    let listener = listen(route(&["a", "b"], false), &fabric, &Arc::default());
+    let listener = listen(route(&["a", "b"], false), &fabric, &none_lost());
     for client in 0..CLIENTS {
         assert_eq!(who_answers(&listener, client).await, "b");
     }
@@ -448,7 +463,7 @@ async fn a_client_waits_for_a_replica_that_starts_on_another_host_if_no_other_ta
 #[tokio::test(start_paused = true)]
 async fn what_is_known_of_a_replica_outlasts_a_change_of_its_route() {
     let fabric = Fabric::new(&[("a", Program::Refuses), ("b", Program::Answers)]);
-    let ejections = Arc::default();
+    let ejections = none_lost();
     for _ in 0..2 {
         let listener = listen(route(&["a", "b"], false), &fabric, &ejections);
         for client in 0..CLIENTS {
@@ -483,7 +498,7 @@ async fn many_clients_lose_no_request_with_a_replica_and_repeat_one_each_at_most
     const REQUESTS: usize = 16;
     for program in [Program::Dies, Program::Drained] {
         let fabric = Fabric::new(&[("a", Program::Answers), ("b", Program::Answers), ("c", Program::Answers)]);
-        let listener = listen(route(&["a", "b", "c"], true), &fabric, &Arc::default());
+        let listener = listen(route(&["a", "b", "c"], true), &fabric, &none_lost());
         let halfway = Arc::new(Barrier::new(usize::from(CLIENTS) + 1));
         let mut clients = JoinSet::new();
         for port in 0..CLIENTS {
