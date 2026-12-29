@@ -2,6 +2,7 @@
 //! Single-node & local-first `fabric` CLI (`init`, `run`, `exec`, `fork`, `diff`, `bisect`, `explain`).
 
 mod egress_cmd;
+mod gang_cmd;
 mod ingress_cmd;
 mod owner_cmd;
 mod records_cmd;
@@ -10,6 +11,7 @@ mod telemetry_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use egress_cmd::{EgressSubCmd, ask_about_routes, run_egress_cmd};
+use gang_cmd::{GangSubCmd, run_gang_cmd};
 use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
 use records_cmd::{RecordsSubCmd, run_records_cmd};
 use owner_cmd::{OwnerSubCmd, run_owner_cmd, say_when_fabric_joins, signed_ownership};
@@ -208,6 +210,11 @@ enum SubCmd {
     Telemetry {
         #[command(subcommand)]
         action: TelemetrySubCmd,
+    },
+    /// Hold room on several hosts for microVMs that start together (reserve, release).
+    Gang {
+        #[command(subcommand)]
+        action: GangSubCmd,
     },
     /// Revoke an enrolled peer Ed25519 host key.
     RevokePeer { host_id_hex: String },
@@ -1218,6 +1225,7 @@ async fn dispatch_daemon_or_probe(
         SubCmd::Owner { action } => run_owner_cmd(socket_path, action).await,
         SubCmd::Records { action } => run_records_cmd(socket_path, action, json).await,
         SubCmd::Telemetry { action } => run_telemetry_cmd(action, socket_path).await,
+        SubCmd::Gang { action } => run_gang_cmd(action, socket_path).await,
         SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate, fabric } => {
             let signed = proof
                 .zip(certificate)
@@ -2306,6 +2314,7 @@ async fn dispatch(
         | SubCmd::Owner { .. }
         | SubCmd::Records { .. }
         | SubCmd::Telemetry { .. }
+        | SubCmd::Gang { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
             | SubCmd::Pool { .. }
@@ -3036,6 +3045,7 @@ async fn dispatch(
         | SubCmd::Owner { .. }
         | SubCmd::Records { .. }
         | SubCmd::Telemetry { .. }
+        | SubCmd::Gang { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
         | SubCmd::Pool { .. }
