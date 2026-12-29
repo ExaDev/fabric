@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -217,19 +218,35 @@ impl FabricDaemon {
             session_id: staged.dst_vm_id.to_vec(),
             workload_group: None,
         };
-        Self::tell_clone(staged, GuestAgentReq::Diverge { seed, addresses }).await?;
-        Self::tell_clone(staged, identity).await?;
-        for (tap, _) in &staged.net_taps {
-            CloudHypervisorDriver::set_bridge_of(tap, Some(&host_bridge())).await?;
-        }
-        Self::tell_clone(staged, GuestAgentReq::RequestAddresses).await?;
-        // It looks for connections again.
-        Self::tell_clone(staged, GuestAgentReq::PrepareTemplate).await
+        let connect = async {
+            for (tap, _) in &staged.net_taps {
+                CloudHypervisorDriver::set_bridge_of(tap, Some(&host_bridge())).await?;
+            }
+            Ok(())
+        };
+        Self::set_apart(&staged.vsock_socket, [GuestAgentReq::Diverge { seed, addresses }, identity], connect).await
     }
 
-    /// Ask the guest of `staged`, which is not tracked yet, for something that it acknowledges.
-    async fn tell_clone(staged: &LiveMigStaging, request: GuestAgentReq) -> FabricResult<()> {
-        let answer = tokio::time::timeout(CLONE_ANSWER_LIMIT, Self::ask_agent_at(&staged.vsock_socket, &request)).await;
+    /// Have the guest behind the vsock proxy at `agent`, whose workloads are stopped, take what is its own by `changes`, and only then `connect` it with others. It has no connection to anything at the end, which its workloads would find when they go on.
+    async fn set_apart(
+        agent: &Path,
+        changes: [GuestAgentReq; 2],
+        connect: impl Future<Output = FabricResult<()>>,
+    ) -> FabricResult<()> {
+        for change in changes {
+            Self::tell_clone(agent, change).await?;
+        }
+        connect.await?;
+        // The second looks for connections again.
+        for request in [GuestAgentReq::RequestAddresses, GuestAgentReq::PrepareTemplate] {
+            Self::tell_clone(agent, request).await?;
+        }
+        Ok(())
+    }
+
+    /// Ask the guest of a clone, which is not tracked yet, for something that it acknowledges.
+    async fn tell_clone(agent: &Path, request: GuestAgentReq) -> FabricResult<()> {
+        let answer = tokio::time::timeout(CLONE_ANSWER_LIMIT, Self::ask_agent_at(agent, &request)).await;
         match answer.map_err(|_| FabricError::Transport("the guest of a clone did not answer in time".into()))?? {
             GuestAgentResp::Ack => Ok(()),
             GuestAgentResp::Error { message } => Err(FabricError::Transport(format!("the guest of a clone: {message}"))),
@@ -297,8 +314,73 @@ fn remove_snapshot(dir: &Path) -> FabricResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use crate::daemon::{read_framed_bytes, write_framed_bytes};
+
+    /// What happens to a clone, in order.
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    const ALL: [&str; 5] = ["diverge", "identity", "connect", "addresses", "count"];
+
+    /// Run the agent of a guest at `socket`, which refuses the request that `events` calls `refused`.
+    fn serve_agent(socket: &Path, events: Events, refused: Option<&'static str>) {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut handshake = [0; b"CONNECT 5000\n".len()];
+                stream.read_exact(&mut handshake).await.unwrap();
+                stream.write_all(b"OK 5000\n").await.unwrap();
+                let event = match minicbor::decode(&read_framed_bytes(&mut stream).await.unwrap()).unwrap() {
+                    GuestAgentReq::Diverge { .. } => "diverge",
+                    GuestAgentReq::RotateIdentity { .. } => "identity",
+                    GuestAgentReq::RequestAddresses => "addresses",
+                    GuestAgentReq::PrepareTemplate => "count",
+                    other => panic!("{other:?}"),
+                };
+                events.lock().unwrap().push(event);
+                let answer = if refused == Some(event) {
+                    GuestAgentResp::Error { message: format!("no {event}") }
+                } else {
+                    GuestAgentResp::Ack
+                };
+                write_framed_bytes(&mut stream, &minicbor::to_vec(&answer).unwrap()).await.unwrap();
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_clone_is_connected_once_it_differs_and_goes_on_only_without_connections() {
+        for refused in [None, Some("diverge"), Some("identity"), Some("addresses"), Some("count")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (socket, events) = (dir.path().join("agent.sock"), Events::default());
+            serve_agent(&socket, Arc::clone(&events), refused);
+            let identity = GuestAgentReq::RotateIdentity {
+                fabric_id: fabric_schema::identity::FabricId([1; 5]),
+                hw_pubkey: vec![2],
+                session_id: vec![3],
+                workload_group: None,
+            };
+            let changes = [GuestAgentReq::Diverge { seed: vec![0; 32], addresses: Vec::new() }, identity];
+            let connect = async {
+                events.lock().unwrap().push("connect");
+                Ok(())
+            };
+            let outcome = FabricDaemon::set_apart(&socket, changes, connect).await;
+
+            let reached = refused.map_or(ALL.len(), |refused| 1 + ALL.iter().position(|event| *event == refused).unwrap());
+            assert_eq!(*events.lock().unwrap(), ALL[..reached]);
+            match refused {
+                None => outcome.unwrap(),
+                Some(refused) => assert!(outcome.unwrap_err().to_string().contains(&format!("no {refused}"))),
+            }
+        }
+    }
 
     #[test]
     fn a_vm_with_something_that_only_one_can_have_is_no_template() {
