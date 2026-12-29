@@ -2632,7 +2632,7 @@ impl FabricDaemon {
         let output_holds = Arc::new(OutputHolds::default());
         let swap_tier = Arc::new(crate::swap_tier::SwapTier::new(Arc::clone(&cas), Arc::clone(&output_holds))?);
         let swap_shards = Arc::new(crate::swap_tier::SwapShardHost::new(Arc::clone(&cas)));
-        let authorized_peers = Arc::new(EnrolledPeers::new(config.state_dir.clone(), authorized_set));
+        let authorized_peers = Arc::new(EnrolledPeers::load(&config.state_dir, identity.fabric_id, authorized_set)?);
         let peers = Arc::new(AsyncMutex::new(BTreeMap::new()));
         let witness_leases = Arc::new(std::sync::Mutex::new(WitnessLedger::load(&config.state_dir, BootTime::now())?));
         let vm_leases = Arc::new(crate::vm_lease::VmLeases::load(&config.state_dir, BootTime::now())?);
@@ -3351,6 +3351,12 @@ impl FabricDaemon {
     }
 
     async fn add_peer(&self, peer: PeerEntry) {
+        // Before anything of the peer is taken in.
+        if let Some(fabric) = peer.meta.fabric_id {
+            if let Err(e) = self.authorized_peers.hear_fabric(peer.meta.host_id, fabric).await {
+                eprintln!("fabricd: record the fabric of {}: {e}", peer.meta.node_name);
+            }
+        }
         let mut peers = self.peers.lock().await;
         let (host, name, fabric) = (peer.meta.host_id, peer.meta.node_name.clone(), peer.meta.fabric_id);
         let known = peers.insert(host, peer).map(|known| known.meta.fabric_id);
