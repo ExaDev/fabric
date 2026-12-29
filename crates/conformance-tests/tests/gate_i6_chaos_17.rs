@@ -90,6 +90,7 @@ fn fd(site: &str, host: &str) -> FaultDomainTuple {
     }
 }
 
+/// The storage and write costs of the `1 + m` journal and its `(8, 2)` stripes are measured on running daemons, in `i6_journal_compaction.rs` and `i6_journal_amplification.rs`.
 #[tokio::test]
 async fn gate_i6_quantitative_sla_benchmarks() {
     let tmp = tempfile::tempdir().unwrap();
@@ -187,11 +188,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .wake_dormant_single_flight(ent, BootTime::from_millis(16_100))
         .unwrap();
 
-    // 3. `(8, 2)` 1.25x storage redundancy & `>= 50%` 4 KB live-migration CAS dedup
-    let k_shards = 8u64;
-    let m_shards = 2u64;
-    assert_eq!((k_shards + m_shards) * 100 / k_shards, 125);
-
+    // 3. `>= 50%` 4 KB live-migration CAS dedup
     let shared_p = vec![0x7au8; 4096];
     let dirty_p = vec![0x8bu8; 4096];
     let mut known = BTreeSet::new();
