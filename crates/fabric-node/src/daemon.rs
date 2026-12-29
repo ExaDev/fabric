@@ -2252,6 +2252,8 @@ pub struct FabricDaemon {
     pub(crate) host_caps: Arc<LocalHostCapabilities>,
     pub(crate) cas: Arc<dyn CasLeaseStore>,
     pub(crate) wal: Arc<cascade_leasefs::wal::WalStore>,
+    /// Whether the last pass of the journal found the link of this host metered.
+    pub(crate) wal_link_is_metered: Arc<std::sync::atomic::AtomicBool>,
     /// The generation the store took when this daemon opened it, which grows with every restart.
     cas_persisted_gen: u64,
     pub(crate) disk_store: Arc<DurableDiskStore>,
@@ -2543,6 +2545,7 @@ impl FabricDaemon {
             host_caps: Arc::new(host_caps),
             cas,
             wal,
+            wal_link_is_metered: Arc::default(),
             cas_persisted_gen,
             disk_store,
             paths,
