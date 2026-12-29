@@ -1,6 +1,8 @@
-//! The part of a live move that sends the digest of a page of memory in place of the page, if the receiver has its contents already: in its CAS, from a checkpoint, a template or a file that the guest has read. The digest has no key, so equal pages have equal digests whatever they were part of.
+//! The part of a live move that sends the digest of a page of memory in place of the page, if the receiver has its contents already: in its CAS or its journal, from a checkpoint, a template or a file that the guest has read. The digest has no key, so equal pages have equal digests whatever they were part of.
 
+use async_trait::async_trait;
 use blake3::hash;
+use cascade_leasefs::wal::{WalAnswer, WalPeers, WalRequest};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
@@ -36,7 +38,29 @@ pub(crate) struct RamByDigestResp {
     pub missing: Vec<u32>,
 }
 
+/// No holders, for a read of the journal and the stripes that only takes what is on the disk of this host.
+struct NoPeers;
+
+#[async_trait]
+impl WalPeers for NoPeers {
+    async fn hosts(&self) -> Vec<HostId> {
+        Vec::new()
+    }
+
+    async fn call(&self, _: HostId, _: WalRequest) -> FabricResult<WalAnswer> {
+        Err(FabricError::NotFound("this read does not leave the host".into()))
+    }
+}
+
 impl FabricDaemon {
+    /// The page `digest` from the disk of this host. A page from a third host would cost as many bytes as one from the source, and a round trip more.
+    async fn page_on_disk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        match self.cas.get_chunk(digest).await {
+            Err(FabricError::NotFound(_)) => self.wal.read(&NoPeers, digest).await,
+            found_or_corrupt => found_or_corrupt,
+        }
+    }
+
     /// Have `target` put those of `pages` that it has into the memory of the VM `mig_id`, which it stages, and return the others. That is all of them if it does not understand the request.
     pub(crate) async fn place_known_pages(
         &self,
@@ -84,7 +108,7 @@ impl FabricDaemon {
         for (place, RamPageDigest { page_index, digest }) in (0..).zip(req.pages) {
             if digest == zeros {
                 known.push(RamPageEntry { page_index, data: vec![0; RAM_PAGE_BYTES] });
-            } else if let Ok(data) = self.cas.get_chunk(digest).await {
+            } else if let Ok(data) = self.page_on_disk(digest).await {
                 known.push(RamPageEntry { page_index, data });
             } else {
                 // Whatever keeps the store from giving the page, the source has it.
@@ -132,16 +156,18 @@ mod tests {
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let to_b = a.resolve_target_peer("b").await.unwrap();
         b.cas.put_chunk(&page(0, 7).data).await.unwrap();
+        // A file goes into the journal.
+        b.cas_put(&[page(0, 6).data, page(0, 5).data].concat()).await.unwrap();
 
         let staged = staged_app(b, a.identity().host_id, false).await;
         let memory = staged.snap_dir.join("memory-ranges");
         b.live_mig_staging.lock().await.insert("kvm".into(), staged);
         // The last page was sent before it became zeros.
         apply_ram_pages_to_file(&memory, 0, &[page(4, 9)]).unwrap();
-        let pages = vec![page(0, 1), page(1, 7), page(2, 2), page(3, 7), page(4, 0)];
+        let pages = vec![page(0, 1), page(1, 7), page(2, 2), page(3, 5), page(4, 0)];
         let left = a.place_known_pages(&to_b, "kvm", pages).await.unwrap();
         assert_eq!(left, [page(0, 1), page(2, 2)]);
-        assert_eq!(firsts(&fs::read(&memory).unwrap()), [0, 7, 0, 7, 0]);
+        assert_eq!(firsts(&fs::read(&memory).unwrap()), [0, 7, 0, 5, 0]);
 
         let staged = staged_core_vmm_app(b, a.identity().host_id, false).await;
         let snapshot = staged.snap_dir.clone();
