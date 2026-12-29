@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
-use fabric_traits::{FabricError, FabricResult, UnderlayDiscovery, UnderlayPath};
+use fabric_traits::{FabricError, FabricResult, QosClass, UnderlayDiscovery, UnderlayPath};
 use overwire::direct_links::UNDERLAY_REFRESH_PERIOD;
 use overwire::{
     DIRECT_LINK_RTT, DirectLinkMonitor, DirectLinkProbe, DirectLinkProber, MultipathRouter,
@@ -24,6 +24,7 @@ use crate::daemon::{
 };
 use crate::durable_disk::CasHasChunksReq;
 use crate::hw_identity::HostIdentityAnchor;
+use crate::qos;
 
 /// A link to a peer that is nearer than [`DIRECT_LINK_RTT`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +439,17 @@ impl FabricDaemon {
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> FabricResult<PeerFrameEnvelope> {
+        self.call_peer_entry_as(peer, op, qos::class_of(op), payload).await
+    }
+
+    /// [`Self::call_peer_entry`] with a class other than the one that `op` has by itself.
+    pub(crate) async fn call_peer_entry_as(
+        &self,
+        peer: &PeerEntry,
+        op: PeerFrameOp,
+        class: Option<QosClass>,
+        payload: Vec<u8>,
+    ) -> FabricResult<PeerFrameEnvelope> {
         peer.check_understands(op)?;
         let id = peer.meta.host_id;
         let mut last_error = FabricError::Transport(format!(
@@ -447,7 +459,7 @@ impl FabricDaemon {
         for addr in self.paths.candidates(peer) {
             let sent = Instant::now();
             match self
-                .call_peer_addr_raw(&addr, op, payload.clone(), Some(id))
+                .call_peer_addr_raw(&addr, op, class, payload.clone(), Some(id))
                 .await
             {
                 Ok(reply) => {

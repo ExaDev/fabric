@@ -4,13 +4,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cascade_leasefs::wal::{Compaction, Look, Repair, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
+use cascade_leasefs::wal::{Compaction, Look, PARITY, Repair, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::{FabricError, FabricResult, QosClass};
 
 use crate::daemon::{FabricDaemon, PeerFrameOp};
+use crate::qos;
 
 /// How long an absent host may take to come back before its shards are made up for, while a stripe has more than one parity shard left.
 const TRANSIENT_REBOOT_GRACE_MS: u64 = 30 * 60 * 1_000;
@@ -45,18 +46,47 @@ async fn link_is_metered() -> bool {
     false
 }
 
+/// What the requests of a journal are for, which decides how they go to a peer.
+#[derive(Debug, Clone, Copy)]
+enum Work {
+    /// A caller waits for them.
+    Call,
+    Compaction,
+    Repair,
+}
+
+// A stripe that lacks a shard has at most `m - 1` parity shards left. Loop 1 raises the class of its repair at one or none, so with a larger `m` it depends on the stripe.
+const _: () = assert!(PARITY <= 2);
+
+impl Work {
+    const fn op(self) -> PeerFrameOp {
+        match self {
+            Self::Call => PeerFrameOp::WalStore,
+            Self::Compaction | Self::Repair => PeerFrameOp::WalStoreBackground,
+        }
+    }
+
+    /// A repair looks for lost shards as idle work, and moves data only for a stripe that lacks one.
+    const fn class_of(self, request: &WalRequest) -> Option<QosClass> {
+        match (self, request) {
+            (Self::Repair, WalRequest::Replaced(_) | WalRequest::WholeShards { .. })
+            | (Self::Call | Self::Compaction, _) => qos::class_of(self.op()),
+            (Self::Repair, _) => Some(QosClass::P2ForegroundStream),
+        }
+    }
+}
+
 /// The enrolled peers of a daemon as holders of copies and shards.
 pub(crate) struct DaemonWalPeers<'a> {
     daemon: &'a FabricDaemon,
-    /// The request that carries those of the journal, which decides their class.
-    op: PeerFrameOp,
+    work: Work,
 }
 
 #[async_trait]
 impl WalPeers for DaemonWalPeers<'_> {
     async fn hosts(&self) -> Vec<HostId> {
         let peers = self.daemon.peers.lock().await;
-        let holders = peers.iter().filter(|(_, peer)| peer.check_understands(self.op).is_ok());
+        let holders = peers.iter().filter(|(_, peer)| peer.check_understands(self.work.op()).is_ok());
         holders.map(|(host, _)| *host).collect()
     }
 
@@ -65,7 +95,9 @@ impl WalPeers for DaemonWalPeers<'_> {
         let peer = peer.ok_or_else(|| FabricError::Transport("the holder is no peer any more".into()))?;
         let payload = minicbor::to_vec(&request)
             .map_err(|e| FabricError::InvalidState(format!("encode a journal request: {e}")))?;
-        let answer = tokio::time::timeout(CALL_TIMEOUT, self.daemon.call_peer_entry(&peer, self.op, payload))
+        let class = self.work.class_of(&request);
+        let call = self.daemon.call_peer_entry_as(&peer, self.work.op(), class, payload);
+        let answer = tokio::time::timeout(CALL_TIMEOUT, call)
             .await
             .map_err(|_| FabricError::Transport(format!("no answer from peer {}", peer.meta.node_name)))??;
         minicbor::decode(&answer.payload)
@@ -76,7 +108,7 @@ impl WalPeers for DaemonWalPeers<'_> {
 impl FabricDaemon {
     /// The peers for what a caller waits for.
     pub(crate) const fn wal_peers(&self) -> DaemonWalPeers<'_> {
-        DaemonWalPeers { daemon: self, op: PeerFrameOp::WalStore }
+        DaemonWalPeers { daemon: self, work: Work::Call }
     }
 
     /// The chunk `digest` from what this host has: its chunks, its journal, or a stripe that it knows, whose shards can be on peers.
@@ -99,13 +131,13 @@ impl FabricDaemon {
 
     /// One pass of the compaction on this host, with `now` as the time that the age of an entry is measured at.
     pub async fn compact_wal_once(&self, now: BootTime) -> FabricResult<Compaction> {
-        let peers = DaemonWalPeers { daemon: self, op: PeerFrameOp::WalStoreBackground };
+        let peers = DaemonWalPeers { daemon: self, work: Work::Compaction };
         self.wal.compact(&peers, now).await
     }
 
     /// Make up for the lost shards of the stripes that it is for this host to repair.
     pub async fn repair_stripes_once(&self, look: Look, now: BootTime) -> FabricResult<Repair> {
-        let peers = DaemonWalPeers { daemon: self, op: PeerFrameOp::WalStoreBackground };
+        let peers = DaemonWalPeers { daemon: self, work: Work::Repair };
         self.wal.repair(&peers, look, now).await
     }
 
@@ -266,6 +298,27 @@ mod tests {
     fn shard_files(daemon: &FabricDaemon) -> Vec<std::path::PathBuf> {
         let dir = daemon.config.state_dir.join("cas/wal/shards");
         std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path()).collect()
+    }
+
+    #[test]
+    fn a_repair_looks_as_idle_work_and_moves_shards_before_it() {
+        let stripe = Digest32([1; 32]);
+        let questions = [
+            WalRequest::Replaced(vec![stripe]),
+            WalRequest::WholeShards { stripes: vec![stripe], read: true },
+        ];
+        let moves = [
+            WalRequest::ReadShard { stripe, offset: 0, len: 1 },
+            WalRequest::PutShard { stripe, digest: stripe, data: vec![0], writer: HostId([2; 32]) },
+        ];
+        for request in &questions {
+            assert_eq!(Work::Repair.class_of(request), Some(QosClass::P5BackgroundScrub), "{request:?}");
+        }
+        for request in &moves {
+            assert_eq!(Work::Repair.class_of(request), Some(QosClass::P2ForegroundStream), "{request:?}");
+            assert_eq!(Work::Compaction.class_of(request), Some(QosClass::P5BackgroundScrub), "{request:?}");
+            assert_eq!(Work::Call.class_of(request), None, "{request:?}");
+        }
     }
 
     #[tokio::test]

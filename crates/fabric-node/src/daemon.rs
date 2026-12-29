@@ -55,6 +55,7 @@ use crate::offload::OffloadTarget;
 use crate::output_hold::HeldStream;
 use crate::output_hold::OutputHolds;
 use crate::peer_paths::PeerPaths;
+use crate::qos;
 #[cfg(unix)]
 use crate::daemon_m19::PoolOutcome;
 use crate::published::SharedPorts;
@@ -3535,7 +3536,7 @@ impl FabricDaemon {
         if let Some(peer) = matched {
             return self.call_peer_entry(&peer, op, payload).await;
         }
-        self.call_peer_addr_raw(addr, op, payload, None).await
+        self.call_peer_addr_raw(addr, op, qos::class_of(op), payload, None).await
     }
 
     pub(crate) async fn serve_peer_stream(&self, mut stream: TcpStream) -> FabricResult<()> {
