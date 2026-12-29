@@ -14,7 +14,7 @@ use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_schema::shadow_timing::SHADOW_RECOVERY_LIMIT_MS;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::{FabricError, FabricResult, QosClass};
 use minicbor::{Decode, Encode};
 use overwire::{VipMovedRecord, derive_vm_vip};
 use tokio::io::AsyncWriteExt;
@@ -1366,6 +1366,7 @@ impl FabricDaemon {
         &self,
         addr: &str,
         op: PeerFrameOp,
+        class: Option<QosClass>,
         payload: Vec<u8>,
         expected_peer: Option<HostId>,
     ) -> FabricResult<PeerFrameEnvelope> {
@@ -1376,7 +1377,7 @@ impl FabricDaemon {
             })?
             .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
         let _ = stream.set_nodelay(true);
-        if let Some(class) = qos::class_of(op) {
+        if let Some(class) = class {
             qos::mark(&stream, class).map_err(|e| FabricError::Transport(format!("mark the connection to {addr}: {e}")))?;
         }
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
