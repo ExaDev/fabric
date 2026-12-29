@@ -11,7 +11,7 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, QosClass};
 
-use crate::daemon::{FabricDaemon, PeerFrameOp};
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 use crate::qos;
 
 /// How long an absent host may take to come back before its shards are made up for, while a stripe has more than one parity shard left.
@@ -35,16 +35,25 @@ pub(crate) fn open(state_dir: &Path, host: HostId) -> FabricResult<WalStore> {
     WalStore::open(state_dir.join("cas"), host, POLICY)
 }
 
+/// What a host asks another one to learn whether it takes background data. Its answer says nothing else.
+const TAKES_DATA: WalRequest = WalRequest::Compacted(Vec::new());
+
 /// Whether the system says that the link of this host is metered. Many servers cannot say, and they do the work, since they would keep whole copies for ever otherwise.
-#[cfg(unix)]
-async fn link_is_metered() -> bool {
+#[cfg(all(unix, not(test)))]
+async fn link_is_metered(_: &FabricDaemon) -> bool {
     matches!(crate::link_cost::is_metered().await, Ok(true))
 }
 
 /// This daemon asks no Windows host about its link, so such a host does the work whatever its link costs.
-#[cfg(not(unix))]
-async fn link_is_metered() -> bool {
+#[cfg(all(not(unix), not(test)))]
+async fn link_is_metered(_: &FabricDaemon) -> bool {
     false
+}
+
+/// A test decides it for each of its daemons, since they are all on one host.
+#[cfg(test)]
+async fn link_is_metered(daemon: &FabricDaemon) -> bool {
+    daemon.wal_link_is_metered.load(Ordering::Relaxed)
 }
 
 /// What the requests of a journal are for, which decides how they go to a peer.
@@ -70,7 +79,7 @@ impl Work {
     /// A repair looks for lost shards as idle work, and moves data only for a stripe that lacks one.
     const fn class_of(self, request: &WalRequest) -> Option<QosClass> {
         match (self, request) {
-            (Self::Repair, WalRequest::Replaced(_) | WalRequest::WholeShards { .. })
+            (Self::Repair, WalRequest::Compacted(_) | WalRequest::Replaced(_) | WalRequest::WholeShards { .. })
             | (Self::Call | Self::Compaction, _) => qos::class_of(self.op()),
             (Self::Repair, _) => Some(QosClass::P2ForegroundStream),
         }
@@ -94,10 +103,22 @@ impl WalPeers for DaemonWalPeers<'_> {
     async fn call(&self, host: HostId, request: WalRequest) -> FabricResult<WalAnswer> {
         let peer = self.daemon.peers.lock().await.get(&host).cloned();
         let peer = peer.ok_or_else(|| FabricError::Transport("the holder is no peer any more".into()))?;
+        // A refusal of the shard itself would come after the peer has paid for it. The compaction needs no question here, since it asks each host the same before it chooses the holders.
+        if matches!((self.work, &request), (Work::Repair, WalRequest::PutShard { .. })) {
+            self.ask(&peer, TAKES_DATA)
+                .await
+                .map_err(|e| FabricError::Denied(format!("no shard was sent: {e}")))?;
+        }
+        self.ask(&peer, request).await
+    }
+}
+
+impl DaemonWalPeers<'_> {
+    async fn ask(&self, peer: &PeerEntry, request: WalRequest) -> FabricResult<WalAnswer> {
         let payload = minicbor::to_vec(&request)
             .map_err(|e| FabricError::InvalidState(format!("encode a journal request: {e}")))?;
         let class = self.work.class_of(&request);
-        let call = self.daemon.call_peer_entry_as(&peer, self.work.op(), class, payload);
+        let call = self.daemon.call_peer_entry_as(peer, self.work.op(), class, payload);
         let answer = tokio::time::timeout(CALL_TIMEOUT, call)
             .await
             .map_err(|_| FabricError::Transport(format!("no answer from peer {}", peer.meta.node_name)))??;
@@ -153,7 +174,7 @@ impl FabricDaemon {
                         // The first pass reads the shards, since a host may never run for a whole interval.
                         let is_due = scrubbed.is_none_or(|at| at.elapsed() >= SCRUB_INTERVAL);
                         let look = if is_due { Look::Contents } else { Look::Presence };
-                        let passed = daemon.maintain_wal(link_is_metered().await, look, BootTime::now()).await;
+                        let passed = daemon.maintain_wal(link_is_metered(&daemon).await, look, BootTime::now()).await;
                         if passed && look == Look::Contents {
                             scrubbed = Some(tokio::time::Instant::now());
                         }
@@ -191,7 +212,7 @@ impl FabricDaemon {
 
     /// Answer a request of the journal of `sender`.
     ///
-    /// Fails with `Denied` if the request brings background data over a metered link of this host. The sender then takes another host.
+    /// Fails with `Denied` if the link of this host is metered and the request brings background data, or is the question that comes before it. The sender then takes another host.
     pub(crate) fn handle_wal_peer_op(
         &self,
         sender: HostId,
@@ -200,8 +221,8 @@ impl FabricDaemon {
     ) -> FabricResult<(PeerFrameOp, Vec<u8>)> {
         let request = minicbor::decode(payload)
             .map_err(|e| FabricError::InvalidState(format!("decode a journal request: {e}")))?;
-        let brings_data = matches!(request, WalRequest::Land(_) | WalRequest::PutShard { .. });
-        if op == PeerFrameOp::WalStoreBackground && brings_data && self.wal_link_is_metered.load(Ordering::Relaxed) {
+        let leads_to_data = matches!(request, WalRequest::Compacted(_) | WalRequest::Land(_) | WalRequest::PutShard { .. });
+        if op == PeerFrameOp::WalStoreBackground && leads_to_data && self.wal_link_is_metered.load(Ordering::Relaxed) {
             return Err(FabricError::Denied("the link of this host is metered".into()));
         }
         let answer = minicbor::to_vec(self.wal.serve(sender, request)?)
@@ -313,6 +334,7 @@ mod tests {
     fn a_repair_looks_as_idle_work_and_moves_shards_before_it() {
         let stripe = Digest32([1; 32]);
         let questions = [
+            TAKES_DATA,
             WalRequest::Replaced(vec![stripe]),
             WalRequest::WholeShards { stripes: vec![stripe], read: true },
         ];
@@ -419,11 +441,70 @@ mod tests {
         assert!(!daemons[0].maintain_wal(true, Look::Contents, BootTime::now()).await);
         let refused = daemons[0].handle_wal_peer_op(sender, background, &put(1)).unwrap_err();
         assert!(matches!(refused, FabricError::Denied(_)), "{refused}");
+        let question = minicbor::to_vec(TAKES_DATA).unwrap();
+        daemons[0].handle_wal_peer_op(sender, background, &question).unwrap_err();
+        daemons[0].handle_wal_peer_op(sender, call, &question).unwrap();
         daemons[0].handle_wal_peer_op(sender, background, &whole(1)).unwrap();
         daemons[0].handle_wal_peer_op(sender, call, &put(2)).unwrap();
         assert!(daemons[0].maintain_wal(false, Look::Contents, BootTime::now()).await);
         daemons[0].handle_wal_peer_op(sender, background, &put(1)).unwrap();
         daemons[0].shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_compaction_uses_the_hosts_without_a_metered_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 5).await;
+        let write = payload(0, 30_000);
+        let (digest, _, _) = daemons[0].cas_put(&write).await.unwrap();
+        daemons[4].wal_link_is_metered.store(true, Ordering::Relaxed);
+        let peers = DaemonWalPeers { daemon: &daemons[0], work: Work::Compaction };
+        // A host that does not answer this is not among those that the pass offers a shard.
+        let refused = peers.call(daemons[4].identity().host_id, TAKES_DATA).await.unwrap_err();
+        assert!(matches!(refused, FabricError::Denied(_)), "{refused}");
+        let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+        assert_eq!(daemons[0].compact_wal_once(aged).await.unwrap().stripes, 1);
+        let shards: Vec<_> = daemons.iter().map(|daemon| shard_files(daemon).len()).collect();
+        assert_eq!(shards, [1, 1, 1, 1, 0]);
+        assert!(daemons[0].cas_get(digest).await.unwrap() == write);
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_sends_no_shard_to_a_host_with_a_metered_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 5).await;
+        let write = payload(0, 300_000);
+        let (digest, _, _) = daemons[0].cas_put(&write).await.unwrap();
+        let old = shard_files(&daemons[4]).remove(0);
+        daemons[4].wal_link_is_metered.store(true, Ordering::Relaxed);
+        std::fs::remove_file(&old).unwrap();
+
+        let peers = DaemonWalPeers { daemon: &daemons[0], work: Work::Repair };
+        let data = vec![1; 10];
+        let shard = Digest32(*blake3::hash(&data).as_bytes());
+        let put = WalRequest::PutShard { stripe: shard, digest: shard, data, writer: daemons[0].identity().host_id };
+        let refused = peers.call(daemons[4].identity().host_id, put).await.unwrap_err();
+        assert!(refused.to_string().contains("no shard was sent"), "{refused}");
+
+        // The stripe goes to the four other hosts instead, by a pass of the daemon that wrote it.
+        let has_a_new_shard = |daemon: &FabricDaemon| {
+            let shards = shard_files(daemon);
+            !shards.is_empty() && shards.iter().all(|shard| shard.file_name() != old.file_name())
+        };
+        let repaired = async {
+            while !daemons[..4].iter().all(has_a_new_shard) {
+                tokio::time::sleep(PASS_INTERVAL).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), repaired).await.expect("a pass of the daemons");
+        assert!(shard_files(&daemons[4]).is_empty());
+        assert!(daemons[1].cas_get(digest).await.unwrap() == write);
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
     }
 
     #[tokio::test]
