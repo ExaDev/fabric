@@ -639,6 +639,7 @@ mod tests {
         arbiter.give_back().await;
 
         none_near(&mut a);
+        assert!(a.gang_candidates().await.unwrap().is_empty());
         denied(a.reserve_gang(&request(&a, &["one", "two"])).await, "no direct link from the arbiter");
         assert_eq!(a.reserve_gang(&request(&a, &["alone"])).await.unwrap().nodes, ["a"]);
     }
