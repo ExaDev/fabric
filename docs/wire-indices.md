@@ -85,6 +85,11 @@ In `crates/fabric-node/src/daemon.rs`.
 | 65 | `VmCaptureTemplate` | used |
 | 66 | `VmRetireTemplate` | used |
 | 67 | `VmScaleFrom` | used |
+| 68 | `OfferPeering` | reserved for ExaDev/fabric#375 |
+| 69 | `AcceptPeering` | reserved for ExaDev/fabric#375 |
+| 70 | `PeeringGrants` | reserved for ExaDev/fabric#375 |
+| 71 | `GangReserve` | used |
+| 72 | `GangRelease` | used |
 
 ## `DaemonControlResp`
 
@@ -136,6 +141,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 41 | `Records` | used |
 | 42 | `TelemetryExport` | used |
 | 43 | `VmTemplate` | used |
+| 44 | `PeeringGrants` | reserved for ExaDev/fabric#375 |
+| 45 | `GangReserved` | used |
 
 ## `PeerFrameOp`
 
@@ -240,6 +247,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 95 | `RamByDigest` | reserved for ExaDev/fabric#95 |
 | 96 | `LeaseAsk` | used |
 | 97 | `WorkspaceLatest` | used |
+| 98 | `GangMember` | used |
 
 ## `PeerMeta`
 

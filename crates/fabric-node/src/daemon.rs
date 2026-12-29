@@ -895,6 +895,15 @@ pub enum DaemonControlReq {
         #[n(1)]
         vm_name: String,
     },
+    /// Hold room on several hosts for microVMs that start together, or on none. Answered with `GangReserved`.
+    #[n(71)]
+    GangReserve(#[n(0)] crate::gang::GangRequest),
+    /// Give up the room of the members of a gang that have not booted. For the daemon that reserved it. Answered with `Ack`.
+    #[n(72)]
+    GangRelease {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        gang_id: [u8; 16],
+    },
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1303,6 +1312,9 @@ pub enum DaemonControlResp {
         #[n(1)]
         cas_root: Digest32,
     },
+    /// Answer to `GangReserve`.
+    #[n(45)]
+    GangReserved(#[n(0)] crate::gang::GangPlacement),
 }
 
 #[repr(u8)]
@@ -1519,6 +1531,9 @@ pub(crate) enum PeerFrameOp {
     /// Ask for the newest state that the receiver has of the workspace with this id. Answered in kind with an optional [`crate::workspace_lease::PublishedWorkspace`].
     #[n(97)]
     WorkspaceLatest = 97,
+    /// A step of the reservation of a gang that the sender arbitrates, a [`crate::gang::GangCall`]. Answered with `Ack`.
+    #[n(98)]
+    GangMember = 98,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2377,6 +2392,7 @@ pub struct FabricDaemon {
     pub(crate) host_sandbox: Arc<HostSandbox>,
     pub(crate) gpu_devices: Arc<GpuDevices>,
     pub(crate) gpu_sessions: Arc<GpuSessions>,
+    pub(crate) gangs: Arc<crate::gang::Gangs>,
     pub(crate) listen_addr: SocketAddr,
     pub(crate) advertise_addr: String,
     pub(crate) shutdown_notify: Arc<StopSignal>,
@@ -2660,6 +2676,7 @@ impl FabricDaemon {
             host_sandbox: Arc::default(),
             gpu_devices: Arc::default(),
             gpu_sessions: Arc::default(),
+            gangs: Arc::default(),
             listen_addr: bound_addr,
             advertise_addr: eff_advertise,
             shutdown_notify,
@@ -4018,6 +4035,12 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode hydrate count: {e}")))?;
                 Ok((PeerFrameOp::WorkspaceHydrateRemote, bytes))
             }
+            PeerFrameOp::GangMember => {
+                let call = minicbor::decode(&env.payload)
+                    .map_err(|e| FabricError::InvalidState(format!("decode GangCall: {e}")))?;
+                self.take_gang_step(env.sender_host_id, call).await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
             PeerFrameOp::GpuSession => {
                 self.refuse_work_if_closed()?;
                 self.handle_gpu_session(env.sender_host_id, &env.payload).await
@@ -4237,6 +4260,10 @@ impl FabricDaemon {
                 },
             },
             DaemonControlReq::VmDormant { vm_id_hex } => acknowledge(self.vm_dormant(&vm_id_hex).await),
+            DaemonControlReq::GangReserve(request) => {
+                answer_with(self.reserve_gang(&request).await, DaemonControlResp::GangReserved)
+            }
+            DaemonControlReq::GangRelease { gang_id } => acknowledge(self.release_gang(gang_id).await),
             DaemonControlReq::VmStop { vm_id_hex } => match self.vm_stop(&vm_id_hex).await {
                 Ok(()) => DaemonControlResp::Ack,
                 Err(e) => DaemonControlResp::Error {
@@ -5978,15 +6005,23 @@ impl FabricDaemon {
         enable_gpu: bool,
         runtime_id: Option<String>,
     ) -> FabricResult<DaemonVmInfo> {
-        let target = self
-            .select_placement_peer(
-                target_peer.as_deref(),
-                required_arch.as_deref(),
-                required_gpu,
-                vcpus,
-                memory_bytes,
-            )
-            .await?;
+        let reserved = match &target_peer {
+            None => self.reserved_target(vm_name.as_deref()).await,
+            Some(_) => None,
+        };
+        let target = match reserved {
+            Some(target) => target,
+            None => {
+                self.select_placement_peer(
+                    target_peer.as_deref(),
+                    required_arch.as_deref(),
+                    required_gpu,
+                    vcpus,
+                    memory_bytes,
+                )
+                .await?
+            }
+        };
         match target {
             None => {
                 let kpath = kernel_path

@@ -10,7 +10,7 @@ use fabric_control::machine_ownership::MachineOwnershipRegistry;
 use fabric_sched::admission::{Demand, PlacementScope};
 use fabric_sched::silicon_gate::MovingGuest;
 use fabric_sched::{
-    FabricScheduler, HostCapacityProfile, ScheduledWorkload, StoragePoolHeadroom, StorageUse,
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, GangReservation, HostCapacityProfile, ScheduledWorkload, StoragePoolHeadroom, StorageUse,
     SynchronicityClass, WorkloadPlacementRequest,
 };
 use fabric_schema::clock::BootTime;
@@ -27,6 +27,9 @@ use crate::usage_receipts::BootArtefact;
 
 /// The tenant of every microVM of the fleet.
 const TENANT: &str = "fleet-vm";
+
+/// The site of every host of the fleet, whose gangs and device slots one host at a time arbitrates.
+pub(crate) const SITE: &str = "fleet";
 
 /// The instruction set of every host in a request for any.
 const ANY_ARCH: &str = "any";
@@ -95,6 +98,12 @@ struct State {
 }
 
 impl State {
+    /// The id of the next room on `host_id`.
+    fn next_entity(&self, host_id: HostId) -> FabricResult<EntityId> {
+        derive_entity_id(&host_id.0, &self.given.to_le_bytes())
+            .map_err(|error| FabricError::InvalidState(format!("id of a workload: {error}")))
+    }
+
     /// Take over what the peer says of itself. All that runs there counts as one workload.
     fn hear(&mut self, peer: &PeerMeta, any_arch: bool) -> FabricResult<()> {
         let entity_id = EntityId(peer.host_id.0);
@@ -114,7 +123,7 @@ impl State {
 /// The class of a microVM that somebody asked for.
 const INTERACTIVE: SynchronicityClass = SynchronicityClass::RealTimeInteractive;
 
-fn runtime(name: &str) -> FabricResult<RuntimeId> {
+pub(crate) fn runtime(name: &str) -> FabricResult<RuntimeId> {
     RuntimeId::new(name).map_err(|error| FabricError::InvalidState(error.to_string()))
 }
 
@@ -179,7 +188,7 @@ fn profile(meta: &PeerMeta, any_arch: bool) -> HostCapacityProfile {
         silicon: meta.core_vmm.as_ref().and_then(|vmm| vmm.host_cpu.as_ref()).map(|cpu| cpu.silicon.clone()),
         region: "fleet".to_string(),
         fault_domain: FaultDomainTuple {
-            site: "fleet".to_string(),
+            site: SITE.to_string(),
             host: meta.node_name.clone(),
             rack_or_switch: None,
             shared_domain_id: None,
@@ -209,6 +218,10 @@ impl GuestRoom {
     /// Hold as much as a microVM of the new size needs. Fails with `Denied`, and holds what it held, when that is more than there is.
     pub(crate) fn resize(&self, size: Demand) -> FabricResult<()> {
         self.scheduler.state().sched.resize(self.entity_id, size.cpu_millis, size.mem_bytes, BootTime::now())
+    }
+
+    pub(crate) const fn entity_id(&self) -> EntityId {
+        self.entity_id
     }
 }
 
@@ -263,17 +276,65 @@ impl HostScheduler {
         let host_id = profile.host_id;
         let mut state = self.state();
         state.sched.upsert_host(profile);
-        let entity_id = derive_entity_id(&host_id.0, &state.given.to_le_bytes())
-            .map_err(|error| FabricError::InvalidState(format!("id of a workload: {error}")))?;
+        let entity_id = state.next_entity(host_id)?;
         state.sched.admit(workload(entity_id, host_id, class, size)?, &scope(moving), BootTime::now())?;
         state.given += 1;
         Ok(GuestRoom { scheduler: self.clone(), entity_id })
     }
 
+    /// Choose hosts for a gang among this one and `candidates`, by what each last said of itself, and lock their room in this scheduler only. Each of them then decides again.
+    pub(crate) fn reserve_gang(
+        &self,
+        here: &PeerMeta,
+        candidates: &[PeerEntry],
+        spec: &GangPlacementSpec,
+        claim: &ArbiterClaim,
+    ) -> FabricResult<GangReservation> {
+        let mut state = self.state();
+        let known: BTreeSet<HostId> = candidates.iter().map(|peer| peer.meta.host_id).chain([here.host_id]).collect();
+        state.sched.retain_hosts(|host_id| known.contains(host_id));
+        for peer in candidates {
+            state.hear(&peer.meta, false)?;
+        }
+        state.sched.upsert_host(profile(here, false));
+        state.sched.reserve_gang(spec, claim, &PlacementScope::default(), BootTime::now())
+    }
+
+    /// Give up the locks of `plan` in this scheduler.
+    pub(crate) fn release_gang(&self, plan: &GangReservation) {
+        // It fails only for an arbiter that a later one has replaced, which ended these locks.
+        drop(self.state().sched.release_gang(plan));
+    }
+
+    /// Lock room for a member of a gang on this host, which has what `here` says.
+    pub(crate) fn lock_gang_member(
+        &self,
+        here: &PeerMeta,
+        spec: &GangPlacementSpec,
+        claim: &ArbiterClaim,
+    ) -> FabricResult<()> {
+        let mut state = self.state();
+        state.sched.upsert_host(profile(here, false));
+        state.sched.lock_gang_member(here.host_id, spec, claim, &PlacementScope::default(), BootTime::now())
+    }
+
+    /// Turn the lock of `member`, whose only host is this one, into room.
+    pub(crate) fn commit_gang_member(&self, here: HostId, member: &GangReservation) -> FabricResult<GuestRoom> {
+        let mut state = self.state();
+        let entity_id = state.next_entity(here)?;
+        state.sched.commit_gang(member, TENANT, &[entity_id], BootTime::now())?;
+        state.given += 1;
+        Ok(GuestRoom { scheduler: self.clone(), entity_id })
+    }
+
     /// The microVMs of this host that make way for one of `class` with `size`, or `None` when that would not be enough.
+    ///
+    /// No member of a gang makes way, because its gang cannot run without it and the others are on hosts that this one does not decide for.
     fn less_important(&self, host_id: HostId, class: SynchronicityClass, size: Demand) -> Option<BTreeSet<EntityId>> {
-        let plan = self.state().sched.plan_preemption(host_id, class, size.cpu_millis, size.mem_bytes);
-        plan.ok().map(|entities| entities.into_iter().collect())
+        let state = self.state();
+        let plan = state.sched.plan_preemption(host_id, class, size.cpu_millis, size.mem_bytes).ok()?;
+        let has_member = plan.iter().any(|entity_id| state.sched.is_gang_member(entity_id));
+        (!has_member).then(|| plan.into_iter().collect())
     }
 
     fn displaced(&self) -> BTreeSet<EntityId> {
@@ -348,7 +409,7 @@ fn says_closed(peer: &PeerMeta) -> bool {
 impl FabricDaemon {
     /// Room on this host for a microVM, which it holds for as long as it is there. Every way onto this host takes it before anything else.
     ///
-    /// A warm microVM waits for commands of peers, and makes way for any other one.
+    /// A warm microVM waits for commands of peers, and makes way for any other one. A member of a gang gets the room that is held for it.
     ///
     /// # Errors
     ///
@@ -373,6 +434,11 @@ impl FabricDaemon {
         let size = demand(vcpus, memory_bytes);
         let class = if vm_name.is_some_and(is_warm_vm) { SynchronicityClass::ElasticBatch } else { INTERACTIVE };
         let admit = || self.scheduler.admit(profile(&self.local_meta(), false), class, size, moving);
+        if let (Some(name), None, false) = (vm_name, moving, self.takes_no_guests()) {
+            if let Some(room) = self.gangs.claim(name, size)? {
+                return Ok(room);
+            }
+        }
         let refusal = match admit() {
             Ok(room) => return Ok(room),
             Err(error) => error,
@@ -600,6 +666,7 @@ impl FabricDaemon {
     /// Take everything off this host that its owner no longer wants there. A microVM moves to the best peer that takes it. One that cannot move stops: what is on its disk and in its workspace stays, and what was only in its memory is lost.
     pub(crate) async fn make_way(&self) {
         let leaving = self.scheduler.displaced();
+        self.gangs.drop_rooms(&leaving);
         self.drop_staged(&leaving).await;
         for (vm_id_hex, _) in self.guests_in(&leaving).await {
             if let Err(error) = self.move_away(&vm_id_hex).await {

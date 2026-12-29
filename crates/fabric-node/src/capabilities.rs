@@ -86,6 +86,8 @@ pub const VM_TEMPLATES: &str = "vm_templates";
 pub const LEASE_GRANTS: &str = "lease_grants";
 /// Says what state of a shared workspace it has.
 pub const WORKSPACE_LATEST: &str = "workspace_latest";
+/// `GangReserve` and `GangRelease`, and room for a member of the gang of a peer.
+pub const GANG_RESERVATIONS: &str = "gang_reservations";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -175,6 +177,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     (VM_TEMPLATES, &[(65, None), (66, None), (67, None)], &[]),
     (LEASE_GRANTS, &[], &[PeerFrameOp::LeaseAsk]),
     (WORKSPACE_LATEST, &[], &[PeerFrameOp::WorkspaceLatest]),
+    (GANG_RESERVATIONS, &[(71, None), (72, None)], &[PeerFrameOp::GangMember]),
 ];
 
 /// Every name, as a daemon reports them.

@@ -12,7 +12,7 @@ use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::FabricDaemon;
 use crate::held_lease::HeldLease;
-use crate::lease_grant::LeaseKey;
+use crate::lease_grant::{LeaseKey, read_lease};
 
 fn arbiter_key(site_id: &str) -> LeaseKey {
     LeaseKey { kind: TargetKind::Custom("gang_arbiter".into()), name: site_id.to_owned() }
@@ -86,6 +86,24 @@ impl FabricDaemon {
                 Err(e)
             }
         }
+    }
+
+    /// Check that `host` arbitrates the site `site_id` in `arbiter_epoch`. A host that holds capacity or a device asks this before it follows an epoch, because one that nobody was granted would shut out every arbiter after it.
+    ///
+    /// # Errors
+    ///
+    /// `Denied` when no majority of the authorities says so.
+    pub(crate) async fn check_arbiter(&self, site_id: &str, host: HostId, arbiter_epoch: u64) -> FabricResult<()> {
+        let key = arbiter_key(site_id);
+        let authorities = match self.vm_leases.decided(&key) {
+            Some(decided) => decided.authorities,
+            None => self.wanted_authorities(&key)?.into(),
+        };
+        let lease = read_lease(&self.lease_asker(), &key, &authorities).await?;
+        if lease.is_some_and(|lease| lease.holder == host && lease.token.seq == arbiter_epoch) {
+            return Ok(());
+        }
+        Err(FabricError::Denied(format!("the sender does not arbitrate the site '{site_id}' in epoch {arbiter_epoch}")))
     }
 }
 
