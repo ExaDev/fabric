@@ -2188,9 +2188,11 @@ impl FabricDaemon {
             ack_seq: Some(ack_seq),
             resume_mac: Some(resume_mac.to_vec()),
         };
-        if let Ok(t) = self.open_local_vm_tcp_resumable(vm_name_or_id, port, &req).await {
-            return Ok((t, None));
-        }
+        // That a peer does not have the microVM says less than why the guest here refused.
+        let mut last_err = match self.open_local_vm_tcp_resumable(vm_name_or_id, port, &req).await {
+            Ok(t) => return Ok((t, None)),
+            Err(e) => e,
+        };
         let target_peer = {
             let vip_owner = self
                 .vips
@@ -2215,7 +2217,6 @@ impl FabricDaemon {
         }
         let req_bytes = minicbor::to_vec(&req)
             .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
-        let mut last_err = FabricError::NotFound(format!("resumable vm '{vm_name_or_id}' unreachable"));
         for peer in peers_to_try {
             for addr in self.paths.candidates(&peer) {
                 let Ok(Ok(mut s)) =
