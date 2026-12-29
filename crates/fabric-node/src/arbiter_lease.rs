@@ -3,7 +3,9 @@
 //! [`FabricDaemon::take_arbiter`] takes the lease of that, which a majority of its authorities grants. `arbiter_epoch` is the sequence number of its token, so no two hosts have the same one, and the hosts that hold the capacity and the devices refuse an arbiter once they follow a later one.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
+use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::{FencingToken, TargetKind};
 use fabric_sched::ArbiterClaim;
@@ -11,10 +13,15 @@ use fabric_sched::gang_lock::gang_arbiter;
 use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon::FabricDaemon;
+use crate::failover::DEFAULT_VM_LEASE_TTL_MS;
 use crate::held_lease::HeldLease;
+use crate::host_scheduler::SITE;
 use crate::lease_grant::{LeaseKey, read_lease};
 
-fn arbiter_key(site_id: &str) -> LeaseKey {
+/// How long to wait before asking again for the lease that another arbiter has.
+const ARBITER_RETRY: Duration = Duration::from_millis(250);
+
+pub(crate) fn arbiter_key(site_id: &str) -> LeaseKey {
     LeaseKey { kind: TargetKind::Custom("gang_arbiter".into()), name: site_id.to_owned() }
 }
 
@@ -88,6 +95,21 @@ impl FabricDaemon {
         }
     }
 
+    /// Become the arbiter of the fleet. Another one, even if its host has gone, has the lease for no longer than its time to live. The caller has [`crate::gang::Gangs::arbitrating`].
+    pub(crate) async fn wait_for_arbiter(&self) -> FabricResult<ArbiterLease> {
+        let mut site = self.authorized_peers.all();
+        site.insert(self.identity.host_id);
+        let started = BootTime::now();
+        loop {
+            match self.take_arbiter(SITE, &site).await {
+                Err(FabricError::Denied(_)) if BootTime::now().saturating_sub_ms(started) < DEFAULT_VM_LEASE_TTL_MS => {
+                    tokio::time::sleep(ARBITER_RETRY).await;
+                }
+                taken => return taken,
+            }
+        }
+    }
+
     /// Check that `host` arbitrates the site `site_id` in `arbiter_epoch`. A host that holds capacity or a device asks this before it follows an epoch, because one that nobody was granted would shut out every arbiter after it.
     ///
     /// # Errors
@@ -110,13 +132,9 @@ impl FabricDaemon {
 #[cfg(all(test, unix))]
 mod tests {
     use fabric_sched::gang_lock::HostGangLocks;
-    use fabric_schema::clock::BootTime;
-
     use super::*;
     use crate::daemon::tests::enrolled_pair;
     use crate::vm_lease::tests::{split, three_hosts, until};
-
-    const SITE: &str = "site";
 
     #[tokio::test]
     async fn a_minority_neither_becomes_nor_stays_the_arbiter() {
