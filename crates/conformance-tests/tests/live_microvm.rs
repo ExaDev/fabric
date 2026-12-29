@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, DaemonStatusReport};
@@ -77,7 +78,7 @@ struct Output {
 impl Drop for Host {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.print_consoles();
+            eprintln!("{}", microvm_logs(&self.state()));
             self.print_tunnel();
         }
     }
@@ -131,20 +132,6 @@ impl Host {
 
     fn state(&self) -> PathBuf {
         self.dir.path().join("state")
-    }
-
-    /// Print the end of the console of every microVM. The hypervisor makes these files for its own user only, which is the one of this test.
-    fn print_consoles(&self) {
-        let machines = fs::read_dir(self.state().join("ch-vms")).into_iter().flatten().flatten();
-        for console in machines.map(|machine| machine.path().join("serial.log")) {
-            match fs::read(&console) {
-                Ok(text) => {
-                    let end = &text[text.len().saturating_sub(8000)..];
-                    eprintln!("== {}\n{}", console.display(), String::from_utf8_lossy(end));
-                }
-                Err(e) => eprintln!("== {}: {e}", console.display()),
-            }
-        }
     }
 
     /// Print what the kernel knows in the network namespace of the tunnel, which one thread of `fabricd` is in.
