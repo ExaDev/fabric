@@ -1,6 +1,6 @@
-//! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, both ends of a TCP connection, one that holds a lock, and one that draws random numbers.
+//! What the live tests of `conformance-tests` run in a microVM: a program with an OpenTelemetry SDK, both ends of a TCP connection, one that holds a lock, one that draws random numbers, and one that limits another program.
 //!
-//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. `keep <address>` takes every connection and `hold <address>` makes one, and both keep them for as long as they run. An address has a port. `lock <path>` makes the file and holds a record lock on it until the file is gone. `draw <file>` prints a line with what the file has and a random number, again and again.
+//! `export` sends a span to every OTLP endpoint of the guest. `serve <address> <text>` answers one connection with the text. `ask <address>` prints what it is answered. `keep <address>` takes every connection and `hold <address>` makes one, and both keep them for as long as they run. An address has a port. `lock <path>` makes the file and holds a record lock on it until the file is gone. `draw <file>` prints a line with what the file has and a random number, again and again. `limit <process> <files>` lets the process open no file with a descriptor of that number or above.
 
 use std::error::Error;
 use std::fs::{File, read_to_string};
@@ -61,6 +61,17 @@ fn hold_a_lock(path: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Let the process with the id `process` have only descriptors below `files`. Those that it has stay open.
+#[cfg(target_os = "linux")]
+fn limit_open_files(process: &str, files: &str) -> Result<(), Box<dyn Error>> {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+
+    let process = Pid::from_raw(process.parse()?).ok_or("no process has the id 0")?;
+    let files = Some(files.parse()?);
+    prlimit(Some(process), Resource::Nofile, Rlimit { current: files, maximum: files })?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -90,6 +101,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(unix)]
         ["lock", path] => hold_a_lock(path),
+        #[cfg(target_os = "linux")]
+        ["limit", process, files] => limit_open_files(process, files),
         ["draw", file] => {
             let mut generator = File::open("/dev/urandom")?;
             loop {
@@ -101,6 +114,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 sleep(Duration::from_millis(1));
             }
         }
-        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address> | keep <address> | hold <address> | lock <path> | draw <file>".into()),
+        _ => Err("usage: guest_probe export | serve <address> <text> | ask <address> | keep <address> | hold <address> | lock <path> | draw <file> | limit <process> <files>".into()),
     }
 }

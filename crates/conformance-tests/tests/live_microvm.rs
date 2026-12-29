@@ -350,6 +350,27 @@ async fn the_console_of_a_guest_says_why_a_connection_to_its_agent_failed() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM: see the head of this file"]
+async fn the_console_of_a_guest_says_why_its_agent_accepts_no_connection() {
+    let host = Host::start(None).await;
+    let vm = host.boot("full").await;
+    let machine = host.state().join("ch-vms").join(&vm);
+    // The agent answers this command first. Then it has no descriptor left for another connection.
+    host.sh(&vm, "(sleep 1; /bin/guest_probe limit 1 3) >/dev/null 2>&1 &").await;
+    let mut kept = Vec::new();
+    for _ in 0..TRIES {
+        let mut stream = UnixStream::connect(machine.join("vmm.vsock")).unwrap();
+        stream.write_all(b"CONNECT 5000\n").unwrap();
+        kept.push(stream);
+        if String::from_utf8_lossy(&fs::read(machine.join("serial.log")).unwrap()).contains("accept a connection to the agent: ") {
+            return;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("the console does not say it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
 async fn a_program_exports_to_every_otlp_endpoint_of_its_guest() {
     let host = Host::start(None).await;
     let vm = host.boot("exporter").await;
