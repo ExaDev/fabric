@@ -1,6 +1,6 @@
 //! What `fabricd` gives a running microVM, seen from inside one that booted.
 //!
-//! It needs root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock and virtio-fs, `FABRIC_TEST_BUSYBOX`, and static builds of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT` and of the example `guest_probe` of `fabric-otel` in `FABRIC_TEST_GUEST_PROBE`. The tests of the tunnel and of pods that CNI plugins made also need a kernel with IPv6 in `FABRIC_TEST_KERNEL_IPV6`. The former need the compiled filter of `overwire` in `FABRIC_TEST_TUNNEL_FILTER`, and the latter the `bridge` and `host-local` plugins in the directory `FABRIC_TEST_CNI_PLUGINS`.
+//! It needs root on a Linux host with `/dev/kvm`, `cloud-hypervisor` and `virtiofsd`, and the paths of these in the environment: `FABRIC_TEST_FABRICD`, `FABRIC_TEST_KERNEL` with virtio-vsock and virtio-fs, `FABRIC_TEST_BUSYBOX`, and static builds of `fabric-guest-init` in `FABRIC_TEST_GUEST_INIT` and of the example `guest_probe` of `fabric-otel` in `FABRIC_TEST_GUEST_PROBE`. The tests of the tunnel, of pods that CNI plugins made and of swap also need a kernel with IPv6 and network block devices in `FABRIC_TEST_KERNEL_IPV6`. The first need the compiled filter of `overwire` in `FABRIC_TEST_TUNNEL_FILTER`, and the second the `bridge` and `host-local` plugins in the directory `FABRIC_TEST_CNI_PLUGINS`.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
@@ -1131,6 +1131,43 @@ async fn clones_of_a_template_run_beside_it_as_guests_of_their_own() {
     let DaemonControlResp::VmList(running) = host.ask(DaemonControlReq::VmList).await else { panic!("no list") };
     assert_eq!(running.len(), guests.len(), "{running:?}");
     host.sh(&guests[1].1, TICKS).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of this file"]
+async fn what_a_guest_has_swapped_to_its_host_is_in_its_template() {
+    /// Prints 64 MiB of text.
+    const TEXT: &str = "yes swapped | head -c 67108864";
+    const SWAPS: &str = "while ! grep -q ^/dev/nbd0 /proc/swaps; do sleep 0.1; done";
+    /// Has the kernel swap until at least half of the file is on the host. The fourth column has KiB.
+    const SWAP_OUT: &str = "swapped() { set -- $(grep ^/dev/nbd0 /proc/swaps); echo $4; }
+        while [ $(swapped) -lt 32768 ]; do echo '16M swappiness=200' > /sys/fs/cgroup/memory.reclaim || :; done";
+
+    let host = Host::start(None).await;
+    let warm = host.boot_on("warm", None, "FABRIC_TEST_KERNEL_IPV6").await;
+    let sh = async |vm: &str, script: &str| {
+        let done = tokio::time::timeout(Duration::from_secs(120), host.sh(vm, script)).await;
+        done.unwrap_or_else(|_| panic!("it does not end: {script}"));
+    };
+    sh(&warm, SWAPS).await;
+    sh(&warm, &format!("mkdir /tmp/held; mount -t tmpfs tmpfs /tmp/held; {TEXT} > /tmp/held/text")).await;
+    sh(&warm, SWAP_OUT).await;
+    sh(&warm, &format!("touch {TEMPLATE_READY_PATH}")).await;
+
+    // The stream to the swap on the host is a connection, so the guest is only captured without it.
+    let captured = host.ask(DaemonControlReq::VmCaptureTemplate { vm: "warm".into() }).await;
+    let DaemonControlResp::VmTemplate { template, .. } = captured else { panic!("{captured:?}") };
+    let answer = host.ask(DaemonControlReq::VmScaleFrom { template, vm_name: "clone".into() }).await;
+    let DaemonControlResp::VmInfo(clone) = answer else { panic!("{answer:?}") };
+    for vm in [&warm, &clone.vm_id_hex] {
+        sh(vm, &format!("{TEXT} | cmp - /tmp/held/text")).await;
+        // Each swaps to a place of its own again.
+        sh(vm, SWAPS).await;
+        sh(vm, SWAP_OUT).await;
+    }
+    for vm in [&warm, &clone.vm_id_hex] {
+        sh(vm, &format!("{TEXT} | cmp - /tmp/held/text")).await;
+    }
 }
 
 /// The benchmark of gate I6 for clones of a template. It prints how long they take, which depends on the machine, and holds them to the work that makes them fast: none boots a kernel or starts its workload.
