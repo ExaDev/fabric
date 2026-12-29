@@ -24,6 +24,7 @@ pub mod enrolment;
 mod epoch_disk;
 mod epoch_memory;
 pub mod failover;
+pub mod gang;
 mod gpu_rpc;
 mod gpu_session;
 #[cfg(unix)]
