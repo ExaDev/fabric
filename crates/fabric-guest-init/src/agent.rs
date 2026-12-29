@@ -1365,7 +1365,8 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
     shutdown_tx: Option<Sender<()>>,
 ) -> io::Result<()> {
     let mut surroundings = GuestCommand::default();
-    let mut req: GuestAgentReq = read_frame(&mut stream)?;
+    let mut req: GuestAgentReq =
+        read_frame(&mut stream).map_err(|e| io::Error::new(e.kind(), format!("read the request: {e}")))?;
     loop {
         match req {
             GuestAgentReq::InRoot { root, request } if surroundings.root.is_none() => {
