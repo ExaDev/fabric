@@ -797,6 +797,11 @@ pub(crate) mod tests {
         daemon.paths.probe = Arc::new(Near);
     }
 
+    /// Give `daemon` a direct link to none of its peers. What it listens with since its start keeps its links.
+    pub(crate) fn none_near(daemon: &mut FabricDaemon) {
+        daemon.paths.probe = Arc::new(Far(Arc::default()));
+    }
+
     #[tokio::test]
     async fn only_a_link_that_is_near_enough_counts_and_the_nearest_wins() {
         let tmp = tempfile::tempdir().unwrap();

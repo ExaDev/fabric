@@ -465,9 +465,12 @@ impl FabricDaemon {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::daemon::tests::enrolled_pair;
+    use crate::daemon::tests::{enrolled_pair, enrolled_pair_on};
+    use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
     use crate::enrolment::tests::{enrol_for, set_budget};
+    use crate::peer_paths::tests::none_near;
     use crate::vm_lease::tests::{split, three_hosts, until};
+    use crate::workspace::LocalHostCapabilities;
 
     const OWNER: &str = "alice";
     const MEMORY: u64 = 256 << 20;
@@ -589,6 +592,61 @@ mod tests {
         until("the time is over", async || used(a) == 0).await;
         assert!(a.reserved_target(Some("app")).await.is_none());
         a.admit_guest(Some("stranger"), 1, MEMORY).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_gang_takes_only_hosts_with_direct_links_to_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let [mut a, mut b, c] = three_hosts(dir.path()).await;
+        none_near(&mut b);
+        let arbiter = c.wait_for_arbiter().await.unwrap();
+        let epoch = arbiter.epoch().unwrap();
+        let [here, sender] = [&b, &c].map(|host| host.identity.host_id);
+        let lock_with = |id, hosts| GangCall {
+            step: Step::Lock { cpu_millis: 1_000, mem_bytes: MEMORY, hosts },
+            ..lock_call(&b, id, epoch)
+        };
+        denied(b.take_gang_step(sender, lock_with(1, vec![here, sender])).await, "no direct link to a member");
+        b.take_gang_step(sender, lock_with(2, vec![here])).await.unwrap();
+        arbiter.give_back().await;
+
+        none_near(&mut a);
+        denied(a.reserve_gang(&request(&a, &["one", "two"])).await, "no direct link from the arbiter");
+        assert_eq!(a.reserve_gang(&request(&a, &["alone"])).await.unwrap().nodes, ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_member_boots_on_the_host_that_has_its_room() {
+        let dir = tempfile::tempdir().unwrap();
+        // A boot without a kernel ends at the host that it was sent to, which says so.
+        let no_kernel = || LocalHostCapabilities { default_kernel: None, ..LocalHostCapabilities::probe() };
+        let [a, _b] = &enrolled_pair_on(dir.path(), [no_kernel(), no_kernel()]).await;
+        let gang = request(a, &["one", "two"]);
+        let placed = a.reserve_gang(&gang).await.unwrap();
+        for (name, node) in gang.members.iter().zip(&placed.nodes) {
+            let boot = DaemonControlReq::VmBootFleet {
+                target_peer: None,
+                required_arch: None,
+                required_gpu: false,
+                kernel_path: None,
+                initrd_path: None,
+                cmdline: String::new(),
+                vcpus: 1,
+                memory_bytes: MEMORY,
+                workspace_dir: None,
+                workspace_id: None,
+                enable_rosetta: false,
+                vm_name: Some(name.clone()),
+                rootfs_image: None,
+                persistent: None,
+                unmodified: None,
+                enable_gpu: None,
+                runtime_id: None,
+            };
+            let answer = send_daemon_request(&dir.path().join("a.sock"), &boot).await.unwrap();
+            let DaemonControlResp::Error { message } = answer else { panic!("{name}: {answer:?}") };
+            assert!(message.contains(&format!("no default kernel configured on {node}")), "{name}: {message}");
+        }
     }
 
     #[tokio::test]
