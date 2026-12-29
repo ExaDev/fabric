@@ -1241,92 +1241,90 @@ impl FabricDaemon {
         Ok(())
     }
 
+    /// Connect to `port` of a microVM without the means to resume the stream.
     #[cfg(unix)]
-    pub(crate) async fn open_proxy_backend_with_retry(
+    pub(crate) async fn open_proxy_backend(
         &self,
         vm_name_or_id: &str,
         port: u16,
         stream_id: [u8; 16],
     ) -> FabricResult<TcpStreamOrUnix> {
         let mut last_err = FabricError::NotFound(format!("vm '{vm_name_or_id}' unreachable"));
-        for _attempt in 0..8 {
-            if let Ok(t) = self.open_local_vm_tcp(vm_name_or_id, port).await {
-                return Ok(t);
-            }
-            // Resolve current owner via VIP-Moved / fleet list and dial over multi-path.
-            let target_peer = {
-                let vip_owner = self
-                    .vips
-                    .owner(vm_name_or_id)
-                    .await
-                    .map(|v| v.owner_host_id);
-                if let Some(hid) = vip_owner {
-                    self.peers.lock().await.get(&hid).cloned()
-                } else {
-                    None
-                }
-            };
-            let peers_to_try = if let Some(p) = target_peer {
-                vec![p]
+        if let Ok(t) = self.open_local_vm_tcp(vm_name_or_id, port).await {
+            return Ok(t);
+        }
+        // Resolve current owner via VIP-Moved / fleet list and dial over multi-path.
+        let target_peer = {
+            let vip_owner = self
+                .vips
+                .owner(vm_name_or_id)
+                .await
+                .map(|v| v.owner_host_id);
+            if let Some(hid) = vip_owner {
+                self.peers.lock().await.get(&hid).cloned()
             } else {
-                self.peers.lock().await.values().cloned().collect()
-            };
-            let req = VmTcpProxyReq {
-                vm_name_or_id: vm_name_or_id.to_string(),
-                port,
-                stream_id,
-                resume_key: None,
-                resume: None,
-                ack_seq: None,
-                resume_mac: None,
-            };
-            let req_bytes = minicbor::to_vec(&req)
-                .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
-            for peer in peers_to_try {
-                for addr in self.paths.candidates(&peer) {
-                    let Ok(Ok(mut s)) =
-                        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
-                            .await
-                    else {
-                        self.paths.record_failure(peer.meta.host_id, &addr);
-                        continue;
-                    };
-                    let _ = s.set_nodelay(true);
-                    let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-                    let env = sign_peer_frame(
-                        &self.identity,
-                        req_id,
-                        PeerFrameOp::VmTcpProxy,
-                        req_bytes.clone(),
-                    );
-                    let Ok(raw) = minicbor::to_vec(&env) else {
-                        continue;
-                    };
-                    if write_framed_bytes(&mut s, &raw).await.is_err() {
-                        continue;
-                    }
-                    let Ok(reply_raw) = read_framed_bytes(&mut s).await else {
-                        continue;
-                    };
-                    let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
-                        continue;
-                    };
-                    if self
-                        .authorize_peer_reply(&reply, Some(peer.meta.host_id))
+                None
+            }
+        };
+        let peers_to_try = if let Some(p) = target_peer {
+            vec![p]
+        } else {
+            self.peers.lock().await.values().cloned().collect()
+        };
+        let req = VmTcpProxyReq {
+            vm_name_or_id: vm_name_or_id.to_string(),
+            port,
+            stream_id,
+            resume_key: None,
+            resume: None,
+            ack_seq: None,
+            resume_mac: None,
+        };
+        let req_bytes = minicbor::to_vec(&req)
+            .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
+        for peer in peers_to_try {
+            for addr in self.paths.candidates(&peer) {
+                let Ok(Ok(mut s)) =
+                    tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
                         .await
-                        .is_ok()
-                        && reply.op == PeerFrameOp::Ack
-                    {
-                        return Ok(TcpStreamOrUnix::Tcp(s));
-                    }
-                    if reply.op == PeerFrameOp::Error {
-                        last_err = FabricError::Transport(
-                            String::from_utf8_lossy(&reply.payload).into_owned(),
-                        );
-                    }
+                else {
+                    self.paths.record_failure(peer.meta.host_id, &addr);
+                    continue;
+                };
+                let _ = s.set_nodelay(true);
+                let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                let env = sign_peer_frame(
+                    &self.identity,
+                    req_id,
+                    PeerFrameOp::VmTcpProxy,
+                    req_bytes.clone(),
+                );
+                let Ok(raw) = minicbor::to_vec(&env) else {
+                    continue;
+                };
+                if write_framed_bytes(&mut s, &raw).await.is_err() {
+                    continue;
+                }
+                let Ok(reply_raw) = read_framed_bytes(&mut s).await else {
+                    continue;
+                };
+                let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
+                    continue;
+                };
+                if self
+                    .authorize_peer_reply(&reply, Some(peer.meta.host_id))
+                    .await
+                    .is_ok()
+                    && reply.op == PeerFrameOp::Ack
+                {
+                    return Ok(TcpStreamOrUnix::Tcp(s));
+                }
+                if reply.op == PeerFrameOp::Error {
+                    last_err = FabricError::Transport(
+                        String::from_utf8_lossy(&reply.payload).into_owned(),
+                    );
                 }
             }
-            tokio::time::sleep(Duration::from_millis(750)).await;
         }
         Err(last_err)
     }

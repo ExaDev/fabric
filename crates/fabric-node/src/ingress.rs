@@ -3,22 +3,38 @@
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fabric_proxy::ingress::{ClientStream, IngressBackend, IngressListener, IngressRoute};
-use fabric_traits::FabricResult;
+use fabric_proxy::ingress::{Ejections, IngressBackend, IngressListener, IngressRoute, NotOpened, Opening, ReplicaStream};
+use fabric_traits::{FabricError, FabricResult};
+use overwire::UnderlayTier;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
 use tokio::net::TcpListener;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::daemon::FabricDaemon;
+use crate::dormant::Entered;
+use crate::guest_streams::{OnLoss, Opened};
+use crate::l2_tcp_bridge::Ended;
 use crate::resumable::new_stream_id;
 use crate::routes::Route;
+use crate::stack_members::IS_DRAINED;
 
 /// How long to wait before accepting again after that failed.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// How long a stream is looked for after its connection was lost, when the route has other replicas for the client. It is longer than a microVM is stopped to move it.
+const RESUME_LIMIT: Duration = Duration::from_secs(5);
+
+/// How much of a stream is held for a side that does not read.
+const HELD_BYTES: usize = 64 * 1024;
 
 /// The addresses of this host that its routes and published ports name.
 #[derive(Default)]
@@ -26,6 +42,7 @@ pub(crate) struct Ingress {
     open: BTreeMap<SocketAddr, OpenAddress>,
     /// Those that could not be listened on, and why.
     failed: BTreeMap<SocketAddr, String>,
+    ejections: Arc<Ejections>,
 }
 
 /// An address that this host listens on.
@@ -50,8 +67,100 @@ impl IngressBackend for HostIngress {
         self.0.open_route_secret(&Route::Ingress(route.clone())).await
     }
 
-    async fn forward(&self, route: &IngressRoute, client: Box<dyn ClientStream>) {
-        self.0.bridge_resumable_client(client, &route.vm, route.port, new_stream_id()).await;
+    async fn weight(&self, vm: &str) -> u32 {
+        if self.0.resolve_local_vm_id(vm).await.is_some() {
+            return 8;
+        }
+        if self.0.dormant_lease(vm).await.is_some() {
+            return 0;
+        }
+        let Some(record) = self.0.vips.owner(vm).await else { return 1 };
+        let peers = self.0.peers.lock().await;
+        let path = peers.get(&record.owner_host_id).and_then(|peer| self.0.paths.active(&peer.meta));
+        match path {
+            Some((UnderlayTier::DirectThunderbolt, ..)) => 4,
+            Some((UnderlayTier::DirectLan, ..)) => 2,
+            Some((UnderlayTier::Wan, ..)) | None => 1,
+        }
+    }
+
+    async fn enter<'a>(&'a self, route: &'a IngressRoute, vm: &'a str) -> Result<Opening<'a>, NotOpened> {
+        let entered = self.0.enter_session(vm, route.port).await.map_err(refused)?;
+        Ok(Box::pin(self.open(route, vm, entered)))
+    }
+
+    async fn await_respawn(&self, vm: &str) -> bool {
+        matches!(self.0.await_respawn(vm).await, Ok(true))
+    }
+}
+
+fn refused(e: FabricError) -> NotOpened {
+    // A peer says why it refused in words only.
+    if e.to_string().contains(IS_DRAINED) { NotOpened::Drained } else { NotOpened::Failed(e) }
+}
+
+impl HostIngress {
+    async fn open(&self, route: &IngressRoute, vm: &str, entered: Entered) -> Result<ReplicaStream, NotOpened> {
+        let port = route.port;
+        let opened = self.0.open_guest_stream(vm, port, new_stream_id()).await.map_err(refused)?;
+
+        let (interrupted, is_interrupted) = watch::channel(false);
+        let on_loss = if route.vms.len() > 1 {
+            OnLoss { resume_for: RESUME_LIMIT, asks: true, interrupted }
+        } else {
+            OnLoss { interrupted, ..OnLoss::wait_long() }
+        };
+        let (accepted, is_accepted) = oneshot::channel();
+        let has_no_agent = matches!(opened, Opened::Network(_));
+        let (stream, mut served) = duplex(HELD_BYTES);
+        let is_lost = Arc::new(AtomicBool::new(false));
+        let stream = HostEnd { stream, is_lost: Arc::clone(&is_lost) };
+        let (daemon, vm) = (self.0.clone(), vm.to_owned());
+        tokio::spawn(async move {
+            // Held until the stream ends.
+            let _entered = entered;
+            if daemon.carry(&mut served, &vm, port, opened, on_loss, Some(accepted)).await == Ended::Lost {
+                // Before the end of `served`, which is what the other side sees.
+                is_lost.store(true, Ordering::Release);
+            }
+        });
+        if has_no_agent && is_accepted.await.is_err() {
+            return Err(NotOpened::Failed(FabricError::Transport("the guest does not take the connection".into())));
+        }
+        Ok(ReplicaStream { stream: Box::new(stream), interrupted: is_interrupted })
+    }
+}
+
+/// This side of a stream to a replica, which fails when the replica is lost.
+struct HostEnd {
+    stream: DuplexStream,
+    is_lost: Arc<AtomicBool>,
+}
+
+impl AsyncRead for HostEnd {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        ready!(Pin::new(&mut self.stream).poll_read(cx, buffer))?;
+        let is_over = buffer.filled().len() == before;
+        Poll::Ready(if is_over && self.is_lost.load(Ordering::Acquire) {
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "the replica was lost"))
+        } else {
+            Ok(())
+        })
+    }
+}
+
+impl AsyncWrite for HostEnd {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -78,6 +187,7 @@ impl FabricDaemon {
                 }
             }
         }
+        let ejections = Arc::clone(&ingress.ejections);
         let open = &mut ingress.open;
         let unwanted: Vec<SocketAddr> = open.keys().filter(|address| !wanted.contains_key(address)).copied().collect();
         for address in unwanted {
@@ -88,7 +198,10 @@ impl FabricDaemon {
             }
         }
         for (address, routes) in wanted {
-            let listener = || Arc::new(IngressListener::new(routes.clone(), Arc::new(HostIngress(self.clone()))));
+            let listener = || {
+                let backend = Arc::new(HostIngress(self.clone()));
+                Arc::new(IngressListener::new(routes.clone(), backend, Arc::clone(&ejections)))
+            };
             if let Some(opened) = open.get(&address) {
                 let mut current = opened.listener.lock().unwrap_or_else(PoisonError::into_inner);
                 if !current.routes().eq(&routes) {
@@ -122,12 +235,12 @@ async fn accept(daemon: FabricDaemon, socket: TcpListener, listener: Arc<Mutex<A
             accepted = socket.accept() => accepted,
         };
         match accepted {
-            Ok((client, _)) => {
+            Ok((client, from)) => {
                 let listener = Arc::clone(&listener.lock().unwrap_or_else(PoisonError::into_inner));
                 tokio::spawn(async move {
                     // The reason a client gets is that its connection ends. A public address sees many that are none.
                     let _ = client.set_nodelay(true);
-                    let _ = listener.serve_connection(client).await;
+                    let _ = listener.serve_connection(client, from).await;
                 });
             }
             // The client is gone already, which says nothing about the next one.
@@ -148,21 +261,25 @@ pub(crate) mod tests {
     use super::*;
 
     use std::collections::BTreeSet;
+    use std::future::Future;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     use fabric_guest_init::agent::serve_guest_agent_stream;
     use fabric_proxy::ingress::IngressTls;
     use rustls::pki_types::ServerName;
     use rustls::ClientConfig;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpStream, UnixListener};
+    use tokio::net::{TcpStream, UnixListener, UnixStream};
+    use tokio::sync::Semaphore;
+    use tokio::task::JoinSet;
     use tokio_rustls::TlsConnector;
 
     use crate::daemon::tests::{enrolled_pair, track_fake_vm};
     use crate::daemon::{send_daemon_request, DaemonConfig, DaemonControlReq, DaemonControlResp};
     use crate::routes::tests::support::Authority;
     use crate::routes::{Direction, RouteKey, RouteSecret, Secret};
+    use crate::stack_members::StackMemberReq;
 
     const NAME: &str = "web.example";
 
@@ -244,7 +361,7 @@ pub(crate) mod tests {
     }
 
     fn put(name: &str, listeners: BTreeMap<fabric_schema::identity::HostId, SocketAddr>, port: u16) -> IngressRoute {
-        IngressRoute { name: name.into(), listeners, tls: None, vm: "web".into(), port }
+        IngressRoute { name: name.into(), listeners, tls: None, vms: BTreeSet::from(["web".to_owned()]), port, http: false }
     }
 
     #[tokio::test]
@@ -285,6 +402,244 @@ pub(crate) mod tests {
         other.shutdown();
         owner.revoke_peer(hosts[1]).await.unwrap();
         assert_eq!(ask(&authority, addresses[0], "still there").await.unwrap(), "still there");
+    }
+
+    /// A link that can be cut, and be stopped without either side being told.
+    struct Cable {
+        live: watch::Sender<u32>,
+        lines: Arc<Mutex<JoinSet<()>>>,
+        is_stopped: watch::Sender<bool>,
+        accepting: JoinHandle<()>,
+    }
+
+    async fn until_stopped(is_stopped: &watch::Sender<bool>) {
+        is_stopped.subscribe().wait_for(|is| *is).await.unwrap();
+    }
+
+    impl Drop for Cable {
+        fn drop(&mut self) {
+            self.unplug();
+        }
+    }
+
+    impl Cable {
+        /// Pass on what `accept` returns to what `connect` connects to.
+        fn new<S, A, C>(accept: impl Fn() -> A + Send + 'static, connect: impl Fn() -> C + Send + Sync + 'static) -> Self
+        where
+            S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+            A: Future<Output = S> + Send,
+            C: Future<Output = S> + Send + 'static,
+        {
+            let (live, is_stopped) = (watch::Sender::new(0), watch::Sender::new(false));
+            let lines = Arc::new(Mutex::new(JoinSet::new()));
+            let (count, stopped, all) = (live.clone(), is_stopped.clone(), Arc::clone(&lines));
+            let accepting = tokio::spawn(async move {
+                loop {
+                    let mut near = tokio::select! {
+                        () = until_stopped(&stopped) => return std::future::pending().await,
+                        near = accept() => near,
+                    };
+                    let (far, count, stopped) = (connect(), count.clone(), stopped.clone());
+                    all.lock().unwrap().spawn(async move {
+                        let mut far = far.await;
+                        count.send_modify(|live| *live += 1);
+                        tokio::select! {
+                            () = until_stopped(&stopped) => std::future::pending().await,
+                            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        }
+                        count.send_modify(|live| *live -= 1);
+                    });
+                }
+            });
+            Self { live, lines, is_stopped, accepting }
+        }
+
+        /// In front of the guest that listens on `guest`.
+        fn to_guest(socket: &Path, guest: std::path::PathBuf) -> Self {
+            let listener = Arc::new(UnixListener::bind(socket).unwrap());
+            let accept = move || {
+                let listener = Arc::clone(&listener);
+                async move { listener.accept().await.unwrap().0 }
+            };
+            let connect = move || {
+                let guest = guest.clone();
+                async move { UnixStream::connect(guest).await.unwrap() }
+            };
+            Self::new(accept, connect)
+        }
+
+        fn is_in_use(&self) -> bool {
+            *self.live.borrow() > 0
+        }
+
+        /// End every connection. New ones are passed on.
+        fn cut(&self) {
+            self.lines.lock().unwrap().abort_all();
+            self.live.send_replace(0);
+        }
+
+        fn unplug(&self) {
+            self.accepting.abort();
+            self.cut();
+        }
+    }
+
+    /// A program that answers a request over HTTP when it is let, and counts what it got.
+    #[derive(Clone)]
+    struct Server {
+        port: u16,
+        got: watch::Sender<u32>,
+        may_answer: Arc<Semaphore>,
+    }
+
+    impl Server {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = Self { port, got: watch::Sender::new(0), may_answer: Arc::new(Semaphore::new(0)) };
+            let started = server.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            head.push(client.read_u8().await?);
+                        }
+                        server.got.send_modify(|got| *got += 1);
+                        let _let = server.may_answer.acquire().await;
+                        client.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await
+                    });
+                }
+            });
+            started
+        }
+
+        async fn has(&self, count: u32) {
+            let mut got = self.got.subscribe();
+            let reached = tokio::time::timeout(Duration::from_secs(60), got.wait_for(|got| *got >= count)).await;
+            reached.expect("the program gets the request").unwrap();
+        }
+    }
+
+    /// The whole answer to an empty request of the kind `method` at `address`.
+    fn request(address: SocketAddr, method: &'static str) -> JoinHandle<String> {
+        tokio::spawn(async move {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let head = format!("{method} / HTTP/1.1\r\nhost: web.example\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(60), client.read_to_string(&mut answer));
+            read.await.expect("an answer").unwrap();
+            answer
+        })
+    }
+
+    /// Two replicas on the hosts `on`, each behind a cable, and a route to them through `through`.
+    async fn replicas(dir: &Path, on: [&FabricDaemon; 2], through: &FabricDaemon) -> ([Cable; 2], Server, SocketAddr) {
+        let server = Server::start().await;
+        let mut cables = Vec::new();
+        for (number, host) in (0_u8..).zip(on) {
+            let (guest, socket) = (dir.join(format!("guest-{number}.sock")), dir.join(format!("cable-{number}.sock")));
+            serve_guest(&guest);
+            cables.push(Cable::to_guest(&socket, guest));
+            track_fake_vm(host, [number + 1; 16], Some(&format!("web-{number}")), socket).await;
+        }
+        let address = free_address();
+        let route = IngressRoute {
+            vms: ["web-0", "web-1"].map(str::to_owned).into(),
+            http: true,
+            ..put("web", BTreeMap::from([(through.identity().host_id, address)]), server.port)
+        };
+        let request = DaemonControlReq::ProxyRoutePut { route: Route::Ingress(route), secret: None };
+        assert_eq!(control(through, &request).await, DaemonControlResp::ProxyRouteChanged { unreached: Vec::new() });
+        (cables.try_into().ok().unwrap(), server, address)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_can_be_repeated_outlasts_its_replica_and_no_other_is_given_twice() {
+        for through in [0, 1] {
+            for (method, expected, requests) in [("GET", "HTTP/1.1 200", 2), ("POST", "HTTP/1.1 502", 1)] {
+                let tmp = tempfile::tempdir().unwrap();
+                let pair = enrolled_pair(tmp.path()).await;
+                let (cables, server, address) = replicas(tmp.path(), [&pair[0], &pair[0]], &pair[through]).await;
+                let answer = request(address, method);
+                server.has(1).await;
+                let [first, second] = &cables;
+                assert_ne!(first.is_in_use(), second.is_in_use());
+                if first.is_in_use() { first.unplug() } else { second.unplug() }
+                if requests > 1 {
+                    server.has(requests).await;
+                }
+                server.may_answer.add_permits(1);
+                let answer = answer.await.unwrap();
+                assert!(answer.starts_with(expected), "{method} through host {through}: {answer}");
+                assert_eq!(*server.got.borrow(), requests);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_on_with_its_replica_after_the_connection_to_it_was_lost() {
+        for through in [0, 1] {
+            let tmp = tempfile::tempdir().unwrap();
+            let pair = enrolled_pair(tmp.path()).await;
+            let (cables, server, address) = replicas(tmp.path(), [&pair[0], &pair[0]], &pair[through]).await;
+            let answer = request(address, "POST");
+            server.has(1).await;
+            cables.iter().for_each(Cable::cut);
+            server.may_answer.add_permits(1);
+            let answer = answer.await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert_eq!(*server.got.borrow(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_can_be_repeated_does_not_wait_for_a_lost_connection_to_come_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pair = enrolled_pair(tmp.path()).await;
+        let (cables, server, address) = replicas(tmp.path(), [&pair[0], &pair[0]], &pair[1]).await;
+        let answer = request(address, "GET");
+        server.has(1).await;
+        // The cables take new connections, so the first replica could go on with the request.
+        cables.iter().for_each(Cable::cut);
+        server.has(2).await;
+        server.may_answer.add_permits(2);
+        let answer = answer.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_request_outlasts_a_host_that_stops_without_a_word() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pair = enrolled_pair(tmp.path()).await;
+        let [far, near] = &pair;
+        let far_address = far.listen_addr();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let cable_address = listener.local_addr().unwrap().to_string();
+        let accept = move || {
+            let listener = Arc::clone(&listener);
+            async move { listener.accept().await.unwrap().0 }
+        };
+        let between = Cable::new(accept, move || async move { TcpStream::connect(far_address).await.unwrap() });
+        {
+            let mut peers = near.peers.lock().await;
+            let peer = peers.get_mut(&far.identity().host_id).unwrap();
+            peer.connect_addr.clone_from(&cable_address);
+            peer.meta.underlays = None;
+        }
+        let (_cables, server, address) = replicas(tmp.path(), [far, near], near).await;
+        near.stack_member(&StackMemberReq::DrainIngress("web-1".into())).await.unwrap();
+        let answer = request(address, "GET");
+        server.has(1).await;
+        near.stack_member(&StackMemberReq::OpenIngress("web-1".into())).await.unwrap();
+        between.is_stopped.send_replace(true);
+        server.has(2).await;
+        server.may_answer.add_permits(2);
+        let answer = answer.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 
     #[tokio::test]

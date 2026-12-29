@@ -230,7 +230,7 @@ pub trait EgressVault: Send + Sync {
     async fn credential(&self, route: &EgressRoute) -> FabricResult<Zeroizing<Vec<u8>>>;
 }
 
-type Body = BoxBody<Bytes, hyper::Error>;
+pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
 
 /// What the server of a route answered to [`EgressGateway::post`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,7 +480,7 @@ impl EgressGateway {
     }
 }
 
-fn refusal(code: StatusCode, reason: String) -> Response<Body> {
+pub(crate) fn refusal(code: StatusCode, reason: String) -> Response<Body> {
     let body = Full::new(Bytes::from(reason + "\n")).map_err(|never| match never {});
     let mut response = Response::new(body.boxed());
     *response.status_mut() = code;
@@ -488,7 +488,7 @@ fn refusal(code: StatusCode, reason: String) -> Response<Body> {
 }
 
 /// Remove the fields that are for the next hop only, those that `Connection` names included.
-fn remove_per_connection(headers: &mut HeaderMap) {
+pub(crate) fn remove_per_connection(headers: &mut HeaderMap) {
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()

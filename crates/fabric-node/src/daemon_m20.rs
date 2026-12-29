@@ -26,7 +26,6 @@ use fabric_vmm::departing_vm::{DepartingVm, Sent};
 use fabric_vmm::node_bound::MoveHold;
 use minicbor::{Decode, Encode};
 use overwire::derive_vm_vip;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -64,9 +63,6 @@ use fabric_vmm::guest_owner::OwnerStore;
 pub const RAM_PAGE_BYTES: usize = 4096;
 pub const MIG_DISK_BLOCK_BYTES: usize = 1024 * 1024;
 const RAM_PAGES_PER_BATCH: usize = 256;
-/// How often a connection is tried before its session counts as unreachable, and the pause between two tries.
-const CONNECT_ATTEMPTS: u32 = 8;
-const CONNECT_AGAIN: Duration = Duration::from_millis(400);
 
 static M20_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2171,8 +2167,9 @@ impl FabricDaemon {
         Ok(TcpStreamOrUnix::Unix(guest))
     }
 
+    /// Open the stream `stream_id`, or resume it after the bytes numbered `ack_seq`. Returns the peer that the connection goes to, or `None` if the microVM is on this host.
     #[cfg(unix)]
-    async fn open_resumable_backend_once(
+    pub(crate) async fn open_resumable_backend_once(
         &self,
         vm_name_or_id: &str,
         port: u16,
@@ -2180,7 +2177,7 @@ impl FabricDaemon {
         resume_key: [u8; 32],
         resume: bool,
         ack_seq: u64,
-    ) -> FabricResult<TcpStreamOrUnix> {
+    ) -> FabricResult<(TcpStreamOrUnix, Option<HostId>)> {
         let resume_mac = compute_stream_resume_mac(&resume_key, &stream_id, ack_seq);
         let req = VmTcpProxyReq {
             vm_name_or_id: vm_name_or_id.to_string(),
@@ -2191,9 +2188,11 @@ impl FabricDaemon {
             ack_seq: Some(ack_seq),
             resume_mac: Some(resume_mac.to_vec()),
         };
-        if let Ok(t) = self.open_local_vm_tcp_resumable(vm_name_or_id, port, &req).await {
-            return Ok(t);
-        }
+        // That a peer does not have the microVM says less than why the guest here refused.
+        let mut last_err = match self.open_local_vm_tcp_resumable(vm_name_or_id, port, &req).await {
+            Ok(t) => return Ok((t, None)),
+            Err(e) => e,
+        };
         let target_peer = {
             let vip_owner = self
                 .vips
@@ -2218,7 +2217,6 @@ impl FabricDaemon {
         }
         let req_bytes = minicbor::to_vec(&req)
             .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
-        let mut last_err = FabricError::NotFound(format!("resumable vm '{vm_name_or_id}' unreachable"));
         for peer in peers_to_try {
             for addr in self.paths.candidates(&peer) {
                 let Ok(Ok(mut s)) =
@@ -2255,7 +2253,7 @@ impl FabricDaemon {
                     .is_ok()
                     && reply.op == PeerFrameOp::Ack
                 {
-                    return Ok(TcpStreamOrUnix::Tcp(s));
+                    return Ok((TcpStreamOrUnix::Tcp(s), Some(peer.meta.host_id)));
                 }
                 if reply.op == PeerFrameOp::Error {
                     let msg = String::from_utf8_lossy(&reply.payload).into_owned();
@@ -2268,132 +2266,5 @@ impl FabricDaemon {
             }
         }
         Err(last_err)
-    }
-
-    /// Bridge a client TCP/Unix stream through `TcpDialResumable` + `STREAM_RESUME` so open
-    /// SSH sessions survive live migration and witness-fenced crash failover with zero drop.
-    #[cfg(unix)]
-    pub(crate) async fn bridge_resumable_client<S>(
-        &self,
-        client: S,
-        vm_name_or_id: &str,
-        port: u16,
-        stream_id: [u8; 16],
-    ) where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        // Held until the connection ends.
-        let mut _entered = match self.enter_session(vm_name_or_id, port).await {
-            Ok(entered) => entered,
-            Err(e) => {
-                eprintln!("fabricd: connection to {vm_name_or_id}:{port}: {e}");
-                return;
-            }
-        };
-        let resume_key = crate::resumable::new_resume_key();
-
-        // Level 0 black-box core.vmm guests speak raw Ethernet via reconnectable L2/TCP bridge.
-        if self.can_bridge_core_vmm_net(vm_name_or_id).await {
-            self.bridge_core_vmm_l2_tcp(client, vm_name_or_id, port).await;
-            return;
-        }
-
-        let mut first_backend = None;
-        let mut last_err: Option<FabricError> = None;
-        let mut attempt = 0;
-        while attempt < CONNECT_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(CONNECT_AGAIN).await;
-                // The session may have gone dormant on another host, which this one learns by the gossip.
-                _entered = match self.enter_session(vm_name_or_id, port).await {
-                    Ok(entered) => entered,
-                    Err(e) => {
-                        last_err = Some(e);
-                        break;
-                    }
-                };
-            }
-            match self
-                .open_resumable_backend_once(vm_name_or_id, port, stream_id, resume_key, false, 0)
-                .await
-            {
-                Ok(b) => {
-                    first_backend = Some(b);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-            attempt += 1;
-            if attempt == CONNECT_ATTEMPTS {
-                // The host of the session may be gone, and another one about to start it.
-                match self.await_respawn(vm_name_or_id).await {
-                    Ok(true) => attempt = 1,
-                    Ok(false) => {}
-                    Err(e) => last_err = Some(e),
-                }
-            }
-        }
-        let Some(first_backend) = first_backend else {
-            let err_msg = last_err.as_ref().map(|e| e.to_string()).unwrap_or_default();
-            let err_lc = err_msg.to_ascii_lowercase();
-            let allow_legacy = err_lc.contains("unsupported")
-                || err_lc.contains("decode")
-                || err_lc.contains("no af_vsock")
-                || err_lc.contains("unknown");
-            if !allow_legacy {
-                eprintln!(
-                    "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) initial connect failed without legacy fallback: {err_msg}"
-                );
-                return;
-            }
-            eprintln!(
-                "fabricd: bridge_resumable_client({vm_name_or_id}:{port}) falling back to legacy TcpDial: {err_msg}"
-            );
-            // Fall back cleanly to legacy raw TcpDial proxy for older guests or Level 0.
-            if let Ok(raw_target) = self.open_proxy_backend_with_retry(vm_name_or_id, port, stream_id).await {
-                let (mut cr, mut cw) = tokio::io::split(client);
-                match raw_target {
-                    TcpStreamOrUnix::Tcp(tb) => {
-                        let (mut br, mut bw) = tb.into_split();
-                        let t1 = tokio::spawn(async move {
-                            let _ = tokio::io::copy(&mut cr, &mut bw).await;
-                            let _ = bw.shutdown().await;
-                        });
-                        let _ = tokio::io::copy(&mut br, &mut cw).await;
-                        let _ = cw.shutdown().await;
-                        let _ = t1.await;
-                    }
-                    TcpStreamOrUnix::Unix(ub) => {
-                        let (mut br, mut bw) = ub.into_split();
-                        let t1 = tokio::spawn(async move {
-                            let _ = tokio::io::copy(&mut cr, &mut bw).await;
-                            let _ = bw.shutdown().await;
-                        });
-                        let _ = tokio::io::copy(&mut br, &mut cw).await;
-                        let _ = cw.shutdown().await;
-                        let _ = t1.await;
-                    }
-                }
-            }
-            return;
-        };
-
-        let reconnect = |received| async move {
-            let deadline = Instant::now() + Duration::from_secs(45);
-            let mut last_error = None;
-            while Instant::now() < deadline {
-                match self
-                    .open_resumable_backend_once(vm_name_or_id, port, stream_id, resume_key, true, received)
-                    .await
-                {
-                    Ok(backend) => return Some(backend),
-                    Err(e) => last_error = Some(e.to_string()),
-                }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            eprintln!("fabricd: stream to {vm_name_or_id}:{port} was lost and not resumed: {last_error:?}");
-            None
-        };
-        crate::resumable::relay(client, first_backend, reconnect).await;
     }
 }
