@@ -156,14 +156,18 @@ impl GpuSessions {
         Ok(())
     }
 
-    /// Free what the session `name` had, and detach the GPU from it.
+    /// Detach the GPU from the session `name`, and free what it had.
+    ///
+    /// # Errors
+    ///
+    /// The error of a GPU that could not be detached. The session then goes on, and ends when nobody has renewed it for [`LEASE`].
     async fn end(&self, name: SessionName, served: Served) -> FabricResult<()> {
-        let is_attached = served.is_attached;
-        free(served).await?;
-        if is_attached {
-            self.devices.detach(name, CUDA_RUNTIME).await?;
+        let detached = if served.is_attached { self.devices.detach(name, CUDA_RUNTIME).await } else { Ok(()) };
+        if detached.is_err() {
+            lock(&self.served).insert(name, served);
+            return detached;
         }
-        Ok(())
+        free(served).await
     }
 
     fn open(&self, node_name: &str, name: SessionName) -> GpuRpcSession {
@@ -394,7 +398,7 @@ impl FabricDaemon {
             renewals.spawn(async move { daemon.ask_gpu_host(host, GpuSessionReq::Renew { session }).await });
         }
         for (name, served) in self.gpu_sessions.take_expired(now) {
-            // The others end all the same, and are renewed.
+            // The others end all the same, and are renewed. This one is tried again at the next renewal.
             if let Err(e) = self.gpu_sessions.end(name, served).await {
                 eprintln!("fabricd: end a GPU session that nobody renewed: {e}");
             }
@@ -661,6 +665,35 @@ mod tests {
         b.renew_gpu_sessions_once(Instant::now() + LEASE).await.unwrap();
         assert!(gpu.is_empty());
         assert!(lock(&b.gpu_sessions.served).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_end_holds_up_no_other_and_is_ended_later() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::default();
+        let [a, b] = &hosts(tmp.path(), &gpu).await;
+        for id in [1, 2] {
+            let vm = vm(a, tmp.path(), id).await;
+            store_secret(a, &vm).await;
+        }
+        // A session of a microVM of `b` that `a` serves.
+        let (lease, start) = (GpuLease { host: a.identity.host_id, session: SessionName([3; 16]) }, Instant::now());
+        a.gpu_sessions.serving("a", lease.session, start);
+        b.gpu_sessions.take_over("elsewhere", Some(lease));
+
+        // Sessions end in the order of their names, so the others come after this one.
+        let stuck = *lock(&b.gpu_sessions.served).keys().next().unwrap();
+        let removal = b.gpu_sessions.devices.announce_removal(stuck);
+        b.renew_gpu_sessions_once(Instant::now() + LEASE).await.unwrap();
+        assert_eq!(lock(&b.gpu_sessions.served).keys().copied().collect::<Vec<_>>(), [stuck]);
+        assert_eq!(b.gpu_sessions.devices.detachments(), 1);
+        assert!(lock(&a.gpu_sessions.served)[&lease.session].renewed > start);
+
+        b.gpu_sessions.devices.acknowledge_removal(stuck, removal);
+        b.renew_gpu_sessions_once(Instant::now() + LEASE).await.unwrap();
+        assert!(lock(&b.gpu_sessions.served).is_empty());
+        assert_eq!(b.gpu_sessions.devices.detachments(), 2);
+        assert!(gpu.is_empty());
     }
 
     #[tokio::test]

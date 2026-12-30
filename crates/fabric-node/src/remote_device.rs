@@ -117,6 +117,18 @@ impl RemoteDevices {
         self.engine.detach(session.0, device_id).await
     }
 
+    /// Announce to `session` that it loses the GPU, which cannot be detached from it before it acknowledges. Returns what it has to name.
+    #[cfg(test)]
+    pub(crate) fn announce_removal(&self, session: SessionName) -> (u64, u64) {
+        const LONGER_THAN_ANY_TEST_MS: u64 = 10 * 60 * 1_000;
+        self.engine.begin_topology_change(session.0, CUDA_RUNTIME, BootTime::now(), LONGER_THAN_ANY_TEST_MS).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acknowledge_removal(&self, session: SessionName, (arbiter_epoch, seq): (u64, u64)) {
+        self.engine.ack_topology(session.0, CUDA_RUNTIME, arbiter_epoch, seq).unwrap();
+    }
+
     /// How often a device was detached.
     #[cfg(test)]
     pub(crate) fn detachments(&self) -> usize {
