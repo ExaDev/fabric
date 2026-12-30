@@ -1114,8 +1114,18 @@ async fn a_warm_guest_is_captured_as_a_template_and_goes_on() {
     // The second took the place of the first.
     let answer = retire(&templates[0]).await;
     assert!(matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
+    let chunks = || fs::read_dir(host.state().join("checkpoints/snapshots/chunks")).unwrap().count();
+    assert!(chunks() > 0);
     assert_eq!(retire(&templates[1]).await, DaemonControlResp::Ack);
     assert!(matches!(retire(&templates[1]).await, DaemonControlResp::Error { .. }));
+    // Nothing else has pinned any of it.
+    for _ in 0..TRIES {
+        if chunks() == 0 {
+            return;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("{} chunks of retired templates stay", chunks());
 }
 
 #[tokio::test(flavor = "multi_thread")]

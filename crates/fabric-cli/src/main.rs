@@ -19,7 +19,7 @@ use owner_cmd::{OwnerSubCmd, run_owner_cmd, say_when_fabric_joins, signed_owners
 use peering_cmd::{PeeringSubCmd, run_peering_cmd};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
 use telemetry_cmd::{TelemetrySubCmd, run_telemetry_cmd};
-use fabric_checkpoint::CheckpointDag;
+use fabric_checkpoint::{CheckpointDag, Stores};
 use fabric_control::zero_trust::ShredCoordinator;
 use fabric_guest_init::{GuestLifecycleMachine, rotate_clone_identity};
 use fabric_ledger::{FabricLedger, LedgerPolicy};
@@ -33,6 +33,7 @@ use fabric_node::daemon::{
 #[cfg(unix)]
 use fabric_schema::guest_rpc::ShellFrame;
 use fabric_node::live_lower::{LiveLower, LiveSession};
+use fabric_node::local_cas::SnapshotStore;
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::session_attach::SessionAttachController;
@@ -2767,7 +2768,14 @@ async fn dispatch(
         SubCmd::Diff { ref_a, ref_b } => {
             let root_a = resolve_cas_root(state_dir, &dag, &ref_a)?;
             let root_b = resolve_cas_root(state_dir, &dag, &ref_b)?;
-            let diff = cas.diff_trees(root_a, root_b).await.map_err(|e| e.to_string())?;
+            let of_vms = [&ref_a, &ref_b].iter().all(|name| dag.get(name).is_some_and(|node| node.vm_abi().is_some()));
+            let diff = if of_vms {
+                let snapshots = SnapshotStore::open(state_dir).map_err(|e| e.to_string())?;
+                snapshots.store.diff_trees(root_a, root_b).await
+            } else {
+                cas.diff_trees(root_a, root_b).await
+            };
+            let diff = diff.map_err(|e| e.to_string())?;
             if json {
                 serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())
             } else {
@@ -2784,11 +2792,12 @@ async fn dispatch(
         } => {
             let good_id = resolve_checkpoint_id(state_dir, &dag, &good_ref)?;
             let bad_id = resolve_checkpoint_id(state_dir, &dag, &bad_ref)?;
+            let snapshots = SnapshotStore::open(state_dir).map_err(|e| e.to_string())?;
             let work_root = state_dir.join("bisect-tmp");
             fs::create_dir_all(&work_root).map_err(|e| e.to_string())?;
 
             let res = dag
-                .bisect_chain(&cas, &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
+                .bisect_chain(Stores { cas: &cas, snapshots: &snapshots.store }, &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
                     let status = Command::new(&command[0])
                         .args(&command[1..])
                         .current_dir(mat_dir)

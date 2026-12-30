@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fabric_checkpoint::{CheckpointDag, CheckpointNode, vm_snapshot};
+use fabric_checkpoint::{CheckpointNode, vm_snapshot};
 use fabric_schema::cpu_abi::GuestOrigin;
 use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp, NewHardwareAddress};
 use fabric_schema::runtime::CheckpointAbi;
@@ -146,6 +146,7 @@ impl FabricDaemon {
         };
         remove_snapshot(&snapshot)?;
         let node = committed?;
+        self.collect_snapshots();
         if let Some(vm) = self.vms.lock().await.get_mut(&id_hex) {
             vm.info.last_snapshot_root = Some(node.cas_root);
         }
@@ -335,8 +336,8 @@ impl FabricDaemon {
     /// Write the snapshot that `template` is to `dir`, which it makes, and return what else a clone needs.
     async fn materialise_template(&self, template: CheckpointNode, dir: &Path) -> FabricResult<Parts> {
         let target = dir.to_owned();
-        self.with_checkpoints(move |daemon, runtime, _| {
-            runtime.block_on(CheckpointDag::materialise(daemon.cas.as_ref(), &template, &target))
+        self.with_checkpoints(move |daemon, runtime, dag| {
+            runtime.block_on(dag.materialise(daemon.checkpoint_stores(), &template, &target))
         })
         .await?;
         let parts = fs::read(dir.join(PARTS)).map_err(failed("read a part of a template"))?;
@@ -422,7 +423,7 @@ impl FabricDaemon {
         metadata: BTreeMap<String, String>,
     ) -> FabricResult<CheckpointNode> {
         self.with_checkpoints(move |daemon, runtime, dag| {
-            runtime.block_on(dag.commit_template(daemon.cas.as_ref(), (&snapshot, abi), &session, metadata))
+            runtime.block_on(dag.commit_template(daemon.checkpoint_stores(), (&snapshot, abi), &session, metadata))
         })
         .await
     }
@@ -433,22 +434,9 @@ impl FabricDaemon {
     ///
     /// `Denied` if it is not a template.
     pub(crate) async fn retire_template(&self, id: String) -> FabricResult<()> {
-        self.with_checkpoints(move |daemon, runtime, dag| runtime.block_on(dag.retire_template(daemon.cas.as_ref(), &id))).await
-    }
-
-    /// Run `work` where it may read and write files, as the store and the graph do on the thread that asks them.
-    async fn with_checkpoints<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Self, &tokio::runtime::Handle, &mut CheckpointDag) -> FabricResult<T> + Send + 'static,
-    ) -> FabricResult<T> {
-        let daemon = self.clone();
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            let mut dag = CheckpointDag::open(&daemon.config.state_dir, CheckpointDag::DEFAULT_RING_CAP)?;
-            work(&daemon, &runtime, &mut dag)
-        })
-        .await
-        .map_err(|e| FabricError::Transport(format!("work on the checkpoints: {e}")))?
+        self.with_checkpoints(move |daemon, runtime, dag| runtime.block_on(dag.retire_template(daemon.cas.as_ref(), &id))).await?;
+        self.collect_snapshots();
+        Ok(())
     }
 }
 
