@@ -884,7 +884,7 @@ pub enum DaemonControlReq {
         #[n(0)]
         vm_id_hex: String,
     },
-    /// Capture a microVM of this host as the template that clones of its name start from, in the place of the one before. The microVM goes on. Only `core.kvm` does that. The workload has to have made `/run/fabric/template-ready`, and nothing outside may be connected to the guest. Answered with `VmTemplate`.
+    /// Capture a microVM of this host as the template that clones of its name start from, in the place of the one before. The microVM goes on. Only `core.kvm` and `core.vmm` do that. The workload has to have made `/run/fabric/template-ready`, and nothing outside may be connected to the guest. Answered with `VmTemplate`.
     #[n(65)]
     VmCaptureTemplate {
         /// The id or the name of the microVM.
@@ -4793,7 +4793,7 @@ impl FabricDaemon {
             DaemonControlReq::VmCaptureTemplate { .. }
             | DaemonControlReq::VmRetireTemplate { .. }
             | DaemonControlReq::VmScaleFrom { .. } => {
-                DaemonControlResp::Error { message: "only core.kvm has templates, which needs Linux".into() }
+                DaemonControlResp::Error { message: "only core.kvm and core.vmm have templates, and neither runs on this system".into() }
             }
             DaemonControlReq::OfferPeering { peer, vm_name, valid_ms } => {
                 let offered = self.offer_peering(&peer, vm_name, valid_ms).await;

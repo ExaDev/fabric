@@ -454,7 +454,7 @@ pub(crate) mod tests {
     }
 
     /// The same as [`serve_fake_worker`], with the answers of `answer`.
-    fn serve_fake_worker_with(
+    pub(crate) fn serve_fake_worker_with(
         socket: &Path,
         answer: fn(&CoreVmmWorkerReq) -> CoreVmmWorkerResp,
     ) -> std::sync::mpsc::Receiver<CoreVmmWorkerReq> {

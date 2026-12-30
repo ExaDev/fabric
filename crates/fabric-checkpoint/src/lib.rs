@@ -3,8 +3,8 @@
 //!
 //! Strictly free of `VmmDriver`, `fabric-oci`, FUSE/POSIX kernel types, and `std::time::Instant`.
 
-pub mod kvm_snapshot;
 pub mod loops;
+pub mod vm_snapshot;
 
 use fabric_schema::clock::BootTime;
 use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
@@ -16,6 +16,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use vm_snapshot::Layout;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -38,6 +40,14 @@ pub struct CheckpointNode {
     pub reconcile_mode: String,
     pub cold_base_view_snapshot_tcp: bool,
     pub metadata: BTreeMap<String, String>,
+}
+
+impl CheckpointNode {
+    /// Which VMM wrote the snapshot that this checkpoint is, or `None` if it is none of a VM.
+    pub fn vm_abi(&self) -> Option<CheckpointAbi> {
+        let named = self.metadata.get(CHECKPOINT_ABI)?;
+        [CheckpointAbi::KvmDirtyRam, CheckpointAbi::UnifiedArm64Vmm].into_iter().find(|abi| format!("{abi:?}") == *named)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,47 +249,48 @@ impl CheckpointDag {
         .await
     }
 
-    /// Commit the snapshot of a `core.kvm` VM like [`Self::commit_kvm_snapshot`], as the template that clones of the session start from, until another one takes its place or it is retired. The guest must have been made ready to be captured.
+    /// Commit the snapshot of a VM like [`Self::commit_vm_snapshot`], as the template that clones of the session start from, until another one takes its place or it is retired. The guest must have been made ready to be captured.
     ///
     /// # Errors
     ///
-    /// Those of [`Self::commit_kvm_snapshot`].
-    pub async fn commit_kvm_template(
+    /// Those of [`Self::commit_vm_snapshot`].
+    pub async fn commit_template(
         &mut self,
         cas: &dyn CasLeaseStore,
-        snapshot: &Path,
+        (snapshot, abi): (&Path, CheckpointAbi),
         session_id: &str,
         metadata: BTreeMap<String, String>,
     ) -> FabricResult<CheckpointNode> {
-        self.commit(cas, snapshot, session_id, metadata, Self::pin_template).await
+        self.commit(cas, (snapshot, abi), session_id, metadata, Self::pin_template).await
     }
 
-    /// Commit the snapshot of a `core.kvm` VM in the directory `snapshot` to `cas`, as the next checkpoint of the session `session_id`. The disk of the VM is in it if the directory has it as [`kvm_snapshot::DISK`].
+    /// Commit the snapshot of a VM in the directory `snapshot`, which has the files that the VMM of `abi` writes, to `cas`, as the next checkpoint of the session `session_id`. The disk of the VM is in it if the directory has it as [`vm_snapshot::DISK`].
     ///
     /// # Errors
     ///
-    /// Those of [`Self::record_checkpoint`], and when the snapshot cannot be read or the store does not take it.
-    pub async fn commit_kvm_snapshot(
+    /// Those of [`Self::record_checkpoint`], when the snapshot cannot be read or the store does not take it, and `Unsupported` if no VMM writes snapshots of `abi`.
+    pub async fn commit_vm_snapshot(
         &mut self,
         cas: &dyn CasLeaseStore,
-        snapshot: &Path,
+        (snapshot, abi): (&Path, CheckpointAbi),
         session_id: &str,
         metadata: BTreeMap<String, String>,
     ) -> FabricResult<CheckpointNode> {
-        self.commit(cas, snapshot, session_id, metadata, |_, _| ()).await
+        self.commit(cas, (snapshot, abi), session_id, metadata, |_, _| ()).await
     }
 
     /// Commit a snapshot, and do `then` with its checkpoint before anything else changes the graph.
     async fn commit(
         &mut self,
         cas: &dyn CasLeaseStore,
-        snapshot: &Path,
+        (snapshot, abi): (&Path, CheckpointAbi),
         session_id: &str,
         mut metadata: BTreeMap<String, String>,
         then: impl FnOnce(&mut Self, &CheckpointNode),
     ) -> FabricResult<CheckpointNode> {
-        let cas_root = kvm_snapshot::ingest(cas, snapshot).await?;
-        metadata.insert(CHECKPOINT_ABI.into(), format!("{:?}", CheckpointAbi::KvmDirtyRam));
+        let layout = Layout::of(abi).ok_or_else(|| FabricError::Unsupported(format!("no VMM writes snapshots of {abi:?}")))?;
+        let cas_root = vm_snapshot::ingest(cas, snapshot, layout).await?;
+        metadata.insert(CHECKPOINT_ABI.into(), format!("{abi:?}"));
         self.update(cas, |dag, fsync_epoch| {
             let parent = dag.latest_for_session(session_id).map(|node| node.checkpoint_id.clone());
             let node = dag.append(parent, session_id.into(), cas_root, fsync_epoch, None, None, metadata)?;
@@ -296,9 +307,8 @@ impl CheckpointDag {
     /// When it is not in `cas` or cannot be written.
     pub async fn materialise(cas: &dyn CasLeaseStore, checkpoint: &CheckpointNode, target: &Path) -> FabricResult<()> {
         cas.materialise_tree(checkpoint.cas_root, target).await?;
-        let abi = checkpoint.metadata.get(CHECKPOINT_ABI);
-        if abi.is_some_and(|abi| *abi == format!("{:?}", CheckpointAbi::KvmDirtyRam)) {
-            kvm_snapshot::complete(cas, target).await?;
+        if let Some(layout) = checkpoint.vm_abi().and_then(Layout::of) {
+            vm_snapshot::complete(cas, target, layout).await?;
         }
         Ok(())
     }

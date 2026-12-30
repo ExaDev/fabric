@@ -587,7 +587,7 @@ impl FabricDaemon {
         Ok(deadline.map_or(TICK, |at| TICK.min(Duration::from_millis(at.saturating_sub_ms(now)))))
     }
 
-    async fn is_shadowed(&self, vm_id: [u8; 16]) -> bool {
+    pub(crate) async fn is_shadowed(&self, vm_id: [u8; 16]) -> bool {
         let id_hex = hex_encode(&vm_id);
         let name = self.vms.lock().await.get(&id_hex).and_then(|vm| vm.info.vm_name.clone());
         let sessions = self.shadow_sessions.lock().await;
