@@ -456,6 +456,7 @@ mod tests {
         let mut cluster: Vec<FabricDaemon> = Vec::new();
         for number in 0..count {
             let name = format!("n{number}");
+            crate::membership::tests::found_one_fabric(dir, &[&name]);
             let config = DaemonConfig {
                 state_dir: dir.join(&name),
                 socket_path: dir.join(format!("{name}.sock")),

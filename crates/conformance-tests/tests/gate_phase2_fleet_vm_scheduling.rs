@@ -25,6 +25,7 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
     let d1 = tempfile::tempdir().unwrap();
     let d2 = tempfile::tempdir().unwrap();
     let d3 = tempfile::tempdir().unwrap();
+    conformance_tests::found_one_fabric([&d1, &d2, &d3]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let n1 = FabricDaemon::start(DaemonConfig {

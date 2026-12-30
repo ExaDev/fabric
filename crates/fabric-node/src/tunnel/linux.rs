@@ -626,7 +626,7 @@ mod tests {
     use std::process::{Command, Output};
 
     use super::*;
-    use crate::daemon::tests::enrolled_pair;
+    use crate::daemon::tests::pair_of_two_fabrics;
     use crate::membership::tests::pair_of_one_fabric;
 
     /// Virtual machine of this host, one of the peer, and one that nobody owns at first.
@@ -791,7 +791,7 @@ mod tests {
     #[ignore = "requires root and FABRIC_TUNNEL_FILTER"]
     async fn virtual_machines_of_two_fabrics_reach_each_other_under_grants() {
         let state = tempfile::tempdir().unwrap();
-        let [here, there] = enrolled_pair(state.path()).await;
+        let [here, there] = pair_of_two_fabrics(state.path()).await;
         assert_ne!(here.identity().fabric_id, there.identity().fabric_id);
         let [here_ns, there_ns] = [thread_id(&here).await, thread_id(&there).await];
         let vm = derive_vm_vip(here.identity().fabric_id, HERE).0;

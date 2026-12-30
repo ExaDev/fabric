@@ -107,12 +107,12 @@ impl FabricDaemon {
 pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
-    use crate::daemon::tests::{enrolled_pair, track_fake_vm};
+    use crate::daemon::tests::{pair_of_two_fabrics, track_fake_vm};
 
-    /// The daemons `a` and `b` of [`enrolled_pair`], after `b` joined the fabric of `a`.
+    /// The daemons `a` and `b` of [`pair_of_two_fabrics`], after `b` joined the fabric of `a`.
     #[cfg(target_os = "linux")]
     pub(crate) async fn pair_of_one_fabric(dir: &Path) -> [FabricDaemon; 2] {
-        let [a, b] = enrolled_pair(dir).await;
+        let [a, b] = pair_of_two_fabrics(dir).await;
         b.join_fabric(a.found_fabric().await.unwrap()).await.unwrap();
         let b = restart(b).await;
         b.join_peer(&a.listen_addr().to_string()).await.unwrap();
@@ -150,7 +150,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn hosts_of_one_fabric_derive_the_same_addresses() {
         let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = enrolled_pair(tmp.path()).await;
+        let [a, b] = pair_of_two_fabrics(tmp.path()).await;
         let host = b.identity().host_id;
         let address = |daemon: &FabricDaemon| daemon.vips.underlay_ula((host, daemon.identity().fabric_id), "lan");
         assert_ne!(address(&a), address(&b));
@@ -173,7 +173,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_host_joins_a_fabric_only_when_nothing_ties_it_to_another() {
         let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let [a, b] = &pair_of_two_fabrics(tmp.path()).await;
         let other = FabricId([7; 5]);
         let refused = async |daemon: &FabricDaemon| {
             let outcome = daemon.join_fabric(other).await;

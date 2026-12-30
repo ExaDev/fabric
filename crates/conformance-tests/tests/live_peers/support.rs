@@ -89,6 +89,7 @@ impl Node {
             .arg("--socket")
             .arg(dir.path().join("fabricd.sock"))
             .args(["--listen", "127.0.0.1:0", "--node-name", name, "--ssh-proxy-listen", "off"])
+            .env("FABRIC_ID", conformance_tests::TEST_FABRIC)
             .stdout(Stdio::null());
         for (variable, value) in settings {
             command.env(variable, value);

@@ -47,6 +47,7 @@ async fn phase3_guest_fleet_proxy_exec_tcp_tunnel_workspace_sync_and_gpu_dispatc
     let tmp = tempfile::tempdir().unwrap();
     let dir_a = tmp.path().join("node-a");
     let dir_b = tmp.path().join("node-b");
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let sock_a = dir_a.join("fabricd.sock");
     let sock_b = dir_b.join("fabricd.sock");
     let loopback = "127.0.0.1:0".parse().unwrap();
@@ -256,6 +257,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
     let tmp = tempfile::tempdir().unwrap();
     let dir_a = tmp.path().join("host-a");
     let dir_b = tmp.path().join("peer-b");
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let ws_dir = tmp.path().join("ws-a");
     fs::create_dir_all(&ws_dir).unwrap();
     let sock_a = dir_a.join("fabricd.sock");

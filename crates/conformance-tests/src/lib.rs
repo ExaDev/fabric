@@ -37,6 +37,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
+/// The id of the fabric that [`found_one_fabric`] makes, as the variable `FABRIC_ID` of `fabricd` takes it.
+pub const TEST_FABRIC: &str = "fab0010203";
+
+/// Make the hosts one fabric whose daemons are to keep their state in `state_dirs`. Without this each is a fabric of its own, and none takes part in the leases, disks and moves of another.
+///
+/// # Panics
+///
+/// When a directory cannot be written.
+pub fn found_one_fabric<P: AsRef<Path>>(state_dirs: impl IntoIterator<Item = P>) {
+    for dir in state_dirs {
+        fs::create_dir_all(dir.as_ref()).unwrap();
+        fs::write(dir.as_ref().join("fabric_id"), TEST_FABRIC).unwrap();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UlaIdentityVectors {
     pub fabric_id_hex: String,

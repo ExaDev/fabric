@@ -374,7 +374,7 @@ mod tests {
     use fabric_schema::identity::derive_underlay_ula;
 
     use super::*;
-    use crate::daemon::tests::enrolled_pair;
+    use crate::daemon::tests::pair_of_two_fabrics;
     use crate::membership::tests::restart;
     use crate::vips::Underlay;
 
@@ -415,7 +415,7 @@ mod tests {
     #[tokio::test]
     async fn an_accepted_grant_opens_the_tunnel_between_two_fabrics() {
         let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = enrolled_pair(tmp.path()).await;
+        let [a, b] = pair_of_two_fabrics(tmp.path()).await;
         assert_ne!(a.identity().fabric_id, b.identity().fabric_id);
         connect(&a, &b).await;
         connect(&b, &a).await;
@@ -453,7 +453,7 @@ mod tests {
     #[tokio::test]
     async fn a_grant_and_an_offer_outlast_a_restart() {
         let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = enrolled_pair(tmp.path()).await;
+        let [a, b] = pair_of_two_fabrics(tmp.path()).await;
         let accepted = offer(&a, &b).await;
         b.accept_peering(&accepted.grant_id_hex).await.unwrap();
         let waiting = offer(&b, &a).await;
@@ -470,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_that_is_revoked_loses_its_grants() {
         let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = enrolled_pair(tmp.path()).await;
+        let [a, b] = pair_of_two_fabrics(tmp.path()).await;
         let offered = offer(&a, &b).await;
         b.accept_peering(&offered.grant_id_hex).await.unwrap();
         connect(&b, &a).await;
@@ -484,7 +484,7 @@ mod tests {
     #[tokio::test]
     async fn an_offer_that_does_not_hold_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = enrolled_pair(tmp.path()).await;
+        let [a, b] = pair_of_two_fabrics(tmp.path()).await;
         let (of_a, of_b) = (a.identity(), b.identity());
         let grant = PeeringGrant {
             grant_id: [1; 16],
@@ -527,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn hosts_of_one_fabric_need_no_grant() {
         let tmp = tempfile::tempdir().unwrap();
-        let [a, b] = enrolled_pair(tmp.path()).await;
+        let [a, b] = pair_of_two_fabrics(tmp.path()).await;
         b.join_fabric(a.found_fabric().await.unwrap()).await.unwrap();
         let b = restart(b).await;
         b.join_peer(&a.listen_addr().to_string()).await.unwrap();

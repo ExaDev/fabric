@@ -585,10 +585,10 @@ mod tests {
         publish(a).await;
         let heard = heard_of(&b, VM).await;
         assert_eq!((heard.owner_host_id, heard.epoch), (a_id, 1));
-        // Each of these hosts is a fabric of its own.
-        assert_eq!(verdict(&b.vips, a_id, VM, "other"), None);
+        assert_eq!(verdict(&b.vips, a_id, VM, "other"), Some(TunnelAdmitVerdict::DirectSrcMatch));
 
         publish(b.clone()).await;
+        assert_eq!(verdict(&b.vips, a_id, VM, "other"), None);
         let claimed = b.vips.owner(VM).await.unwrap();
         assert_eq!((claimed.owner_host_id, claimed.epoch), (b_id, 2));
         assert_eq!(b.cluster_leases.lock().await[VM].0.epoch, claimed.epoch);
