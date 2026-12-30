@@ -95,7 +95,7 @@ fn handle_req(
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
-        CoreVmmWorkerReq::Restore { spec, resume, .. } => match CoreVmmInstance::restore(&spec, files, resume) {
+        CoreVmmWorkerReq::Restore { spec, resume, generation, .. } => match CoreVmmInstance::restore(&spec, files, resume, generation) {
             Ok(vm) => {
                 *inst = Some(vm);
                 (CoreVmmWorkerResp::Ack, false)

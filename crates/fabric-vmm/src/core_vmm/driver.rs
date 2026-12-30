@@ -201,13 +201,14 @@ impl CoreVmmDriver {
         }
     }
 
+    /// Start the VM `vm_id` from the snapshot in `snap_dir`. Its processors run on if it is to resume. A copy of a VM that may run too gets a generation of its own.
     pub async fn restore(
         &self,
         vm_id: &str,
         api_socket: &Path,
         snap_dir: &Path,
         spec: CoreVmmBootSpec,
-        resume: bool,
+        (resume, generation): (bool, Option<[u8; 16]>),
     ) -> FabricResult<()> {
         let alive = self.is_worker_alive(vm_id).await;
         if !alive || !api_socket.exists() {
@@ -220,6 +221,7 @@ impl CoreVmmDriver {
                 snap_dir: snap_dir.display().to_string(),
                 spec,
                 resume,
+                generation,
             },
         )? {
             CoreVmmWorkerResp::Ack => Ok(()),

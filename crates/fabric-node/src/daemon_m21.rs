@@ -271,6 +271,34 @@ pub(crate) struct CoreVmmMigStaging {
     pub origin: GuestOrigin,
 }
 
+/// A `core.vmm` VM that goes on on this host from a snapshot.
+pub(crate) struct NewCoreVmm {
+    /// The host that sends the snapshot.
+    pub(crate) source_host: HostId,
+    pub(crate) dst_vm_id: [u8; 16],
+    pub(crate) room: GuestRoom,
+    pub(crate) vm_name: String,
+    pub(crate) vcpus: u32,
+    pub(crate) memory_bytes: u64,
+    /// The size of the disk that comes block by block to the one of its name here, or 0 for a VM that has none or gets it otherwise.
+    pub(crate) disk_size: u64,
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) persistent: bool,
+    pub(crate) unmodified: bool,
+    pub(crate) enable_gpu: bool,
+    pub(crate) cmdline: String,
+    pub(crate) for_shadow: bool,
+    pub(crate) origin: GuestOrigin,
+}
+
+/// The id of a VM that goes on on this host because of `reason`.
+pub(crate) fn new_core_vmm_id(reason: &str) -> [u8; 16] {
+    let hash = blake3::hash(format!("core.vmm/dst/{reason}/{}", BootTime::now().as_millis()).as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash.as_bytes()[..16]);
+    id
+}
+
 fn short_unix_sock(slot_dir: &Path, stem: &str, id_hex: &str, suffix: &str) -> PathBuf {
     let cand = slot_dir.join(format!("{stem}.{suffix}"));
     if cand.as_os_str().len() <= 85 {
@@ -747,7 +775,7 @@ impl FabricDaemon {
     }
 
     pub(crate) fn remove_core_vmm_slot_dir(&self, vm_id_hex: &str) {
-        let slot_dir = self.config.state_dir.join("core-vmm").join(vm_id_hex);
+        let slot_dir = self.core_vmm_slot_dir(vm_id_hex);
         if slot_dir.exists() {
             let _ = fs::remove_dir_all(&slot_dir);
         }
@@ -854,25 +882,72 @@ impl FabricDaemon {
         self.drop_shadow(&req.vm_name, |_| true).await;
         let (vcpus, memory_bytes) = (req.vcpus.max(1), req.memory_bytes.max(64 * 1024 * 1024));
         let room = self.admit_running_guest(Some(&req.vm_name), vcpus, memory_bytes, Some(&moving)).await?;
-        let dst_vm_id = *blake3::hash(
-            format!("core.vmm/dst/{}/{}", req.mig_id, BootTime::now().as_millis()).as_bytes(),
-        )
-        .as_bytes()[..16]
-            .as_chunks::<16>()
-            .0
-            .first()
-            .expect("16 bytes");
-        let dst_vm_id_hex = hex_encode(&dst_vm_id);
-        let slot_dir = self.config.state_dir.join("core-vmm").join(&dst_vm_id_hex);
+        let staged = self
+            .stage_core_vmm(NewCoreVmm {
+                source_host: sender,
+                dst_vm_id: new_core_vmm_id(&req.mig_id),
+                room,
+                vm_name: req.vm_name.clone(),
+                vcpus,
+                memory_bytes,
+                disk_size: req.disk_size,
+                workspace_id: req.workspace_id,
+                persistent: req.persistent,
+                unmodified: req.unmodified,
+                enable_gpu: req.enable_gpu,
+                cmdline: req.cmdline,
+                for_shadow: req.for_shadow,
+                origin: moving.origin,
+            })
+            .await?;
+        let dst_vm_id_hex = staged.dst_vm_id_hex.clone();
+        if let Err(e) = ensure_ram_file_len(&staged.snap_dir.join("memory.raw"), memory_bytes) {
+            self.cleanup_core_vmm_staging_entry(staged).await;
+            return Err(e);
+        }
+        let existing_disk_hashes = staged
+            .disk_path
+            .as_deref()
+            .and_then(|p| hash_disk_blocks_1mb(p).ok())
+            .map(|(_, h)| h)
+            .unwrap_or_default();
+        self.core_vmm_mig_staging.lock().await.insert(req.mig_id.clone(), staged);
+        if req.for_shadow {
+            let primary = (req.shadow_peer_node.as_deref().unwrap_or_default(), sender);
+            self.begin_shadow(&req.vm_name, &req.mig_id, primary).await?;
+        }
+        Ok(CoreVmmMigBeginResp {
+            dst_vm_id_hex,
+            existing_disk_hashes,
+        })
+    }
+
+    /// The directory of the `core.vmm` VM `vm_id_hex` of this host.
+    pub(crate) fn core_vmm_slot_dir(&self, vm_id_hex: &str) -> PathBuf {
+        self.config.state_dir.join("core-vmm").join(vm_id_hex)
+    }
+
+    /// Get everything ready that `new` needs to go on here from a snapshot, which is still to come. Nothing of it is left after an error.
+    pub(crate) async fn stage_core_vmm(&self, new: NewCoreVmm) -> FabricResult<CoreVmmMigStaging> {
+        let dst_vm_id_hex = hex_encode(&new.dst_vm_id);
+        let staged = self.stage_core_vmm_in(self.core_vmm_slot_dir(&dst_vm_id_hex), new).await;
+        if staged.is_err() {
+            self.remove_core_vmm_slot_dir(&dst_vm_id_hex);
+        }
+        staged
+    }
+
+    async fn stage_core_vmm_in(&self, slot_dir: PathBuf, new: NewCoreVmm) -> FabricResult<CoreVmmMigStaging> {
+        let dst_vm_id_hex = hex_encode(&new.dst_vm_id);
         let snap_dir = slot_dir.join("mig-snap");
         fs::create_dir_all(&snap_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir mig-snap: {e}")))?;
-        let ws_dir = self.config.state_dir.join("workspaces").join(if req.persistent {
-            req.vm_name.clone()
+        let workspace_dir = self.config.state_dir.join("workspaces").join(if new.persistent {
+            &new.vm_name
         } else {
-            dst_vm_id_hex.clone()
+            &dst_vm_id_hex
         });
-        fs::create_dir_all(&ws_dir)
+        fs::create_dir_all(&workspace_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir ws_dir: {e}")))?;
 
         let api_socket = short_unix_sock(&slot_dir, "api", &dst_vm_id_hex, "sock");
@@ -881,7 +956,7 @@ impl FabricDaemon {
         let serial_log = slot_dir.join("serial.log");
 
         #[cfg(unix)]
-        let (fleet_socket, fleet_listener) = if req.unmodified {
+        let (fleet_socket, fleet_listener) = if new.unmodified {
             (None, None)
         } else {
             let (fp, fl) = Self::bind_guest_fleet_listener(&vsock_socket)?;
@@ -890,76 +965,44 @@ impl FabricDaemon {
         #[cfg(not(unix))]
         let (fleet_socket, fleet_listener): (Option<PathBuf>, Option<()>) = (None, None);
 
-        let disk_path = if req.disk_size > 0 {
+        let disk_path = if new.disk_size > 0 {
             let p = self
                 .config
                 .state_dir
                 .join("disks")
-                .join(format!("{}.ext4", req.vm_name));
-            clone_base_disk_if_missing(self.host_caps.default_rootfs.as_deref(), &p, req.disk_size)?;
+                .join(format!("{}.ext4", new.vm_name));
+            clone_base_disk_if_missing(self.host_caps.default_rootfs.as_deref(), &p, new.disk_size)?;
             Some(p)
         } else {
             None
         };
-        let existing_disk_hashes = disk_path
-            .as_deref()
-            .and_then(|p| hash_disk_blocks_1mb(p).ok())
-            .map(|(_, h)| h)
-            .unwrap_or_default();
-
-        if let Err(e) = ensure_ram_file_len(
-            &snap_dir.join("memory.raw"),
-            req.memory_bytes.max(64 * 1024 * 1024),
-        ) {
-            self.remove_core_vmm_slot_dir(&dst_vm_id_hex);
-            return Err(e);
-        }
-        if let Err(e) = self
-            .core_vmm_driver
-            .spawn_worker(&dst_vm_id_hex, &api_socket)
-            .await
-        {
-            self.remove_core_vmm_slot_dir(&dst_vm_id_hex);
-            return Err(e);
-        }
-
-        self.core_vmm_mig_staging.lock().await.insert(
-            req.mig_id.clone(),
-            CoreVmmMigStaging {
-                source_host: sender,
-                dst_vm_id,
-                room,
-                dst_vm_id_hex: dst_vm_id_hex.clone(),
-                vm_name: req.vm_name.clone(),
-                vcpus: req.vcpus.max(1),
-                memory_bytes: req.memory_bytes.max(64 * 1024 * 1024),
-                disk_size: req.disk_size,
-                workspace_id: req.workspace_id,
-                persistent: req.persistent,
-                unmodified: req.unmodified,
-                enable_gpu: req.enable_gpu,
-                cmdline: req.cmdline,
-                snap_dir,
-                api_socket,
-                disk_path,
-                workspace_dir: ws_dir,
-                vsock_socket,
-                net_socket,
-                fleet_socket,
-                fleet_listener,
-                serial_log,
-                created_at_boot_ms: BootTime::now().as_millis(),
-                for_shadow: req.for_shadow,
-                origin: moving.origin,
-            },
-        );
-        if req.for_shadow {
-            let primary = (req.shadow_peer_node.as_deref().unwrap_or_default(), sender);
-            self.begin_shadow(&req.vm_name, &req.mig_id, primary).await?;
-        }
-        Ok(CoreVmmMigBeginResp {
+        self.core_vmm_driver.spawn_worker(&dst_vm_id_hex, &api_socket).await?;
+        Ok(CoreVmmMigStaging {
+            source_host: new.source_host,
+            dst_vm_id: new.dst_vm_id,
+            room: new.room,
             dst_vm_id_hex,
-            existing_disk_hashes,
+            vm_name: new.vm_name,
+            vcpus: new.vcpus,
+            memory_bytes: new.memory_bytes,
+            disk_size: new.disk_size,
+            workspace_id: new.workspace_id,
+            persistent: new.persistent,
+            unmodified: new.unmodified,
+            enable_gpu: new.enable_gpu,
+            cmdline: new.cmdline,
+            snap_dir,
+            api_socket,
+            disk_path,
+            workspace_dir,
+            vsock_socket,
+            net_socket,
+            fleet_socket,
+            fleet_listener,
+            serial_log,
+            created_at_boot_ms: BootTime::now().as_millis(),
+            for_shadow: new.for_shadow,
+            origin: new.origin,
         })
     }
 
@@ -1062,6 +1105,35 @@ impl FabricDaemon {
         } else {
             None
         };
+        let restore_ms = match self.restore_core_vmm(&st, resume, None).await {
+            Ok(restore_ms) => restore_ms,
+            Err(e) => {
+                self.cleanup_core_vmm_staging_entry(st).await;
+                return Err(e);
+            }
+        };
+        let info = self.track_restored_core_vmm(st, gpu, None).await?;
+        self.publish_vip_and_lease(
+            info.vm_name.as_deref().unwrap_or(&info.vm_id_hex),
+            &info.vm_id_hex,
+            info.vcpus,
+            info.memory_bytes,
+            info.workspace_id.clone(),
+            info.persistent == Some(true),
+            info.enable_gpu == Some(true),
+            None,
+        )
+        .await;
+        Ok((info, restore_ms))
+    }
+
+    /// Start the VM of `st` from its snapshot, which is removed. One that is a copy gets a `generation`. Returns how many milliseconds it took.
+    pub(crate) async fn restore_core_vmm(
+        &self,
+        st: &CoreVmmMigStaging,
+        resume: bool,
+        generation: Option<[u8; 16]>,
+    ) -> FabricResult<u64> {
         let t0 = Instant::now();
         let spec = self.build_core_vmm_boot_spec(
             // The memory of the guest has its kernel, so this host needs none.
@@ -1081,17 +1153,24 @@ impl FabricDaemon {
             None,
             st.origin.elasticity,
         );
-        if let Err(e) = self
-            .core_vmm_driver
-            .restore(&st.dst_vm_id_hex, &st.api_socket, &st.snap_dir, spec, resume)
-            .await
-        {
-            self.cleanup_core_vmm_staging_entry(st).await;
-            return Err(e);
-        }
+        self.core_vmm_driver
+            .restore(&st.dst_vm_id_hex, &st.api_socket, &st.snap_dir, spec, (resume, generation))
+            .await?;
         let _ = fs::remove_dir_all(&st.snap_dir);
-        let restore_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        Ok(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
 
+    /// Count the VM of `st`, which was started from its snapshot, among those of this host, and serve its guest. `ephemeral_rootfs` is its disk if that goes with it.
+    ///
+    /// # Errors
+    ///
+    /// If one of its name runs here already. Nothing of it is left then.
+    pub(crate) async fn track_restored_core_vmm(
+        &self,
+        st: CoreVmmMigStaging,
+        gpu: Option<GpuLease>,
+        ephemeral_rootfs: Option<PathBuf>,
+    ) -> FabricResult<DaemonVmInfo> {
         let fleet_shutdown = Arc::new(StopSignal::default());
         let last_local_ws_hash = compute_local_ws_hash(&st.workspace_dir, owner_store(false)).ok();
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
@@ -1151,7 +1230,7 @@ impl FabricDaemon {
                     fleet_socket: st.fleet_socket,
                     fleet_shutdown: Some(Arc::clone(&fleet_shutdown)),
                     workspace_dir: Some(st.workspace_dir.clone()),
-                    ephemeral_rootfs: None,
+                    ephemeral_rootfs,
                     interactive: !st.unmodified,
                     last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                     last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
@@ -1172,18 +1251,7 @@ impl FabricDaemon {
         if !st.unmodified {
             self.watch_workspace(&st.dst_vm_id_hex).await;
         }
-        self.publish_vip_and_lease(
-            &st.vm_name,
-            &st.dst_vm_id_hex,
-            st.vcpus,
-            st.memory_bytes,
-            st.workspace_id,
-            st.persistent,
-            st.enable_gpu,
-            None,
-        )
-        .await;
-        Ok((info, restore_ms))
+        Ok(info)
     }
 
     /// End the `shadow_live` session of `vm_name`, if this host is its primary, so that the VM can stop, move or run on without its shadow.

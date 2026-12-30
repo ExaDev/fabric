@@ -710,14 +710,15 @@ impl CoreVmmInstance {
 
     /// Cold-boot a real ARM64 Linux kernel directly on HVF or KVM, from the open files that `spec` names.
     pub fn boot(spec: &CoreVmmBootSpec, files: HostFiles) -> Result<Self, String> {
-        Self::create_inner(spec, files, None, None, true)
+        Self::create_inner(spec, files, None, None, None, true)
     }
 
-    /// Restore a portable `CoreVmmSnapshot` + raw guest RAM image on either OS (`macOS ARM64` <-> `Linux ARM64`).
+    /// Restore a portable `CoreVmmSnapshot` + raw guest RAM image on either OS (`macOS ARM64` <-> `Linux ARM64`). A VM that gets a `generation` is a copy, and its guest learns of it before anything else.
     pub fn restore(
         spec: &CoreVmmBootSpec,
         mut files: HostFiles,
         resume: bool,
+        generation: Option<[u8; 16]>,
     ) -> Result<Self, String> {
         let state_raw = read_whole(&mut files, HostFile::State)?;
         let snap: CoreVmmSnapshot = minicbor::decode(&state_raw)
@@ -736,13 +737,14 @@ impl CoreVmmInstance {
             base: files.file(HostFile::Ram)?,
             hotplug: files.take(HostFile::HotplugRam).map(File::from),
         };
-        Self::create_inner(spec, files, Some((snap, ram)), None, resume)
+        Self::create_inner(spec, files, Some((snap, ram)), generation, None, resume)
     }
 
     fn create_inner(
         spec: &CoreVmmBootSpec,
         mut files: HostFiles,
         restore: Option<(CoreVmmSnapshot, SavedRam)>,
+        generation: Option<[u8; 16]>,
         pager: Option<Arc<dyn RemoteRamPager>>,
         start_running: bool,
     ) -> Result<Self, String> {
@@ -776,7 +778,7 @@ impl CoreVmmInstance {
             all(target_os = "linux", target_arch = "aarch64")
         )))]
         {
-            let _ = (spec, &mut files, restore, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len, ipa_bits, hidden_coherence, cmdline);
+            let _ = (spec, &mut files, restore, generation, pager, start_running, aligned_mem, baseline, profile, vcpus_count, hotplug_len, ipa_bits, hidden_coherence, cmdline);
             Err("core.vmm requires macOS or Linux aarch64".to_string())
         }
 
@@ -853,6 +855,9 @@ impl CoreVmmInstance {
             if let Some((ref snap, _)) = restore {
                 mb_inner.restore(&snap.devices, &memory)?;
                 spi.restore(&snap.gic.spi_line_levels);
+            }
+            if let Some(generation) = generation {
+                mb_inner.vmgenid.restore(&generation);
             }
             memory.map_content(CORE_VMM_VMGENID_BASE, &mb_inner.vmgenid.snapshot())?;
             let mb = Arc::new(Mutex::new(mb_inner));
@@ -1308,6 +1313,10 @@ impl CoreVmmInstance {
                 }
             }
 
+            // The interrupt controller has its state by now, which would have taken the place of this.
+            if generation.is_some() {
+                mb.lock().map_err(|_| "a vCPU panicked")?.vmgenid.notify();
+            }
             if start_running && restore.is_some() {
                 ctrl.pause.store(false, Ordering::SeqCst);
                 ctrl.wake_all();
