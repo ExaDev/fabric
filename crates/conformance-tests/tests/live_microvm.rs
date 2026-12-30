@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -979,6 +979,58 @@ async fn microvms_reach_each_other_by_the_addresses_of_their_fabric() {
     reaches(&one, &web, &mover_vip).await;
     reaches(&other, &new_vm_id_hex, &web_vip).await;
     reaches(&other, &db, &mover_vip).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs on two hosts: see the head of this file"]
+async fn microvms_of_two_fabrics_reach_each_other_under_accepted_peering_grants() {
+    let one = Host::with_tunnel("one").await;
+    let other = Host::with_tunnel("other").await;
+    one.enrol(&other, false).await;
+    other.enrol(&one, false).await;
+    let joined = other.ask(DaemonControlReq::JoinPeer { addr: one.status().await.listen_addr }).await;
+    assert!(!matches!(joined, DaemonControlResp::Error { .. }), "{joined:?}");
+    assert_ne!(one.status().await.fabric_id_hex, other.status().await.fabric_id_hex);
+
+    // A guest has the address of its fabric over IPv6.
+    let boot = async |host: &Host, name: &str| host.boot_on(name, None, "FABRIC_TEST_KERNEL_IPV6").await;
+    let (web, cache, db) = (boot(&one, "web").await, boot(&one, "cache").await, boot(&other, "db").await);
+    let (web_vip, db_vip) = (one.vip("web").await, other.vip("db").await);
+    let is_answered = async |vm: &str| {
+        let ping = ["/bin/busybox", "ping", "-6", "-c", "1", "-W", "2", db_vip.as_str()];
+        one.run(vm, None, &ping).await.exit_code == 0
+    };
+    reaches(&one, &cache, &web_vip).await;
+    assert!(!is_answered(&web).await, "the fabrics agreed on nothing");
+
+    // Each side offers the address of its own microVM, and the other side accepts it.
+    for (from, to, vm_name) in [(&one, &other, "web"), (&other, &one, "db")] {
+        let offer = DaemonControlReq::OfferPeering { peer: to.name.into(), vm_name: vm_name.into(), valid_ms: 3_600_000 };
+        let offered = from.ask(offer).await;
+        let DaemonControlResp::PeeringGrants(offered) = &offered else { panic!("{offered:?}") };
+        assert!(!is_answered(&web).await, "the grant for {vm_name} is only an offer");
+        let accepted = to.ask(DaemonControlReq::AcceptPeering { grant_id_hex: offered[0].grant_id_hex.clone() }).await;
+        let DaemonControlResp::PeeringGrants(accepted) = &accepted else { panic!("{accepted:?}") };
+        assert!(accepted[0].accepted, "{accepted:?}");
+    }
+    reaches(&one, &web, &db_vip).await;
+    reaches(&other, &db, &web_vip).await;
+    assert!(!is_answered(&cache).await, "no grant names this microVM");
+
+    let host_id_hex = one.status().await.host_id_hex;
+    let revoked = other.ask(DaemonControlReq::RevokePeer { host_id_hex }).await;
+    assert!(matches!(revoked, DaemonControlResp::EnrolledPeers(_)), "{revoked:?}");
+    // Its own guests are told too, and send what goes to that address elsewhere again.
+    let route = format!("{:032x} 80 ", u128::from(web_vip.parse::<Ipv6Addr>().unwrap()));
+    for _ in 0..TRIES {
+        let routes = other.run(&db, None, &["/bin/busybox", "cat", "/proc/net/ipv6_route"]).await;
+        assert_eq!(routes.exit_code, 0, "{routes:?}");
+        if !is_answered(&web).await && !routes.stdout.contains(&route) {
+            return;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("a microVM of a revoked peer is still answered, or still has the route");
 }
 
 #[tokio::test(flavor = "multi_thread")]
