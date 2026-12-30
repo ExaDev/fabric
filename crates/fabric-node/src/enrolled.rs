@@ -60,7 +60,12 @@ impl EnrolledPeers {
 
     /// Whether `host` said last that it is of another fabric, where leases and microVMs of this one have no business. A host that never said so counts as one of this fabric, because a host that took its silent peers for strangers would decide alone on every lease.
     pub(crate) fn is_foreign(&self, host: &HostId) -> bool {
-        self.fabrics.read().unwrap_or_else(PoisonError::into_inner).get(host).is_some_and(|fabric| *fabric != self.own)
+        self.fabric_of(host) != self.own
+    }
+
+    /// The fabric that `host` counts as one of, which may be this host itself.
+    pub(crate) fn fabric_of(&self, host: &HostId) -> FabricId {
+        self.fabrics.read().unwrap_or_else(PoisonError::into_inner).get(host).copied().unwrap_or(self.own)
     }
 
     /// The peers that count as hosts of this fabric.

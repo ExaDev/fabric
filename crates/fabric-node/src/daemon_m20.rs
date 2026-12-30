@@ -756,7 +756,7 @@ impl FabricDaemon {
     /// Sends `news` to every peer without waiting for it. One that does not get it learns it by gossip.
     pub(crate) async fn announce(&self, news: &ClusterLeaseSyncPayload) {
         if let Ok(enc) = minicbor::to_vec(news) {
-            let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+            let peers = self.member_entries().await;
             let daemon = self.clone();
             tokio::spawn(async move {
                 for peer in peers {

@@ -194,7 +194,7 @@ enum SubCmd {
         /// What `fabric owner certify` printed for the owner.
         #[arg(long, requires = "owner")]
         certificate: Option<String>,
-        /// Fabric that this host joins, as `fabric daemon-status` shows it on the peer. An enrolment with an owner brings it along with the challenge.
+        /// Fabric that this host joins, as `fabric daemon-status` shows it on the peer. An enrolment with an owner brings it along with the challenge. Only hosts of one fabric take over each other's microVMs.
         #[arg(long, value_parser = FabricId::from_hex)]
         fabric: Option<FabricId>,
     },

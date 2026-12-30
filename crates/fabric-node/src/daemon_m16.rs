@@ -374,7 +374,7 @@ impl FabricDaemon {
             }
         }
 
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.member_entries().await;
         let total_shards = usize::from(DEFAULT_PARITY_K) + usize::from(DEFAULT_PARITY_M);
         let mut blocks_synced = 0u64;
 
@@ -516,7 +516,7 @@ impl FabricDaemon {
             fencing_token,
             ..earlier.clone()
         };
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.peer_entries().await;
         self.write_durable_disk(&restored, &peers).await?;
         self.commit_disk_root(&restored, &peers).await
     }
@@ -724,6 +724,15 @@ impl FabricDaemon {
         sender_host_id: HostId,
         incoming: ClusterLeaseSyncPayload,
     ) -> ClusterLeaseSyncPayload {
+        // No error, because a host that got one would take this one for lost.
+        if self.authorized_peers.is_foreign(&sender_host_id) {
+            return ClusterLeaseSyncPayload { leases: Vec::new(), vips: Vec::new(), decided: Vec::new() };
+        }
+        // A host of this fabric may not have heard yet that another one is not of it.
+        let ClusterLeaseSyncPayload { mut leases, mut vips, decided } = incoming;
+        leases.retain(|lease| !self.authorized_peers.is_foreign(&lease.owner_host_id));
+        vips.retain(|record| !self.authorized_peers.is_foreign(&record.owner_host_id));
+        let incoming = ClusterLeaseSyncPayload { leases, vips, decided };
         let now_ms = BootTime::now().as_millis();
         self.vm_leases.learn(incoming.decided).await;
         self.merge_vips(sender_host_id, incoming.vips).await;
@@ -770,7 +779,7 @@ impl FabricDaemon {
             std::env::consts::ARCH.to_string(),
         )];
         // A host that takes no guest could not start the microVM.
-        for p in self.peers.lock().await.values().filter(|p| !self.is_closed(&p.meta)) {
+        for p in self.member_entries().await.iter().filter(|p| !self.is_closed(&p.meta)) {
             all_nodes.push((p.meta.host_id, p.meta.node_name.clone(), p.meta.arch.clone()));
         }
 
@@ -927,7 +936,7 @@ impl FabricDaemon {
                 return;
             }
         };
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.member_entries().await;
         for peer in peers {
             let sent = self.call_peer_entry(&peer, PeerFrameOp::ClusterLeaseSync, bytes.clone());
             if let Err(e) = sent.await {
@@ -955,7 +964,7 @@ impl FabricDaemon {
         let Ok(enc) = minicbor::to_vec(&payload_obj) else {
             return;
         };
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.member_entries().await;
         let mut live_peer_ids = BTreeSet::new();
         let mut live_peers: Vec<(HostId, String, String)> = Vec::new();
         for peer in &peers {

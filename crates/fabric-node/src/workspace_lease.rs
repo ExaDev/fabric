@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, WorkspaceSyncPushReq};
+use crate::daemon::{FabricDaemon, PeerFrameOp, WorkspaceSyncPushReq};
 use crate::held_lease::HeldLease;
 use crate::lease_grant::LeaseKey;
 use crate::vm_lease::next_token;
@@ -208,7 +208,7 @@ impl FabricDaemon {
         let op = PeerFrameOp::WorkspaceLatest;
         let request = minicbor::to_vec(id)
             .map_err(|e| FabricError::InvalidState(format!("encode WorkspaceLatest: {e}")))?;
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.member_entries().await;
         let mut asked = JoinSet::new();
         for peer in peers.into_iter().filter(|peer| peer.check_understands(op).is_ok()) {
             let (daemon, request) = (self.clone(), request.clone());

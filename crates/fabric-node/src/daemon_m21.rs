@@ -1327,7 +1327,7 @@ impl FabricDaemon {
                     .and_then(|(l, _)| l.standby_shadow_node.clone()),
             };
 
-            let all_peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+            let all_peers = self.member_entries().await;
             let mut direct_under_2ms = 0usize;
             let mut vmm_peers: Vec<(String, u64)> = Vec::new();
             let links = match self.paths.measure(&all_peers).await {

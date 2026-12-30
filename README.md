@@ -47,6 +47,12 @@ Standalone binaries, `.pkg`/`.dmg`, `.deb`/`.rpm`, `.msi`, and `SHA256SUMS` are 
 
 A host runs commands of the fleet in a microVM or in a process sandbox, and refuses a command that can have neither. On macOS the sandbox is part of the system. On Linux it is [bubblewrap](https://github.com/containers/bubblewrap), which needs unprivileged user namespaces; the `.deb` and `.rpm` packages recommend it, and other installations need `/usr/bin/bwrap`.
 
+### Hosts of one fabric
+
+A host starts as a fabric of its own. Hosts that are to take over each other's microVMs have to be of one fabric. `fabric enroll-peer <host> --fabric <id>` has this host join the fabric whose id `fabric daemon-status` shows on the other one, from the next start of `fabricd` on. An enrolment with an owner brings the id along. A host with microVMs joins no other fabric, so join first. `FABRIC_ID` of `fabricd` sets the id instead.
+
+Hosts of different fabrics can enrol each other to run commands and to lend swap. What a fabric keeps under the name of a microVM or a workspace stays in it: leases, disks and shared workspaces. A microVM neither moves nor fails over into another fabric, no host of one decides on a lease or keeps the shadow of a microVM of another, and each can have a microVM of the same name.
+
 ### Network between microVMs (Linux)
 
 The microVMs of one fabric that Cloud Hypervisor runs reach each other by IPv6 over WireGuard on every Linux host where `FABRIC_TUNNEL_FILTER` of `fabricd` names the packet filter, which the `.deb` and `.rpm` packages install:

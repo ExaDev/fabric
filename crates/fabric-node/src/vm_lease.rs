@@ -364,6 +364,10 @@ impl FabricDaemon {
         };
         let vote = {
             let mut ledger = lock(&self.vm_leases.ledger);
+            // This host goes on to decide on a lease that it has on record, so that a microVM keeps running when one of its authorities turns out to be of another fabric. It begins with none, because it may have a lease of that name itself.
+            if self.authorized_peers.is_foreign(&sender) && ledger.recorded(ask.key()).is_none() {
+                return Ok(LeaseVote { verdict: Verdict::OtherAuthorities, recorded: None });
+            }
             if ledger.contradicts(ask, known.as_ref().map(|known| &known.authorities)) {
                 return Ok(LeaseVote { verdict: Verdict::OtherAuthorities, recorded: None });
             }
@@ -412,17 +416,14 @@ impl FabricDaemon {
         let known = lock(&leases.known).get(&key).cloned();
         // Nobody can have taken it from this host, and the other authority may be off.
         if let Some(Known { authorities, token, .. }) =
-            known.clone().filter(|known| known.is_held && known.authorities.current.len() < AUTHORITIES)
+            known.filter(|known| known.is_held && known.authorities.current.len() < AUTHORITIES)
         {
             let granted_at = Some(BootTime::now());
             let held = Held { token, authorities, granted_at, is_leaving: false, is_stopped: false, standby: None };
             lock(&leases.held).insert(vm_name.to_owned(), held);
             return Ok(busy);
         }
-        let (authorities, token) = match known {
-            Some(known) => (known.authorities, known.token),
-            None => (self.wanted_authorities(&key)?.into(), FencingToken::new(0, 0)),
-        };
+        let (authorities, token) = self.authorities_for(&key)?;
         let asker = self.lease_asker();
         let taken = take_lease(&asker, &key, &authorities, token, DEFAULT_VM_LEASE_TTL_MS).await;
         let taken = taken.inspect_err(|_| leases.waits.store(true, Ordering::Release))?;
@@ -618,6 +619,11 @@ impl FabricDaemon {
     ) -> FabricResult<Option<Authorities>> {
         let Authorities { current, next, .. } = authorities;
         let wanted = self.wanted_authorities(key)?;
+        if self.authorized_peers.members().is_empty() {
+            // Nobody else in this fabric can take the lease, so it does not have to wait for hosts of others.
+            let alone = Authorities::from(wanted).or_after(authorities);
+            return Ok((alone != *authorities).then_some(alone));
+        }
         // A lease that runs out does not go back to authorities that never let it.
         let stays = wanted.len() < AUTHORITIES || wanted == *current;
         Ok(match next {
@@ -662,9 +668,28 @@ impl FabricDaemon {
 
     /// The authorities of `key` that the members of the fabric call for by now.
     pub(crate) fn wanted_authorities(&self, key: &LeaseKey) -> FabricResult<Vec<HostId>> {
-        let mut members = self.authorized_peers.all();
+        let mut members = self.authorized_peers.members();
         members.insert(self.identity.host_id);
         authorities_of(key, &members)
+    }
+
+    /// Whom to ask for the lease `key`, which this host does not have, and the highest token that it knows of.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidState` when the key cannot be encoded.
+    pub(crate) fn authorities_for(&self, key: &LeaseKey) -> FabricResult<(Authorities, FencingToken)> {
+        let decided = self.vm_leases.decided(key);
+        let wanted = Authorities::from(self.wanted_authorities(key)?);
+        if self.authorized_peers.members().is_empty() {
+            // Nobody else in this fabric can have the lease, so what hosts of other fabrics decided on under this name does not count, whether this host only heard of it or has it on record.
+            let recorded = lock(&self.vm_leases.ledger).recorded(key).map(|lease| Decided { authorities: lease.authorities.clone(), token: lease.token });
+            let known = decided.into_iter().chain(recorded);
+            return Ok(known.fold((wanted, FencingToken::new(0, 0)), |(alone, token), known| {
+                (alone.or_after(&known.authorities), token.max(known.token))
+            }));
+        }
+        Ok(decided.map_or((wanted, FencingToken::new(0, 0)), |decided| (decided.authorities, decided.token)))
     }
 
     /// Whether each of `hosts` is connected and knows of leases.
