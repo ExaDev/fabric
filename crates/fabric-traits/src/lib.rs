@@ -116,8 +116,10 @@ pub enum UnderlayMedium {
     UsbNcm,
     /// A cable straight between two Ethernet adapters.
     DirectEthernet,
-    /// A LAN or Wi-Fi segment shared with the peer.
+    /// A LAN shared with the peer, which this end is on by a cable.
     Lan,
+    /// A LAN shared with the peer, which this end is on by Wi-Fi.
+    Wifi,
     /// A path that leaves the site through a router or an overlay.
     Wan,
 }
@@ -127,7 +129,7 @@ impl UnderlayMedium {
     pub const fn link_tier(self) -> PairwiseLinkTier {
         match self {
             Self::Thunderbolt | Self::UsbNcm => PairwiseLinkTier::ThunderboltUsb4,
-            Self::DirectEthernet | Self::Lan => PairwiseLinkTier::LanDirect,
+            Self::DirectEthernet | Self::Lan | Self::Wifi => PairwiseLinkTier::LanDirect,
             Self::Wan => PairwiseLinkTier::WanDirect,
         }
     }
@@ -136,7 +138,15 @@ impl UnderlayMedium {
     pub const fn is_direct_cable(self) -> bool {
         match self {
             Self::Thunderbolt | Self::UsbNcm | Self::DirectEthernet => true,
-            Self::Lan | Self::Wan => false,
+            Self::Lan | Self::Wifi | Self::Wan => false,
+        }
+    }
+
+    /// Whether this end of a link inside the site is on a cable. The other end may still be on Wi-Fi.
+    pub const fn is_wired(self) -> bool {
+        match self {
+            Self::Thunderbolt | Self::UsbNcm | Self::DirectEthernet | Self::Lan => true,
+            Self::Wifi | Self::Wan => false,
         }
     }
 }
