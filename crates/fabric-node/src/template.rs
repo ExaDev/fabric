@@ -17,6 +17,7 @@ use fabric_vmm::core_vmm::protocol::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 use minicbor::{Decode, Encode};
 use serde_json::Value;
 
+use crate::checkpoints::TEMPLATES;
 use crate::daemon::{DaemonVmInfo, FabricDaemon, hex_encode};
 use crate::daemon_m19::clone_disk_cow_or_copy;
 use crate::daemon_m20::{LiveMigBeginReq, LiveMigStaging};
@@ -267,7 +268,7 @@ impl FabricDaemon {
         let snapshot = self.core_vmm_slot_dir(&vm_id_hex).join("template");
         let (disk, workspace_dir) = (self.disk_of_clone(&vm_id_hex), self.config.state_dir.join("workspaces").join(&vm_id_hex));
         let staged = async {
-            let parts = self.materialise_template(template, &snapshot).await?;
+            let parts = self.stage_template(template, &snapshot, &disk).await?;
             let own = parts.core_vmm.ok_or_else(|| FabricError::InvalidState("a template of core.vmm lacks its command line".into()))?;
             let new = NewCoreVmm {
                 source_host: self.identity.host_id,
@@ -298,7 +299,8 @@ impl FabricDaemon {
             }
         };
         staged.snap_dir = snapshot;
-        let started = self.start_core_vmm_clone(&mut staged, &disk, workspace).await;
+        staged.disk_path = disk.exists().then(|| disk.clone());
+        let started = self.start_core_vmm_clone(&staged, workspace).await;
         let tracked = match started {
             Ok(()) => {
                 let ephemeral = staged.disk_path.clone();
@@ -318,14 +320,12 @@ impl FabricDaemon {
     /// [`Self::start_clone`] for a guest of `core.vmm`, whose snapshot is there already. It has a network of its own, in which each guest has the same addresses.
     async fn start_core_vmm_clone(
         &self,
-        staged: &mut CoreVmmMigStaging,
-        disk: &Path,
+        staged: &CoreVmmMigStaging,
         workspace: Option<WorkspaceBundleManifest>,
     ) -> FabricResult<()> {
         if let Some(workspace) = &workspace {
             self.hydrate_workspace_dir(&staged.workspace_dir, crate::workspace::owner_store(false), workspace).await?;
         }
-        staged.disk_path = take_disk(&staged.snap_dir, disk)?;
         let mut generation = [0; 16];
         getrandom::fill(&mut generation).map_err(|e| FabricError::Transport(format!("draw a generation for a clone: {e}")))?;
         self.restore_core_vmm(staged, true, Some(generation)).await?;
@@ -333,15 +333,31 @@ impl FabricDaemon {
         Self::set_apart(&staged.vsock_socket, changes, async { Ok(()) }).await
     }
 
-    /// Write the snapshot that `template` is to `dir`, which it makes, and return what else a clone needs.
-    async fn materialise_template(&self, template: CheckpointNode, dir: &Path) -> FabricResult<Parts> {
-        let target = dir.to_owned();
+    /// Write the snapshot that `template` is to `dir`, which it makes, but its disk to `disk` if it has one, and return what else a clone needs. The memory in `dir` is the one of every clone of the template, so nothing may write to it.
+    async fn stage_template(&self, template: CheckpointNode, dir: &Path, disk: &Path) -> FabricResult<Parts> {
+        let ready = self.config.state_dir.join(TEMPLATES).join(hex_encode(&template.cas_root.0));
+        let layout = template.vm_abi().and_then(vm_snapshot::Layout::of);
+        let layout = layout.ok_or_else(|| FabricError::InvalidState("a template is a snapshot of a VM".into()))?;
+        let (dir, disk) = (dir.to_owned(), disk.to_owned());
         self.with_checkpoints(move |daemon, runtime, dag| {
-            runtime.block_on(dag.materialise(daemon.checkpoint_stores(), &template, &target))
+            let mut templates = daemon.templates.blocking_read();
+            while !ready.exists() {
+                drop(templates);
+                let making = daemon.templates.blocking_write();
+                if !ready.exists() {
+                    let partial = ready.with_extension("partial");
+                    if let Some(all) = ready.parent() {
+                        fs::create_dir_all(all).map_err(failed("make the directory of the templates"))?;
+                    }
+                    runtime.block_on(dag.materialise(daemon.checkpoint_stores(), &template, &partial))?;
+                    fs::rename(&partial, &ready).map_err(failed("keep a template"))?;
+                }
+                drop(making);
+                templates = daemon.templates.blocking_read();
+            }
+            stage_files(&ready, layout, &dir, &disk)
         })
-        .await?;
-        let parts = fs::read(dir.join(PARTS)).map_err(failed("read a part of a template"))?;
-        minicbor::decode(&parts).map_err(|e| FabricError::InvalidState(format!("decode the parts of a template: {e}")))
+        .await
     }
 
     /// What makes the guest of the clone `vm_id` one of its own, which gets the hardware `addresses`.
@@ -360,7 +376,7 @@ impl FabricDaemon {
     /// Start the guest of `template` as `staged`, with its disk at `disk`, and make it one of its own. Its workloads stay stopped, and nothing knows of it yet.
     async fn start_clone(&self, staged: &mut LiveMigStaging, disk: &Path, template: CheckpointNode) -> FabricResult<()> {
         staged.snap_dir.set_file_name("template");
-        let parts = self.materialise_template(template, &staged.snap_dir).await?;
+        let parts = self.stage_template(template, &staged.snap_dir, disk).await?;
         let config = fs::read(staged.snap_dir.join(CONFIG)).map_err(failed("read a part of a template"))?;
         let mut config: Value = serde_json::from_slice(&config)
             .map_err(|e| FabricError::InvalidState(format!("decode the configuration of a template: {e}")))?;
@@ -369,7 +385,7 @@ impl FabricDaemon {
         if let Some(workspace) = &parts.workspace {
             self.hydrate_workspace_dir(&staged.workspace_dir, crate::workspace::owner_store(true), workspace).await?;
         }
-        staged.disk_path = take_disk(&staged.snap_dir, disk)?;
+        staged.disk_path = disk.exists().then(|| disk.to_owned());
         // Until it has its own addresses, it would answer on the bridge to those of its template.
         for (tap, _) in &staged.net_taps {
             CloudHypervisorDriver::set_bridge_of(tap, None).await?;
@@ -484,17 +500,22 @@ async fn capture_core_vmm(worker: PathBuf, dir: PathBuf, disk: Option<PathBuf>) 
     .map_err(|e| FabricError::Transport(format!("capture a VM: {e}")))?
 }
 
-/// Move the disk in the snapshot `dir` to `disk`, which is returned, or `None` if the snapshot has none.
-fn take_disk(dir: &Path, disk: &Path) -> FabricResult<Option<PathBuf>> {
-    let copy = dir.join(vm_snapshot::DISK);
-    if !copy.exists() {
-        return Ok(None);
+/// Give a clone the template in the directory `ready`: its disk as `disk`, and the rest in `dir`, with the same file for the memory. The copy of the disk shares its blocks if the file system can do that.
+fn stage_files(ready: &Path, layout: vm_snapshot::Layout, dir: &Path, disk: &Path) -> FabricResult<Parts> {
+    fs::create_dir_all(dir).map_err(failed("make room for a clone"))?;
+    for entry in fs::read_dir(ready).map_err(failed("list a template"))? {
+        let entry = entry.map_err(failed("list a template"))?;
+        let (from, name) = (entry.path(), entry.file_name());
+        if name == vm_snapshot::DISK {
+            clone_disk_cow_or_copy(&from, disk)?;
+        } else if name == layout.memory {
+            fs::hard_link(from, dir.join(name)).map_err(failed("give a clone its memory"))?;
+        } else {
+            fs::copy(from, dir.join(name)).map_err(failed("copy a part of a template"))?;
+        }
     }
-    if let Some(disks) = disk.parent() {
-        fs::create_dir_all(disks).map_err(failed("make the directory of the disks"))?;
-    }
-    fs::rename(copy, disk).map_err(failed("move the disk of a clone"))?;
-    Ok(Some(disk.to_owned()))
+    let parts = fs::read(dir.join(PARTS)).map_err(failed("read a part of a template"))?;
+    minicbor::decode(&parts).map_err(|e| FabricError::InvalidState(format!("decode the parts of a template: {e}")))
 }
 
 /// Remove what a clone that does not run has outside of its slot.

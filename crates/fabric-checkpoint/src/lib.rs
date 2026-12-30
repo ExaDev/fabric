@@ -237,6 +237,11 @@ impl CheckpointDag {
             .ok_or_else(|| FabricError::Denied(format!("{id} is not a template that clones can start from")))
     }
 
+    /// Every template that is not retired.
+    pub fn templates(&self) -> impl Iterator<Item = &CheckpointNode> {
+        self.inner.templates.values().filter_map(|id| self.get(id))
+    }
+
     /// What pins the trees of the snapshots of VMs that the graph has.
     pub fn snapshot_roots(&self) -> &RootRefRecord {
         &self.inner.snapshot_roots

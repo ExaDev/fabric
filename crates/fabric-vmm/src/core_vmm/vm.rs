@@ -817,7 +817,10 @@ impl CoreVmmInstance {
             let slot_count = virtio.len();
 
             let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram)) = restore {
-                read_ram_sparse_into_guest(&memory, &ram.base, aligned_mem)?;
+                // Copies of one guest have most of its memory in common.
+                if generation.is_none() || !memory.map_base_ram(&ram.base)? {
+                    read_ram_sparse_into_guest(&memory, &ram.base, aligned_mem)?;
+                }
                 read_virtio_mem_bin_into_guest(&memory, ram.hotplug.as_ref(), snap)?;
                 (snap.fdt_bytes.clone(), snap.fdt_gpa, CORE_VMM_RAM_BASE_GPA + 0x0020_0000)
             } else {

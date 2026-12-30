@@ -257,6 +257,21 @@ impl CoreVmmMemory {
         }
     }
 
+    /// Make the contents of `file`, which nothing may ever change, the base memory of a guest that does not run yet, and share what it does not write to with other guests that have it. Returns `false` if this hypervisor has no way to do that.
+    ///
+    /// # Errors
+    ///
+    /// If the file does not fit the memory. The guest cannot run then.
+    pub fn map_base_ram(&self, file: &File) -> Result<bool, String> {
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(_) => Ok(false),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.map_ram(file).map(|()| true),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => Err(format!("no guest to have {file:?} as its memory")),
+        }
+    }
+
     /// Let the guest read `content` at `gpa`, in memory of its own.
     ///
     /// # Errors
