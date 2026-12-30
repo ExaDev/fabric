@@ -47,7 +47,7 @@ async fn no_vm_runs_beyond_a_limit_that_its_host_cannot_keep() {
         if what.starts_with("boot") {
             driver.boot(what, &socket, spec(elasticity)).await
         } else {
-            driver.restore(what, &socket, dir.path(), spec(elasticity), true).await
+            driver.restore(what, &socket, dir.path(), spec(elasticity), (true, None)).await
         }
     };
     for what in ["boot", "restore"] {

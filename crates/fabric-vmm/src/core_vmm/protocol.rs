@@ -113,6 +113,9 @@ pub enum CoreVmmWorkerReq {
         spec: CoreVmmBootSpec,
         #[n(2)]
         resume: bool,
+        /// The generation of a VM that is a copy of the one that was saved, which may run too. The kernel of its guest draws new random numbers for it. One that moves keeps its generation.
+        #[n(3)]
+        generation: Option<[u8; 16]>,
     },
     #[n(9)]
     TestLevel0Paging {
