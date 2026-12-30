@@ -224,7 +224,7 @@ pub(crate) mod tests {
 
     use super::*;
     #[cfg(unix)]
-    use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request, tests::enrolled_pair};
+    use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request, tests::{enrolled_pair, pair_of_two_fabrics}};
 
     fn principal(name: &str) -> PrincipalId {
         PrincipalId(name.into())
@@ -439,7 +439,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_control_socket_takes_an_owner_and_its_signatures_only_together() {
         let tmp = tempfile::tempdir().unwrap();
-        let [control, joining] = &enrolled_pair(tmp.path()).await;
+        let [control, joining] = &pair_of_two_fabrics(tmp.path()).await;
         let host = joining.identity().host_id;
         control.revoke_peer(host).await.unwrap();
         let ask = async |node: &str, request: DaemonControlReq| {

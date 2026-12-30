@@ -43,6 +43,7 @@ async fn rpc_guest(sock: &std::path::Path, req: &GuestFleetReq) -> GuestFleetRes
 async fn gate_m17_remote_swap_extents_and_pipe_cut_through() {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let node_a = FabricDaemon::start(DaemonConfig {

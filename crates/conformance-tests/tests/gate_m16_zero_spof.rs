@@ -25,6 +25,7 @@ async fn gate_m16_batched_dedup_cas_and_rs_2_2_disk_recovery() {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
     let dir_c = tempdir().unwrap();
+    conformance_tests::found_one_fabric([&dir_a, &dir_b, &dir_c]);
 
     let sock_a = dir_a.path().join("a.sock");
     let sock_b = dir_b.path().join("b.sock");

@@ -8974,6 +8974,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::enrolment::tests::signed_ownership;
     #[cfg(unix)]
+    use crate::membership::tests::found_one_fabric;
+    #[cfg(unix)]
     use fabric_schema::exec::{DroppedCapabilities, ResourceLimit, SignalState};
 
     #[cfg(unix)]
@@ -10347,6 +10349,23 @@ pub(crate) mod tests {
         host_caps: [LocalHostCapabilities; 2],
         starters: [Arc<dyn StartVm>; 2],
     ) -> [FabricDaemon; 2] {
+        found_one_fabric(dir, &["a", "b"]);
+        start_pair(dir, host_caps, starters).await
+    }
+
+    /// The same as [`enrolled_pair`], but each of the two is a fabric of its own.
+    #[cfg(unix)]
+    pub(crate) async fn pair_of_two_fabrics(dir: &Path) -> [FabricDaemon; 2] {
+        let host_caps = [LocalHostCapabilities::probe(), LocalHostCapabilities::probe()];
+        start_pair(dir, host_caps, [Arc::new(WithHostKernel), Arc::new(WithHostKernel)]).await
+    }
+
+    #[cfg(unix)]
+    async fn start_pair(
+        dir: &Path,
+        host_caps: [LocalHostCapabilities; 2],
+        starters: [Arc<dyn StartVm>; 2],
+    ) -> [FabricDaemon; 2] {
         let start = |name: &str, host_caps, starter| {
             let config = DaemonConfig {
                 state_dir: dir.join(name),
@@ -10367,9 +10386,10 @@ pub(crate) mod tests {
         pair
     }
 
-    /// A third daemon `c`, enrolled with both of `pair`, as a witness has to be.
+    /// A third daemon `c` of the fabric of [`enrolled_pair`], enrolled with both of `pair`, as a witness has to be.
     #[cfg(unix)]
     pub(crate) async fn enrolled_witness(dir: &Path, pair: &[FabricDaemon; 2]) -> FabricDaemon {
+        found_one_fabric(dir, &["c"]);
         let config = DaemonConfig {
             state_dir: dir.join("c"),
             node_name: "c".into(),

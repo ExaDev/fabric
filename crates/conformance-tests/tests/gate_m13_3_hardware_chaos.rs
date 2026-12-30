@@ -324,6 +324,7 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
     let dir1 = tempfile::tempdir().unwrap();
     let dir2 = tempfile::tempdir().unwrap();
     let dir3 = tempfile::tempdir().unwrap();
+    conformance_tests::found_one_fabric([&dir1, &dir2, &dir3]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let n1 = FabricDaemon::start(DaemonConfig {

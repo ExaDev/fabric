@@ -17,6 +17,7 @@ fn socket(dir: &Path, name: &str) -> PathBuf {
 
 /// Three daemons that know each other, each of them an authority of every lease.
 async fn three_daemons(dir: &Path) -> Vec<FabricDaemon> {
+    conformance_tests::found_one_fabric(NAMES.map(|name| dir.join(name)));
     let mut daemons = Vec::new();
     for name in NAMES {
         let config = DaemonConfig {

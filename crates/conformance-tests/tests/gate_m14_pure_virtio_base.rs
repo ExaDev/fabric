@@ -35,6 +35,7 @@ async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
     let tmp = tempfile::tempdir().unwrap();
     let dir_a = tmp.path().join("alpha");
     let dir_b = tmp.path().join("beta");
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let node_b = FabricDaemon::start(DaemonConfig {
