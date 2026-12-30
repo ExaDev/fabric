@@ -68,6 +68,7 @@ mod linux_arm64 {
     use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Once};
 
     const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
@@ -313,6 +314,8 @@ mod linux_arm64 {
         gic: DeviceFd,
         ram_ptr: *mut u8,
         ram_len: usize,
+        /// Whether the base memory is a private mapping of a file ([`Self::map_ram`]).
+        ram_is_file: AtomicBool,
         ram_base_gpa: u64,
         hotplug_ptr: *mut u8,
         hotplug_len: usize,
@@ -328,7 +331,7 @@ mod linux_arm64 {
         read_only: Mutex<Vec<(usize, usize)>>,
     }
 
-    // SAFETY: `ram_ptr` owns an anonymous `mmap` region alive until `Drop`; KVM FDs are thread-safe.
+    // SAFETY: `ram_ptr` owns a private `mmap` region alive until `Drop`; KVM FDs are thread-safe.
     unsafe impl Send for KvmArm64Vm {}
     unsafe impl Sync for KvmArm64Vm {}
 
@@ -429,6 +432,7 @@ mod linux_arm64 {
                 gic,
                 ram_ptr: ptr.cast::<u8>(),
                 ram_len: aligned_len,
+                ram_is_file: AtomicBool::new(false),
                 ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
                 hotplug_ptr,
                 hotplug_len,
@@ -441,6 +445,44 @@ mod linux_arm64 {
                 host_page_size: host_page_size()?,
                 read_only: Mutex::default(),
             })
+        }
+
+        /// Make the contents of `file` the base memory of the guest, before any vCPU runs. A page that the guest does not write to stays in the memory in which the host caches the file, which all VMs with this file share, so nothing may ever change the file.
+        ///
+        /// No page of this memory can be evicted, because `userfaultfd` does not see a mapping of a file.
+        ///
+        /// # Errors
+        ///
+        /// If the file is not as long as the memory, or cannot be mapped. The VM is of no use then.
+        pub fn map_ram(&self, file: &File) -> Result<(), String> {
+            let bytes = file.metadata().map_err(|e| format!("look at the memory file: {e}"))?.len();
+            if bytes != self.ram_len as u64 {
+                return Err(format!("the memory file has {bytes} bytes and the guest has {}", self.ram_len));
+            }
+            *self.uffd.lock().map_err(|_| "uffd lock")? = Err("the memory of a copy of a guest cannot be evicted".into());
+            self.replace_ram(0, self.ram_len, Some(file))?;
+            self.ram_is_file.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        /// Have the pages at `off` of the base memory start again as those of `file`, or as zeroes.
+        fn replace_ram(&self, off: usize, len: usize, file: Option<&File>) -> Result<(), String> {
+            let (flags, fd) = file.map_or((libc::MAP_ANON, -1), |file| (0, file.as_raw_fd()));
+            // SAFETY: the caller has checked that the range is in the base memory, which this VM owns and only reaches through its address.
+            let mapped = unsafe {
+                libc::mmap(
+                    self.ram_ptr.add(off).cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED | flags,
+                    fd,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(format!("map {len} bytes of guest memory: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
         }
 
         /// Let the guest read the first `len` bytes of `file` at `gpa`, in the memory in which the host caches the file. What the guest writes there is reported like a write to a device.
@@ -559,7 +601,7 @@ mod linux_arm64 {
             self.host_page_size
         }
 
-        /// Drop the backing of `[gpa, gpa + len)` of guest RAM (`MADV_DONTNEED`), which the guest reads back as zeroes.
+        /// Drop the backing of `[gpa, gpa + len)` of guest RAM, which the guest reads back as zeroes.
         ///
         /// `gpa` and `len` are multiples of the host page size and the range lies in base RAM or the `virtio-mem` region.
         pub fn reclaim_host_frame(&self, gpa: u64, len: usize) -> Result<(), String> {
@@ -568,6 +610,10 @@ mod linux_arm64 {
                 return Err(format!("reclaim range 0x{gpa:x}+{len} is not host-page aligned"));
             }
             let (base, off, _) = self.gpa_to_ptr_off(gpa, len)?;
+            if base == self.ram_ptr && self.ram_is_file.load(Ordering::Acquire) {
+                // The advice would bring the contents of the file back.
+                return self.replace_ram(off, len, None);
+            }
             // SAFETY: `gpa_to_ptr_off` bounds `[base + off, base + off + len)` inside one owned anonymous mapping.
             let rc = unsafe { libc::madvise(base.add(off).cast(), len, libc::MADV_DONTNEED) };
             if rc != 0 {
@@ -1211,3 +1257,53 @@ mod linux_arm64 {
 pub use linux_arm64::{
     KvmArm64Vcpu, KvmArm64Vm, current_pthread_id, install_pause_signal_handler, kick_vcpu_pthread,
 };
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod tests {
+    use std::fs;
+
+    use fabric_schema::arm64_state::CORE_VMM_RAM_BASE_GPA;
+
+    use super::KvmArm64Vm;
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn guests_with_the_memory_of_one_file_keep_what_they_write_to_themselves() {
+        /// A multiple of the page size of every host.
+        const BLOCK: usize = 1 << 16;
+        const BLOCKS: usize = 4;
+        let path = std::env::temp_dir().join(format!("map-ram-{}", std::process::id()));
+        fs::write(&path, vec![7; BLOCKS * BLOCK]).unwrap();
+        let create = || KvmArm64Vm::create((BLOCKS * BLOCK) as u64, 0, 40).unwrap();
+        let guests = [(); 2].map(|()| {
+            let guest = create();
+            guest.map_ram(&fs::File::open(&path).unwrap()).unwrap();
+            guest
+        });
+        let at = |block: usize| CORE_VMM_RAM_BASE_GPA + (block * BLOCK) as u64;
+        let first_bytes = |guest: &KvmArm64Vm| {
+            [0, 1, 2, 3].map(|block| {
+                let mut byte = [0];
+                guest.read_guest(at(block), &mut byte).unwrap();
+                byte[0]
+            })
+        };
+
+        guests[0].write_guest(at(1), &[1; 8]).unwrap();
+        // One that the guest wrote to, and one that is still that of the file.
+        for block in [1, 2] {
+            guests[0].reclaim_host_frame(at(block), BLOCK).unwrap();
+        }
+        guests[0].write_guest(at(3), &[1; 8]).unwrap();
+        assert_eq!(first_bytes(&guests[0]), [7, 0, 0, 1]);
+        assert_eq!(first_bytes(&guests[1]), [7; 4]);
+        assert!(fs::read(&path).unwrap().iter().all(|&byte| byte == 7), "a guest changed the file");
+        assert!(guests[0].evict_host_page(at(0)).is_err());
+
+        let short = path.with_extension("short");
+        fs::write(&short, vec![7; BLOCK]).unwrap();
+        assert!(create().map_ram(&fs::File::open(&short).unwrap()).is_err());
+        fs::remove_file(short).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+}

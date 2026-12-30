@@ -2379,6 +2379,8 @@ pub struct FabricDaemon {
     pub(crate) host_caps: Arc<LocalHostCapabilities>,
     pub(crate) cas: Arc<dyn CasLeaseStore>,
     pub(crate) snapshots: Arc<crate::local_cas::SnapshotStore>,
+    /// Whoever makes or removes a template in the directory of those that are ready has this alone.
+    pub(crate) templates: Arc<tokio::sync::RwLock<()>>,
     pub(crate) wal: Arc<cascade_leasefs::wal::WalStore>,
     /// Whether the last pass of the journal found the link of this host metered.
     pub(crate) wal_link_is_metered: Arc<std::sync::atomic::AtomicBool>,
@@ -2588,6 +2590,13 @@ impl FabricDaemon {
         let cas_persisted_gen = store.persisted_gen()?;
         let cas: Arc<dyn CasLeaseStore> = Arc::new(store);
         let snapshots = Arc::new(crate::local_cas::SnapshotStore::open(&config.state_dir)?);
+        // Nothing made sure that these are on the disk, so a crash of the host may have left parts of them.
+        match fs::remove_dir_all(config.state_dir.join(crate::checkpoints::TEMPLATES)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(FabricError::Transport(format!("remove the templates of an earlier daemon: {e}")));
+            }
+            _ => {}
+        }
         let wal = Arc::new(crate::wal_store::open(&config.state_dir, identity.host_id)?);
 
         let routes = Arc::new(RouteStore::open(&config.state_dir)?);
@@ -2696,6 +2705,7 @@ impl FabricDaemon {
             host_caps: Arc::new(host_caps),
             cas,
             snapshots,
+            templates: Arc::default(),
             wal,
             wal_link_is_metered: Arc::default(),
             cas_persisted_gen,

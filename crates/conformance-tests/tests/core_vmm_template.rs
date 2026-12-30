@@ -7,11 +7,13 @@ mod core_vmm_guest;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::Duration;
 
 use conformance_tests::guest_disk::make_root_file_system;
 use core_vmm_guest::{Node, path_from};
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
 use fabric_schema::guest_rpc::TEMPLATE_READY_PATH;
+use fabric_vmm::core_vmm::requests::RAM_FILE;
 
 const MEMORY: u64 = 512 << 20;
 /// A file on the disk of a guest, one in its workspace and one in its memory.
@@ -26,6 +28,31 @@ const FORKS: &str = "dmesg | grep -c 'crng reseeded due to virtual machine fork'
 /// Write `text` to each of [`FILES`] in the microVM `vm`.
 async fn note(node: &Node, vm: &str, text: &str) {
     node.sh(vm, &format!("for file in {}; do echo {text} > $file; done; sync", FILES.join(" "))).await;
+}
+
+/// For each process that has the memory file of a guest mapped, how many bytes of it the process has changed and so has for itself.
+fn own_bytes_of_mapped_memories() -> Vec<u64> {
+    let mut own = Vec::new();
+    for process in fs::read_dir("/proc").unwrap() {
+        // One that has ended meanwhile, or is none.
+        let Ok(mappings) = fs::read_to_string(process.unwrap().path().join("smaps")) else { continue };
+        let of_memory: Vec<&str> = mappings.lines().skip_while(|line| !line.contains(RAM_FILE)).collect();
+        // The lines on a mapping are between the one with its file and the one with the next, which has addresses.
+        let is_header = |line: &str| line.split(' ').next().is_some_and(|word| word.contains('-'));
+        let mut kib = 0;
+        let mut counts = false;
+        for line in &of_memory {
+            if is_header(line) {
+                counts = line.contains(RAM_FILE);
+            } else if let Some(size) = line.strip_prefix("Anonymous:").filter(|_| counts) {
+                kib += size.trim().trim_end_matches(" kB").parse::<u64>().unwrap();
+            }
+        }
+        if !of_memory.is_empty() {
+            own.push(kib << 10);
+        }
+    }
+    own
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -79,6 +106,28 @@ async fn clones_go_on_from_a_template_as_guests_of_their_own() {
     }
     assert_eq!((drawn.len(), machines.len()), (40, 2), "{drawn:?} {machines:?}");
     assert_eq!(node.sh(&warm, FORKS).await, "0\n");
+
+    // A clone has only what it wrote to as memory of its own.
+    if cfg!(target_os = "linux") {
+        let own = own_bytes_of_mapped_memories();
+        assert_eq!(own.len(), clones.len(), "{own:?}");
+        assert!(own.iter().all(|&bytes| bytes > 0 && bytes < MEMORY / 2), "{own:?} of {MEMORY}");
+        println!("memory={MEMORY} own={own:?}");
+    }
+    // They go on without the template, of which nothing stays on the host.
+    let left = || ["templates", "checkpoints/snapshots/chunks"].map(|dir| fs::read_dir(state.join(dir)).unwrap().count());
+    assert!(left().iter().all(|&files| files > 0), "{:?}", left());
+    let retired = node.ask(DaemonControlReq::VmRetireTemplate { template }).await;
+    assert_eq!(retired, DaemonControlResp::Ack);
+    let removed = async {
+        while left() != [0, 0] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), removed).await.unwrap_or_else(|_| panic!("{:?} stay", left()));
+    for (name, id) in &clones {
+        assert_eq!(node.sh(id, &show).await, format!("{name}\n").repeat(FILES.len()));
+    }
 
     // The disk of a clone goes with it.
     let disks = || fs::read_dir(state.join("disks")).unwrap().count();

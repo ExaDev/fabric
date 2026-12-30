@@ -1257,7 +1257,7 @@ async fn i6_a_clone_of_a_ready_template_goes_on_without_a_boot() {
     let captured = host.ask(DaemonControlReq::VmCaptureTemplate { vm }).await;
     let DaemonControlResp::VmTemplate { template, .. } = captured else { panic!("{captured:?}") };
 
-    let mut waits = Vec::new();
+    let (mut waits, mut memories) = (Vec::new(), None);
     for number in 0..CLONES {
         let asked = std::time::Instant::now();
         let request = DaemonControlReq::VmScaleFrom { template: template.clone(), vm_name: format!("clone-{number}") };
@@ -1270,6 +1270,10 @@ async fn i6_a_clone_of_a_ready_template_goes_on_without_a_boot() {
         assert!(!shown.contains(BOOTED), "{shown}");
         let stopped = host.ask(DaemonControlReq::VmStop { vm_id_hex: info.vm_id_hex }).await;
         assert_eq!(stopped, DaemonControlResp::Ack);
+        // All of them start from one file, which none may change.
+        let [template] = fs::read_dir(host.state().join("templates")).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>().try_into().unwrap();
+        let memory = blake3::hash(&fs::read(template.join("memory-ranges")).unwrap());
+        assert_eq!(*memories.get_or_insert(memory), memory);
     }
     waits.sort();
     let at = |percent: usize| waits[(CLONES * percent).div_ceil(100) - 1];
