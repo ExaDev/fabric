@@ -2,7 +2,7 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use fabric_schema::arm64_state::{
-    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
+    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_DEVICE_STRIDE, CORE_VMM_GICD_BASE,
     CORE_VMM_GICR_BASE, CORE_VMM_MAX_VCPUS, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
     CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, GicV3Snapshot,
 };
@@ -68,7 +68,7 @@ mod linux_arm64 {
     use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
     use std::ptr;
-    use std::sync::{Mutex, Once, OnceLock};
+    use std::sync::{Mutex, Once};
 
     const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
     const KVM_ARM_IRQ_TYPE_SHIFT: u32 = 24;
@@ -324,8 +324,8 @@ mod linux_arm64 {
         dirty_logging: Mutex<bool>,
         host_dirty_4k: Mutex<Vec<bool>>,
         host_page_size: u64,
-        /// Where `map_image` mapped its file in this process, and for how many bytes.
-        image: OnceLock<(usize, usize)>,
+        /// Where this process has what the guest only reads, and for how many bytes. The first is in slot 2 of KVM.
+        read_only: Mutex<Vec<(usize, usize)>>,
     }
 
     // SAFETY: `ram_ptr` owns an anonymous `mmap` region alive until `Drop`; KVM FDs are thread-safe.
@@ -439,7 +439,7 @@ mod linux_arm64 {
                 dirty_logging: Mutex::new(true),
                 host_dirty_4k: Mutex::new(vec![false; aligned_len / 4096]),
                 host_page_size: host_page_size()?,
-                image: OnceLock::new(),
+                read_only: Mutex::default(),
             })
         }
 
@@ -447,7 +447,7 @@ mod linux_arm64 {
         ///
         /// # Errors
         ///
-        /// If KVM refuses, or this VM has an image already.
+        /// If KVM refuses.
         pub fn map_image(&self, gpa: u64, file: &File, len: usize) -> Result<(), String> {
             // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
             let ptr = unsafe {
@@ -456,21 +456,45 @@ mod linux_arm64 {
             if ptr == libc::MAP_FAILED {
                 return Err(format!("map an image of {len} bytes: {}", std::io::Error::last_os_error()));
             }
-            // From here on the mapping lasts as long as the VM.
-            if self.image.set((ptr as usize, len)).is_err() {
-                // SAFETY: nothing has seen the mapping that was made above.
-                unsafe { libc::munmap(ptr, len) };
-                return Err("the VM has an image already".into());
+            self.show(gpa, ptr, len)
+        }
+
+        /// Let the guest read `content` at `gpa`, in memory of its own, so that it may load any number of bytes at once. A hypervisor cannot tell a device what a load of a pair of registers asks for. What the guest writes there is reported like a write to a device.
+        ///
+        /// # Errors
+        ///
+        /// If the hypervisor refuses, or `content` has more than [`CORE_VMM_DEVICE_STRIDE`] bytes, which is the length of the memory.
+        pub fn map_content(&self, gpa: u64, content: &[u8]) -> Result<(), String> {
+            let len = CORE_VMM_DEVICE_STRIDE;
+            if content.len() > len {
+                return Err(format!("{} bytes do not fit in {len}", content.len()));
             }
+            // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("map {len} bytes for the guest to read: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: the mapping is longer than `content`, and nothing else has it.
+            unsafe { ptr::copy_nonoverlapping(content.as_ptr(), ptr.cast::<u8>(), content.len()) };
+            self.show(gpa, ptr, len)
+        }
+
+        /// Let the guest read the `len` bytes at `ptr`, which are a mapping that from here on lasts as long as the VM.
+        fn show(&self, gpa: u64, ptr: *mut libc::c_void, len: usize) -> Result<(), String> {
+            let mut read_only = self.read_only.lock().map_err(|_| "a thread panicked while it mapped memory")?;
+            let slot = 2 + read_only.len() as u32;
+            read_only.push((ptr as usize, len));
             let region = kvm_userspace_memory_region {
-                slot: 2,
+                slot,
                 flags: KVM_MEM_READONLY,
                 guest_phys_addr: gpa,
                 memory_size: len as u64,
                 userspace_addr: ptr as u64,
             };
             // SAFETY: the region is a mapping of its length that is unmapped only with the VM.
-            unsafe { self.vm.set_user_memory_region(region) }.map_err(|e| format!("KVM_SET_USER_MEMORY_REGION(image): {e}"))
+            unsafe { self.vm.set_user_memory_region(region) }.map_err(|e| format!("KVM_SET_USER_MEMORY_REGION(slot{slot}): {e}"))
         }
 
         pub fn hotplug_base_gpa(&self) -> u64 {
@@ -924,8 +948,8 @@ mod linux_arm64 {
                     let _ = libc::munmap(self.hotplug_ptr.cast(), self.hotplug_len);
                 }
                 let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
-                if let Some(&(image, len)) = self.image.get() {
-                    let _ = libc::munmap(image as *mut libc::c_void, len);
+                for (mapped, len) in self.read_only.get_mut().map(std::mem::take).unwrap_or_default() {
+                    let _ = libc::munmap(mapped as *mut libc::c_void, len);
                 }
             }
         }

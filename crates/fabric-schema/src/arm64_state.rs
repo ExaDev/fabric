@@ -29,7 +29,10 @@ pub const CORE_VMM_PL011_SPI: u32 = 1;
 pub const CORE_VMM_PL031_BASE: u64 = 0x0901_0000;
 pub const CORE_VMM_PL031_SPI: u32 = 2;
 
-/// Canonical `microsoft,vmgenid` MMIO base (SPI 3 -> INTID 35, Linux >= 6.10).
+/// The distance between two devices. It is a multiple of the page of each host, so what is not a device but memory may have this length.
+pub const CORE_VMM_DEVICE_STRIDE: usize = 0x0001_0000;
+
+/// Where the guest reads its `microsoft,vmgenid`, in memory (SPI 3 -> INTID 35, Linux >= 6.10).
 pub const CORE_VMM_VMGENID_BASE: u64 = 0x0902_0000;
 pub const CORE_VMM_VMGENID_SPI: u32 = 3;
 

@@ -96,8 +96,6 @@ impl Motherboard {
             let v = self.pl031.read(ipa - CORE_VMM_PL031_BASE).to_le_bytes();
             let n = out.len().min(4);
             out[..n].copy_from_slice(&v[..n]);
-        } else if (CORE_VMM_VMGENID_BASE..CORE_VMM_VMGENID_BASE + 0x1000).contains(&ipa) {
-            self.vmgenid.read(ipa - CORE_VMM_VMGENID_BASE, out);
         } else if (CORE_VMM_TIMER_CTL_BASE..CORE_VMM_TIMER_CTL_BASE + 0x1000).contains(&ipa) {
             let v = self
                 .timer_mem
@@ -851,6 +849,7 @@ impl CoreVmmInstance {
                 mb_inner.restore(&snap.devices, &memory)?;
                 spi.restore(&snap.gic.spi_line_levels);
             }
+            memory.map_content(CORE_VMM_VMGENID_BASE, &mb_inner.vmgenid.snapshot())?;
             let mb = Arc::new(Mutex::new(mb_inner));
 
             let mut init_pause = PauseState {
