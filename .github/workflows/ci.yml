@@ -157,9 +157,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked -p conformance-tests --example arm64_host
-          export EXTRA_FILES="$PWD/target/release/fabric-vmm-worker"
+          export EXTRA_FILES="$PWD/target/release/fabric-vmm-worker:/usr/sbin/mke2fs:/etc/mke2fs.conf"
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/release/examples/arm64_host $FABRIC_TEST_KERNEL"
-          cargo test --release --locked -p conformance-tests --test i6_free_page_hints -- --ignored --test-threads=1 --nocapture
+          cargo test --release --locked -p conformance-tests --test core_vmm_template --test i6_free_page_hints -- --ignored --test-threads=1 --nocapture
 
   # Builds the filter of the tunnel as overwire's own CI does.
   filter:
