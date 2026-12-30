@@ -5,12 +5,14 @@ use std::net::IpAddr;
 use fabric_schema::resources::PairwiseLinkTier;
 use fabric_traits::{TransitRoute, UnderlayMedium, UnderlayPath};
 
-const MEDIA: [(UnderlayMedium, PairwiseLinkTier, bool); 5] = [
-    (UnderlayMedium::Thunderbolt, PairwiseLinkTier::ThunderboltUsb4, true),
-    (UnderlayMedium::UsbNcm, PairwiseLinkTier::ThunderboltUsb4, true),
-    (UnderlayMedium::DirectEthernet, PairwiseLinkTier::LanDirect, true),
-    (UnderlayMedium::Lan, PairwiseLinkTier::LanDirect, false),
-    (UnderlayMedium::Wan, PairwiseLinkTier::WanDirect, false),
+/// Each medium with its tier, whether it is a direct cable, and whether it is wired.
+const MEDIA: [(UnderlayMedium, PairwiseLinkTier, bool, bool); 6] = [
+    (UnderlayMedium::Thunderbolt, PairwiseLinkTier::ThunderboltUsb4, true, true),
+    (UnderlayMedium::UsbNcm, PairwiseLinkTier::ThunderboltUsb4, true, true),
+    (UnderlayMedium::DirectEthernet, PairwiseLinkTier::LanDirect, true, true),
+    (UnderlayMedium::Lan, PairwiseLinkTier::LanDirect, false, true),
+    (UnderlayMedium::Wifi, PairwiseLinkTier::LanDirect, false, false),
+    (UnderlayMedium::Wan, PairwiseLinkTier::WanDirect, false, false),
 ];
 
 fn path(medium: Option<UnderlayMedium>, local_addr: &str) -> UnderlayPath {
@@ -29,15 +31,16 @@ fn path(medium: Option<UnderlayMedium>, local_addr: &str) -> UnderlayPath {
 
 #[test]
 fn each_medium_has_one_tier_and_only_cables_are_direct() {
-    for (medium, tier, cable) in MEDIA {
+    for (medium, tier, cable, wired) in MEDIA {
         assert_eq!(medium.link_tier(), tier, "{medium:?}");
         assert_eq!(medium.is_direct_cable(), cable, "{medium:?}");
+        assert_eq!(medium.is_wired(), wired, "{medium:?}");
     }
 }
 
 #[test]
 fn link_local_cable_needs_both_a_cable_and_a_link_local_address() {
-    for (medium, _, cable) in MEDIA {
+    for (medium, _, cable, _) in MEDIA {
         for addr in ["169.254.9.1", "fe80::1"] {
             assert_eq!(path(Some(medium), addr).is_link_local_cable(), cable, "{medium:?} {addr}");
         }
