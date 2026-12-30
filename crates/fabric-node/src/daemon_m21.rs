@@ -1063,16 +1063,10 @@ impl FabricDaemon {
             None
         };
         let t0 = Instant::now();
-        let kpath = self
-            .host_caps
-            .default_kernel
-            .as_deref()
-            .map(PathBuf::from)
-            .ok_or_else(|| FabricError::NotFound("missing default kernel for core.vmm restore".into()))?;
-        let initrd = self.host_caps.default_initrd.as_deref().map(Path::new);
         let spec = self.build_core_vmm_boot_spec(
-            &kpath,
-            initrd,
+            // The memory of the guest has its kernel, so this host needs none.
+            Path::new(""),
+            None,
             &st.cmdline,
             st.vcpus,
             st.memory_bytes,
