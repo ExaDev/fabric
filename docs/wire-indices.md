@@ -281,6 +281,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 23 | `tunnel` | used |
 | 24 | `storage_domain` | used |
 | 25 | `core_vmm` | used |
+| 26 | `wifi_interfaces` | used |
 
 ## `ClusterVmLease`
 
