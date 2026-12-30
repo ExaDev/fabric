@@ -2,11 +2,11 @@
 
 use std::fs;
 use std::future::Future;
-use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use conformance_tests::guest_disk::make_root_file_system;
 use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
 use conformance_tests::step::{STEP_LIMIT, ends_within};
@@ -243,37 +243,6 @@ pub struct Fleet {
     _assets: TempDir,
 }
 
-/// Every applet that the busybox of this host has, as links to it in `root/bin`.
-fn link_applets(busybox: &Path, root: &Path) {
-    let listing = Command::new(busybox).arg("--list").output().unwrap();
-    assert!(listing.status.success(), "{listing:?}");
-    for applet in String::from_utf8(listing.stdout).unwrap().lines().filter(|applet| *applet != "busybox") {
-        symlink("busybox", root.join("bin").join(applet)).unwrap();
-    }
-}
-
-/// An ext4 image with busybox and its applets, where a microVM finds the programs of its commands.
-fn make_root_file_system(dir: &Path) -> PathBuf {
-    let tree = dir.join("tree");
-    for sub in ["bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin", "etc", "proc", "sys", "dev", "run", "tmp", "root", "workspace"] {
-        fs::create_dir_all(tree.join(sub)).unwrap();
-    }
-    let busybox = path_from("FABRIC_TEST_BUSYBOX");
-    fs::copy(&busybox, tree.join("bin/busybox")).unwrap();
-    fs::set_permissions(tree.join("bin/busybox"), fs::Permissions::from_mode(0o755)).unwrap();
-    link_applets(&busybox, &tree);
-    let image = dir.join("rootfs.ext4");
-    let made = Command::new("mke2fs")
-        .args(["-q", "-t", "ext4", "-F", "-E", "root_owner=0:0", "-d"])
-        .arg(&tree)
-        .arg(&image)
-        .arg("64M")
-        .status()
-        .unwrap();
-    assert!(made.success(), "mke2fs: {made}");
-    image
-}
-
 impl Fleet {
     /// Start both nodes, which enrol each other, and the microVM [`APP`] on the first.
     pub async fn start() -> Self {
@@ -291,7 +260,7 @@ impl Fleet {
             &[],
         );
         fs::write(&initrd, archive.unwrap()).unwrap();
-        let image = make_root_file_system(assets.path());
+        let image = make_root_file_system(assets.path(), &path_from("FABRIC_TEST_BUSYBOX"));
         let kernel = path_from("FABRIC_TEST_KERNEL");
 
         // The peer holds the same base image as its owner: a durable disk ships only the blocks that differ from it, and the peer seeds its copy of the disk from the image.

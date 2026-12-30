@@ -2,6 +2,8 @@
 //! Shared cross-repository golden vector conformance suite & 17-trait contract tests.
 
 #[cfg(unix)]
+pub mod guest_disk;
+#[cfg(unix)]
 pub mod microvm_logs;
 #[cfg(unix)]
 pub mod process_tree;
