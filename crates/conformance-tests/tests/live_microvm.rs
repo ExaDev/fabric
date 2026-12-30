@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
+use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, DaemonStatusReport};
 use fabric_node::routes::{Route, RouteSecret, Secret};
@@ -166,7 +167,7 @@ impl Host {
     }
 
     async fn ask(&self, request: DaemonControlReq) -> DaemonControlResp {
-        send_daemon_request(&self.socket(), &request).await.unwrap()
+        ends_within(STEP_LIMIT, &request, send_daemon_request(&self.socket(), &request)).await.unwrap()
     }
 
     async fn status(&self) -> DaemonStatusReport {

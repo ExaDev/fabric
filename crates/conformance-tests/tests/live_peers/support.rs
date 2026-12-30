@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
+use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
 use fabric_schema::exec::ProcessAttributes;
@@ -129,7 +130,7 @@ impl Node {
     }
 
     pub async fn ask(&self, request: DaemonControlReq) -> DaemonControlResp {
-        send_daemon_request(&self.socket(), &request).await.unwrap()
+        ends_within(STEP_LIMIT, &request, send_daemon_request(&self.socket(), &request)).await.unwrap()
     }
 
     /// Ask something that has to be acknowledged.
