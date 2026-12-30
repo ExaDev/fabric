@@ -27,6 +27,7 @@ pub(crate) mod number {
     pub const RTM_NEWADDR: u16 = 20;
     pub const RTM_DELADDR: u16 = 21;
     pub const RTM_NEWROUTE: u16 = 24;
+    pub const RTM_DELROUTE: u16 = 25;
     pub const RTM_NEWNEIGH: u16 = 28;
 
     pub const IFF_UP: u32 = 1;
