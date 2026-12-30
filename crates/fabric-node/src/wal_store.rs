@@ -100,6 +100,12 @@ impl WalPeers for DaemonWalPeers<'_> {
         holders.map(|(host, _)| *host).collect()
     }
 
+    async fn is_metered(&self, host: HostId) -> bool {
+        let peer = self.daemon.peers.lock().await.get(&host).cloned();
+        let Some(peer) = peer else { return false };
+        matches!(self.ask(&peer, TAKES_DATA).await, Err(FabricError::Denied(_)))
+    }
+
     async fn call(&self, host: HostId, request: WalRequest) -> FabricResult<WalAnswer> {
         let peer = self.daemon.peers.lock().await.get(&host).cloned();
         let peer = peer.ok_or_else(|| FabricError::Transport("the holder is no peer any more".into()))?;
@@ -502,6 +508,31 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), repaired).await.expect("a pass of the daemons");
         assert!(shard_files(&daemons[4]).is_empty());
         assert!(daemons[1].cas_get(digest).await.unwrap() == write);
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_knows_which_hosts_have_a_metered_link_and_reads_from_them_if_it_must() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled(tmp.path(), 5).await;
+        daemons[0].cas_put(&payload(0, 300_000)).await.unwrap();
+        let peers = DaemonWalPeers { daemon: &daemons[0], work: Work::Repair };
+        let metered = daemons[4].identity().host_id;
+        assert!(!peers.is_metered(metered).await);
+        daemons[4].wal_link_is_metered.store(true, Ordering::Relaxed);
+        assert!(peers.is_metered(metered).await);
+        assert!(!peers.is_metered(daemons[3].identity().host_id).await);
+
+        for daemon in &daemons[1..] {
+            daemon.wal_link_is_metered.store(true, Ordering::Relaxed);
+        }
+        let lost = shard_files(&daemons[0]).remove(0);
+        std::fs::remove_file(&lost).unwrap();
+        // A pass of the daemon itself can come first.
+        daemons[0].repair_stripes_once(Look::Presence, BootTime::now()).await.unwrap();
+        assert!(lost.exists());
         for daemon in &daemons {
             daemon.shutdown();
         }

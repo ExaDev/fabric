@@ -454,8 +454,8 @@ dependencies = [
 
 [[package]]
 name = "cascade-leasefs"
-version = "0.2.8"
-source = "git+https://github.com/ExaDev/cascade.git?rev=7d2ff63040b2a19271047263a76ae88885aeef8f#7d2ff63040b2a19271047263a76ae88885aeef8f"
+version = "0.2.10"
+source = "git+https://github.com/ExaDev/cascade.git?rev=9861d01705a9b07f1440aad718cb7ff54bea1091#9861d01705a9b07f1440aad718cb7ff54bea1091"
 dependencies = [
  "async-trait",
  "blake3",
