@@ -3356,13 +3356,15 @@ impl FabricDaemon {
         Ok(peer_meta)
     }
 
-    async fn add_peer(&self, peer: PeerEntry) {
+    pub(crate) async fn add_peer(&self, peer: PeerEntry) {
         // Before anything of the peer is taken in.
         if let Some(fabric) = peer.meta.fabric_id {
             if let Err(e) = self.authorized_peers.hear_fabric(peer.meta.host_id, fabric).await {
                 eprintln!("fabricd: record the fabric of {}: {e}", peer.meta.node_name);
             }
         }
+        // What this host heard of those before it heard of their fabric.
+        self.cluster_leases.lock().await.retain(|_, (lease, _)| !self.authorized_peers.is_foreign(&lease.owner_host_id));
         let mut peers = self.peers.lock().await;
         let (host, name, fabric) = (peer.meta.host_id, peer.meta.node_name.clone(), peer.meta.fabric_id);
         let known = peers.insert(host, peer).map(|known| known.meta.fabric_id);
@@ -3728,6 +3730,7 @@ impl FabricDaemon {
         env: PeerFrameEnvelope,
     ) -> FabricResult<(PeerFrameOp, Vec<u8>)> {
         self.authorize_inbound_peer_frame(&env).await?;
+        self.check_crosses(env.op, env.sender_host_id)?;
         if matches!(
             env.op,
             PeerFrameOp::VmBootRemote
@@ -6730,6 +6733,12 @@ impl FabricDaemon {
             )));
         }
         // Before the source stops, which it does before the microVM starts at the target if the move is not live.
+        let me = self.identity.host_id;
+        let source = match &src_loc {
+            VmLocation::Local(_) => me,
+            VmLocation::Remote(_) => self.resolve_target_peer(&src_node).await?.meta.host_id,
+        };
+        self.check_one_fabric(source, dst_peer.as_ref().map_or(me, |peer| peer.meta.host_id))?;
         match &dst_peer {
             Some(peer) => self.check_target(&peer.meta, src_info.vcpus, src_info.memory_bytes)?,
             None => drop(self.admit_guest(None, src_info.vcpus, src_info.memory_bytes).await?),
@@ -7384,7 +7393,7 @@ impl FabricDaemon {
                             return Ok(());
                         }
                     },
-                    None => self.peers.lock().await.values().cloned().collect(),
+                    None => self.member_entries().await,
                 };
                 let published = match (&manifest.workspace_id, push_targets.is_empty()) {
                     (Some(id), false) => self.publish_workspace(vid, id, &manifest).await.map(|(turn, payload)| (Some(turn), payload)),

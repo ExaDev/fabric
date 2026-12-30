@@ -324,7 +324,7 @@ impl WorkspaceWatcher {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let untried: BTreeSet<HostId> = self.daemon.peers.lock().await.keys().copied().collect();
+        let untried: BTreeSet<HostId> = self.daemon.member_entries().await.iter().map(|peer| peer.meta.host_id).collect();
         let peers = untried.iter().map(|host| (*host, Attempt::now())).collect();
         *self.last_local.lock().await = Some(state.hash());
         *last_synced = Some(manifest.root_digest);

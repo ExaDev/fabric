@@ -254,7 +254,7 @@ impl FabricDaemon {
     async fn gang_candidates(&self) -> FabricResult<Vec<PeerEntry>> {
         let takes_part =
             |peer: &PeerEntry| peer.check_understands(PeerFrameOp::GangMember).is_ok() && !self.is_closed(&peer.meta);
-        let peers: Vec<PeerEntry> = self.peer_entries().await.into_iter().filter(takes_part).collect();
+        let peers: Vec<PeerEntry> = self.member_entries().await.into_iter().filter(takes_part).collect();
         let links = self.paths.measure(&peers).await?;
         Ok(peers.into_iter().zip(links).filter_map(|(peer, link)| link.map(|_| peer)).collect())
     }

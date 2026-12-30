@@ -6,10 +6,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use fabric_schema::identity::FabricId;
+use fabric_schema::identity::{FabricId, HostId};
 use fabric_traits::{FabricError, FabricResult};
 
-use crate::daemon::{FabricDaemon, write_state_file};
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, write_state_file};
 
 /// The recorded id, as hex.
 const FABRIC_ID_FILE: &str = "fabric_id";
@@ -48,7 +48,52 @@ fn choose(own: FabricId, recorded: Option<FabricId>, configured: Option<FabricId
     }
 }
 
+/// Whether a request is about what the hosts of one fabric decide or keep together: the state of a microVM or a workspace by its name, or a microVM that comes here with its lease. Another fabric has its own of the same names.
+///
+/// `ClusterLeaseSync` and `LeaseAsk` are not among these, because a host of another fabric gets an answer to them that says nothing or as much as it needs.
+const fn stays_in_fabric(op: PeerFrameOp) -> bool {
+    matches!(
+        op,
+        PeerFrameOp::DurableDiskCommitRoot
+            | PeerFrameOp::DurableDiskGetRoot
+            | PeerFrameOp::DurableDiskPutShard
+            | PeerFrameOp::WorkspaceLatest
+            | PeerFrameOp::WorkspaceSyncPush
+            | PeerFrameOp::SessionWake
+            | PeerFrameOp::GangMember
+            | PeerFrameOp::LiveMigBegin
+            | PeerFrameOp::CoreVmmMigBegin
+    )
+}
+
 impl FabricDaemon {
+    /// Fails with `Denied` if `op` stays in the fabric and `peer`, which sent it or is to get it, is of another one.
+    pub(crate) fn check_crosses(&self, op: PeerFrameOp, peer: HostId) -> FabricResult<()> {
+        if stays_in_fabric(op) && self.authorized_peers.is_foreign(&peer) {
+            return Err(FabricError::Denied(format!("{op:?} is only for hosts of one fabric")));
+        }
+        Ok(())
+    }
+
+    /// Fails with `Denied` if `one` and `other`, each of which may be this host, are of two fabrics, so that no microVM moves between them.
+    pub(crate) fn check_one_fabric(&self, one: HostId, other: HostId) -> FabricResult<()> {
+        let [from, to] = [one, other].map(|host| self.authorized_peers.fabric_of(&host));
+        if from != to {
+            return Err(FabricError::Denied(format!(
+                "a microVM does not leave its fabric: this would take it from {} to {}",
+                from.to_hex(),
+                to.to_hex()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The connected peers that count as hosts of this fabric.
+    pub(crate) async fn member_entries(&self) -> Vec<PeerEntry> {
+        let peers = self.peers.lock().await;
+        peers.values().filter(|peer| !self.authorized_peers.is_foreign(&peer.meta.host_id)).cloned().collect()
+    }
+
     /// The fabric that this host belongs to from its next start on.
     pub(crate) fn next_fabric(&self) -> FabricResult<FabricId> {
         fabric_of(&self.config.state_dir, self.identity().fabric_id)

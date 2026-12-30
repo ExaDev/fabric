@@ -1,11 +1,15 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::daemon::tests::{enrolled_pair, enrolled_witness, track_fake_vm};
+use fabric_schema::identity::FabricId;
+
+use crate::daemon::tests::{enrolled_pair, enrolled_witness, pair_of_two_fabrics, track_fake_vm};
 use crate::host_sleep::tests::{Told, serve_worker};
-use crate::membership::tests::found_one_fabric;
 
 const VM: &str = "app";
+
+/// A fabric that no host of a test starts in.
+const ELSEWHERE: FabricId = FabricId([9; 5]);
 
 /// How long a test waits for what has to happen. A lease runs out within this several times.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -306,8 +310,6 @@ async fn the_authorities_record_which_host_keeps_the_disk_warm() {
 #[tokio::test]
 async fn an_address_goes_only_to_the_host_that_has_the_lease() {
     let dir = tempfile::tempdir().unwrap();
-    // No host admits an address of another fabric.
-    found_one_fabric(dir.path(), &["a", "b", "c"]);
     let [a, b, c] = &three_hosts(dir.path()).await;
     let _vm = runs_vm(a, dir.path(), false).await;
     b.vm_leases.learn(a.vm_leases.all_decided()).await;
@@ -331,4 +333,135 @@ async fn an_address_goes_only_to_the_host_that_has_the_lease() {
 
     split(b, &[a, c], true);
     assert!(!b.is_home_of(VM, host(a)).await, "one of three authorities cannot tell");
+}
+
+/// What `to` answers when `of` sends it `op` without a payload, and what comes of it when `of` itself is to send that.
+async fn cross(op: PeerFrameOp, of: &FabricDaemon, to: &FabricDaemon) -> [FabricResult<()>; 2] {
+    let frame = crate::daemon::sign_peer_frame(of.identity(), 1, op, Vec::new());
+    let peer = of.peers.lock().await[&to.identity.host_id].clone();
+    [to.handle_peer_envelope(frame).await.map(drop), of.call_peer_entry(&peer, op, Vec::new()).await.map(drop)]
+}
+
+#[tokio::test]
+async fn two_fabrics_each_have_a_vm_of_one_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = pair_of_two_fabrics(dir.path()).await;
+    let mut told = Vec::new();
+    for host in &pair {
+        let of_host = dir.path().join(format!("guest-{}", host.identity.node_name));
+        std::fs::create_dir(&of_host).unwrap();
+        let (id, orders) = runs_vm(host, &of_host, false).await;
+        let decided = host.vm_leases.decided(&vm_key(VM)).unwrap();
+        assert_eq!(decided.authorities.all(), [host.identity.host_id].into(), "no host of the other fabric decides");
+        told.push((id, orders));
+    }
+    for _ in 0..2 {
+        for host in &pair {
+            host.gossip_and_check_failover_once().await;
+        }
+    }
+    let site = |host: &FabricDaemon| BTreeSet::from([host.identity.host_id]);
+    for (host, (id, orders)) in pair.iter().zip(&told) {
+        let leases = host.cluster_leases.lock().await.clone();
+        assert_eq!(leases.keys().collect::<Vec<_>>(), [VM]);
+        assert_eq!(leases[VM].0.owner_host_id, host.identity.host_id);
+        assert_eq!(leases[VM].0.standby_shadow_node, None);
+        assert_eq!(host.vips.owner(VM).await.unwrap().owner_host_id, host.identity.host_id);
+        host.vm_leases.check(VM).unwrap();
+        assert!(has_vm(host, id).await && orders.take().is_empty());
+        host.take_arbiter("site", &site(host)).await.map(drop).unwrap();
+    }
+
+    let [a, _] = &pair;
+    let moved = a.vm_migrate(VM, "b").await;
+    assert!(matches!(moved, Err(FabricError::Denied(_))), "{moved:?}");
+    assert!(has_vm(a, &told[0].0).await);
+}
+
+#[tokio::test]
+async fn what_a_fabric_keeps_by_name_does_not_cross_into_another() {
+    let ops = [
+        PeerFrameOp::DurableDiskCommitRoot,
+        PeerFrameOp::DurableDiskGetRoot,
+        PeerFrameOp::DurableDiskPutShard,
+        PeerFrameOp::WorkspaceLatest,
+        PeerFrameOp::WorkspaceSyncPush,
+        PeerFrameOp::SessionWake,
+        PeerFrameOp::GangMember,
+        PeerFrameOp::LiveMigBegin,
+        PeerFrameOp::CoreVmmMigBegin,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let [one, two] = ["one", "two"].map(|name| dir.path().join(name));
+    for dir in [&one, &two] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let ([a, b], [c, d]) = (&enrolled_pair(&one).await, &pair_of_two_fabrics(&two).await);
+    for op in ops {
+        for (of, to, crosses) in [(a, b, true), (c, d, false)] {
+            for outcome in cross(op, of, to).await {
+                // The payload is none, so a request that is let through fails for that.
+                let is_refused = outcome.as_ref().is_err_and(|e| e.to_string().contains("only for hosts of one fabric"));
+                assert_eq!(is_refused, !crosses, "{op:?}: {outcome:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_takes_nothing_over_that_a_member_tells_of_another_fabric() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = &three_hosts(dir.path()).await;
+    let _vm = runs_vm(c, dir.path(), false).await;
+    c.refresh_local_persistent_leases().await;
+    let news = || async {
+        let lease = c.cluster_leases.lock().await[VM].0.clone();
+        crate::daemon_m16::ClusterLeaseSyncPayload { leases: vec![lease], vips: c.vips.records().await, decided: Vec::new() }
+    };
+    let host = |daemon: &FabricDaemon| daemon.identity.host_id;
+    a.merge_cluster_lease_sync(host(b), news().await).await;
+    assert!(a.cluster_leases.lock().await.contains_key(VM));
+
+    // It says so when it connects again.
+    let mut peer = a.peers.lock().await[&host(c)].clone();
+    peer.meta.fabric_id = Some(ELSEWHERE);
+    a.add_peer(peer).await;
+    assert!(a.cluster_leases.lock().await.is_empty());
+    for sender in [b, c] {
+        let answer = a.merge_cluster_lease_sync(host(sender), news().await).await;
+        assert!(a.cluster_leases.lock().await.is_empty(), "from {}", sender.identity.node_name);
+        assert!(answer.leases.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_vm_runs_on_when_its_authorities_turn_out_to_be_of_other_fabrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let hosts = three_hosts(dir.path()).await;
+    let [a, b, c] = &hosts;
+    let (id, told) = runs_vm(a, dir.path(), false).await;
+    for (one, other) in [(a, b), (a, c), (b, a), (c, a)] {
+        one.authorized_peers.hear_fabric(other.identity.host_id, ELSEWHERE).await.unwrap();
+    }
+    until("the host decides alone", async || {
+        a.vm_leases.decided(&vm_key(VM)).unwrap().authorities.all() == [a.identity.host_id].into()
+    })
+    .await;
+    split(a, &[b, c], true);
+    a.apply_vm_leases_once().await;
+    a.vm_leases.check(VM).unwrap();
+    assert!(has_vm(a, &id).await);
+    assert!(told.take().is_empty(), "its processors never stopped");
+}
+
+#[tokio::test]
+async fn a_host_that_waited_for_one_of_another_fabric_decides_alone_once_it_knows() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = &pair_of_two_fabrics(dir.path()).await;
+    let never_heard = HostId([0xee; 32]);
+    a.enroll_peer(never_heard).await.unwrap();
+    assert!(a.take_vm_lease(VM).await.is_err(), "that host may be of this fabric");
+    assert!(lock(&a.vm_leases.ledger).recorded(&vm_key(VM)).is_some(), "this host voted for itself");
+    a.authorized_peers.hear_fabric(never_heard, b.identity.fabric_id).await.unwrap();
+    a.take_vm_lease(VM).await.unwrap();
 }

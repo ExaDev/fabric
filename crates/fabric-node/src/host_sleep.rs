@@ -246,7 +246,7 @@ impl FabricDaemon {
             }
         };
         let mut asked = JoinSet::new();
-        for peer in self.peer_entries().await {
+        for peer in self.member_entries().await {
             let (daemon, news) = (self.clone(), news.clone());
             asked.spawn(async move { daemon.tell_peer(&peer, news).await.map(|()| peer.meta.host_id) });
         }

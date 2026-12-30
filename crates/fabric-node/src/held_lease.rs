@@ -30,11 +30,8 @@ impl HeldLease {
     ///
     /// `Denied` when no majority of the authorities grants it.
     pub(crate) async fn take(daemon: &FabricDaemon, key: LeaseKey, known: FencingToken) -> FabricResult<Self> {
-        let (authorities, known) = match daemon.vm_leases.decided(&key) {
-            Some(decided) => (decided.authorities, decided.token.max(known)),
-            None => (daemon.wanted_authorities(&key)?.into(), known),
-        };
-        let taken = take_lease(&daemon.lease_asker(), &key, &authorities, known, DEFAULT_VM_LEASE_TTL_MS).await?;
+        let (authorities, heard) = daemon.authorities_for(&key)?;
+        let taken = take_lease(&daemon.lease_asker(), &key, &authorities, heard.max(known), DEFAULT_VM_LEASE_TTL_MS).await?;
         let mut lease = Self {
             daemon: daemon.clone(),
             key,

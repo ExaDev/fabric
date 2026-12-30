@@ -598,7 +598,7 @@ impl FabricDaemon {
     ///
     /// # Errors
     ///
-    /// `Unsupported` when one of them does not take renewals, and those of finding them.
+    /// `Unsupported` when one of them does not take renewals, `Denied` when one is of another fabric, and those of finding them.
     pub(crate) async fn new_shadow_lease(
         &self,
         voters: &ShadowVoters,
@@ -613,6 +613,7 @@ impl FabricDaemon {
         }
         for peer in &peers {
             peer.check_understands(PeerFrameOp::LeaseRenewal)?;
+            self.check_one_fabric(self.identity.host_id, peer.meta.host_id)?;
         }
         let lease = PrimaryLease::new(
             (&voters.vm_name, &voters.mig_id),

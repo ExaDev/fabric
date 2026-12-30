@@ -116,6 +116,15 @@ impl Authorities {
         wanted.step > self.step || self == wanted
     }
 
+    /// These, in a step that an authority takes over from `earlier` whatever that says. Only for a host that nobody else can have the lease besides.
+    pub(crate) fn or_after(self, earlier: &Self) -> Self {
+        if self.current == earlier.current && earlier.next.is_none() && self.step <= earlier.step {
+            return earlier.clone();
+        }
+        // An authority takes a step that is not the next one for proof that its record is outdated.
+        Self { step: self.step.max(earlier.step + 2), ..self }
+    }
+
     /// The first step of a move to `next`, also when these are already in one to others. The holder has to have these from a majority of the current ones.
     pub(crate) fn begin_move(&self, next: Vec<HostId>) -> Self {
         Self { current: self.current.clone(), next: Some(next), step: self.step + 1 }
@@ -197,6 +206,16 @@ pub enum LeaseAsk {
         #[n(1)]
         authorities: Authorities,
     },
+}
+
+impl LeaseAsk {
+    /// The lease that this is about.
+    #[must_use]
+    pub const fn key(&self) -> &LeaseKey {
+        match self {
+            Self::Take { key, .. } | Self::Release { key, .. } | Self::Read { key, .. } => key,
+        }
+    }
 }
 
 /// Why an authority answers as it does.

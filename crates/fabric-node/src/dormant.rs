@@ -378,7 +378,7 @@ impl FabricDaemon {
             return None;
         }
         let standby = lease.standby_shadow_node.as_deref()?;
-        let known = self.peer_entries().await.into_iter().find(|peer| {
+        let known = self.member_entries().await.into_iter().find(|peer| {
             peer.meta.node_name == standby
                 && peer.meta.arch == lease.owner_arch
                 && peer.check_understands(PeerFrameOp::SessionWake).is_ok()
