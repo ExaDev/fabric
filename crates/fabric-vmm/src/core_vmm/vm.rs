@@ -21,9 +21,14 @@ use fabric_schema::arm64_state::{
     CORE_VMM_TIMER_FRAME_BASE, CORE_VMM_TIMER_FRAME_STRIDE, CORE_VMM_TIMER_MAX_FRAMES,
     CORE_VMM_VIRTIO_MEM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BLOCK_BYTES,
     CORE_VMM_VIRTIO_MMIO_BASE, CORE_VMM_VIRTIO_MMIO_SIZE,
-    CORE_VMM_VMGENID_BASE, CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot,
+    CoreVmmHostProfile, CoreVmmSnapshot, GicV3IccSnapshot,
     GicV3RedistSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
 };
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+use fabric_schema::arm64_state::CORE_VMM_VMGENID_BASE;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "aarch64")
