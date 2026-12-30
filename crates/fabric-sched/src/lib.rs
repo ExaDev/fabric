@@ -238,7 +238,6 @@ pub struct FabricScheduler {
     /// Schedules by the pool that they are for.
     schedules: BTreeMap<PoolPath, PoolSchedule>,
     gang_locks: BTreeMap<HostId, HostGangLocks>,
-    placed_gangs: BTreeSet<[u8; 16]>,
     /// The gang of each active workload that is a member of one.
     gang_of: BTreeMap<EntityId, [u8; 16]>,
     /// The owner of each host that has one. Hosts of a fabric without owners belong to whoever enrolled them, so they count as those of one owner.
@@ -858,7 +857,7 @@ impl FabricScheduler {
     ///
     /// Rendezvous hashing ranks the hosts that qualify. A reservation of the same gang replaces the earlier one. The capacity is held until [`Self::commit_gang`], [`Self::release_gang`] or the end of `reservation_ttl_ms`.
     ///
-    /// Fails with `StaleFence` when a host of the site follows a later arbiter, and with `Denied` when `claim` does not come from the arbiter of its epoch or fewer than `gang_size` hosts qualify. Fails with `AlreadyExists` for a gang that has been committed. A failure locks nothing, but the hosts follow a valid claim of a later epoch even then.
+    /// Fails with `StaleFence` when a host of the site follows a later arbiter, and with `Denied` when `claim` does not come from the arbiter of its epoch or fewer than `gang_size` hosts qualify. Fails with `AlreadyExists` for a gang of which a member is placed. A failure locks nothing, but the hosts follow a valid claim of a later epoch even then.
     pub fn reserve_gang(
         &mut self,
         spec: &GangPlacementSpec,
@@ -871,11 +870,7 @@ impl FabricScheduler {
                 "a gang needs a member and a time to hold its reservation".into(),
             ));
         }
-        if self.placed_gangs.contains(&spec.gang_id) {
-            return Err(FabricError::AlreadyExists(
-                "the gang has been committed".into(),
-            ));
-        }
+        self.refuse_placed(&spec.gang_id)?;
         let expires_at = now_boot.checked_add_ms(claim.reservation_ttl_ms)?;
         let site: Vec<HostId> = self
             .hosts
@@ -926,7 +921,7 @@ impl FabricScheduler {
     ///
     /// A lock of the same gang replaces the earlier one. The caller has checked who arbitrates, which takes the hosts of the whole site.
     ///
-    /// Fails with `StaleFence` when the host follows a later arbiter, with `AlreadyExists` for a gang that has been committed, with `NotFound` for a host without a profile, and with `Denied` when the host does not qualify. The host follows a valid claim of a later epoch even then.
+    /// Fails with `StaleFence` when the host follows a later arbiter, with `AlreadyExists` for a gang of which a member is placed, with `NotFound` for a host without a profile, and with `Denied` when the host does not qualify. The host follows a valid claim of a later epoch even then.
     pub fn lock_gang_member(
         &mut self,
         host_id: HostId,
@@ -935,11 +930,7 @@ impl FabricScheduler {
         scope: &PlacementScope,
         now_boot: BootTime,
     ) -> FabricResult<()> {
-        if self.placed_gangs.contains(&spec.gang_id) {
-            return Err(FabricError::AlreadyExists(
-                "the gang has been committed".into(),
-            ));
-        }
+        self.refuse_placed(&spec.gang_id)?;
         let expires_at = now_boot.checked_add_ms(claim.reservation_ttl_ms)?;
         self.gang_locks
             .entry(host_id)
@@ -963,6 +954,16 @@ impl FabricScheduler {
             .entry(host_id)
             .or_default()
             .lock(spec.gang_id, lock, now_boot)
+    }
+
+    /// Fails with `AlreadyExists` while a member of the gang is placed.
+    ///
+    /// Once all have finished, a late commit fails without this, because the first one gave up the locks.
+    fn refuse_placed(&self, gang_id: &[u8; 16]) -> FabricResult<()> {
+        if self.gang_of.values().any(|placed| placed == gang_id) {
+            return Err(FabricError::AlreadyExists("the gang has been committed".into()));
+        }
+        Ok(())
     }
 
     /// Whether the workload is a member of a gang, which cannot run without it.
@@ -1023,7 +1024,6 @@ impl FabricScheduler {
                 mem_bytes: lock.demand.mem_bytes,
             });
         }
-        self.placed_gangs.insert(reservation.gang_id);
         Ok(reservation.hosts.clone())
     }
 

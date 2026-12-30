@@ -262,6 +262,34 @@ fn a_member_locks_its_own_host_and_commits_it() {
 }
 
 #[test]
+fn a_scheduler_forgets_a_gang_that_has_ended() {
+    let mut sched = scheduler([1]);
+    let mut sizes = BTreeSet::new();
+    // All of these ids are printed with the same number of digits, so only something that is kept makes the text longer.
+    for id in 100..200 {
+        add_hosts(&mut sched, SITE, [1]);
+        lock_member(&mut sched, &gang(id, 1), 5, at(0)).unwrap();
+        sched.commit_gang(&reserved_here(id, 5), "tenant", &[entity(id)], at(0)).unwrap();
+        assert!(matches!(lock_member(&mut sched, &gang(id, 1), 5, at(0)), Err(FabricError::AlreadyExists(_))));
+        sched.finish(entity(id)).unwrap();
+        let late = sched.commit_gang(&reserved_here(id, 5), "tenant", &[entity(id)], at(0));
+        assert!(matches!(late, Err(FabricError::NotFound(_))));
+        sizes.insert(format!("{sched:?}").len());
+    }
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+}
+
+#[test]
+fn a_gang_is_placed_until_its_last_member_has_finished() {
+    let mut sched = scheduler([1, 2]);
+    let claim = claim(1, [1, 2]);
+    let reservation = reserve(&mut sched, &gang(1, 2), &claim, at(0)).unwrap();
+    sched.commit_gang(&reservation, "tenant", &[entity(1), entity(2)], at(0)).unwrap();
+    sched.finish(entity(1)).unwrap();
+    assert!(matches!(reserve(&mut sched, &gang(1, 2), &claim, at(0)), Err(FabricError::AlreadyExists(_))));
+}
+
+#[test]
 fn a_member_refuses_an_earlier_arbiter_and_drops_its_lock() {
     let mut sched = scheduler([1]);
     lock_member(&mut sched, &gang(1, 1), 5, at(0)).unwrap();
