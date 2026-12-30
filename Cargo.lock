@@ -2079,12 +2079,12 @@ dependencies = [
 [[package]]
 name = "link-core"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7#70ee0c93afaed90979f542fceb8ba5d18aa2bdf7"
+source = "git+https://github.com/Mearman/linkd.git?rev=649cca0eb9e18c36ba01468c9c3d60286f78a1c2#649cca0eb9e18c36ba01468c9c3d60286f78a1c2"
 
 [[package]]
 name = "link-linux"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7#70ee0c93afaed90979f542fceb8ba5d18aa2bdf7"
+source = "git+https://github.com/Mearman/linkd.git?rev=649cca0eb9e18c36ba01468c9c3d60286f78a1c2#649cca0eb9e18c36ba01468c9c3d60286f78a1c2"
 dependencies = [
  "link-core",
  "serde",
@@ -2094,7 +2094,7 @@ dependencies = [
 [[package]]
 name = "link-macos"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7#70ee0c93afaed90979f542fceb8ba5d18aa2bdf7"
+source = "git+https://github.com/Mearman/linkd.git?rev=649cca0eb9e18c36ba01468c9c3d60286f78a1c2#649cca0eb9e18c36ba01468c9c3d60286f78a1c2"
 dependencies = [
  "link-core",
  "serde",
@@ -2104,7 +2104,7 @@ dependencies = [
 [[package]]
 name = "linkd-fabric"
 version = "0.1.0"
-source = "git+https://github.com/Mearman/linkd.git?rev=70ee0c93afaed90979f542fceb8ba5d18aa2bdf7#70ee0c93afaed90979f542fceb8ba5d18aa2bdf7"
+source = "git+https://github.com/Mearman/linkd.git?rev=649cca0eb9e18c36ba01468c9c3d60286f78a1c2#649cca0eb9e18c36ba01468c9c3d60286f78a1c2"
 dependencies = [
  "async-trait",
  "fabric-schema",
@@ -2547,7 +2547,7 @@ dependencies = [
 [[package]]
 name = "overwire"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/overwire.git?rev=470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b#470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b"
+source = "git+https://github.com/ExaDev/overwire.git?rev=360ff84aee64f545d03ad48e70e8dbb13c10b2cd#360ff84aee64f545d03ad48e70e8dbb13c10b2cd"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2571,7 +2571,7 @@ dependencies = [
 [[package]]
 name = "overwire-common"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/overwire.git?rev=470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b#470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b"
+source = "git+https://github.com/ExaDev/overwire.git?rev=360ff84aee64f545d03ad48e70e8dbb13c10b2cd#360ff84aee64f545d03ad48e70e8dbb13c10b2cd"
 dependencies = [
  "aya",
 ]

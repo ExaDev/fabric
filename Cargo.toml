@@ -56,9 +56,9 @@ vm-memory = "0.18"
 cascade-leasefs = { git = "https://github.com/ExaDev/cascade.git", rev = "9861d01705a9b07f1440aad718cb7ff54bea1091" }
 devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "a1ce3eef00a7f9e30658147742b0ea09735ac99f" }
 fabric-stub-exec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
-linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "70ee0c93afaed90979f542fceb8ba5d18aa2bdf7" }
+linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "649cca0eb9e18c36ba01468c9c3d60286f78a1c2" }
 ocishim = { git = "https://github.com/ExaDev/ocishim.git", rev = "d70591df460e8fd307edcbdac5a07adc7ebf1c29" }
-overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "470b6cd801c5ddc0e2185df3d7317f1dd9c3bb5b" }
+overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "360ff84aee64f545d03ad48e70e8dbb13c10b2cd" }
 remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "144730e3d5ef1e4a0626eb608d380bc9de574055" }
 wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "3e3966233e4891ebc65b0d236a2f3e7e904cff57" }
