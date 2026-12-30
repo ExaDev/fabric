@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,8 @@ const AUDIO: &str = "0000:41:00.1";
 /// Long enough for a guest that lets go of its devices. No test waits for all of it.
 const PATIENT: Duration = Duration::from_secs(60);
 
+const INFO_REQUEST: &[u8] = b"GET /api/v1/vm.info HTTP/1.1\r\n\r\n";
+
 #[derive(Default)]
 struct VmmState {
     /// Devices in the configuration.
@@ -61,7 +64,8 @@ impl Vmm {
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                served.answer(stream).await;
+                // A client that has run out of time drops its connection. That ends the request, and the next one is still answered.
+                let _ = served.answer(stream).await;
             }
         });
         vmm
@@ -75,15 +79,18 @@ impl Vmm {
         self.state.lock().unwrap().requests.clone()
     }
 
-    async fn answer(&self, stream: UnixStream) {
+    /// Answer the one request of a connection. An error means that the client is gone.
+    async fn answer(&self, stream: UnixStream) -> io::Result<()> {
         let mut stream = BufReader::new(stream);
         let mut line = String::new();
-        stream.read_line(&mut line).await.unwrap();
+        if stream.read_line(&mut line).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         let endpoint = line.split_whitespace().nth(1).unwrap().trim_start_matches("/api/v1/").to_owned();
         let mut length = 0;
         loop {
             line.clear();
-            stream.read_line(&mut line).await.unwrap();
+            stream.read_line(&mut line).await?;
             if line.trim().is_empty() {
                 break;
             }
@@ -94,10 +101,10 @@ impl Vmm {
             }
         }
         let mut body = vec![0; length];
-        stream.read_exact(&mut body).await.unwrap();
+        stream.read_exact(&mut body).await?;
         let (status, reply) = self.handle(&endpoint, &body);
         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
-        stream.write_all((head + &reply).as_bytes()).await.unwrap();
+        stream.write_all((head + &reply).as_bytes()).await
     }
 
     fn handle(&self, endpoint: &str, body: &[u8]) -> (&'static str, String) {
@@ -230,6 +237,33 @@ async fn rig(unplug_timeout: Duration) -> Rig {
         unplug_timeout,
     );
     Rig { handler, runtime, session, vmm, mover, yields, _state_dir: state_dir }
+}
+
+/// A client sends `sent` and drops the connection without reading an answer. The next client still gets one.
+async fn answers_after_a_client_that_left(sent: &[u8]) {
+    let slot_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _vmm = Vmm::start(slot_dir.path().to_owned());
+    let connect = || UnixStream::connect(slot_dir.path().join("ch-api.sock"));
+
+    let mut left = connect().await.unwrap();
+    left.write_all(sent).await.unwrap();
+    drop(left);
+
+    let mut stays = connect().await.unwrap();
+    stays.write_all(INFO_REQUEST).await.unwrap();
+    let mut answer = String::new();
+    stays.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer:?}");
+}
+
+#[tokio::test]
+async fn the_vmm_outlives_a_client_that_leaves_before_its_request() {
+    answers_after_a_client_that_left(b"").await;
+}
+
+#[tokio::test]
+async fn the_vmm_outlives_a_client_that_leaves_before_the_answer() {
+    answers_after_a_client_that_left(INFO_REQUEST).await;
 }
 
 #[tokio::test]
