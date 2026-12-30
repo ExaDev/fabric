@@ -1529,7 +1529,9 @@ pub fn serve_guest_agent_stream<S: DuplexStream>(
         GuestAgentReq::AttachBind { bind } => acknowledge(&mut stream, crate::binds::attach(&bind))?,
         GuestAgentReq::DetachBind { target, root } => acknowledge(&mut stream, crate::binds::detach(&target, root.as_deref()))?,
         GuestAgentReq::ConfigureNetwork { network } => acknowledge(&mut stream, configure_network(&network))?,
-        GuestAgentReq::JoinFabric { address, mtu } => acknowledge(&mut stream, crate::fabric_net::join(address.into(), mtu))?,
+        GuestAgentReq::JoinFabric { address, mtu, granted } => {
+            acknowledge(&mut stream, crate::fabric_net::join(address.into(), mtu, &granted))?;
+        }
         GuestAgentReq::TcpDial { addr } => {
             serve_tcp_dial(stream, &addr)?;
         }

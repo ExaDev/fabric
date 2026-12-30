@@ -148,19 +148,26 @@ async fn guests(daemon: &FabricDaemon) -> Vec<Guest> {
         .collect()
 }
 
-/// Moves the tap of each microVM into the namespace of the tunnel once the VMM has opened it, and gives the guest its address. The VMM keeps the tap open meanwhile. It has to run in the namespace of the host.
+/// Moves the tap of each microVM into the namespace of the tunnel once the VMM has opened it, and gives the guest its address and the granted ones of other fabrics. The VMM keeps the tap open meanwhile. It has to run in the namespace of the host.
 async fn adopt_guests(daemon: FabricDaemon, thread_id: i32) {
     let mut period = tokio::time::interval(ADOPTION_INTERVAL);
     period.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut owners = daemon.vips.changes();
-    // The address that each guest was given, of those whose tap was moved.
-    let mut adopted = BTreeMap::<String, Option<Ipv6Addr>>::new();
+    // The last request that each guest answered, of those whose tap was moved.
+    let mut adopted = BTreeMap::<String, Option<GuestAgentReq>>::new();
     loop {
         tokio::select! {
             _ = period.tick() => {}
             // `daemon` keeps the other end.
             _ = owners.changed() => {}
         }
+        let granted: Vec<_> = match unix_ms() {
+            Ok(now) => daemon.peering_grants.routes(now).into_keys().collect(),
+            Err(error) => {
+                eprintln!("fabricd: cannot tell which peering grants have expired: {error}");
+                continue;
+            }
+        };
         let guests = guests(&daemon).await;
         adopted.retain(|vm, _| guests.iter().any(|guest| guest.vm_id_hex == *vm));
         for Guest { vm_id_hex, tap, vip } in guests {
@@ -172,16 +179,16 @@ async fn adopt_guests(daemon: FabricDaemon, thread_id: i32) {
                 }
                 adopted.insert(vm_id_hex.clone(), None);
             }
-            let Some(given) = adopted.get_mut(&vm_id_hex).filter(|given| **given != Some(vip)) else {
+            let request = GuestAgentReq::JoinFabric { address: vip.octets(), mtu: TUNNEL_MTU, granted: granted.clone() };
+            let Some(given) = adopted.get_mut(&vm_id_hex).filter(|given| given.as_ref() != Some(&request)) else {
                 continue;
             };
-            let request = GuestAgentReq::JoinFabric { address: vip.octets(), mtu: TUNNEL_MTU };
             let answer = daemon.send_guest_agent_rpc(&vm_id_hex, &request);
             match tokio::time::timeout(ADOPTION_INTERVAL, answer).await {
-                Ok(Ok(GuestAgentResp::Ack)) => *given = Some(vip),
+                Ok(Ok(GuestAgentResp::Ack)) => *given = Some(request),
                 Ok(Ok(refusal)) => {
                     eprintln!("fabricd: {vm_id_hex} does not take its address: {refusal:?}");
-                    *given = Some(vip);
+                    *given = Some(request);
                 }
                 // The agent does not listen until the guest has booted.
                 Ok(Err(_)) | Err(_) => {}

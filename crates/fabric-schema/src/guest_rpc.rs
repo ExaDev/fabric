@@ -9,7 +9,7 @@ use crate::identity::{EntityId, FabricId};
 use crate::lease::Digest32;
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 /// Virtio-vsock port where the persistent `fabric-guest-init` agent listens inside each microVM.
 pub const GUEST_AGENT_VSOCK_PORT: u32 = 5000;
@@ -257,7 +257,7 @@ pub enum GuestAgentReq {
         #[n(0)]
         network: GuestNetwork,
     },
-    /// Give the network interface whose hardware address starts with [`FABRIC_NIC_PREFIX`] this address, and no other that is routed, and send what goes to the fabric through it. The gateway is [`FABRIC_GATEWAY`]. Answered with `Ack` once that is so. An agent that does not know this refuses it.
+    /// Give the network interface whose hardware address starts with [`FABRIC_NIC_PREFIX`] this address, and no other that is routed, and send what goes to the fabric and to `granted` through it. Those that an earlier request granted and this one does not are no longer sent there. The gateway is [`FABRIC_GATEWAY`]. Answered with `Ack` once that is so. An agent that does not know this refuses it.
     #[n(25)]
     JoinFabric {
         /// The `wg_vip` of the microVM, an IPv6 address. Its first 48 bits are those of the fabric.
@@ -265,6 +265,9 @@ pub enum GuestAgentReq {
         address: [u8; 16],
         #[n(1)]
         mtu: u16,
+        /// The addresses of microVMs of other fabrics that this one may send to. A host that does not know this leaves it out, and an agent that does not know it routes the fabric alone.
+        #[cbor(n(2), default)]
+        granted: Vec<Ipv6Addr>,
     },
     /// Stop the workloads of the guest, which are all processes in a control group below the root one, before its host sleeps. Answered with `Ack` once none of them runs. After an `Error` some may be stopped. An agent that does not know this refuses it.
     #[n(26)]

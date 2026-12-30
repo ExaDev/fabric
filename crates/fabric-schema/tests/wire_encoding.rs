@@ -556,3 +556,25 @@ fn a_snapshot_is_offered_in_requests_that_an_older_side_refuses() {
     assert_eq!(cbor(&GuestAgentResp::RootfsAdvanced { epoch: 5 }), [0x82, 8, 0x81, 5]);
     assert_eq!(cbor(&GuestFleetReq::RootfsImage { epoch: 5 }), [0x82, 0x18, 27, 0x81, 5]);
 }
+
+/// A host that knows nothing of grants asks for the fabric alone, and an agent that does not either still joins that.
+#[test]
+fn the_granted_addresses_are_left_out_by_an_older_side() {
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    enum Older {
+        #[n(25)]
+        JoinFabric {
+            #[cbor(n(0), with = "minicbor::bytes")]
+            address: [u8; 16],
+            #[n(1)]
+            mtu: u16,
+        },
+    }
+    let older = Older::JoinFabric { address: [7; 16], mtu: 1380 };
+    let request = |granted| GuestAgentReq::JoinFabric { address: [7; 16], mtu: 1380, granted };
+    assert_eq!(minicbor::decode::<GuestAgentReq>(&cbor(&older)).unwrap(), request(vec![]));
+    let granted = vec!["fd00:0:2::7".parse().unwrap()];
+    let bytes = cbor(&request(granted.clone()));
+    assert_eq!(minicbor::decode::<Older>(&bytes).unwrap(), older);
+    assert_eq!(minicbor::decode::<GuestAgentReq>(&bytes).unwrap(), request(granted));
+}
