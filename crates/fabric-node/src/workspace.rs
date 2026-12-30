@@ -108,10 +108,27 @@ pub struct LocalHostCapabilities {
     pub core_vmm_profile: Option<CoreVmmHostProfile>,
     /// The name that the operator gave the storage of this host, in [`STORAGE_DOMAIN_VAR`].
     pub storage_domain: Option<String>,
+    /// The name that the operator gave the site of this host, in [`SITE_VAR`].
+    pub site: Option<String>,
+    /// The name that the operator gave the power feed of this host, in [`POWER_DOMAIN_VAR`].
+    pub power_domain: Option<String>,
+    /// The name that the operator gave the network which this host reaches the internet by, in [`ASN_VAR`].
+    pub asn: Option<String>,
 }
 
 /// Environment variable with the name of the storage that this host keeps its disks on. Hosts that lose their storage together get one name.
 pub const STORAGE_DOMAIN_VAR: &str = "FABRIC_STORAGE_DOMAIN";
+/// Environment variable with the name of the site of this host. Hosts that one flood, fire or router failure can take get one name.
+pub const SITE_VAR: &str = "FABRIC_SITE";
+/// Environment variable with the name of the power feed of this host. Hosts behind one UPS or circuit get one name.
+pub const POWER_DOMAIN_VAR: &str = "FABRIC_POWER_DOMAIN";
+/// Environment variable with the autonomous system of the internet provider of this host.
+pub const ASN_VAR: &str = "FABRIC_ASN";
+
+/// The name in the environment variable `var`, unless it is empty.
+fn declared(var: &str) -> Option<String> {
+    std::env::var(var).ok().filter(|name| !name.is_empty())
+}
 
 impl LocalHostCapabilities {
     pub fn probe() -> Self {
@@ -135,7 +152,10 @@ impl LocalHostCapabilities {
             default_rootfs: probe_default_rootfs(),
             cpu_cores: probe_cpu_cores(),
             mem_total_bytes: probe_mem_total_bytes(),
-            storage_domain: std::env::var(STORAGE_DOMAIN_VAR).ok().filter(|name| !name.is_empty()),
+            storage_domain: declared(STORAGE_DOMAIN_VAR),
+            site: declared(SITE_VAR),
+            power_domain: declared(POWER_DOMAIN_VAR),
+            asn: declared(ASN_VAR),
         }
     }
 }

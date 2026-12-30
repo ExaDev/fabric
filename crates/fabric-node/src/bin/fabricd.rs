@@ -50,6 +50,18 @@ struct Args {
     #[arg(long)]
     storage_domain: Option<String>,
 
+    /// Name of the site of this host. Hosts that one router failure, fire or flood can take need one name. No site gets so many shards of a stripe that its loss would lose data, so stripes need hosts in other sites too once two names are in use.
+    #[arg(long)]
+    site: Option<String>,
+
+    /// Name of the power feed of this host. Hosts behind one UPS or circuit need one name. The shards of a stripe are kept apart by it as they are by the site.
+    #[arg(long)]
+    power_domain: Option<String>,
+
+    /// Autonomous system of the internet provider of this host. The shards of a stripe are kept apart by it as they are by the site.
+    #[arg(long)]
+    asn: Option<String>,
+
     /// Print a hardened Linux systemd unit file and exit.
     #[arg(long)]
     print_systemd: bool,
@@ -106,8 +118,15 @@ async fn main() -> ExitCode {
     if std::env::var_os("FABRIC_SSH_PROXY_LISTEN").is_none() {
         std::env::set_var("FABRIC_SSH_PROXY_LISTEN", &args.ssh_proxy_listen);
     }
-    if let Some(name) = &args.storage_domain {
-        std::env::set_var(fabric_node::workspace::STORAGE_DOMAIN_VAR, name);
+    for (var, name) in [
+        (fabric_node::workspace::STORAGE_DOMAIN_VAR, &args.storage_domain),
+        (fabric_node::workspace::SITE_VAR, &args.site),
+        (fabric_node::workspace::POWER_DOMAIN_VAR, &args.power_domain),
+        (fabric_node::workspace::ASN_VAR, &args.asn),
+    ] {
+        if let Some(name) = name {
+            std::env::set_var(var, name);
+        }
     }
 
     let node_name = args.node_name.clone();

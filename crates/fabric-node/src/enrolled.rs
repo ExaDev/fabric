@@ -1,18 +1,22 @@
-//! The keys of the peers that this host accepts, and the fabric that each of them is of.
+//! The keys of the peers that this host accepts, the fabric that each of them is of, and its fault domains.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
+use cascade_leasefs::wal::FaultDomains;
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_traits::{FabricError, FabricResult};
+use minicbor::{Decode, Encode};
 use tokio::sync::Mutex;
 
 use crate::daemon::{write_authorized_peers_file, write_state_file};
 
 /// The file in the state directory that has the fabric of each peer.
 const FABRICS_FILE: &str = "peer-fabrics";
+/// The file in the state directory that has the fault domains of each peer.
+const DOMAINS_FILE: &str = "peer-fault-domains";
 
 /// The enrolled peers, in memory and in the state directory. Reading them never waits for the disk, so a lease renewal is not held up by an enrolment.
 #[derive(Debug)]
@@ -23,6 +27,8 @@ pub(crate) struct EnrolledPeers {
     own: FabricId,
     /// The fabric that each peer last said it is of. One that never said so is not in here.
     fabrics: RwLock<BTreeMap<HostId, FabricId>>,
+    /// The names that each peer last said. They stay over a restart, since a site that is down says nothing then. It would seem not to exist, and whole stripes would go to the one that is left.
+    domains: RwLock<FaultDomains>,
     /// Held while a file is written, so that the last change is the one that stays.
     file: Mutex<()>,
 }
@@ -32,19 +38,14 @@ impl EnrolledPeers {
     ///
     /// # Errors
     ///
-    /// When there is a record of their fabrics in `state_dir` that cannot be read.
+    /// When there is a record of their fabrics or fault domains in `state_dir` that cannot be read.
     pub(crate) fn load(state_dir: &Path, own: FabricId, known: BTreeSet<HostId>) -> FabricResult<Self> {
-        let fabrics = match std::fs::read(state_dir.join(FABRICS_FILE)) {
-            Ok(bytes) => minicbor::decode(&bytes)
-                .map_err(|e| FabricError::InvalidState(format!("decode {FABRICS_FILE}: {e}")))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(FabricError::Transport(format!("read {FABRICS_FILE}: {e}"))),
-        };
         Ok(Self {
             state_dir: state_dir.to_owned(),
             known: RwLock::new(known),
             own,
-            fabrics: RwLock::new(fabrics),
+            fabrics: RwLock::new(read_record(state_dir, FABRICS_FILE)?),
+            domains: RwLock::new(read_record(state_dir, DOMAINS_FILE)?),
             file: Mutex::new(()),
         })
     }
@@ -81,14 +82,31 @@ impl EnrolledPeers {
     pub(crate) async fn hear_fabric(&self, host: HostId, fabric: FabricId) -> FabricResult<()> {
         let _file = self.file.lock().await;
         let before = self.fabrics.write().unwrap_or_else(PoisonError::into_inner).insert(host, fabric);
-        if before == Some(fabric) { Ok(()) } else { self.write_fabrics() }
+        if before == Some(fabric) { Ok(()) } else { self.write_record(FABRICS_FILE, &self.fabrics) }
     }
 
-    /// The caller holds `file`.
-    fn write_fabrics(&self) -> FabricResult<()> {
-        let bytes = minicbor::to_vec(&*self.fabrics.read().unwrap_or_else(PoisonError::into_inner))
-            .map_err(|e| FabricError::InvalidState(format!("encode {FABRICS_FILE}: {e}")))?;
-        write_state_file(&self.state_dir, FABRICS_FILE, &bytes)
+    /// The fault domains of the enrolled peers that this host ever heard of, whether they can be reached or not. A key that was enrolled and never used is no host to wait for.
+    pub(crate) fn fault_domains(&self) -> FaultDomains {
+        let domains = self.domains.read().unwrap_or_else(PoisonError::into_inner);
+        domains.iter().filter(|(host, _)| self.contains(host)).map(|(host, names)| (*host, names.clone())).collect()
+    }
+
+    /// Record that `host` says `names` for its fault domains.
+    ///
+    /// # Errors
+    ///
+    /// Those of writing the file. What the host said counts until this one restarts even so.
+    pub(crate) async fn hear_domains(&self, host: HostId, names: Vec<Option<String>>) -> FabricResult<()> {
+        let _file = self.file.lock().await;
+        let before = self.domains.write().unwrap_or_else(PoisonError::into_inner).insert(host, names.clone());
+        if before == Some(names) { Ok(()) } else { self.write_record(DOMAINS_FILE, &self.domains) }
+    }
+
+    /// The caller holds `self.file`.
+    fn write_record<T: Encode<()>>(&self, name: &str, record: &RwLock<T>) -> FabricResult<()> {
+        let bytes = minicbor::to_vec(&*record.read().unwrap_or_else(PoisonError::into_inner))
+            .map_err(|e| FabricError::InvalidState(format!("encode {name}: {e}")))?;
+        write_state_file(&self.state_dir, name, &bytes)
     }
 
     /// Make `change` and record the result.
@@ -101,6 +119,15 @@ impl EnrolledPeers {
         // One insertion or removal, so a panic leaves none half done.
         change(&mut self.known.write().unwrap_or_else(PoisonError::into_inner));
         write_authorized_peers_file(&self.state_dir, &self.all())
+    }
+}
+
+/// What the file `name` in `state_dir` records of the peers, which is nothing if there is no file.
+fn read_record<T: for<'b> Decode<'b, ()>>(state_dir: &Path, name: &str) -> FabricResult<BTreeMap<HostId, T>> {
+    match std::fs::read(state_dir.join(name)) {
+        Ok(bytes) => minicbor::decode(&bytes).map_err(|e| FabricError::InvalidState(format!("decode {name}: {e}"))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(FabricError::Transport(format!("read {name}: {e}"))),
     }
 }
 
@@ -127,5 +154,21 @@ mod tests {
         let peers = load();
         peers.hear_fabric(foreign, own).await.unwrap();
         assert_eq!(load().members(), peers.all(), "it joined this fabric");
+    }
+
+    #[tokio::test]
+    async fn the_domains_of_a_peer_stay_over_a_restart_until_it_is_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let [named, silent] = [1, 2].map(|byte| HostId([byte; 32]));
+        let load = || EnrolledPeers::load(dir.path(), FabricId([1; 5]), [named, silent].into()).unwrap();
+        let names = |site: &str| vec![Some(site.to_owned()), None];
+        let peers = load();
+        peers.hear_domains(named, names("old")).await.unwrap();
+        peers.hear_domains(named, names("new")).await.unwrap();
+        for peers in [&peers, &load()] {
+            assert_eq!(peers.fault_domains(), [(named, names("new"))].into(), "the other said nothing");
+        }
+        peers.change(|known| known.remove(&named)).await.unwrap();
+        assert!(peers.fault_domains().is_empty());
     }
 }

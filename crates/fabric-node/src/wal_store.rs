@@ -5,14 +5,15 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cascade_leasefs::wal::{Compaction, Look, PARITY, Repair, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
+use cascade_leasefs::wal::{Compaction, FaultDomains, Look, PARITY, Repair, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult, QosClass};
 
-use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
+use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, PeerMeta};
 use crate::qos;
+use crate::workspace::LocalHostCapabilities;
 
 /// How long an absent host may take to come back before its shards are made up for, while a stripe has more than one parity shard left.
 const TRANSIENT_REBOOT_GRACE_MS: u64 = 30 * 60 * 1_000;
@@ -86,6 +87,16 @@ impl Work {
     }
 }
 
+/// The names of the fault domains that a peer said, in the order in which the journal compares them. Another order in a later version would compare the site of one host with the power feed of another.
+pub(crate) fn domains_of_peer(meta: &PeerMeta) -> Vec<Option<String>> {
+    [&meta.site, &meta.power_domain, &meta.asn, &meta.storage_domain].map(Clone::clone).into()
+}
+
+/// The same of this host.
+fn domains_here(host_caps: &LocalHostCapabilities) -> Vec<Option<String>> {
+    [&host_caps.site, &host_caps.power_domain, &host_caps.asn, &host_caps.storage_domain].map(Clone::clone).into()
+}
+
 /// The enrolled peers of a daemon as holders of copies and shards.
 pub(crate) struct DaemonWalPeers<'a> {
     daemon: &'a FabricDaemon,
@@ -104,6 +115,15 @@ impl WalPeers for DaemonWalPeers<'_> {
         let peer = self.daemon.peers.lock().await.get(&host).cloned();
         let Some(peer) = peer else { return false };
         matches!(self.ask(&peer, TAKES_DATA).await, Err(FabricError::Denied(_)))
+    }
+
+    /// A peer that said it has no journal is left out, because its site would be one to wait for, and it never takes a shard.
+    async fn fault_domains(&self) -> FaultDomains {
+        let mut domains = self.daemon.authorized_peers.fault_domains();
+        let peers = self.daemon.peers.lock().await;
+        domains.retain(|host, _| peers.get(host).is_none_or(|peer| peer.check_understands(self.work.op()).is_ok()));
+        domains.insert(self.daemon.identity().host_id, domains_here(&self.daemon.host_caps));
+        domains
     }
 
     async fn call(&self, host: HostId, request: WalRequest) -> FabricResult<WalAnswer> {
@@ -239,21 +259,42 @@ impl FabricDaemon {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::daemon::DaemonConfig;
+    use crate::warm_vms::WithHostKernel;
 
-    /// Daemons that are all enrolled with each other.
+    /// Start the daemon of `node`, or start it again.
+    async fn start(dir: &Path, node: usize, site: Option<&str>) -> FabricDaemon {
+        let config = DaemonConfig {
+            state_dir: dir.join(format!("n{node}")),
+            node_name: format!("n{node}"),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            socket_path: dir.join(format!("{node}.sock")),
+            bootstrap_peers: Vec::new(),
+        };
+        let named = |level: &str| site.map(|_| format!("{level} {node}"));
+        let host_caps = LocalHostCapabilities {
+            site: site.map(str::to_owned),
+            power_domain: named("feed"),
+            asn: named("asn"),
+            storage_domain: named("disks"),
+            ..LocalHostCapabilities::probe()
+        };
+        FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, Arc::new(WithHostKernel)).await.unwrap()
+    }
+
+    /// Daemons that are all enrolled with each other, and that name no fault domain.
     async fn enrolled(dir: &Path, count: usize) -> Vec<FabricDaemon> {
+        enrolled_at(dir, &vec![None; count]).await
+    }
+
+    /// The same with the names of their sites.
+    async fn enrolled_at(dir: &Path, sites: &[Option<&str>]) -> Vec<FabricDaemon> {
         let mut daemons: Vec<FabricDaemon> = Vec::new();
-        for node in 0..count {
-            let config = DaemonConfig {
-                state_dir: dir.join(format!("n{node}")),
-                node_name: format!("n{node}"),
-                listen_addr: "127.0.0.1:0".parse().unwrap(),
-                socket_path: dir.join(format!("{node}.sock")),
-                bootstrap_peers: Vec::new(),
-            };
-            let daemon = FabricDaemon::start(config).await.unwrap();
+        for (node, site) in sites.iter().enumerate() {
+            let daemon = start(dir, node, *site).await;
             for other in &daemons {
                 other.enroll_peer(daemon.identity().host_id).await.unwrap();
                 daemon.enroll_peer(other.identity().host_id).await.unwrap();
@@ -545,5 +586,79 @@ mod tests {
         let (digest, _, _) = daemons[0].cas_put(&[]).await.unwrap();
         assert!(daemons[0].cas_get(digest).await.unwrap().is_empty());
         daemons[0].shutdown();
+    }
+
+    /// Five hosts at one site, and two at another.
+    const TWO_SITES: [Option<&str>; 7] =
+        [Some("near"), Some("near"), Some("near"), Some("near"), Some("near"), Some("far"), Some("far")];
+
+    #[tokio::test]
+    async fn no_site_gets_more_shards_of_a_stripe_than_can_be_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled_at(tmp.path(), &TWO_SITES).await;
+        let peers = DaemonWalPeers { daemon: &daemons[0], work: Work::Compaction };
+        let said = peers.fault_domains().await;
+        assert_eq!(said.len(), daemons.len());
+        for (node, daemon) in daemons.iter().enumerate() {
+            let names = ["feed", "asn", "disks"].map(|level| Some(format!("{level} {node}")));
+            let names: Vec<_> = [TWO_SITES[node].map(str::to_owned)].into_iter().chain(names).collect();
+            assert_eq!(said[&daemon.identity().host_id], names, "n{node}");
+        }
+
+        let (digest, _, _) = daemons[0].cas_put(&payload(0, 30_000)).await.unwrap();
+        let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+        assert_eq!(daemons[0].compact_wal_once(aged).await.unwrap().stripes, 1);
+        let shards: Vec<_> = daemons.iter().map(|daemon| shard_files(daemon).len()).collect();
+        assert_eq!((shards[..5].iter().sum::<usize>(), &shards[5..]), (2, &[1, 1][..]), "{shards:?}");
+
+        // Either site can go.
+        for daemon in &daemons[5..] {
+            daemon.shutdown();
+        }
+        assert!(daemons[0].cas_get(digest).await.unwrap() == payload(0, 30_000));
+
+        // One that has no journal is not waited for.
+        let far = daemons[6].identity().host_id;
+        daemons[0].peers.lock().await.get_mut(&far).unwrap().meta.capabilities = None;
+        assert!(!peers.fault_domains().await.contains_key(&far));
+        for daemon in &daemons[..5] {
+            daemon.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_that_no_host_ever_used_holds_up_no_stripe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemons = enrolled_at(tmp.path(), &[Some("near"); 4]).await;
+        daemons[0].enroll_peer(HostId([9; 32])).await.unwrap();
+        daemons[0].cas_put(&payload(0, 30_000)).await.unwrap();
+        let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+        assert_eq!(daemons[0].compact_wal_once(aged).await.unwrap().stripes, 1);
+        for daemon in &daemons {
+            daemon.shutdown();
+        }
+    }
+
+    /// The last host is down while the first starts again. If it is alone at its site, the stripes wait for it, and if all hosts are at one site they do not.
+    #[tokio::test]
+    async fn a_daemon_that_starts_again_knows_the_site_of_a_host_that_is_down() {
+        for (last, stripes) in [("far", 0), ("near", 1)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sites = [Some("near"), Some("near"), Some("near"), Some("near"), Some(last)];
+            let mut daemons = enrolled_at(tmp.path(), &sites).await;
+            daemons[0].shutdown();
+            daemons[4].shutdown();
+            daemons[0] = start(tmp.path(), 0, sites[0]).await;
+            for other in &daemons[1..4] {
+                daemons[0].join_peer(&other.listen_addr().to_string()).await.unwrap();
+            }
+            daemons[0].cas_put(&payload(0, 30_000)).await.unwrap();
+            let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+            let pass = daemons[0].compact_wal_once(aged).await.unwrap();
+            assert_eq!((pass.stripes, pass.waiting > 0), (stripes, stripes == 0), "a host at the {last} site");
+            for daemon in &daemons[..4] {
+                daemon.shutdown();
+            }
+        }
     }
 }

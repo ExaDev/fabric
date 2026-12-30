@@ -282,6 +282,9 @@ In `crates/fabric-node/src/daemon.rs`.
 | 24 | `storage_domain` | used |
 | 25 | `core_vmm` | used |
 | 26 | `wifi_interfaces` | used |
+| 27 | `site` | used |
+| 28 | `power_domain` | used |
+| 29 | `asn` | used |
 
 ## `ClusterVmLease`
 
