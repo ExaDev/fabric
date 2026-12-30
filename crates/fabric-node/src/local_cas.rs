@@ -1,8 +1,8 @@
-//! The `CasLeaseStore` of a host, in the directory `cas` of its state.
+//! The `CasLeaseStore` of a host, in the directory `cas` of its state, and the one of the snapshots of its microVMs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cascade_leasefs::LocalCasLeaseStore;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
@@ -10,6 +10,7 @@ use fabric_schema::lease::{Digest32, FencingToken};
 use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 
+use crate::daemon::hex_encode;
 use crate::daemon_m20::write_atomic_local;
 
 /// `wal/fence.cbor` as a host wrote it that kept its store with `fabric-checkpoint`.
@@ -57,6 +58,40 @@ pub async fn open(state_dir: &Path) -> FabricResult<LocalCasLeaseStore> {
         store.advance_fsync_epoch().await?;
     }
     Ok(store)
+}
+
+/// The snapshots of the microVMs of a host, which only its checkpoint graph writes.
+pub struct SnapshotStore {
+    /// The store itself.
+    pub store: LocalCasLeaseStore,
+    root: PathBuf,
+}
+
+impl SnapshotStore {
+    /// Open the store below `state_dir`.
+    pub fn open(state_dir: &Path) -> FabricResult<Self> {
+        let root = state_dir.join("checkpoints/snapshots");
+        let store = LocalCasLeaseStore::open(&root, LeaseTimingPolicy::default())?;
+        Ok(Self { store, root })
+    }
+
+    /// Remove every tree and chunk whose digest is not in `digests`, and return how many files that were. Nobody may use the store meanwhile.
+    pub fn keep_only(&self, digests: &BTreeSet<Digest32>) -> FabricResult<u64> {
+        let failed = |e: std::io::Error| FabricError::Transport(format!("collect the snapshots: {e}"));
+        let mut removed = 0;
+        for (directory, extension) in [("trees", "cbor"), ("chunks", "blk")] {
+            let names: BTreeSet<_> = digests.iter().map(|digest| format!("{}.{extension}", hex_encode(&digest.0))).collect();
+            for entry in fs::read_dir(self.root.join(directory)).map_err(failed)? {
+                let entry = entry.map_err(failed)?;
+                // A file of another name is what a crash left of one.
+                if !entry.file_name().to_str().is_some_and(|name| names.contains(name)) {
+                    fs::remove_file(entry.path()).map_err(failed)?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
 }
 
 fn carry_over(root: &Path) -> FabricResult<()> {

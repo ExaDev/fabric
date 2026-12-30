@@ -91,7 +91,7 @@ async fn a_running_session_moves_to_another_node_and_goes_on_there() {
     let checkpoint = checkpoint(&fleet.peer).unwrap();
     assert_eq!(checkpoint.metadata[CHECKPOINT_ABI], "KvmDirtyRam");
     let tree: String = checkpoint.cas_root.0.iter().map(|byte| format!("{byte:02x}")).collect();
-    assert!(fleet.peer.state().join("cas/trees").join(tree + ".cbor").exists());
+    assert!(fleet.peer.state().join("checkpoints/snapshots/trees").join(tree + ".cbor").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -21,6 +21,9 @@ use vm_snapshot::Layout;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Whoever uses the store of the snapshots shares this lock, and its collector has it alone.
+const SNAPSHOTS_LOCK: &str = "snapshots.lock";
+
 // ---------------------------------------------------------------------------
 // Layer 7 `checkpoint_dag`, `diff`, `fork`, & `bisect` Engine
 // ---------------------------------------------------------------------------
@@ -63,16 +66,25 @@ struct PersistedDag {
     /// The checkpoint of each session that clones can start from, by the session. It stays in the ring. A file without this field was written before there were any.
     #[serde(default)]
     templates: BTreeMap<String, String>,
-    /// Pins the trees of `templates`.
-    #[serde(default = "no_templates")]
-    template_roots: RootRefRecord,
+    /// Pins the trees of the snapshots of VMs that `nodes` has.
+    #[serde(default = "no_snapshots")]
+    snapshot_roots: RootRefRecord,
 }
 
-/// The `root_id` of the `RootRef` records that pin templates.
-const TEMPLATE_ROOT_ID: [u8; 16] = *b"vm-templates/001";
+/// The `root_id` of the `RootRef` records that pin snapshots of VMs.
+const SNAPSHOT_ROOT_ID: [u8; 16] = *b"vm-snapshots/001";
 
-fn no_templates() -> RootRefRecord {
-    RootRefRecord::new(TEMPLATE_ROOT_ID)
+fn no_snapshots() -> RootRefRecord {
+    RootRefRecord::new(SNAPSHOT_ROOT_ID)
+}
+
+/// Where the trees of the checkpoints are.
+#[derive(Clone, Copy)]
+pub struct Stores<'a> {
+    /// The store of the host. Others put chunks into it too, and its epochs order the checkpoints.
+    pub cas: &'a dyn CasLeaseStore,
+    /// The store of the snapshots of VMs. Only the graph puts anything into it, so what no checkpoint names can go ([`CheckpointDag::collect`]).
+    pub snapshots: &'a dyn CasLeaseStore,
 }
 
 /// The most `live-lower` overlays that one view can stack, each a live subscription to the tree below it (architecture section 6.8, `max_overlay_depth`).
@@ -114,7 +126,7 @@ impl CheckpointDag {
             order: Vec::new(),
             evicted_overlay_depths: BTreeMap::new(),
             templates: BTreeMap::new(),
-            template_roots: no_templates(),
+            snapshot_roots: no_snapshots(),
         });
         Ok(Self { dag_path, inner })
     }
@@ -127,18 +139,27 @@ impl CheckpointDag {
         cas: &dyn CasLeaseStore,
         change: impl FnOnce(&mut Self, u64) -> FabricResult<T>,
     ) -> FabricResult<T> {
-        let failed = |e: io::Error| FabricError::Transport(format!("lock dag.json: {e}"));
-        let path = self.dag_path.with_extension("lock");
+        let _lock = self.lock("dag.lock", File::lock).await?;
+        let epoch = cas.advance_fsync_epoch().await?;
+        self.change_on_disk(|dag| change(dag, epoch))
+    }
+
+    /// Wait until `take` has the lock `name` of the graph. It lasts until the file is closed.
+    async fn lock(&self, name: &'static str, take: fn(&File) -> io::Result<()>) -> FabricResult<File> {
+        let failed = |e: io::Error| FabricError::Transport(format!("lock {name}: {e}"));
+        let path = self.dag_path.with_file_name(name);
         // Whoever has the lock may be a task that needs this thread to go on.
         let locked = tokio::task::spawn_blocking(move || {
             let lock = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-            lock.lock()?;
+            take(&lock)?;
             Ok(lock)
         });
-        // Until the file is closed.
-        let _lock = locked.await.map_err(|e| failed(e.into()))?.map_err(failed)?;
-        let epoch = cas.advance_fsync_epoch().await?;
-        self.change_on_disk(|dag| change(dag, epoch))
+        locked.await.map_err(|e| failed(e.into()))?.map_err(failed)
+    }
+
+    /// Keep the collector away while a snapshot is read, or written and not in the graph yet. Whoever wants the lock of the graph as well takes this one first.
+    async fn use_snapshots(&self) -> FabricResult<File> {
+        self.lock(SNAPSHOTS_LOCK, File::lock_shared).await
     }
 
     /// Apply `change` to the graph as it is on disk now, and write the result. The caller has the lock.
@@ -147,6 +168,7 @@ impl CheckpointDag {
             self.inner = current;
         }
         let changed = change(self)?;
+        self.pin_snapshots();
         self.save()?;
         Ok(changed)
     }
@@ -215,26 +237,71 @@ impl CheckpointDag {
             .ok_or_else(|| FabricError::Denied(format!("{id} is not a template that clones can start from")))
     }
 
-    /// What pins the trees of the templates that are not retired.
-    pub fn template_roots(&self) -> &RootRefRecord {
-        &self.inner.template_roots
+    /// What pins the trees of the snapshots of VMs that the graph has.
+    pub fn snapshot_roots(&self) -> &RootRefRecord {
+        &self.inner.snapshot_roots
     }
 
-    /// Make `node`, which is in the graph, the template of its session. The one before it is one no more.
+    /// Make `node`, which is in the graph, the template of its session. The one before it goes.
     fn pin_template(&mut self, node: &CheckpointNode) {
-        self.inner.templates.insert(node.session_id.clone(), node.checkpoint_id.clone());
-        self.fold_templates();
-    }
-
-    fn fold_templates(&mut self) {
-        let templates = self.inner.templates.values();
-        let roots = templates.filter_map(|id| self.inner.nodes.get(id)).map(|node| node.cas_root).collect();
-        if let Some(next) = self.inner.template_roots.followed_by(roots) {
-            self.inner.template_roots = next;
+        if let Some(earlier) = self.inner.templates.insert(node.session_id.clone(), node.checkpoint_id.clone()) {
+            self.remove(&earlier);
         }
     }
 
-    /// Let clones start from the template `id` no more. Its checkpoint stays as long as any other.
+    fn pin_snapshots(&mut self) {
+        let snapshots = self.inner.nodes.values().filter(|node| node.vm_abi().is_some());
+        if let Some(next) = self.inner.snapshot_roots.followed_by(snapshots.map(|node| node.cas_root).collect()) {
+            self.inner.snapshot_roots = next;
+        }
+    }
+
+    /// Take the checkpoint `id` out of the graph.
+    fn remove(&mut self, id: &str) {
+        let depth = self.overlay_depth(id);
+        self.inner.order.retain(|other| other != id);
+        self.inner.nodes.remove(id);
+        if depth > 0 {
+            self.inner.evicted_overlay_depths.insert(id.to_owned(), depth);
+        }
+    }
+
+    /// Remove from the store `snapshots` what no snapshot of a VM in the graph has, and return how many files that were. `keep_only` removes every chunk and tree whose digest is not in its argument.
+    ///
+    /// It waits until nobody reads or writes a snapshot, and nobody begins to until it has ended.
+    ///
+    /// # Errors
+    ///
+    /// When a snapshot in the graph cannot be read. Nothing is removed then, because it is not known what to keep.
+    pub async fn collect(
+        &mut self,
+        snapshots: &dyn CasLeaseStore,
+        keep_only: impl FnOnce(&BTreeSet<Digest32>) -> FabricResult<u64>,
+    ) -> FabricResult<u64> {
+        // This is the barrier of the record too.
+        let _alone = self.lock(SNAPSHOTS_LOCK, File::lock).await?;
+        let pinned = {
+            let _lock = self.lock("dag.lock", File::lock).await?;
+            self.change_on_disk(|dag| {
+                dag.pin_snapshots();
+                dag.inner.snapshot_roots = dag.inner.snapshot_roots.clone().after_barrier();
+                Ok(dag.inner.snapshot_roots.clone())
+            })?
+        };
+        if !pinned.can_reclaim_unreferenced_chunks(BootTime::now()) {
+            return Ok(0);
+        }
+        let tree = self.dag_path.with_file_name("collected");
+        let mut keep: BTreeSet<Digest32> = pinned.folded_roots.iter().copied().collect();
+        for root in &pinned.folded_roots {
+            snapshots.materialise_tree(*root, &tree).await?;
+            keep.extend(vm_snapshot::chunks_of(&tree)?);
+            fs::remove_dir_all(&tree).map_err(|e| FabricError::Transport(format!("remove a tree: {e}")))?;
+        }
+        keep_only(&keep)
+    }
+
+    /// Let clones start from the template `id` no more, and take its checkpoint out of the graph.
     ///
     /// # Errors
     ///
@@ -243,7 +310,7 @@ impl CheckpointDag {
         self.update(cas, |dag, _| {
             dag.template(id)?;
             dag.inner.templates.retain(|_, template| template != id);
-            dag.fold_templates();
+            dag.remove(id);
             Ok(())
         })
         .await
@@ -256,42 +323,43 @@ impl CheckpointDag {
     /// Those of [`Self::commit_vm_snapshot`].
     pub async fn commit_template(
         &mut self,
-        cas: &dyn CasLeaseStore,
+        stores: Stores<'_>,
         (snapshot, abi): (&Path, CheckpointAbi),
         session_id: &str,
         metadata: BTreeMap<String, String>,
     ) -> FabricResult<CheckpointNode> {
-        self.commit(cas, (snapshot, abi), session_id, metadata, Self::pin_template).await
+        self.commit(stores, (snapshot, abi), session_id, metadata, Self::pin_template).await
     }
 
-    /// Commit the snapshot of a VM in the directory `snapshot`, which has the files that the VMM of `abi` writes, to `cas`, as the next checkpoint of the session `session_id`. The disk of the VM is in it if the directory has it as [`vm_snapshot::DISK`].
+    /// Commit the snapshot of a VM in the directory `snapshot`, which has the files that the VMM of `abi` writes, as the next checkpoint of the session `session_id`. The disk of the VM is in it if the directory has it as [`vm_snapshot::DISK`].
     ///
     /// # Errors
     ///
     /// Those of [`Self::record_checkpoint`], when the snapshot cannot be read or the store does not take it, and `Unsupported` if no VMM writes snapshots of `abi`.
     pub async fn commit_vm_snapshot(
         &mut self,
-        cas: &dyn CasLeaseStore,
+        stores: Stores<'_>,
         (snapshot, abi): (&Path, CheckpointAbi),
         session_id: &str,
         metadata: BTreeMap<String, String>,
     ) -> FabricResult<CheckpointNode> {
-        self.commit(cas, (snapshot, abi), session_id, metadata, |_, _| ()).await
+        self.commit(stores, (snapshot, abi), session_id, metadata, |_, _| ()).await
     }
 
     /// Commit a snapshot, and do `then` with its checkpoint before anything else changes the graph.
     async fn commit(
         &mut self,
-        cas: &dyn CasLeaseStore,
+        stores: Stores<'_>,
         (snapshot, abi): (&Path, CheckpointAbi),
         session_id: &str,
         mut metadata: BTreeMap<String, String>,
         then: impl FnOnce(&mut Self, &CheckpointNode),
     ) -> FabricResult<CheckpointNode> {
         let layout = Layout::of(abi).ok_or_else(|| FabricError::Unsupported(format!("no VMM writes snapshots of {abi:?}")))?;
-        let cas_root = vm_snapshot::ingest(cas, snapshot, layout).await?;
+        let _in_use = self.use_snapshots().await?;
+        let cas_root = vm_snapshot::ingest(stores.snapshots, snapshot, layout).await?;
         metadata.insert(CHECKPOINT_ABI.into(), format!("{abi:?}"));
-        self.update(cas, |dag, fsync_epoch| {
+        self.update(stores.cas, |dag, fsync_epoch| {
             let parent = dag.latest_for_session(session_id).map(|node| node.checkpoint_id.clone());
             let node = dag.append(parent, session_id.into(), cas_root, fsync_epoch, None, None, metadata)?;
             then(dag, &node);
@@ -304,13 +372,14 @@ impl CheckpointDag {
     ///
     /// # Errors
     ///
-    /// When it is not in `cas` or cannot be written.
-    pub async fn materialise(cas: &dyn CasLeaseStore, checkpoint: &CheckpointNode, target: &Path) -> FabricResult<()> {
-        cas.materialise_tree(checkpoint.cas_root, target).await?;
-        if let Some(layout) = checkpoint.vm_abi().and_then(Layout::of) {
-            vm_snapshot::complete(cas, target, layout).await?;
-        }
-        Ok(())
+    /// When its store does not have it or it cannot be written.
+    pub async fn materialise(&self, stores: Stores<'_>, checkpoint: &CheckpointNode, target: &Path) -> FabricResult<()> {
+        let Some(layout) = checkpoint.vm_abi().and_then(Layout::of) else {
+            return stores.cas.materialise_tree(checkpoint.cas_root, target).await;
+        };
+        let _in_use = self.use_snapshots().await?;
+        stores.snapshots.materialise_tree(checkpoint.cas_root, target).await?;
+        vm_snapshot::complete(stores.snapshots, target, layout).await
     }
 
     /// Append a checkpoint of the tree `cas_root` at the next fsync epoch of `cas`.
@@ -396,12 +465,8 @@ impl CheckpointDag {
             let order = &self.inner.order;
             let oldest = order.iter().position(|id| may_go(id) && !protected.contains(id)).or_else(|| order.iter().position(may_go));
             if let Some(pos) = oldest {
-                let evicted = self.inner.order.remove(pos);
-                let depth = self.overlay_depth(&evicted);
-                self.inner.nodes.remove(&evicted);
-                if depth > 0 {
-                    self.inner.evicted_overlay_depths.insert(evicted, depth);
-                }
+                let evicted = self.inner.order[pos].clone();
+                self.remove(&evicted);
             } else {
                 break;
             }
@@ -487,7 +552,7 @@ impl CheckpointDag {
     /// `cold_base_view_snapshot_tcp=true`) to pinpoint the first failing checkpoint (`!predicate`).
     pub async fn bisect_chain<F>(
         &self,
-        cas: &dyn CasLeaseStore,
+        stores: Stores<'_>,
         work_root: &Path,
         good_id: &str,
         bad_id: &str,
@@ -515,7 +580,7 @@ impl CheckpointDag {
             isolated.cold_base_view_snapshot_tcp = true;
 
             let mat_dir = work_root.join(format!("bisect-{}", isolated.checkpoint_id));
-            Self::materialise(cas, &isolated, &mat_dir).await?;
+            self.materialise(stores, &isolated, &mat_dir).await?;
             let passes = predicate_passes(&mat_dir, &isolated)?;
             checked.push((isolated.checkpoint_id.clone(), isolated.cas_root, passes));
             let _ = fs::remove_dir_all(&mat_dir);

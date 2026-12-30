@@ -5,7 +5,7 @@ use blake3::hash;
 use cascade_leasefs::wal::{FaultDomains, WalAnswer, WalPeers, WalRequest};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
@@ -63,10 +63,14 @@ impl WalPeers for NoPeers {
 impl FabricDaemon {
     /// The page `digest` from the disk of this host. A page from a third host would cost as many bytes as one from the source, and a round trip more.
     async fn page_on_disk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
-        match self.cas.get_chunk(digest).await {
-            Err(FabricError::NotFound(_)) => self.wal.read(&NoPeers, digest).await,
-            found_or_corrupt => found_or_corrupt,
+        let stores: [&dyn CasLeaseStore; 2] = [self.cas.as_ref(), &self.snapshots.store];
+        for store in stores {
+            match store.get_chunk(digest).await {
+                Err(FabricError::NotFound(_)) => {}
+                found_or_corrupt => return found_or_corrupt,
+            }
         }
+        self.wal.read(&NoPeers, digest).await
     }
 
     /// Have `target` put those of `pages` that it has into the memory of the VM `mig_id`, which it stages, and return the others. That is all of them if it does not understand the request.

@@ -1163,12 +1163,14 @@ impl FabricDaemon {
     async fn commit_migrated_vm(&self, vm_id_hex: &str, vm_name: &str, mig_id: String, snap_dir: &Path) -> FabricResult<()> {
         let mut dag = CheckpointDag::open(&self.config.state_dir, CheckpointDag::DEFAULT_RING_CAP)?;
         let metadata = BTreeMap::from([("mig_id".to_owned(), mig_id)]);
-        let node = dag.commit_vm_snapshot(self.cas.as_ref(), (snap_dir, CheckpointAbi::KvmDirtyRam), vm_name, metadata).await?;
+        let node = dag.commit_vm_snapshot(self.checkpoint_stores(), (snap_dir, CheckpointAbi::KvmDirtyRam), vm_name, metadata).await?;
         if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
             vm.info.last_snapshot_root = Some(node.cas_root);
         }
         fs::remove_dir_all(snap_dir)
-            .map_err(|e| FabricError::Transport(format!("remove the snapshot of a VM that has moved: {e}")))
+            .map_err(|e| FabricError::Transport(format!("remove the snapshot of a VM that has moved: {e}")))?;
+        self.collect_snapshots();
+        Ok(())
     }
 
     /// Bring the last changes of a migration into `st` and run the VM. An error of any part leaves the VM to its source.

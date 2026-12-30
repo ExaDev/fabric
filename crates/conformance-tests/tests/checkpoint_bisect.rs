@@ -2,7 +2,8 @@
 
 use cascade_leasefs::LocalCasLeaseStore;
 use fabric_checkpoint::vm_snapshot::{DISK, Layout, PIECE_BYTES};
-use fabric_checkpoint::{CHECKPOINT_ABI, CheckpointDag};
+use fabric_checkpoint::{CHECKPOINT_ABI, CheckpointDag, Stores};
+use fabric_node::local_cas::SnapshotStore;
 use fabric_schema::clock::LeaseTimingPolicy;
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::CheckpointAbi;
@@ -10,10 +11,16 @@ use fabric_traits::{CasLeaseStore, FabricError};
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
+use std::time::Duration;
 
 const COMMITS: usize = 12;
 const FIRST_BAD: usize = 5;
 const KVM: CheckpointAbi = CheckpointAbi::KvmDirtyRam;
+
+/// `store` for everything, which is what a graph needs that nobody collects.
+fn only(store: &dyn CasLeaseStore) -> Stores<'_> {
+    Stores { cas: store, snapshots: store }
+}
 
 #[tokio::test]
 async fn bisect_finds_the_first_bad_checkpoint_of_a_history() {
@@ -56,7 +63,7 @@ async fn bisect_finds_the_first_bad_checkpoint_of_a_history() {
     assert!(stale.is_err(), "an fsync epoch behind the checkpoints must be refused");
 
     let found = dag
-        .bisect_chain(cas, &dir.path().join("bisect"), &ids[0], &ids[COMMITS - 1], |tree, checkpoint| {
+        .bisect_chain(only(cas), &dir.path().join("bisect"), &ids[0], &ids[COMMITS - 1], |tree, checkpoint| {
             assert!(checkpoint.egress_blocked);
             assert_eq!(checkpoint.reconcile_mode, "none");
             assert!(checkpoint.cold_base_view_snapshot_tcp);
@@ -188,7 +195,7 @@ async fn the_snapshots_of_a_vm_share_the_memory_that_its_guest_left_alone() {
         fs::write(snapshot.join("memory-ranges"), &memory).unwrap();
         fs::write(snapshot.join("state.json"), format!("{{\"step\": {step}}}")).unwrap();
         let metadata = BTreeMap::from([("mig_id".to_owned(), format!("mig-{step}"))]);
-        nodes.push(dag.commit_vm_snapshot(&store, (&snapshot, KVM), "app", metadata).await.unwrap());
+        nodes.push(dag.commit_vm_snapshot(only(&store), (&snapshot, KVM), "app", metadata).await.unwrap());
         images.push(memory.clone());
         chunks.push(store.stored_chunk_count().unwrap());
     }
@@ -206,7 +213,7 @@ async fn the_snapshots_of_a_vm_share_the_memory_that_its_guest_left_alone() {
 
     let ids = (&nodes[0].checkpoint_id, &nodes[2].checkpoint_id);
     let mut seen = Vec::new();
-    dag.bisect_chain(&store, &dir.path().join("bisect"), ids.0, ids.1, |restored, _| {
+    dag.bisect_chain(only(&store), &dir.path().join("bisect"), ids.0, ids.1, |restored, _| {
         seen.push(fs::read(restored.join("memory-ranges")).unwrap());
         assert_eq!(fs::read_to_string(restored.join("state.json")).unwrap(), "{\"step\": 1}");
         assert_eq!(fs::read_dir(restored).unwrap().count(), 3);
@@ -231,22 +238,22 @@ async fn only_a_template_that_is_not_retired_is_kept_for_clones() {
     let disk = [vec![0; PIECE_BYTES], vec![5; 10]].concat();
     fs::write(snapshot.join(DISK), &disk).unwrap();
 
-    let first = dag.commit_template(&store, (&snapshot, KVM), "app", BTreeMap::new()).await.unwrap();
+    let first = dag.commit_template(only(&store), (&snapshot, KVM), "app", BTreeMap::new()).await.unwrap();
     let restored = dir.path().join("restored");
-    CheckpointDag::materialise(&store, dag.template(&first.checkpoint_id).unwrap(), &restored).await.unwrap();
+    dag.materialise(only(&store), dag.template(&first.checkpoint_id).unwrap(), &restored).await.unwrap();
     assert!(fs::read(restored.join(DISK)).unwrap() == disk, "the disk is not the one of the snapshot");
     assert_eq!(fs::read_dir(&restored).unwrap().count(), 2);
 
     let overflow = async |dag: &mut CheckpointDag, id: &str| {
         for _ in 0..2 * CAP {
-            dag.commit_vm_snapshot(&store, (&snapshot, KVM), "app", BTreeMap::new()).await.unwrap();
+            dag.commit_vm_snapshot(only(&store), (&snapshot, KVM), "app", BTreeMap::new()).await.unwrap();
         }
         dag.get(id).is_some()
     };
     assert!(overflow(&mut dag, &first.checkpoint_id).await);
     let reopened = CheckpointDag::open(dir.path(), CAP).unwrap();
     assert_eq!(reopened.template(&first.checkpoint_id).unwrap(), &first);
-    assert_eq!(reopened.template_roots().folded_roots, [first.cas_root]);
+    assert_eq!(reopened.snapshot_roots().folded_roots, [first.cas_root]);
 
     // A checkpoint that is no template, and a fork of one that is.
     let plain = dag.latest_for_session("app").unwrap().checkpoint_id.clone();
@@ -258,16 +265,93 @@ async fn only_a_template_that_is_not_retired_is_kept_for_clones() {
 
     // The next template of the session takes the place of the first.
     fs::write(snapshot.join("memory-ranges"), [8; 100]).unwrap();
-    let second = dag.commit_template(&store, (&snapshot, KVM), "app", BTreeMap::new()).await.unwrap();
-    assert!(dag.template(&first.checkpoint_id).is_err());
-    let pinned = dag.template_roots().clone();
-    assert_eq!(pinned.folded_roots, [second.cas_root]);
+    let second = dag.commit_template(only(&store), (&snapshot, KVM), "app", BTreeMap::new()).await.unwrap();
+    assert!(dag.get(&first.checkpoint_id).is_none());
+    let pinned = dag.snapshot_roots().clone();
+    assert!(pinned.folded_roots.contains(&second.cas_root));
 
     dag.retire_template(&store, &second.checkpoint_id).await.unwrap();
-    assert!(dag.template(&second.checkpoint_id).is_err());
-    assert_eq!(dag.template_roots().folded_roots, []);
-    assert!(dag.template_roots().gc_epoch > pinned.gc_epoch);
-    assert!(!overflow(&mut dag, &second.checkpoint_id).await, "a retired template leaves the ring");
+    assert!(dag.get(&second.checkpoint_id).is_none());
+    assert!(!dag.snapshot_roots().folded_roots.contains(&second.cas_root));
+    assert!(dag.snapshot_roots().gc_epoch > pinned.gc_epoch);
+}
+
+/// What templates pin stays in the store when what nothing pins goes.
+#[tokio::test]
+async fn a_collection_keeps_what_templates_pin_and_removes_what_they_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = LocalCasLeaseStore::open(dir.path().join("cas"), LeaseTimingPolicy::default()).unwrap();
+    cas.advance_fsync_epoch().await.unwrap();
+    let snapshots = SnapshotStore::open(dir.path()).unwrap();
+    let stores = Stores { cas: &cas, snapshots: &snapshots.store };
+    let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+    let collect = async |dag: &mut CheckpointDag| dag.collect(&snapshots.store, |digests| snapshots.keep_only(digests)).await;
+    let files = || {
+        let count = |directory: &str| fs::read_dir(dir.path().join("checkpoints/snapshots").join(directory)).unwrap().count();
+        (count("trees"), count("chunks"))
+    };
+
+    // Both have a piece in common, and each has one of its own, in the memory and on the disk.
+    let snapshot = dir.path().join("snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    let mut templates = Vec::new();
+    for own in [1, 2] {
+        fs::write(snapshot.join("state.json"), [own; 10]).unwrap();
+        fs::write(snapshot.join("memory-ranges"), [vec![9; PIECE_BYTES], vec![own; PIECE_BYTES]].concat()).unwrap();
+        fs::write(snapshot.join(DISK), [own + 10; PIECE_BYTES]).unwrap();
+        let session = format!("app-{own}");
+        templates.push(dag.commit_template(stores, (&snapshot, KVM), &session, BTreeMap::new()).await.unwrap());
+    }
+    // Of others, and not to be touched whatever the graph has.
+    let foreign = cas.put_chunk(b"of others").await.unwrap();
+    let of_both = files();
+    assert_eq!(collect(&mut dag).await.unwrap(), 0);
+    assert_eq!(files(), of_both);
+
+    dag.retire_template(&cas, &templates[0].checkpoint_id).await.unwrap();
+    assert!(collect(&mut dag).await.unwrap() > 0);
+    let of_one = files();
+    assert_eq!(of_one.0, 1);
+    assert!(of_one.1 < of_both.1, "{of_one:?} of {of_both:?}");
+    let restored = dir.path().join("restored");
+    dag.materialise(stores, &templates[1], &restored).await.unwrap();
+    for name in ["state.json", "memory-ranges", DISK] {
+        assert!(fs::read(restored.join(name)).unwrap() == fs::read(snapshot.join(name)).unwrap(), "{name}");
+    }
+
+    // Whoever writes a snapshot has pieces in the store that the graph does not know yet.
+    let in_use = fs::File::open(dir.path().join("checkpoints/snapshots.lock")).unwrap();
+    in_use.lock_shared().unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(200), collect(&mut dag)).await;
+    assert!(early.is_err(), "a collection did not wait: {early:?}");
+    drop(in_use);
+
+    dag.retire_template(&cas, &templates[1].checkpoint_id).await.unwrap();
+    collect(&mut dag).await.unwrap();
+    assert_eq!(files(), (0, 0));
+    assert!(cas.has_chunk(foreign).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_collection_removes_nothing_when_it_cannot_read_what_to_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = LocalCasLeaseStore::open(dir.path().join("cas"), LeaseTimingPolicy::default()).unwrap();
+    cas.advance_fsync_epoch().await.unwrap();
+    let snapshots = SnapshotStore::open(dir.path()).unwrap();
+    let stores = Stores { cas: &cas, snapshots: &snapshots.store };
+    let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+    let snapshot = dir.path().join("snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    for own in [1, 2] {
+        fs::write(snapshot.join("memory-ranges"), [own; PIECE_BYTES]).unwrap();
+        dag.commit_vm_snapshot(stores, (&snapshot, KVM), "app", BTreeMap::new()).await.unwrap();
+    }
+    let trees = dir.path().join("checkpoints/snapshots/trees");
+    let damaged = fs::read_dir(trees).unwrap().next().unwrap().unwrap().path();
+    fs::write(damaged, b"damaged").unwrap();
+
+    let refused = dag.collect(&snapshots.store, |_| panic!("it removes something")).await;
+    assert!(refused.is_err(), "{refused:?}");
 }
 
 /// The snapshots of each VMM have their large files in pieces, so that the store holds what two of them share once, and come back as they were.
@@ -288,7 +372,7 @@ async fn the_large_files_of_every_vmm_go_to_the_store_in_pieces() {
             let contents = [vec![number; PIECE_BYTES], vec![0; PIECE_BYTES], vec![9; 10]].concat();
             fs::write(snapshot.join(name), contents).unwrap();
         }
-        let template = dag.commit_template(&store, (&snapshot, abi), "app", BTreeMap::new()).await.unwrap();
+        let template = dag.commit_template(only(&store), (&snapshot, abi), "app", BTreeMap::new()).await.unwrap();
         assert_eq!(template.vm_abi(), Some(abi));
 
         // What the tree has in the place of a large file is small, whatever the size of the file is.
@@ -300,7 +384,7 @@ async fn the_large_files_of_every_vmm_go_to_the_store_in_pieces() {
         }
 
         let restored = dir.path().join("restored");
-        CheckpointDag::materialise(&store, &template, &restored).await.unwrap();
+        dag.materialise(only(&store), &template, &restored).await.unwrap();
         let files = |dir: &std::path::Path| -> BTreeMap<_, _> {
             let entries = fs::read_dir(dir).unwrap().map(Result::unwrap);
             entries.map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap())).collect()

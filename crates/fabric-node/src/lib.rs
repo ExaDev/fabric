@@ -8,6 +8,7 @@
 pub mod arbiter_lease;
 pub mod bundle;
 mod capabilities;
+mod checkpoints;
 pub mod daemon;
 mod daemon_m16;
 pub mod daemon_m17;

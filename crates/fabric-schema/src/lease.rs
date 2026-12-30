@@ -179,6 +179,11 @@ impl RootRefRecord {
         })
     }
 
+    /// This record once a barrier has passed that began after it was written. Everyone who went by an earlier record has ended then, so only this one still pins anything.
+    pub fn after_barrier(self) -> Self {
+        Self { barrier_cleared: true, g_cleared: self.gc_epoch.saturating_sub(2), ..self }
+    }
+
     /// Enforce the `gc_epoch >= G_cleared + 2` + `barrier_cleared` + `amnesia_until_boot` safety gate.
     pub fn can_reclaim_unreferenced_chunks(&self, now: BootTime) -> bool {
         self.barrier_cleared

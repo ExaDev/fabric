@@ -2,6 +2,7 @@
 //!
 //! A store reads a file whole to put it into a tree, for which the memory and the disk of a guest are too large. So these go to the store piece by piece, and an index of the pieces stands for each in the tree. Pieces that an earlier snapshot had are there already, and pieces of zeros are left out.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -96,8 +97,7 @@ pub(crate) async fn complete(cas: &dyn CasLeaseStore, dir: &Path, layout: Layout
             Err(e) if e.kind() == ErrorKind::NotFound && name != layout.memory => continue,
             read => read.map_err(failed("read the index of a file"))?,
         };
-        let index: PieceIndex =
-            minicbor::decode(&index).map_err(|e| FabricError::InvalidState(format!("decode the index of a file: {e}")))?;
+        let index = decode_index(&index)?;
         let mut file = File::create(dir.join(name)).map_err(failed("make a large file of a snapshot"))?;
         file.set_len(index.bytes).map_err(failed("make a large file of a snapshot"))?;
         for (number, piece) in (0u64..).zip(index.pieces) {
@@ -112,9 +112,34 @@ pub(crate) async fn complete(cas: &dyn CasLeaseStore, dir: &Path, layout: Layout
     Ok(())
 }
 
+/// Every chunk that a store has for the tree that it wrote to `dir`: those of the files, and the pieces that the indexes name.
+///
+/// # Errors
+///
+/// When a file cannot be read, or an index is damaged.
+pub(crate) fn chunks_of(dir: &Path) -> FabricResult<BTreeSet<Digest32>> {
+    let mut chunks = BTreeSet::new();
+    for entry in fs::read_dir(dir).map_err(failed("list a snapshot"))? {
+        let path = entry.map_err(failed("list a snapshot"))?.path();
+        let contents = fs::read(&path).map_err(failed("read a part of a snapshot"))?;
+        chunks.extend(contents.chunks(CAS_CHUNK_BYTES).map(|chunk| Digest32(*blake3::hash(chunk).as_bytes())));
+        if path.extension().is_some_and(|extension| extension == INDEX) {
+            chunks.extend(decode_index(&contents)?.pieces.into_iter().flatten());
+        }
+    }
+    Ok(chunks)
+}
+
+/// The extension of what stands in a tree for a large file.
+const INDEX: &str = "index";
+
 /// What stands in a tree for the file `name` of a snapshot.
 fn index_of(name: &str) -> String {
-    format!("{name}.index")
+    format!("{name}.{INDEX}")
+}
+
+fn decode_index(index: &[u8]) -> FabricResult<PieceIndex> {
+    minicbor::decode(index).map_err(|e| FabricError::InvalidState(format!("decode the index of a file: {e}")))
 }
 
 /// Put `file` into `cas` in pieces, and return their index.
