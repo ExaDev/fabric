@@ -257,6 +257,23 @@ impl CoreVmmMemory {
         }
     }
 
+    /// Let the guest read `content` at `gpa`, in memory of its own.
+    ///
+    /// # Errors
+    ///
+    /// If the hypervisor refuses.
+    pub fn map_content(&self, gpa: u64, content: &[u8]) -> Result<(), String> {
+        match &self.backend {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BackendRam::Hvf(vm) => vm.map_content(gpa, content),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            BackendRam::Kvm(vm) => vm.map_content(gpa, content),
+            BackendRam::Mock(_) | BackendRam::MockWithHotplug { .. } => {
+                Err(format!("no guest to see {} bytes at {gpa:#x}", content.len()))
+            }
+        }
+    }
+
     pub fn hotplug_plugged_bitmap(&self) -> Vec<bool> {
         self.hotplug_plugged
             .lock()

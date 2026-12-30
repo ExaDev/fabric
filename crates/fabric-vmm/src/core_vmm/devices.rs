@@ -285,7 +285,7 @@ impl Pl031Rtc {
     }
 }
 
-/// `microsoft,vmgenid` 128-bit generation UUID device (`0x0902_0000`, SPI 3, Linux >= 6.10).
+/// `microsoft,vmgenid` 128-bit generation UUID (`0x0902_0000`, SPI 3, Linux >= 6.10). The guest reads it in memory that has what [`Self::snapshot`] returns.
 pub struct VmGenIdDevice {
     uuid: [u8; 16],
     spi: Arc<GicSpiShadow>,
@@ -294,13 +294,6 @@ pub struct VmGenIdDevice {
 impl VmGenIdDevice {
     pub fn new(uuid: [u8; 16], spi: Arc<GicSpiShadow>) -> Self {
         Self { uuid, spi }
-    }
-
-    pub fn read(&self, off: u64, out: &mut [u8]) {
-        for (i, b) in out.iter_mut().enumerate() {
-            let idx = (off as usize).saturating_add(i);
-            *b = self.uuid.get(idx).copied().unwrap_or(0);
-        }
     }
 
     pub fn rotate_and_notify(&mut self, new_uuid: [u8; 16]) {
