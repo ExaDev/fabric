@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
 use fabric_node::bundle::build_guest_initrd_cpio;
 use fabric_node::daemon::{
@@ -23,6 +24,11 @@ use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
     GuestPeerSummary, ShellFrame,
 };
+
+/// The answer of the daemon at `sock` to `request`.
+async fn ask(sock: &Path, request: &DaemonControlReq) -> DaemonControlResp {
+    ends_within(STEP_LIMIT, request, send_daemon_request(sock, request)).await.unwrap()
+}
 
 /// The ways that the daemon starts a command in a guest for a client.
 #[derive(Debug, Clone, Copy)]
@@ -52,7 +58,7 @@ async fn run_in_guest(sock: &Path, vm_id_hex: &str, start: Start, command: VmCom
                 pid_namespace: pid_namespace.then_some(true),
                 join_pid_namespace,
             };
-            return match send_daemon_request(sock, &request).await.unwrap() {
+            return match ask(sock, &request).await {
                 DaemonControlResp::GuestExec { exit_code, stdout, .. } => {
                     (exit_code, String::from_utf8_lossy(&stdout).into_owned())
                 }
@@ -315,7 +321,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     .await
     .expect("start fabricd");
 
-    let boot_resp = send_daemon_request(
+    let boot_resp = ask(
         &sock,
         &DaemonControlReq::VmBootInteractive {
             kernel_path: kernel,
@@ -333,23 +339,19 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             enable_gpu: Some(false),
             network_namespace: None,
         },
-    )
-    .await
-    .expect("VmBootInteractive rpc");
+    ).await;
     let vm_id_hex = match boot_resp {
         DaemonControlResp::VmInfo(info) => info.vm_id_hex,
         other => panic!("unexpected boot resp: {other:?}"),
     };
 
     // 1. Ping confirms virtio-fs /workspace mount.
-    match send_daemon_request(
+    match ask(
         &sock,
         &DaemonControlReq::VmPing {
             vm_id_hex: vm_id_hex.clone(),
         },
-    )
-    .await
-    .unwrap()
+    ).await
     {
         DaemonControlResp::VmPong {
             kernel,
@@ -367,7 +369,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     }
 
     // 2. VmExec uname + read host file + write guest file.
-    match send_daemon_request(
+    match ask(
         &sock,
         &DaemonControlReq::VmExec {
             vm_id_hex: vm_id_hex.clone(),
@@ -385,9 +387,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             pid_namespace: None,
             join_pid_namespace: None,
         },
-    )
-    .await
-    .unwrap()
+    ).await
     {
         DaemonControlResp::GuestExec {
             exit_code,
@@ -416,7 +416,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
         dropped_caps: DroppedCapabilities { bounding: 1 << 21, ..Default::default() },
         ..Default::default()
     };
-    match send_daemon_request(
+    match ask(
         &sock,
         &DaemonControlReq::VmExec {
             vm_id_hex: vm_id_hex.clone(),
@@ -430,9 +430,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             pid_namespace: None,
             join_pid_namespace: None,
         },
-    )
-    .await
-    .unwrap()
+    ).await
     {
         DaemonControlResp::GuestExec { exit_code, stdout, stderr } => {
             let report = String::from_utf8_lossy(&stdout);
@@ -470,7 +468,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     };
     let running = tokio::spawn({
         let sock = sock.clone();
-        async move { send_daemon_request(&sock, &running).await.unwrap() }
+        async move { ask(&sock, &running).await }
     });
     let signal = DaemonControlReq::VmSignal {
         vm_id_hex: vm_id_hex.clone(),
@@ -479,7 +477,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
         all: false,
     };
     // The guest refuses the signal until it has started the command.
-    while !matches!(send_daemon_request(&sock, &signal).await.unwrap(), DaemonControlResp::Ack) {
+    while !matches!(ask(&sock, &signal).await, DaemonControlResp::Ack) {
         assert!(!running.is_finished(), "the command ended before it was signalled");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -583,14 +581,12 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
 
     // 6. Clean stop.
     assert_eq!(
-        send_daemon_request(
+        ask(
             &sock,
             &DaemonControlReq::VmStop {
                 vm_id_hex: vm_id_hex.clone(),
             },
-        )
-        .await
-        .unwrap(),
+        ).await,
         DaemonControlResp::Ack
     );
     daemon.shutdown();
@@ -618,7 +614,7 @@ async fn assert_commands_join_a_pid_namespace(sock: &Path, vm_id_hex: &str) {
     };
     let in_background = |request: DaemonControlReq| {
         let sock = sock.to_path_buf();
-        tokio::spawn(async move { send_daemon_request(&sock, &request).await.unwrap() })
+        tokio::spawn(async move { ask(&sock, &request).await })
     };
     let signal = |exec_id, signal| DaemonControlReq::VmSignal {
         vm_id_hex: vm_id_hex.to_string(),
@@ -629,7 +625,7 @@ async fn assert_commands_join_a_pid_namespace(sock: &Path, vm_id_hex: &str) {
     // The guest refuses a signal until it has started the command; 18 is `SIGCONT`, which changes nothing.
     let running = async |exec_id| {
         for _ in 0..200 {
-            let answer = send_daemon_request(sock, &signal(exec_id, 18)).await.unwrap();
+            let answer = ask(sock, &signal(exec_id, 18)).await;
             if matches!(answer, DaemonControlResp::Ack) {
                 return;
             }
@@ -641,7 +637,7 @@ async fn assert_commands_join_a_pid_namespace(sock: &Path, vm_id_hex: &str) {
     let first = in_background(exec(&["sleep", "4000001"], Some(container), None));
     running(container).await;
     let list = ["sh", "-c", "cat /proc/1/cmdline; echo; echo $$"];
-    let seen = send_daemon_request(sock, &exec(&list, None, Some(container))).await.unwrap();
+    let seen = ask(sock, &exec(&list, None, Some(container))).await;
     let DaemonControlResp::GuestExec { exit_code: 0, stdout, .. } = seen else { panic!("{seen:?}") };
     let output = String::from_utf8(stdout).unwrap();
     assert!(output.starts_with("sleep") && output.contains("4000001"), "{output}");
@@ -672,12 +668,12 @@ async fn assert_commands_join_a_pid_namespace(sock: &Path, vm_id_hex: &str) {
 
     let second = in_background(exec(&["sleep", "4000002"], Some(joined), Some(container)));
     running(joined).await;
-    let killed = send_daemon_request(sock, &signal(container, 9)).await.unwrap();
+    let killed = ask(sock, &signal(container, 9)).await;
     assert!(matches!(killed, DaemonControlResp::Ack), "{killed:?}");
     for ended in [first, second] {
         let ended = ended.await.unwrap();
         assert!(matches!(ended, DaemonControlResp::GuestExec { exit_code: 137, .. }), "{ended:?}");
     }
-    let refused = send_daemon_request(sock, &exec(&["true"], None, Some(container))).await.unwrap();
+    let refused = ask(sock, &exec(&["true"], None, Some(container))).await;
     assert!(matches!(refused, DaemonControlResp::Error { .. }), "{refused:?}");
 }

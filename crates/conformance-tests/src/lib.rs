@@ -5,6 +5,7 @@
 pub mod microvm_logs;
 #[cfg(unix)]
 pub mod process_tree;
+pub mod step;
 
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;

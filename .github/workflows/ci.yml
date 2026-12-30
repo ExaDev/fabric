@@ -30,9 +30,11 @@ env:
   NFPM_VERSION: 2.49.2
   WIX_VERSION: 5.0.2
 
+# Every job has a limit of its own, far above what it needs. Without one, a job that hangs holds its runner for the six hours that GitHub gives it.
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust components
@@ -98,6 +100,7 @@ jobs:
   # Compiles and tests what exists only on Linux aarch64, which no other job reaches: the KVM backend of `core.vmm` (`fabric-linux-ffi::kvm_vmm`) and the code of `fabric-vmm` that uses it.
   arm64:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust components
@@ -161,6 +164,7 @@ jobs:
   # Builds the filter of the tunnel as overwire's own CI does.
   filter:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       BPF_LINKER_VERSION: v0.13.0
       BPF_LINKER_SHA256: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
@@ -201,6 +205,7 @@ jobs:
   tunnel:
     needs: filter
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -221,6 +226,7 @@ jobs:
   # The kernel of the release of Cloud Hypervisor has no IPv6. This builds the same source with it, once for each commit of the source, and keeps the kernel in the cache of the repository. The `live` job gets it as an artifact, because the cache drops what it has no room for, also while a run waits for a runner.
   guest-kernel:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       # The commit of the tag `ch-release-v7.2.8-20261223` of cloud-hypervisor/linux, the source of the kernel that the `live` job downloads.
       KERNEL_COMMIT: d5e944466b7626f26129301803d78d45223493a0
@@ -259,6 +265,7 @@ jobs:
   live:
     needs: [filter, guest-kernel]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       CLOUD_HYPERVISOR_VERSION: v55.0
       CLOUD_HYPERVISOR_SHA256: ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
@@ -348,6 +355,7 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust components
@@ -364,6 +372,7 @@ jobs:
 
   plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     outputs:
       released: ${{ steps.next.outputs.released }}
       version: ${{ steps.next.outputs.version }}
@@ -401,6 +410,7 @@ jobs:
           - { target: x86_64-pc-windows-msvc, os: windows-latest, kind: windows, arch: x86_64, wix_arch: x64 }
           - { target: aarch64-pc-windows-msvc, os: windows-11-arm, kind: windows, arch: aarch64, wix_arch: arm64 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -539,6 +549,7 @@ jobs:
   macos-universal:
     needs: plan
     runs-on: macos-15-intel
+    timeout-minutes: 120
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -651,6 +662,7 @@ jobs:
     needs: [plan, check, check-os, filter, tunnel, live, build, macos-universal]
     if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.released == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
     concurrency:
@@ -732,6 +744,7 @@ jobs:
           - { name: windows-install-ps1, os: windows-latest }
           - { name: windows-standalone-aarch64, os: windows-11-arm }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
