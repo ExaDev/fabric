@@ -120,6 +120,44 @@ jobs:
           sudo chmod a+rw /dev/userfaultfd
       - run: cargo test --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm
 
+  # Boots microVMs with `core.vmm`. No runner lets a job boot ARM64 guests, so QEMU emulates a host that does. The kernel is that of the host and of its guests.
+  core-vmm-guests:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      KERNEL_VERSION: ch-release-v7.2.8-20261223
+      KERNEL_SHA256: deda10a095042b62036444d07548dc2ad39f580cb45f2f54caabc53698a7edc6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the emulator, the kernel and what the tests run
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes busybox-static musl-tools qemu-system-arm
+          kernel="$RUNNER_TEMP/Image"
+          curl --fail --silent --show-error --location --output "$kernel" "https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_VERSION/Image-arm64"
+          echo "$KERNEL_SHA256  $kernel" | sha256sum --check
+          echo "FABRIC_TEST_KERNEL=$kernel" >> "$GITHUB_ENV"
+          echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Emulated processors are slow, so everything is optimised.
+      - name: Build fabricd and what runs in the guest
+        run: |
+          set -euo pipefail
+          target=aarch64-unknown-linux-musl
+          rustup target add "$target"
+          cargo build --release --locked --bin fabricd --bin fabric-vmm-worker
+          cargo build --release --locked -p fabric-guest-init --bins --target "$target"
+          echo "FABRIC_TEST_FABRICD=$PWD/target/release/fabricd" >> "$GITHUB_ENV"
+          echo "FABRIC_TEST_GUEST_INIT=$PWD/target/$target/release/fabric-guest-init" >> "$GITHUB_ENV"
+      - name: Run the tests on a host with KVM
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p conformance-tests --example arm64_host
+          export EXTRA_FILES="$PWD/target/release/fabric-vmm-worker"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/release/examples/arm64_host $FABRIC_TEST_KERNEL"
+          cargo test --release --locked -p conformance-tests --test i6_free_page_hints -- --ignored --test-threads=1 --nocapture
+
   # Builds the filter of the tunnel as overwire's own CI does.
   filter:
     runs-on: ubuntu-latest
