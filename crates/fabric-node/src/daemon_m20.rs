@@ -19,7 +19,7 @@ use fabric_schema::guest_rpc::{
 };
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
-use fabric_schema::runtime::HaMode;
+use fabric_schema::runtime::{CheckpointAbi, HaMode};
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::cloud_hypervisor::CloudHypervisorDriver;
 use fabric_vmm::departing_vm::{DepartingVm, Sent};
@@ -1163,7 +1163,7 @@ impl FabricDaemon {
     async fn commit_migrated_vm(&self, vm_id_hex: &str, vm_name: &str, mig_id: String, snap_dir: &Path) -> FabricResult<()> {
         let mut dag = CheckpointDag::open(&self.config.state_dir, CheckpointDag::DEFAULT_RING_CAP)?;
         let metadata = BTreeMap::from([("mig_id".to_owned(), mig_id)]);
-        let node = dag.commit_kvm_snapshot(self.cas.as_ref(), snap_dir, vm_name, metadata).await?;
+        let node = dag.commit_vm_snapshot(self.cas.as_ref(), (snap_dir, CheckpointAbi::KvmDirtyRam), vm_name, metadata).await?;
         if let Some(vm) = self.vms.lock().await.get_mut(vm_id_hex) {
             vm.info.last_snapshot_root = Some(node.cas_root);
         }

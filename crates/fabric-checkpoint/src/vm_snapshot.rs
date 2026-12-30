@@ -1,4 +1,4 @@
-//! The snapshot of a `core.kvm` VM in a `CasLeaseStore`.
+//! The snapshot of a VM in a `CasLeaseStore`.
 //!
 //! A store reads a file whole to put it into a tree, for which the memory and the disk of a guest are too large. So these go to the store piece by piece, and an index of the pieces stands for each in the tree. Pieces that an earlier snapshot had are there already, and pieces of zeros are left out.
 
@@ -7,16 +7,37 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::CheckpointAbi;
 use fabric_schema::tree::CAS_CHUNK_BYTES;
 use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 
-/// The file with the memory in a snapshot of Cloud Hypervisor.
-const MEMORY: &str = "memory-ranges";
 /// The file with the disk of the VM, in a snapshot that has one.
 pub const DISK: &str = "disk";
-/// The files that go to the store in pieces.
-const LARGE: [&str; 2] = [MEMORY, DISK];
+
+/// The files of a snapshot that go to the store in pieces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// The file with the memory, which every snapshot has.
+    pub memory: &'static str,
+    /// The file with the memory that was plugged in, if the VMM writes one and any was.
+    pub plugged_memory: Option<&'static str>,
+}
+
+impl Layout {
+    /// The layout of the snapshots of `abi`, or `None` if they are not made of files of a VMM.
+    pub fn of(abi: CheckpointAbi) -> Option<Self> {
+        match abi {
+            CheckpointAbi::KvmDirtyRam => Some(Self { memory: "memory-ranges", plugged_memory: None }),
+            CheckpointAbi::UnifiedArm64Vmm => Some(Self { memory: "memory.raw", plugged_memory: Some("virtio-mem.bin") }),
+            CheckpointAbi::None | CheckpointAbi::OpaqueCasDag => None,
+        }
+    }
+
+    fn large(self) -> impl Iterator<Item = &'static str> {
+        [self.memory, DISK].into_iter().chain(self.plugged_memory)
+    }
+}
 
 /// The size of a piece, which is the most that a store takes at once.
 pub const PIECE_BYTES: usize = CAS_CHUNK_BYTES;
@@ -39,7 +60,7 @@ struct PieceIndex {
 /// # Errors
 ///
 /// When the snapshot cannot be read or the store does not take it.
-pub(crate) async fn ingest(cas: &dyn CasLeaseStore, snapshot: &Path) -> FabricResult<Digest32> {
+pub(crate) async fn ingest(cas: &dyn CasLeaseStore, snapshot: &Path, layout: Layout) -> FabricResult<Digest32> {
     // The tree is made of a directory that has an index where the snapshot has a large file.
     let tree = snapshot.join("tree");
     match fs::remove_dir_all(&tree) {
@@ -48,13 +69,13 @@ pub(crate) async fn ingest(cas: &dyn CasLeaseStore, snapshot: &Path) -> FabricRe
     }
     for entry in fs::read_dir(snapshot).map_err(failed("list a snapshot"))? {
         let entry = entry.map_err(failed("list a snapshot"))?;
-        if entry.path().is_file() && !LARGE.iter().any(|large| entry.file_name() == *large) {
+        if entry.path().is_file() && !layout.large().any(|large| entry.file_name() == large) {
             fs::copy(entry.path(), tree.join(entry.file_name())).map_err(failed("copy a part of a snapshot"))?;
         }
     }
-    for name in LARGE {
+    for name in layout.large() {
         let file = match File::open(snapshot.join(name)) {
-            Err(e) if e.kind() == ErrorKind::NotFound && name != MEMORY => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound && name != layout.memory => continue,
             opened => opened.map_err(failed("open a large file of a snapshot"))?,
         };
         fs::write(tree.join(index_of(name)), put_pieces(cas, file).await?).map_err(failed("write the index of a file"))?;
@@ -69,10 +90,10 @@ pub(crate) async fn ingest(cas: &dyn CasLeaseStore, snapshot: &Path) -> FabricRe
 /// # Errors
 ///
 /// When a piece of a large file is not in `cas`, or the snapshot cannot be written.
-pub(crate) async fn complete(cas: &dyn CasLeaseStore, dir: &Path) -> FabricResult<()> {
-    for name in LARGE {
+pub(crate) async fn complete(cas: &dyn CasLeaseStore, dir: &Path, layout: Layout) -> FabricResult<()> {
+    for name in layout.large() {
         let index = match fs::read(dir.join(index_of(name))) {
-            Err(e) if e.kind() == ErrorKind::NotFound && name != MEMORY => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound && name != layout.memory => continue,
             read => read.map_err(failed("read the index of a file"))?,
         };
         let index: PieceIndex =
