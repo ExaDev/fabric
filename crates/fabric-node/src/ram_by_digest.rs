@@ -47,6 +47,10 @@ impl WalPeers for NoPeers {
         Vec::new()
     }
 
+    async fn is_metered(&self, _: HostId) -> bool {
+        false
+    }
+
     async fn call(&self, _: HostId, _: WalRequest) -> FabricResult<WalAnswer> {
         Err(FabricError::NotFound("this read does not leave the host".into()))
     }
