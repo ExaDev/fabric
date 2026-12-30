@@ -178,6 +178,9 @@ pub struct PeerMeta {
     /// What the host offers to a guest of `core.vmm`; absent from one where that does not run.
     #[n(25)]
     pub core_vmm: Option<Box<CoreVmmHostProfile>>,
+    /// The interfaces in `underlays` that are on Wi-Fi. Absent from a daemon that does not tell them apart, none of whose links counts as wired.
+    #[n(26)]
+    pub wifi_interfaces: Option<Vec<String>>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -1104,7 +1107,7 @@ pub enum DaemonControlResp {
     #[n(1)]
     Peers(#[n(0)] Vec<PeerMeta>),
     #[n(2)]
-    Joined(#[n(0)] PeerMeta),
+    Joined(#[n(0)] Box<PeerMeta>),
     #[n(3)]
     CasPutAck {
         #[n(0)]
@@ -3170,6 +3173,7 @@ impl FabricDaemon {
             tunnel: self.tunnel_offer,
             storage_domain: self.host_caps.storage_domain.clone(),
             core_vmm: self.host_caps.core_vmm_profile.clone().map(Box::new),
+            wifi_interfaces: Some(self.paths.wifi_interfaces()),
         };
         meta.guests = Some(self.scheduler.offer(&meta));
         meta
@@ -4244,7 +4248,7 @@ impl FabricDaemon {
                 DaemonControlResp::Peers(peers)
             }
             DaemonControlReq::JoinPeer { addr } => match self.join_peer(&addr).await {
-                Ok(meta) => DaemonControlResp::Joined(meta),
+                Ok(meta) => DaemonControlResp::Joined(Box::new(meta)),
                 Err(e) => DaemonControlResp::Error {
                     message: e.to_string(),
                 },
@@ -9236,6 +9240,7 @@ pub(crate) mod tests {
             tunnel: None,
             storage_domain: None,
             core_vmm: None,
+            wifi_interfaces: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -9604,6 +9609,7 @@ pub(crate) mod tests {
             tunnel: None,
             storage_domain: None,
             core_vmm: None,
+            wifi_interfaces: None,
         };
 
         let ops = vec![

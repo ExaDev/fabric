@@ -1,14 +1,14 @@
 //! Paths between this host and its peers: the addresses the host advertises, the order in which the addresses of a peer are tried, and the direct links that are measured before traffic needs them. `overwire` decides all of it from the medium that linkd reports for each interface.
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
-use fabric_traits::{FabricError, FabricResult, QosClass, UnderlayDiscovery, UnderlayPath};
+use fabric_traits::{FabricError, FabricResult, QosClass, UnderlayDiscovery, UnderlayMedium, UnderlayPath};
 use overwire::direct_links::UNDERLAY_REFRESH_PERIOD;
 use overwire::{
     DIRECT_LINK_RTT, DirectLinkMonitor, DirectLinkProbe, DirectLinkProber, MultipathRouter,
@@ -100,6 +100,12 @@ impl PeerPaths {
         )
     }
 
+    /// The interfaces of this host that are on Wi-Fi.
+    pub(crate) fn wifi_interfaces(&self) -> Vec<String> {
+        let is_wifi = |path: &&UnderlayPath| path.medium == Some(UnderlayMedium::Wifi);
+        self.local.borrow().iter().filter(is_wifi).map(|path| path.interface_name.clone()).collect()
+    }
+
     /// The addresses to try for `peer`, best first.
     pub(crate) fn candidates(&self, peer: &PeerEntry) -> Vec<String> {
         self.router()
@@ -173,11 +179,38 @@ impl PeerPaths {
         &self,
         peers: &[PeerEntry],
     ) -> FabricResult<Vec<Option<DirectPath>>> {
+        self.measure_where(peers, |_, _| true).await
+    }
+
+    /// The same as [`Self::measure`] for the links that are on a cable at both ends.
+    pub(crate) async fn measure_wired(&self, peers: &[PeerEntry]) -> FabricResult<Vec<Option<DirectPath>>> {
+        self.measure_where(peers, |peer, known| self.is_wired(peer, known)).await
+    }
+
+    /// Whether neither this host nor `peer` is on Wi-Fi when this one uses the address `known`. An end that does not say what it is on is not taken for a wired one.
+    fn is_wired(&self, peer: &PeerMeta, known: &UnderlayAddr) -> bool {
+        let is_wired_there = peer.wifi_interfaces.as_ref().is_some_and(|wifi| !wifi.contains(&known.iface));
+        let Some(here) = known.addr.parse().ok().and_then(local_end) else {
+            return false;
+        };
+        let is_wired_here = match self.local.borrow().iter().find(|path| path.local_addr == here) {
+            Some(path) => path.medium.is_some_and(UnderlayMedium::is_wired),
+            None => here.is_loopback(),
+        };
+        is_wired_here && is_wired_there
+    }
+
+    async fn measure_where(
+        &self,
+        peers: &[PeerEntry],
+        counts: impl Fn(&PeerMeta, &UnderlayAddr) -> bool,
+    ) -> FabricResult<Vec<Option<DirectPath>>> {
         let peers: Vec<_> = peers
             .iter()
-            .map(|peer| PeerUnderlays {
-                peer: peer.meta.host_id,
-                underlays: self.measurable(peer),
+            .map(|peer| {
+                let mut underlays = self.measurable(peer);
+                underlays.retain(|known| counts(&peer.meta, known));
+                PeerUnderlays { peer: peer.meta.host_id, underlays }
             })
             .collect();
         let mut outcomes = self.probe(&peers).await?;
@@ -236,6 +269,15 @@ impl PeerPaths {
         // Each call leaves a complete router behind, so one that panicked did not leave half a change.
         self.router.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The address of the interface by which this host reaches `addr`. `None` if there is no way to it.
+fn local_end(addr: SocketAddr) -> Option<IpAddr> {
+    let any = if addr.is_ipv4() { IpAddr::from(Ipv4Addr::UNSPECIFIED) } else { Ipv6Addr::UNSPECIFIED.into() };
+    let socket = UdpSocket::bind((any, 0)).ok()?;
+    // This sends nothing. The system chooses the interface, as it does for a connection to `addr`.
+    socket.connect(addr).ok()?;
+    socket.local_addr().ok().map(|here| here.ip())
 }
 
 /// The addresses at which `peer` answered, but none of them within [`DIRECT_LINK_RTT`]. `None` if there are none, or one was near enough.
@@ -494,11 +536,10 @@ impl FabricDaemon {
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
-    use std::net::IpAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use fabric_schema::resources::EdgeLinkMetrics;
-    use fabric_traits::{LinkEvent, TopologyInference, UnderlayMedium};
+    use fabric_traits::{LinkEvent, TopologyInference};
     use overwire::prober::PROBE_ROUND_TRIPS;
 
     use super::*;
@@ -585,6 +626,7 @@ pub(crate) mod tests {
             vec![
                 cable("tb0", UnderlayMedium::Lan, [198, 51, 100, 7]),
                 cable("eth0", UnderlayMedium::Thunderbolt, [192, 0, 2, 1]),
+                cable("eth1", UnderlayMedium::Wifi, [198, 51, 100, 8]),
                 unknown,
             ],
         )
@@ -605,9 +647,49 @@ pub(crate) mod tests {
             [
                 (UnderlayTier::DirectThunderbolt, format!("192.0.2.1:{port}")),
                 (UnderlayTier::DirectLan, format!("198.51.100.7:{port}")),
+                (UnderlayTier::DirectLan, format!("198.51.100.8:{port}")),
                 (UnderlayTier::Wan, a.local_meta().listen_addr),
             ]
         );
+        assert_eq!(a.local_meta().wifi_interfaces.unwrap(), ["eth1"]);
+    }
+
+    #[tokio::test]
+    async fn a_link_is_wired_only_if_both_ends_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, _b] = enrolled_pair(tmp.path()).await;
+        let mut hosts = Vec::new();
+        for (medium, is_wired) in [
+            (Some(UnderlayMedium::Thunderbolt), true),
+            (Some(UnderlayMedium::UsbNcm), true),
+            (Some(UnderlayMedium::DirectEthernet), true),
+            (Some(UnderlayMedium::Lan), true),
+            (Some(UnderlayMedium::Wifi), false),
+            (Some(UnderlayMedium::Wan), false),
+            (None, false),
+        ] {
+            let mut host = a.clone();
+            // The first is what makes the addresses of the peer direct, and the second is the one that leads to them.
+            let lan = cable("lan", UnderlayMedium::Lan, [192, 0, 2, 1]);
+            let used = UnderlayPath { medium, ..cable("used", UnderlayMedium::Lan, [127, 0, 0, 1]) };
+            plug(&mut host, vec![lan, used]).await.refresh().await.unwrap();
+            all_near(&mut host);
+            hosts.push((host, is_wired));
+        }
+        // The peer is on `eth0` there.
+        let mut peer = only_peer(&a, vec![advertised(UnderlayTier::DirectLan, "127.0.0.1:1")]).await;
+        peer.connect_addr = "192.0.2.7:1".into();
+        let says = |wifi: &[&str]| Some(wifi.iter().map(ToString::to_string).collect());
+        for (wifi, is_wired_there) in [(says(&[]), true), (says(&["eth1"]), true), (says(&["eth0"]), false), (None, false)] {
+            peer.meta.wifi_interfaces = wifi;
+            for (host, is_wired_here) in &hosts {
+                let peers = std::slice::from_ref(&peer);
+                let wired = host.paths.measure_wired(peers).await.unwrap()[0];
+                let what = format!("{:?} to {:?}", host.paths.local.borrow()[1].medium, peer.meta.wifi_interfaces);
+                assert_eq!(wired.is_some(), is_wired_there && *is_wired_here, "{what}");
+                assert!(measured(host, &peer).await.is_some(), "{what}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -801,6 +883,12 @@ pub(crate) mod tests {
     /// Give `daemon` a direct link to none of its peers. What it listens with since its start keeps its links.
     pub(crate) fn none_near(daemon: &mut FabricDaemon) {
         daemon.paths.probe = Arc::new(Far(Arc::default()));
+    }
+
+    /// Put `daemon` on Wi-Fi. What it listens with since its start stays as it is.
+    pub(crate) async fn on_wifi(daemon: &mut FabricDaemon) {
+        let wifi = cable("wlan0", UnderlayMedium::Wifi, [127, 0, 0, 1]);
+        plug(daemon, vec![wifi]).await.refresh().await.unwrap();
     }
 
     #[tokio::test]

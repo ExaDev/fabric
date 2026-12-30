@@ -76,7 +76,7 @@ pub(crate) struct GangCall {
 
 #[derive(Debug, Clone, Encode, Decode)]
 enum Step {
-    /// Lock room for a member, if the receiver has a direct link to each of the other `hosts`.
+    /// Lock room for a member, if the receiver has a direct link by cable to each of the other `hosts`.
     #[n(0)]
     Lock {
         #[n(0)]
@@ -206,7 +206,7 @@ impl GangRequest {
 }
 
 impl FabricDaemon {
-    /// Reserve room for a gang, each member on another host, all of which have direct links to each other. Either every member gets its room or none does.
+    /// Reserve room for a gang, each member on another host, all of which have direct links by cable to each other. Either every member gets its room or none does.
     ///
     /// # Errors
     ///
@@ -255,7 +255,7 @@ impl FabricDaemon {
         let takes_part =
             |peer: &PeerEntry| peer.check_understands(PeerFrameOp::GangMember).is_ok() && !self.is_closed(&peer.meta);
         let peers: Vec<PeerEntry> = self.member_entries().await.into_iter().filter(takes_part).collect();
-        let links = self.paths.measure(&peers).await?;
+        let links = self.paths.measure_wired(&peers).await?;
         Ok(peers.into_iter().zip(links).filter_map(|(peer, link)| link.map(|_| peer)).collect())
     }
 
@@ -428,17 +428,17 @@ impl FabricDaemon {
         }
     }
 
-    /// Fails with `Denied` unless this host has a direct link to each other one of `hosts`.
+    /// Fails with `Denied` unless this host has a direct link by cable to each other one of `hosts`.
     async fn check_links(&self, hosts: &[HostId]) -> FabricResult<()> {
         let others: Vec<HostId> = hosts.iter().copied().filter(|host| *host != self.identity.host_id).collect();
         let peers: Vec<PeerEntry> = {
             let known = self.peers.lock().await;
             others.iter().filter_map(|host| known.get(host).cloned()).collect()
         };
-        let links = self.paths.measure(&peers).await?;
+        let links = self.paths.measure_wired(&peers).await?;
         if peers.len() < others.len() || links.iter().any(Option::is_none) {
             let node = &self.identity.node_name;
-            return Err(FabricError::Denied(format!("{node} has no direct link to every other host of the gang")));
+            return Err(FabricError::Denied(format!("{node} has no direct link by cable to every other host of the gang")));
         }
         Ok(())
     }
@@ -450,7 +450,7 @@ mod tests {
     use crate::daemon::tests::{enrolled_pair, enrolled_pair_on, track_fake_vm};
     use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
     use crate::enrolment::tests::{enrol_for, set_budget};
-    use crate::peer_paths::tests::none_near;
+    use crate::peer_paths::tests::{none_near, on_wifi};
     use crate::vm_lease::tests::{split, three_hosts, until};
     use crate::workspace::LocalHostCapabilities;
 
@@ -623,6 +623,31 @@ mod tests {
         none_near(&mut a);
         assert!(a.gang_candidates().await.unwrap().is_empty());
         denied(a.reserve_gang(&request(&a, &["one", "two"])).await, "no direct link from the arbiter");
+        assert_eq!(a.reserve_gang(&request(&a, &["alone"])).await.unwrap().nodes, ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_gang_takes_no_host_on_wifi() {
+        let dir = tempfile::tempdir().unwrap();
+        let [mut a, mut b, c] = three_hosts(dir.path()).await;
+        on_wifi(&mut b).await;
+        let arbiter = c.wait_for_arbiter().await.unwrap();
+        let epoch = arbiter.epoch().unwrap();
+        let [here, sender] = [&b, &c].map(|host| host.identity.host_id);
+        let step = Step::Lock { cpu_millis: 1_000, mem_bytes: MEMORY, hosts: vec![here, sender] };
+        denied(b.take_gang_step(sender, GangCall { step, ..lock_call(&b, 1, epoch) }).await, "a member on Wi-Fi");
+        arbiter.give_back().await;
+
+        // The address at which the hosts of a test connect belongs to an interface without a name.
+        a.peers.lock().await.get_mut(&sender).unwrap().meta.wifi_interfaces = Some(vec![String::new()]);
+        denied(a.reserve_gang(&request(&a, &["one", "two", "three"])).await, "one of three on Wi-Fi");
+        let placed = a.reserve_gang(&request(&a, &["one", "two"])).await.unwrap();
+        assert_eq!(placed.nodes.iter().map(String::as_str).collect::<BTreeSet<_>>(), ["a", "b"].into());
+        a.release_gang(placed.gang_id).await.unwrap();
+
+        on_wifi(&mut a).await;
+        assert!(a.gang_candidates().await.unwrap().is_empty());
+        denied(a.reserve_gang(&request(&a, &["one", "two"])).await, "an arbiter on Wi-Fi");
         assert_eq!(a.reserve_gang(&request(&a, &["alone"])).await.unwrap().nodes, ["a"]);
     }
 
