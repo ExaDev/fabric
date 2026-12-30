@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use blake3::hash;
-use cascade_leasefs::wal::{WalAnswer, WalPeers, WalRequest};
+use cascade_leasefs::wal::{FaultDomains, WalAnswer, WalPeers, WalRequest};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{FabricError, FabricResult};
@@ -49,6 +49,10 @@ impl WalPeers for NoPeers {
 
     async fn is_metered(&self, _: HostId) -> bool {
         false
+    }
+
+    async fn fault_domains(&self) -> FaultDomains {
+        FaultDomains::new()
     }
 
     async fn call(&self, _: HostId, _: WalRequest) -> FabricResult<WalAnswer> {

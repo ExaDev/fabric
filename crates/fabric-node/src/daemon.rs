@@ -181,6 +181,15 @@ pub struct PeerMeta {
     /// The interfaces in `underlays` that are on Wi-Fi. Absent from a daemon that does not tell them apart, none of whose links counts as wired.
     #[n(26)]
     pub wifi_interfaces: Option<Vec<String>>,
+    /// The site of the host, as its operator names it. Absent from a host without a name, which shares the site with no other as far as is known. The same holds for the two after it.
+    #[n(27)]
+    pub site: Option<String>,
+    /// The power feed of the host.
+    #[n(28)]
+    pub power_domain: Option<String>,
+    /// The autonomous system of the internet provider of the host.
+    #[n(29)]
+    pub asn: Option<String>,
 }
 
 /// Live status snapshot returned by `DaemonControlReq::Status`.
@@ -3174,6 +3183,9 @@ impl FabricDaemon {
             storage_domain: self.host_caps.storage_domain.clone(),
             core_vmm: self.host_caps.core_vmm_profile.clone().map(Box::new),
             wifi_interfaces: Some(self.paths.wifi_interfaces()),
+            site: self.host_caps.site.clone(),
+            power_domain: self.host_caps.power_domain.clone(),
+            asn: self.host_caps.asn.clone(),
         };
         meta.guests = Some(self.scheduler.offer(&meta));
         meta
@@ -3366,6 +3378,9 @@ impl FabricDaemon {
             if let Err(e) = self.authorized_peers.hear_fabric(peer.meta.host_id, fabric).await {
                 eprintln!("fabricd: record the fabric of {}: {e}", peer.meta.node_name);
             }
+        }
+        if let Err(e) = self.authorized_peers.hear_domains(peer.meta.host_id, crate::wal_store::domains_of_peer(&peer.meta)).await {
+            eprintln!("fabricd: record the fault domains of {}: {e}", peer.meta.node_name);
         }
         // What this host heard of those before it heard of their fabric.
         self.cluster_leases.lock().await.retain(|_, (lease, _)| !self.authorized_peers.is_foreign(&lease.owner_host_id));
@@ -9241,6 +9256,9 @@ pub(crate) mod tests {
             storage_domain: None,
             core_vmm: None,
             wifi_interfaces: None,
+            site: None,
+            power_domain: None,
+            asn: None,
         };
 
         let cases: Vec<(PeerFrameOp, Vec<u8>)> = vec![
@@ -9610,6 +9628,9 @@ pub(crate) mod tests {
             storage_domain: None,
             core_vmm: None,
             wifi_interfaces: None,
+            site: None,
+            power_domain: None,
+            asn: None,
         };
 
         let ops = vec![
