@@ -28,10 +28,10 @@ pub struct PutArgs {
     /// Host that serves the route and the address it listens on, as <HOST_ID>=<ADDRESS>:<PORT>. Give two or more hosts in different places, so that the route outlasts the loss of one.
     #[arg(long = "listen", required = true, value_parser = parse_listener)]
     listeners: Vec<(HostId, SocketAddr)>,
-    /// Name of the microVM that the connections go to. Give it again for each replica of it, so that the route outlasts the loss of one.
-    #[arg(long = "vm", required = true)]
-    vms: Vec<String>,
-    /// TCP port in the microVM.
+    /// Name of the workload group that the connections go to, so that the route outlasts the loss of one of its microVMs, or of one microVM.
+    #[arg(long = "to", value_name = "GROUP")]
+    group: String,
+    /// TCP port in the microVMs.
     #[arg(long)]
     port: u16,
     /// The clients speak HTTP. Each request goes to a replica of its own, and one that can be repeated goes to another when its replica is lost before it answers.
@@ -84,7 +84,7 @@ fn put(args: PutArgs, mut input: impl Read) -> Result<DaemonControlReq, String> 
         name: args.name,
         listeners: args.listeners.into_iter().collect(),
         tls,
-        vms: args.vms.into_iter().collect(),
+        group: args.group,
         port: args.port,
         http: args.http,
     };
@@ -98,9 +98,8 @@ fn describe(route: &Route) -> Option<String> {
         Some(tls) => tls.server_names.iter().map(String::as_str).collect::<Vec<_>>().join(","),
         None => "without TLS".into(),
     };
-    let vms: Vec<&str> = route.vms.iter().map(String::as_str).collect();
     let kind = if route.http { " by request" } else { "" };
-    Some(format!("{} {} ({names}) to {}:{}{kind}", route.name, addresses.join(","), vms.join(","), route.port))
+    Some(format!("{} {} ({names}) to {}:{}{kind}", route.name, addresses.join(","), route.group, route.port))
 }
 
 pub async fn run_ingress_cmd(action: IngressSubCmd, socket: &Path) -> Result<String, String> {

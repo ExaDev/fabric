@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fabric_proxy::ingress::{IngressBackend, IngressListener, IngressRoute, IngressTls, NotOpened, Opening, ReplicaStream};
-use fabric_schema::identity::HostId;
+use fabric_proxy::ingress::{IngressBackend, IngressListener, IngressRoute, IngressTls, NotOpened, Opening, Replica, ReplicaStream};
+use fabric_schema::identity::{EndpointState, HostId};
 use fabric_traits::{FabricError, FabricResult};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
@@ -40,8 +40,8 @@ impl IngressBackend for Fabric {
         key.map(Zeroizing::new).ok_or_else(|| FabricError::Denied("0 of 1 shares".into()))
     }
 
-    async fn weight(&self, _vm: &str) -> u32 {
-        1
+    async fn replicas(&self, group: &str) -> Vec<Replica> {
+        vec![Replica { vm: group.into(), state: EndpointState::Active, weight: 1 }]
     }
 
     async fn enter<'a>(&'a self, route: &'a IngressRoute, _vm: &'a str) -> Result<Opening<'a>, NotOpened> {
@@ -68,7 +68,7 @@ fn plain(name: &str) -> IngressRoute {
         name: name.into(),
         listeners: BTreeMap::from([(HostId([1; 32]), "192.0.2.1:443".parse().unwrap())]),
         tls: None,
-        vms: BTreeSet::from(["web".to_owned()]),
+        group: "web".into(),
         port: 80,
         http: false,
     }

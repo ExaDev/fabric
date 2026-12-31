@@ -264,7 +264,7 @@ impl FabricDaemon {
                 name: format!("published-{}", lead.host_port),
                 listeners: BTreeMap::from([(self.identity.host_id, address)]),
                 tls: None,
-                vms: BTreeSet::from([lead.vm]),
+                group: lead.vm,
                 port: lead.guest_port,
                 http: false,
             };

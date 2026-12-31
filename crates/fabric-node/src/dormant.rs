@@ -988,7 +988,7 @@ mod tests {
             name: "web".into(),
             listeners: hosts.each_ref().map(|host| host.identity().host_id).into_iter().zip(addresses).collect(),
             tls: None,
-            vms: BTreeSet::from([session.clone()]),
+            group: session.clone(),
             port: echo().await,
             http: false,
         };
@@ -1089,12 +1089,14 @@ mod tests {
         let lease = a.take_vm_lease("awake").await.unwrap();
         fleet.vmm.run(a, "awake", 9).await;
         drop(lease);
+        let members = BTreeSet::from([fleet.session.clone(), "awake".into()]);
+        a.put_workload_groups([("both".to_owned(), members)].into()).await.unwrap();
         let address = free_address();
         let route = IngressRoute {
             name: "both".into(),
             listeners: [(a.identity().host_id, address)].into(),
             tls: None,
-            vms: BTreeSet::from([fleet.session.clone(), "awake".into()]),
+            group: "both".into(),
             port: echo().await,
             http: false,
         };

@@ -70,7 +70,7 @@ async fn addresses(fleet: &Fleet) -> [SocketAddr; 3] {
         name: "wake".into(),
         listeners: listeners.into_iter().collect(),
         tls: None,
-        vms: BTreeSet::from([APP.into()]),
+        group: APP.into(),
         port: PORT,
         http: false,
     });
