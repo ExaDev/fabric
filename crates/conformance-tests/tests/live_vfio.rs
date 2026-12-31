@@ -37,7 +37,8 @@ busybox mount -t devtmpfs dev /dev
 busybox --install -s /bin
 echo guest $guest is up
 while :; do
-  while [ ! -b /dev/nvme0n1 ]; do usleep 100000; done
+  # The disk has its name before it can be opened.
+  until true 2> /dev/null < /dev/nvme0n1; do usleep 100000; done
   read word rest < /dev/nvme0n1
   echo guest $guest found $word
   echo $guest was here > /run-word
