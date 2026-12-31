@@ -1767,21 +1767,21 @@ impl FabricDaemon {
 
         let t_pause = Instant::now();
         let snap_dir = slot_dir.join("mig-final");
-        match call_worker(
-            &api_sock,
-            &CoreVmmWorkerReq::SnapshotDelta {
-                out_dir: snap_dir.display().to_string(),
-                resume_after: false,
-                full_ram: false,
-            },
-        )? {
-            CoreVmmWorkerResp::SnapshotDone { .. } => {}
-            CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
-            other => return Err(FabricError::InvalidState(format!("unexpected snap: {other:?}"))),
-        }
-        let pause_ms = t_pause.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-
-        let cut_res: FabricResult<(CoreVmmMigCutoverResp, Option<WorkspaceBundleManifest>)> = async {
+        let cut_res: FabricResult<(CoreVmmMigCutoverResp, Option<WorkspaceBundleManifest>, u64)> = async {
+            // One that fails may have stopped the VM before.
+            match call_worker(
+                &api_sock,
+                &CoreVmmWorkerReq::SnapshotDelta {
+                    out_dir: snap_dir.display().to_string(),
+                    resume_after: false,
+                    full_ram: false,
+                },
+            )? {
+                CoreVmmWorkerResp::SnapshotDone { .. } => {}
+                CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
+                other => return Err(FabricError::InvalidState(format!("unexpected snap: {other:?}"))),
+            }
+            let pause_ms = t_pause.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             self.finish_swap_handover(swap).await?;
             let dp_final = snap_dir.join("dirty-pages.bin");
             let final_pages = tokio::task::spawn_blocking(move || read_dirty_delta_file(&dp_final))
@@ -1857,11 +1857,11 @@ impl FabricDaemon {
                 .await?;
             let cut_resp: CoreVmmMigCutoverResp = minicbor::decode(&cut_env.payload)
                 .map_err(|e| FabricError::InvalidState(format!("decode cutover resp: {e}")))?;
-            Ok((cut_resp, manifest))
+            Ok((cut_resp, manifest, pause_ms))
         }
         .await;
 
-        let (cut_resp, manifest) = match cut_res {
+        let (cut_resp, manifest, pause_ms) = match cut_res {
             Ok(v) => v,
             Err(e) => {
                 // After a sleep of this host it runs once its lease is settled, and otherwise once a majority says that it did not arrive.
