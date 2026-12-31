@@ -1313,6 +1313,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_binary_goes_nowhere_without_the_workspace_that_it_needs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pair, _, _warm) = pair_with_warm_vms(tmp.path(), 1).await;
+        let [a, _b] = &pair;
+        let app = app_with_a_disk(a, tmp.path()).await;
+        let request = GuestFleetReq::FleetExecBinary {
+            target_arch: std::env::consts::ARCH.into(),
+            binary_bytes: b"binary".to_vec(),
+            argv: vec!["binary".into()],
+            env: Vec::new(),
+            cwd: None,
+            stdin: Vec::new(),
+            sync_workspace: true,
+        };
+        let sent = || a.sent_as.lock().unwrap().iter().filter(|(op, _)| *op == PeerFrameOp::ExecBinaryRemote).count();
+
+        // There is nothing to pack.
+        let answer = ask(a, Some(&app), &request).await;
+        let GuestFleetResp::Error { message } = answer else { panic!("{answer:?}") };
+        assert!(message.contains("has no workspace_dir"), "{message}");
+        assert_eq!(sent(), 0);
+
+        let workspace = tmp.path().join("app-workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        a.vms.lock().await.get_mut(&app).unwrap().workspace_dir = Some(workspace);
+        ask(a, Some(&app), &request).await;
+        assert_eq!(sent(), 1);
+    }
+
+    #[tokio::test]
     async fn a_guest_signals_only_its_own_command_in_a_warm_vm() {
         let tmp = tempfile::tempdir().unwrap();
         let (pair, _, mut warm) = pair_with_warm_vms(tmp.path(), 1).await;
