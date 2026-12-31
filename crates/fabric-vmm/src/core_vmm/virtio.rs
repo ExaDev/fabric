@@ -229,7 +229,7 @@ pub trait VirtioDeviceBackend: Send {
     fn files(&self) -> Result<Option<VirtioFsSnapshot>, String> {
         Ok(None)
     }
-    /// Open the files again that the guest had open.
+    /// Open the files again that the guest had open. One that is lost costs the guest its descriptor and not the VM, whose source may be gone. Fails if the snapshot is not one of such a device.
     fn restore_files(&mut self, _saved: &VirtioFsSnapshot) -> Result<(), String> {
         Err("the snapshot has open files of a device that serves none".into())
     }
@@ -478,7 +478,7 @@ impl VirtioMmioSlot {
 
     /// # Errors
     ///
-    /// If something that the guest had open cannot be opened again.
+    /// If what the snapshot has of open files cannot be of this device.
     pub fn restore(&mut self, s: &VirtioMmioDeviceSnapshot) -> Result<(), String> {
         if let Some(files) = &s.files {
             self.backend.restore_files(files)?;
@@ -1544,7 +1544,7 @@ const FATTR_SIZE: u32 = 1 << 3;
 /// The most that the open files without a name may have in them together for a snapshot to carry them. A shadow gets them with each epoch, in the one frame that has the state of the VM.
 pub const NAMELESS_BYTES_MAX: usize = 2 * 1024 * 1024;
 
-/// The most that the paths of a snapshot may take, those of the open files and those of the nodes.
+/// The most that the paths of a snapshot may take. Those of the open files have to fit, and the directories get what is left.
 pub const SAVED_PATHS_BYTES_MAX: usize = 1024 * 1024;
 
 /// More than what is encoded beside the path of an open file or of a node.
@@ -2355,11 +2355,10 @@ impl VirtioDeviceBackend for VirtioFsDevice {
         let mut left_for_paths = SAVED_PATHS_BYTES_MAX;
         let mut save_path = |path: &Path| {
             let path = path.as_os_str().as_encoded_bytes().to_vec();
-            left_for_paths = left_for_paths.checked_sub(path.len() + BESIDE_SAVED_PATH).ok_or_else(|| {
-                format!("the guest has more open files and renamed directories in its workspace than the {SAVED_PATHS_BYTES_MAX} bytes for their paths in a snapshot hold")
-            })?;
-            Ok::<_, String>(path)
+            left_for_paths = left_for_paths.checked_sub(path.len() + BESIDE_SAVED_PATH)?;
+            Some(path)
         };
+        let too_many = || format!("the guest has more files open in its workspace than the {SAVED_PATHS_BYTES_MAX} bytes for their paths in a snapshot hold");
         let mut saved = VirtioFsSnapshot { next_handle: self.next_fh, ..VirtioFsSnapshot::default() };
         let mut nameless: Vec<FileIdentity> = Vec::new();
         let mut left = NAMELESS_BYTES_MAX;
@@ -2371,7 +2370,7 @@ impl VirtioDeviceBackend for VirtioFsDevice {
                 _ => None,
             };
             let file = match named.filter(|path| !self.tree.is_behind_symlink(path)) {
-                Some(path) => VirtioFsOpenedFile::Path(save_path(path)?),
+                Some(path) => VirtioFsOpenedFile::Path(save_path(path).ok_or_else(too_many)?),
                 None => {
                     let known = nameless.iter().position(|&other| other == identity);
                     let index = match known {
@@ -2387,9 +2386,12 @@ impl VirtioDeviceBackend for VirtioFsDevice {
             };
             saved.handles.push(VirtioFsHandle { number, node: open.node, is_writable: open.is_writable, file });
         }
+        // Hardly any of them has a process in it, so they do not keep the guest here.
         for node in &self.own_dirs {
-            if let Some(path) = self.ino_to_path.get(node) {
-                saved.nodes.push(VirtioFsNode { node: *node, path: save_path(path)? });
+            match self.ino_to_path.get(node).map(|path| save_path(path)) {
+                Some(Some(path)) => saved.nodes.push(VirtioFsNode { node: *node, path }),
+                Some(None) => saved.nodes_left_out += 1,
+                None => {}
             }
         }
         Ok(Some(saved))
@@ -2405,27 +2407,41 @@ impl VirtioDeviceBackend for VirtioFsDevice {
                 self.own_dirs.insert(*node);
             }
         }
-        let nameless = saved.nameless.iter().map(|file| self.restore_nameless(file)).collect::<Result<Vec<_>, _>>();
-        let nameless = nameless.map_err(|e| format!("make a deleted file again that the guest has open: {e}"))?;
+        if saved.nodes_left_out > 0 {
+            eprintln!("fabric-vmm: the snapshot had no room for {} renamed directories, and a process that is in one of them has to change to it again", saved.nodes_left_out);
+        }
+        let nameless: Vec<_> = saved.nameless.iter().map(|file| self.restore_nameless(file)).collect();
         for handle in &saved.handles {
-            let (file, path) = match &handle.file {
+            let (opened, path) = match &handle.file {
                 VirtioFsOpenedFile::Path(path) => {
                     let path = Self::saved_path(path)?;
-                    let failed = |e: &dyn std::fmt::Display| format!("open {} again for the guest: {e}", path.display());
-                    if self.tree.is_behind_symlink(&path) {
-                        return Err(failed(&"it is behind a link"));
-                    }
-                    let file = self.tree.open_file(&path, handle.is_writable).map_err(|e| failed(&e))?;
-                    // Looking for a node does not go through all of a large workspace.
-                    self.ino_to_path.insert(handle.node, path.clone());
-                    self.path_to_ino.insert(path.clone(), handle.node);
-                    (file, Some(path))
+                    // The host may have changed the workspace after the snapshot.
+                    let opened = if self.tree.is_behind_symlink(&path) {
+                        Err(std::io::Error::other("it is behind a link"))
+                    } else {
+                        self.tree.open_file(&path, handle.is_writable)
+                    };
+                    (opened, Some(path))
                 }
                 VirtioFsOpenedFile::Nameless(index) => {
-                    let file = nameless.get(*index as usize).ok_or("the snapshot lacks a deleted file")?;
-                    (file.try_clone().map_err(|e| format!("open a deleted file again for the guest: {e}"))?, None)
+                    let made = nameless.get(*index as usize).ok_or("the snapshot lacks a deleted file")?;
+                    let opened = made.as_ref().map_err(|e| std::io::Error::new(e.kind(), e.to_string())).and_then(File::try_clone);
+                    (opened, None)
                 }
             };
+            let file = match opened {
+                Ok(file) => file,
+                Err(e) => {
+                    let name = path.map_or("a deleted file".to_owned(), |path| path.display().to_string());
+                    eprintln!("fabric-vmm: the guest loses its descriptor of {name}, which cannot be opened again: {e}");
+                    continue;
+                }
+            };
+            if let Some(path) = &path {
+                // Looking for a node does not go through all of a large workspace.
+                self.ino_to_path.insert(handle.node, path.clone());
+                self.path_to_ino.insert(path.clone(), handle.node);
+            }
             self.handles.insert(handle.number, OpenFile { file, node: handle.node, is_writable: handle.is_writable, path });
         }
         self.next_fh = saved.next_handle;
@@ -3634,8 +3650,10 @@ mod tests {
         assert_eq!(nodes(&dev), expected);
         let mut dev = moved(&dev, dir.path(), copy.path());
         assert_eq!(nodes(&dev), expected, "the next move has them too");
-        ask(&mut dev, FUSE_CREATE, first, &create("made")).unwrap();
+        let made = ask(&mut dev, FUSE_CREATE, first, &create("made")).unwrap();
         assert!(copy.path().join("renamed/made").exists());
+        // Its path would take some of the room below.
+        ask(&mut dev, FUSE_RELEASE, first, &made[128..136]).unwrap();
         ask(&mut dev, FUSE_RMDIR, 1, b"dir\0").unwrap();
         assert_eq!(nodes(&dev), BTreeMap::from([(first, b"renamed".to_vec())]));
 
@@ -3643,8 +3661,29 @@ mod tests {
             dev.own_dirs.insert(node);
             dev.ino_to_path.insert(node, "dir".into());
         }
-        let refused = dev.files().unwrap_err();
-        assert!(refused.contains("renamed directories"), "{refused}");
+        let saved = dev.files().unwrap().unwrap();
+        let room = SAVED_PATHS_BYTES_MAX / (BESIDE_SAVED_PATH + "dir".len());
+        assert_eq!(saved.nodes.len(), room);
+        assert_eq!(saved.nodes_left_out, (dev.own_dirs.len() - room) as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_a_file_that_is_gone_at_the_restore_costs_only_its_own_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dev = device(dir.path());
+        let [gone, kept] = ["gone", "kept"].map(|name| {
+            let made = ask(&mut dev, FUSE_CREATE, 1, &create(name)).unwrap();
+            number(&made, 128)
+        });
+        let saved = dev.files().unwrap().unwrap();
+        fs::remove_file(dir.path().join("gone")).unwrap();
+        let mut dev = device(dir.path());
+        dev.restore_files(&saved).unwrap();
+        ask(&mut dev, FUSE_WRITE, 1, &write(kept, 0, b"text")).unwrap();
+        assert_eq!(read_through(&mut dev, kept).as_deref(), Ok("text"));
+        assert_eq!(read_through(&mut dev, gone), Err(-9));
+        assert!(!dir.path().join("gone").exists());
     }
 
     #[cfg(unix)]
@@ -3655,11 +3694,13 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         let absolute = outside.path().join("private").display().to_string();
         let up = format!("../{}/private", outside.path().file_name().unwrap().to_str().unwrap());
-        for path in [absolute.as_str(), &up, "link/private"] {
+        for (path, is_valid) in [(absolute.as_str(), false), (&up, false), ("link/private", true)] {
             let file = VirtioFsOpenedFile::Path(path.into());
             let handle = VirtioFsHandle { number: 1, node: 7, is_writable: false, file };
             let saved = VirtioFsSnapshot { handles: vec![handle], ..Default::default() };
-            assert!(device(dir.path()).restore_files(&saved).is_err(), "{path}");
+            let mut dev = device(dir.path());
+            assert_eq!(dev.restore_files(&saved).is_ok(), is_valid, "{path}");
+            assert_eq!(read_through(&mut dev, 1), Err(-9), "{path}");
         }
         let saved = VirtioFsSnapshot { nodes: vec![VirtioFsNode { node: 7, path: b"link/private".to_vec() }], ..Default::default() };
         let mut dev = device(dir.path());
