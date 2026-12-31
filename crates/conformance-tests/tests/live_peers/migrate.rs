@@ -28,8 +28,8 @@ pub struct Session {
     pub id: String,
     pub boot_id: String,
     pub count: u64,
-    /// The workspace, which has to last as long as the session.
-    _workspace: tempfile::TempDir,
+    /// The workspace on the host, which has to last as long as the session.
+    pub workspace: tempfile::TempDir,
 }
 
 /// Where the count of the session has got to.
@@ -48,7 +48,7 @@ pub async fn start(fleet: &Fleet) -> Session {
     fleet.app.sh(&id, COUNTER).await;
     eventually("the count of the session to start", || async { count(&fleet.app, &id).await.is_some_and(|count| count >= 3) }).await;
     let count = count(&fleet.app, &id).await.unwrap();
-    Session { boot_id: boot_id(&fleet.app, &id).await, id, count, _workspace: workspace }
+    Session { boot_id: boot_id(&fleet.app, &id).await, id, count, workspace }
 }
 
 /// The last checkpoint of the session that `node` has.

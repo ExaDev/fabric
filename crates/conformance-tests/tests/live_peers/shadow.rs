@@ -1,13 +1,14 @@
 //! A session whose node keeps a shadow of it at a second node, which goes on with the session when the first goes down. A third node is the witness.
 
 use std::fs;
+use std::path::Path;
 
 use conformance_tests::workspace_mounts::workspace_mounts;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
 use fabric_node::shadow_live::ShadowLiveStatus;
 
 use crate::migrate::{SESSION, boot_id, count, start};
-use crate::support::{Fleet, Node, eventually};
+use crate::support::{Fleet, Node, eventually, until};
 
 /// The shortest pause between two epochs that the first node is asked for, in milliseconds.
 const EPOCH_MS: u64 = 50;
@@ -24,6 +25,11 @@ const CHANGE: &str = "cd /workspace; mv dir/sub moved; mkdir -p new/deep; rm dir
 const SHOW: &str = "cd /workspace; find . ! -name step | sort | while read -r path; do if [ -h \"$path\" ]; then echo \"$path -> $(readlink \"$path\")\"; elif [ -d \"$path\" ]; then stat -c '%n %F %a %u:%g' \"$path\"; else stat -c '%n %F %a %u:%g %h %s' \"$path\"; sha256sum < \"$path\"; fi; done";
 /// Writes a number to a file of the workspace and reads it back before it writes the next, and notes when it is another. The number is in the memory of the program too, so memory and workspace of two moments do not agree.
 const STEPPER: &str = "echo 0 > /workspace/step; sh -c 'i=0; while :; do read=$(cat /workspace/step); [ \"$read\" = $i ] || echo \"$read in place of $i\" >> /run/wrong; i=$((i+1)); echo $i > /workspace/step; echo $i > /run/step.new; mv /run/step.new /run/step; sleep 0.02; done' > /dev/null 2>&1 < /dev/null &";
+
+/// Whether a directory in `workspaces` has the file `name`.
+fn is_below(workspaces: &Path, name: &str) -> bool {
+    fs::read_dir(workspaces).into_iter().flatten().flatten().any(|workspace| workspace.path().join(name).exists())
+}
 
 /// How far [`STEPPER`] has got in the microVM `vm`, and what it found wrong.
 async fn steps(node: &Node, vm: &str) -> (u64, String) {
@@ -69,6 +75,9 @@ async fn a_shadow_goes_on_with_all_that_its_session_has_shown() {
     // What a command prints leaves the first node only once the shadow has the epoch that covers it.
     let digest = fleet.app.sh(&session.id, REWRITE).await;
     fleet.app.sh(&session.id, CHANGE).await;
+    // The owner of the host changes something too, which the guest has no part in.
+    fs::write(session.workspace.path().join("of the host"), "edited").unwrap();
+    until("the shadow to have the file of the host", || is_below(&fleet.peer.state().join("workspaces"), "of the host")).await;
     let workspace = fleet.app.sh(&session.id, SHOW).await;
     let (step, wrong) = steps(&fleet.app, &session.id).await;
     assert_eq!(wrong, "");
