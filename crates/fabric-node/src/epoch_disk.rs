@@ -9,6 +9,7 @@ use fabric_traits::{FabricError, FabricResult};
 
 use crate::daemon_m20::read_dirty_disk_blocks;
 use crate::shadow_epoch::Unacknowledged;
+use crate::shadow_lease::VmStopped;
 
 /// The longest tick of a kernel, at `CONFIG_HZ=100`. Two writes within one tick can leave the same modification time.
 const LONGEST_TICK: Duration = Duration::from_millis(10);
@@ -41,7 +42,7 @@ impl EpochDisk {
     /// # Errors
     ///
     /// When the disk cannot be read.
-    pub(crate) async fn freeze(&mut self, changes: &mut Unacknowledged) -> FabricResult<Option<FrozenDisk>> {
+    pub(crate) async fn freeze(&mut self, _: &VmStopped, changes: &mut Unacknowledged) -> FabricResult<Option<FrozenDisk>> {
         let (path, known) = (self.path.clone(), self.stamp);
         let found = in_background(move || {
             let disk = File::open(&path)?;
@@ -140,7 +141,7 @@ mod tests {
     /// The blocks of an epoch, with the first byte of each, while `meanwhile` runs after the VM was started again.
     async fn epoch(disk: &mut EpochDisk, meanwhile: impl FnOnce()) -> Vec<(u64, u8)> {
         let mut changes = Unacknowledged::default();
-        let frozen = disk.freeze(&mut changes).await.unwrap();
+        let frozen = disk.freeze(&VmStopped::for_test(), &mut changes).await.unwrap();
         meanwhile();
         if let Some(frozen) = frozen {
             disk.read(frozen, &mut changes).await.unwrap();

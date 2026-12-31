@@ -20,6 +20,7 @@ use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
 use crate::shadow_epoch::Unacknowledged;
+use crate::shadow_lease::VmStopped;
 use crate::swap_tier::{
     SWAP_EXTENT_BYTES, SwapId, SwapPeers, SwapShard, SwapShardKey, SwapStore, swap_device_of_vm,
 };
@@ -340,7 +341,7 @@ impl FabricDaemon {
     }
 
     /// Add to `changes` what the VM has changed in its swap since the last epoch, and hold that back from peers until the shadow has it. The VM is stopped, so this ends, and a write that the guest has not seen acknowledged is one that it repeats at the shadow.
-    pub(crate) async fn collect_swap(&self, vm_id_hex: &str, changes: &mut Unacknowledged) -> FabricResult<()> {
+    pub(crate) async fn collect_swap(&self, vm_id_hex: &str, _: &VmStopped, changes: &mut Unacknowledged) -> FabricResult<()> {
         let (device, peers) = (swap_device_of_vm(vm_id_hex), DaemonSwapPeers(self.clone()));
         // Before the extents are read, so that one that still changes waits for the next epoch.
         let version = self.swap_tier.next_version();
@@ -751,14 +752,14 @@ mod tests {
         let carried = |changes: &Unacknowledged| changes.frames(1).flat_map(|part| part.swap_extents).collect::<Vec<_>>();
 
         let mut changes = Unacknowledged::default();
-        daemon.collect_swap("aa", &mut changes).await.unwrap();
+        daemon.collect_swap("aa", &VmStopped::for_test(), &mut changes).await.unwrap();
         assert_eq!(carried(&changes).len(), HANDOVER_BATCH + 2);
         // That epoch is lost, so the next one carries the newest state of the same extents.
         bytes[..EXTENT].fill(0);
         store.discard_swap_extent(from, 0, SWAP_EXTENT_BYTES).await.unwrap();
         bytes[EXTENT..2 * EXTENT].copy_from_slice(&pattern(9, EXTENT));
         store.write_swap_extent(from, SWAP_EXTENT_BYTES, &pattern(9, EXTENT)).await.unwrap();
-        daemon.collect_swap("aa", &mut changes).await.unwrap();
+        daemon.collect_swap("aa", &VmStopped::for_test(), &mut changes).await.unwrap();
         let extents = carried(&changes);
         assert_eq!(extents.len(), HANDOVER_BATCH + 2);
         assert!(extents[0].data.is_none());
@@ -767,7 +768,7 @@ mod tests {
 
         changes.acknowledge();
         store.write_swap_extent(from, 0, &pattern(5, EXTENT)).await.unwrap();
-        daemon.collect_swap("aa", &mut changes).await.unwrap();
+        daemon.collect_swap("aa", &VmStopped::for_test(), &mut changes).await.unwrap();
         let extents = carried(&changes);
         assert_eq!(extents.iter().map(|extent| extent.extent).collect::<Vec<_>>(), [0]);
     }

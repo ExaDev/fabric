@@ -1,7 +1,6 @@
 //! The lease that the primary of a `shadow_live` session holds while a majority of its voters acknowledges its renewals, and what stops the VM when the lease runs out.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -95,6 +94,17 @@ impl VmPower for WorkerPower {
             CoreVmmWorkerResp::Error(e) => Err(FabricError::Transport(e)),
             other => Err(FabricError::InvalidState(format!("unexpected answer: {other:?}"))),
         }
+    }
+}
+
+/// Shows that a snapshot is being taken and has the VM stopped, which [`PrimaryLease::with_vm_stopped`] alone can say. What asks for it cannot run after the VM goes on.
+pub(crate) struct VmStopped(());
+
+#[cfg(test)]
+impl VmStopped {
+    /// For a test that has no VM.
+    pub(crate) fn for_test() -> Self {
+        Self(())
     }
 }
 
@@ -221,12 +231,12 @@ impl PrimaryLease {
             .map_err(|_| FabricError::Denied(format!("no majority of the voters grants a lease of '{}'", self.vm_name)))
     }
 
-    /// Take the snapshot of `epoch` with `snapshot`, which leaves the VM stopped, and start the VM again unless its lease has run out. A VM that is stopped already has nothing new, so this first waits until it runs.
+    /// Take the snapshot of `epoch` with `snapshot`, which first stops the VM and then reads what has to fit its state, and start the VM again unless its lease has run out. A VM that is stopped already has nothing new, so this first waits until it runs.
     ///
     /// # Errors
     ///
     /// Those of `snapshot`, those of starting the VM, and `InvalidState` when the session ends first.
-    pub(crate) async fn with_vm_stopped<T>(&self, epoch: u64, snapshot: impl Future<Output = FabricResult<T>>) -> FabricResult<T> {
+    pub(crate) async fn with_vm_stopped<T>(&self, epoch: u64, snapshot: impl AsyncFnOnce(VmStopped) -> FabricResult<T>) -> FabricResult<T> {
         let mut stopped = loop {
             if self.over.is_stopped() {
                 return Err(FabricError::InvalidState("shadow session cancelled".into()));
@@ -243,7 +253,7 @@ impl PrimaryLease {
         };
         // Held to be stopped until it is known to run, so that a caller which goes away in between leaves the rest to `keep_fenced`.
         *stopped = true;
-        let mut taken = snapshot.await;
+        let mut taken = snapshot(VmStopped(())).await;
         if taken.is_ok() && epoch >= FIRST_HELD_EPOCH {
             let mark = self.output.output().seal(epoch);
             if let Err(e) = self.output.plug(mark).await {
@@ -444,10 +454,10 @@ pub(crate) mod tests {
     async fn a_snapshot_does_not_start_a_vm_that_lost_its_lease_meanwhile() {
         let (vm, lease) = lease(2);
         lease.acknowledge(VOTERS[0], BootTime::now());
-        lease.with_vm_stopped(1, async { Ok(()) }).await.unwrap();
+        lease.with_vm_stopped(1, async |_| Ok(())).await.unwrap();
         assert_eq!(vm.seen(), [true]);
         lease
-            .with_vm_stopped(1, async {
+            .with_vm_stopped(1, async |_| {
                 // The renewals stop, and the shadow gets its first epoch.
                 lease.supersede();
                 Ok(())
@@ -458,7 +468,7 @@ pub(crate) mod tests {
         lease.apply().await;
         assert_eq!(vm.seen(), [true, false]);
         lease.end();
-        assert!(lease.with_vm_stopped(1, async { Ok(()) }).await.is_err());
+        assert!(lease.with_vm_stopped(1, async |_| Ok(())).await.is_err());
     }
 
     #[tokio::test]
@@ -466,19 +476,19 @@ pub(crate) mod tests {
         let (_, lease) = lease(2);
         lease.acknowledge(VOTERS[0], BootTime::now());
         let passes = async || tokio::time::timeout(Duration::ZERO, lease.output.output().pass()).await.is_ok();
-        lease.with_vm_stopped(1, async { Ok(()) }).await.unwrap();
+        lease.with_vm_stopped(1, async |_| Ok(())).await.unwrap();
         assert!(passes().await, "the full copy takes a while");
         lease.commit(1, 1);
         assert_eq!(lease.committed_epoch(), 0, "the shadow does not have what has left since");
         lease
-            .with_vm_stopped(FIRST_HELD_EPOCH, async {
+            .with_vm_stopped(FIRST_HELD_EPOCH, async |_| {
                 assert!(passes().await);
                 Ok(())
             })
             .await
             .unwrap();
         assert!(!passes().await);
-        let failed = lease.with_vm_stopped(3, async { FabricResult::<()>::Err(FabricError::Transport("no snapshot".into())) });
+        let failed = lease.with_vm_stopped(3, async |_| FabricResult::<()>::Err(FabricError::Transport("no snapshot".into())));
         failed.await.unwrap_err();
         assert_eq!(lease.output.output().held(), 0);
         lease.release().await;

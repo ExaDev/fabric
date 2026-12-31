@@ -47,7 +47,7 @@ use crate::epoch_memory::{EpochMemory, VmDocuments};
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 use crate::shadow_epoch::{DISK_BLOCKS_PER_BATCH, EpochPart, Unacknowledged};
-use crate::shadow_lease::{PrimaryLease, Stamp, TIMING};
+use crate::shadow_lease::{PrimaryLease, Stamp, TIMING, VmStopped};
 use crate::shadow_live::{
     DivergenceDetector, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
@@ -2074,11 +2074,11 @@ impl FabricDaemon {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
         }
         let t0 = Instant::now();
-        let taken = async {
+        let taken = async |stopped: VmStopped| -> FabricResult<_> {
             let documents = memory.capture(self.slots.cloud_hypervisor(), vm_id, changes).await?;
-            self.collect_swap(vm_id_hex, changes).await?;
+            self.collect_swap(vm_id_hex, &stopped, changes).await?;
             let frozen_disk = match disk.as_deref_mut() {
-                Some(disk) => disk.freeze(changes).await?,
+                Some(disk) => disk.freeze(&stopped, changes).await?,
                 None => None,
             };
             Ok((documents, frozen_disk))

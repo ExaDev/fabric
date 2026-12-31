@@ -60,7 +60,7 @@ use crate::offload::GUEST_ATTESTATION;
 use crate::output_hold::HeldStream;
 use crate::epoch_workspace::{EpochWorkspace, apply_steps};
 use crate::shadow_epoch::{EpochPart, Unacknowledged};
-use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
+use crate::shadow_lease::{PrimaryLease, TIMING, VmStopped, WorkerPower};
 use crate::shadow_live::{
     ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
@@ -2320,18 +2320,18 @@ impl FabricDaemon {
             resume_after: false,
             full_ram,
         };
-        let taken = async {
+        let taken = async |stopped: VmStopped| -> FabricResult<_> {
             match call_worker(api_sock, &request)? {
                 CoreVmmWorkerResp::SnapshotDone { .. } => {}
                 CoreVmmWorkerResp::Error(m) => return Err(FabricError::Transport(m)),
                 other => return Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
             }
-            self.collect_swap(vm_id_hex, changes).await?;
+            self.collect_swap(vm_id_hex, &stopped, changes).await?;
             if let Some(workspace) = workspace {
-                workspace.read(changes).await?;
+                workspace.read(&stopped, changes).await?;
             }
             match disk.as_deref_mut() {
-                Some(disk) => disk.freeze(changes).await,
+                Some(disk) => disk.freeze(&stopped, changes).await,
                 None => Ok(None),
             }
         };
