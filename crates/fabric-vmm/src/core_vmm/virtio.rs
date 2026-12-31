@@ -1565,6 +1565,13 @@ fn fuse_name(bytes: &[u8]) -> (String, &[u8]) {
     (String::from_utf8_lossy(&bytes[..end]).into_owned(), bytes.get(end + 1..).unwrap_or_default())
 }
 
+/// Where `path` is once `from` is renamed to `to`. `None` if it is neither that nor below it.
+fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    // Joining an empty path would add a slash.
+    Some(if rest.as_os_str().is_empty() { to.to_owned() } else { to.join(rest) })
+}
+
 /// The number at `at` in the payload of a request. `None` if the request is too short for it.
 fn fuse_u64(payload: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(payload.get(at..at + 8)?.try_into().ok()?))
@@ -1691,14 +1698,31 @@ impl VirtioFsDevice {
         }
     }
 
-    /// The node id of the file at `path` below the root. It follows from the path alone, so it is the same after a move to another host.
+    /// The node id of the file at `path` below the root. It follows from the path alone, so it is the same after a move to another host. A file that was renamed since this server started has the one of its first path instead.
     pub fn deterministic_inode_for(&self, path: &Path) -> u64 {
         if path.as_os_str().is_empty() {
             return self.own_node(1);
         }
-        let digest = blake3::hash(path.to_string_lossy().as_bytes());
+        self.node_of_digest(blake3::hash(path.to_string_lossy().as_bytes()))
+    }
+
+    fn node_of_digest(&self, digest: blake3::Hash) -> u64 {
         let h = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap_or([2; 8]));
         self.own_node(h).max(self.own_node(2))
+    }
+
+    /// Have what was at `from` keep its node ids at `to`, and all below it. The guest goes on using them for what it has open, and for the directory that a process is in.
+    fn move_nodes(&mut self, from: &Path, to: &Path) {
+        // Whatever was at `to` has no path any more.
+        for (_, replaced) in self.path_to_ino.extract_if(.., |path, _| path.starts_with(to)) {
+            self.ino_to_path.remove(&replaced);
+        }
+        let moved: Vec<_> = self.path_to_ino.extract_if(.., |path, _| path.starts_with(from)).collect();
+        for (path, ino) in moved {
+            let path = moved_path(&path, from, to).unwrap_or(path);
+            self.ino_to_path.insert(ino, path.clone());
+            self.path_to_ino.insert(path, ino);
+        }
     }
 
     fn scan_and_register(&mut self, dir: &Path, depth: usize, visited: &mut usize) {
@@ -1745,7 +1769,11 @@ impl VirtioFsDevice {
         if let Some(&ino) = self.path_to_ino.get(&p) {
             return ino;
         }
-        let ino = self.deterministic_inode_for(&p);
+        let mut ino = self.deterministic_inode_for(&p);
+        // A file that was at `p` and has another path now keeps the id.
+        while self.ino_to_path.contains_key(&ino) {
+            ino = self.node_of_digest(blake3::hash(&ino.to_le_bytes()));
+        }
         self.ino_to_path.insert(ino, p.clone());
         self.path_to_ino.insert(p, ino);
         ino
@@ -2139,10 +2167,11 @@ impl VirtioFsDevice {
                     Ok(()) => {
                         // What is open stays open under its new path.
                         for (_, path) in self.handles.values_mut() {
-                            if let Ok(rest) = path.strip_prefix(&src) {
-                                *path = if rest.as_os_str().is_empty() { dst.clone() } else { dst.join(rest) };
+                            if let Some(moved) = moved_path(path, &src, &dst) {
+                                *path = moved;
                             }
                         }
+                        self.move_nodes(&src, &dst);
                         Some(Self::reply(unique, 0, &[]))
                     }
                     Err(_) => Some(Self::reply(unique, -5, &[])),
@@ -3144,6 +3173,58 @@ mod tests {
     #[cfg(unix)]
     fn write(handle: u64, offset: u64, data: &[u8]) -> Vec<u8> {
         [&handle.to_le_bytes()[..], &offset.to_le_bytes(), &(data.len() as u64).to_le_bytes(), &[0; 16], data].concat()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_a_renamed_file_keeps_its_node_and_a_new_one_at_its_old_path_gets_another() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["logs", "logs/of-today"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        fs::write(dir.path().join("logs/of-today/log"), "old log").unwrap();
+        fs::write(dir.path().join("target"), "replaced").unwrap();
+        let mut dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap());
+        let ask = |dev: &mut VirtioFsDevice, opcode, ino, payload: &[u8]| {
+            let answer = dev.handle_fuse(&fuse_request(opcode, ino, payload)).unwrap();
+            let error = i32::from_le_bytes(answer[4..8].try_into().unwrap());
+            if error == 0 { Ok(answer[16..].to_vec()) } else { Err(error) }
+        };
+        let number = |answer: &[u8], at: usize| u64::from_le_bytes(answer[at..at + 8].try_into().unwrap());
+        // The size of a file is behind the times that its attributes are valid for and its number.
+        let size = |dev: &mut VirtioFsDevice, ino| ask(dev, FUSE_GETATTR, ino, &[0; 16]).map(|answer| number(&answer, 24));
+        let mut cut = setattr(1 << 3, 0, 0);
+        cut[16..24].copy_from_slice(&3u64.to_le_bytes());
+
+        let logs = number(&ask(&mut dev, FUSE_LOOKUP, 1, b"logs\0").unwrap(), 0);
+        let today = number(&ask(&mut dev, FUSE_LOOKUP, logs, b"of-today\0").unwrap(), 0);
+        let log = number(&ask(&mut dev, FUSE_LOOKUP, today, b"log\0").unwrap(), 0);
+        let target = number(&ask(&mut dev, FUSE_LOOKUP, 1, b"target\0").unwrap(), 0);
+
+        // As one rotates a log: the file goes to another name, and a new one takes its place.
+        ask(&mut dev, FUSE_RENAME, today, &rename("log", today, "log.1")).unwrap();
+        assert_eq!(size(&mut dev, log), Ok(7));
+        let new = number(&ask(&mut dev, FUSE_CREATE, today, &create("log")).unwrap(), 0);
+        assert_ne!(new, log);
+        assert_eq!((size(&mut dev, log), size(&mut dev, new)), (Ok(7), Ok(0)));
+        ask(&mut dev, FUSE_SETATTR, log, &cut).unwrap();
+        assert_eq!(fs::read(dir.path().join("logs/of-today/log.1")).unwrap(), b"old");
+        assert_eq!(fs::read(dir.path().join("logs/of-today/log")).unwrap(), b"");
+        let found = ask(&mut dev, FUSE_LOOKUP, today, b"log.1\0").unwrap();
+        assert_eq!(number(&found, 0), log, "the guest sees one file under one number");
+
+        // With the directory above it, too. What the guest has open there goes along.
+        ask(&mut dev, FUSE_RENAME, 1, &rename("logs", 1, "archive")).unwrap();
+        fs::create_dir(dir.path().join("logs")).unwrap();
+        assert_ne!(number(&ask(&mut dev, FUSE_LOOKUP, 1, b"logs\0").unwrap(), 0), logs);
+        assert_eq!((size(&mut dev, log), size(&mut dev, new)), (Ok(3), Ok(0)));
+        ask(&mut dev, FUSE_MKDIR, today, &mkdir("made")).unwrap();
+        assert!(dir.path().join("archive/of-today/made").is_dir());
+
+        // A file that another one replaced has no path, and is not the one that has its name now.
+        ask(&mut dev, FUSE_RENAME, today, &rename("log.1", 1, "target")).unwrap();
+        assert_eq!((size(&mut dev, log), size(&mut dev, target)), (Ok(3), Err(ENOENT)));
+        assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"old");
     }
 
     #[cfg(unix)]
