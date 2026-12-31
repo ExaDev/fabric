@@ -249,6 +249,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 97 | `WorkspaceLatest` | used |
 | 98 | `GangMember` | used |
 | 99 | `DeviceAttach` | used |
+| 100 | `ShadowWorkspace` | used |
 
 ## `PeerMeta`
 

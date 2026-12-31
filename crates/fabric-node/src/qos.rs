@@ -18,6 +18,7 @@ pub(crate) const fn class_of(op: PeerFrameOp) -> Option<QosClass> {
         | PeerFrameOp::CoreVmmMigRamPages
         | PeerFrameOp::CoreVmmMigCutover
         | PeerFrameOp::CoreVmmShadowEpochPush
+        | PeerFrameOp::ShadowWorkspace
         | PeerFrameOp::SwapHandover => Some(QosClass::P2ForegroundStream),
         PeerFrameOp::WalStoreBackground => Some(QosClass::P5BackgroundScrub),
         _ => None,

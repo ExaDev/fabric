@@ -210,6 +210,9 @@ pub(crate) struct ShadowEpochAckResp {
     /// How many swap extents the committed epoch had. A shadow that knows nothing of swap does not answer this, and so cannot commit an epoch.
     #[n(2)]
     pub swap_extents: u64,
+    /// The same for the steps of its workspace.
+    #[n(3)]
+    pub workspace_steps: u64,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -1114,6 +1117,7 @@ impl FabricDaemon {
                 binds: crate::daemon::VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
+                workspace_log: Arc::default(),
             },
         );
         // Before the guest can reach this host, so that its first call finds its session.
@@ -1491,7 +1495,12 @@ impl FabricDaemon {
         // Held until the epoch is in place, so that a promotion finds all of it or nothing.
         let in_flight = self.epoch_in_flight(&req.vm_name).await?;
         let _in_flight = in_flight.lock().await;
-        let part = EpochPart { ram_pages: req.ram_pages, disk_blocks: req.disk_blocks, swap_extents: req.swap_extents };
+        let part = EpochPart {
+            ram_pages: req.ram_pages,
+            disk_blocks: req.disk_blocks,
+            swap_extents: req.swap_extents,
+            workspace_steps: Vec::new(),
+        };
         let (mig_id, whole) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard
@@ -1513,11 +1522,11 @@ impl FabricDaemon {
             st.rtt_us = req.rtt_us;
             st.witness_quorum_ok = req.witness_nodes.len() + 2 >= 3;
             let Some(whole) = st.add_to_epoch(req.epoch, part, req.is_final) else {
-                return Ok(ShadowEpochAckResp { epoch: req.epoch, committed: false, swap_extents: 0 });
+                return Ok(ShadowEpochAckResp { epoch: req.epoch, committed: false, swap_extents: 0, workspace_steps: 0 });
             };
             (st.mig_id.clone(), whole)
         };
-        let EpochPart { ram_pages, disk_blocks, swap_extents } = whole;
+        let EpochPart { ram_pages, disk_blocks, swap_extents, workspace_steps: _ } = whole;
         let swap_extent_count = swap_extents.len() as u64;
 
         let (dst_vm_id_hex, snap_dir, mem_bytes, disk_path_opt, disk_size, ws_dir) = {
@@ -1559,7 +1568,7 @@ impl FabricDaemon {
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
             st.commit_epoch(req.epoch);
         }
-        Ok(ShadowEpochAckResp { epoch: req.epoch, committed: true, swap_extents: swap_extent_count })
+        Ok(ShadowEpochAckResp { epoch: req.epoch, committed: true, swap_extents: swap_extent_count, workspace_steps: 0 })
     }
 
     /// Wait for the epoch that is being put in place here, and fail if the last one was only put in place in part. The epoch after it carries all of it again.
@@ -2101,7 +2110,7 @@ impl FabricDaemon {
                 last = part;
                 break;
             }
-            let EpochPart { ram_pages, disk_blocks, swap_extents } = part;
+            let EpochPart { ram_pages, disk_blocks, swap_extents, workspace_steps: _ } = part;
             let frame = ShadowEpochPushReq {
                 vm_name: vm_name.to_string(),
                 mig_id: mig_id.to_string(),
@@ -2130,7 +2139,7 @@ impl FabricDaemon {
             .await?;
         }
         drop(frames);
-        let EpochPart { ram_pages, disk_blocks, swap_extents } = last;
+        let EpochPart { ram_pages, disk_blocks, swap_extents, workspace_steps: _ } = last;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));

@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use crate::daemon_m20::{DiskBlockEntry, RamPageEntry};
 use crate::daemon_swap::{HANDOVER_BATCH, HandoverExtent, SwapHandover};
+use crate::epoch_workspace::next_batch;
+use fabric_vmm::workspace_steps::WorkspaceStep;
 
 /// Blocks of 1 MiB in one frame to a shadow.
 pub(crate) const DISK_BLOCKS_PER_BATCH: usize = 4;
@@ -16,17 +18,23 @@ pub(crate) struct EpochPart {
     pub(crate) ram_pages: Vec<RamPageEntry>,
     pub(crate) disk_blocks: Vec<DiskBlockEntry>,
     pub(crate) swap_extents: Vec<HandoverExtent>,
+    /// In the order in which they have to be done.
+    pub(crate) workspace_steps: Vec<WorkspaceStep>,
 }
 
 impl EpochPart {
     fn is_empty(&self) -> bool {
-        self.ram_pages.is_empty() && self.disk_blocks.is_empty() && self.swap_extents.is_empty()
+        self.ram_pages.is_empty()
+            && self.disk_blocks.is_empty()
+            && self.swap_extents.is_empty()
+            && self.workspace_steps.is_empty()
     }
 
     pub(crate) fn append(&mut self, more: Self) {
         self.ram_pages.extend(more.ram_pages);
         self.disk_blocks.extend(more.disk_blocks);
         self.swap_extents.extend(more.swap_extents);
+        self.workspace_steps.extend(more.workspace_steps);
     }
 }
 
@@ -36,6 +44,8 @@ pub(crate) struct Unacknowledged {
     disk_blocks: BTreeMap<u64, Vec<u8>>,
     /// Nothing for an extent that has become empty.
     swap_extents: BTreeMap<u64, Option<Vec<u8>>>,
+    /// What makes the workspace of the shadow into that of the guest, with later steps after the earlier ones that they rely on.
+    workspace_steps: Vec<WorkspaceStep>,
     /// The version of each swap extent that is here or at the shadow.
     pub(crate) swap_versions: BTreeMap<u64, u64>,
     /// The VMM was asked what changed, and its answer has not arrived.
@@ -69,18 +79,33 @@ impl Unacknowledged {
         self.swap_extents.extend(extents);
     }
 
+    /// The guest also changed its workspace, and `steps` make that of the last epoch into it.
+    pub(crate) fn add_workspace_steps(&mut self, steps: Vec<WorkspaceStep>) {
+        // After it nothing is left of what the earlier steps do.
+        if matches!(steps.first(), Some(WorkspaceStep::Remove { path }) if path.is_empty()) {
+            self.workspace_steps.clear();
+        }
+        self.workspace_steps.extend(steps);
+    }
+
+    pub(crate) fn workspace_step_count(&self) -> u64 {
+        self.workspace_steps.len() as u64
+    }
+
     pub(crate) fn swap_extent_count(&self) -> u64 {
         self.swap_extents.len() as u64
     }
 
     pub(crate) fn bytes(&self) -> u64 {
         let swap = self.swap_extents.values().flatten();
-        self.ram_pages.values().chain(self.disk_blocks.values()).chain(swap).map(|data| data.len() as u64).sum()
+        let data = self.ram_pages.values().chain(self.disk_blocks.values()).chain(swap).map(|data| data.len() as u64);
+        data.chain(self.workspace_steps.iter().map(|step| step.size() as u64)).sum()
     }
 
     /// Everything in frames of at most `pages` pages each.
     pub(crate) fn frames(&self, pages: usize) -> impl Iterator<Item = EpochPart> + Send + '_ {
         let (mut ram, mut disk, mut swap) = (self.ram_pages.iter(), self.disk_blocks.iter(), self.swap_extents.iter());
+        let mut workspace = self.workspace_steps.iter();
         std::iter::from_fn(move || {
             let ram = ram.by_ref().take(pages);
             let disk = disk.by_ref().take(DISK_BLOCKS_PER_BATCH);
@@ -89,6 +114,7 @@ impl Unacknowledged {
                 ram_pages: ram.map(|(&page_index, data)| RamPageEntry { page_index, data: data.clone() }).collect(),
                 disk_blocks: disk.map(|(&block_index, data)| DiskBlockEntry { block_index, data: data.clone() }).collect(),
                 swap_extents: swap.map(|(&extent, data)| HandoverExtent { extent, data: data.clone() }).collect(),
+                workspace_steps: next_batch(&mut workspace),
             };
             (!part.is_empty()).then_some(part)
         })
@@ -102,7 +128,10 @@ impl Unacknowledged {
 
 #[cfg(test)]
 mod tests {
+    use fabric_vmm::workspace_steps::DATA_PER_STEP;
+
     use super::*;
+    use crate::epoch_workspace::STEP_BYTES_PER_BATCH;
 
     fn page(page_index: u64, contents: u8) -> RamPageEntry {
         RamPageEntry { page_index, data: vec![contents; 4] }
@@ -132,12 +161,35 @@ mod tests {
                 HandoverExtent { extent: 5, data: None },
                 HandoverExtent { extent: 6, data: Some(vec![1; 16]) },
             ],
+            workspace_steps: Vec::new(),
         };
-        let last = EpochPart { ram_pages: vec![page(3, 2)], disk_blocks: vec![block(9, 2)], swap_extents: Vec::new() };
+        let last = EpochPart { ram_pages: vec![page(3, 2)], disk_blocks: vec![block(9, 2)], ..EpochPart::default() };
         assert_eq!(sent, [first, last]);
         changes.acknowledge();
         assert_eq!(changes.bytes(), 0);
         assert_eq!(changes.frames(2).count(), 0);
+    }
+
+    #[test]
+    fn the_steps_of_a_workspace_stay_in_order_across_epochs_and_frames() {
+        let data = |offset| WorkspaceStep::Data { path: b"file".to_vec(), offset, data: vec![1; DATA_PER_STEP] };
+        let remove = |path: &[u8]| WorkspaceStep::Remove { path: path.to_vec() };
+        let mut changes = Unacknowledged::default();
+        changes.add_workspace_steps(vec![remove(b"file")]);
+        // The first epoch was lost.
+        let later: Vec<_> = (0..STEP_BYTES_PER_BATCH as u64 / DATA_PER_STEP as u64).map(data).collect();
+        changes.add_workspace_steps(later.clone());
+        assert_eq!(changes.workspace_step_count(), 1 + later.len() as u64);
+        assert!(changes.bytes() > STEP_BYTES_PER_BATCH as u64);
+        let frames: Vec<_> = changes.frames(1).map(|part| part.workspace_steps).collect();
+        assert_eq!(frames.len(), 2, "a frame has more than it may");
+        assert_eq!(frames.concat(), [vec![remove(b"file")], later].concat());
+
+        // What comes after it does not need what came before.
+        changes.add_workspace_steps(vec![remove(b""), remove(b"other")]);
+        assert_eq!(changes.workspace_step_count(), 2);
+        changes.acknowledge();
+        assert_eq!((changes.workspace_step_count(), changes.bytes()), (0, 0));
     }
 
     #[test]

@@ -958,6 +958,7 @@ mod daemon_tests {
     };
     use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     use crate::daemon_swap::{HandoverExtent, SwapHandoverReq};
+    use crate::epoch_workspace::ShadowWorkspaceReq;
     use crate::node_bound::tests::{app, short_dir, staged_app, staged_core_vmm_app};
     use crate::shadow_lease::FIRST_HELD_EPOCH;
     use crate::shadow_lease::tests::RecordedPower;
@@ -1172,7 +1173,6 @@ mod daemon_tests {
             ram_pages: Vec::new(),
             disk_blocks: Vec::new(),
             state_cbor: None,
-            workspace_manifest: None,
             is_final: true,
             writable_layer2: false,
             lan_storage_domains: 3,
@@ -1182,8 +1182,11 @@ mod daemon_tests {
             fencing_token: 2,
             witness_nodes: Vec::new(),
             swap_extents: Vec::new(),
+            workspace_steps: Vec::new(),
         };
+        let workspace = ShadowWorkspaceReq { vm_name: "app".into(), mig_id: "m".into(), steps: Vec::new() };
         for refused in [
+            send(a, b, PeerFrameOp::ShadowWorkspace, &workspace).await,
             send(a, b, PeerFrameOp::ShadowEpochPush, &kvm).await,
             send(a, b, PeerFrameOp::CoreVmmShadowEpochPush, &core_vmm).await,
             send(a, b, PeerFrameOp::ShadowPromote, &ShadowPromoteReq { vm_name: "app".into() }).await,

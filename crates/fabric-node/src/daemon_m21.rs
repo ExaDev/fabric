@@ -25,6 +25,7 @@ use fabric_schema::runtime::{GuestIntegrationLevel, HaMode, IsolationClass, Vcpu
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::core_vmm::driver::{ISOLATION_CLASS, call_worker};
 use fabric_vmm::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
+use fabric_vmm::workspace_steps::WorkspaceStep;
 use minicbor::{Decode, Encode};
 use overwire::derive_vm_vip;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -45,7 +46,7 @@ use crate::daemon::{
     sign_peer_frame, write_framed_bytes,
 };
 use crate::daemon_m20::{
-    DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowSessionState,
+    DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowEpochAckResp, ShadowSessionState,
     apply_disk_blocks_1mb, apply_ram_pages_to_file, clone_base_disk_if_missing,
     hash_disk_blocks_1mb, read_dirty_disk_blocks_1mb, write_atomic_local,
 };
@@ -57,6 +58,7 @@ use crate::host_scheduler::GuestRoom;
 use crate::offload::GUEST_ATTESTATION;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
+use crate::epoch_workspace::{EpochWorkspace, apply_steps};
 use crate::shadow_epoch::{EpochPart, Unacknowledged};
 use crate::shadow_lease::{PrimaryLease, TIMING, WorkerPower};
 use crate::shadow_live::{
@@ -188,8 +190,6 @@ pub(crate) struct CoreVmmShadowEpochPushReq {
     pub disk_blocks: Vec<DiskBlockEntry>,
     #[cbor(n(5), with = "minicbor::bytes")]
     pub state_cbor: Option<Vec<u8>>,
-    #[n(6)]
-    pub workspace_manifest: Option<WorkspaceBundleManifest>,
     #[n(7)]
     pub is_final: bool,
     #[n(8)]
@@ -208,6 +208,8 @@ pub(crate) struct CoreVmmShadowEpochPushReq {
     pub witness_nodes: Vec<String>,
     #[n(15)]
     pub swap_extents: Vec<HandoverExtent>,
+    #[n(16)]
+    pub workspace_steps: Vec<WorkspaceStep>,
 }
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -1234,6 +1236,7 @@ impl FabricDaemon {
                     interactive: !st.unmodified,
                     last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                     last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
+                    workspace_log: Arc::default(),
                     binds: crate::daemon::VmBinds::default(),
                 },
             );
@@ -1310,6 +1313,7 @@ impl FabricDaemon {
             .find(|v| v.info.vm_name.as_deref() == Some(vm_name))
         {
             v.info.standby_shadow = None;
+            v.workspace_log.stop();
         }
     }
 
@@ -1907,11 +1911,16 @@ impl FabricDaemon {
         &self,
         sender: HostId,
         req: CoreVmmShadowEpochPushReq,
-    ) -> FabricResult<crate::daemon_m20::ShadowEpochAckResp> {
+    ) -> FabricResult<ShadowEpochAckResp> {
         // Held until the epoch is in place, so that a promotion finds all of it or nothing.
         let in_flight = self.epoch_in_flight(&req.vm_name).await?;
         let _in_flight = in_flight.lock().await;
-        let part = EpochPart { ram_pages: req.ram_pages, disk_blocks: req.disk_blocks, swap_extents: req.swap_extents };
+        let part = EpochPart {
+            ram_pages: req.ram_pages,
+            disk_blocks: req.disk_blocks,
+            swap_extents: req.swap_extents,
+            workspace_steps: req.workspace_steps,
+        };
         let (mig_id, whole) = {
             let mut guard = self.shadow_sessions.lock().await;
             let st = guard.get_mut(&req.vm_name).ok_or_else(|| {
@@ -1933,13 +1942,19 @@ impl FabricDaemon {
             st.rtt_us = req.rtt_us;
             st.witness_quorum_ok = req.witness_nodes.len() + 2 >= 3;
             let Some(whole) = st.add_to_epoch(req.epoch, part, req.is_final) else {
-                return Ok(crate::daemon_m20::ShadowEpochAckResp { epoch: req.epoch, committed: false, swap_extents: 0 });
+                let ack = ShadowEpochAckResp { epoch: req.epoch, committed: false, swap_extents: 0, workspace_steps: 0 };
+                return Ok(ack);
             };
             (st.mig_id.clone(), whole)
         };
-        let EpochPart { ram_pages, disk_blocks, swap_extents } = whole;
-        let swap_extent_count = swap_extents.len() as u64;
-        let (dst_vm_id_hex, snap_dir, mem_bytes, disk_path_opt, disk_size, ws_dir, unmodified) = {
+        let EpochPart { ram_pages, disk_blocks, swap_extents, workspace_steps } = whole;
+        let ack = ShadowEpochAckResp {
+            epoch: req.epoch,
+            committed: true,
+            swap_extents: swap_extents.len() as u64,
+            workspace_steps: workspace_steps.len() as u64,
+        };
+        let (dst_vm_id_hex, snap_dir, mem_bytes, disk_path_opt, disk_size, ws_dir) = {
             let guard = self.core_vmm_mig_staging.lock().await;
             let st = guard
                 .get(&mig_id)
@@ -1951,7 +1966,6 @@ impl FabricDaemon {
                 st.disk_path.clone(),
                 st.disk_size,
                 st.workspace_dir.clone(),
-                st.unmodified,
             )
         };
         let snap_dir_c = snap_dir.clone();
@@ -1972,15 +1986,11 @@ impl FabricDaemon {
         if let Some(state_cbor) = req.state_cbor {
             write_atomic_local(&snap_dir.join("core-vmm-state.cbor"), &state_cbor)?;
         }
-        if !unmodified {
-            if let Some(ref ws) = req.workspace_manifest {
-                let _ = self.hydrate_workspace_dir(&ws_dir, owner_store(false), ws).await;
-            }
-        }
+        apply_steps(ws_dir, owner_store(false), workspace_steps).await?;
         if let Some(st) = self.shadow_sessions.lock().await.get_mut(&req.vm_name) {
             st.commit_epoch(req.epoch);
         }
-        Ok(crate::daemon_m20::ShadowEpochAckResp { epoch: req.epoch, committed: true, swap_extents: swap_extent_count })
+        Ok(ack)
     }
 
     /// Enable opt-in cross-OS `ha_mode = shadow_live` on a running `core.vmm` ARM64 VM (`M21-5`).
@@ -2129,6 +2139,14 @@ impl FabricDaemon {
             let mut swap = SwapHandover::new(&shadow_peer, &src_vm_id_hex);
             swap.staged(&mig_id, &begin_resp.dst_vm_id_hex);
             self.precopy_swap(&mut swap).await?;
+            // A guest that nothing is injected into mounts no workspace.
+            let mut workspace = if unmodified {
+                None
+            } else {
+                let mut workspace = self.epoch_workspace(&src_vm_id_hex, &api_sock).await?;
+                self.send_whole_workspace(&shadow_peer, (&canonical_name, &mig_id), &mut workspace).await?;
+                Some(workspace)
+            };
             let mut changes = Unacknowledged::after(swap);
             let mut disk = disk_path_opt.map(|path| EpochDisk::new(path, begin_resp.existing_disk_hashes));
             self
@@ -2142,10 +2160,10 @@ impl FabricDaemon {
                     &lease,
                     1,
                     1,
-                    unmodified,
                     &shadow_peer,
                     &links.witnesses,
                     disk.as_mut(),
+                    workspace.as_mut(),
                     &mut changes,
                     writable_layer2,
                     links.storage_domains,
@@ -2153,9 +2171,9 @@ impl FabricDaemon {
                     links.shadow.rtt_us,
                 )
                 .await?;
-            FabricResult::Ok((changes, disk))
+            FabricResult::Ok((changes, disk, workspace))
         };
-        let (mut changes, mut disk) = match start.await {
+        let (mut changes, mut disk, mut workspace) = match start.await {
             Ok(sent) => sent,
             Err(e) => {
                 self.abandon_shadow_start(&voters, &e).await;
@@ -2196,10 +2214,10 @@ impl FabricDaemon {
                                 &lease,
                                 epoch,
                                 fence,
-                                unmodified,
                                 &shadow_peer,
                                 &links.witnesses,
                                 disk.as_mut(),
+                                workspace.as_mut(),
                                 &mut changes,
                                 writable_layer2,
                                 links.storage_domains,
@@ -2237,6 +2255,9 @@ impl FabricDaemon {
                                         st.degraded_reason = Some(e.to_string());
                                         st.ha_mode = HaMode::DefaultNonLockstep;
                                         let _ = call_worker(&api_sock, &CoreVmmWorkerReq::SetShadowLiveActive { active: false });
+                                        if let Some(workspace) = &workspace {
+                                            workspace.stop();
+                                        }
                                         break;
                                     }
                                 } else {
@@ -2271,10 +2292,10 @@ impl FabricDaemon {
         lease: &PrimaryLease,
         epoch: u64,
         fencing_token: u64,
-        unmodified: bool,
         shadow_peer: &PeerEntry,
         witness_nodes: &[String],
         mut disk: Option<&mut EpochDisk>,
+        workspace: Option<&mut EpochWorkspace>,
         changes: &mut Unacknowledged,
         writable_layer2: bool,
         lan_storage_domains: u32,
@@ -2306,6 +2327,9 @@ impl FabricDaemon {
                 other => return Err(FabricError::InvalidState(format!("unexpected shadow snap: {other:?}"))),
             }
             self.collect_swap(vm_id_hex, changes).await?;
+            if let Some(workspace) = workspace {
+                workspace.read(changes).await?;
+            }
             match disk.as_deref_mut() {
                 Some(disk) => disk.freeze(changes).await,
                 None => Ok(None),
@@ -2354,17 +2378,6 @@ impl FabricDaemon {
         let _ = fs::remove_file(snap_dir.join("memory.raw"));
         let _ = fs::remove_file(snap_dir.join("dirty-pages.bin"));
         let _ = fs::remove_file(snap_dir.join("virtio-mem.bin"));
-        let manifest = if unmodified {
-            None
-        } else {
-            self.pack_local_workspace(vm_id_hex).await.ok()
-        };
-        if let Some(ref m) = manifest {
-            for entry in &m.files {
-                // Only saves the peer the fetch: it asks the cluster for what it lacks.
-                let _ = self.replicate_object_to_peer(shadow_peer, entry.digest).await;
-            }
-        }
 
         let dirty_bytes = changes.bytes();
         let collecting = t0.elapsed();
@@ -2380,7 +2393,7 @@ impl FabricDaemon {
                 last = part;
                 break;
             }
-            let EpochPart { ram_pages, disk_blocks, swap_extents } = part;
+            let EpochPart { ram_pages, disk_blocks, swap_extents, workspace_steps } = part;
             let frame = CoreVmmShadowEpochPushReq {
                 vm_name: vm_name.to_string(),
                 mig_id: mig_id.to_string(),
@@ -2388,7 +2401,6 @@ impl FabricDaemon {
                 ram_pages,
                 disk_blocks,
                 state_cbor: None,
-                workspace_manifest: None,
                 is_final: false,
                 writable_layer2,
                 lan_storage_domains,
@@ -2398,6 +2410,7 @@ impl FabricDaemon {
                 fencing_token,
                 witness_nodes: witness_nodes.to_vec(),
                 swap_extents,
+                workspace_steps,
             };
             self.call_peer_entry(
                 shadow_peer,
@@ -2408,7 +2421,7 @@ impl FabricDaemon {
             .await?;
         }
         drop(frames);
-        let EpochPart { ram_pages, disk_blocks, swap_extents } = last;
+        let EpochPart { ram_pages, disk_blocks, swap_extents, workspace_steps } = last;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err(FabricError::InvalidState("shadow session cancelled".into()));
@@ -2420,7 +2433,6 @@ impl FabricDaemon {
             ram_pages,
             disk_blocks,
             state_cbor: Some(state_cbor),
-            workspace_manifest: manifest,
             is_final: true,
             writable_layer2,
             lan_storage_domains,
@@ -2430,6 +2442,7 @@ impl FabricDaemon {
             fencing_token,
             witness_nodes: witness_nodes.to_vec(),
             swap_extents,
+            workspace_steps,
         };
         let ack_env = self
             .call_peer_entry(
@@ -2439,10 +2452,11 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode shadow final: {e}")))?,
             )
             .await?;
-        let ack: crate::daemon_m20::ShadowEpochAckResp = minicbor::decode(&ack_env.payload)
+        let ack: ShadowEpochAckResp = minicbor::decode(&ack_env.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode ShadowEpochAckResp: {e}")))?;
         let sending = t0.elapsed().saturating_sub(collecting);
-        if !ack.committed || ack.swap_extents != changes.swap_extent_count() {
+        let has_all = ack.swap_extents == changes.swap_extent_count() && ack.workspace_steps == changes.workspace_step_count();
+        if !ack.committed || !has_all {
             return Err(FabricError::InvalidState(format!("the shadow did not commit epoch {epoch}")));
         }
         changes.acknowledge();
