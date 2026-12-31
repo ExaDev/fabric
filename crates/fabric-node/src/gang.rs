@@ -635,6 +635,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosts_on_a_machine_that_is_always_busy_take_a_gang() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = &three_hosts(dir.path()).await;
+        // All three hosts share this thread, so every answer waits for at least one of these turns.
+        let busy = tokio::spawn(async {
+            loop {
+                std::thread::sleep(DIRECT_LINK_RTT);
+                tokio::task::yield_now().await;
+            }
+        });
+        a.reserve_gang(&request(a, &["one", "two", "three"])).await.unwrap();
+        busy.abort();
+        assert_eq!([a, b, c].map(used), [1_000; 3]);
+    }
+
+    #[tokio::test]
     async fn a_host_says_which_member_it_has_no_link_to_and_why() {
         let dir = tempfile::tempdir().unwrap();
         let [_a, mut b, c] = three_hosts(dir.path()).await;
