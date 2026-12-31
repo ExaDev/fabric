@@ -300,6 +300,15 @@ impl Host {
         .await
     }
 
+    /// A connection to the VMM of the microVM `vm`, for an agent. Neither end of it can keep the test waiting.
+    fn connect_to_agent(&self, vm: &str) -> UnixStream {
+        let mut stream = UnixStream::connect(self.state().join("ch-vms").join(vm).join("vmm.vsock")).unwrap();
+        stream.set_read_timeout(Some(STEP_LIMIT)).unwrap();
+        stream.set_write_timeout(Some(STEP_LIMIT)).unwrap();
+        stream.write_all(b"CONNECT 5000\n").unwrap();
+        stream
+    }
+
     /// Ask the agent in the microVM `vm` itself, as `fabricd` does.
     fn ask_agent(&self, vm: &str, request: &GuestAgentReq) -> GuestAgentResp {
         self.begin_with_agent(vm, request).1
@@ -307,14 +316,13 @@ impl Host {
 
     /// The answer to `request`, and the connection that it came on.
     fn begin_with_agent(&self, vm: &str, request: &GuestAgentReq) -> (UnixStream, GuestAgentResp) {
-        let mut stream = UnixStream::connect(self.state().join("ch-vms").join(vm).join("vmm.vsock")).unwrap();
-        stream.write_all(b"CONNECT 5000\n").unwrap();
+        let mut stream = self.connect_to_agent(vm);
         let mut byte = [0];
         while byte != *b"\n" {
-            stream.read_exact(&mut byte).unwrap();
+            stream.read_exact(&mut byte).unwrap_or_else(|e| panic!("the VMM did not connect {request:?}: {e}"));
         }
         write_frame(&mut stream, request).unwrap();
-        let answer = read_frame(&mut stream).unwrap();
+        let answer = read_frame(&mut stream).unwrap_or_else(|e| panic!("the agent did not answer {request:?}: {e}"));
         (stream, answer)
     }
 
@@ -333,8 +341,7 @@ async fn the_console_of_a_guest_says_why_a_connection_to_its_agent_failed() {
     let host = Host::start(None).await;
     let vm = host.boot("silent").await;
     let machine = host.state().join("ch-vms").join(&vm);
-    let mut stream = UnixStream::connect(machine.join("vmm.vsock")).unwrap();
-    stream.write_all(b"CONNECT 5000\n").unwrap();
+    let mut stream = host.connect_to_agent(&vm);
     let mut accepted = [0; 3];
     stream.read_exact(&mut accepted).unwrap();
     assert_eq!(&accepted, b"OK ");
@@ -359,9 +366,7 @@ async fn the_console_of_a_guest_says_why_its_agent_accepts_no_connection() {
     host.sh(&vm, "(sleep 1; /bin/guest_probe limit 1 3) >/dev/null 2>&1 &").await;
     let mut kept = Vec::new();
     for _ in 0..TRIES {
-        let mut stream = UnixStream::connect(machine.join("vmm.vsock")).unwrap();
-        stream.write_all(b"CONNECT 5000\n").unwrap();
-        kept.push(stream);
+        kept.push(host.connect_to_agent(&vm));
         if String::from_utf8_lossy(&fs::read(machine.join("serial.log")).unwrap()).contains("accept a connection to the agent: ") {
             return;
         }
@@ -602,7 +607,7 @@ async fn answer_at(address: SocketAddr) -> String {
         let mut answer = String::new();
         if let Ok(mut client) = TcpStream::connect(address).await {
             // A connection that no program in the guest takes ends without a word.
-            if client.read_to_string(&mut answer).await.is_ok() && !answer.is_empty() {
+            if ends_within(STEP_LIMIT, &address, client.read_to_string(&mut answer)).await.is_ok() && !answer.is_empty() {
                 return answer;
             }
         }
