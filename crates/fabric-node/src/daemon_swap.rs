@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use crate::daemon::write_framed_bytes;
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
+use crate::daemon_m21::staged_by;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
 use crate::shadow_epoch::Unacknowledged;
@@ -251,8 +252,8 @@ impl FabricDaemon {
                 let staged = match kvm {
                     Some(vm_id_hex) => Some(vm_id_hex),
                     None => {
-                        let staging = self.core_vmm_mig_staging.lock().await;
-                        staging.get(&mig_id).filter(|st| st.source_host == sender).map(|st| st.dst_vm_id_hex.clone())
+                        let mut staging = self.core_vmm_mig_staging.lock().await;
+                        staged_by(&mut staging, &mig_id, sender).map(|st| st.dst_vm_id_hex.clone())
                     }
                 };
                 let vm_id_hex =

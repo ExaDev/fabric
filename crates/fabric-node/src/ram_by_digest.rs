@@ -10,7 +10,7 @@ use minicbor::{Decode, Encode};
 
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 use crate::daemon_m20::{RAM_PAGE_BYTES, RamPageEntry, apply_ram_pages_to_file};
-use crate::daemon_m21::apply_core_vmm_ram_pages;
+use crate::daemon_m21::{apply_core_vmm_ram_pages, staged_by};
 
 #[derive(Debug, Clone, Encode, Decode)]
 #[cbor(map)]
@@ -106,8 +106,8 @@ impl FabricDaemon {
             vm.map(|staged| (staged.snap_dir.join("memory-ranges"), staged.memory_bytes))
         };
         let core_vmm = {
-            let staged = self.core_vmm_mig_staging.lock().await;
-            let vm = staged.get(&req.mig_id).filter(|staged| staged.source_host == sender);
+            let mut staged = self.core_vmm_mig_staging.lock().await;
+            let vm = staged_by(&mut staged, &req.mig_id, sender);
             vm.map(|staged| (staged.snap_dir.clone(), staged.memory_bytes))
         };
         if kvm.is_none() && core_vmm.is_none() {
