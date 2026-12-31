@@ -124,6 +124,10 @@ fn handle_req(
             }
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
+        CoreVmmWorkerReq::TakeWorkspaceChanges => match inst {
+            Some(vm) => (CoreVmmWorkerResp::WorkspaceChanges(vm.workspace_log().take().into_paths()), false),
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
         CoreVmmWorkerReq::Shutdown => {
             if let Some(mut vm) = inst.take() {
                 vm.shutdown();

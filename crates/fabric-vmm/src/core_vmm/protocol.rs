@@ -8,6 +8,7 @@ use fabric_schema::cpu_abi::PoolVmLimits;
 use fabric_schema::runtime::VcpuElasticityMode;
 
 use crate::core_vmm::frame_hold::FrameHoldChange;
+use crate::workspace_changes::MarkedPath;
 
 /// Boot specification for one unified `core.vmm` ARM64 microVM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
@@ -122,6 +123,7 @@ pub enum CoreVmmWorkerReq {
         #[n(0)]
         offset_bytes: u64,
     },
+    /// Say whether a shadow of the VM is kept, which needs all of its memory here and what changes in its workspace.
     #[n(10)]
     SetShadowLiveActive {
         #[n(0)]
@@ -189,6 +191,9 @@ pub enum CoreVmmWorkerReq {
         #[n(0)]
         active_vcpus: u32,
     },
+    /// What the guest changed in its workspace since the last such request, or everything after [`Self::SetShadowLiveActive`]. The worker forgets it with this. [`CoreVmmWorkerResp::WorkspaceChanges`] answers it.
+    #[n(22)]
+    TakeWorkspaceChanges,
 }
 
 /// Control response returned by `fabric-vmm-worker`.
@@ -248,4 +253,6 @@ pub enum CoreVmmWorkerResp {
         #[n(0)]
         free_page_bytes: u64,
     },
+    #[n(9)]
+    WorkspaceChanges(#[n(0)] Vec<MarkedPath>),
 }

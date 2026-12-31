@@ -470,6 +470,7 @@ In `crates/fabric-vmm/src/core_vmm/protocol.rs`.
 | 19 | `DetachShare` | used |
 | 20 | `HoldFrames` | used |
 | 21 | `SetCpuBudget` | used |
+| 22 | `TakeWorkspaceChanges` | used |
 
 ## `CoreVmmWorkerResp`
 
@@ -486,3 +487,4 @@ In `crates/fabric-vmm/src/core_vmm/protocol.rs`.
 | 6 | `DirtyDeltaDone` | used |
 | 7 | `MemoryStatus` | used |
 | 8 | `RamDumped` | used |
+| 9 | `WorkspaceChanges` | used |
