@@ -115,9 +115,10 @@ busybox poweroff -f
             let mut content = b"untouched\n".to_vec();
             content.resize(16 << 20, 0);
             fs::write(&file, content)?;
+            // The default of this machine is 39 bits, and a guest has its devices at the end of what the processor can address.
             let arguments = [
                 "-device".into(),
-                "virtio-iommu-pci".into(),
+                "virtio-iommu-pci,aw-bits=64".into(),
                 "-drive".into(),
                 format!("file={},format=raw,if=none,id=spare", file.display()),
                 "-device".into(),
