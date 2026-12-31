@@ -98,6 +98,12 @@ impl Pair {
         steps
     }
 
+    /// Look for what nobody has marked.
+    fn find_edits(&mut self) {
+        let seen = WorkspaceScan::open(self.here.path()).unwrap().look().unwrap();
+        self.reader.compare(&seen).unwrap();
+    }
+
     fn check(&mut self) -> Vec<WorkspaceStep> {
         let steps = self.copy();
         assert_eq!(seen(self.there.path()), seen(self.here.path()));
@@ -428,4 +434,70 @@ fn pipes_and_sockets_are_made_and_devices_are_refused() {
     let mut marks = WorkspaceMarks::default();
     marks.note(Path::new("null"), WorkspaceChange::Name);
     assert_eq!(dev.read(marks).unwrap_err().kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn what_the_owner_of_the_host_changes_is_found() {
+    let mut pair = Pair::new();
+    fs::create_dir_all(pair.at("dir/sub")).unwrap();
+    for name in ["dir/edited", "dir/sub/removed", "dir/sub/moved", "locked", "same"] {
+        fs::write(pair.at(name), name).unwrap();
+    }
+    fs::hard_link(pair.at("dir/edited"), pair.at("other name")).unwrap();
+    pair.check();
+
+    fs::write(pair.at("dir/edited"), "by the owner").unwrap();
+    fs::remove_file(pair.at("dir/sub/removed")).unwrap();
+    fs::rename(pair.at("dir/sub/moved"), pair.at("dir/new name")).unwrap();
+    fs::create_dir_all(pair.at("new/deep")).unwrap();
+    fs::write(pair.at("new/deep/file"), "new").unwrap();
+    fs::set_permissions(pair.at("locked"), Permissions::from_mode(0o400)).unwrap();
+    pair.find_edits();
+    let steps = pair.check();
+    assert!(!steps.iter().any(|step| matches!(step, WorkspaceStep::File { path, .. } if path == b"same")), "{steps:?}");
+
+    // It was read, so it is no difference any more.
+    pair.find_edits();
+    assert_eq!(pair.check(), []);
+}
+
+#[test]
+fn what_a_guest_changes_is_not_read_again_as_an_edit() {
+    let mut pair = Pair::new();
+    fs::create_dir(pair.at("dir")).unwrap();
+    fs::write(pair.at("dir/large"), vec![1; 4 * DATA_PER_STEP]).unwrap();
+    fs::hard_link(pair.at("dir/large"), pair.at("also large")).unwrap();
+    pair.check();
+    let patch = |pair: &Pair| {
+        OpenOptions::new().write(true).open(pair.at("dir/large")).unwrap().write_at(b"patch", 9).unwrap();
+        pair.note("dir/large", WorkspaceChange::Content { offset: 9, length: 5 });
+    };
+
+    // Found before the next read, whose marks have it, under both names of the file.
+    patch(&pair);
+    pair.find_edits();
+    assert!(carried(&pair.check()) < DATA_PER_STEP);
+
+    // Seen before a read and compared after it, or the other way round.
+    patch(&pair);
+    let seen = WorkspaceScan::open(pair.here.path()).unwrap().look().unwrap();
+    assert!(carried(&pair.check()) < DATA_PER_STEP);
+    pair.reader.compare(&seen).unwrap();
+    assert_eq!(pair.check(), []);
+    let seen = WorkspaceScan::open(pair.here.path()).unwrap().look().unwrap();
+    patch(&pair);
+    assert!(carried(&pair.check()) < DATA_PER_STEP);
+    pair.reader.compare(&seen).unwrap();
+    assert_eq!(pair.check(), []);
+
+    // What a mode hides from this process is not gone.
+    fs::set_permissions(pair.at("dir"), Permissions::from_mode(0o000)).unwrap();
+    pair.note("dir", WorkspaceChange::Attributes);
+    pair.copy();
+    pair.find_edits();
+    let steps = pair.reader.read(pair.log.take()).unwrap();
+    for root in [pair.here.path(), pair.there.path()] {
+        fs::set_permissions(root.join("dir"), Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(steps, []);
 }

@@ -133,6 +133,16 @@ impl WorkspaceMarks {
         ranges.insert(start, end);
     }
 
+    /// Whether whoever reads what these lead to reads what is at `path`.
+    pub(crate) fn cover(&self, path: &[u8]) -> bool {
+        self.0.contains_key(path) || upwards(path).any(|above| matches!(self.0.get(above), Some(None)))
+    }
+
+    /// The files that are still the same ones.
+    pub(crate) fn touched(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().filter(|(_, ranges)| ranges.is_some()).map(|(path, _)| path.as_slice())
+    }
+
     /// Add `more` to these.
     pub fn merge(&mut self, more: Self) {
         for (path, ranges) in more.0 {
