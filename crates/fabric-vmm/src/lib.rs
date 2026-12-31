@@ -18,6 +18,7 @@ mod pod_network;
 pub mod qemu;
 pub mod remote_runner;
 pub mod workspace_changes;
+pub mod workspace_steps;
 #[cfg_attr(not(target_os = "linux"), path = "written_pages_unsupported.rs")]
 pub mod written_pages;
 
