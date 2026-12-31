@@ -1544,6 +1544,12 @@ const FATTR_SIZE: u32 = 1 << 3;
 /// The most that the open files without a name may have in them together for a snapshot to carry them. A shadow gets them with each epoch, in the one frame that has the state of the VM.
 pub const NAMELESS_BYTES_MAX: usize = 2 * 1024 * 1024;
 
+/// The most that the paths of a snapshot may take, those of the open files and those of the nodes.
+pub const SAVED_PATHS_BYTES_MAX: usize = 1024 * 1024;
+
+/// More than what is encoded beside the path of an open file or of a node.
+const BESIDE_SAVED_PATH: usize = 32;
+
 /// The error number that a FUSE reply carries for `e`: negative, and `EIO` if the host gave none.
 fn errno(e: &std::io::Error) -> i32 {
     #[cfg(unix)]
@@ -1576,6 +1582,8 @@ pub struct VirtioFsDevice {
     next_fh: u64,
     ino_to_path: BTreeMap<u64, PathBuf>,
     path_to_ino: BTreeMap<PathBuf, u64>,
+    /// The directories whose node ids do not follow from their paths. A process can be in one without a handle, and a guest looks up again whatever else it has not open.
+    own_dirs: BTreeSet<u64>,
     handles: BTreeMap<u64, OpenFile>,
     /// Set if this serves one share of a device with several.
     share: Option<ShareOf>,
@@ -1648,6 +1656,7 @@ impl VirtioFsDevice {
             next_fh: 1,
             ino_to_path: BTreeMap::new(),
             path_to_ino: BTreeMap::new(),
+            own_dirs: BTreeSet::new(),
             handles: BTreeMap::new(),
             share,
             log: None,
@@ -1759,6 +1768,7 @@ impl VirtioFsDevice {
         }
         for (_, gone) in self.path_to_ino.extract_if(.., |named, _| named.starts_with(path)) {
             self.ino_to_path.remove(&gone);
+            self.own_dirs.remove(&gone);
         }
     }
 
@@ -1776,8 +1786,16 @@ impl VirtioFsDevice {
         let moved: Vec<_> = self.path_to_ino.extract_if(.., |path, _| path.starts_with(from)).collect();
         for (path, ino) in moved {
             let path = moved_path(&path, from, to).unwrap_or(path);
+            self.note_own_dir(ino, &path);
             self.ino_to_path.insert(ino, path.clone());
             self.path_to_ino.insert(path, ino);
+        }
+    }
+
+    /// The node id `ino` of what is at `path` does not follow from that.
+    fn note_own_dir(&mut self, ino: u64, path: &Path) {
+        if self.tree.attributes(path).is_ok_and(|found| found.kind == HostFileKind::Directory) {
+            self.own_dirs.insert(ino);
         }
     }
 
@@ -1825,10 +1843,14 @@ impl VirtioFsDevice {
         if let Some(&ino) = self.path_to_ino.get(&p) {
             return ino;
         }
-        let mut ino = self.deterministic_inode_for(&p);
+        let derived = self.deterministic_inode_for(&p);
+        let mut ino = derived;
         // A file that was at `p` and has another path now, or none and is open, keeps the id.
         while self.ino_to_path.contains_key(&ino) || self.handles.values().any(|open| open.node == ino) {
             ino = self.node_of_digest(blake3::hash(&ino.to_le_bytes()));
+        }
+        if ino != derived {
+            self.note_own_dir(ino, &p);
         }
         self.ino_to_path.insert(ino, p.clone());
         self.path_to_ino.insert(p, ino);
@@ -2330,7 +2352,14 @@ impl VirtioDeviceBackend for VirtioFsDevice {
 
     fn files(&self) -> Result<Option<VirtioFsSnapshot>, String> {
         let failed = |e: std::io::Error| format!("find a file that the guest has open: {e}");
-        let bytes_of = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+        let mut left_for_paths = SAVED_PATHS_BYTES_MAX;
+        let mut save_path = |path: &Path| {
+            let path = path.as_os_str().as_encoded_bytes().to_vec();
+            left_for_paths = left_for_paths.checked_sub(path.len() + BESIDE_SAVED_PATH).ok_or_else(|| {
+                format!("the guest has more open files and renamed directories in its workspace than the {SAVED_PATHS_BYTES_MAX} bytes for their paths in a snapshot hold")
+            })?;
+            Ok::<_, String>(path)
+        };
         let mut saved = VirtioFsSnapshot { next_handle: self.next_fh, ..VirtioFsSnapshot::default() };
         let mut nameless: Vec<FileIdentity> = Vec::new();
         let mut left = NAMELESS_BYTES_MAX;
@@ -2342,7 +2371,7 @@ impl VirtioDeviceBackend for VirtioFsDevice {
                 _ => None,
             };
             let file = match named.filter(|path| !self.tree.is_behind_symlink(path)) {
-                Some(path) => VirtioFsOpenedFile::Path(bytes_of(path)),
+                Some(path) => VirtioFsOpenedFile::Path(save_path(path)?),
                 None => {
                     let known = nameless.iter().position(|&other| other == identity);
                     let index = match known {
@@ -2358,8 +2387,11 @@ impl VirtioDeviceBackend for VirtioFsDevice {
             };
             saved.handles.push(VirtioFsHandle { number, node: open.node, is_writable: open.is_writable, file });
         }
-        let own = self.ino_to_path.iter().filter(|(&node, path)| node != self.deterministic_inode_for(path));
-        saved.nodes = own.map(|(&node, path)| VirtioFsNode { node, path: bytes_of(path) }).collect();
+        for node in &self.own_dirs {
+            if let Some(path) = self.ino_to_path.get(node) {
+                saved.nodes.push(VirtioFsNode { node: *node, path: save_path(path)? });
+            }
+        }
         Ok(Some(saved))
     }
 
@@ -2370,6 +2402,7 @@ impl VirtioDeviceBackend for VirtioFsDevice {
             if !self.tree.is_behind_symlink(&path) {
                 self.ino_to_path.insert(*node, path.clone());
                 self.path_to_ino.insert(path, *node);
+                self.own_dirs.insert(*node);
             }
         }
         let nameless = saved.nameless.iter().map(|file| self.restore_nameless(file)).collect::<Result<Vec<_>, _>>();
@@ -3577,6 +3610,41 @@ mod tests {
         assert!(refused.contains("deleted files open"), "{refused}");
         ask(&mut dev, FUSE_RELEASE, 1, &handles[0].to_le_bytes()).unwrap();
         dev.files().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_a_snapshot_has_the_nodes_of_renamed_directories_and_not_those_of_closed_files() {
+        let (dir, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut dev = device(dir.path());
+        // As programs do that write a file under another name first.
+        for number in 0..100 {
+            let made = ask(&mut dev, FUSE_CREATE, 1, &create("draft")).unwrap();
+            ask(&mut dev, FUSE_RELEASE, 1, &made[128..136]).unwrap();
+            ask(&mut dev, FUSE_RENAME, 1, &rename("draft", 1, &format!("file-{number}"))).unwrap();
+        }
+        let first = number(&ask(&mut dev, FUSE_MKDIR, 1, &mkdir("dir")).unwrap(), 0);
+        ask(&mut dev, FUSE_RENAME, 1, &rename("dir", 1, "renamed")).unwrap();
+        // It gets no number that follows from its path either, because the first one has that.
+        let second = number(&ask(&mut dev, FUSE_MKDIR, 1, &mkdir("dir")).unwrap(), 0);
+        let nodes = |dev: &VirtioFsDevice| -> BTreeMap<u64, Vec<u8>> {
+            dev.files().unwrap().unwrap().nodes.into_iter().map(|saved| (saved.node, saved.path)).collect()
+        };
+        let expected = BTreeMap::from([(first, b"renamed".to_vec()), (second, b"dir".to_vec())]);
+        assert_eq!(nodes(&dev), expected);
+        let mut dev = moved(&dev, dir.path(), copy.path());
+        assert_eq!(nodes(&dev), expected, "the next move has them too");
+        ask(&mut dev, FUSE_CREATE, first, &create("made")).unwrap();
+        assert!(copy.path().join("renamed/made").exists());
+        ask(&mut dev, FUSE_RMDIR, 1, b"dir\0").unwrap();
+        assert_eq!(nodes(&dev), BTreeMap::from([(first, b"renamed".to_vec())]));
+
+        for node in 0..(SAVED_PATHS_BYTES_MAX / BESIDE_SAVED_PATH) as u64 {
+            dev.own_dirs.insert(node);
+            dev.ino_to_path.insert(node, "dir".into());
+        }
+        let refused = dev.files().unwrap_err();
+        assert!(refused.contains("renamed directories"), "{refused}");
     }
 
     #[cfg(unix)]

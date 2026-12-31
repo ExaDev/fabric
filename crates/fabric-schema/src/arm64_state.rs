@@ -560,7 +560,7 @@ pub struct VirtioFsSnapshot {
     pub next_handle: u64,
     #[n(1)]
     pub handles: Vec<VirtioFsHandle>,
-    /// The nodes whose numbers do not follow from their paths, because the file was renamed or another one had the number.
+    /// The directories whose numbers do not follow from their paths, because they were renamed or something else had the number.
     #[n(2)]
     pub nodes: Vec<VirtioFsNode>,
     /// The open files that were deleted or replaced.
@@ -593,7 +593,7 @@ pub enum VirtioFsOpenedFile {
     Nameless(#[n(0)] u32),
 }
 
-/// The number by which a guest knows the file or directory at a path below the root.
+/// The number by which a guest knows the directory at a path below the root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct VirtioFsNode {
