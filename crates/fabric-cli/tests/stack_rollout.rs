@@ -28,6 +28,7 @@ const HOST: HostId = HostId([7; 32]);
 struct Fleet {
     running: BTreeSet<String>,
     calls: Vec<String>,
+    groups: BTreeMap<String, BTreeSet<String>>,
     /// The member that cannot flush.
     stuck: Option<&'static str>,
 }
@@ -95,7 +96,7 @@ fn status() -> DaemonControlResp {
         peers: Vec::new(),
         active_underlays: None,
         ssh_proxy_addr: None,
-        capabilities: Some(vec!["stack_member".into()]),
+        capabilities: Some(vec!["stack_member".into(), "workload_groups".into()]),
         next_fabric_id_hex: None,
     })
 }
@@ -124,6 +125,12 @@ impl Host {
                 let answer = match read_cbor_frame(&mut stream).await.unwrap() {
                     DaemonControlReq::Status => status(),
                     DaemonControlReq::StackMember(req) => served.lock().unwrap().answer(req),
+                    DaemonControlReq::PutWorkloadGroups(groups) => {
+                        let mut fleet = served.lock().unwrap();
+                        fleet.groups.extend(groups);
+                        fleet.groups.retain(|_, members| !members.is_empty());
+                        DaemonControlResp::Ack
+                    }
                     other => panic!("unexpected request {other:?}"),
                 };
                 write_cbor_frame(&mut stream, &answer).await.unwrap();
@@ -219,6 +226,8 @@ fn a_rollout_drains_every_member_before_it_snapshots_and_a_rollback_restores() {
     let host = Host::with_members(&["shop-db-0", "shop-web-0"]);
     host.run(&["up", "--file", &host.write(&release("shop", 1, 0x21))]);
     assert_eq!(host.calls(), Vec::<String>::new());
+    let group = |node: &str| (format!("shop-{node}"), BTreeSet::from([format!("shop-{node}-0")]));
+    assert_eq!(host.fleet.lock().unwrap().groups, BTreeMap::from(["db", "web"].map(group)));
 
     host.run(&["upgrade", "--file", &host.write(&release("shop", 2, 0x22))]);
     assert_eq!(
@@ -279,6 +288,7 @@ fn a_deleted_stack_leaves_no_member_and_no_pin_of_its_own() {
     // Each of the four commands changed the pins, and each is a process that goes on from the record of the last one.
     assert_eq!(host.root_ref().gc_epoch, 4);
     assert!(host.fleet.lock().unwrap().running.contains("other-db-0"));
+    assert!(host.fleet.lock().unwrap().groups.keys().eq(["other-db", "other-web"]));
 
     let again = host.stack(&["delete", "shop"]);
     assert!(!again.status.success());

@@ -3,7 +3,7 @@
 //!
 //! Keeps the releases of each stack in `<state-dir>/stacks/<stack_id>.json` and the `RootRef` that pins them in `<state-dir>/stacks-root-ref.json`. The members of a stack are microVMs of the fleet, which `fabricd` drains, snapshots and stops for a rollout.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -210,6 +210,18 @@ impl StackMembers for FleetMembers<'_> {
 
     async fn stop(&self, member: &str) -> FabricResult<()> {
         self.have_done(StackMemberReq::Stop(member.into())).await
+    }
+
+    async fn put_groups(&self, groups: BTreeMap<String, BTreeSet<String>>) -> FabricResult<()> {
+        // As for `is_running`: there is nobody to reach the stack.
+        if !self.socket.exists() {
+            return Ok(());
+        }
+        match send_daemon_request(self.socket, &DaemonControlReq::PutWorkloadGroups(groups)).await? {
+            DaemonControlResp::Ack => Ok(()),
+            DaemonControlResp::Error { message } => Err(FabricError::InvalidState(message)),
+            other => Err(unexpected(&other)),
+        }
     }
 }
 
