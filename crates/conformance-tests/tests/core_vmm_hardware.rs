@@ -105,7 +105,7 @@ async fn kept(node: &Node, vm: &str) -> String {
 /// Let the guest use `bytes` of its memory, and see that it reads there what it wrote.
 async fn use_memory(node: &Node, vm: &str, bytes: u64) {
     let pattern = format!("busybox yes 'what the guest writes' | head -c {bytes}");
-    let digests = node.sh(vm, &format!("{pattern} | {SUM} /dev/stdin; {pattern} > /tmp/work/used; {SUM} /tmp/work/used")).await;
+    let digests = node.sh(vm, &format!("{pattern} | /bin/busybox sha256sum; {pattern} > /tmp/work/used; {SUM} /tmp/work/used")).await;
     let [written, read] = &digests.lines().collect::<Vec<_>>()[..] else { panic!("{digests}") };
     assert_eq!(written, read);
 }
@@ -123,8 +123,9 @@ async fn memory_that_the_balloon_takes_goes_to_the_host_and_comes_back() {
     let socket = worker_socket(&node, &vm);
     let digest = keep_a_file(&node, &vm, 16 * MIB).await;
     use_memory(&node, &vm, BLOCK).await;
-    let used = host_memory(&node);
     node.sh(&vm, "rm /tmp/work/used").await;
+    // The host does not learn of this from the guest alone.
+    let used = host_memory(&node);
 
     tell(&socket, &CoreVmmWorkerReq::SetBalloon { inflate_bytes: BLOCK });
     let given = eventually("the host to have the memory", || async {
@@ -147,29 +148,32 @@ async fn memory_that_the_balloon_takes_goes_to_the_host_and_comes_back() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM of core.vmm: see the head of this file"]
 async fn memory_that_is_unplugged_goes_to_the_host_and_comes_back() {
+    /// Of the guest without what is plugged in, which is as much again.
+    const BASE: u64 = 256 * MIB;
+    /// How much of what the guest uses cannot be in the memory that it always has.
+    const BEYOND: u64 = 64 * MIB;
+    let assets = tempfile::tempdir().unwrap();
+    let disk = make_root_file_system(assets.path(), &path_from("FABRIC_TEST_BUSYBOX"));
     let node = Node::start("example-host").await;
-    let vm = node.boot_with("giver", MEMORY, None, 1, true).await;
+    let vm = node.boot_with("giver", BASE, Some(&disk), 1, true).await;
     let socket = worker_socket(&node, &vm);
     let digest = keep_a_file(&node, &vm, 16 * MIB).await;
-    // The guest cannot do without what is plugged in, so it has to use it.
-    let more = MEMORY + 2 * BLOCK;
-    let grow = async || {
-        resize(&node, "giver", more).await;
-        eventually("the memory to be plugged in", || async { (memory_status(&socket).1 == more - MEMORY).then_some(()) }).await;
-        use_memory(&node, &vm, MEMORY + BLOCK / 2).await;
+    let resized = async |bytes: u64| {
+        resize(&node, "giver", BASE + bytes).await;
+        eventually("the memory to have its new size", || async { (memory_status(&socket).1 == bytes).then_some(()) }).await;
     };
-    grow().await;
-    let used = host_memory(&node);
+    resized(BASE).await;
+    use_memory(&node, &vm, BASE + BEYOND).await;
     node.sh(&vm, "rm /tmp/work/used").await;
+    let used = host_memory(&node);
 
-    resize(&node, "giver", MEMORY).await;
-    let given = eventually("the host to have the memory", || async {
-        Some(host_memory(&node)).filter(|now| now + BLOCK < used)
-    })
-    .await;
+    resized(0).await;
+    let given = host_memory(&node);
+    assert!(given + BEYOND < used, "the host has {given} bytes in use after {used}");
     assert_eq!(kept(&node, &vm).await, digest);
 
-    grow().await;
+    resized(BASE).await;
+    use_memory(&node, &vm, BASE + BEYOND).await;
     println!("virtio-mem: used={used} given={given} again={}", host_memory(&node));
     assert_eq!(kept(&node, &vm).await, digest);
 }
@@ -216,19 +220,29 @@ async fn pages_of_a_guest_leave_and_return_while_it_uses_its_disk() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM of core.vmm: see the head of this file"]
 async fn a_guest_swaps_across_a_pause_and_a_restore() {
+    /// The memory of the guest, and the size of each of the parts of a file that does not fit in it.
+    const SMALL: u64 = 256 * MIB;
+    const PART: u64 = 64 * MIB;
+    const PARTS: u64 = 5;
+    /// The least that is in swap then, as the kernel and the agent have memory too.
+    const SWAPPED: u64 = PART * PARTS - SMALL;
     let (source, target) = start_pair().await;
-    let vm = source.boot("swapper", MEMORY, None).await;
+    let vm = source.boot("swapper", SMALL, None).await;
     eventually("the guest to have its swap", || async {
         source.sh(&vm, "cat /proc/swaps").await.lines().nth(1).map(|_| ())
     })
     .await;
-    // More than the memory of the guest.
-    let digest = keep_a_file(&source, &vm, MEMORY + BLOCK / 2).await;
     let swapped = async |node: &Node, vm: &str| {
         node.sh(vm, "awk 'NR == 2 { print $4 }' /proc/swaps").await.trim().parse::<u64>().unwrap() << 10
     };
+    keep_a_file(&source, &vm, PART).await;
+    for part in 2..=PARTS {
+        source.sh(&vm, &format!("head -c {PART} /dev/urandom >> /tmp/work/kept")).await;
+        println!("swap: {} bytes after part {part}", swapped(&source, &vm).await);
+    }
+    let digest = kept(&source, &vm).await;
     let before = swapped(&source, &vm).await;
-    assert!(before > BLOCK / 4, "the guest has only {before} bytes in swap");
+    assert!(before > SWAPPED, "the guest has only {before} bytes in swap");
 
     // Reads through all of it, so that a pause finds requests on their way.
     let reader = format!("(while :; do {SUM} /tmp/work/kept >> /run/read; done) > /dev/null 2>&1 &");
@@ -247,7 +261,7 @@ async fn a_guest_swaps_across_a_pause_and_a_restore() {
     let DaemonControlResp::VmMigrated { new_vm_id_hex: vm, .. } = moved else { panic!("{moved:?}") };
     let after = swapped(&target, &vm).await;
     println!("swap: before={before} after={after}");
-    assert!(after > BLOCK / 4, "the guest has only {after} bytes in swap at the target");
+    assert!(after > SWAPPED / 2, "the guest has only {after} bytes in swap at the target");
     assert_eq!(kept(&target, &vm).await, digest);
     let read = target.sh(&vm, "cat /run/read").await;
     assert!(read.lines().count() > 0 && read.lines().all(|line| line == digest.trim()), "{read}");
@@ -292,11 +306,10 @@ async fn a_guest_goes_there_and_back_with_its_processors_and_its_clock() {
         let whole = u64::try_from(began.elapsed().as_millis() / 10).unwrap();
         for (cpu, clock) in clocks(to, &vm).await.iter().enumerate() {
             assert!(clock.is_sorted(), "the clock of processor {cpu} went back");
-            let gap = clock.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+            let of_this_move = &clock[before[cpu].len() - 1..];
+            let gap = of_this_move.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
             println!("move to {name}: processor {cpu} saw a gap of {gap} hundredths, pause_ms={pause_ms:?} restore_ms={restore_ms:?}");
-            // The first gap can be that of an earlier move, which took no longer than all of the test.
-            assert!(gap <= whole.max(clock[clock.len() - 1] - clock[0]), "the clock of processor {cpu} jumped by {gap}");
-            let since = clock[clock.len() - 1] - before[cpu][before[cpu].len() - 1];
+            let since = of_this_move[of_this_move.len() - 1] - of_this_move[0];
             assert!(since <= whole + 100, "the clock of processor {cpu} went on by {since} in {whole} hundredths of a second");
         }
     }
