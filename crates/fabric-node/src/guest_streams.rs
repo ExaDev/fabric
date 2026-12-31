@@ -89,6 +89,7 @@ impl FabricDaemon {
                 self.bridge_core_vmm_l2_tcp(client, vm, port, network, &on_loss.interrupted, accepted).await
             }
             Opened::Plain(TcpStreamOrUnix::Tcp(mut program)) => plain(copy_bidirectional(client, &mut program)).await,
+            Opened::Plain(TcpStreamOrUnix::Peer(mut program)) => plain(copy_bidirectional(client, &mut program)).await,
             Opened::Plain(TcpStreamOrUnix::Unix(mut program)) => plain(copy_bidirectional(client, &mut program)).await,
             Opened::Resumable { connection, host, stream_id, resume_key } => {
                 let serving = Mutex::new(host);

@@ -2527,13 +2527,10 @@ impl FabricDaemon {
         .ok()?;
         for peer in peers {
             for addr in self.paths.candidates(&peer) {
-                let Ok(Ok(mut s)) =
-                    tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(&addr))
-                        .await
-                else {
+                let connecting = self.links.dial(&addr, peer.meta.host_id, None, &[]);
+                let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_millis(500), connecting).await else {
                     continue;
                 };
-                let _ = s.set_nodelay(true);
                 let req_id = self
                     .req_seq
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2563,7 +2560,7 @@ impl FabricDaemon {
                     .is_ok()
                     && reply.op == PeerFrameOp::Ack
                 {
-                    return Some(crate::daemon_m16::TcpStreamOrUnix::Tcp(s));
+                    return Some(crate::daemon_m16::TcpStreamOrUnix::Peer(Box::new(s)));
                 }
             }
         }
@@ -2573,7 +2570,7 @@ impl FabricDaemon {
     #[cfg(unix)]
     pub(crate) async fn serve_remote_core_vmm_net_bridge(
         &self,
-        mut peer_stream: TcpStream,
+        mut peer_stream: crate::peer_link::PeerStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
         if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
@@ -2739,6 +2736,7 @@ impl FabricDaemon {
 enum BridgeEthStream {
     Unix(HeldStream),
     Tcp(TcpStream),
+    Peer(Box<crate::peer_link::PeerStream>),
 }
 
 #[cfg(unix)]
@@ -2747,6 +2745,7 @@ impl From<crate::daemon_m16::TcpStreamOrUnix> for BridgeEthStream {
         match stream {
             crate::daemon_m16::TcpStreamOrUnix::Unix(stream) => Self::Unix(stream),
             crate::daemon_m16::TcpStreamOrUnix::Tcp(stream) => Self::Tcp(stream),
+            crate::daemon_m16::TcpStreamOrUnix::Peer(stream) => Self::Peer(stream),
         }
     }
 }
@@ -2761,6 +2760,7 @@ impl AsyncRead for BridgeEthStream {
         match self.get_mut() {
             BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_read(cx, buf),
             BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_read(cx, buf),
+            BridgeEthStream::Peer(p) => std::pin::Pin::new(p).poll_read(cx, buf),
         }
     }
 }
@@ -2775,6 +2775,7 @@ impl AsyncWrite for BridgeEthStream {
         match self.get_mut() {
             BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_write(cx, buf),
             BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_write(cx, buf),
+            BridgeEthStream::Peer(p) => std::pin::Pin::new(p).poll_write(cx, buf),
         }
     }
 
@@ -2785,6 +2786,7 @@ impl AsyncWrite for BridgeEthStream {
         match self.get_mut() {
             BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_flush(cx),
             BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_flush(cx),
+            BridgeEthStream::Peer(p) => std::pin::Pin::new(p).poll_flush(cx),
         }
     }
 
@@ -2795,6 +2797,7 @@ impl AsyncWrite for BridgeEthStream {
         match self.get_mut() {
             BridgeEthStream::Unix(u) => std::pin::Pin::new(u).poll_shutdown(cx),
             BridgeEthStream::Tcp(t) => std::pin::Pin::new(t).poll_shutdown(cx),
+            BridgeEthStream::Peer(p) => std::pin::Pin::new(p).poll_shutdown(cx),
         }
     }
 }

@@ -16,7 +16,6 @@ use overwire::{
     OverwireController, PeerUnderlays, ProbeOutcome, ProbeSession, UnderlayAddr, UnderlayTier,
     advertised_underlays, reachable_underlays,
 };
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::daemon::{
@@ -25,6 +24,7 @@ use crate::daemon::{
 };
 use crate::durable_disk::CasHasChunksReq;
 use crate::hw_identity::HostIdentityAnchor;
+use crate::peer_link::{PeerLinks, PeerStream};
 use crate::qos;
 use crate::swap_tier::random_bytes;
 
@@ -361,33 +361,30 @@ fn advertised_by(peer: &PeerMeta) -> &[UnderlayAddr] {
     peer.underlays.as_deref().unwrap_or_default()
 }
 
-/// What measures the links of the host with this identity.
-pub(crate) type ProbeOf = fn(&HostIdentityAnchor) -> Arc<dyn DirectLinkProbe>;
+/// What measures the links of the host with this identity, over connections that it makes.
+pub(crate) type ProbeOf = fn(&HostIdentityAnchor, &Arc<PeerLinks>) -> Arc<dyn DirectLinkProbe>;
 
 /// The [`ProbeOf`] of a daemon.
-pub(crate) fn over_peer_frames(identity: &HostIdentityAnchor) -> Arc<dyn DirectLinkProbe> {
-    Arc::new(PeerFrameProbe(identity.clone()))
+pub(crate) fn over_peer_frames(identity: &HostIdentityAnchor, links: &Arc<PeerLinks>) -> Arc<dyn DirectLinkProbe> {
+    Arc::new(PeerFrameProbe { identity: identity.clone(), links: Arc::clone(links) })
 }
 
 /// Measures links with a request that a peer answers from memory, in the signed frames of every other request.
-struct PeerFrameProbe(HostIdentityAnchor);
+struct PeerFrameProbe {
+    identity: HostIdentityAnchor,
+    links: Arc<PeerLinks>,
+}
 
 #[async_trait]
 impl DirectLinkProbe for PeerFrameProbe {
     async fn open(&self, peer: HostId, addr: &str) -> FabricResult<Box<dyn ProbeSession>> {
-        let stream = TcpStream::connect(addr)
-            .await
-            .map_err(|error| FabricError::Transport(format!("connect {addr}: {error}")))?;
-        stream
-            .set_nodelay(true)
-            .map_err(|error| FabricError::Transport(format!("TCP_NODELAY on {addr}: {error}")))?;
         let mut session = PeerFrameSession {
-            identity: self.0.clone(),
+            identity: self.identity.clone(),
             peer,
-            stream,
+            stream: self.links.dial(addr, peer, None, &[]).await?,
             request_id: 0,
         };
-        // The signature on the first answer proves the key of the peer.
+        // The first answer shows that the peer knows this host.
         session.round_trip().await?;
         Ok(Box::new(session))
     }
@@ -396,7 +393,7 @@ impl DirectLinkProbe for PeerFrameProbe {
 struct PeerFrameSession {
     identity: HostIdentityAnchor,
     peer: HostId,
-    stream: TcpStream,
+    stream: PeerStream,
     request_id: u64,
 }
 
@@ -777,14 +774,14 @@ pub(crate) mod tests {
     async fn a_probe_accepts_only_the_host_it_was_opened_for() {
         let tmp = tempfile::tempdir().unwrap();
         let [a, b] = enrolled_pair(tmp.path()).await;
-        let probe = PeerFrameProbe(a.identity.clone());
+        let probe = PeerFrameProbe { identity: a.identity.clone(), links: Arc::clone(&a.links) };
         let addr = b.listen_addr().to_string();
         let mut session = probe.open(b.identity.host_id, &addr).await.unwrap();
         for _ in 0..PROBE_ROUND_TRIPS {
             session.round_trip().await.unwrap();
         }
         let other = probe.open(HostId([7; 32]), &addr).await;
-        assert!(matches!(other.err(), Some(FabricError::Denied(_))));
+        assert!(matches!(other.err(), Some(FabricError::Transport(_))));
     }
 
     #[tokio::test]
@@ -793,7 +790,7 @@ pub(crate) mod tests {
         let [a, b] = enrolled_pair(tmp.path()).await;
         b.authorized_peers.change(std::collections::BTreeSet::clear).await.unwrap();
         let peer = only_peer(&a, Vec::new()).await;
-        let probe = PeerFrameProbe(a.identity.clone());
+        let probe = PeerFrameProbe { identity: a.identity.clone(), links: Arc::clone(&a.links) };
         let refused = probe.open(peer.meta.host_id, &peer.connect_addr).await;
         assert!(matches!(refused.err(), Some(FabricError::Denied(_))));
         assert_eq!(measured(&a, &peer).await, None);
@@ -1033,8 +1030,8 @@ pub(crate) mod tests {
     }
 
     /// The [`ProbeOf`] of a host whose peers are all near.
-    pub(crate) fn near_once_open(identity: &HostIdentityAnchor) -> Arc<dyn DirectLinkProbe> {
-        Arc::new(NearOnceOpen(PeerFrameProbe(identity.clone())))
+    pub(crate) fn near_once_open(identity: &HostIdentityAnchor, links: &Arc<PeerLinks>) -> Arc<dyn DirectLinkProbe> {
+        Arc::new(NearOnceOpen(PeerFrameProbe { identity: identity.clone(), links: Arc::clone(links) }))
     }
 
     /// Finds every address at once, whatever its port.

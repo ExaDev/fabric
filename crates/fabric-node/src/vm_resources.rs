@@ -54,10 +54,9 @@ impl FabricDaemon {
     ) -> FabricResult<()> {
         let vm_id_hex = match self.resolve_vm_owner(vm_id_hex).await? {
             VmLocation::Local(id) => id,
-            // A peer frame is signed but not encrypted.
             VmLocation::Remote(route) => {
                 return Err(FabricError::Unsupported(format!(
-                    "secrets are not sent to vm {} on {}, because the link between hosts is not encrypted",
+                    "the secrets of vm {} are set on {}, the host that it runs on",
                     route.info.vm_id_hex, route.owner_node
                 )))
             }
@@ -395,7 +394,7 @@ pub(crate) mod tests {
         peer.remote_vms.lock().await.insert(vm_id_hex, route);
         let answer = send_daemon_request(peer.socket_path(), &request).await.unwrap();
         assert!(
-            matches!(&answer, DaemonControlResp::Error { message } if message.contains("not encrypted")),
+            matches!(&answer, DaemonControlResp::Error { message } if message.contains("the host that it runs on")),
             "{answer:?}"
         );
         assert!(guest.try_recv().is_err(), "the guest was sent the secrets of a peer's request");

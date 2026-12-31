@@ -26,7 +26,6 @@ use fabric_vmm::departing_vm::{DepartingVm, Sent};
 use fabric_vmm::node_bound::MoveHold;
 use minicbor::{Decode, Encode};
 use overwire::derive_vm_vip;
-use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(unix)]
@@ -2301,13 +2300,11 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
         for peer in peers_to_try {
             for addr in self.paths.candidates(&peer) {
-                let Ok(Ok(mut s)) =
-                    tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(&addr)).await
-                else {
+                let connecting = self.links.dial(&addr, peer.meta.host_id, None, &[]);
+                let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_millis(500), connecting).await else {
                     self.paths.record_failure(peer.meta.host_id, &addr);
                     continue;
                 };
-                let _ = s.set_nodelay(true);
                 let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
                 let env = sign_peer_frame(
                     &self.identity,
@@ -2335,7 +2332,7 @@ impl FabricDaemon {
                     .is_ok()
                     && reply.op == PeerFrameOp::Ack
                 {
-                    return Ok((TcpStreamOrUnix::Tcp(s), Some(peer.meta.host_id)));
+                    return Ok((TcpStreamOrUnix::Peer(Box::new(s)), Some(peer.meta.host_id)));
                 }
                 if reply.op == PeerFrameOp::Error {
                     let msg = String::from_utf8_lossy(&reply.payload).into_owned();

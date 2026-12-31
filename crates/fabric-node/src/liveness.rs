@@ -11,7 +11,7 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult, QosClass};
 use minicbor::{Decode, Encode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::Mutex as AsyncMutex;
@@ -24,13 +24,14 @@ use crate::daemon::{
 };
 use crate::enrolled::EnrolledPeers;
 use crate::hw_identity::HostIdentityAnchor;
+use crate::peer_link::{PeerLinks, PeerStream, check_sender};
 use crate::peer_paths::PeerPaths;
 use crate::qos;
 use crate::shadow_lease::{PrimaryLease, Stamp, TIMING, renewal_interval};
 use crate::shadow_votes::WitnessLedger;
 use crate::stop_signal::StopSignal;
 
-/// What a connection for renewals begins with. Every other connection begins with the length of a frame, whose first byte is smaller than any letter.
+/// What a connection for renewals begins with, ahead of the TLS handshake, so that this thread takes those alone. Every other connection begins with the handshake, whose first byte is smaller than any letter. Whoever changes this on its way only has the connection refused.
 const GREETING: [u8; 8] = *b"FABRICP0";
 
 /// How long a connection may stay without its first byte or its next request.
@@ -111,6 +112,7 @@ struct Renewed {
 /// What the renewals need of a daemon.
 pub(crate) struct LivenessCore {
     identity: HostIdentityAnchor,
+    links: Arc<PeerLinks>,
     enrolled: Arc<EnrolledPeers>,
     ledger: Arc<Mutex<WitnessLedger>>,
     paths: PeerPaths,
@@ -137,6 +139,7 @@ impl Drop for Liveness {
 impl LivenessCore {
     pub(crate) fn new(
         identity: HostIdentityAnchor,
+        links: Arc<PeerLinks>,
         enrolled: Arc<EnrolledPeers>,
         ledger: Arc<Mutex<WitnessLedger>>,
         paths: PeerPaths,
@@ -145,6 +148,7 @@ impl LivenessCore {
     ) -> Self {
         Self {
             identity,
+            links,
             enrolled,
             ledger,
             paths,
@@ -221,6 +225,7 @@ impl LivenessCore {
             Ok(Ok(_)) if greeting == GREETING => {}
             _ => return Err(FabricError::InvalidState("not a greeting".into())),
         }
+        let mut stream = self.links.accept(stream).await?;
         // The primary closes the connection when it has no session left.
         while let Ok(Ok(request)) = timeout(IDLE_LIMIT, read_framed_bytes(&mut stream)).await {
             let request: PeerFrameEnvelope = decode(&request)?;
@@ -230,6 +235,7 @@ impl LivenessCore {
             if !self.enrolled.contains(&sender) || request.op != PeerFrameOp::LeaseRenewal {
                 return Err(FabricError::Denied(format!("no renewals from {}", hex_encode(&sender.0[..8]))));
             }
+            check_sender(&stream, sender)?;
             let RenewalReq { nonce, renewals } = decode(&request.payload)?;
             let (votes, granted) = self.vote(sender, &renewals);
             self.save_decisions().await?;
@@ -319,7 +325,7 @@ impl LivenessCore {
     /// Ask `peer` once to renew `leases`, and return why it refused one of them.
     async fn renew_once(
         &self,
-        link: &mut Option<TcpStream>,
+        link: &mut Option<PeerStream>,
         peer: &PeerEntry,
         nonce: u64,
         leases: &[Arc<PrimaryLease>],
@@ -372,7 +378,7 @@ impl LivenessCore {
     }
 
     /// Connect to the address of `peer` that is tried first.
-    async fn connect(&self, peer: &PeerEntry, deadline: Instant) -> FabricResult<TcpStream> {
+    async fn connect(&self, peer: &PeerEntry, deadline: Instant) -> FabricResult<PeerStream> {
         let id = peer.meta.host_id;
         let addr = self
             .paths
@@ -381,24 +387,18 @@ impl LivenessCore {
             .next()
             .ok_or_else(|| FabricError::Transport("no address".into()))?;
         let started = Instant::now();
-        let connected = timeout_at(deadline, async {
-            let mut stream = TcpStream::connect(&addr).await?;
-            stream.set_nodelay(true)?;
-            qos::mark(&stream, QosClass::P0UrgentControl)?;
-            stream.write_all(&GREETING).await?;
-            Ok::<_, std::io::Error>(stream)
-        });
-        let failed = match connected.await {
+        let connecting = self.links.dial(&addr, id, Some(QosClass::P0UrgentControl), &GREETING);
+        let failed = match timeout_at(deadline, connecting).await {
             Ok(Ok(stream)) => {
                 self.paths.record_success(id, &addr, started.elapsed());
                 return Ok(stream);
             }
-            Ok(Err(e)) => e.to_string(),
-            Err(_) => "no connection in time".into(),
+            Ok(Err(e)) => e,
+            Err(_) => FabricError::Transport(format!("connect peer {addr}: no connection in time")),
         };
         // The next attempt then goes to another address, if there is one.
         self.paths.record_failure(id, &addr);
-        Err(FabricError::Transport(format!("connect {addr}: {failed}")))
+        Err(failed)
     }
 }
 
@@ -474,6 +474,7 @@ mod tests {
     use super::*;
     use crate::daemon::FabricDaemon;
     use crate::daemon::tests::{enrolled_pair, enrolled_witness};
+    use crate::hw_identity::load_or_create_host_identity;
     use crate::daemon_m20::{RAM_PAGE_BYTES, RamPageEntry, ShadowEpochPushReq, ShadowSessionState};
     use crate::node_bound::tests::short_dir;
     use crate::shadow_lease::FIRST_HELD_EPOCH;
@@ -612,8 +613,10 @@ mod tests {
         let tmp = short_dir();
         let [a, b] = &enrolled_pair(tmp.path()).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stranger = load_or_create_host_identity(&tmp.path().join("stranger"), "stranger").unwrap();
+        let links = PeerLinks::new(&stranger).unwrap();
         let mut silent = a.resolve_target_peer("b").await.unwrap();
-        silent.meta.host_id = HostId([9; 32]);
+        silent.meta.host_id = stranger.host_id;
         silent.meta.underlays = None;
         silent.connect_addr = listener.local_addr().unwrap().to_string();
         let leases = ["m", "n"].map(|mig_id| {
@@ -628,6 +631,7 @@ mod tests {
             let mut greeting = [0; GREETING.len()];
             stream.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting, GREETING);
+            let mut stream = links.accept(stream).await.unwrap();
             let request: PeerFrameEnvelope = decode(&read_framed_bytes(&mut stream).await.unwrap()).unwrap();
             let request: RenewalReq = decode(&request.payload).unwrap();
             assert!((1..=leases.len()).contains(&request.renewals.len()), "all sessions share the request");
@@ -647,9 +651,11 @@ mod tests {
         for (signer, nonce_off_by, is_taken) in [(b, 0, true), (b, 1, false), (a, 0, false)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let lease = Arc::new(PrimaryLease::new(("app", "m"), shadow, [shadow], false, Arc::new(RecordedPower::default()), Arc::default()));
-            let mut link = Some(TcpStream::connect(listener.local_addr().unwrap()).await.unwrap());
+            let address = listener.local_addr().unwrap().to_string();
+            let accepted = async { b.links.accept(listener.accept().await.unwrap().0).await.unwrap() };
+            let (dialled, mut stream) = tokio::join!(a.links.dial(&address, shadow, None, &[]), accepted);
+            let mut link = Some(dialled.unwrap());
             let answer = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
                 let request: PeerFrameEnvelope = decode(&read_framed_bytes(&mut stream).await.unwrap()).unwrap();
                 let request: RenewalReq = decode(&request.payload).unwrap();
                 let vote = RenewalVote { granted: true, superseded: false, reason: String::new() };

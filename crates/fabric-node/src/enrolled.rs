@@ -12,6 +12,7 @@ use minicbor::{Decode, Encode};
 use tokio::sync::Mutex;
 
 use crate::daemon::{write_authorized_peers_file, write_state_file};
+use crate::peer_link::{PeerStream, is_from};
 
 /// The file in the state directory that has the fabric of each peer.
 const FABRICS_FILE: &str = "peer-fabrics";
@@ -52,6 +53,11 @@ impl EnrolledPeers {
 
     pub(crate) fn contains(&self, host_id: &HostId) -> bool {
         self.known.read().unwrap_or_else(PoisonError::into_inner).contains(host_id)
+    }
+
+    /// Whether the host at the other end of `stream` is one of them.
+    pub(crate) fn is_at(&self, stream: &PeerStream) -> bool {
+        self.known.read().unwrap_or_else(PoisonError::into_inner).iter().any(|host| is_from(stream, *host))
     }
 
     /// All of them, in the order of their keys.

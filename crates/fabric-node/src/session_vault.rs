@@ -2,7 +2,7 @@
 //!
 //! It is the key of a vault of its own ([`fabric_control::vault`]) that a majority of the holders opens together: the host of the session and every peer that could be reached when the session joined. The host has its own share only in memory, like the session itself, and a peer has its share in a file, so that it still has it after a restart. A peer gives a share only to the host that it has it from.
 //!
-//! What carries a share is encrypted to a key that its receiver made for that one message, because the frames between hosts are signed but not encrypted.
+//! What carries a share is encrypted to a key that its receiver made for that one message, on top of the encryption of the connection.
 
 use std::collections::BTreeSet;
 use std::fs;
