@@ -10,6 +10,7 @@ use std::fs;
 use std::time::Duration;
 
 use conformance_tests::guest_disk::make_root_file_system;
+use conformance_tests::held_files::{GO_ON, HOLD, WENT_ON};
 use core_vmm_guest::{Node, path_from};
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
 use fabric_schema::guest_rpc::TEMPLATE_READY_PATH;
@@ -64,6 +65,7 @@ async fn clones_go_on_from_a_template_as_guests_of_their_own() {
     let warm = node.boot("warm", MEMORY, Some(&disk)).await;
     let show = format!("cat {}", FILES.join(" "));
     node.sh(&warm, DRAWER).await;
+    node.sh(&warm, HOLD).await;
     note(&node, &warm, "captured").await;
 
     let capture = async || node.ask(DaemonControlReq::VmCaptureTemplate { vm: "warm".into() }).await;
@@ -88,6 +90,7 @@ async fn clones_go_on_from_a_template_as_guests_of_their_own() {
         // Before the next one starts, so that it would see what this one wrote if they shared anything.
         assert_eq!(node.sh(&info.vm_id_hex, &show).await, "captured\n".repeat(FILES.len()), "{name}");
         note(&node, &info.vm_id_hex, name).await;
+        assert_eq!(node.sh(&info.vm_id_hex, GO_ON).await, WENT_ON, "{name} has other files open than its template");
         clones.push((name, info.vm_id_hex));
     }
     for (name, id) in &clones {
@@ -96,6 +99,7 @@ async fn clones_go_on_from_a_template_as_guests_of_their_own() {
         node.sh(id, "ip -4 address show dev eth0 | grep 'inet '").await;
     }
     assert_eq!(node.sh(&warm, &show).await, "later\n".repeat(FILES.len()));
+    assert_eq!(node.sh(&warm, GO_ON).await, WENT_ON, "a clone changed the files of its template");
 
     // The workload goes on in each without a start, and each draws numbers of its own.
     let (mut drawn, mut machines) = (BTreeSet::new(), BTreeSet::new());

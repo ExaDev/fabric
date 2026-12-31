@@ -99,7 +99,7 @@ use fabric_vmm::guest_owner::OwnerStore;
 use fabric_vmm::node_bound::MoveHold;
 use fabric_vmm::workspace_changes::WorkspaceLog;
 
-const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 /// Upper bound on one live `core.vz` guest run: the driver stops the guest when it elapses.
 #[cfg(target_os = "macos")]

@@ -168,7 +168,10 @@ impl Motherboard {
         }
     }
 
-    fn snapshot(&self) -> MotherboardDeviceSnapshot {
+    /// # Errors
+    ///
+    /// If the guest has something open that a snapshot cannot carry.
+    fn snapshot(&self) -> Result<MotherboardDeviceSnapshot, String> {
         let (virtio_mem_requested_bytes, virtio_mem_region_bytes, virtio_mem_plugged_bitmap) = self
             .virtio
             .iter()
@@ -180,23 +183,23 @@ impl Motherboard {
             .iter()
             .find_map(|s| s.backend.balloon_pages());
         let virtio_balloon_free_page_request = self.virtio.iter().find_map(|s| s.backend.free_page_request());
-        MotherboardDeviceSnapshot {
+        Ok(MotherboardDeviceSnapshot {
             pl011: self.pl011.snapshot(),
             pl031: self.pl031.snapshot(),
             vmgenid_uuid: self.vmgenid.snapshot(),
             timer_mem: self.timer_mem.snapshot(),
-            virtio_mmio: self.virtio.iter().map(VirtioMmioSlot::snapshot).collect(),
+            virtio_mmio: self.virtio.iter().map(VirtioMmioSlot::snapshot).collect::<Result<_, _>>()?,
             virtio_mem_requested_bytes,
             virtio_mem_plugged_bitmap,
             virtio_balloon_num_pages,
             virtio_mem_region_bytes,
             virtio_balloon_free_page_request,
-        }
+        })
     }
 
     /// # Errors
     ///
-    /// If the snapshot has a device that this VM lacks. The guest that is restored would go on to use it.
+    /// If the snapshot has a device that this VM lacks, or an open file that cannot be opened. The guest that is restored would go on to use it.
     fn restore(&mut self, s: &MotherboardDeviceSnapshot, mem: &CoreVmmMemory) -> Result<(), String> {
         self.pl011.restore(&s.pl011);
         self.pl031.restore(&s.pl031);
@@ -206,7 +209,7 @@ impl Motherboard {
             let slot = self.virtio.get_mut(ds.slot_index as usize);
             slot.filter(|slot| slot.backend.device_id() == ds.device_id)
                 .ok_or_else(|| format!("the snapshot has a device {} in slot {}, which this VM lacks", ds.device_id, ds.slot_index))?
-                .restore(ds);
+                .restore(ds)?;
         }
         if let (Some(req), Some(ref bm)) = (s.virtio_mem_requested_bytes, &s.virtio_mem_plugged_bitmap)
         {
@@ -1692,7 +1695,7 @@ impl CoreVmmInstance {
                 .mb
                 .lock()
                 .map_err(|_| "mb lock".to_string())?
-                .snapshot();
+                .snapshot()?;
 
             let snap = CoreVmmSnapshot {
                 magic: CORE_VMM_SNAPSHOT_MAGIC.to_vec(),
@@ -1918,7 +1921,7 @@ mod tests {
         let balloon = || -> Box<dyn VirtioDeviceBackend> { Box::new(VirtioBalloonDevice::default()) };
         let image = || -> Box<dyn VirtioDeviceBackend> { Box::new(VirtioPmemDevice::new(0, pmem::IMAGE_ALIGN_BYTES)) };
         let mem = CoreVmmMemory::new_mock(4096);
-        let snapshot = motherboard(vec![balloon(), image()]).snapshot();
+        let snapshot = motherboard(vec![balloon(), image()]).snapshot().unwrap();
         motherboard(vec![balloon(), image(), balloon()]).restore(&snapshot, &mem).unwrap();
         for lacking in [vec![balloon()], vec![balloon(), balloon()]] {
             let refused = motherboard(lacking).restore(&snapshot, &mem).unwrap_err();
@@ -2245,7 +2248,7 @@ mod free_page_tests {
 
             // The guest may not have seen the end of the request before it moves, and must see it after.
             let destination = vm(&mem);
-            let devices = current.mb.lock().unwrap().snapshot();
+            let devices = current.mb.lock().unwrap().snapshot().unwrap();
             destination.mb.lock().unwrap().restore(&devices, &mem).unwrap();
             guest.mb = Arc::clone(&destination.mb);
             guest.work();

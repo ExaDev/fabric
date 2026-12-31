@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 pub mod guest_disk;
+pub mod held_files;
 #[cfg(unix)]
 pub mod microvm_logs;
 #[cfg(unix)]

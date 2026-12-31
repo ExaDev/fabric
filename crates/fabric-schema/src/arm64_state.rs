@@ -546,6 +546,75 @@ pub struct VirtioMmioDeviceSnapshot {
     pub config_generation: u32,
     #[n(9)]
     pub queues: Vec<VirtioQueueSnapshot>,
+    /// What the guest has open, if this is a `virtio-fs`. A snapshot of an earlier version has none.
+    #[n(10)]
+    pub files: Option<VirtioFsSnapshot>,
+}
+
+/// What a guest goes on using of a `virtio-fs` after a restore. The files themselves come with the workspace, except those that have no name there any more.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct VirtioFsSnapshot {
+    /// The number of the next handle. The guest may still release one that is not in `handles`, such as that of a directory.
+    #[n(0)]
+    pub next_handle: u64,
+    #[n(1)]
+    pub handles: Vec<VirtioFsHandle>,
+    /// The nodes whose numbers do not follow from their paths, because the file was renamed or another one had the number.
+    #[n(2)]
+    pub nodes: Vec<VirtioFsNode>,
+    /// The open files that were deleted or replaced.
+    #[n(3)]
+    pub nameless: Vec<VirtioFsNamelessFile>,
+}
+
+/// A file that a guest has open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct VirtioFsHandle {
+    #[n(0)]
+    pub number: u64,
+    #[n(1)]
+    pub node: u64,
+    #[n(2)]
+    pub is_writable: bool,
+    #[n(3)]
+    pub file: VirtioFsOpenedFile,
+}
+
+/// Where the file of a handle is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum VirtioFsOpenedFile {
+    /// At this path below the root.
+    #[n(0)]
+    Path(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    /// At this index of [`VirtioFsSnapshot::nameless`]. Handles of the same file have the same one.
+    #[n(1)]
+    Nameless(#[n(0)] u32),
+}
+
+/// The number by which a guest knows the file or directory at a path below the root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct VirtioFsNode {
+    #[n(0)]
+    pub node: u64,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub path: Vec<u8>,
+}
+
+/// A file that is open and has no name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct VirtioFsNamelessFile {
+    #[cbor(n(0), with = "minicbor::bytes")]
+    pub content: Vec<u8>,
+    /// The permission bits.
+    #[n(1)]
+    pub mode: u32,
+    /// The user and the group in the guest, if they were recorded.
+    #[n(2)]
+    pub owner: Option<(u32, u32)>,
 }
 
 /// PL011 UART device state snapshot.
