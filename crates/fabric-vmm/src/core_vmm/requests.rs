@@ -145,6 +145,7 @@ impl HostFiles {
             | CoreVmmWorkerReq::SetBalloon { .. }
             | CoreVmmWorkerReq::SetCpuBudget { .. }
             | CoreVmmWorkerReq::MemoryStatus
+            | CoreVmmWorkerReq::TakeWorkspaceChanges
             | CoreVmmWorkerReq::DetachShare { .. }
             | CoreVmmWorkerReq::HoldFrames { .. } => {}
         }

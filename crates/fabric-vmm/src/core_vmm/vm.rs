@@ -74,6 +74,7 @@ use crate::core_vmm::virtio::{
     VirtioNetDevice, VirtioRngDevice, VirtioVsockDevice,
 };
 use crate::core_vmm::vsock_services::VsockServices;
+use crate::workspace_changes::WorkspaceLog;
 
 /// Shared motherboard state locked cleanly per MMIO access.
 struct Motherboard {
@@ -290,6 +291,7 @@ pub struct CoreVmmInstance {
     io_thread: Option<JoinHandle<()>>,
     shares: HostShares,
     frames: FrameHold,
+    workspace: Arc<WorkspaceLog>,
     /// Whether every write to guest RAM since [`Self::enable_dirty_log`] is in the next [`Self::take_dirty_4kb_pages`].
     dirty_log: AtomicBool,
 }
@@ -552,6 +554,7 @@ struct DeviceLinks {
     frames: FrameHold,
     /// The thread that looks after the devices.
     device_thread: DeviceThread,
+    workspace: Arc<WorkspaceLog>,
 }
 
 #[cfg_attr(
@@ -599,7 +602,7 @@ fn build_virtio_devices(
     ));
     next_slot += 1;
     if spec.workspace_dir.is_some() {
-        let fs_dev = VirtioFsDevice::new("workspace", files.tree(HostFile::Workspace)?);
+        let fs_dev = VirtioFsDevice::new("workspace", files.tree(HostFile::Workspace)?).logging(Arc::clone(&links.workspace));
         slots.push(VirtioMmioSlot::new(next_slot, Box::new(fs_dev), Arc::clone(spi)));
         next_slot += 1;
     }
@@ -813,7 +816,7 @@ impl CoreVmmInstance {
                 dax_image,
                 &mut files,
             )?;
-            let DeviceLinks { shares, frames, device_thread } = links;
+            let DeviceLinks { shares, frames, device_thread, workspace } = links;
             let slot_count = virtio.len();
 
             let (fdt_bytes, fdt_gpa, kernel_entry_gpa) = if let Some((ref snap, ref ram)) = restore {
@@ -1359,6 +1362,7 @@ impl CoreVmmInstance {
                 io_thread: Some(io_thread),
                 shares,
                 frames,
+                workspace,
                 dirty_log: AtomicBool::new(false),
             })
         }
@@ -1512,8 +1516,19 @@ impl CoreVmmInstance {
         }
     }
 
+    /// Set whether a shadow of the VM is kept. While it is, no memory of the guest is evicted, and [`Self::workspace_log`] is kept.
     pub fn set_shadow_live_active(&self, active: bool) {
         self.memory.set_shadow_live_active(active);
+        if active {
+            self.workspace.start();
+        } else {
+            self.workspace.stop();
+        }
+    }
+
+    /// What the guest changes in its workspace.
+    pub fn workspace_log(&self) -> &WorkspaceLog {
+        &self.workspace
     }
 
     /// Exercise Level 0 remote RAM eviction + fault-in on an unused tail page cleanly.
@@ -1992,6 +2007,7 @@ mod free_page_tests {
             io_thread: None,
             shares: HostShares::default(),
             frames: FrameHold::default(),
+            workspace: Arc::default(),
             dirty_log: AtomicBool::new(false),
         }
     }

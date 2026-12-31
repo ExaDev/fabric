@@ -22,6 +22,7 @@ use crate::core_vmm::memory::CoreVmmMemory;
 #[cfg(unix)]
 use crate::core_vmm::vsock_services::{VsockPorts, VsockServices};
 use crate::guest_owner::GuestOwner;
+use crate::workspace_changes::{WorkspaceChange, WorkspaceLog};
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 const VIRTIO_MMIO_VERSION: u32 = 2;
@@ -1550,9 +1551,23 @@ pub struct VirtioFsDevice {
     next_fh: u64,
     ino_to_path: BTreeMap<u64, PathBuf>,
     path_to_ino: BTreeMap<PathBuf, u64>,
-    handles: BTreeMap<u64, File>,
+    /// Each open file, and its path below the root.
+    handles: BTreeMap<u64, (File, PathBuf)>,
     /// Set if this serves one share of a device with several.
     share: Option<ShareOf>,
+    /// Learns of every change that the guest makes.
+    log: Option<Arc<WorkspaceLog>>,
+}
+
+/// The name that `bytes` start with, up to a zero byte, and what comes after that.
+fn fuse_name(bytes: &[u8]) -> (String, &[u8]) {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    (String::from_utf8_lossy(&bytes[..end]).into_owned(), bytes.get(end + 1..).unwrap_or_default())
+}
+
+/// The number at `at` in the payload of a request. `None` if the request is too short for it.
+fn fuse_u64(payload: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(payload.get(at..at + 8)?.try_into().ok()?))
 }
 
 /// Node ids of a share have its number in the bits from here on, so that they differ from those of the other shares of its device.
@@ -1587,9 +1602,15 @@ impl VirtioFsDevice {
             path_to_ino: BTreeMap::new(),
             handles: BTreeMap::new(),
             share,
+            log: None,
         };
         device.register_path(PathBuf::new());
         device
+    }
+
+    /// Note in `log` what the guest changes, before it learns that the change is done.
+    pub fn logging(self, log: Arc<WorkspaceLog>) -> Self {
+        Self { log: Some(log), ..self }
     }
 
     /// The node id that `id` is as one of this file system.
@@ -1618,6 +1639,55 @@ impl VirtioFsDevice {
                 opcode,
                 FUSE_SETATTR | FUSE_CREATE | FUSE_MKDIR | FUSE_UNLINK | FUSE_RMDIR | FUSE_RENAME | FUSE_WRITE
             ),
+        }
+    }
+
+    /// What the request changes if it succeeds. Paths are those from before it.
+    ///
+    /// A file that is written again stays the same one and may have other names, so only its content counts as changed.
+    fn changes_of(&mut self, opcode: u32, nodeid: u64, payload: &[u8]) -> Vec<(PathBuf, WorkspaceChange)> {
+        const FATTR_SIZE: u8 = 1 << 3;
+        let from = |offset| WorkspaceChange::Content { offset, length: u64::MAX };
+        let named = |path: Option<PathBuf>| path.map(|path| (path, WorkspaceChange::Name));
+        match opcode {
+            FUSE_WRITE => {
+                let numbers = (fuse_u64(payload, 0), fuse_u64(payload, 8), fuse_u64(payload, 16));
+                let (Some(handle), Some(offset), Some(size)) = numbers else { return Vec::new() };
+                let Some((_, path)) = self.handles.get(&handle) else { return Vec::new() };
+                // The other half of the last number is flags.
+                let length = size & u64::from(u32::MAX);
+                vec![(path.clone(), WorkspaceChange::Content { offset, length })]
+            }
+            FUSE_SETATTR => {
+                let Some(path) = self.resolve_inode(nodeid) else { return Vec::new() };
+                let size = payload.first().filter(|&&valid| valid & FATTR_SIZE != 0).and_then(|_| fuse_u64(payload, 16));
+                let cut = size.map(|size| (path.clone(), from(size)));
+                cut.into_iter().chain([(path, WorkspaceChange::Attributes)]).collect()
+            }
+            FUSE_CREATE => {
+                let (name, _) = fuse_name(payload.get(16..).unwrap_or_default());
+                let Some(path) = self.safe_child(nodeid, &name) else { return Vec::new() };
+                if self.tree.attributes(&path).is_ok() {
+                    return vec![(path.clone(), from(0)), (path, WorkspaceChange::Attributes)];
+                }
+                vec![(path, WorkspaceChange::Name)]
+            }
+            FUSE_MKDIR => {
+                let (name, _) = fuse_name(payload.get(8..).unwrap_or_default());
+                named(self.safe_child(nodeid, &name)).into_iter().collect()
+            }
+            FUSE_UNLINK | FUSE_RMDIR => {
+                let (name, _) = fuse_name(payload);
+                named(self.safe_child(nodeid, &name)).into_iter().collect()
+            }
+            FUSE_RENAME => {
+                let Some(new_dir) = fuse_u64(payload, 0) else { return Vec::new() };
+                let (old_name, rest) = fuse_name(&payload[8..]);
+                let (new_name, _) = fuse_name(rest);
+                let old = named(self.safe_child(nodeid, &old_name));
+                old.into_iter().chain(named(self.safe_child(new_dir, &new_name))).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -1760,6 +1830,20 @@ impl VirtioFsDevice {
         if req.len() < 40 {
             return None;
         }
+        let Some(log) = self.log.clone() else { return self.serve(req) };
+        let opcode = u32::from_le_bytes(req[4..8].try_into().ok()?);
+        let nodeid = u64::from_le_bytes(req[16..24].try_into().ok()?);
+        let changes = self.changes_of(opcode, nodeid, &req[40..]);
+        let answer = self.serve(req);
+        // One that failed can have been done in part.
+        for (path, change) in changes {
+            log.note(&path, change);
+        }
+        answer
+    }
+
+    /// The same for a request that is at least as long as its header, without a word to the log.
+    fn serve(&mut self, req: &[u8]) -> Option<Vec<u8>> {
         let opcode = u32::from_le_bytes(req[4..8].try_into().ok()?);
         let unique = u64::from_le_bytes(req[8..16].try_into().ok()?);
         let nodeid = u64::from_le_bytes(req[16..24].try_into().ok()?);
@@ -1882,7 +1966,7 @@ impl VirtioFsDevice {
                     let Ok(f) = self.tree.open_file(&path, read, write) else {
                         return Some(Self::reply(unique, -13, &[]));
                     };
-                    self.handles.insert(fh, f);
+                    self.handles.insert(fh, (f, path));
                 }
                 let mut body = [0u8; 16];
                 body[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -1920,10 +2004,10 @@ impl VirtioFsDevice {
                         return Some(Self::reply(unique, e, &[]));
                     }
                 };
-                let ino = self.register_path(path);
+                let ino = self.register_path(path.clone());
                 let fh = self.next_fh;
                 self.next_fh += 1;
-                self.handles.insert(fh, f);
+                self.handles.insert(fh, (f, path));
                 let mut body = Self::encode_entry(ino, &stat);
                 body.extend_from_slice(&fh.to_le_bytes());
                 body.extend_from_slice(&0u64.to_le_bytes());
@@ -1936,7 +2020,7 @@ impl VirtioFsDevice {
                 let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
                 let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8]));
                 let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
-                let Some(f) = self.handles.get_mut(&fh) else {
+                let Some((f, _)) = self.handles.get_mut(&fh) else {
                     return Some(Self::reply(unique, -9, &[]));
                 };
                 let _ = f.seek(SeekFrom::Start(off));
@@ -1954,7 +2038,7 @@ impl VirtioFsDevice {
                 let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8]));
                 let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
                 let data = &payload[40..payload.len().min(40 + size)];
-                let Some(f) = self.handles.get_mut(&fh) else {
+                let Some((f, _)) = self.handles.get_mut(&fh) else {
                     return Some(Self::reply(unique, -9, &[]));
                 };
                 let _ = f.seek(SeekFrom::Start(off));
@@ -2052,7 +2136,15 @@ impl VirtioFsDevice {
                     return Some(Self::reply(unique, -22, &[]));
                 };
                 match self.tree.rename(&src, &dst) {
-                    Ok(()) => Some(Self::reply(unique, 0, &[])),
+                    Ok(()) => {
+                        // What is open stays open under its new path.
+                        for (_, path) in self.handles.values_mut() {
+                            if let Ok(rest) = path.strip_prefix(&src) {
+                                *path = if rest.as_os_str().is_empty() { dst.clone() } else { dst.join(rest) };
+                            }
+                        }
+                        Some(Self::reply(unique, 0, &[]))
+                    }
                     Err(_) => Some(Self::reply(unique, -5, &[])),
                 }
             }
@@ -3041,6 +3133,95 @@ mod tests {
         assert_eq!(mode_and_owner(&made, IN_ENTRY), (0o640, 1000, 50));
         let made = dev.handle_fuse(&fuse_request(FUSE_MKDIR, ino, &mkdir("dir"))).unwrap();
         assert_eq!(mode_and_owner(&made, IN_ENTRY), (0o2750, 1000, 50));
+    }
+
+    /// The payload of a request to rename `from` in the directory of the request to `to` in the directory `dir`.
+    #[cfg(unix)]
+    fn rename(from: &str, dir: u64, to: &str) -> Vec<u8> {
+        [&dir.to_le_bytes()[..], from.as_bytes(), &[0], to.as_bytes(), &[0]].concat()
+    }
+
+    #[cfg(unix)]
+    fn write(handle: u64, offset: u64, data: &[u8]) -> Vec<u8> {
+        [&handle.to_le_bytes()[..], &offset.to_le_bytes(), &(data.len() as u64).to_le_bytes(), &[0; 16], data].concat()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_the_log_has_every_change_of_the_guest_and_the_copy_that_follows_it_has_too() {
+        use crate::workspace_steps::{WorkspaceReader, WorkspaceWriter};
+        let (dir, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::create_dir(dir.path().join("dir")).unwrap();
+        fs::write(dir.path().join("dir/old"), vec![1; 3 * 4096]).unwrap();
+        let log = Arc::new(WorkspaceLog::default());
+        log.start();
+        let mut reader = WorkspaceReader::open(dir.path(), OwnerStore::Recorded).unwrap();
+        let writer = WorkspaceWriter::open(copy.path(), OwnerStore::Recorded).unwrap();
+        let mut dev = VirtioFsDevice::new("workspace", HostTree::open(dir.path(), false).unwrap()).logging(Arc::clone(&log));
+        // What changed, as the marks have it, once the copy has it.
+        let mut changed = || {
+            let marks = log.take();
+            for step in reader.read(marks.clone()).unwrap() {
+                writer.apply(&step).unwrap();
+            }
+            let short = |marked: crate::workspace_changes::MarkedPath| {
+                let ranges = marked.ranges.map(|ranges| ranges.iter().map(|range| (range.start, range.end)).collect::<Vec<_>>());
+                (String::from_utf8(marked.path).unwrap(), ranges)
+            };
+            marks.into_paths().into_iter().map(short).collect::<Vec<_>>()
+        };
+        let read = |name: &str| fs::read(copy.path().join(name)).unwrap();
+        let ask = |dev: &mut VirtioFsDevice, opcode, ino, payload: &[u8]| {
+            let answer = dev.handle_fuse(&fuse_request(opcode, ino, payload)).unwrap();
+            assert_eq!(answer[4..8], [0; 4], "request {opcode} failed");
+            answer[16..].to_vec()
+        };
+        let number = |answer: &[u8], at: usize| u64::from_le_bytes(answer[at..at + 8].try_into().unwrap());
+        assert_eq!(changed(), [(String::new(), None)]);
+        assert_eq!(read("dir/old"), [1; 3 * 4096]);
+
+        let sub = number(&ask(&mut dev, FUSE_LOOKUP, 1, b"dir\0"), 0);
+        let old = number(&ask(&mut dev, FUSE_LOOKUP, sub, b"old\0"), 0);
+        let handle = number(&ask(&mut dev, FUSE_OPEN, old, &2u64.to_le_bytes()), 0);
+        assert!(changed().is_empty(), "to look at something changes nothing");
+        ask(&mut dev, FUSE_WRITE, old, &write(handle, 5000, &[2; 100]));
+        assert_eq!(changed(), [("dir/old".into(), Some(vec![(4096, 8192)]))]);
+        assert_eq!(read("dir/old")[4999..5101], [&[1][..], &[2; 100], &[1]].concat());
+
+        // The handle is of the file and not of its path.
+        ask(&mut dev, FUSE_RENAME, 1, &rename("dir", 1, "moved"));
+        assert_eq!(changed(), [("dir".into(), None), ("moved".into(), None)]);
+        assert!(!copy.path().join("dir").exists());
+        ask(&mut dev, FUSE_WRITE, old, &write(handle, 0, &[3]));
+        assert_eq!(changed(), [("moved/old".into(), Some(vec![(0, 4096)]))]);
+        assert_eq!(read("moved/old")[..2], [3, 1]);
+
+        let made = ask(&mut dev, FUSE_CREATE, 1, &create("new"));
+        ask(&mut dev, FUSE_WRITE, 1, &write(number(&made, 128), 0, b"text"));
+        ask(&mut dev, FUSE_MKDIR, 1, &mkdir("empty"));
+        assert_eq!(changed(), [("empty".into(), None), ("new".into(), None)]);
+        assert_eq!(read("new"), b"text");
+        // Another name of the file sees that it is written again.
+        fs::hard_link(dir.path().join("new"), dir.path().join("name")).unwrap();
+        log.note(Path::new("name"), WorkspaceChange::Name);
+        ask(&mut dev, FUSE_CREATE, 1, &create("new"));
+        assert_eq!(changed(), [("name".into(), None), ("new".into(), Some(vec![(0, u64::MAX)]))]);
+        assert_eq!((read("new"), read("name")), (Vec::new(), Vec::new()));
+
+        let new = number(&made, 0);
+        let mut size = setattr(1 << 3, 0, 0);
+        size[16..24].copy_from_slice(&5000u64.to_le_bytes());
+        ask(&mut dev, FUSE_SETATTR, new, &size);
+        assert_eq!(changed(), [("new".into(), Some(vec![(4096, u64::MAX)]))]);
+        assert_eq!(read("name"), [0; 5000]);
+        ask(&mut dev, FUSE_SETATTR, new, &setattr(FATTR_UID, 5, 0));
+        assert_eq!(changed(), [("new".into(), Some(vec![]))]);
+        assert_eq!(OwnerStore::Recorded.get(&copy.path().join("new")).unwrap(), Some(GuestOwner { uid: 5, gid: 1001 }));
+        ask(&mut dev, FUSE_UNLINK, 1, b"new\0");
+        ask(&mut dev, FUSE_RMDIR, 1, b"empty\0");
+        assert_eq!(changed(), [("empty".into(), None), ("new".into(), None)]);
+        let left: BTreeSet<_> = fs::read_dir(copy.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, BTreeSet::from(["moved".into(), "name".into()]));
     }
 
     #[test]
