@@ -148,22 +148,20 @@ async fn memory_that_the_balloon_takes_goes_to_the_host_and_comes_back() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM of core.vmm: see the head of this file"]
 async fn memory_that_is_unplugged_goes_to_the_host_and_comes_back() {
-    /// Of the guest without what is plugged in, which is as much again.
-    const BASE: u64 = 256 * MIB;
     /// How much of what the guest uses cannot be in the memory that it always has.
     const BEYOND: u64 = 64 * MIB;
     let assets = tempfile::tempdir().unwrap();
     let disk = make_root_file_system(assets.path(), &path_from("FABRIC_TEST_BUSYBOX"));
     let node = Node::start("example-host").await;
-    let vm = node.boot_with("giver", BASE, Some(&disk), 1, true).await;
+    let vm = node.boot_with("giver", MEMORY, Some(&disk), 1, true).await;
     let socket = worker_socket(&node, &vm);
     let digest = keep_a_file(&node, &vm, 16 * MIB).await;
     let resized = async |bytes: u64| {
-        resize(&node, "giver", BASE + bytes).await;
+        resize(&node, "giver", MEMORY + bytes).await;
         eventually("the memory to have its new size", || async { (memory_status(&socket).1 == bytes).then_some(()) }).await;
     };
-    resized(BASE).await;
-    use_memory(&node, &vm, BASE + BEYOND).await;
+    resized(BLOCK).await;
+    use_memory(&node, &vm, MEMORY + BEYOND).await;
     node.sh(&vm, "rm /tmp/work/used").await;
     let used = host_memory(&node);
 
@@ -172,8 +170,8 @@ async fn memory_that_is_unplugged_goes_to_the_host_and_comes_back() {
     assert!(given + BEYOND < used, "the host has {given} bytes in use after {used}");
     assert_eq!(kept(&node, &vm).await, digest);
 
-    resized(BASE).await;
-    use_memory(&node, &vm, BASE + BEYOND).await;
+    resized(BLOCK).await;
+    use_memory(&node, &vm, MEMORY + BEYOND).await;
     println!("virtio-mem: used={used} given={given} again={}", host_memory(&node));
     assert_eq!(kept(&node, &vm).await, digest);
 }
