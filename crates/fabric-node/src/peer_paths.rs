@@ -26,6 +26,7 @@ use crate::daemon::{
 use crate::durable_disk::CasHasChunksReq;
 use crate::hw_identity::HostIdentityAnchor;
 use crate::qos;
+use crate::swap_tier::random_bytes;
 
 /// How long a peer may take to answer a request that it can answer from memory.
 const ANSWER_LIMIT: Duration = Duration::from_secs(2);
@@ -61,7 +62,7 @@ impl fmt::Display for NoLink {
 /// How often [`PeerPaths::measure`] measures a peer that answers too slowly. A delay only ever adds to the length of a link, so the shortest round trip is the nearest to it.
 const MEASUREMENTS: u32 = 10;
 
-/// The pause between two measurements, so that they do not all fall into one moment in which a host is busy.
+/// The mean pause between two measurements, so that they do not all fall into one moment in which a host is busy.
 const MEASUREMENT_PAUSE: Duration = Duration::from_millis(100);
 
 /// The direct links that a shadow of a microVM needs.
@@ -194,7 +195,7 @@ impl PeerPaths {
         self.router().forget_peer(peer);
     }
 
-    /// Measures every direct address of each of `peers` at the same time, and returns for each the nearest one that is closer than [`DIRECT_LINK_RTT`], or why there is none, in the same order. A peer that answers too slowly is measured again for a while, because one of the hosts may be busy.
+    /// Measures every direct address of each of `peers` at the same time, and returns for each the nearest one that is closer than [`DIRECT_LINK_RTT`], or why there is none, in the same order. A peer that answers too slowly is measured again for a while, because one of the hosts may be busy, not least with the other measurements. So those that follow the first are made one after another.
     ///
     /// The medium of an address decides whether it is direct, since a tunnel to a host nearby also answers quickly. A loopback address that this host is connected at is direct as well, although no interface leads to it.
     pub(crate) async fn measure(
@@ -237,12 +238,14 @@ impl PeerPaths {
             .collect();
         let mut outcomes = self.probe(&peers).await?;
         for _ in 1..MEASUREMENTS {
-            let slow: Vec<_> = peers.iter().filter_map(|peer| slow_addresses(peer, &outcomes)).collect();
+            let slow: Vec<_> = peers.iter().flat_map(|peer| slow_addresses(peer, &outcomes)).collect();
             if slow.is_empty() {
                 break;
             }
-            tokio::time::sleep(MEASUREMENT_PAUSE).await;
-            outcomes.extend(self.probe(&slow).await?);
+            tokio::time::sleep(measurement_pause()?).await;
+            for address in &slow {
+                outcomes.extend(self.probe(std::slice::from_ref(address)).await?);
+            }
         }
         Ok(peers.iter().map(|peer| nearest(peer, &outcomes).ok_or_else(|| no_link(peer, &outcomes))).collect())
     }
@@ -302,16 +305,23 @@ fn local_end(addr: SocketAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|here| here.ip())
 }
 
-/// The addresses at which `peer` answered, but none of them within [`DIRECT_LINK_RTT`]. `None` if there are none, or one was near enough.
-fn slow_addresses(peer: &PeerUnderlays, outcomes: &[ProbeOutcome]) -> Option<PeerUnderlays> {
+/// A pause of a random length around [`MEASUREMENT_PAUSE`]. The hosts of a gang begin to measure each other at the same moment, and with equal pauses each would find the others busy every time.
+fn measurement_pause() -> FabricResult<Duration> {
+    let [random] = random_bytes::<1>()?;
+    Ok(MEASUREMENT_PAUSE / 2 + MEASUREMENT_PAUSE * u32::from(random) / u32::from(u8::MAX))
+}
+
+/// The addresses at which `peer` still answers, each by itself, unless one of them was within [`DIRECT_LINK_RTT`].
+fn slow_addresses(peer: &PeerUnderlays, outcomes: &[ProbeOutcome]) -> Vec<PeerUnderlays> {
     if nearest(peer, outcomes).is_some() {
-        return None;
+        return Vec::new();
     }
-    let answered = |known: &&UnderlayAddr| {
-        outcomes.iter().any(|outcome| outcome.peer == peer.peer && outcome.addr == known.addr && outcome.rtt.is_ok())
+    let answers = |known: &&UnderlayAddr| {
+        let last = outcomes.iter().rfind(|outcome| outcome.peer == peer.peer && outcome.addr == known.addr);
+        last.is_some_and(|outcome| outcome.rtt.is_ok())
     };
-    let underlays: Vec<_> = peer.underlays.iter().filter(answered).cloned().collect();
-    (!underlays.is_empty()).then_some(PeerUnderlays { peer: peer.peer, underlays })
+    let alone = |known: &UnderlayAddr| PeerUnderlays { peer: peer.peer, underlays: vec![known.clone()] };
+    peer.underlays.iter().filter(answers).map(alone).collect()
 }
 
 /// The nearest address of `peer` in `outcomes` that is closer than [`DIRECT_LINK_RTT`].
@@ -893,6 +903,111 @@ pub(crate) mod tests {
         let refused = a.shadow_links(&peer).await;
         assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
         assert_eq!(measured.load(Ordering::SeqCst), MEASUREMENTS as usize);
+    }
+
+    /// Peers at no distance whose answers are the work of one thread, which takes turns between the round trips that are under way.
+    #[derive(Clone, Default)]
+    struct OneThread(Arc<tokio::sync::Mutex<()>>);
+
+    impl OneThread {
+        /// A round trip takes two turns, and at least three if another one is under way.
+        fn turn() -> Duration {
+            DIRECT_LINK_RTT * 2 / 5
+        }
+    }
+
+    #[async_trait]
+    impl DirectLinkProbe for OneThread {
+        async fn open(&self, _: HostId, _: &str) -> FabricResult<Box<dyn ProbeSession>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl ProbeSession for OneThread {
+        async fn round_trip(&mut self) -> FabricResult<()> {
+            for _ in 0..2 {
+                let _turn = self.0.lock().await;
+                tokio::time::advance(Self::turn()).await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn near_peers_do_not_make_each_other_far() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        let shadow = only_peer(&a, Vec::new()).await;
+        for index in 1..=3 {
+            let mut other = shadow.clone();
+            other.meta.host_id = HostId([index; 32]);
+            other.meta.node_name = format!("other-{index}");
+            a.peers.lock().await.insert(other.meta.host_id, other);
+        }
+        tokio::time::pause();
+        a.paths.probe = Arc::new(OneThread::default());
+        let links = a.shadow_links(&shadow).await.unwrap();
+        assert_eq!(links.witnesses, ["other-1", "other-2", "other-3"]);
+        assert_eq!(links.max_rtt_us, micros(2 * OneThread::turn()));
+    }
+
+    /// A peer at the end of a link that takes [`DIRECT_LINK_RTT`], until it has been measured `answers` times. It is silent from then on.
+    #[derive(Clone)]
+    struct FarFor {
+        answers: usize,
+        /// When it was measured.
+        measured: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl FarFor {
+        fn new(answers: usize) -> Self {
+            Self { answers, measured: Arc::default() }
+        }
+
+        fn measured(&self) -> Vec<tokio::time::Instant> {
+            self.measured.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DirectLinkProbe for FarFor {
+        async fn open(&self, _: HostId, _: &str) -> FabricResult<Box<dyn ProbeSession>> {
+            let mut measured = self.measured.lock().unwrap();
+            measured.push(tokio::time::Instant::now());
+            if measured.len() > self.answers {
+                return Err(FabricError::Transport("silent".into()));
+            }
+            Ok(Box::new(Far(Arc::default())))
+        }
+    }
+
+    #[tokio::test]
+    async fn hosts_that_measure_at_the_same_moment_do_not_go_on_in_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, mut b] = enrolled_pair(tmp.path()).await;
+        let (of_a, of_b) = (only_peer(&a, Vec::new()).await, only_peer(&b, Vec::new()).await);
+        tokio::time::pause();
+        let [by_a, by_b] = [(); 2].map(|()| FarFor::new(MEASUREMENTS as usize));
+        a.paths.probe = Arc::new(by_a.clone());
+        b.paths.probe = Arc::new(by_b.clone());
+        assert_eq!(tokio::join!(measured(&a, &of_a), measured(&b, &of_b)), (None, None));
+        let (by_a, by_b) = (by_a.measured(), by_b.measured());
+        assert_eq!([by_a.len(), by_b.len()], [MEASUREMENTS as usize; 2]);
+        assert_eq!(by_a[0], by_b[0]);
+        assert_ne!(by_a[1..], by_b[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_no_longer_answers_is_not_measured_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        let peer = only_peer(&a, Vec::new()).await;
+        tokio::time::pause();
+        let twice = FarFor::new(2);
+        a.paths.probe = Arc::new(twice.clone());
+        assert_eq!(measured(&a, &peer).await, None);
+        assert_eq!(twice.measured().len(), 3);
     }
 
     /// Connects to a peer as a daemon does, and then finds it near, however long this machine takes to answer.
