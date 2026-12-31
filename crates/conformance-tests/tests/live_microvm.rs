@@ -687,15 +687,15 @@ impl Networks {
         let bridge = &networks.bridge;
         on_host(&format!(
             "ip netns add {bridge}; ip -n {bridge} link add bridge type bridge; ip -n {bridge} link set bridge up
-             ip -n {bridge} address add 10.78.0.1/24 dev bridge"
+             ip -n {bridge} address add 192.0.2.1/24 dev bridge"
         ));
         for (pod, number) in networks.pods.iter().zip([2, 3]) {
             on_host(&format!(
                 "ip netns add {pod}; ip -n {pod} link add eth0 mtu 1400 type veth peer name port{number} netns {bridge}
                  ip -n {bridge} link set port{number} master bridge up
-                 ip -n {pod} address add 10.78.0.{number}/24 dev eth0
+                 ip -n {pod} address add 192.0.2.{number}/24 dev eth0
                  ip -n {pod} link set eth0 up
-                 ip -n {pod} route add default via 10.78.0.1"
+                 ip -n {pod} route add default via 192.0.2.1"
             ));
         }
         networks
@@ -719,7 +719,7 @@ impl Drop for Networks {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots two microVMs: see the head of this file"]
 async fn microvms_are_reached_on_the_addresses_of_the_namespaces_they_stand_for() {
-    const ADDRESS: &str = "10.78.0.2:7001";
+    const ADDRESS: &str = "192.0.2.2:7001";
     // First, because the kernel module of the tunnel adds a device to every network namespace.
     let host = Host::with_tunnel("pods").await;
     let networks = Networks::new();
@@ -728,7 +728,7 @@ async fn microvms_are_reached_on_the_addresses_of_the_namespaces_they_stand_for(
     let (server, client) = (host.boot_in("server", path(0)).await, host.boot_in("client", path(1)).await);
 
     let network = host.sh(&client, "ip address show dev eth0; ip route").await;
-    for has in ["mtu 1400", "10.78.0.3/24", "default via 10.78.0.1 dev eth0"] {
+    for has in ["mtu 1400", "192.0.2.3/24", "default via 192.0.2.1 dev eth0"] {
         assert!(network.contains(has), "{has}: {network}");
     }
     // The tunnel of the host gives other microVMs an interface with such an address.
