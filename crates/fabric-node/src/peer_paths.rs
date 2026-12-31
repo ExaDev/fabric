@@ -1,6 +1,7 @@
 //! Paths between this host and its peers: the addresses the host advertises, the order in which the addresses of a peer are tried, and the direct links that are measured before traffic needs them. `overwire` decides all of it from the medium that linkd reports for each interface.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,6 +35,27 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(2);
 pub(crate) struct DirectPath {
     pub(crate) tier: UnderlayTier,
     pub(crate) rtt_us: u64,
+}
+
+/// Why a peer has no direct link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoLink {
+    /// None of its addresses is one that counts.
+    NoAddress,
+    /// None of them answered.
+    NoAnswer,
+    /// The shortest round trip is not under [`DIRECT_LINK_RTT`].
+    Slow(Duration),
+}
+
+impl fmt::Display for NoLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAddress => write!(f, "none of its addresses is on such a link"),
+            Self::NoAnswer => write!(f, "it does not answer"),
+            Self::Slow(rtt) => write!(f, "its fastest answer took {rtt:?}, and the limit is {DIRECT_LINK_RTT:?}"),
+        }
+    }
 }
 
 /// How often [`PeerPaths::measure`] measures a peer that answers too slowly. A delay only ever adds to the length of a link, so the shortest round trip is the nearest to it.
@@ -172,18 +194,18 @@ impl PeerPaths {
         self.router().forget_peer(peer);
     }
 
-    /// Measures every direct address of each of `peers` at the same time, and returns for each the nearest one that is closer than [`DIRECT_LINK_RTT`], in the same order. A peer that answers too slowly is measured again for a while, because one of the hosts may be busy.
+    /// Measures every direct address of each of `peers` at the same time, and returns for each the nearest one that is closer than [`DIRECT_LINK_RTT`], or why there is none, in the same order. A peer that answers too slowly is measured again for a while, because one of the hosts may be busy.
     ///
     /// The medium of an address decides whether it is direct, since a tunnel to a host nearby also answers quickly. A loopback address that this host is connected at is direct as well, although no interface leads to it.
     pub(crate) async fn measure(
         &self,
         peers: &[PeerEntry],
-    ) -> FabricResult<Vec<Option<DirectPath>>> {
+    ) -> FabricResult<Vec<Result<DirectPath, NoLink>>> {
         self.measure_where(peers, |_, _| true).await
     }
 
     /// The same as [`Self::measure`] for the links that are on a cable at both ends.
-    pub(crate) async fn measure_wired(&self, peers: &[PeerEntry]) -> FabricResult<Vec<Option<DirectPath>>> {
+    pub(crate) async fn measure_wired(&self, peers: &[PeerEntry]) -> FabricResult<Vec<Result<DirectPath, NoLink>>> {
         self.measure_where(peers, |peer, known| self.is_wired(peer, known)).await
     }
 
@@ -204,7 +226,7 @@ impl PeerPaths {
         &self,
         peers: &[PeerEntry],
         counts: impl Fn(&PeerMeta, &UnderlayAddr) -> bool,
-    ) -> FabricResult<Vec<Option<DirectPath>>> {
+    ) -> FabricResult<Vec<Result<DirectPath, NoLink>>> {
         let peers: Vec<_> = peers
             .iter()
             .map(|peer| {
@@ -222,7 +244,7 @@ impl PeerPaths {
             tokio::time::sleep(MEASUREMENT_PAUSE).await;
             outcomes.extend(self.probe(&slow).await?);
         }
-        Ok(peers.iter().map(|peer| nearest(peer, &outcomes)).collect())
+        Ok(peers.iter().map(|peer| nearest(peer, &outcomes).ok_or_else(|| no_link(peer, &outcomes))).collect())
     }
 
     /// Measures every direct address of each of `peers` once, at the same time.
@@ -309,6 +331,15 @@ fn nearest(peer: &PeerUnderlays, outcomes: &[ProbeOutcome]) -> Option<DirectPath
             })
         })
         .min_by_key(|path| path.rtt_us)
+}
+
+/// Why none of `outcomes` is a direct link to `peer`.
+fn no_link(peer: &PeerUnderlays, outcomes: &[ProbeOutcome]) -> NoLink {
+    if peer.underlays.is_empty() {
+        return NoLink::NoAddress;
+    }
+    let of_peer = outcomes.iter().filter(|outcome| outcome.peer == peer.peer);
+    of_peer.filter_map(|outcome| outcome.rtt.as_ref().ok().copied()).min().map_or(NoLink::NoAnswer, NoLink::Slow)
 }
 
 fn micros(rtt: Duration) -> u64 {
@@ -461,11 +492,9 @@ impl FabricDaemon {
                 .cloned(),
         );
         let mut found = peers.iter().zip(self.paths.measure(&peers).await?);
-        let link = found.next().and_then(|(_, link)| link).ok_or_else(|| {
-            FabricError::Denied(format!(
-                "no direct link to the shadow peer '{}' answers within {DIRECT_LINK_RTT:?}",
-                shadow.meta.node_name
-            ))
+        let (_, link) = found.next().ok_or_else(|| FabricError::InvalidState("the shadow peer was not measured".into()))?;
+        let link = link.map_err(|why| {
+            FabricError::Denied(format!("no direct link to the shadow peer '{}': {why}", shadow.meta.node_name))
         })?;
         let mut domains: BTreeSet<&str> =
             [&self.host_caps.storage_domain, &shadow.meta.storage_domain].into_iter().flatten().map(String::as_str).collect();
@@ -476,7 +505,7 @@ impl FabricDaemon {
             storage_domains: 0,
         };
         for (peer, link) in found {
-            if let Some(link) = link {
+            if let Ok(link) = link {
                 links.max_rtt_us = links.max_rtt_us.max(link.rtt_us);
                 links.witnesses.push(peer.meta.node_name.clone());
                 domains.extend(peer.meta.storage_domain.as_deref());
@@ -600,7 +629,7 @@ pub(crate) mod tests {
 
     async fn measured(daemon: &FabricDaemon, peer: &PeerEntry) -> Option<DirectPath> {
         let peers = std::slice::from_ref(peer);
-        daemon.paths.measure(peers).await.unwrap()[0]
+        daemon.paths.measure(peers).await.unwrap()[0].ok()
     }
 
     fn advertised(tier: UnderlayTier, addr: &str) -> UnderlayAddr {
@@ -686,7 +715,7 @@ pub(crate) mod tests {
                 let peers = std::slice::from_ref(&peer);
                 let wired = host.paths.measure_wired(peers).await.unwrap()[0];
                 let what = format!("{:?} to {:?}", host.paths.local.borrow()[1].medium, peer.meta.wifi_interfaces);
-                assert_eq!(wired.is_some(), is_wired_there && *is_wired_here, "{what}");
+                assert_eq!(wired.is_ok(), is_wired_there && *is_wired_here, "{what}");
                 assert!(measured(host, &peer).await.is_some(), "{what}");
             }
         }

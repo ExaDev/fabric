@@ -1332,7 +1332,7 @@ impl FabricDaemon {
                 }
             };
             for (p, link) in all_peers.iter().zip(links) {
-                let Some(link) = link else { continue };
+                let Ok(link) = link else { continue };
                 direct_under_2ms += 1;
                 let has_core_vmm = p.meta.arch == std::env::consts::ARCH
                     && p.meta

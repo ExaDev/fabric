@@ -256,7 +256,7 @@ impl FabricDaemon {
             |peer: &PeerEntry| peer.check_understands(PeerFrameOp::GangMember).is_ok() && !self.is_closed(&peer.meta);
         let peers: Vec<PeerEntry> = self.member_entries().await.into_iter().filter(takes_part).collect();
         let links = self.paths.measure_wired(&peers).await?;
-        Ok(peers.into_iter().zip(links).filter_map(|(peer, link)| link.map(|_| peer)).collect())
+        Ok(peers.into_iter().zip(links).filter_map(|(peer, link)| link.is_ok().then_some(peer)).collect())
     }
 
     /// Lock room for `request` on some of this host and `candidates`, and have it held.
@@ -430,15 +430,21 @@ impl FabricDaemon {
 
     /// Fails with `Denied` unless this host has a direct link by cable to each other one of `hosts`.
     async fn check_links(&self, hosts: &[HostId]) -> FabricResult<()> {
-        let others: Vec<HostId> = hosts.iter().copied().filter(|host| *host != self.identity.host_id).collect();
+        let node = &self.identity.node_name;
         let peers: Vec<PeerEntry> = {
             let known = self.peers.lock().await;
-            others.iter().filter_map(|host| known.get(host).cloned()).collect()
+            let others = hosts.iter().filter(|host| **host != self.identity.host_id);
+            let entry = |host: &HostId| {
+                let unknown = || FabricError::Denied(format!("{node} does not know a host of the gang: {host:?}"));
+                known.get(host).cloned().ok_or_else(unknown)
+            };
+            others.map(entry).collect::<FabricResult<_>>()?
         };
-        let links = self.paths.measure_wired(&peers).await?;
-        if peers.len() < others.len() || links.iter().any(Option::is_none) {
-            let node = &self.identity.node_name;
-            return Err(FabricError::Denied(format!("{node} has no direct link by cable to every other host of the gang")));
+        for (peer, link) in peers.iter().zip(self.paths.measure_wired(&peers).await?) {
+            link.map_err(|why| {
+                let other = &peer.meta.node_name;
+                FabricError::Denied(format!("{node} has no direct link by cable to {other}, which is in the same gang: {why}"))
+            })?;
         }
         Ok(())
     }
@@ -446,6 +452,8 @@ impl FabricDaemon {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use overwire::DIRECT_LINK_RTT;
+
     use super::*;
     use crate::daemon::tests::{enrolled_pair, enrolled_pair_on, track_fake_vm};
     use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
@@ -624,6 +632,39 @@ mod tests {
         assert!(a.gang_candidates().await.unwrap().is_empty());
         denied(a.reserve_gang(&request(&a, &["one", "two"])).await, "no direct link from the arbiter");
         assert_eq!(a.reserve_gang(&request(&a, &["alone"])).await.unwrap().nodes, ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_host_says_which_member_it_has_no_link_to_and_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let [_a, mut b, c] = three_hosts(dir.path()).await;
+        let [here, other] = [&b, &c].map(|host| host.identity.host_id);
+        let why = async |b: &FabricDaemon, other| match b.check_links(&[here, other]).await {
+            Err(FabricError::Denied(why)) => why,
+            outcome => panic!("{outcome:?}"),
+        };
+        b.check_links(&[here, other]).await.unwrap();
+
+        let stranger = HostId([7; 32]);
+        assert_eq!(why(&b, stranger).await, format!("b does not know a host of the gang: {stranger:?}"));
+
+        let no_link = "b has no direct link by cable to c, which is in the same gang: ";
+        let answers_at = {
+            // Nothing listens there once this is dropped.
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let mut peers = b.peers.lock().await;
+            std::mem::replace(&mut peers.get_mut(&other).unwrap().connect_addr, gone.to_string())
+        };
+        assert_eq!(why(&b, other).await, format!("{no_link}it does not answer"));
+        b.peers.lock().await.get_mut(&other).unwrap().connect_addr = answers_at;
+
+        none_near(&mut b);
+        let slow = why(&b, other).await;
+        assert!(slow.starts_with(&format!("{no_link}its fastest answer took ")), "{slow}");
+        assert!(slow.ends_with(&format!(", and the limit is {DIRECT_LINK_RTT:?}")), "{slow}");
+
+        on_wifi(&mut b).await;
+        assert_eq!(why(&b, other).await, format!("{no_link}none of its addresses is on such a link"));
     }
 
     #[tokio::test]
