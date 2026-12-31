@@ -6,6 +6,7 @@ use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
 
+use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_guest_init::otlp::OTLP_PORTS;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, parse_host_id_hex};
 use fabric_node::routes::Route;
@@ -39,7 +40,7 @@ async fn export(address: SocketAddr, number: u64) -> String {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all((head + &body).as_bytes()).await.unwrap();
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.unwrap();
+    ends_within(STEP_LIMIT, &address, stream.read_to_string(&mut answer)).await.unwrap();
     answer
 }
 
