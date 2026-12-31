@@ -207,7 +207,8 @@ impl FabricDaemon {
         }
     }
 
-    async fn ask_to(&self, vm_id_hex: &str, request: &GuestAgentReq, limit: Duration) -> FabricResult<()> {
+    /// Send the guest agent of a local VM a request that it answers with `Ack` within `limit`.
+    pub(crate) async fn ask_to(&self, vm_id_hex: &str, request: &GuestAgentReq, limit: Duration) -> FabricResult<()> {
         timeout(limit, self.tell_guest(vm_id_hex, request))
             .await
             .unwrap_or_else(|_| Err(FabricError::Transport("the guest did not answer in time".into())))

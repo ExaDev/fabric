@@ -323,6 +323,25 @@ fn fs_device(tag: &str, socket: &Path) -> Value {
     })
 }
 
+/// The major and minor version of the first `virtiofsd` that does not lose what a guest asks just as it goes on after a pause (<https://github.com/rust-vmm/vhost/pull/343>). The guest waits for the answer for ever, and so does all that uses the same directory afterwards.
+const KEEPS_REQUESTS: (u32, u32) = (1, 14);
+
+/// Fails unless what `virtiofsd --version` printed is of one that a guest can go on with after a pause.
+fn check_can_go_on(printed: &str) -> FabricResult<()> {
+    let version = printed.trim().trim_start_matches("virtiofsd ");
+    let mut numbers = version.split('.').map(str::parse);
+    let (Some(Ok(major)), Some(Ok(minor))) = (numbers.next(), numbers.next()) else {
+        return Err(FabricError::InvalidState(format!("'{version}' is not a version of virtiofsd")));
+    };
+    if (major, minor) >= KEEPS_REQUESTS {
+        return Ok(());
+    }
+    let (major, minor) = KEEPS_REQUESTS;
+    Err(FabricError::Unsupported(format!(
+        "virtiofsd {version} can lose a request of a guest that goes on after a pause: use {major}.{minor}.0 or later and start the microVM again"
+    )))
+}
+
 /// A command that runs `virtiofsd` with only the bind of `source` on `mount_point` in its mount namespace, read-only if `read_only`. The bind is gone when the process ends, and nothing outside it, such as the removal of the directory of the VM, can reach `source` through it.
 fn virtiofsd_with_bind(source: &Path, mount_point: &Path, read_only: bool) -> Command {
     const BIND_AND_RUN: &str = r#"
@@ -796,6 +815,23 @@ impl CloudHypervisorDriver {
         Ok((sock_path, child))
     }
 
+    /// Fails if a pause of the VM could be the end of what it shares with this host.
+    async fn check_helpers(&self, vm_id: [u8; 16]) -> FabricResult<()> {
+        let running: Vec<u32> = {
+            let mut slots = self.slots.lock().await;
+            let slot = slots.get_mut(&vm_id).ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            slot.helper_children.retain_mut(|helper| !matches!(helper.try_wait(), Ok(Some(_))));
+            slot.helper_children.iter().filter_map(Child::id).collect()
+        };
+        for pid in running {
+            // The file that it was started from can be of another version by now.
+            let printed = Command::new(format!("/proc/{pid}/exe")).arg("--version").output().await;
+            let printed = printed.map_err(|e| FabricError::Transport(format!("ask virtiofsd for its version: {e}")))?;
+            check_can_go_on(&String::from_utf8_lossy(&printed.stdout))?;
+        }
+        Ok(())
+    }
+
     /// End `child` with the VM.
     async fn keep_helper(&self, vm_id: [u8; 16], mut child: Child) -> FabricResult<()> {
         let mut slots = self.slots.lock().await;
@@ -1183,12 +1219,13 @@ impl CloudHypervisorDriver {
     ///
     /// # Errors
     ///
-    /// When `name` is not the name of a directory, the VMM refuses, or the files cannot be written. The directory is not there then.
+    /// When `name` is not the name of a directory, the guest could not go on with its `virtiofsd`, the VMM refuses, or the files cannot be written. The directory is not there then.
     pub async fn capture(&self, vm_id: [u8; 16], name: &str, disk: Option<(&Path, &str)>) -> FabricResult<PathBuf> {
         let mut parts = Path::new(name).components();
         if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(only)), None) if only == name) {
             return Err(FabricError::InvalidState(format!("'{name}' cannot be the name of a snapshot")));
         }
+        self.check_helpers(vm_id).await?;
         let dir = self.slot_dir(vm_id).await?.join("snapshots").join(name);
         let client = self.api_client(vm_id).await?;
         // The VMM writes only files that are not there.
@@ -1547,6 +1584,15 @@ mod tests {
         replace_taps(&mut nets, "fabric", &[("bridge".into(), String::new())]);
         // The last one has no tap here, and the VMM says so.
         assert_eq!(nets, [net("fabric", &mac.to_uppercase()), net("bridge", bridge), net("old", bridge)]);
+    }
+
+    #[test]
+    fn a_virtiofsd_that_loses_requests_after_a_pause_is_refused() {
+        for keeps in ["virtiofsd 1.14.0\n", "virtiofsd 1.15.0\n", "virtiofsd 2.0.0\n"] {
+            check_can_go_on(keeps).unwrap();
+        }
+        assert!(matches!(check_can_go_on("virtiofsd 1.13.2\n"), Err(FabricError::Unsupported(why)) if why.contains("1.13.2")));
+        assert!(matches!(check_can_go_on("QEMU"), Err(FabricError::InvalidState(_))));
     }
 
     #[test]

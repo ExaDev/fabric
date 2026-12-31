@@ -271,6 +271,8 @@ jobs:
       CLOUD_HYPERVISOR_SHA256: ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
       KERNEL_VERSION: ch-release-v7.2.8-20261223
       KERNEL_SHA256: e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf
+      VIRTIOFSD_URL: https://gitlab.com/-/project/21523468/uploads/6b2e3aa5a9eca867555753993fcaf407/virtiofsd-v1.15.0.zip
+      VIRTIOFSD_SHA256: e31a0a22e811d30a24d528b7082f1b46ca2564cec1c4980d7c85306c717744c7
       CNI_PLUGINS_VERSION: v1.10.0
       CNI_PLUGINS_SHA256: ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
     steps:
@@ -297,7 +299,12 @@ jobs:
           printf '%s  %s\n' "$CNI_PLUGINS_SHA256" cni-plugins.tgz | sha256sum --check
           mkdir cni-plugins && tar --extract --gzip --file cni-plugins.tgz --directory cni-plugins ./bridge ./host-local
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap busybox-static e2fsprogs grub-common grub-efi-amd64-bin mtools musl-tools ovmf qemu-system-x86 virtiofsd
+          sudo apt-get install --yes bubblewrap busybox-static e2fsprogs grub-common grub-efi-amd64-bin mtools musl-tools ovmf qemu-system-x86 unzip
+          # The one of the distribution can miss a request of a guest that goes on after a pause, which then waits for ever.
+          curl --fail --silent --show-error --location --output virtiofsd.zip "$VIRTIOFSD_URL"
+          printf '%s  %s\n' "$VIRTIOFSD_SHA256" virtiofsd.zip | sha256sum --check
+          unzip -j virtiofsd.zip
+          sudo install --mode 755 virtiofsd /usr/libexec/virtiofsd
           echo "FABRIC_TEST_KERNEL=$dir/kernel" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_KERNEL_IPV6=$RUNNER_TEMP/guest-kernel/bzImage" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_CNI_PLUGINS=$dir/cni-plugins" >> "$GITHUB_ENV"
