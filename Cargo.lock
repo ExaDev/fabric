@@ -454,8 +454,8 @@ dependencies = [
 
 [[package]]
 name = "cascade-leasefs"
-version = "0.2.15"
-source = "git+https://github.com/ExaDev/cascade.git?rev=4e06bc6e417ca82cc4bf09641498833298d4b753#4e06bc6e417ca82cc4bf09641498833298d4b753"
+version = "0.2.16"
+source = "git+https://github.com/ExaDev/cascade.git?rev=7a8745f8c98a86b2bd2fea527e956f08af1875b9#7a8745f8c98a86b2bd2fea527e956f08af1875b9"
 dependencies = [
  "async-trait",
  "blake3",
@@ -473,8 +473,8 @@ dependencies = [
 
 [[package]]
 name = "cascade-presenter-fuse"
-version = "0.2.15"
-source = "git+https://github.com/ExaDev/cascade.git?rev=4e06bc6e417ca82cc4bf09641498833298d4b753#4e06bc6e417ca82cc4bf09641498833298d4b753"
+version = "0.2.16"
+source = "git+https://github.com/ExaDev/cascade.git?rev=7a8745f8c98a86b2bd2fea527e956f08af1875b9#7a8745f8c98a86b2bd2fea527e956f08af1875b9"
 dependencies = [
  "anyhow",
  "async-trait",
