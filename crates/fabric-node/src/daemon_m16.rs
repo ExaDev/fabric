@@ -1459,6 +1459,8 @@ impl FabricDaemon {
         if let Some(class) = class {
             qos::mark(&stream, class).map_err(|e| FabricError::Transport(format!("mark the connection to {addr}: {e}")))?;
         }
+        #[cfg(test)]
+        self.sent_as.lock().unwrap().push((op, class));
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let env = sign_peer_frame(&self.identity, req_id, op, payload);
         let raw = minicbor::to_vec(&env)

@@ -2370,6 +2370,10 @@ const PEER_CHANNEL: &str = "peer-tcp";
 
 type RootfsSyncSig = (u64, Option<std::time::SystemTime>, Digest32, u64);
 
+/// A request to a peer, and the class that its connection was marked with.
+#[cfg(test)]
+pub(crate) type SentAs = (PeerFrameOp, Option<fabric_traits::QosClass>);
+
 /// Long-running cluster daemon owning CAS storage, identity anchor, peer TCP RPC,
 /// live/warm microVM drivers, and the local Unix control socket (`fabricd.sock`).
 #[derive(Clone)]
@@ -2401,6 +2405,9 @@ pub struct FabricDaemon {
     /// The hosts that this one does not reach, as if the network were split.
     #[cfg(test)]
     pub(crate) cut_off: Arc<std::sync::Mutex<BTreeSet<HostId>>>,
+    /// The requests that this host sent to peers.
+    #[cfg(test)]
+    pub(crate) sent_as: Arc<std::sync::Mutex<Vec<SentAs>>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
     pub(crate) swap_shards: Arc<crate::swap_tier::SwapShardHost>,
     /// The warm microVMs for the commands of peers. The task that maintains them owns the pool, which has a clone of this daemon.
@@ -2722,6 +2729,8 @@ impl FabricDaemon {
             workspaces: Arc::default(),
             #[cfg(test)]
             cut_off: Arc::default(),
+            #[cfg(test)]
+            sent_as: Arc::default(),
             swap_tier,
             swap_shards,
             warm_pool: Weak::new(),

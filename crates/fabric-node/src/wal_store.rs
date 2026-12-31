@@ -307,16 +307,21 @@ mod tests {
     /// The same with the names of their sites.
     async fn enrolled_at(dir: &Path, sites: &[Option<&str>]) -> Vec<FabricDaemon> {
         let mut daemons: Vec<FabricDaemon> = Vec::new();
-        for (node, site) in sites.iter().enumerate() {
-            let daemon = start(dir, node, *site).await;
-            for other in &daemons {
-                other.enroll_peer(daemon.identity().host_id).await.unwrap();
-                daemon.enroll_peer(other.identity().host_id).await.unwrap();
-                daemon.join_peer(&other.listen_addr().to_string()).await.unwrap();
-            }
-            daemons.push(daemon);
+        for site in sites {
+            enrol_one_more(dir, &mut daemons, *site).await;
         }
         daemons
+    }
+
+    /// Start another daemon at `site`, and enrol it with all of `daemons`.
+    async fn enrol_one_more(dir: &Path, daemons: &mut Vec<FabricDaemon>, site: Option<&str>) {
+        let daemon = start(dir, daemons.len(), site).await;
+        for other in daemons.iter() {
+            other.enroll_peer(daemon.identity().host_id).await.unwrap();
+            daemon.enroll_peer(other.identity().host_id).await.unwrap();
+            daemon.join_peer(&other.listen_addr().to_string()).await.unwrap();
+        }
+        daemons.push(daemon);
     }
 
     fn payload(seed: u64, len: usize) -> Vec<u8> {
@@ -671,6 +676,32 @@ mod tests {
         }
         assert!(daemons[5].cas_get(digest).await.unwrap() == write);
         for daemon in &daemons[5..] {
+            daemon.shutdown();
+        }
+    }
+
+    /// No shard is ever lost here, so nothing but the spreading moves one of a stripe that is there.
+    #[tokio::test]
+    async fn stripes_go_to_a_new_site_as_idle_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut daemons = enrolled_at(tmp.path(), &TWO_SITES[..5]).await;
+        daemons[0].cas_put(&payload(0, 30_000)).await.unwrap();
+        let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+        assert_eq!(daemons[0].compact_wal_once(aged).await.unwrap().stripes, 1);
+        for daemon in &daemons {
+            daemon.sent_as.lock().unwrap().clear();
+        }
+
+        for site in &TWO_SITES[5..] {
+            enrol_one_more(tmp.path(), &mut daemons, *site).await;
+        }
+        wait_for_shards(&daemons, |shards| shards[..5].iter().sum::<usize>() == 2 && shards[5..] == [1, 1]).await;
+        for (node, daemon) in daemons.iter().enumerate() {
+            for (op, class) in daemon.sent_as.lock().unwrap().iter() {
+                if matches!(op, PeerFrameOp::WalStore | PeerFrameOp::WalStoreBackground) {
+                    assert_eq!(*class, Some(QosClass::P5BackgroundScrub), "{op:?} of n{node}");
+                }
+            }
             daemon.shutdown();
         }
     }
