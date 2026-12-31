@@ -213,8 +213,11 @@ busybox poweroff -f
                     .insert("/bin/busybox".into(), (0o755, fs::read(value)?));
             }
         }
-        for file in std::env::split_paths(&std::env::var_os("EXTRA_FILES").unwrap_or_default()) {
-            files.take(&file)?;
+        // An empty list would be one empty path.
+        if let Some(extra) = std::env::var_os("EXTRA_FILES") {
+            for file in std::env::split_paths(&extra) {
+                files.take(&file)?;
+            }
         }
         // The directory that Cargo runs a test in is not there.
         let program = fs::canonicalize(program)?;
