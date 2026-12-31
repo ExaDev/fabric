@@ -73,7 +73,7 @@ use crate::usage_receipts::parse_vm_id;
 use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
-/// Age at which a non-shadow core.vmm migration staging entry is reaped.
+/// How long after the last request of its source a non-shadow core.vmm migration staging entry is reaped.
 const CORE_VMM_STAGING_STALE_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, Encode, Decode)]
@@ -268,9 +268,21 @@ pub(crate) struct CoreVmmMigStaging {
     #[cfg(not(unix))]
     pub fleet_listener: Option<()>,
     pub serial_log: PathBuf,
-    pub created_at_boot_ms: u64,
+    /// When the source last sent something for this, on the boot clock.
+    pub last_request_boot_ms: u64,
     pub for_shadow: bool,
     pub origin: GuestOrigin,
+}
+
+/// What `sender` has staged as `mig_id`, which its request keeps from being reaped.
+pub(crate) fn staged_by<'a>(
+    staging: &'a mut std::collections::BTreeMap<String, CoreVmmMigStaging>,
+    mig_id: &str,
+    sender: HostId,
+) -> Option<&'a mut CoreVmmMigStaging> {
+    let staged = staging.get_mut(mig_id).filter(|staged| staged.source_host == sender)?;
+    staged.last_request_boot_ms = BootTime::now().as_millis();
+    Some(staged)
 }
 
 /// A `core.vmm` VM that goes on on this host from a snapshot.
@@ -802,7 +814,7 @@ impl FabricDaemon {
     }
 
     /// Reaps staging entries as of `now_ms` on the boot clock: shadow entries with no active shadow
-    /// session, and non-shadow entries at least [`CORE_VMM_STAGING_STALE_MS`] old.
+    /// session, and non-shadow entries whose source sent nothing for [`CORE_VMM_STAGING_STALE_MS`].
     pub(crate) async fn reap_stale_core_vmm_staging_at(&self, now_ms: u64) {
         let active_shadow_mig_ids: std::collections::BTreeSet<String> = self
             .shadow_sessions
@@ -820,7 +832,7 @@ impl FabricDaemon {
                     if cst.for_shadow {
                         !active_shadow_mig_ids.contains(*mig_id)
                     } else {
-                        now_ms.saturating_sub(cst.created_at_boot_ms) >= CORE_VMM_STAGING_STALE_MS
+                        now_ms.saturating_sub(cst.last_request_boot_ms) >= CORE_VMM_STAGING_STALE_MS
                     }
                 })
                 .map(|(k, _)| k.clone())
@@ -1002,7 +1014,7 @@ impl FabricDaemon {
             fleet_socket,
             fleet_listener,
             serial_log,
-            created_at_boot_ms: BootTime::now().as_millis(),
+            last_request_boot_ms: BootTime::now().as_millis(),
             for_shadow: new.for_shadow,
             origin: new.origin,
         })
@@ -1014,8 +1026,8 @@ impl FabricDaemon {
         req: CoreVmmMigRamPagesReq,
     ) -> FabricResult<()> {
         let (snap_dir, mem_bytes, disk_path_opt, disk_size) = {
-            let guard = self.core_vmm_mig_staging.lock().await;
-            let Some(st) = guard.get(&req.mig_id).filter(|staged| staged.source_host == sender) else {
+            let mut guard = self.core_vmm_mig_staging.lock().await;
+            let Some(st) = staged_by(&mut guard, &req.mig_id, sender) else {
                 drop(guard);
                 let promoted = self
                     .shadow_sessions
@@ -1490,7 +1502,16 @@ impl FabricDaemon {
             .map(|st| (!st.unmodified).then(|| st.workspace_dir.clone()))?;
         // Before the staging is taken, so that a failure leaves it to be reaped while the VM runs on at its source.
         if let (Some(dir), Some(ws)) = (staged_workspace, &req.workspace_manifest) {
-            self.hydrate_workspace_dir(&dir, owner_store(false), ws).await?;
+            let mut hydrated = std::pin::pin!(self.hydrate_workspace_dir(&dir, owner_store(false), ws));
+            loop {
+                // The source waits for this host now, however long the workspace takes.
+                staged_by(&mut *self.core_vmm_mig_staging.lock().await, &req.mig_id, sender);
+                let part = Duration::from_millis(CORE_VMM_STAGING_STALE_MS / 4);
+                if let Ok(done) = tokio::time::timeout(part, &mut hydrated).await {
+                    done?;
+                    break;
+                }
+            }
         }
         let st = self.core_vmm_mig_staging.lock().await.remove(&req.mig_id).ok_or_else(unknown)?;
         let persist_rec = st.persistent.then(|| {
@@ -3171,7 +3192,7 @@ pub(crate) mod tests {
         state_dir: &Path,
         id: &str,
         for_shadow: bool,
-        created_at_boot_ms: u64,
+        last_request_boot_ms: u64,
         room: GuestRoom,
     ) -> CoreVmmMigStaging {
         let slot_dir = state_dir.join("core-vmm").join(id);
@@ -3201,7 +3222,7 @@ pub(crate) mod tests {
             fleet_socket: None,
             fleet_listener: None,
             serial_log: slot_dir.join("serial.log"),
-            created_at_boot_ms,
+            last_request_boot_ms,
             for_shadow,
             origin: origin_on("a", VcpuElasticityMode::Fixed),
         }
@@ -3241,6 +3262,40 @@ pub(crate) mod tests {
         assert!(dir.path().join("core-vmm/cccc3333").exists());
         assert!(daemon.core_vmm_mig_staging.lock().await.contains_key("mig-active-shadow"));
         daemon.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_move_is_reaped_only_once_its_source_is_silent() {
+        use crate::daemon::tests::enrolled_pair;
+        use crate::daemon_swap::SwapHandoverReq;
+        use crate::node_bound::tests::{short_dir, staged_core_vmm_app};
+        use crate::ram_by_digest::RamByDigestReq;
+
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let source = a.identity().host_id;
+        let pages = CoreVmmMigRamPagesReq { mig_id: "move".into(), round: 0, pages: Vec::new(), disk_blocks: None, virtio_mem_chunk: None };
+        let digests = RamByDigestReq { mig_id: "move".into(), pages: Vec::new() };
+        let swap = SwapHandoverReq::Import { mig_id: "move".into(), extents: Vec::new() };
+        let requests = [
+            (PeerFrameOp::CoreVmmMigRamPages, minicbor::to_vec(&pages).unwrap()),
+            (PeerFrameOp::RamByDigest, minicbor::to_vec(&digests).unwrap()),
+            (PeerFrameOp::SwapHandover, minicbor::to_vec(&swap).unwrap()),
+        ];
+        for (number, (op, payload)) in (1..).zip(requests) {
+            let mut staged = staged_core_vmm_app(b, source, false).await;
+            // Not so long ago that a daemon reaps it by itself during the test.
+            let before = BootTime::now().as_millis().saturating_sub(CORE_VMM_STAGING_STALE_MS / 2);
+            staged.last_request_boot_ms = before;
+            b.core_vmm_mig_staging.lock().await.insert("move".into(), staged);
+            b.handle_peer_envelope(sign_peer_frame(a.identity(), number, op, payload)).await.unwrap();
+
+            b.reap_stale_core_vmm_staging_at(before + CORE_VMM_STAGING_STALE_MS).await;
+            assert!(b.core_vmm_mig_staging.lock().await.contains_key("move"), "{op:?} does not keep the move");
+            b.reap_stale_core_vmm_staging_at(BootTime::now().as_millis() + CORE_VMM_STAGING_STALE_MS).await;
+            assert!(b.core_vmm_mig_staging.lock().await.is_empty(), "{op:?} keeps the move for ever");
+        }
     }
 
     #[test]

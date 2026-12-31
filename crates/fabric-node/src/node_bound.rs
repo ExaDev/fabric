@@ -280,7 +280,7 @@ pub(crate) mod tests {
             fleet_socket: None,
             fleet_listener: None,
             serial_log: dir.join("serial.log"),
-            created_at_boot_ms: BootTime::now().as_millis(),
+            last_request_boot_ms: BootTime::now().as_millis(),
             for_shadow,
             origin: origin_on("a", VcpuElasticityMode::Fixed),
         }
