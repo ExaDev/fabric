@@ -40,7 +40,9 @@ use crate::lease_grant::{AUTHORITIES, LeaseKey};
 use crate::vm_lease::{Decided, vm_key};
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
-use crate::qos;
+use crate::peer_link::check_sender;
+#[cfg(unix)]
+use crate::peer_link::PeerStream;
 #[cfg(unix)]
 use crate::resumable::{GuestReader, GuestWriter, new_stream_id};
 use crate::ssh_proxy::{VmTcpProxyReq, derive_vm_mac};
@@ -1240,7 +1242,7 @@ impl FabricDaemon {
     #[cfg(unix)]
     pub(crate) async fn serve_remote_vm_tcp_proxy_upgrade(
         &self,
-        mut peer_stream: TcpStream,
+        mut peer_stream: PeerStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
         if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
@@ -1299,7 +1301,7 @@ impl FabricDaemon {
         let ack_bytes = minicbor::to_vec(&ack)
             .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
         write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
-        bridge_tcp_and_target(peer_stream, target).await;
+        bridge_peer_and_target(peer_stream, target).await;
         Ok(())
     }
 
@@ -1361,14 +1363,11 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
         for peer in peers_to_try {
             for addr in self.paths.candidates(&peer) {
-                let Ok(Ok(mut s)) =
-                    tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
-                        .await
-                else {
+                let connecting = self.links.dial(&addr, peer.meta.host_id, None, &[]);
+                let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(3), connecting).await else {
                     self.paths.record_failure(peer.meta.host_id, &addr);
                     continue;
                 };
-                let _ = s.set_nodelay(true);
                 let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
                 let env = sign_peer_frame(
                     &self.identity,
@@ -1394,7 +1393,7 @@ impl FabricDaemon {
                     .is_ok()
                     && reply.op == PeerFrameOp::Ack
                 {
-                    return Ok(TcpStreamOrUnix::Tcp(s));
+                    return Ok(TcpStreamOrUnix::Peer(Box::new(s)));
                 }
                 if reply.op == PeerFrameOp::Error {
                     last_err = FabricError::Transport(
@@ -1436,7 +1435,7 @@ impl FabricDaemon {
         Ok(local)
     }
 
-    /// Helper performing raw single-address peer RPC (used by `MultipathRouter` candidate loop).
+    /// Send `payload` to the host at `addr` alone, and return its answer. It has to be `expected_peer`, or any enrolled one without that, and another is sent nothing. Only a connection to an `expected_peer` has the marks of `class`.
     pub(crate) async fn call_peer_addr_raw(
         &self,
         addr: &str,
@@ -1449,15 +1448,17 @@ impl FabricDaemon {
         if expected_peer.is_some_and(|peer| self.cut_off.lock().unwrap().contains(&peer)) {
             return Err(FabricError::Transport(format!("connect peer {addr}: the network is split")));
         }
-        let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
-            .await
-            .map_err(|_| {
-                FabricError::Transport(format!("connect peer {addr}: timed out after 1500ms"))
-            })?
-            .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
-        let _ = stream.set_nodelay(true);
-        if let Some(class) = class {
-            qos::mark(&stream, class).map_err(|e| FabricError::Transport(format!("mark the connection to {addr}: {e}")))?;
+        let connecting = async {
+            match expected_peer {
+                Some(peer) => self.links.dial(addr, peer, class, &[]).await,
+                None => self.links.dial_anyone(addr).await,
+            }
+        };
+        let mut stream = tokio::time::timeout(Duration::from_millis(1500), connecting).await.map_err(|_| {
+            FabricError::Transport(format!("connect peer {addr}: timed out after 1500ms"))
+        })??;
+        if expected_peer.is_none() && !self.authorized_peers.is_at(&stream) {
+            return Err(FabricError::Denied(format!("the host at {addr} is not an enrolled cluster member")));
         }
         #[cfg(test)]
         self.sent_as.lock().unwrap().push((op, class));
@@ -1471,6 +1472,7 @@ impl FabricDaemon {
         let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
             .map_err(|e| FabricError::InvalidState(format!("decode peer reply: {e}")))?;
         self.authorize_peer_reply(&reply, expected_peer).await?;
+        check_sender(&stream, reply.sender_host_id)?;
         if reply.op == PeerFrameOp::Error {
             return Err(FabricError::Denied(
                 String::from_utf8_lossy(&reply.payload).into_owned(),
@@ -1483,6 +1485,8 @@ impl FabricDaemon {
 #[cfg(unix)]
 pub(crate) enum TcpStreamOrUnix {
     Tcp(TcpStream),
+    /// By way of the host that has the guest.
+    Peer(Box<PeerStream>),
     Unix(HeldStream),
 }
 
@@ -1494,6 +1498,10 @@ impl TcpStreamOrUnix {
                 let (reader, writer) = stream.into_split();
                 (Box::new(reader), Box::new(writer))
             }
+            Self::Peer(stream) => {
+                let (reader, writer) = tokio::io::split(*stream);
+                (Box::new(reader), Box::new(writer))
+            }
             Self::Unix(stream) => {
                 let (reader, writer) = stream.into_split();
                 (Box::new(reader), Box::new(writer))
@@ -1503,30 +1511,16 @@ impl TcpStreamOrUnix {
 }
 
 #[cfg(unix)]
-pub(crate) async fn bridge_tcp_and_target(a: TcpStream, b: TcpStreamOrUnix) {
-    let (mut ar, mut aw) = a.into_split();
-    match b {
-        TcpStreamOrUnix::Tcp(tb) => {
-            let (mut br, mut bw) = tb.into_split();
-            let t1 = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut ar, &mut bw).await;
-                let _ = bw.shutdown().await;
-            });
-            let _ = tokio::io::copy(&mut br, &mut aw).await;
-            let _ = aw.shutdown().await;
-            let _ = t1.await;
-        }
-        TcpStreamOrUnix::Unix(ub) => {
-            let (mut br, mut bw) = ub.into_split();
-            let t1 = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut ar, &mut bw).await;
-                let _ = bw.shutdown().await;
-            });
-            let _ = tokio::io::copy(&mut br, &mut aw).await;
-            let _ = aw.shutdown().await;
-            let _ = t1.await;
-        }
-    }
+pub(crate) async fn bridge_peer_and_target(peer: PeerStream, target: TcpStreamOrUnix) {
+    let (mut from_peer, mut to_peer) = tokio::io::split(peer);
+    let (mut from_target, mut to_target) = target.split();
+    let t1 = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_peer, &mut to_target).await;
+        let _ = to_target.shutdown().await;
+    });
+    let _ = tokio::io::copy(&mut from_target, &mut to_peer).await;
+    let _ = to_peer.shutdown().await;
+    let _ = t1.await;
 }
 
 #[cfg(test)]

@@ -54,6 +54,7 @@ use crate::offload::OffloadTarget;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
 use crate::output_hold::OutputHolds;
+use crate::peer_link::{PeerLinks, PeerStream, check_sender};
 use crate::peer_paths::{PeerPaths, ProbeOf, over_peer_frames};
 use crate::peering::PeeringGrants;
 use crate::qos;
@@ -660,7 +661,7 @@ pub enum DaemonControlReq {
         #[n(0)]
         units: i64,
     },
-    /// Replace the secrets of a running VM of this host with `secrets`, which its programs read as the files `/run/fabric/secrets/<name>`. All of them change at once, and a name that is not in `secrets` is removed. Answered with `Ack` once the files are there, or with `Error`, as for a VM of another host: the link between hosts is not encrypted.
+    /// Replace the secrets of a running VM of this host with `secrets`, which its programs read as the files `/run/fabric/secrets/<name>`. All of them change at once, and a name that is not in `secrets` is removed. Answered with `Ack` once the files are there, or with `Error`, as for a VM of another host.
     #[n(38)]
     VmReplaceSecrets {
         #[n(0)]
@@ -2380,6 +2381,7 @@ pub(crate) type SentAs = (PeerFrameOp, Option<fabric_traits::QosClass>);
 pub struct FabricDaemon {
     pub(crate) config: DaemonConfig,
     pub(crate) identity: HostIdentityAnchor,
+    pub(crate) links: Arc<PeerLinks>,
     pub(crate) host_caps: Arc<LocalHostCapabilities>,
     pub(crate) cas: Arc<dyn CasLeaseStore>,
     pub(crate) snapshots: Arc<crate::local_cas::SnapshotStore>,
@@ -2679,7 +2681,9 @@ impl FabricDaemon {
         );
         let vips = VipDirectory::new(identity.fabric_id, identity.host_id, controller.clone());
         let peering_grants = PeeringGrants::open(&config.state_dir, identity.host_id, &vips)?;
-        let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays), probe_of(&identity));
+        let links = Arc::new(PeerLinks::new(&identity)?);
+        let probe = probe_of(&identity, &links);
+        let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays), probe);
         // The first peers are to hear of the direct links, which the monitor would find only later.
         if let Err(error) = monitor.refresh().await {
             eprintln!("fabricd: cannot read the underlays of this host: {error}");
@@ -2698,6 +2702,7 @@ impl FabricDaemon {
         let shutdown_notify = Arc::new(StopSignal::default());
         let core = LivenessCore::new(
             identity.clone(),
+            Arc::clone(&links),
             Arc::clone(&authorized_peers),
             Arc::clone(&witness_leases),
             paths.clone(),
@@ -2709,6 +2714,7 @@ impl FabricDaemon {
         let mut daemon = Self {
             config: config.clone(),
             identity,
+            links,
             host_caps: Arc::new(host_caps),
             cas,
             snapshots,
@@ -2820,7 +2826,10 @@ impl FabricDaemon {
                         let d = tcp_daemon.clone();
                         tokio::spawn(async move {
                             let _ = stream.set_nodelay(true);
-                            let _ = d.serve_peer_stream(stream).await;
+                            // Whoever proves no key gets no answer.
+                            if let Ok(stream) = d.links.accept(stream).await {
+                                let _ = d.serve_peer_stream(stream).await;
+                            }
                         });
                     }
                 }
@@ -3714,7 +3723,7 @@ impl FabricDaemon {
         self.call_peer_addr_raw(addr, op, qos::class_of(op), payload, None).await
     }
 
-    pub(crate) async fn serve_peer_stream(&self, mut stream: TcpStream) -> FabricResult<()> {
+    pub(crate) async fn serve_peer_stream(&self, mut stream: PeerStream) -> FabricResult<()> {
         loop {
             let raw = match tokio::time::timeout(
                 Duration::from_secs(15),
@@ -3741,7 +3750,8 @@ impl FabricDaemon {
                 }
             };
             let req_id = env.request_id;
-            if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
+            let allowed = self.authorize_inbound_peer_frame(&env).await;
+            if let Err(e) = allowed.and_then(|()| check_sender(&stream, env.sender_host_id)) {
                 let err_env = sign_peer_frame(
                     &self.identity,
                     req_id,
@@ -7806,16 +7816,12 @@ impl FabricDaemon {
                             return Ok(());
                         }
                     };
-                    let mut peer_tcp = match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        TcpStream::connect(&target_peer.connect_addr),
-                    )
-                    .await
-                    {
+                    let connecting = self.links.dial(&target_peer.connect_addr, target_peer.meta.host_id, None, &[]);
+                    let mut peer_tcp = match tokio::time::timeout(Duration::from_secs(5), connecting).await {
                         Ok(Ok(t)) => t,
                         Ok(Err(e)) => {
                             if let Ok(b) = send_resp(GuestFleetResp::Error {
-                                message: format!("connect peer {}: {e}", target_peer.connect_addr),
+                                message: e.to_string(),
                             }) {
                                 let _ = write_framed_bytes(&mut stream, &b).await;
                             }
@@ -7833,7 +7839,6 @@ impl FabricDaemon {
                             return Ok(());
                         }
                     };
-                    let _ = peer_tcp.set_nodelay(true);
                     let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
                     let payload = minicbor::to_vec(&PeerTcpTunnelReq { vm_id, addr })
                         .map_err(|e| FabricError::InvalidState(format!("encode PeerTcpTunnel: {e}")))?;
@@ -7867,7 +7872,7 @@ impl FabricDaemon {
                         write_framed_bytes(&mut stream, &b).await?;
                     }
                     let (mut sr, mut sw) = stream.into_split();
-                    let (mut pr, mut pw) = peer_tcp.into_split();
+                    let (mut pr, mut pw) = tokio::io::split(peer_tcp);
                     let t1 = tokio::spawn(async move {
                         let _ = tokio::io::copy(&mut sr, &mut pw).await;
                         let _ = pw.shutdown().await;
@@ -7951,7 +7956,7 @@ impl FabricDaemon {
     #[cfg(unix)]
     async fn serve_remote_tcp_tunnel_upgrade(
         &self,
-        mut peer_stream: TcpStream,
+        mut peer_stream: PeerStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
         if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
@@ -8038,7 +8043,7 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
             write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
 
-            let (mut pr, mut pw) = peer_stream.into_split();
+            let (mut pr, mut pw) = tokio::io::split(peer_stream);
             let (mut gr, mut gw) = guest.into_split();
             let t1 = tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut pr, &mut gw).await;
@@ -8086,7 +8091,7 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
             write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
 
-            let (mut pr, mut pw) = peer_stream.into_split();
+            let (mut pr, mut pw) = tokio::io::split(peer_stream);
             let (mut tr, mut tw) = target.into_split();
             let t1 = tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut pr, &mut tw).await;
@@ -8102,7 +8107,7 @@ impl FabricDaemon {
     #[cfg(unix)]
     async fn serve_remote_vm_shell_upgrade(
         &self,
-        mut peer_stream: TcpStream,
+        mut peer_stream: PeerStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
         if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
@@ -8206,7 +8211,7 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
         write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
 
-        let (mut pr, mut pw) = peer_stream.into_split();
+        let (mut pr, mut pw) = tokio::io::split(peer_stream);
         let (mut gr, mut gw) = guest.into_split();
         let t1 = tokio::spawn(async move {
             let _ = tokio::io::copy(&mut pr, &mut gw).await;
@@ -8240,16 +8245,22 @@ impl FabricDaemon {
         };
         let local_id = match loc {
             VmLocation::Remote(route) => {
-                let mut peer_tcp = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    TcpStream::connect(&route.connect_addr),
-                )
-                .await
-                {
+                let owner = match self.resolve_target_peer(&route.owner_node).await {
+                    Ok(owner) => owner.meta.host_id,
+                    Err(e) => {
+                        let err = DaemonControlResp::Error { message: e.to_string() };
+                        if let Ok(b) = minicbor::to_vec(&err) {
+                            let _ = write_framed_bytes(&mut client, &b).await;
+                        }
+                        return Ok(());
+                    }
+                };
+                let connecting = self.links.dial(&route.connect_addr, owner, None, &[]);
+                let mut peer_tcp = match tokio::time::timeout(Duration::from_secs(5), connecting).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
                         let err = DaemonControlResp::Error {
-                            message: format!("connect peer {}: {e}", route.connect_addr),
+                            message: e.to_string(),
                         };
                         if let Ok(b) = minicbor::to_vec(&err) {
                             let _ = write_framed_bytes(&mut client, &b).await;
@@ -8269,7 +8280,6 @@ impl FabricDaemon {
                         return Ok(());
                     }
                 };
-                let _ = peer_tcp.set_nodelay(true);
                 let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
                 let op = if command.join_pid_namespace.is_some() {
                     PeerFrameOp::VmShellJoinPidNamespaceRemote
@@ -8304,7 +8314,7 @@ impl FabricDaemon {
                 let reply_raw = read_framed_bytes(&mut peer_tcp).await?;
                 let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
                     .map_err(|e| FabricError::InvalidState(format!("decode shell ack: {e}")))?;
-                if let Err(e) = self.authorize_peer_reply(&reply, None).await {
+                if let Err(e) = self.authorize_peer_reply(&reply, Some(owner)).await {
                     let err = DaemonControlResp::Error {
                         message: e.to_string(),
                     };
@@ -8326,7 +8336,7 @@ impl FabricDaemon {
                     .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
                 write_framed_bytes(&mut client, &ready).await?;
                 let (mut cli_r, mut cli_w) = client.into_split();
-                let (mut pr, mut pw) = peer_tcp.into_split();
+                let (mut pr, mut pw) = tokio::io::split(peer_tcp);
                 let t1 = tokio::spawn(async move {
                     let _ = tokio::io::copy(&mut cli_r, &mut pw).await;
                     let _ = pw.shutdown().await;
@@ -9250,7 +9260,8 @@ pub(crate) mod tests {
         op: PeerFrameOp,
         payload: Vec<u8>,
     ) -> PeerFrameEnvelope {
-        let mut stream = TcpStream::connect(addr).await.expect("connect peer tcp");
+        let anyone = PeerLinks::new(sender).expect("a certificate");
+        let mut stream = anyone.dial_anyone(&addr.to_string()).await.expect("connect to the peer");
         let env = sign_peer_frame(sender, request_id, op, payload);
         let raw = minicbor::to_vec(&env).expect("encode envelope");
         write_framed_bytes(&mut stream, &raw)
@@ -10872,7 +10883,9 @@ pub(crate) mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
+            let links = PeerLinks::new(&identity).unwrap();
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = links.accept(stream).await.unwrap();
                 let raw = read_framed_bytes(&mut stream).await.unwrap();
                 let request: PeerFrameEnvelope = minicbor::decode(&raw).unwrap();
                 let op = request.op;

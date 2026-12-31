@@ -52,6 +52,7 @@ mod offload;
 mod output_hold;
 mod packet_hold;
 pub mod packaging;
+mod peer_link;
 mod peer_paths;
 pub mod peering;
 mod placement;

@@ -1,6 +1,6 @@
 //! Routes of the proxy of this fabric, from microVMs to other servers and from the public to microVMs, and where the secrets for them are kept.
 //!
-//! A secret is sealed with the key of a vault of its own ([`fabric_control::vault`]). Every holder has one share of the key, and a host that uses the route asks enough of them, so its disk has neither the secret nor the key. The frames between hosts are signed but not encrypted, so what carries a share is encrypted to a key that its receiver made for that one message.
+//! A secret is sealed with the key of a vault of its own ([`fabric_control::vault`]). Every holder has one share of the key, and a host that uses the route asks enough of them, so its disk has neither the secret nor the key. What carries a share is encrypted to a key that its receiver made for that one message, on top of the encryption of the connection.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

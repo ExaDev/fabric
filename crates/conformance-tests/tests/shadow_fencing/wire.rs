@@ -1,8 +1,10 @@
-//! A host that speaks to a daemon as its peers do, over plain blocking sockets, so that nothing it does needs the runtime of the daemon.
+//! A host that speaks to a daemon as its peers do, from a runtime of its own, so that nothing it does needs the one of the daemon. Every call blocks the thread of the caller.
 
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -11,9 +13,14 @@ use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_node::failover::ClusterVmLease;
 use fabric_schema::identity::HostId;
 use minicbor::{Decode, Encode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::runtime::Runtime;
+use wire_mesh_kernel::adapters::node_identity::derive_device_id_from_public_key;
+use wire_mesh_tokio::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
 
 const SIGN_DOMAIN: &[u8] = b"fabric/daemon-peer-rpc/v1";
-/// What a connection for renewals begins with. Every other connection begins with a frame.
+/// What a connection for renewals begins with, ahead of the TLS handshake.
 const RENEWALS: &[u8; 8] = b"FABRICP0";
 const ERROR: u8 = 8;
 const CLUSTER_LEASE_SYNC: u8 = 34;
@@ -22,6 +29,15 @@ const LEASE_RENEWAL: u8 = 87;
 
 /// Long enough for any answer of a daemon that works. No test waits for all of it.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Runs the connections of every host in this file.
+static OUTSIDE: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
+
+/// Wait for `step` on this thread, but no longer than `patience`. The caller may be a task of another runtime, inside which none can be waited for, so a thread of its own does it.
+fn wait<T: Send>(patience: Duration, step: impl Future<Output = io::Result<T>> + Send) -> io::Result<T> {
+    let limited = async { tokio::time::timeout(patience, step).await.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into())) };
+    std::thread::scope(|scope| scope.spawn(|| OUTSIDE.block_on(limited)).join().unwrap())
+}
 
 #[derive(Encode, Decode)]
 #[cbor(map)]
@@ -185,16 +201,23 @@ impl Host {
         frame
     }
 
+    /// Connect to `voter`, which has to prove its key, with the one of this host. `greeting` goes ahead of that.
+    async fn connect(&self, voter: &Voter, greeting: &[u8]) -> io::Result<AuthenticatedStream> {
+        let tls = TlsTransport::new(TlsIdentity::from_ed25519_secret(self.key.as_bytes()).unwrap());
+        let mut stream = TcpStream::connect(voter.address).await?;
+        stream.write_all(greeting).await?;
+        tls.connect_over(stream, derive_device_id_from_public_key(&voter.id.0)).await.map_err(io::Error::other)
+    }
+
     /// Send `payload` on `stream`, and return the answer, which `voter` has to have signed.
-    fn exchange(&self, stream: &mut TcpStream, voter: HostId, op: u8, payload: Vec<u8>) -> io::Result<Frame> {
+    async fn exchange(&self, stream: &mut AuthenticatedStream, voter: HostId, op: u8, payload: Vec<u8>) -> io::Result<Frame> {
         let request_id = self.tick();
         let request = minicbor::to_vec(self.sign(request_id, op, payload)).unwrap();
-        stream.write_all(&u32::try_from(request.len()).unwrap().to_be_bytes())?;
-        stream.write_all(&request)?;
-        let mut length = [0; 4];
-        stream.read_exact(&mut length)?;
-        let mut answer = vec![0; u32::from_be_bytes(length) as usize];
-        stream.read_exact(&mut answer)?;
+        stream.write_u32(u32::try_from(request.len()).unwrap()).await?;
+        stream.write_all(&request).await?;
+        stream.flush().await?;
+        let mut answer = vec![0; stream.read_u32().await? as usize];
+        stream.read_exact(&mut answer).await?;
         let answer: Frame = minicbor::decode(&answer).unwrap();
         assert_eq!((answer.request_id, answer.sender, HostId(answer.public_key)), (request_id, voter, voter));
         let key = VerifyingKey::from_bytes(&answer.public_key).unwrap();
@@ -236,26 +259,28 @@ impl Host {
 
     /// Every lease that `voter` knows of after the news of `lease`, or `None` if it does not take it.
     pub fn try_tell_lease(&self, voter: &Voter, lease: &ClusterVmLease) -> Option<Vec<ClusterVmLease>> {
-        let mut stream = TcpStream::connect(voter.address).unwrap();
-        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         let news = minicbor::to_vec(LeaseNews { leases: [lease], moved: [] }).unwrap();
-        let answer = self.exchange(&mut stream, voter.id, CLUSTER_LEASE_SYNC, news).ok()?;
+        let answer = self.ask(voter, CLUSTER_LEASE_SYNC, news, PATIENCE).ok()?;
         (answer.op == CLUSTER_LEASE_SYNC).then(|| minicbor::decode::<KnownLeases>(&answer.payload).unwrap().leases)
     }
 
+    /// Send `payload` on a connection of its own, and return the answer.
+    fn ask(&self, voter: &Voter, op: u8, payload: Vec<u8>, patience: Duration) -> io::Result<Frame> {
+        wait(patience, async {
+            let mut stream = self.connect(voter, &[]).await?;
+            self.exchange(&mut stream, voter.id, op, payload).await
+        })
+    }
+
     fn vote(&self, voter: &Voter, request: &VoteReq, patience: Duration) -> io::Result<Vote> {
-        let mut stream = TcpStream::connect(voter.address)?;
-        stream.set_read_timeout(Some(patience))?;
-        let answer = self.exchange(&mut stream, voter.id, WITNESS_LEASE_VOTE, minicbor::to_vec(request).unwrap())?;
+        let answer = self.ask(voter, WITNESS_LEASE_VOTE, minicbor::to_vec(request).unwrap(), patience)?;
         assert_ne!(answer.op, ERROR, "{}", String::from_utf8_lossy(&answer.payload));
         Ok(minicbor::decode(&answer.payload).unwrap())
     }
 
     /// A connection on which this host renews its leases with `voter`.
     pub fn renewals<'a>(&'a self, voter: &Voter) -> Renewals<'a> {
-        let mut stream = TcpStream::connect(voter.address).unwrap();
-        stream.set_read_timeout(Some(PATIENCE)).unwrap();
-        stream.write_all(RENEWALS).unwrap();
+        let stream = wait(PATIENCE, self.connect(voter, RENEWALS)).unwrap();
         Renewals { host: self, voter: voter.id, stream }
     }
 }
@@ -263,7 +288,7 @@ impl Host {
 pub struct Renewals<'a> {
     host: &'a Host,
     voter: HostId,
-    stream: TcpStream,
+    stream: AuthenticatedStream,
 }
 
 impl Renewals<'_> {
@@ -272,7 +297,7 @@ impl Renewals<'_> {
         let nonce = self.host.tick();
         let renewals = &[Renewal { sent_boot_ms: self.host.tick(), ..session.clone() }];
         let request = minicbor::to_vec(RenewalReq { nonce, renewals }).unwrap();
-        let answer = self.host.exchange(&mut self.stream, self.voter, LEASE_RENEWAL, request)?;
+        let answer = wait(PATIENCE, self.host.exchange(&mut self.stream, self.voter, LEASE_RENEWAL, request))?;
         assert_eq!(answer.op, LEASE_RENEWAL);
         let answer: RenewalResp = minicbor::decode(&answer.payload).unwrap();
         assert_eq!(answer.nonce, nonce, "an old answer extends no lease");
