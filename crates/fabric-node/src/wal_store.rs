@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cascade_leasefs::wal::{Compaction, FaultDomains, Look, PARITY, Repair, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
+use cascade_leasefs::wal::{Compaction, FaultDomains, Look, PARITY, Repair, STRIPE_BYTES, WalAnswer, WalBytes, WalPeers, WalPolicy, WalRequest, WalStore};
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
@@ -28,6 +28,8 @@ const POLICY: WalPolicy = WalPolicy {
 const PASS_INTERVAL: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(60) };
 /// Time between two passes that read every shard, to find those whose bytes have changed.
 const SCRUB_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The most stripes that one pass spreads over more fault domains. Each is read and written once, which at 20 Mbit/s takes about as long as the time between two passes for all of them. The compaction and the repair wait for that.
+const SPREAD_AT_ONCE: usize = 64 * 1024 * 1024 / STRIPE_BYTES;
 /// How long a peer may take for one request, which has a stripe of data at most.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -64,6 +66,8 @@ enum Work {
     Call,
     Compaction,
     Repair,
+    /// Whole stripes go to more fault domains.
+    Spread,
 }
 
 // A stripe that lacks a shard has at most `m - 1` parity shards left. Loop 1 raises the class of its repair at one or none, so with a larger `m` it depends on the stripe.
@@ -73,7 +77,7 @@ impl Work {
     const fn op(self) -> PeerFrameOp {
         match self {
             Self::Call => PeerFrameOp::WalStore,
-            Self::Compaction | Self::Repair => PeerFrameOp::WalStoreBackground,
+            Self::Compaction | Self::Repair | Self::Spread => PeerFrameOp::WalStoreBackground,
         }
     }
 
@@ -81,7 +85,7 @@ impl Work {
     const fn class_of(self, request: &WalRequest) -> Option<QosClass> {
         match (self, request) {
             (Self::Repair, WalRequest::Compacted(_) | WalRequest::Replaced(_) | WalRequest::WholeShards { .. })
-            | (Self::Call | Self::Compaction, _) => qos::class_of(self.op()),
+            | (Self::Call | Self::Compaction | Self::Spread, _) => qos::class_of(self.op()),
             (Self::Repair, _) => Some(QosClass::P2ForegroundStream),
         }
     }
@@ -189,6 +193,12 @@ impl FabricDaemon {
         self.wal.repair(&peers, look, now).await
     }
 
+    /// Spread the whole stripes that have more shards in one fault domain than can be lost. Returns how many.
+    pub async fn spread_stripes_once(&self) -> FabricResult<usize> {
+        let peers = DaemonWalPeers { daemon: self, work: Work::Spread };
+        self.wal.spread_stripes(&peers, SPREAD_AT_ONCE).await
+    }
+
     pub(crate) fn spawn_wal_maintenance(&self) {
         let daemon = self.clone();
         tokio::spawn(async move {
@@ -210,7 +220,7 @@ impl FabricDaemon {
         });
     }
 
-    /// Compact and repair unless `metered`, since the shards go to other hosts. Returns whether the repair looked at every stripe that it is for this host to repair.
+    /// Compact, repair and spread unless `metered`, since the shards go to other hosts. Returns whether the repair looked at every stripe that it is for this host to repair.
     async fn maintain_wal(&self, metered: bool, look: Look, now: BootTime) -> bool {
         self.wal_link_is_metered.store(metered, Ordering::Relaxed);
         if metered {
@@ -223,7 +233,7 @@ impl FabricDaemon {
             Ok(_) => {}
             Err(e) => eprintln!("fabricd: compact the journal: {e}"),
         }
-        match self.repair_stripes_once(look, now).await {
+        let is_repaired = match self.repair_stripes_once(look, now).await {
             Ok(pass) if pass.unreadable > 0 => {
                 eprintln!("fabricd: repair stripes: {} have too few shards on the hosts that answer", pass.unreadable);
                 true
@@ -233,7 +243,11 @@ impl FabricDaemon {
                 eprintln!("fabricd: repair stripes: {e}");
                 false
             }
+        };
+        if let Err(e) = self.spread_stripes_once().await {
+            eprintln!("fabricd: spread stripes: {e}");
         }
+        is_repaired
     }
 
     /// Answer a request of the journal of `sender`.
@@ -394,7 +408,9 @@ mod tests {
         }
         for request in &moves {
             assert_eq!(Work::Repair.class_of(request), Some(QosClass::P2ForegroundStream), "{request:?}");
-            assert_eq!(Work::Compaction.class_of(request), Some(QosClass::P5BackgroundScrub), "{request:?}");
+            for work in [Work::Compaction, Work::Spread] {
+                assert_eq!(work.class_of(request), Some(QosClass::P5BackgroundScrub), "{work:?} {request:?}");
+            }
             assert_eq!(Work::Call.class_of(request), None, "{request:?}");
         }
     }
@@ -624,6 +640,51 @@ mod tests {
         for daemon in &daemons[..5] {
             daemon.shutdown();
         }
+    }
+
+    /// The passes of the running daemons do the repair and the spreading.
+    #[tokio::test]
+    async fn a_site_that_returns_after_a_repair_gets_shards_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut daemons = enrolled_at(tmp.path(), &TWO_SITES).await;
+        let write = payload(0, 30_000);
+        let (digest, _, _) = daemons[0].cas_put(&write).await.unwrap();
+        let aged = BootTime::now().saturating_add_ms(POLICY.compact_after_ms);
+        assert_eq!(daemons[0].compact_wal_once(aged).await.unwrap().stripes, 1);
+
+        for daemon in &daemons[5..] {
+            daemon.shutdown();
+        }
+        // Each site had as many shards as can be lost, so the repair waits for nothing.
+        wait_for_shards(&daemons[..5], |shards| *shards == [1; 5]).await;
+
+        for node in [5, 6] {
+            daemons[node] = start(tmp.path(), node, TWO_SITES[node]).await;
+            for other in &daemons[..node] {
+                daemons[node].join_peer(&other.listen_addr().to_string()).await.unwrap();
+            }
+        }
+        wait_for_shards(&daemons, |shards| shards[..5].iter().sum::<usize>() == 2 && shards[5..] == [1, 1]).await;
+
+        for daemon in &daemons[..5] {
+            daemon.shutdown();
+        }
+        assert!(daemons[5].cas_get(digest).await.unwrap() == write);
+        for daemon in &daemons[5..] {
+            daemon.shutdown();
+        }
+    }
+
+    /// Wait until the counts of shards on `daemons` are as `is_done` wants them.
+    async fn wait_for_shards(daemons: &[FabricDaemon], is_done: impl Fn(&[usize]) -> bool) {
+        let count = || daemons.iter().map(|daemon| shard_files(daemon).len()).collect::<Vec<_>>();
+        let wait = async {
+            while !is_done(&count()) {
+                tokio::time::sleep(PASS_INTERVAL).await;
+            }
+        };
+        let is_in_time = tokio::time::timeout(Duration::from_secs(60), wait).await.is_ok();
+        assert!(is_in_time, "{:?}", count());
     }
 
     #[tokio::test]
