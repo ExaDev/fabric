@@ -279,6 +279,16 @@ impl VmSlots {
         self.workspaces.lock().await.get(&vm_id).map(|workspace| Arc::clone(&workspace.log)).unwrap_or_default()
     }
 
+    /// Fail if the guest of `vm_id` can change its workspace without a note in the log of that.
+    pub(crate) async fn check_notes_workspace(&self, vm_id: [u8; 16]) -> FabricResult<()> {
+        match self.workspaces.lock().await.get(&vm_id) {
+            Some(SharedWorkspace { mount: Err(why), .. }) => Err(FabricError::Unsupported(format!(
+                "this host cannot tell what the guest changes in its workspace, because it could not mount that: {why}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// An id that no other claim has, on this host or another, before or after a restart.
     fn new_session(&self) -> FabricResult<[u8; 16]> {
         let now = SystemTime::now()
@@ -382,6 +392,20 @@ mod tests {
         let vm = slots.claim(SlotKind::Sandbox, &content, 1, 1 << 30).await.unwrap();
         let (_, handle) = slots.claimed.lock().await[&vm].clone();
         assert_eq!(slots.sandbox.vm_id(&handle).await.unwrap(), vm);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_whose_changes_nobody_sees_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slots = slots(tmp.path());
+        let vm = [7; 16];
+        slots.check_notes_workspace(vm).await.unwrap();
+        let workspace = SharedWorkspace { log: Arc::default(), mount: Err("no such device".into()) };
+        slots.workspaces.lock().await.insert(vm, workspace);
+        let refused = slots.check_notes_workspace(vm).await;
+        assert!(matches!(refused, Err(FabricError::Unsupported(why)) if why.contains("no such device")));
+        // What this host notes itself is in the same log.
+        assert!(Arc::ptr_eq(&slots.workspace_log(vm).await, &slots.workspace_log(vm).await));
     }
 
     #[tokio::test]

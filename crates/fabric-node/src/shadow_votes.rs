@@ -1098,7 +1098,6 @@ mod daemon_tests {
             disk_blocks: Vec::new(),
             config_json: None,
             state_json: None,
-            workspace_manifest: None,
             is_final: true,
             writable_layer2: false,
             lan_storage_domains: 3,
@@ -1108,6 +1107,7 @@ mod daemon_tests {
             fencing_token: 2,
             witness_nodes: Vec::new(),
             swap_extents,
+            workspace_steps: Vec::new(),
         }
     }
 
