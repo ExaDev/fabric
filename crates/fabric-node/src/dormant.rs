@@ -28,7 +28,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::daemon::{
-    DaemonVmInfo, FabricDaemon, GUEST_AGENT_LIMIT, PeerEntry, PeerFrameOp, PersistentVmRecord, VmLocation,
+    DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameOp, PersistentVmRecord, VmLocation, guest_agent_limit,
 };
 use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::durable_disk::write_atomic;
@@ -41,8 +41,9 @@ use crate::warm_vms::{StartWarmVm, WithHostKernel};
 use crate::workspace::{WorkspaceTree, owner_store};
 
 /// How long a host asks for a wake before it gives up: until the lease of an owner that is gone has passed to another host, and that host has started the microVM. As much again as the lease lasts is for the gossip and the volumes.
-const WAKE_LIMIT: Duration =
-    Duration::from_millis(2 * DEFAULT_VM_LEASE_TTL_MS).saturating_add(GUEST_AGENT_LIMIT);
+fn wake_limit() -> Duration {
+    Duration::from_millis(2 * DEFAULT_VM_LEASE_TTL_MS) + guest_agent_limit()
+}
 
 /// How long to wait before asking again for a session whose owner did not answer.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
@@ -298,7 +299,7 @@ impl FabricDaemon {
             }
             Ok(())
         };
-        tokio::time::timeout(WAKE_LIMIT, running)
+        tokio::time::timeout(wake_limit(), running)
             .await
             .map_err(|_| FabricError::Transport(format!("session '{name}' did not wake in time")))?
     }
@@ -319,7 +320,7 @@ impl FabricDaemon {
                 tokio::time::sleep(ASK_AGAIN).await;
             }
         };
-        Ok(tokio::time::timeout(WAKE_LIMIT, taken_over).await.is_ok())
+        Ok(tokio::time::timeout(wake_limit(), taken_over).await.is_ok())
     }
 
     /// Whether the session `name` runs on another host that has stopped to renew its lease.
@@ -349,7 +350,7 @@ impl FabricDaemon {
 
     /// Have the session `name` run somewhere, as its only transition on this host.
     async fn wake(&self, name: &str) -> FabricResult<()> {
-        let deadline = Instant::now() + WAKE_LIMIT;
+        let deadline = Instant::now() + wake_limit();
         while let Some(lease) = self.dormant_lease(name).await {
             if lease.owner_host_id == self.identity.host_id {
                 match self.elect_waker(&lease).await {
@@ -654,7 +655,7 @@ impl FabricDaemon {
             return Ok(());
         }
         let asked = self.send_guest_agent_rpc(vm_id_hex, &GuestAgentReq::Telemetry);
-        let answer = tokio::time::timeout(GUEST_AGENT_LIMIT, asked).await.map_err(|_| {
+        let answer = tokio::time::timeout(guest_agent_limit(), asked).await.map_err(|_| {
             FabricError::Transport(format!("the guest of vm {vm_id_hex} does not answer whether it holds POSIX locks"))
         })??;
         match answer {

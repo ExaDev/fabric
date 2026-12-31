@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use conformance_tests::step::{STEP_LIMIT, ends_within};
+use conformance_tests::step::{EMULATED_GUEST_LIMIT, STEP_LIMIT, ends_within};
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, DaemonStatusReport, send_daemon_request};
 use fabric_schema::runtime::RuntimeId;
@@ -49,6 +49,7 @@ impl Node {
             .arg("--socket")
             .arg(dir.path().join("fabricd.sock"))
             .args(["--listen", "127.0.0.1:0", "--node-name", name, "--ssh-proxy-listen", "off"])
+            .args(["--guest-agent-limit", EMULATED_GUEST_LIMIT])
             .env("FABRIC_ID", conformance_tests::TEST_FABRIC)
             .stdout(Stdio::null())
             .spawn()

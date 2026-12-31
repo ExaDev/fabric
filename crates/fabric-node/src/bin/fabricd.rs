@@ -4,9 +4,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
-use fabric_node::daemon::{DaemonConfig, FabricDaemon};
+use fabric_node::daemon::{DaemonConfig, FabricDaemon, GUEST_AGENT_LIMIT, set_guest_agent_limit};
 use fabric_node::service_units::{render_launchd_plist, render_systemd_unit};
 use fabric_otel::sdk::Telemetry;
 use opentelemetry::KeyValue;
@@ -61,6 +62,10 @@ struct Args {
     /// Autonomous system of the internet provider of this host. The shards of a stripe are kept apart by it as they are by the site.
     #[arg(long)]
     asn: Option<String>,
+
+    /// How many seconds the agent of a guest has to answer after its boot. A host whose processors are emulated needs more than the default.
+    #[arg(long, default_value_t = GUEST_AGENT_LIMIT.as_secs())]
+    guest_agent_limit: u64,
 
     /// Print a hardened Linux systemd unit file and exit.
     #[arg(long)]
@@ -128,6 +133,8 @@ async fn main() -> ExitCode {
             std::env::set_var(var, name);
         }
     }
+
+    set_guest_agent_limit(Duration::from_secs(args.guest_agent_limit));
 
     let node_name = args.node_name.clone();
     let cfg = DaemonConfig {

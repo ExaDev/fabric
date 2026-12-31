@@ -9,6 +9,9 @@ use tokio::time::timeout;
 /// How long one request to a daemon may take in a test that boots microVMs. No test gives a step of its own longer.
 pub const STEP_LIMIT: Duration = Duration::from_secs(300);
 
+/// What `fabricd` gets as `--guest-agent-limit` on an emulated host. It ends before the request that waits for the guest does, so that the test says what the guest printed.
+pub const EMULATED_GUEST_LIMIT: &str = "240";
+
 /// Wait for `step` for at most `limit`. A test that waits without a limit stops its whole job, and what it had printed is lost with it.
 ///
 /// # Panics
