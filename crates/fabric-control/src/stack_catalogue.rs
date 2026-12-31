@@ -81,6 +81,24 @@ pub fn member_names(stack_id: &str, node: &StackNodeSpec) -> Vec<String> {
     (0..node.replicas).map(|replica| format!("{stack_id}-{}-{replica}", node.node_id)).collect()
 }
 
+/// The name of the workload group of the members that run the node `node_id` of a stack.
+pub fn group_name(stack_id: &str, node_id: &str) -> String {
+    format!("{stack_id}-{node_id}")
+}
+
+/// A group for each node of `releases` of one stack, of which only the nodes of `active` have members.
+fn groups_of<'a>(
+    releases: impl IntoIterator<Item = &'a StackReleaseSpec>,
+    active: Option<&StackReleaseSpec>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let nodes = releases.into_iter().flat_map(|spec| spec.nodes.iter().map(move |node| group_name(&spec.stack_id, &node.node_id)));
+    let mut groups: BTreeMap<_, _> = nodes.map(|group| (group, BTreeSet::new())).collect();
+    for (spec, node) in active.into_iter().flat_map(|spec| spec.nodes.iter().map(move |node| (spec, node))) {
+        groups.insert(group_name(&spec.stack_id, &node.node_id), member_names(&spec.stack_id, node).into_iter().collect());
+    }
+    groups
+}
+
 fn release_members(spec: &StackReleaseSpec) -> Vec<String> {
     spec.nodes.iter().flat_map(|node| member_names(&spec.stack_id, node)).collect()
 }
@@ -116,6 +134,9 @@ pub trait StackMembers: Send + Sync {
 
     /// Stop a running member and revoke its leases, so that no host starts it again.
     async fn stop(&self, member: &str) -> FabricResult<()>;
+
+    /// Give each of `groups` these members and no others, whether or not they run, and remove those without members. Clients reach a node of the stack by its group.
+    async fn put_groups(&self, groups: BTreeMap<String, BTreeSet<String>>) -> FabricResult<()>;
 }
 
 /// What [`StackCatalogue::rollback`] did.
@@ -188,7 +209,7 @@ impl StackCatalogue {
 
     /// Roll out a release, the first of a stack or one that follows its active release.
     ///
-    /// If a node of both has [`VolumeRollbackPolicy::SnapshotBeforeCutover`] in the new release, frontend ingress of the whole stack is drained, then the volumes of the members of each such node are flushed and snapshotted, and only then does the new release become the active one. Whatever fails on the way leaves the old release active. Ingress is open again when this returns.
+    /// If a node of both has [`VolumeRollbackPolicy::SnapshotBeforeCutover`] in the new release, frontend ingress of the whole stack is drained, then the volumes of the members of each such node are flushed and snapshotted, and only then does the new release become the active one, with a workload group for each of its nodes. Whatever fails on the way leaves the old release active. Ingress is open again when this returns.
     pub async fn upgrade(
         &mut self,
         members: &dyn StackMembers,
@@ -198,20 +219,24 @@ impl StackCatalogue {
         local_epoch_e_expiry_ms: u64,
     ) -> FabricResult<StackRolloutRecord> {
         self.quorum.begin_stack_upgrade(&spec, candidates, now_boot, local_epoch_e_expiry_ms)?;
-        let left = match self.stacks.get(&spec.stack_id) {
-            None => None,
-            Some(record) => {
-                let taken = match record.active() {
-                    Ok(active) => snapshot_before_cutover(members, active, &spec).await,
-                    Err(e) => Err(e),
-                };
-                match taken {
-                    Ok(snapshots) => Some((record.active_epoch, snapshots)),
-                    Err(e) => {
-                        self.quorum.abort_stack_upgrade(&spec)?;
-                        return Err(e);
-                    }
+        let record = self.stacks.get(&spec.stack_id);
+        let prepared = async {
+            let left = match record {
+                None => None,
+                Some(record) => {
+                    let snapshots = snapshot_before_cutover(members, record.active()?, &spec).await?;
+                    Some((record.active_epoch, snapshots))
                 }
+            };
+            let earlier = record.into_iter().flat_map(|record| record.releases.values());
+            members.put_groups(groups_of(earlier, Some(&spec))).await?;
+            Ok::<_, FabricError>(left)
+        };
+        let left = match prepared.await {
+            Ok(left) => left,
+            Err(e) => {
+                self.quorum.abort_stack_upgrade(&spec)?;
+                return Err(e);
             }
         };
 
@@ -277,6 +302,7 @@ impl StackCatalogue {
         for snapshot in &snapshots {
             members.restore_volumes(snapshot).await?;
         }
+        members.put_groups(groups_of(record.releases.values(), Some(&target))).await?;
 
         self.quorum.restore_stack(&StackRecord { active_epoch: to_epoch, ..record.clone() })?;
         let record = self
@@ -325,6 +351,7 @@ impl StackCatalogue {
         for snapshot in record.snapshots.values().flatten() {
             members.forget_snapshot(snapshot).await?;
         }
+        members.put_groups(groups_of(record.releases.values(), None)).await?;
         self.quorum.forget_stack(stack_id)?;
         let roots: BTreeSet<Digest32> = record.roots().collect();
         self.stacks.remove(stack_id);
@@ -443,6 +470,7 @@ mod tests {
     struct Recorded {
         calls: Mutex<Vec<String>>,
         stopped: Mutex<BTreeSet<String>>,
+        groups: Mutex<BTreeMap<String, BTreeSet<String>>>,
         /// The call that fails.
         broken: Option<&'static str>,
         /// The member whose connections do not end.
@@ -459,6 +487,12 @@ mod tests {
 
         fn take(&self) -> Vec<String> {
             std::mem::take(&mut self.calls.lock().unwrap())
+        }
+
+        /// The members of each group, in one line.
+        fn groups(&self) -> Vec<String> {
+            let groups = self.groups.lock().unwrap();
+            groups.iter().map(|(name, members)| format!("{name}: {}", Vec::from_iter(members.clone()).join(" "))).collect()
         }
     }
 
@@ -488,6 +522,15 @@ mod tests {
         async fn stop(&self, member: &str) -> FabricResult<()> {
             self.note("stop", member)?;
             self.stopped.lock().unwrap().insert(member.into());
+            Ok(())
+        }
+        async fn put_groups(&self, groups: BTreeMap<String, BTreeSet<String>>) -> FabricResult<()> {
+            if self.broken == Some("groups") {
+                return Err(FabricError::Transport("broken".into()));
+            }
+            let mut held = self.groups.lock().unwrap();
+            held.extend(groups);
+            held.retain(|_, members| !members.is_empty());
             Ok(())
         }
     }
@@ -569,6 +612,37 @@ mod tests {
             assert!(stacks.root_ref().folded_roots.contains(&snapshot.root));
         }
         assert!(stacks.quorum.is_stack_release_pinned("shop", 2).unwrap());
+    }
+
+    #[tokio::test]
+    async fn each_node_of_the_active_release_is_a_workload_group() {
+        let mut stacks = catalogue(Vec::new(), None).await;
+        let members = Recorded::default();
+        up(&mut stacks, &members, release("shop", 1, 0xd1, 0xe1)).await.unwrap();
+        up(&mut stacks, &members, release("blog", 1, 0xb1, 0xe1)).await.unwrap();
+        let blog = ["blog-db: blog-db-0 blog-db-1", "blog-web: blog-web-0"];
+        let first = ["shop-db: shop-db-0 shop-db-1", "shop-web: shop-web-0"];
+        assert_eq!(members.groups(), [blog, first].concat());
+
+        // The next release has one replica more of a node, and another node in place of the other one.
+        let mut next = release("shop", 2, 0xd1, 0xe1);
+        next.nodes[0].replicas = 3;
+        next.nodes[1].node_id = "api".into();
+        let refused = Recorded { broken: Some("groups"), ..Recorded::default() };
+        up(&mut stacks, &refused, next.clone()).await.unwrap_err();
+        assert_eq!(stacks.stack("shop").unwrap().active_epoch, 1);
+        // A release that was given up has used its number.
+        next.release_epoch = 3;
+        up(&mut stacks, &members, next).await.unwrap();
+        let second = ["shop-api: shop-api-0", "shop-db: shop-db-0 shop-db-1 shop-db-2"];
+        assert_eq!(members.groups(), [blog, second].concat());
+
+        stacks.rollback(&members, "shop", None).await.unwrap();
+        assert_eq!(members.groups(), [blog, first].concat());
+        stacks.delete(&members, "shop").await.unwrap();
+        assert_eq!(members.groups(), blog);
+        stacks.fork(&members, "blog", "shop", &[HOST], BootTime::from_millis(1), 1_000).await.unwrap();
+        assert_eq!(members.groups(), [blog, first].concat());
     }
 
     #[tokio::test]
