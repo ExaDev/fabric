@@ -10,6 +10,7 @@ use conformance_tests::guest_disk::make_root_file_system;
 use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
 use conformance_tests::step::{STEP_LIMIT, ends_within};
+use conformance_tests::workspace_mounts::detach_workspaces;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
 use fabric_schema::exec::ProcessAttributes;
@@ -76,6 +77,8 @@ impl Drop for Node {
         if std::thread::panicking() {
             eprintln!("the microVMs of {}:\n{}", self.name, microvm_logs(&self.state()));
         }
+        // A `fabricd` that is killed leaves the workspaces of its microVMs mounted, and the directory cannot be removed then.
+        detach_workspaces(&self.state());
     }
 }
 
@@ -122,6 +125,11 @@ impl Node {
 
     pub fn state(&self) -> PathBuf {
         self.dir.path().join("state")
+    }
+
+    /// The number that the kernel gave `fabricd`.
+    pub fn process(&self) -> u32 {
+        self.fabricd.id()
     }
 
     /// The directory of the warm microVM that takes the commands that name the microVM `vm_name` of another node as their root file system.

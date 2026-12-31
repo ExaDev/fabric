@@ -49,6 +49,7 @@ rustls-native-certs = "0.8.5"
 rustix = { version = "1", features = ["fs", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+cascade-presenter-fuse.workspace = true
 # The loader attaches the filter of the tunnel to the interfaces.
 overwire = { workspace = true, features = ["loader"] }
 rustix = { version = "1", features = ["net"] }

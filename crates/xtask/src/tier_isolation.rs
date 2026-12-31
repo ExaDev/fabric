@@ -92,6 +92,7 @@ pub const LIBRARIES: &[&str] = &[
     "overwire",
     "linkd-fabric",
     "cascade-leasefs",
+    "cascade-presenter-fuse",
     "remexec",
     "sockbridge",
     "devlease",

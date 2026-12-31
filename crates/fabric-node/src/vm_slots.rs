@@ -1,7 +1,7 @@
 //! The VM slots of this host. Each is claimed and released through the [`ExecutionRuntime`] of its kind, and the live operations on a Cloud Hypervisor VM go through the driver that its runtime owns.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,9 +14,14 @@ use fabric_traits::{ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpe
 use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::macos_runtimes::CoreVzRuntime;
 use fabric_vmm::node_bound::MoveHold;
+use fabric_vmm::workspace_changes::WorkspaceLog;
 use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
 use minicbor::{Decode, Encode};
 use tokio::sync::Mutex;
+use tokio::task::spawn_blocking;
+
+use crate::daemon::hex_encode;
+use crate::workspace_mount::{WorkspaceMount, detach_left_behind};
 
 /// Slots that a sandbox runtime has ready when the daemon starts.
 const READY_SLOTS: usize = 4;
@@ -73,6 +78,27 @@ impl SlotContent {
     }
 }
 
+/// The directory in the state of the daemon where the workspaces of the guests are mounted.
+const WORKSPACE_MOUNTS: &str = "workspace-mounts";
+
+/// How the guest in a slot has its workspace.
+#[derive(Debug)]
+struct SharedWorkspace {
+    /// What the guest changes there, as long as somebody wants to know and the workspace is mounted.
+    log: Arc<WorkspaceLog>,
+    /// The mount that the guest has in place of the directory, or why it has the directory itself.
+    mount: Result<WorkspaceMount, String>,
+}
+
+impl SharedWorkspace {
+    /// Take the mount down, after the last process that uses it has ended.
+    async fn end(self) -> FabricResult<()> {
+        let Ok(mount) = self.mount else { return Ok(()) };
+        let ended = spawn_blocking(move || mount.end()).await;
+        ended.map_err(std::io::Error::from).flatten().map_err(|e| FabricError::Transport(format!("unmount a workspace: {e}")))
+    }
+}
+
 /// Claims VM slots and gives them back.
 #[derive(Debug)]
 pub(crate) struct VmSlots {
@@ -83,6 +109,9 @@ pub(crate) struct VmSlots {
     /// By the id of the VM in the slot.
     claimed: Mutex<BTreeMap<[u8; 16], (SlotKind, RuntimeHandle)>>,
     claims: AtomicU64,
+    /// Those of [`SlotKind::CloudHypervisor`], by the id of the VM.
+    workspaces: Mutex<BTreeMap<[u8; 16], SharedWorkspace>>,
+    workspace_mounts: PathBuf,
 }
 
 impl VmSlots {
@@ -94,6 +123,11 @@ impl VmSlots {
     ) -> FabricResult<Self> {
         let sandbox = LocalSandboxVmmDriver::open(state_dir, READY_SLOTS, 4096)?;
         let level = KvmLevel::Level2FullGuest;
+        let workspace_mounts = state_dir.join(WORKSPACE_MOUNTS);
+        // One that stays is in nobody's way, since no later VM has its id.
+        if let Err(e) = detach_left_behind(&workspace_mounts) {
+            eprintln!("fabricd: a workspace of an earlier fabricd is still mounted: {e}");
+        }
         Ok(Self {
             host_id,
             kvm: Arc::new(CoreKvmRuntime::new(cloud_hypervisor, host_id, fabric_id, level)),
@@ -101,6 +135,8 @@ impl VmSlots {
             sandbox: CoreKvmRuntime::new(sandbox, host_id, fabric_id, level),
             claimed: Mutex::default(),
             claims: AtomicU64::new(0),
+            workspaces: Mutex::default(),
+            workspace_mounts,
         })
     }
 
@@ -207,7 +243,40 @@ impl VmSlots {
             .await
             .remove(&vm_id)
             .ok_or_else(|| FabricError::NotFound("no slot holds this vm".into()))?;
-        self.runtime(kind).quiesce(&handle).await
+        let ended = self.runtime(kind).quiesce(&handle).await;
+        let workspace = self.workspaces.lock().await.remove(&vm_id);
+        match workspace {
+            Some(workspace) => ended.and(workspace.end().await),
+            None => ended,
+        }
+    }
+
+    /// Have `virtiofsd` share the workspace `dir` with the VM `vm_id`, which is in a slot of [`SlotKind::CloudHypervisor`] and has not started. It gets a mount of it if this host can make one. Returns the socket for the VMM.
+    pub(crate) async fn share_workspace(&self, vm_id: [u8; 16], dir: &Path) -> FabricResult<PathBuf> {
+        let log = Arc::<WorkspaceLog>::default();
+        let (point, source, notes) = (self.workspace_mounts.join(hex_encode(&vm_id)), dir.to_owned(), Arc::clone(&log));
+        let mounting = spawn_blocking(move || WorkspaceMount::new(&source, point, notes)).await;
+        let mount = mounting.map_err(std::io::Error::from).flatten().map_err(|e| e.to_string());
+        if let Err(why) = &mount {
+            eprintln!("fabricd: the workspace {} is shared without a mount, so its microVM can have no shadow: {why}", dir.display());
+        }
+        let shared = mount.as_ref().map_or(dir, WorkspaceMount::point).to_owned();
+        let workspace = SharedWorkspace { log, mount };
+        match self.cloud_hypervisor().spawn_virtiofsd(vm_id, "workspace", &shared).await {
+            Ok(socket) => {
+                self.workspaces.lock().await.insert(vm_id, workspace);
+                Ok(socket)
+            }
+            Err(e) => {
+                workspace.end().await?;
+                Err(e)
+            }
+        }
+    }
+
+    /// The log of what the guest of `vm_id` changes in its workspace, or a new one if the VM is in no slot of [`SlotKind::CloudHypervisor`] or shares none.
+    pub(crate) async fn workspace_log(&self, vm_id: [u8; 16]) -> Arc<WorkspaceLog> {
+        self.workspaces.lock().await.get(&vm_id).map(|workspace| Arc::clone(&workspace.log)).unwrap_or_default()
     }
 
     /// An id that no other claim has, on this host or another, before or after a restart.

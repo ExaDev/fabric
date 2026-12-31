@@ -885,9 +885,7 @@ impl FabricDaemon {
 
         let mut virtiofs_socks = Vec::new();
         if CloudHypervisorDriver::find_virtiofsd().is_some() {
-            if let Ok(sock) = self.slots.cloud_hypervisor().spawn_virtiofsd(vm_id, "workspace", &ws_dir).await {
-                virtiofs_socks.push(sock);
-            }
+            virtiofs_socks.push(self.slots.share_workspace(vm_id, &ws_dir).await?);
         }
         let vsock_socket = self.slots.cloud_hypervisor().vsock_socket_path(vm_id).await?;
         #[cfg(unix)]
@@ -1073,6 +1071,7 @@ impl FabricDaemon {
         ephemeral_rootfs: Option<PathBuf>,
     ) -> DaemonVmInfo {
         let fleet_shutdown = Arc::new(StopSignal::default());
+        let workspace_log = self.slots.workspace_log(st.dst_vm_id).await;
         let last_local_ws_hash = compute_local_ws_hash(&st.workspace_dir, owner_store(true)).ok();
         let (vip6, _) = derive_vm_vip(self.identity.fabric_id, &st.vm_name);
         let info = DaemonVmInfo {
@@ -1117,7 +1116,7 @@ impl FabricDaemon {
                 binds: crate::daemon::VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
-                workspace_log: Arc::default(),
+                workspace_log,
             },
         );
         // Before the guest can reach this host, so that its first call finds its session.

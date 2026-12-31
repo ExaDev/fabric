@@ -5871,11 +5871,7 @@ impl FabricDaemon {
             })?;
             let mut virtiofs_sockets = Vec::new();
             if CloudHypervisorDriver::find_virtiofsd().is_some() {
-                let fs_sock = self
-                    .slots
-                    .cloud_hypervisor()
-                    .spawn_virtiofsd(id, "workspace", &ws_dir)
-                    .await?;
+                let fs_sock = self.slots.share_workspace(id, &ws_dir).await?;
                 virtiofs_sockets.push(("workspace".to_string(), fs_sock));
             }
             let bridge = crate::net::host_bridge();
@@ -5990,6 +5986,7 @@ impl FabricDaemon {
         };
 
         let fleet_shutdown = Arc::new(StopSignal::default());
+        let workspace_log = self.slots.workspace_log(vm_id).await;
         let last_local_ws_hash = compute_local_ws_hash(&ws_dir, owner_store(live_ch)).ok();
         let (vm_vip, _nat46) = vm_name
             .as_deref()
@@ -6038,7 +6035,7 @@ impl FabricDaemon {
                 binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
-                workspace_log: Arc::default(),
+                workspace_log,
             },
         );
         #[cfg(unix)]
