@@ -25,7 +25,7 @@ use fabric_schema::runtime::{GuestIntegrationLevel, HaMode, IsolationClass, Vcpu
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::core_vmm::driver::{ISOLATION_CLASS, call_worker};
 use fabric_vmm::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
-use fabric_vmm::core_vmm::virtio::NAMELESS_BYTES_MAX;
+use fabric_vmm::core_vmm::virtio::{NAMELESS_BYTES_MAX, SAVED_PATHS_BYTES_MAX};
 use fabric_vmm::workspace_steps::WorkspaceStep;
 use minicbor::{Decode, Encode};
 use overwire::derive_vm_vip;
@@ -76,13 +76,14 @@ use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
 /// What the last frame of an epoch has besides the parts that are counted below: the state of the processors and devices, and what surrounds each part.
-const REST_OF_EPOCH_FRAME: usize = 2 * 1024 * 1024;
+const REST_OF_EPOCH_FRAME: usize = 1024 * 1024;
 const _: () = assert!(
     CORE_VMM_PAGES_PER_BATCH * RAM_PAGE_BYTES
         + DISK_BLOCKS_PER_BATCH * MIG_DISK_BLOCK_BYTES
         + HANDOVER_BATCH * SWAP_EXTENT_BYTES as usize
         + STEP_BYTES_PER_BATCH
         + NAMELESS_BYTES_MAX
+        + SAVED_PATHS_BYTES_MAX
         + REST_OF_EPOCH_FRAME
         <= MAX_DAEMON_FRAME_LEN
 );
