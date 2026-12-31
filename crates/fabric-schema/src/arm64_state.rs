@@ -566,6 +566,9 @@ pub struct VirtioFsSnapshot {
     /// The open files that were deleted or replaced.
     #[n(3)]
     pub nameless: Vec<VirtioFsNamelessFile>,
+    /// How many more there are of `nodes`, for which there was no room.
+    #[n(4)]
+    pub nodes_left_out: u64,
 }
 
 /// A file that a guest has open.

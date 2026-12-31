@@ -199,7 +199,7 @@ impl Motherboard {
 
     /// # Errors
     ///
-    /// If the snapshot has a device that this VM lacks, or an open file that cannot be opened. The guest that is restored would go on to use it.
+    /// If the snapshot has a device that this VM lacks, or open files that cannot be of its workspace. The guest that is restored would go on to use it.
     fn restore(&mut self, s: &MotherboardDeviceSnapshot, mem: &CoreVmmMemory) -> Result<(), String> {
         self.pl011.restore(&s.pl011);
         self.pl031.restore(&s.pl031);
