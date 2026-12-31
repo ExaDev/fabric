@@ -4,7 +4,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
@@ -13,7 +14,7 @@ use fabric_vmm::core_vmm::driver::call_worker;
 use fabric_vmm::core_vmm::{CoreVmmWorkerReq, CoreVmmWorkerResp};
 use fabric_vmm::guest_owner::OwnerStore;
 use fabric_vmm::workspace_changes::{WorkspaceLog, WorkspaceMarks};
-use fabric_vmm::workspace_steps::{WorkspaceReader, WorkspaceStep, WorkspaceWriter};
+use fabric_vmm::workspace_steps::{WorkspaceReader, WorkspaceScan, WorkspaceStep, WorkspaceWriter};
 use minicbor::{Decode, Encode};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::{JoinError, spawn_blocking};
@@ -25,6 +26,11 @@ use crate::workspace::owner_store;
 
 /// The most that the steps in one frame to a shadow take, which leaves room for the memory, the disk and the swap in the same frame.
 pub(crate) const STEP_BYTES_PER_BATCH: usize = 4 * 1024 * 1024;
+
+/// The shortest pause between two looks for changes that nobody noted.
+const LOOK_PAUSE: Duration = Duration::from_secs(2);
+/// The pause after a look is at least this many times as long as the look took, so that a large workspace does not keep a processor busy.
+const PAUSE_PER_LOOK: u32 = 20;
 
 /// A part of the whole workspace of a VM, for a shadow that has no epoch yet. Payload of [`PeerFrameOp::ShadowWorkspace`].
 #[derive(Debug, Clone, Encode, Decode)]
@@ -76,6 +82,7 @@ fn joined<T>(what: &str, done: Result<io::Result<T>, JoinError>) -> FabricResult
 }
 
 pub(crate) struct EpochWorkspace {
+    dir: PathBuf,
     reader: Arc<Mutex<WorkspaceReader>>,
     /// Held by whoever on this host writes to the workspace, so that no epoch has only a part of that.
     writers: Arc<AsyncMutex<Option<Digest32>>>,
@@ -111,12 +118,36 @@ impl EpochWorkspace {
         let mut marks = std::mem::replace(&mut self.unread, WorkspaceMarks::everything());
         let _no_writer = self.writers.lock().await;
         marks.merge(self.take_marks()?);
-        if !marks.is_empty() {
-            let reader = Arc::clone(&self.reader);
-            let reading = spawn_blocking(move || reader.lock().unwrap_or_else(PoisonError::into_inner).read(marks));
-            changes.add_workspace_steps(joined("read", reading.await)?);
-        }
+        let reader = Arc::clone(&self.reader);
+        let reading = spawn_blocking(move || reader.lock().unwrap_or_else(PoisonError::into_inner).read(marks));
+        changes.add_workspace_steps(joined("read", reading.await)?);
         self.unread = WorkspaceMarks::default();
+        Ok(())
+    }
+
+    /// From now on, look for what is changed by others than the guest and this process, such as the owner of the host in an editor. The next epoch has it. Ends with `self`.
+    ///
+    /// # Errors
+    ///
+    /// If the workspace cannot be opened.
+    fn watch_for_edits(&self) -> io::Result<()> {
+        let scan = Arc::new(WorkspaceScan::open(&self.dir)?);
+        let reader = Arc::downgrade(&self.reader);
+        tokio::spawn(async move {
+            let mut pause = LOOK_PAUSE;
+            loop {
+                tokio::time::sleep(pause).await;
+                let (scan, reader) = (Arc::clone(&scan), Weak::clone(&reader));
+                let began = Instant::now();
+                match spawn_blocking(move || look_for_edits(&scan, &reader)).await {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => break,
+                    Ok(Err(e)) => eprintln!("fabricd: look for changes in a workspace: {e}"),
+                    Err(e) => eprintln!("fabricd: look for changes in a workspace: {e}"),
+                }
+                pause = LOOK_PAUSE.max(began.elapsed() * PAUSE_PER_LOOK);
+            }
+        });
         Ok(())
     }
 
@@ -124,6 +155,15 @@ impl EpochWorkspace {
     pub(crate) fn stop(&self) {
         self.log.stop();
     }
+}
+
+/// Look once for what nobody noted. Returns whether anybody still reads the workspace.
+fn look_for_edits(scan: &WorkspaceScan, reader: &Weak<Mutex<WorkspaceReader>>) -> io::Result<bool> {
+    // An epoch waits for the reader, so nobody has that during the scan.
+    let seen = scan.look()?;
+    let Some(reader) = reader.upgrade() else { return Ok(false) };
+    reader.lock().unwrap_or_else(PoisonError::into_inner).compare(&seen)?;
+    Ok(true)
 }
 
 /// Do `steps` in the workspace at `dir`, whose owners `owners` has.
@@ -156,6 +196,7 @@ impl FabricDaemon {
         let reader = WorkspaceReader::open(dir, owner_store(vm.live_ch)).map_err(|e| failed("open", e))?;
         vm.workspace_log.start();
         Ok(EpochWorkspace {
+            dir: dir.to_path_buf(),
             reader: Arc::new(Mutex::new(reader)),
             writers: Arc::clone(&vm.last_local_ws_hash),
             log: Arc::clone(&vm.workspace_log),
@@ -202,7 +243,7 @@ impl FabricDaemon {
         }
         joined("read", reading.await)?;
         workspace.unread = WorkspaceMarks::default();
-        Ok(())
+        workspace.watch_for_edits().map_err(|e| failed("watch", e))
     }
 
     /// Do what `sender` sends of the workspace of its VM in the shadow of that here.
@@ -441,5 +482,18 @@ mod tests {
         assert!(ack.committed);
         assert_eq!(ack.workspace_steps, changes.workspace_step_count());
         assert_eq!(seen(&there), seen(&here));
+        changes.acknowledge();
+
+        // Nobody notes what the owner of the host does.
+        fs::write(here.join("file"), "edited on the host").unwrap();
+        fs::remove_file(here.join("new")).unwrap();
+        let (scan, reader) = (WorkspaceScan::open(&here).unwrap(), Arc::downgrade(&workspace.reader));
+        assert!(look_for_edits(&scan, &reader).unwrap());
+        workspace.read(&VmStopped::for_test(), &mut changes).await.unwrap();
+        let steps = changes.frames(1).flat_map(|part| part.workspace_steps).collect();
+        apply_steps(there.clone(), OwnerStore::Fixed, steps).await.unwrap();
+        assert_eq!(seen(&there), seen(&here));
+        drop(workspace);
+        assert!(!look_for_edits(&scan, &reader).unwrap(), "nobody needs it any more");
     }
 }
