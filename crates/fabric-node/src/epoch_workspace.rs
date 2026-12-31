@@ -20,6 +20,7 @@ use tokio::task::{JoinError, spawn_blocking};
 
 use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
 use crate::shadow_epoch::Unacknowledged;
+use crate::shadow_lease::VmStopped;
 use crate::workspace::owner_store;
 
 /// The most that the steps in one frame to a shadow take, which leaves room for the memory, the disk and the swap in the same frame.
@@ -98,12 +99,12 @@ impl EpochWorkspace {
         Ok(marks)
     }
 
-    /// Read what changed since the last epoch and add it to `changes`. The VM is stopped.
+    /// Read what changed since the last epoch and add it to `changes`. The VM is stopped, so none of it is from after its state.
     ///
     /// # Errors
     ///
     /// If that is unknown, cannot be read, or cannot be made at another host. The next epoch then carries the whole workspace.
-    pub(crate) async fn read(&mut self, changes: &mut Unacknowledged) -> FabricResult<()> {
+    pub(crate) async fn read(&mut self, _: &VmStopped, changes: &mut Unacknowledged) -> FabricResult<()> {
         // The logs forget it with the next line.
         let mut marks = std::mem::replace(&mut self.unread, WorkspaceMarks::everything());
         let _no_writer = self.writers.lock().await;
@@ -335,7 +336,7 @@ mod tests {
         let manifest = a.pack_workspace(None, tree).await.unwrap();
         a.hydrate_local_workspace(&id, &manifest).await.unwrap();
         let mut changes = Unacknowledged::default();
-        workspace.read(&mut changes).await.unwrap();
+        workspace.read(&VmStopped::for_test(), &mut changes).await.unwrap();
 
         // Nothing of it is there before all of it is.
         let steps: Vec<_> = changes.frames(1).flat_map(|part| part.workspace_steps).collect();
@@ -354,16 +355,16 @@ mod tests {
 
         // From now on it changes with its epochs only.
         a.send_whole_workspace(&peer, ("app", "m"), &mut workspace).await.unwrap_err();
-        workspace.read(&mut changes).await.unwrap();
+        workspace.read(&VmStopped::for_test(), &mut changes).await.unwrap();
         assert_eq!(changes.workspace_step_count(), 0, "nothing has changed");
 
         // What a lost answer told of is not known, so the next epoch has everything.
         fs::remove_file(here.join("link")).unwrap();
         of_guest.note(Path::new("link"), WorkspaceChange::Name);
         is_lost.store(true, Ordering::Relaxed);
-        workspace.read(&mut changes).await.unwrap_err();
+        workspace.read(&VmStopped::for_test(), &mut changes).await.unwrap_err();
         is_lost.store(false, Ordering::Relaxed);
-        workspace.read(&mut changes).await.unwrap();
+        workspace.read(&VmStopped::for_test(), &mut changes).await.unwrap();
         // An epoch that fails half way is no epoch, and the next one makes up for it.
         let nowhere = WorkspaceStep::Data { path: b"nowhere".to_vec(), offset: 0, data: vec![1] };
         send(epoch_with(2, &[nowhere], true)).await.unwrap_err();
