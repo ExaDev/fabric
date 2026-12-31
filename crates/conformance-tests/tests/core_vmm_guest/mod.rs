@@ -22,7 +22,8 @@ pub fn path_from(name: &str) -> PathBuf {
 pub struct Node {
     /// Where the daemon keeps its state, in `state`.
     pub dir: TempDir,
-    fabricd: Child,
+    /// The parent of the workers of its microVMs.
+    pub fabricd: Child,
 }
 
 impl Drop for Node {
@@ -64,8 +65,13 @@ impl Node {
         ends_within(STEP_LIMIT, &request, send_daemon_request(&self.socket(), &request)).await.unwrap()
     }
 
-    /// Boot the microVM `name` with `core.vmm`, and return its id. It has `disk` as its root file system if it is given one.
+    /// Boot the microVM `name` with `core.vmm` and one vCPU, and return its id. It has `disk` as its root file system if it is given one.
     pub async fn boot(&self, name: &str, memory_bytes: u64, disk: Option<&Path>) -> String {
+        self.boot_with(name, memory_bytes, disk, 1, false).await
+    }
+
+    /// Like [`Self::boot`], with `vcpus`. Only a persistent microVM can be given more memory later.
+    pub async fn boot_with(&self, name: &str, memory_bytes: u64, disk: Option<&Path>, vcpus: u32, persistent: bool) -> String {
         let initrd = self.dir.path().join("initrd.cpio");
         let archive = build_guest_initrd_cpio_with_extras(
             &path_from("FABRIC_TEST_GUEST_INIT"),
@@ -78,14 +84,14 @@ impl Node {
             kernel_path: path_from("FABRIC_TEST_KERNEL").display().to_string(),
             initrd_path: Some(initrd.display().to_string()),
             cmdline: "panic=-1".into(),
-            vcpus: 1,
+            vcpus,
             memory_bytes,
             runtime_id: Some(RuntimeId::CORE_VMM.into()),
             workspace_dir: None,
             enable_rosetta: false,
             vm_name: Some(name.into()),
             rootfs_image: disk.map(|disk| disk.display().to_string()),
-            persistent: None,
+            persistent: persistent.then_some(true),
             unmodified: None,
             enable_gpu: None,
             network_namespace: None,
