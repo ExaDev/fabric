@@ -34,6 +34,9 @@ struct Parts {
     workspace: Option<WorkspaceBundleManifest>,
 }
 
+/// How long a guest that was captured may take to look for connections again. It gives its workloads and its connections three seconds each.
+const LOOK_AGAIN_LIMIT: Duration = Duration::from_secs(15);
+
 /// How long the guest of a clone may take for one request. It waits up to six seconds for an address by DHCP.
 const CLONE_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 
@@ -110,7 +113,8 @@ impl FabricDaemon {
             fs::write(snapshot.join(PARTS), parts)
                 .map_err(|e| FabricError::Transport(format!("write the parts of a template: {e}")))?;
             // The kernel of the guest still answers a client that connects after it was asked the first time.
-            self.tell_guest(id_hex, &GuestAgentReq::PrepareTemplate).await
+            // One that waits for its workspace answers nobody, so this has a limit.
+            self.ask_to(id_hex, &GuestAgentReq::PrepareTemplate, LOOK_AGAIN_LIMIT).await
         }
         .await;
         if completed.is_err() {
