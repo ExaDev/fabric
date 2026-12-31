@@ -1,5 +1,6 @@
 //! Two nodes that move microVMs of `core.vmm` between them.
 
+use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, DaemonStatusReport};
 
 use crate::core_vmm_guest::Node;
@@ -20,7 +21,17 @@ pub async fn start_pair() -> (Node, Node) {
         let answer = node.ask(request).await;
         assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{answer:?}");
     }
-    let joined = source.ask(DaemonControlReq::JoinPeer { addr: status(&target).await.listen_addr }).await;
-    assert!(matches!(joined, DaemonControlResp::Joined(_)), "{joined:?}");
+    let addr = status(&target).await.listen_addr;
+    let joined = async {
+        loop {
+            match source.ask(DaemonControlReq::JoinPeer { addr: addr.clone() }).await {
+                DaemonControlResp::Joined(_) => return,
+                // A node that has just started on an emulated host can take longer to answer than a peer waits.
+                DaemonControlResp::Error { message } if message.contains("timed out") => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    ends_within(STEP_LIMIT, &"the source to join its target", joined).await;
     (source, target)
 }
