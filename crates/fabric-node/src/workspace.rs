@@ -11,6 +11,7 @@ use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::core_vmm::CoreVmmDriver;
 use fabric_vmm::guest_owner::{GuestOwner, OwnerStore, with_owner_access};
+use fabric_vmm::workspace_changes::{WorkspaceChange, WorkspaceLog};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
@@ -355,7 +356,7 @@ fn set_mode(path: &Path, mode: u32) -> FabricResult<()> {
 }
 
 /// What a workspace directory holds, reduced to what decides whether it changed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct WorkspaceState {
     owner: Option<GuestOwner>,
     /// The mode and the owner of each directory below the root, by relative path.
@@ -394,6 +395,31 @@ impl WorkspaceState {
         self.owner != now.owner
             || now.dirs.iter().any(|(rel, dir)| self.dirs.get(rel) != Some(dir))
             || now.files.iter().any(|(rel, file)| self.files.get(rel) != Some(file))
+    }
+
+    /// Note in `log` what a [`FetchedWorkspace::write`] did that made `before` into this.
+    pub(crate) fn note_since(&self, before: &Self, log: &WorkspaceLog) {
+        for (rel, file) in &self.files {
+            match before.files.get(rel) {
+                Some(known) if known == file => {}
+                // It was written again and may have other names.
+                Some(_) => {
+                    log.note(Path::new(rel), WorkspaceChange::Content { offset: 0, length: u64::MAX });
+                    log.note(Path::new(rel), WorkspaceChange::Attributes);
+                }
+                None => log.note(Path::new(rel), WorkspaceChange::Name),
+            }
+        }
+        for (rel, dir) in &self.dirs {
+            match before.dirs.get(rel) {
+                Some(known) if known == dir => {}
+                Some(_) => log.note(Path::new(rel), WorkspaceChange::Attributes),
+                None => log.note(Path::new(rel), WorkspaceChange::Name),
+            }
+        }
+        if self.owner != before.owner {
+            log.note(Path::new(""), WorkspaceChange::Attributes);
+        }
     }
 
     pub(crate) fn hash(&self) -> Digest32 {

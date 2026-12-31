@@ -97,6 +97,7 @@ use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::core_vmm::driver::CoreVmmDriver;
 use fabric_vmm::guest_owner::OwnerStore;
 use fabric_vmm::node_bound::MoveHold;
+use fabric_vmm::workspace_changes::WorkspaceLog;
 
 const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -1587,6 +1588,9 @@ pub(crate) enum PeerFrameOp {
     /// Attach a device of the receiver to a session of the sender, a [`crate::remote_device::DeviceAttach`]. Answered with `Ack`.
     #[n(99)]
     DeviceAttach = 99,
+    /// Put a part of the workspace of a VM of the sender into its shadow, a [`crate::epoch_workspace::ShadowWorkspaceReq`]. Answered with `Ack`.
+    #[n(100)]
+    ShadowWorkspace = 100,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -2364,6 +2368,8 @@ pub(crate) struct TrackedDaemonVm {
     pub(crate) last_synced_ws_root: Arc<AsyncMutex<Option<Digest32>>>,
     /// Last local directory content hash observed by the continuous `/workspace` watcher.
     pub(crate) last_local_ws_hash: Arc<AsyncMutex<Option<Digest32>>>,
+    /// What this host changes in the workspace while the microVM has a shadow. Whoever writes there holds `last_local_ws_hash`.
+    pub(crate) workspace_log: Arc<WorkspaceLog>,
 }
 
 /// What `overwire` calls the way of the PSK messages: the signed peer connections, which use the underlays directly and no tunnel.
@@ -4183,6 +4189,10 @@ impl FabricDaemon {
                 self.handle_device_attach(env.sender_host_id, &env.payload).await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
+            PeerFrameOp::ShadowWorkspace => {
+                self.receive_shadow_workspace(env.sender_host_id, &env.payload).await?;
+                Ok((PeerFrameOp::Ack, Vec::new()))
+            }
             PeerFrameOp::GpuSession => {
                 self.refuse_work_if_closed()?;
                 self.handle_gpu_session(env.sender_host_id, &env.payload).await
@@ -5058,6 +5068,7 @@ impl FabricDaemon {
                 binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
+                workspace_log: Arc::default(),
             },
         );
         Ok(info)
@@ -6027,6 +6038,7 @@ impl FabricDaemon {
                 binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(last_local_ws_hash)),
+                workspace_log: Arc::default(),
             },
         );
         #[cfg(unix)]
@@ -9234,6 +9246,7 @@ pub(crate) mod tests {
                 binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
+                workspace_log: Arc::default(),
             },
         );
         match daemon_b.resolve_vm_owner("default").await.unwrap() {
@@ -10602,6 +10615,7 @@ pub(crate) mod tests {
                 binds: VmBinds::default(),
                 last_synced_ws_root: Arc::new(AsyncMutex::new(None)),
                 last_local_ws_hash: Arc::new(AsyncMutex::new(None)),
+                workspace_log: Arc::default(),
             },
         );
         vm_id_hex

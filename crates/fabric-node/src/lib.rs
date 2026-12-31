@@ -24,6 +24,7 @@ mod enrolled;
 pub mod enrolment;
 mod epoch_disk;
 mod epoch_memory;
+mod epoch_workspace;
 pub mod failover;
 pub mod gang;
 mod gpu_rpc;

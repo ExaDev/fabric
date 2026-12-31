@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use crate::workspace::{
     owner_store,
 };
 use fabric_vmm::guest_owner::OwnerStore;
+use fabric_vmm::workspace_changes::WorkspaceChange;
 
 /// How often a watcher looks at its workspace.
 const WATCH_INTERVAL: Duration = Duration::from_millis(400);
@@ -52,7 +53,7 @@ impl FabricDaemon {
         common: Option<&WorkspaceBundleManifest>,
         send_again: bool,
     ) -> FabricResult<u32> {
-        let (ws_dir, owners, last_synced, last_local) = {
+        let (ws_dir, owners, last_synced, last_local, log) = {
             let vms = self.vms.lock().await;
             let vm = vms
                 .get(vm_id_hex)
@@ -64,6 +65,7 @@ impl FabricDaemon {
                 owner_store(vm.live_ch),
                 Arc::clone(&vm.last_synced_ws_root),
                 Arc::clone(&vm.last_local_ws_hash),
+                Arc::clone(&vm.workspace_log),
             )
         };
         // Held to the end, so the watcher of this workspace never packs a half-written one.
@@ -79,9 +81,17 @@ impl FabricDaemon {
         let fetched = self.fetch_workspace(since.as_ref().unwrap_or(manifest)).await?;
 
         let mut state = WorkspaceState::read(&ws_dir, owners)?;
+        // An epoch of a shadow waits for this too, so it finds either none of what is written here or all of it, with a note of it.
         let mut last_local = last_local.lock().await;
         let all_sent = *last_local == Some(state.hash());
+        let before = state.clone();
         let outcome = fetched.write(&ws_dir, owners, None, &mut state);
+        if outcome.is_ok() {
+            state.note_since(&before, &log);
+        } else {
+            // What it was at when it failed is not in the state.
+            log.note(Path::new(""), WorkspaceChange::Name);
+        }
         // From what was there and what the manifest has, not from the directory: a change made in the meantime must not be taken for a sent one.
         if send_again {
             *last_local = None;
@@ -403,7 +413,6 @@ mod tests {
     use crate::vm_lease::tests::{split, three_hosts, until};
     use crate::workspace_lease::{Publication, PublishedWorkspace};
     use fabric_schema::lease::FencingToken;
-    use std::path::Path;
 
     /// What a change may take to arrive. Each push syncs every chunk to the disk of both nodes, on a disk that the other tests use too, so this only ends a test whose change never arrives.
     const ARRIVAL_LIMIT: Duration = Duration::from_secs(120);
