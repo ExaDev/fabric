@@ -1505,7 +1505,7 @@ impl FabricDaemon {
             let mut hydrated = std::pin::pin!(self.hydrate_workspace_dir(&dir, owner_store(false), ws));
             loop {
                 // The source waits for this host now, however long the workspace takes.
-                staged_by(&mut *self.core_vmm_mig_staging.lock().await, &req.mig_id, sender);
+                staged_by(&mut self.core_vmm_mig_staging.lock().await, &req.mig_id, sender);
                 let part = Duration::from_millis(CORE_VMM_STAGING_STALE_MS / 4);
                 if let Ok(done) = tokio::time::timeout(part, &mut hydrated).await {
                     done?;
