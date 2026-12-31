@@ -776,7 +776,7 @@ mod tests {
         vm_b.write("file", "new");
         let newer = b.pack_local_workspace(&vm_b.id).await.unwrap();
         assert_eq!(a.hydrate_local_workspace(&vm_a.id, &newer).await.unwrap(), 1);
-        watcher.pack_change().await;
+        watcher.look().await;
         assert!(watcher.unsent.is_none());
     }
 
