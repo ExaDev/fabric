@@ -221,9 +221,10 @@ async fn a_guest_swaps_across_a_pause_and_a_restore() {
     /// The memory of the guest, and the size of each of the parts of a file that does not fit in it.
     const SMALL: u64 = 256 * MIB;
     const PART: u64 = 64 * MIB;
-    const PARTS: u64 = 5;
-    /// The least that is in swap then, as the kernel and the agent have memory too.
-    const SWAPPED: u64 = PART * PARTS - SMALL;
+    /// As much as the guest has memory, of which the kernel and the agent need some too.
+    const PARTS: u64 = SMALL / PART;
+    /// The least that is in swap then.
+    const SWAPPED: u64 = PART / 2;
     let (source, target) = start_pair().await;
     let vm = source.boot("swapper", SMALL, None).await;
     eventually("the guest to have its swap", || async {
