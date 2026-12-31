@@ -709,7 +709,9 @@ impl CloudHypervisorDriver {
             .then(|| PathBuf::from("virtiofsd"))
     }
 
-    /// Spawn a `virtiofsd` sidecar for `tag` serving `shared_dir`, tracked in the VM slot.
+    /// Spawn a `virtiofsd` sidecar for `tag` serving the directory `shared_dir`, tracked in the VM slot.
+    ///
+    /// Nothing here looks at `shared_dir`, which can be a mount that this process serves. A thread that waits for its own process does not end if that is killed, and keeps all of it from ending.
     pub async fn spawn_virtiofsd(
         &self,
         vm_id: [u8; 16],
@@ -718,8 +720,6 @@ impl CloudHypervisorDriver {
     ) -> FabricResult<PathBuf> {
         let bin = Self::find_virtiofsd()
             .ok_or_else(|| FabricError::Unsupported("virtiofsd not found on host".into()))?;
-        fs::create_dir_all(shared_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir shared_dir: {e}")))?;
         let (sock_path, child) = self.start_virtiofsd(vm_id, tag, shared_dir, Command::new(&bin)).await?;
         self.keep_helper(vm_id, child).await?;
         Ok(sock_path)

@@ -338,6 +338,11 @@ jobs:
             echo "FABRIC_LIVE_PHASE1_KERNEL=$FABRIC_TEST_KERNEL"
             echo "FABRIC_LIVE_PHASE1_INITRD=$initrd"
           } >> "$GITHUB_ENV"
+      # The mounts of the workspaces take their requests from a ring where the kernel offers one.
+      - name: Let FUSE use io_uring
+        run: |
+          sudo modprobe fuse
+          echo Y | sudo tee /sys/module/fuse/parameters/enable_uring
       - name: Run the live tests
         run: |
           set -euo pipefail

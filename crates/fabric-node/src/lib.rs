@@ -98,4 +98,5 @@ mod warm_vms;
 pub mod workspace;
 mod held_lease;
 mod workspace_lease;
+mod workspace_mount;
 mod workspace_sync;

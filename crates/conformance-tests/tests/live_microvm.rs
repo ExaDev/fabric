@@ -18,6 +18,7 @@ use std::time::Duration;
 use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
 use conformance_tests::step::{STEP_LIMIT, ends_within};
+use conformance_tests::workspace_mounts::{detach_workspaces, workspace_mounts};
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, DaemonStatusReport};
 use fabric_node::routes::{Route, RouteSecret, Secret};
@@ -95,6 +96,8 @@ impl Drop for Host {
             eprintln!("{}", microvm_logs(&self.state()));
             self.print_tunnel();
         }
+        // The microVMs still run, and `fabricd` ends without a word to them after this.
+        detach_workspaces(&self.state());
     }
 }
 
@@ -502,6 +505,27 @@ async fn a_bind_is_taken_away_from_a_running_guest() {
     host.bind(&vm, &shared, "/srv/shared", false, None).await;
     assert_eq!(host.sh(&vm, "cat /srv/shared").await, "from the host");
     assert_eq!(fs::read_to_string(&shared).unwrap(), "from the host");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn the_workspace_of_a_guest_is_mounted_as_long_as_its_microvm_and_its_daemon_run() {
+    let mut host = Host::start(None).await;
+    let points = |host: &Host| fs::read_dir(host.state().join("workspace-mounts")).unwrap().count();
+    let vm = host.boot("worker").await;
+    host.sh(&vm, "echo made by the guest > /workspace/file").await;
+    let [mount] = workspace_mounts(&host.state()).try_into().unwrap();
+    assert_eq!(fs::read_to_string(mount.join("file")).unwrap(), "made by the guest\n");
+    let stopped = host.ask(DaemonControlReq::VmStop { vm_id_hex: vm }).await;
+    assert!(matches!(stopped, DaemonControlResp::Ack), "{stopped:?}");
+    assert_eq!((workspace_mounts(&host.state()).len(), points(&host)), (0, 0));
+
+    // What a daemon leaves when it crashes is nobody's, and the next one takes it down.
+    host.boot("left").await;
+    host.fabricd.crash();
+    assert_eq!(workspace_mounts(&host.state()).len(), 1);
+    host.restart().await;
+    assert_eq!((workspace_mounts(&host.state()).len(), points(&host)), (0, 0));
 }
 
 /// A TLS server on the loopback of this host that answers every request with `answer`, and the heads of the requests it got.
