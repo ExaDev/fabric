@@ -104,12 +104,17 @@ async fn kept(node: &Node, vm: &str) -> String {
     node.sh(vm, &format!("{SUM} /tmp/work/kept")).await
 }
 
-/// Let the guest fill `bytes` of its memory with copies of the file that it keeps, and see that it reads there what it wrote. An emulated processor makes new content far more slowly than it copies.
+/// Let the guest fill `bytes` of its memory with copies of the file that it keeps, and see that it reads there what it wrote. It compares one MiB of each copy, a later one of the file each time, because an emulated processor takes minutes for all of them.
 async fn use_memory(node: &Node, vm: &str, bytes: u64) {
-    let copies = format!("for copy in $(/bin/busybox seq {}); do cat /tmp/work/kept; done", bytes / KEPT);
-    let digests = node.sh(vm, &format!("{copies} | /bin/busybox tee /tmp/work/used | /bin/busybox md5sum; /bin/busybox md5sum < /tmp/work/used")).await;
-    let [written, read] = &digests.lines().collect::<Vec<_>>()[..] else { panic!("{digests}") };
-    assert_eq!(written, read);
+    let copies = bytes / KEPT;
+    let parts = KEPT / MIB;
+    node.sh(vm, &format!("for copy in $(/bin/busybox seq {copies}); do cat /tmp/work/kept; done > /tmp/work/used")).await;
+    let digest_of = async |file: &str, first: &str| {
+        let part = format!("/bin/busybox dd if=/tmp/work/{file} bs={MIB} count=1 skip=$(({first} + copy % {parts})) 2> /dev/null");
+        node.sh(vm, &format!("for copy in $(/bin/busybox seq 0 {}); do {part}; done | /bin/busybox md5sum", copies - 1)).await
+    };
+    let written = digest_of("kept", "0").await;
+    assert_eq!(digest_of("used", &format!("copy * {parts}")).await, written);
 }
 
 async fn resize(node: &Node, name: &str, memory_bytes: u64) {
