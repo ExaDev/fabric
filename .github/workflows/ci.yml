@@ -133,6 +133,10 @@ jobs:
             tests: --test core_vmm_template --test i6_free_page_hints
           - name: memory
             tests: --test core_vmm_hardware
+            filter: --skip a_guest_swaps
+          - name: swap
+            tests: --test core_vmm_hardware
+            filter: a_guest_swaps
     name: core-vmm-guests (${{ matrix.name }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -169,7 +173,7 @@ jobs:
           export EXTRA_FILES="$PWD/target/release/fabric-vmm-worker:/usr/sbin/mke2fs:/etc/mke2fs.conf"
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/release/examples/virtual_host $FABRIC_TEST_KERNEL"
           cargo test --release --locked -p fabric-linux-ffi --lib kvm_vmm -- --ignored --test-threads=1
-          cargo test --release --locked -p conformance-tests ${{ matrix.tests }} -- --ignored --test-threads=1 --nocapture
+          cargo test --release --locked -p conformance-tests ${{ matrix.tests }} -- ${{ matrix.filter }} --ignored --test-threads=1 --nocapture
 
   # Builds the filter of the tunnel as overwire's own CI does.
   filter:
