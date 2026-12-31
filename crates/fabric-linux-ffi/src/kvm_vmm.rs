@@ -1264,7 +1264,100 @@ mod tests {
 
     use fabric_schema::arm64_state::CORE_VMM_RAM_BASE_GPA;
 
-    use super::KvmArm64Vm;
+    use super::{KvmArm64Vcpu, KvmArm64Vm, KvmVcpuExitEvent};
+
+    /// A multiple of the page size of every host.
+    const RAM: usize = 1 << 20;
+
+    /// A VM with one vCPU and an interrupt controller that takes interrupts.
+    fn vm() -> (KvmArm64Vm, KvmArm64Vcpu) {
+        let vm = KvmArm64Vm::create(RAM as u64, 0, 40).unwrap();
+        let vcpu = vm.create_vcpu(0, None).unwrap();
+        vm.finalize_gic().unwrap();
+        (vm, vcpu)
+    }
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn the_interrupt_lines_that_a_device_holds_are_held_in_the_restored_vm() {
+        /// In the first and in the second word of the lines, which start at interrupt 32.
+        const HELD: [u32; 2] = [40, 70];
+        let (source, _source_vcpu) = vm();
+        // As a guest does, since they start as edge-triggered ones, whose lines have no level.
+        let mut level_sensitive = source.save_gic_snapshot(1).unwrap();
+        level_sensitive.gicd_icfgr.fill(0);
+        source.restore_gic_snapshot(&level_sensitive).unwrap();
+        for line in HELD {
+            source.set_spi(line, true).unwrap();
+        }
+        let saved = source.save_gic_snapshot(1).unwrap();
+        assert_eq!(saved.spi_line_levels[..2], [1 << 8, 1 << 6]);
+
+        let (restored, _restored_vcpu) = vm();
+        // The kernel of the restored VM is asked, not what was written to it.
+        let lines = || restored.save_gic_snapshot(1).unwrap().spi_line_levels;
+        assert!(lines().iter().all(|&word| word == 0));
+        restored.restore_gic_snapshot(&saved).unwrap();
+        assert_eq!(lines(), saved.spi_line_levels);
+
+        // The device lets go of its line in the restored VM, as it would have in the source.
+        restored.set_spi(HELD[0], false).unwrap();
+        assert_eq!(lines()[..2], [0, 1 << 6]);
+
+        let redistributor = |snapshot: fabric_schema::arm64_state::GicV3Snapshot| {
+            let [only] = snapshot.redistributors.try_into().unwrap();
+            only
+        };
+        let (before, after) = (redistributor(saved), redistributor(restored.save_gic_snapshot(1).unwrap()));
+        assert_eq!(after.waker & 0b10, 0, "the redistributor of a restored vCPU sleeps");
+        assert_eq!(after.ctlr, before.ctlr);
+    }
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn the_state_of_the_interrupt_controller_of_a_missing_vcpu_is_an_error() {
+        let (vm, _vcpu) = vm();
+        assert!(vm.save_gic_snapshot(2).is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn a_guest_that_reads_an_evicted_page_gets_what_the_fault_server_puts_there() {
+        /// `ldr x1, [x0]`, `movz x2, #0x900, lsl #16`, `str x1, [x2]`, `b .`
+        const PROGRAM: [u32; 4] = [0xf940_0001, 0xd2a1_2002, 0xf900_0041, 0x1400_0000];
+        /// Where the program writes what it read. Nothing is there, so the write comes to the VMM.
+        const REPORT: u64 = 0x0900_0000;
+        const EVICTED: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+        const SERVED: u64 = 0x1122_3344_5566_7788;
+        /// Milliseconds after which a fault that does not come fails the test.
+        const LIMIT: i32 = 60_000;
+
+        let (vm, mut vcpu) = vm();
+        assert!(vm.uffd_serves_evictions());
+        let program: Vec<u8> = PROGRAM.iter().flat_map(|instruction| instruction.to_le_bytes()).collect();
+        vm.write_guest(CORE_VMM_RAM_BASE_GPA, &program).unwrap();
+        let page = usize::try_from(vm.host_page_size()).unwrap();
+        let data = CORE_VMM_RAM_BASE_GPA + (RAM / 2) as u64;
+        vm.write_guest(data, &EVICTED.to_le_bytes()).unwrap();
+        vm.evict_host_page(data).unwrap();
+
+        vcpu.set_boot_regs(CORE_VMM_RAM_BASE_GPA, data).unwrap();
+        vcpu.set_powered_on(true).unwrap();
+        std::thread::scope(|scope| {
+            let guest = scope.spawn(|| loop {
+                if let KvmVcpuExitEvent::MmioWrite { ipa, data, len } = vcpu.run_once_with_mmio(|_, _| {}, |_, _| {}).unwrap() {
+                    break (ipa, u64::from_le_bytes(data), len);
+                }
+            });
+            let fault = vm.wait_uffd_fault_gpa(LIMIT);
+            let mut contents = vec![0; page];
+            contents[..8].copy_from_slice(&SERVED.to_le_bytes());
+            // Before anything can fail, because the vCPU waits in the kernel until then.
+            vm.resolve_uffd_page(data, &contents).unwrap();
+            assert_eq!(fault, Ok(Some(data)));
+            assert_eq!(guest.join().unwrap(), (REPORT, SERVED, 8));
+        });
+    }
 
     #[test]
     #[ignore = "needs a host with KVM"]
