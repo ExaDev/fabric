@@ -19,7 +19,7 @@ use hyper_util::server::conn::auto;
 use tokio::io::copy_bidirectional;
 use tokio::sync::watch;
 
-use super::replicas::Replicas;
+use super::replicas::{Given, Replicas};
 use super::{ClientStream, IngressRoute};
 use crate::egress::{refusal, remove_per_connection, Body};
 
@@ -89,13 +89,12 @@ async fn answer(
 
     let mut failed = BTreeSet::new();
     let mut last = String::new();
-    // Every replica gets it once, and the only one of a route a second time.
-    for _ in 0..route.vms.len().max(2) {
-        let Some((vm, replica)) = replicas.open(route, from, &failed).await else {
+    for tries in 1.. {
+        let Some(Given { vm, stream: replica, of }) = replicas.open(route, from, &failed).await else {
             return refusal(StatusCode::SERVICE_UNAVAILABLE, format!("no replica of '{}' takes a request", route.name));
         };
         let Some(sent) = body.next() else { break };
-        let may_leave = route.vms.len() > 1 && matches!(body, Sending::Kept(..));
+        let may_leave = of > 1 && matches!(body, Sending::Kept(..));
         let answered = tokio::select! {
             answered = send(replica.stream, with_body(&parts, sent)) => answered.map_err(|e| e.to_string()),
             () = is_interrupted(replica.interrupted), if may_leave => Err("its connection was lost".to_owned()),
@@ -105,7 +104,8 @@ async fn answer(
             Err(why) => last = why,
         }
         failed.insert(vm);
-        if matches!(body, Sending::Once(_)) {
+        // Every replica gets it once, and the only one of a route a second time.
+        if matches!(body, Sending::Once(_)) || tries >= of.max(2) {
             break;
         }
     }

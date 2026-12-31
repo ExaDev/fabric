@@ -104,7 +104,7 @@ async fn an_ingress_route_is_added_with_the_files_that_an_authority_gives() {
     let made = rcgen::generate_simple_self_signed(["web.example".to_owned()]).unwrap();
     let certificate = dir.path().join("chain.pem");
     std::fs::write(&certificate, made.cert.pem()).unwrap();
-    let plain = ["ingress", "put", "web", "--listen", &listen, "--vm", "web", "--port", "80"];
+    let plain = ["ingress", "put", "web", "--listen", &listen, "--to", "web", "--port", "80"];
     let tls = [
         "--certificate", certificate.to_str().unwrap(), "--server-name", "web.example", "--protocol", "h2",
         "--holder", &host, "--threshold", "1",

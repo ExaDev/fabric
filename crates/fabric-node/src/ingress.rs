@@ -10,7 +10,8 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fabric_proxy::ingress::{Ejections, IngressBackend, IngressListener, IngressRoute, NotOpened, Opening, ReplicaStream};
+use fabric_proxy::ingress::{Ejections, IngressBackend, IngressListener, IngressRoute, NotOpened, Opening, Replica, ReplicaStream};
+use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use overwire::UnderlayTier;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
@@ -26,6 +27,7 @@ use crate::l2_tcp_bridge::Ended;
 use crate::resumable::new_stream_id;
 use crate::routes::Route;
 use crate::stack_members::IS_DRAINED;
+use crate::workload_groups::GroupMember;
 
 /// How long to wait before accepting again after that failed.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -67,21 +69,22 @@ impl IngressBackend for HostIngress {
         self.0.open_route_secret(&Route::Ingress(route.clone())).await
     }
 
-    async fn weight(&self, vm: &str) -> u32 {
-        if self.0.resolve_local_vm_id(vm).await.is_some() {
-            return 8;
-        }
-        if self.0.dormant_lease(vm).await.is_some() {
-            return 0;
-        }
-        let Some(record) = self.0.vips.owner(vm).await else { return 1 };
+    async fn replicas(&self, group: &str) -> Vec<Replica> {
+        let members = self.0.endpoints(group).await;
         let peers = self.0.peers.lock().await;
-        let path = peers.get(&record.owner_host_id).and_then(|peer| self.0.paths.active(&peer.meta));
-        match path {
-            Some((UnderlayTier::DirectThunderbolt, ..)) => 4,
-            Some((UnderlayTier::DirectLan, ..)) => 2,
-            Some((UnderlayTier::Wan, ..)) | None => 1,
-        }
+        let weight = |host: Option<HostId>| {
+            if host == Some(self.0.identity.host_id) {
+                return 8;
+            }
+            let path = host.and_then(|host| peers.get(&host)).and_then(|peer| self.0.paths.active(&peer.meta));
+            match path {
+                Some((UnderlayTier::DirectThunderbolt, ..)) => 4,
+                Some((UnderlayTier::DirectLan, ..)) => 2,
+                Some((UnderlayTier::Wan, ..)) | None => 1,
+            }
+        };
+        let replica = |GroupMember { vm, host, state }| Replica { vm, state, weight: weight(host) };
+        members.into_iter().map(replica).collect()
     }
 
     async fn enter<'a>(&'a self, route: &'a IngressRoute, vm: &'a str) -> Result<Opening<'a>, NotOpened> {
@@ -105,7 +108,7 @@ impl HostIngress {
         let opened = self.0.open_guest_stream(vm, port, new_stream_id()).await.map_err(refused)?;
 
         let (interrupted, is_interrupted) = watch::channel(false);
-        let on_loss = if route.vms.len() > 1 {
+        let on_loss = if self.0.groups.members(&route.group).len() > 1 {
             OnLoss { resume_for: RESUME_LIMIT, asks: true, interrupted }
         } else {
             OnLoss { interrupted, ..OnLoss::wait_long() }
@@ -360,8 +363,8 @@ pub(crate) mod tests {
         Ok(answer)
     }
 
-    fn put(name: &str, listeners: BTreeMap<fabric_schema::identity::HostId, SocketAddr>, port: u16) -> IngressRoute {
-        IngressRoute { name: name.into(), listeners, tls: None, vms: BTreeSet::from(["web".to_owned()]), port, http: false }
+    fn put(name: &str, listeners: BTreeMap<HostId, SocketAddr>, port: u16) -> IngressRoute {
+        IngressRoute { name: name.into(), listeners, tls: None, group: "web".into(), port, http: false }
     }
 
     #[tokio::test]
@@ -404,9 +407,45 @@ pub(crate) mod tests {
         assert_eq!(ask(&authority, addresses[0], "still there").await.unwrap(), "still there");
     }
 
+    #[tokio::test]
+    async fn a_route_reaches_whichever_microvm_its_group_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [near, far] = &enrolled_pair(tmp.path()).await;
+        let mut cables = Vec::new();
+        for (number, host) in (0_u8..).zip([near, far]) {
+            let (guest, socket) = (tmp.path().join(format!("guest-{number}.sock")), tmp.path().join(format!("cable-{number}.sock")));
+            serve_guest(&guest);
+            cables.push(Cable::to_guest(&socket, guest));
+            track_fake_vm(host, [number + 1; 16], Some(&format!("web-{number}")), socket).await;
+        }
+        let server = Server::start().await;
+        server.may_answer.add_permits(10);
+        let address = free_address();
+        let route = IngressRoute {
+            http: true,
+            ..put("web", BTreeMap::from([(near.identity().host_id, address)]), server.port)
+        };
+        let request_to_put = DaemonControlReq::ProxyRoutePut { route: Route::Ingress(route), secret: None };
+        assert_eq!(control(near, &request_to_put).await, DaemonControlResp::ProxyRouteChanged { unreached: Vec::new() });
+
+        for (member, cable) in ["web-0", "web-1"].into_iter().zip(&cables) {
+            // The host with the address hears of it from the other one.
+            far.put_workload_groups([("web".to_owned(), [member.to_owned()].into())].into()).await.unwrap();
+            until("the host with the address knows the member", async || {
+                near.endpoints("web").await.iter().map(|known| known.vm.as_str()).eq([member])
+            })
+            .await;
+            let connections = cable.connections();
+            assert!(request(address, "GET").await.unwrap().starts_with("HTTP/1.1 200"));
+            assert!(cable.connections() > connections, "{member} got no connection");
+        }
+    }
+
     /// A link that can be cut, and be stopped without either side being told.
     struct Cable {
         live: watch::Sender<u32>,
+        /// How many connections it ever passed on.
+        passed: Arc<AtomicU32>,
         lines: Arc<Mutex<JoinSet<()>>>,
         is_stopped: watch::Sender<bool>,
         accepting: JoinHandle<()>,
@@ -433,12 +472,15 @@ pub(crate) mod tests {
             let (live, is_stopped) = (watch::Sender::new(0), watch::Sender::new(false));
             let lines = Arc::new(Mutex::new(JoinSet::new()));
             let (count, stopped, all) = (live.clone(), is_stopped.clone(), Arc::clone(&lines));
+            let passed = Arc::new(AtomicU32::new(0));
+            let counted = Arc::clone(&passed);
             let accepting = tokio::spawn(async move {
                 loop {
                     let mut near = tokio::select! {
                         () = until_stopped(&stopped) => return std::future::pending().await,
                         near = accept() => near,
                     };
+                    counted.fetch_add(1, Ordering::SeqCst);
                     let (far, count, stopped) = (connect(), count.clone(), stopped.clone());
                     all.lock().unwrap().spawn(async move {
                         let mut far = far.await;
@@ -451,7 +493,7 @@ pub(crate) mod tests {
                     });
                 }
             });
-            Self { live, lines, is_stopped, accepting }
+            Self { live, passed, lines, is_stopped, accepting }
         }
 
         /// In front of the guest that listens on `guest`.
@@ -466,6 +508,10 @@ pub(crate) mod tests {
                 async move { UnixStream::connect(guest).await.unwrap() }
             };
             Self::new(accept, connect)
+        }
+
+        fn connections(&self) -> u32 {
+            self.passed.load(Ordering::SeqCst)
         }
 
         fn is_in_use(&self) -> bool {
@@ -546,9 +592,10 @@ pub(crate) mod tests {
             cables.push(Cable::to_guest(&socket, guest));
             track_fake_vm(host, [number + 1; 16], Some(&format!("web-{number}")), socket).await;
         }
+        let members = ["web-0", "web-1"].map(str::to_owned).into();
+        through.put_workload_groups([("web".to_owned(), members)].into()).await.unwrap();
         let address = free_address();
         let route = IngressRoute {
-            vms: ["web-0", "web-1"].map(str::to_owned).into(),
             http: true,
             ..put("web", BTreeMap::from([(through.identity().host_id, address)]), server.port)
         };

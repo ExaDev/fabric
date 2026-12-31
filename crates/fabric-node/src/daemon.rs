@@ -10116,7 +10116,7 @@ pub(crate) mod tests {
                     certificates: vec![vec![7].into()],
                     protocols: vec!["h2".into()],
                 }),
-                vms: BTreeSet::from(["v".to_owned()]),
+                group: "v".into(),
                 port: 80,
                 http: false,
             }),

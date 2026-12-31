@@ -2,7 +2,7 @@
 //!
 //! A host that serves a route keeps nothing about its connections that another one needs, so any of them can take any connection and the loss of one ends only those that it held.
 //!
-//! The microVMs of a route are replicas of each other. A replica that is lost gets no new connection, and a route that knows its requests gives those that are idempotent to another one.
+//! A route names a workload group, whose microVMs are replicas of each other. Who they are and what they do is asked for each client, so a route stays as it is while they come and go. A replica that is lost gets no new connection, and a route that knows its requests gives those that are idempotent to another one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fabric_schema::identity::HostId;
+use fabric_schema::identity::{EndpointState, HostId};
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::bytes::ByteVec;
 use minicbor::{Decode, Encode};
@@ -34,12 +34,12 @@ mod replicas;
 mod requests;
 
 pub use replicas::{Ejections, EJECTED_FOR};
-use replicas::Replicas;
+use replicas::{Given, Replicas};
 
 /// How long a client may take for a TLS handshake. One that sends nothing would hold its connection forever.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A port of a microVM that is reached from outside the fabric.
+/// A port of a workload group that is reached from outside the fabric.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct IngressRoute {
@@ -51,9 +51,9 @@ pub struct IngressRoute {
     /// `None` to pass the bytes of a connection on as they are, whatever they are.
     #[n(2)]
     pub tls: Option<IngressTls>,
-    /// Names of the microVMs, each of which can answer any client. The connections of one follow it to another host. A connection goes to another microVM only before the first byte of the client was passed on, except as [`Self::http`] says.
-    #[cbor(n(3), with = "names")]
-    pub vms: BTreeSet<String>,
+    /// Name of the workload group, each microVM of which can answer any client, or of one microVM. The connections of a microVM follow it to another host. A connection goes to another microVM only before the first byte of the client was passed on, except as [`Self::http`] says.
+    #[n(3)]
+    pub group: String,
     /// TCP port in the microVMs.
     #[n(4)]
     pub port: u16,
@@ -75,33 +75,6 @@ pub struct IngressTls {
     /// Protocols that the server in the microVM speaks, the preferred one first, such as `h2` and `http/1.1`. Empty for one that clients do not have to agree on.
     #[n(2)]
     pub protocols: Vec<String>,
-}
-
-/// One name as its text, and any other number of them as an array.
-mod names {
-    use super::BTreeSet;
-    use minicbor::data::Type;
-    use minicbor::decode::{Decoder, Error as DecodeError};
-    use minicbor::encode::{Encoder, Error as EncodeError, Write};
-    use minicbor::{Decode, Encode};
-
-    pub(super) fn encode<C, W: Write>(
-        names: &BTreeSet<String>,
-        e: &mut Encoder<W>,
-        ctx: &mut C,
-    ) -> Result<(), EncodeError<W::Error>> {
-        match names.first() {
-            Some(name) if names.len() == 1 => name.encode(e, ctx),
-            _ => names.encode(e, ctx),
-        }
-    }
-
-    pub(super) fn decode<C>(d: &mut Decoder<'_>, ctx: &mut C) -> Result<BTreeSet<String>, DecodeError> {
-        match d.datatype()? {
-            Type::String => Ok(BTreeSet::from([String::decode(d, ctx)?])),
-            _ => BTreeSet::decode(d, ctx),
-        }
-    }
 }
 
 /// A [`SocketAddr`] as the text of it.
@@ -137,8 +110,8 @@ impl IngressRoute {
         if self.listeners.is_empty() {
             return invalid(format!("route '{}' has no host to listen", self.name));
         }
-        if self.vms.is_empty() || self.vms.contains("") {
-            return invalid(format!("route '{}' needs a name for each of its microVMs", self.name));
+        if self.group.is_empty() {
+            return invalid(format!("route '{}' names no workload group", self.name));
         }
         if self.port == 0 || self.listeners.values().any(|address| address.port() == 0) {
             return invalid(format!("route '{}' has port 0", self.name));
@@ -207,16 +180,26 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> ClientStream for T {}
 /// Opens the stream to a replica that runs.
 pub type Opening<'a> = Pin<Box<dyn Future<Output = Result<ReplicaStream, NotOpened>> + Send + 'a>>;
 
+/// A microVM that can answer the clients of a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replica {
+    pub vm: String,
+    /// What is known of it. An active one goes before a dormant one, which would have to start, and both before one that is drained.
+    pub state: EndpointState,
+    /// How many clients it is to get compared with others that are active, by how near it is.
+    pub weight: u32,
+}
+
 /// What an [`IngressListener`] needs of its host.
 #[async_trait]
 pub trait IngressBackend: Send + Sync {
     /// The private key of `route` in DER.
     async fn private_key(&self, route: &IngressRoute) -> FabricResult<Zeroizing<Vec<u8>>>;
 
-    /// How many clients the microVM `vm` is to get compared with others, by how near it is. With 0 it gets those that no other takes.
-    async fn weight(&self, vm: &str) -> u32;
+    /// The microVMs of the workload group `group`, each once.
+    async fn replicas(&self, group: &str) -> Vec<Replica>;
 
-    /// Have `vm` run, which is one of the microVMs of `route`, and return what opens a stream to its port without trying again. This takes as long as the start of a microVM that sleeps, and a client for which it fails does not try it again. What it returns is given up after a few seconds.
+    /// Have `vm` run, which is a replica of `route`, and return what opens a stream to its port without trying again. This takes as long as the start of a microVM that sleeps, and a client for which it fails does not try it again. What it returns is given up after a few seconds.
     async fn enter<'a>(&'a self, route: &'a IngressRoute, vm: &'a str) -> Result<Opening<'a>, NotOpened>;
 
     /// Wait while the host of `vm` is silent, until it is heard again or another host has started `vm`. Returns whether to try `vm` once more, which is no use if its host was not silent or if nobody started it in time.
@@ -300,7 +283,7 @@ impl IngressListener {
             requests::serve(self.replicas.clone(), Arc::clone(route), client, from).await;
             return Ok(());
         }
-        let (vm, mut replica) = self
+        let Given { vm, stream: mut replica, .. } = self
             .replicas
             .open(route, from, &BTreeSet::new())
             .await
@@ -333,7 +316,7 @@ mod tests {
                 certificates: Vec::new(),
                 protocols: Vec::new(),
             }),
-            vms: BTreeSet::from(["web".to_owned()]),
+            group: "web".into(),
             port: 80,
             http: false,
         }
@@ -352,8 +335,7 @@ mod tests {
             IngressRoute { listeners: BTreeMap::new(), ..route(&["a.example"]) },
             IngressRoute { listeners: port_zero, ..route(&["a.example"]) },
             IngressRoute { port: 0, ..route(&["a.example"]) },
-            IngressRoute { vms: BTreeSet::new(), ..route(&["a.example"]) },
-            IngressRoute { vms: BTreeSet::from([String::new()]), ..route(&["a.example"]) },
+            IngressRoute { group: String::new(), ..route(&["a.example"]) },
         ] {
             assert!(refused.validate().is_err(), "{refused:?}");
         }
@@ -374,7 +356,7 @@ mod tests {
     #[test]
     fn a_route_is_the_same_after_encoding() {
         let one = route(&["a.example"]);
-        let two = IngressRoute { vms: ["a", "b"].map(str::to_owned).into(), http: true, ..one.clone() };
+        let two = IngressRoute { tls: None, http: true, ..one.clone() };
         for sent in [one, two] {
             let bytes = minicbor::to_vec(&sent).unwrap();
             assert_eq!(minicbor::decode::<IngressRoute>(&bytes).unwrap(), sent);
