@@ -90,6 +90,8 @@ In `crates/fabric-node/src/daemon.rs`.
 | 70 | `PeeringGrants` | used |
 | 71 | `GangReserve` | used |
 | 72 | `GangRelease` | used |
+| 73 | `PutWorkloadGroups` | used |
+| 74 | `WorkloadGroups` | used |
 
 ## `DaemonControlResp`
 
@@ -143,6 +145,7 @@ In `crates/fabric-node/src/daemon.rs`.
 | 43 | `VmTemplate` | used |
 | 44 | `PeeringGrants` | used |
 | 45 | `GangReserved` | used |
+| 46 | `WorkloadGroups` | used |
 
 ## `PeerFrameOp`
 
@@ -322,6 +325,8 @@ In `crates/fabric-node/src/daemon_m16.rs`.
 | 0 | `leases` | used |
 | 1 | `vips` | used |
 | 2 | `decided` | used |
+| 3 | `groups` | used |
+| 4 | `endpoints` | used |
 
 ## `GuestAgentReq`
 

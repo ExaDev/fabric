@@ -95,6 +95,7 @@ mod vm_resources;
 mod vm_slots;
 mod wal_store;
 mod warm_vms;
+pub mod workload_groups;
 pub mod workspace;
 mod held_lease;
 mod workspace_lease;
