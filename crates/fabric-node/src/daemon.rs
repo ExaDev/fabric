@@ -2241,8 +2241,19 @@ impl PeerEntry {
     }
 }
 
-/// How long the agent of a guest has to answer after its boot, with the mount of its root file system.
-pub(crate) const GUEST_AGENT_LIMIT: Duration = Duration::from_secs(40);
+/// How long the agent of a guest has to answer after its boot, with the mount of its root file system, unless [`set_guest_agent_limit`] says otherwise.
+pub const GUEST_AGENT_LIMIT: Duration = Duration::from_secs(40);
+
+static SET_GUEST_AGENT_LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+/// Give the agent of each guest of this process `limit` to answer after its boot, as a host needs whose processors are emulated. Only the first call counts.
+pub fn set_guest_agent_limit(limit: Duration) {
+    SET_GUEST_AGENT_LIMIT.get_or_init(|| limit);
+}
+
+pub(crate) fn guest_agent_limit() -> Duration {
+    *SET_GUEST_AGENT_LIMIT.get().unwrap_or(&GUEST_AGENT_LIMIT)
+}
 
 /// Final result of a blocking `core.vz` boot: the guest's serial output, or the driver error.
 type VzOutcome = Result<String, String>;
@@ -6005,7 +6016,7 @@ impl FabricDaemon {
         }
 
         // Wait for the guest AF_VSOCK agent (plus optional ext4 rootfs mount) to answer Ping.
-        let deadline = tokio::time::Instant::now() + GUEST_AGENT_LIMIT;
+        let deadline = tokio::time::Instant::now() + guest_agent_limit();
         let mut last_err = String::new();
         while tokio::time::Instant::now() < deadline {
             match self.vm_ping_local(&vm_id_hex).await {
