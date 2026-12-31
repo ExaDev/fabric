@@ -53,7 +53,7 @@ vm-fdt = "0.3"
 vm-memory = "0.18"
 
 # The standalone libraries. Each repository is pinned to one revision here and nowhere else, because Cargo builds two revisions of one repository as two crates with different types.
-cascade-leasefs = { git = "https://github.com/ExaDev/cascade.git", rev = "c5740abde01e7a967350638bf7b78b2ec07a71ff" }
+cascade-leasefs = { git = "https://github.com/ExaDev/cascade.git", rev = "a472b9979e5e58d7b2fbeaf2334d1633c0902c14" }
 devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "a1ce3eef00a7f9e30658147742b0ea09735ac99f" }
 fabric-stub-exec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
 linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "649cca0eb9e18c36ba01468c9c3d60286f78a1c2" }
