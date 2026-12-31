@@ -1533,20 +1533,7 @@ impl CoreVmmInstance {
 
     /// Exercise Level 0 remote RAM eviction + fault-in on an unused tail page cleanly.
     pub fn test_level0_paging(&self, offset_bytes: u64) -> Result<(u64, u64, bool, String), String> {
-        let gpa = self.memory.ram_base_gpa() + (offset_bytes & !0xfff);
-        let marker = b"FABRIC_L0_PAGE_ROUNDTRIP_OK_2026";
-        let mut orig = vec![0u8; 4096];
-        self.memory.read_guest(gpa, &mut orig)?;
-        let mut patched = orig.clone();
-        patched[..marker.len()].copy_from_slice(marker);
-        self.memory.write_guest(gpa, &patched)?;
-        self.memory.evict_page(gpa)?;
-        self.memory.fault_in_page(gpa)?;
-        let mut after = vec![0u8; 4096];
-        self.memory.read_guest(gpa, &mut after)?;
-        let ok = &after[..marker.len()] == marker;
-        // Restore original bytes so guest RAM stays pristine.
-        self.memory.write_guest(gpa, &orig)?;
+        let ok = self.memory.round_trip_page(self.memory.ram_base_gpa() + (offset_bytes & !0xfff))?;
         let detail = match self.memory.backend() {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             BackendRam::Hvf(vm) => format!("hvf ipa_granule={}", vm.ipa_granule_bytes()),

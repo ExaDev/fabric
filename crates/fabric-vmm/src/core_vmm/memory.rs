@@ -711,6 +711,29 @@ impl CoreVmmMemory {
         self.fault_in_locked(&mut state, base)
     }
 
+    /// Evict the granule that holds `gpa`, fault it in again, and say whether the 4 KiB page at `gpa` came back with what was written to it before. The page has its old content afterwards, also when the granule could not leave.
+    ///
+    /// Only for a page that nothing else writes meanwhile, as in a VM that is paused.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::evict_page`] and [`Self::fault_in_page`].
+    pub fn round_trip_page(&self, gpa: u64) -> Result<bool, String> {
+        const MARKER: &[u8] = b"FABRIC_L0_PAGE_ROUNDTRIP_OK_2026";
+        let mut original = [0; 4096];
+        self.read_guest(gpa, &mut original)?;
+        let mut marked = original;
+        marked[..MARKER.len()].copy_from_slice(MARKER);
+        self.write_guest(gpa, &marked)?;
+        let returned = self.evict_page(gpa).and_then(|()| self.fault_in_page(gpa)).and_then(|()| {
+            let mut returned = [0; 4096];
+            self.read_guest(gpa, &mut returned)?;
+            Ok(returned == marked)
+        });
+        self.write_guest(gpa, &original)?;
+        returned
+    }
+
     fn fault_in_locked(&self, state: &mut PagingState, base: u64) -> Result<(), String> {
         if !state.evicted.contains(&base) {
             return Ok(());
@@ -876,6 +899,19 @@ mod paging_tests {
         assert!(mem.evict_page(gpa).is_err(), "the page is pinned now");
         drop(guard);
         mem.evict_page(gpa).unwrap();
+    }
+
+    #[test]
+    fn a_page_that_makes_the_round_trip_keeps_its_content_also_when_it_cannot_leave() {
+        let (mem, _pager) = mem_with_pager(4096);
+        let gpa = CORE_VMM_RAM_BASE_GPA + 4096;
+        let data = fill(&mem, gpa, 4096, 0x50);
+        assert_eq!(mem.round_trip_page(gpa), Ok(true));
+        assert_eq!((peek(&mem, gpa, 4096), mem.evicted_count(), mem.fault_in_count()), (data.clone(), 1, 1));
+
+        let _pin = mem.pin_range(gpa, 1).unwrap();
+        assert!(mem.round_trip_page(gpa).is_err());
+        assert_eq!(peek(&mem, gpa, 4096), data);
     }
 
     #[test]
