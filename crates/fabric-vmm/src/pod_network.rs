@@ -424,7 +424,7 @@ mod root_tests {
         printed
     }
 
-    /// A pod with the address 10.77.0.2, and the gateway that it is connected to, as network namespaces.
+    /// A pod with the address 192.0.2.2, and the gateway that it is connected to, as network namespaces.
     struct Pod {
         name: String,
         gateway: String,
@@ -437,9 +437,9 @@ mod root_tests {
             sh(&format!(
                 "ip netns add {name}; ip netns add {gateway}
                  ip -n {name} link add eth0 mtu 1400 address 02:00:00:00:00:77 type veth peer name port netns {gateway}
-                 ip -n {name} address add 10.77.0.2/24 dev eth0; ip -n {gateway} address add 10.77.0.1/24 dev port
+                 ip -n {name} address add 192.0.2.2/24 dev eth0; ip -n {gateway} address add 192.0.2.1/24 dev port
                  ip -n {name} link set eth0 up; ip -n {gateway} link set port up
-                 ip -n {name} route add default via 10.77.0.1"
+                 ip -n {name} route add default via 192.0.2.1"
             ));
             Self { name, gateway }
         }
@@ -465,7 +465,7 @@ mod root_tests {
         }
     }
 
-    /// Answers the ARP requests and echo requests for 10.77.0.2 that arrive at a TAP device, as a guest does. The time to live of 77 in an answer tells it from one of the kernel.
+    /// Answers the ARP requests and echo requests for 192.0.2.2 that arrive at a TAP device, as a guest does. The time to live of 77 in an answer tells it from one of the kernel.
     const GUEST: &str = r#"
 import fcntl, os, struct
 tap = os.open("/dev/net/tun", os.O_RDWR)
@@ -480,7 +480,7 @@ def checksum(data):
 while True:
     frame = os.read(tap, 2000)
     source, kind, body = frame[6:12], frame[12:14], frame[14:]
-    if kind == b"\x08\x06" and body[6:8] == b"\0\1" and body[24:28] == bytes([10, 77, 0, 2]):
+    if kind == b"\x08\x06" and body[6:8] == b"\0\1" and body[24:28] == bytes([192, 0, 2, 2]):
         os.write(tap, source + MAC + kind + body[:6] + b"\0\2" + MAC + body[24:28] + body[8:18])
     elif kind == b"\x08\0" and body[9] == 1 and body[20] == 8:
         length = struct.unpack("!H", body[2:4])[0]
@@ -516,7 +516,7 @@ while True:
             .unwrap();
         guest.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
         let answered = Command::new("ip")
-            .args(["netns", "exec", &pod.gateway, "ping", "-c", "1", "-W", "10", "10.77.0.2"])
+            .args(["netns", "exec", &pod.gateway, "ping", "-c", "1", "-W", "10", "192.0.2.2"])
             .output()
             .unwrap();
         guest.kill().unwrap();
