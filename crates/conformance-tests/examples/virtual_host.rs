@@ -1,8 +1,10 @@
-//! Runs a program on an ARM64 Linux host that has KVM, which QEMU emulates, because no hosted runner lets a job boot ARM64 guests. What the program counts is what it counts on a real host, and what it times is not.
+//! Runs a program on a Linux host of its own with KVM, which is a virtual machine of QEMU, for what the host of a job lacks.
+//!
+//! On ARM64 it is the KVM, because no hosted runner lets a job boot ARM64 guests, so QEMU emulates the processors. What the program counts is what it counts on a real host, and what it times is not. On x86_64 it is an IOMMU with a spare PCI device, an NVMe disk of 16 MiB. `FABRIC_TEST_VFIO_DEVICE` names the address that it is to have on the first bus, and it is bound to `vfio-pci` when the program starts.
 //!
 //! The arguments are the kernel of the host, the program and its arguments, so that `cargo test` takes it with a kernel as the runner of its target. It ends with success only if the program does.
 //!
-//! The host has nothing but the program with its libraries, busybox, the files that a variable of this environment names whose name starts with `FABRIC_TEST_`, and those in `EXTRA_FILES`, which has the form of a `PATH`. They are at the same paths there. It needs `qemu-system-aarch64`, `ldd` and `timeout`, and a static busybox in `FABRIC_TEST_BUSYBOX`.
+//! The host has nothing but the program with its libraries, busybox, the files that a variable of this environment names whose name starts with `FABRIC_TEST_`, and those in `EXTRA_FILES`, which has the form of a `PATH`. They are at the same paths there. It needs `qemu-system-aarch64` or `qemu-system-x86_64`, `ldd` and `timeout`, and a static busybox in `FABRIC_TEST_BUSYBOX`.
 
 #[cfg(not(unix))]
 fn main() {
@@ -13,9 +15,9 @@ fn main() {
 fn main() -> std::process::ExitCode {
     let mut arguments = std::env::args().skip(1);
     let (Some(kernel), Some(program)) = (arguments.next(), arguments.next()) else {
-        panic!("usage: arm64_host KERNEL PROGRAM [ARGUMENT...]");
+        panic!("usage: virtual_host KERNEL PROGRAM [ARGUMENT...]");
     };
-    let has_passed = emulated::run(&kernel, &program, arguments).unwrap();
+    let has_passed = host::run(&kernel, &program, arguments).unwrap();
     if has_passed {
         std::process::ExitCode::SUCCESS
     } else {
@@ -24,7 +26,7 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(unix)]
-mod emulated {
+mod host {
     use std::collections::BTreeMap;
     use std::fs;
     use std::io::{self, BufRead, BufReader, Write};
@@ -57,10 +59,79 @@ busybox mount -t tmpfs run /run
 busybox mount -t cgroup2 cgroup /sys/fs/cgroup
 busybox ip link set lo up
 busybox ls -l /dev/kvm /dev/userfaultfd
+. /environment.sh
+if [ -n "$FABRIC_TEST_VFIO_DEVICE" ]; then
+    device=/sys/bus/pci/devices/$FABRIC_TEST_VFIO_DEVICE
+    echo vfio-pci > $device/driver_override
+    if [ -e $device/driver ]; then echo $FABRIC_TEST_VFIO_DEVICE > $device/driver/unbind; fi
+    echo $FABRIC_TEST_VFIO_DEVICE > /sys/bus/pci/drivers_probe
+    busybox ls -l $device/driver $device/iommu_group
+fi
 busybox sh /run.sh
 echo "the program ended with $?"
 busybox poweroff -f
 "#;
+
+    /// The virtualisation extensions of the processor are what gives the host its KVM.
+    #[cfg(not(target_arch = "x86_64"))]
+    const MACHINE: [&str; 7] = [
+        "qemu-system-aarch64",
+        "-machine",
+        "virt,virtualization=on,gic-version=3",
+        "-cpu",
+        "neoverse-n1",
+        "-accel",
+        "tcg,thread=multi",
+    ];
+    #[cfg(target_arch = "x86_64")]
+    const MACHINE: [&str; 7] = [
+        "qemu-system-x86_64",
+        "-machine",
+        "q35",
+        "-cpu",
+        "host",
+        "-accel",
+        "kvm",
+    ];
+    #[cfg(not(target_arch = "x86_64"))]
+    const CONSOLE: &str = "console=ttyAMA0";
+    /// This IOMMU does not remap interrupts. That protects a host from its guests, and these are of a test.
+    #[cfg(target_arch = "x86_64")]
+    const CONSOLE: &str = "console=ttyS0 vfio_iommu_type1.allow_unsafe_interrupts=1 iommufd.allow_unsafe_interrupts=1";
+
+    /// An NVMe disk behind an IOMMU, whose file goes with this.
+    struct SpareDisk {
+        file: PathBuf,
+        arguments: [String; 6],
+    }
+
+    impl SpareDisk {
+        /// The disk is at `address`, such as `0000:00:10.0`.
+        fn new(address: &str) -> io::Result<Self> {
+            let slot = address
+                .strip_prefix("0000:00:")
+                .ok_or_else(|| io::Error::other(format!("{address} is not on the first bus")))?;
+            let file = std::env::temp_dir().join(format!("spare-disk-{}", std::process::id()));
+            let mut content = b"untouched\n".to_vec();
+            content.resize(16 << 20, 0);
+            fs::write(&file, content)?;
+            let arguments = [
+                "-device".into(),
+                "virtio-iommu-pci".into(),
+                "-drive".into(),
+                format!("file={},format=raw,if=none,id=spare", file.display()),
+                "-device".into(),
+                format!("nvme,drive=spare,serial=spare,addr={slot}"),
+            ];
+            Ok(Self { file, arguments })
+        }
+    }
+
+    impl Drop for SpareDisk {
+        fn drop(&mut self) {
+            drop(fs::remove_file(&self.file));
+        }
+    }
 
     /// The files of the host by their paths, with their modes.
     #[derive(Default)]
@@ -130,12 +201,12 @@ busybox poweroff -f
         arguments: impl Iterator<Item = String>,
     ) -> io::Result<bool> {
         let mut files = Files::default();
-        let mut script = String::new();
+        let mut environment = String::new();
         for (name, value) in std::env::vars().filter(|(name, _)| name.starts_with("FABRIC_TEST_")) {
             if Path::new(&value).is_file() {
                 files.take(Path::new(&value))?;
             }
-            script.push_str(&format!("export {name}={}\n", quoted(&value)));
+            environment.push_str(&format!("export {name}={}\n", quoted(&value)));
             if name == "FABRIC_TEST_BUSYBOX" {
                 files
                     .0
@@ -153,58 +224,34 @@ busybox poweroff -f
             .chain(arguments)
             .map(|word| quoted(&word))
             .collect();
-        script.push_str(&words.join(" "));
-        script.push('\n');
         files
             .0
-            .insert("/run.sh".into(), (0o644, script.into_bytes()));
+            .insert("/environment.sh".into(), (0o644, environment.into_bytes()));
+        files
+            .0
+            .insert("/run.sh".into(), (0o644, words.join(" ").into_bytes()));
         files.0.insert("/init".into(), (0o755, INIT.into()));
 
-        let initrd = std::env::temp_dir().join(format!("arm64-host-{}.cpio", std::process::id()));
+        let initrd = std::env::temp_dir().join(format!("virtual-host-{}.cpio", std::process::id()));
         fs::write(&initrd, files.archive()?)?;
-        let ended = emulate(kernel, &initrd);
+        let ended = start(kernel, &initrd);
         fs::remove_file(&initrd)?;
         ended
     }
 
-    fn emulate(kernel: &str, initrd: &Path) -> io::Result<bool> {
+    fn start(kernel: &str, initrd: &Path) -> io::Result<bool> {
         let processors = std::thread::available_parallelism()?.to_string();
+        let device = std::env::var("FABRIC_TEST_VFIO_DEVICE").ok();
+        let disk = device.map(|device| SpareDisk::new(&device)).transpose()?;
         let mut host = Command::new("timeout")
-            // The virtualisation extensions of the processor are what gives the host its KVM.
-            .args([
-                LIMIT,
-                "qemu-system-aarch64",
-                "-machine",
-                "virt,virtualization=on,gic-version=3",
-            ])
-            .args([
-                "-cpu",
-                "neoverse-n1",
-                "-accel",
-                "tcg,thread=multi",
-                "-smp",
-                &processors,
-                "-m",
-                MEMORY_MIB,
-            ])
-            .args([
-                "-display",
-                "none",
-                "-no-reboot",
-                "-nic",
-                "none",
-                "-serial",
-                "stdio",
-                "-monitor",
-                "none",
-            ])
-            .args([
-                "-append",
-                "console=ttyAMA0 panic=-1 rdinit=/init loglevel=4",
-                "-kernel",
-                kernel,
-                "-initrd",
-            ])
+            .arg(LIMIT)
+            .args(MACHINE)
+            .args(["-smp", &processors, "-m", MEMORY_MIB])
+            .args(["-display", "none", "-no-reboot", "-nic", "none"])
+            .args(["-serial", "stdio", "-monitor", "none"])
+            .args(disk.iter().flat_map(|disk| &disk.arguments))
+            .args(["-append", &format!("{CONSOLE} panic=-1 rdinit=/init loglevel=4")])
+            .args(["-kernel", kernel, "-initrd"])
             .arg(initrd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

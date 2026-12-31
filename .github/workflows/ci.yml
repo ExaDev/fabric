@@ -125,6 +125,15 @@ jobs:
 
   # Boots microVMs with `core.vmm`. No runner lets a job boot ARM64 guests, so QEMU emulates a host that does. The kernel is that of the host and of its guests.
   core-vmm-guests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: templates and migration
+            tests: --test core_vmm_template --test i6_free_page_hints
+          - name: memory
+            tests: --test core_vmm_hardware
+    name: core-vmm-guests (${{ matrix.name }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -156,11 +165,11 @@ jobs:
       - name: Run the tests on a host with KVM
         run: |
           set -euo pipefail
-          cargo build --release --locked -p conformance-tests --example arm64_host
+          cargo build --release --locked -p conformance-tests --example virtual_host
           export EXTRA_FILES="$PWD/target/release/fabric-vmm-worker:/usr/sbin/mke2fs:/etc/mke2fs.conf"
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/release/examples/arm64_host $FABRIC_TEST_KERNEL"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/release/examples/virtual_host $FABRIC_TEST_KERNEL"
           cargo test --release --locked -p fabric-linux-ffi --lib kvm_vmm -- --ignored --test-threads=1
-          cargo test --release --locked -p conformance-tests --test core_vmm_template --test i6_free_page_hints -- --ignored --test-threads=1 --nocapture
+          cargo test --release --locked -p conformance-tests ${{ matrix.tests }} -- --ignored --test-threads=1 --nocapture
 
   # Builds the filter of the tunnel as overwire's own CI does.
   filter:
@@ -361,6 +370,44 @@ jobs:
           # A stock Windows image may not be redistributed, so its test needs one that an operator has.
           sudo --preserve-env="$preserved" "$(binary firmware_boot)" --ignored --test-threads=1 --nocapture --skip stock_windows
           sudo --preserve-env="$preserved" "$(binary gate_phase1_interactive_vm)" --ignored --test-threads=1 --nocapture
+
+  # Gives a device of a host to microVMs. The runner has no IOMMU, so its KVM runs a host that has one.
+  passthrough:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CLOUD_HYPERVISOR_VERSION: v55.0
+      CLOUD_HYPERVISOR_SHA256: ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
+      KERNEL_VERSION: ch-release-v7.2.8-20261223
+      KERNEL_SHA256: e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the emulator, the VMM and the kernel
+        run: |
+          set -euo pipefail
+          releases=https://github.com/cloud-hypervisor
+          dir="$RUNNER_TEMP/passthrough"
+          mkdir "$dir" && cd "$dir"
+          curl --fail --silent --show-error --location --output cloud-hypervisor "$releases/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
+          curl --fail --silent --show-error --location --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
+          printf '%s  %s\n' "$CLOUD_HYPERVISOR_SHA256" cloud-hypervisor "$KERNEL_SHA256" kernel | sha256sum --check
+          chmod 755 cloud-hypervisor
+          sudo apt-get update
+          sudo apt-get install --yes busybox-static qemu-system-x86
+          {
+            echo "FABRIC_TEST_CLOUD_HYPERVISOR=$dir/cloud-hypervisor"
+            echo "FABRIC_TEST_KERNEL=$dir/kernel"
+            echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)"
+            echo "FABRIC_TEST_VFIO_DEVICE=0000:00:10.0"
+          } >> "$GITHUB_ENV"
+          sudo chmod a+rw /dev/kvm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run the test on a host with an IOMMU
+        run: |
+          set -euo pipefail
+          cargo build --locked -p conformance-tests --example virtual_host
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/debug/examples/virtual_host $FABRIC_TEST_KERNEL"
+          cargo test --locked -p conformance-tests --test live_vfio -- --ignored --test-threads=1 --nocapture
 
   check-os:
     strategy:
