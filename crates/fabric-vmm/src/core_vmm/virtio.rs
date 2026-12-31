@@ -7,17 +7,18 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fabric_schema::arm64_state::{
-    CORE_VMM_VIRTIO_SPI_BASE, VirtioMmioDeviceSnapshot, VirtioQueueSnapshot,
+    CORE_VMM_VIRTIO_SPI_BASE, VirtioFsHandle, VirtioFsNamelessFile, VirtioFsNode, VirtioFsOpenedFile, VirtioFsSnapshot,
+    VirtioMmioDeviceSnapshot, VirtioQueueSnapshot,
 };
 
 use crate::core_vmm::devices::GicSpiShadow;
 use crate::core_vmm::frame_hold::FrameHold;
 use crate::core_vmm::free_pages::FreePages;
-use crate::core_vmm::host_tree::{HostAttributes, HostFileKind, HostTree};
+use crate::core_vmm::host_tree::{path_from_bytes, FileIdentity, HostAttributes, HostFileKind, HostTree};
 use crate::core_vmm::memory::CoreVmmMemory;
 #[cfg(unix)]
 use crate::core_vmm::vsock_services::{VsockPorts, VsockServices};
@@ -224,6 +225,14 @@ pub trait VirtioDeviceBackend: Send {
     }
     /// The driver wrote status `0`: the device returns to the state that it had before the driver bound to it, and touches the memory of earlier requests no more.
     fn reset(&mut self, _mem: &CoreVmmMemory) {}
+    /// What the guest has open, if the device serves files. Fails if a snapshot cannot carry it.
+    fn files(&self) -> Result<Option<VirtioFsSnapshot>, String> {
+        Ok(None)
+    }
+    /// Open the files again that the guest had open.
+    fn restore_files(&mut self, _saved: &VirtioFsSnapshot) -> Result<(), String> {
+        Err("the snapshot has open files of a device that serves none".into())
+    }
 }
 
 /// VirtIO MMIO v2 transport wrapping one device backend.
@@ -448,8 +457,11 @@ impl VirtioMmioSlot {
         }
     }
 
-    pub fn snapshot(&self) -> VirtioMmioDeviceSnapshot {
-        VirtioMmioDeviceSnapshot {
+    /// # Errors
+    ///
+    /// If the guest has something open that a snapshot cannot carry.
+    pub fn snapshot(&self) -> Result<VirtioMmioDeviceSnapshot, String> {
+        Ok(VirtioMmioDeviceSnapshot {
             slot_index: self.slot_index,
             device_id: self.backend.device_id(),
             device_features_sel: self.device_features_sel,
@@ -460,10 +472,17 @@ impl VirtioMmioSlot {
             status: self.status,
             config_generation: self.config_generation,
             queues: self.queues.iter().map(VirtQueue::snapshot).collect(),
-        }
+            files: self.backend.files()?,
+        })
     }
 
-    pub fn restore(&mut self, s: &VirtioMmioDeviceSnapshot) {
+    /// # Errors
+    ///
+    /// If something that the guest had open cannot be opened again.
+    pub fn restore(&mut self, s: &VirtioMmioDeviceSnapshot) -> Result<(), String> {
+        if let Some(files) = &s.files {
+            self.backend.restore_files(files)?;
+        }
         self.device_features_sel = s.device_features_sel;
         self.driver_features = s.driver_features;
         self.driver_features_sel = s.driver_features_sel;
@@ -480,6 +499,7 @@ impl VirtioMmioSlot {
             CORE_VMM_VIRTIO_SPI_BASE + self.slot_index,
             self.interrupt_status != 0,
         );
+        Ok(())
     }
 }
 
@@ -1516,8 +1536,13 @@ pub(super) const DT_REG: u32 = 8;
 const DT_LNK: u32 = 10;
 
 /// Bits of `fuse_setattr_in.valid`.
+const FATTR_MODE: u32 = 1 << 0;
 const FATTR_UID: u32 = 1 << 1;
 const FATTR_GID: u32 = 1 << 2;
+const FATTR_SIZE: u32 = 1 << 3;
+
+/// The most that the open files without a name may have in them together for a snapshot to carry them. A shadow gets them with each epoch, in the one frame that has the state of the VM.
+pub const NAMELESS_BYTES_MAX: usize = 2 * 1024 * 1024;
 
 /// The error number that a FUSE reply carries for `e`: negative, and `EIO` if the host gave none.
 fn errno(e: &std::io::Error) -> i32 {
@@ -1551,12 +1576,28 @@ pub struct VirtioFsDevice {
     next_fh: u64,
     ino_to_path: BTreeMap<u64, PathBuf>,
     path_to_ino: BTreeMap<PathBuf, u64>,
-    /// Each open file, and its path below the root.
-    handles: BTreeMap<u64, (File, PathBuf)>,
+    handles: BTreeMap<u64, OpenFile>,
     /// Set if this serves one share of a device with several.
     share: Option<ShareOf>,
     /// Learns of every change that the guest makes.
     log: Option<Arc<WorkspaceLog>>,
+}
+
+/// A file that the guest has open.
+struct OpenFile {
+    file: File,
+    node: u64,
+    is_writable: bool,
+    /// Where it is below the root. `None` once the guest has deleted it or put another file in its place.
+    path: Option<PathBuf>,
+}
+
+/// What a node is.
+enum NodeFile {
+    /// What is at this path below the root.
+    At(PathBuf),
+    /// A file that is open and has no name.
+    Nameless(File),
 }
 
 /// The name that `bytes` start with, up to a zero byte, and what comes after that.
@@ -1653,21 +1694,21 @@ impl VirtioFsDevice {
     ///
     /// A file that is written again stays the same one and may have other names, so only its content counts as changed.
     fn changes_of(&mut self, opcode: u32, nodeid: u64, payload: &[u8]) -> Vec<(PathBuf, WorkspaceChange)> {
-        const FATTR_SIZE: u8 = 1 << 3;
         let from = |offset| WorkspaceChange::Content { offset, length: u64::MAX };
         let named = |path: Option<PathBuf>| path.map(|path| (path, WorkspaceChange::Name));
         match opcode {
             FUSE_WRITE => {
                 let numbers = (fuse_u64(payload, 0), fuse_u64(payload, 8), fuse_u64(payload, 16));
                 let (Some(handle), Some(offset), Some(size)) = numbers else { return Vec::new() };
-                let Some((_, path)) = self.handles.get(&handle) else { return Vec::new() };
+                // No copy of the workspace has a file without a name.
+                let Some(path) = self.handles.get(&handle).and_then(|open| open.path.clone()) else { return Vec::new() };
                 // The other half of the last number is flags.
                 let length = size & u64::from(u32::MAX);
-                vec![(path.clone(), WorkspaceChange::Content { offset, length })]
+                vec![(path, WorkspaceChange::Content { offset, length })]
             }
             FUSE_SETATTR => {
                 let Some(path) = self.resolve_inode(nodeid) else { return Vec::new() };
-                let size = payload.first().filter(|&&valid| valid & FATTR_SIZE != 0).and_then(|_| fuse_u64(payload, 16));
+                let size = payload.first().filter(|&&valid| u32::from(valid) & FATTR_SIZE != 0).and_then(|_| fuse_u64(payload, 16));
                 let cut = size.map(|size| (path.clone(), from(size)));
                 cut.into_iter().chain([(path, WorkspaceChange::Attributes)]).collect()
             }
@@ -1698,7 +1739,7 @@ impl VirtioFsDevice {
         }
     }
 
-    /// The node id of the file at `path` below the root. It follows from the path alone, so it is the same after a move to another host. A file that was renamed since this server started has the one of its first path instead.
+    /// The node id of the file at `path` below the root. It follows from the path alone, so it is the same after a move to another host. A file that was renamed has the one of its first path instead.
     pub fn deterministic_inode_for(&self, path: &Path) -> u64 {
         if path.as_os_str().is_empty() {
             return self.own_node(1);
@@ -1711,11 +1752,26 @@ impl VirtioFsDevice {
         self.own_node(h).max(self.own_node(2))
     }
 
-    /// Have what was at `from` keep its node ids at `to`, and all below it. The guest goes on using them for what it has open, and for the directory that a process is in.
-    fn move_nodes(&mut self, from: &Path, to: &Path) {
-        // Whatever was at `to` has no path any more.
-        for (_, replaced) in self.path_to_ino.extract_if(.., |path, _| path.starts_with(to)) {
-            self.ino_to_path.remove(&replaced);
+    /// Nothing that was at `path` or below it is there any more. What is open of it stays so.
+    fn forget_path(&mut self, path: &Path) {
+        for open in self.handles.values_mut() {
+            open.path.take_if(|named| named.starts_with(path));
+        }
+        for (_, gone) in self.path_to_ino.extract_if(.., |named, _| named.starts_with(path)) {
+            self.ino_to_path.remove(&gone);
+        }
+    }
+
+    /// Have what was at `from` keep its handles and its node ids at `to`, and all below it. The guest goes on using them for what it has open, and for the directory that a process is in.
+    fn move_path(&mut self, from: &Path, to: &Path) {
+        if from == to {
+            return;
+        }
+        self.forget_path(to);
+        for path in self.handles.values_mut().filter_map(|open| open.path.as_mut()) {
+            if let Some(moved) = moved_path(path, from, to) {
+                *path = moved;
+            }
         }
         let moved: Vec<_> = self.path_to_ino.extract_if(.., |path, _| path.starts_with(from)).collect();
         for (path, ino) in moved {
@@ -1770,13 +1826,106 @@ impl VirtioFsDevice {
             return ino;
         }
         let mut ino = self.deterministic_inode_for(&p);
-        // A file that was at `p` and has another path now keeps the id.
-        while self.ino_to_path.contains_key(&ino) {
+        // A file that was at `p` and has another path now, or none and is open, keeps the id.
+        while self.ino_to_path.contains_key(&ino) || self.handles.values().any(|open| open.node == ino) {
             ino = self.node_of_digest(blake3::hash(&ino.to_le_bytes()));
         }
         self.ino_to_path.insert(ino, p.clone());
         self.path_to_ino.insert(p, ino);
         ino
+    }
+
+    /// What the node `nodeid` is, or the error number if it is nothing.
+    fn file_of_node(&mut self, nodeid: u64) -> Result<NodeFile, i32> {
+        if !self.ino_to_path.contains_key(&nodeid) {
+            let nameless = self.handles.values().filter(|open| open.node == nodeid && open.path.is_none());
+            if let Some(open) = nameless.max_by_key(|open| open.is_writable) {
+                return open.file.try_clone().map(NodeFile::Nameless).map_err(|e| errno(&e));
+            }
+        }
+        self.resolve_inode(nodeid).map(NodeFile::At).ok_or(ENOENT)
+    }
+
+    fn stat_node(&self, node: &NodeFile) -> Result<(HostAttributes, GuestOwner), i32> {
+        let file = match node {
+            NodeFile::At(path) => return self.stat(path),
+            NodeFile::Nameless(file) => file,
+        };
+        let found = HostTree::attributes_of_open(file).map_err(|e| errno(&e))?;
+        let owner = HostTree::owner_of_open(file).map_err(|e| errno(&e))?;
+        Ok((found, owner.unwrap_or_else(|| self.unrecorded_owner(&found))))
+    }
+
+    /// Do what `payload`, a `fuse_setattr_in`, asks of `node`.
+    fn set_attributes(&self, node: &NodeFile, payload: &[u8]) -> Result<(), i32> {
+        let word = |at: usize| Some(u32::from_le_bytes(payload.get(at..at + 4)?.try_into().ok()?));
+        let valid = word(0).unwrap_or(0);
+        let asked = |bit: u32| valid & bit != 0;
+        if let Some(size) = fuse_u64(payload, 16).filter(|_| asked(FATTR_SIZE)) {
+            let _ = match node {
+                NodeFile::At(path) => self.tree.open_file(path, true).and_then(|file| file.set_len(size)),
+                NodeFile::Nameless(file) => file.set_len(size),
+            };
+        }
+        if let (true, Some(uid), Some(gid)) = (asked(FATTR_UID | FATTR_GID), word(76), word(80)) {
+            let (_, mut owner) = self.stat_node(node)?;
+            if asked(FATTR_UID) {
+                owner.uid = uid;
+            }
+            if asked(FATTR_GID) {
+                owner.gid = gid;
+            }
+            let recorded = match node {
+                NodeFile::At(path) => self.tree.set_owner(path, owner),
+                NodeFile::Nameless(file) => HostTree::set_owner_of_open(file, owner),
+            };
+            recorded.map_err(|e| errno(&e))?;
+        }
+        if let Some(mode) = word(68).filter(|_| asked(FATTR_MODE)) {
+            let _ = match node {
+                NodeFile::At(path) => self.tree.set_mode(path, mode),
+                NodeFile::Nameless(file) => HostTree::set_mode_of_open(file, mode),
+            };
+        }
+        Ok(())
+    }
+
+    /// The file of `open` as a snapshot carries one without a name. Takes what it needs of the `left` bytes.
+    fn save_nameless(open: &OpenFile, left: &mut usize) -> Result<VirtioFsNamelessFile, String> {
+        let failed = |e: std::io::Error| format!("read a deleted file that the guest has open: {e}");
+        let mut content = Vec::new();
+        let mut file = &open.file;
+        file.seek(SeekFrom::Start(0)).map_err(failed)?;
+        file.take(*left as u64 + 1).read_to_end(&mut content).map_err(failed)?;
+        *left = left.checked_sub(content.len()).ok_or_else(|| {
+            format!("the guest has deleted files open in its workspace that have more than {NAMELESS_BYTES_MAX} bytes together, which a snapshot does not carry")
+        })?;
+        Ok(VirtioFsNamelessFile {
+            content,
+            mode: HostTree::attributes_of_open(file).map_err(failed)?.mode & 0o7777,
+            owner: HostTree::owner_of_open(file).map_err(failed)?.map(|owner| (owner.uid, owner.gid)),
+        })
+    }
+
+    /// The reverse of [`Self::save_nameless`].
+    fn restore_nameless(&self, saved: &VirtioFsNamelessFile) -> std::io::Result<File> {
+        let file = self.tree.create_nameless()?;
+        (&file).write_all(&saved.content)?;
+        if let Some((uid, gid)) = saved.owner {
+            HostTree::set_owner_of_open(&file, GuestOwner { uid, gid })?;
+        }
+        HostTree::set_mode_of_open(&file, saved.mode)?;
+        Ok(file)
+    }
+
+    /// A path from a snapshot, which must not lead out of the root.
+    fn saved_path(bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = path_from_bytes(bytes).map_err(|e| format!("a path in the snapshot: {e}"))?;
+        if path.components().all(|part| matches!(part, Component::Normal(_))) {
+            Ok(path)
+        } else {
+            Err(format!("the snapshot has a file at {}, which is not below the root", path.display()))
+        }
     }
 
     /// What the guest is told about the file at `path`, or the error number for it.
@@ -1905,10 +2054,7 @@ impl VirtioFsDevice {
                 }
             }
             FUSE_GETATTR => {
-                let Some(path) = self.resolve_inode(nodeid) else {
-                    return Some(Self::reply(unique, -2, &[]));
-                };
-                match self.stat(&path) {
+                match self.file_of_node(nodeid).and_then(|node| self.stat_node(&node)) {
                     Ok(stat) => {
                         let mut body = Vec::with_capacity(104);
                         body.extend_from_slice(&0u64.to_le_bytes()); // attr_valid = 0
@@ -1921,46 +2067,14 @@ impl VirtioFsDevice {
                 }
             }
             FUSE_SETATTR => {
-                let Some(path) = self.resolve_inode(nodeid) else {
-                    return Some(Self::reply(unique, -2, &[]));
-                };
-                if self.tree.is_symlink(&path) {
-                    return Some(Self::reply(unique, ELOOP, &[]));
-                }
-                if payload.len() >= 24 {
-                    let valid = u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
-                    if (valid & (1 << 3)) != 0 {
-                        // FATTR_SIZE
-                        let sz = u64::from_le_bytes(payload[16..24].try_into().unwrap_or([0; 8]));
-                        if let Ok(f) = self.tree.open_file(&path, false, true) {
-                            let _ = f.set_len(sz);
-                        }
+                let changed = self.file_of_node(nodeid).and_then(|node| {
+                    if matches!(&node, NodeFile::At(path) if self.tree.is_symlink(path)) {
+                        return Err(ELOOP);
                     }
-                    if (valid & (FATTR_UID | FATTR_GID)) != 0 && payload.len() >= 84 {
-                        let id = |at: usize| {
-                            u32::from_le_bytes(payload[at..at + 4].try_into().unwrap_or([0; 4]))
-                        };
-                        let changed = self.stat(&path).and_then(|(_, mut owner)| {
-                            if (valid & FATTR_UID) != 0 {
-                                owner.uid = id(76);
-                            }
-                            if (valid & FATTR_GID) != 0 {
-                                owner.gid = id(80);
-                            }
-                            self.tree.set_owner(&path, owner).map_err(|e| errno(&e))
-                        });
-                        if let Err(e) = changed {
-                            return Some(Self::reply(unique, e, &[]));
-                        }
-                    }
-                    if (valid & (1 << 0)) != 0 && payload.len() >= 72 {
-                        // FATTR_MODE
-                        let mode =
-                            u32::from_le_bytes(payload[68..72].try_into().unwrap_or([0; 4]));
-                        let _ = self.tree.set_mode(&path, mode);
-                    }
-                }
-                match self.stat(&path) {
+                    self.set_attributes(&node, payload)?;
+                    self.stat_node(&node)
+                });
+                match changed {
                     Ok(stat) => {
                         let mut body = Vec::with_capacity(104);
                         body.extend_from_slice(&0u64.to_le_bytes()); // attr_valid = 0
@@ -1987,14 +2101,12 @@ impl VirtioFsDevice {
                     } else {
                         0
                     };
-                    let acc = flags & 3;
-                    let read = acc != 1;
-                    let write = acc != 0;
+                    let is_writable = flags & 3 != 0;
                     // The guest kernel has checked the mode against the user already.
-                    let Ok(f) = self.tree.open_file(&path, read, write) else {
+                    let Ok(file) = self.tree.open_file(&path, is_writable) else {
                         return Some(Self::reply(unique, -13, &[]));
                     };
-                    self.handles.insert(fh, (f, path));
+                    self.handles.insert(fh, OpenFile { file, node: nodeid, is_writable, path: Some(path) });
                 }
                 let mut body = [0u8; 16];
                 body[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -2016,7 +2128,7 @@ impl VirtioFsDevice {
                     return Some(Self::reply(unique, ELOOP, &[]));
                 }
                 let is_new = self.tree.attributes(&path).is_err();
-                let Ok(f) = self.tree.create_file(&path) else {
+                let Ok(file) = self.tree.create_file(&path) else {
                     return Some(Self::reply(unique, -5, &[]));
                 };
                 if mode != 0 {
@@ -2035,7 +2147,7 @@ impl VirtioFsDevice {
                 let ino = self.register_path(path.clone());
                 let fh = self.next_fh;
                 self.next_fh += 1;
-                self.handles.insert(fh, (f, path));
+                self.handles.insert(fh, OpenFile { file, node: ino, is_writable: true, path: Some(path) });
                 let mut body = Self::encode_entry(ino, &stat);
                 body.extend_from_slice(&fh.to_le_bytes());
                 body.extend_from_slice(&0u64.to_le_bytes());
@@ -2048,7 +2160,7 @@ impl VirtioFsDevice {
                 let fh = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
                 let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8]));
                 let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
-                let Some((f, _)) = self.handles.get_mut(&fh) else {
+                let Some(OpenFile { file: f, .. }) = self.handles.get_mut(&fh) else {
                     return Some(Self::reply(unique, -9, &[]));
                 };
                 let _ = f.seek(SeekFrom::Start(off));
@@ -2066,7 +2178,7 @@ impl VirtioFsDevice {
                 let off = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8]));
                 let size = u32::from_le_bytes(payload[16..20].try_into().unwrap_or([0; 4])) as usize;
                 let data = &payload[40..payload.len().min(40 + size)];
-                let Some((f, _)) = self.handles.get_mut(&fh) else {
+                let Some(OpenFile { file: f, .. }) = self.handles.get_mut(&fh) else {
                     return Some(Self::reply(unique, -9, &[]));
                 };
                 let _ = f.seek(SeekFrom::Start(off));
@@ -2140,7 +2252,10 @@ impl VirtioFsDevice {
                     self.tree.remove_file(&path)
                 };
                 match res {
-                    Ok(()) => Some(Self::reply(unique, 0, &[])),
+                    Ok(()) => {
+                        self.forget_path(&path);
+                        Some(Self::reply(unique, 0, &[]))
+                    }
                     Err(_) => Some(Self::reply(unique, -2, &[])),
                 }
             }
@@ -2165,13 +2280,7 @@ impl VirtioFsDevice {
                 };
                 match self.tree.rename(&src, &dst) {
                     Ok(()) => {
-                        // What is open stays open under its new path.
-                        for (_, path) in self.handles.values_mut() {
-                            if let Some(moved) = moved_path(path, &src, &dst) {
-                                *path = moved;
-                            }
-                        }
-                        self.move_nodes(&src, &dst);
+                        self.move_path(&src, &dst);
                         Some(Self::reply(unique, 0, &[]))
                     }
                     Err(_) => Some(Self::reply(unique, -5, &[])),
@@ -2217,6 +2326,77 @@ impl VirtioDeviceBackend for VirtioFsDevice {
         mem: &CoreVmmMemory,
     ) -> bool {
         serve_fuse_queue(queues.get_mut(queue_idx), mem, |raw| self.handle_fuse(raw))
+    }
+
+    fn files(&self) -> Result<Option<VirtioFsSnapshot>, String> {
+        let failed = |e: std::io::Error| format!("find a file that the guest has open: {e}");
+        let bytes_of = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+        let mut saved = VirtioFsSnapshot { next_handle: self.next_fh, ..VirtioFsSnapshot::default() };
+        let mut nameless: Vec<FileIdentity> = Vec::new();
+        let mut left = NAMELESS_BYTES_MAX;
+        for (&number, open) in &self.handles {
+            let identity = HostTree::identity_of_open(&open.file).map_err(failed)?;
+            // This host changes the workspace too, so what is at the path can be another file.
+            let named = match &open.path {
+                Some(path) if self.tree.identity(path).map_err(failed)? == Some(identity) => Some(path),
+                _ => None,
+            };
+            let file = match named.filter(|path| !self.tree.is_behind_symlink(path)) {
+                Some(path) => VirtioFsOpenedFile::Path(bytes_of(path)),
+                None => {
+                    let known = nameless.iter().position(|&other| other == identity);
+                    let index = match known {
+                        Some(index) => index,
+                        None => {
+                            saved.nameless.push(Self::save_nameless(open, &mut left)?);
+                            nameless.push(identity);
+                            nameless.len() - 1
+                        }
+                    };
+                    VirtioFsOpenedFile::Nameless(u32::try_from(index).map_err(|e| e.to_string())?)
+                }
+            };
+            saved.handles.push(VirtioFsHandle { number, node: open.node, is_writable: open.is_writable, file });
+        }
+        let own = self.ino_to_path.iter().filter(|(&node, path)| node != self.deterministic_inode_for(path));
+        saved.nodes = own.map(|(&node, path)| VirtioFsNode { node, path: bytes_of(path) }).collect();
+        Ok(Some(saved))
+    }
+
+    fn restore_files(&mut self, saved: &VirtioFsSnapshot) -> Result<(), String> {
+        for VirtioFsNode { node, path } in &saved.nodes {
+            let path = Self::saved_path(path)?;
+            // The host put the link there. A node behind it was gone for the guest as well.
+            if !self.tree.is_behind_symlink(&path) {
+                self.ino_to_path.insert(*node, path.clone());
+                self.path_to_ino.insert(path, *node);
+            }
+        }
+        let nameless = saved.nameless.iter().map(|file| self.restore_nameless(file)).collect::<Result<Vec<_>, _>>();
+        let nameless = nameless.map_err(|e| format!("make a deleted file again that the guest has open: {e}"))?;
+        for handle in &saved.handles {
+            let (file, path) = match &handle.file {
+                VirtioFsOpenedFile::Path(path) => {
+                    let path = Self::saved_path(path)?;
+                    let failed = |e: &dyn std::fmt::Display| format!("open {} again for the guest: {e}", path.display());
+                    if self.tree.is_behind_symlink(&path) {
+                        return Err(failed(&"it is behind a link"));
+                    }
+                    let file = self.tree.open_file(&path, handle.is_writable).map_err(|e| failed(&e))?;
+                    // Looking for a node does not go through all of a large workspace.
+                    self.ino_to_path.insert(handle.node, path.clone());
+                    self.path_to_ino.insert(path.clone(), handle.node);
+                    (file, Some(path))
+                }
+                VirtioFsOpenedFile::Nameless(index) => {
+                    let file = nameless.get(*index as usize).ok_or("the snapshot lacks a deleted file")?;
+                    (file.try_clone().map_err(|e| format!("open a deleted file again for the guest: {e}"))?, None)
+                }
+            };
+            self.handles.insert(handle.number, OpenFile { file, node: handle.node, is_writable: handle.is_writable, path });
+        }
+        self.next_fh = saved.next_handle;
+        Ok(())
     }
 }
 
@@ -3227,6 +3407,198 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"old");
     }
 
+    /// The answer to a request, without its header, or the error number.
+    #[cfg(unix)]
+    fn ask(dev: &mut VirtioFsDevice, opcode: u32, ino: u64, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        let answer = dev.handle_fuse(&fuse_request(opcode, ino, payload)).unwrap();
+        let error = i32::from_le_bytes(answer[4..8].try_into().unwrap());
+        if error == 0 { Ok(answer[16..].to_vec()) } else { Err(error) }
+    }
+
+    #[cfg(unix)]
+    fn number(answer: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(answer[at..at + 8].try_into().unwrap())
+    }
+
+    /// Open the node `ino` with the `flags` of open(2), and return the handle.
+    #[cfg(unix)]
+    fn open(dev: &mut VirtioFsDevice, ino: u64, flags: u64) -> u64 {
+        number(&ask(dev, FUSE_OPEN, ino, &flags.to_le_bytes()).unwrap(), 0)
+    }
+
+    #[cfg(unix)]
+    const O_WRONLY: u64 = 1;
+    #[cfg(unix)]
+    const O_RDWR: u64 = 2;
+
+    /// The number of the node `name` in the root.
+    #[cfg(unix)]
+    fn look_up(dev: &mut VirtioFsDevice, name: &str) -> Result<u64, i32> {
+        ask(dev, FUSE_LOOKUP, 1, format!("{name}\0").as_bytes()).map(|entry| number(&entry, 0))
+    }
+
+    /// All that a program reads through `handle`.
+    #[cfg(unix)]
+    fn read_through(dev: &mut VirtioFsDevice, handle: u64) -> Result<String, i32> {
+        let payload = [&handle.to_le_bytes()[..], &0u64.to_le_bytes(), &4096u64.to_le_bytes()].concat();
+        ask(dev, FUSE_READ, 1, &payload).map(|content| String::from_utf8(content).unwrap())
+    }
+
+    /// The size, which is behind the times that attributes are valid for and the number of the node.
+    #[cfg(unix)]
+    fn size(dev: &mut VirtioFsDevice, ino: u64) -> Result<u64, i32> {
+        ask(dev, FUSE_GETATTR, ino, &[0; 16]).map(|answer| number(&answer, 24))
+    }
+
+    #[cfg(unix)]
+    fn device(dir: &Path) -> VirtioFsDevice {
+        VirtioFsDevice::new("workspace", HostTree::open(dir, false).unwrap())
+    }
+
+    /// The device that another host makes from a snapshot of `dev`, with a copy of the workspace `from` in `to`.
+    #[cfg(unix)]
+    fn moved(dev: &VirtioFsDevice, from: &Path, to: &Path) -> VirtioFsDevice {
+        use crate::workspace_changes::WorkspaceMarks;
+        use crate::workspace_steps::{WorkspaceReader, WorkspaceWriter};
+        let saved = minicbor::to_vec(VirtioMmioDeviceSnapshot { files: dev.files().unwrap(), ..Default::default() }).unwrap();
+        let writer = WorkspaceWriter::open(to, OwnerStore::Recorded).unwrap();
+        for step in WorkspaceReader::open(from, OwnerStore::Recorded).unwrap().read(WorkspaceMarks::everything()).unwrap() {
+            writer.apply(&step).unwrap();
+        }
+        let mut restored = device(to);
+        let saved: VirtioMmioDeviceSnapshot = minicbor::decode(&saved).unwrap();
+        if let Some(files) = &saved.files {
+            restored.restore_files(files).unwrap();
+        }
+        restored
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_a_restored_guest_reads_and_writes_through_the_descriptors_that_it_had() {
+        let (dir, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::create_dir(dir.path().join("logs")).unwrap();
+        fs::write(dir.path().join("logs/log"), "before").unwrap();
+        let mut dev = device(dir.path());
+        let logs = look_up(&mut dev, "logs").unwrap();
+        let log = number(&ask(&mut dev, FUSE_LOOKUP, logs, b"log\0").unwrap(), 0);
+        let (reader, writer) = (open(&mut dev, log, 0), open(&mut dev, log, O_WRONLY));
+        let listing = number(&ask(&mut dev, FUSE_OPENDIR, logs, &[0; 8]).unwrap(), 0);
+        ask(&mut dev, FUSE_RENAME, 1, &rename("logs", 1, "archive")).unwrap();
+        ask(&mut dev, FUSE_RENAME, logs, &rename("log", logs, "log.1")).unwrap();
+        let new = number(&ask(&mut dev, FUSE_CREATE, logs, &create("log")).unwrap(), 0);
+
+        let mut dev = moved(&dev, dir.path(), copy.path());
+        assert_eq!(read_through(&mut dev, reader).as_deref(), Ok("before"));
+        ask(&mut dev, FUSE_WRITE, log, &write(writer, 6, b" and after")).unwrap();
+        assert_eq!(read_through(&mut dev, reader).as_deref(), Ok("before and after"));
+        assert_eq!(fs::read(copy.path().join("archive/log.1")).unwrap(), b"before and after");
+        assert_eq!(fs::read(dir.path().join("archive/log.1")).unwrap(), b"before");
+        assert!(ask(&mut dev, FUSE_WRITE, log, &write(reader, 0, b"x")).is_err(), "it was open to read");
+
+        // The guest knows them by their numbers.
+        assert_eq!((size(&mut dev, log), size(&mut dev, new)), (Ok(16), Ok(0)));
+        assert_eq!(look_up(&mut dev, "archive"), Ok(logs));
+        assert_ne!(open(&mut dev, log, 0), listing, "the guest has not released that one yet");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_a_deleted_file_goes_along_while_it_is_open() {
+        let (dir, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for name in ["deleted", "replaced", "of-host"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        fs::set_permissions(dir.path().join("deleted"), fs::Permissions::from_mode(0o400)).unwrap();
+        OwnerStore::Recorded.set(&dir.path().join("deleted"), GuestOwner { uid: 5, gid: 6 }).unwrap();
+        let mut dev = device(dir.path());
+        let [deleted, replaced, of_host] = ["deleted", "replaced", "of-host"].map(|name| look_up(&mut dev, name).unwrap());
+        // One descriptor that cannot read, and one that cannot write.
+        let (writer, reader) = (open(&mut dev, deleted, O_WRONLY), open(&mut dev, deleted, 0));
+        let (replaced_handle, host_handle) = (open(&mut dev, replaced, O_RDWR), open(&mut dev, of_host, O_RDWR));
+        ask(&mut dev, FUSE_UNLINK, 1, b"deleted\0").unwrap();
+        ask(&mut dev, FUSE_CREATE, 1, &create("new")).unwrap();
+        ask(&mut dev, FUSE_RENAME, 1, &rename("new", 1, "replaced")).unwrap();
+        // As an editor saves a file.
+        fs::write(dir.path().join("saved"), "edited").unwrap();
+        fs::rename(dir.path().join("saved"), dir.path().join("of-host")).unwrap();
+        let again = number(&ask(&mut dev, FUSE_CREATE, 1, &create("deleted")).unwrap(), 0);
+        assert_ne!(again, deleted, "the guest has two files");
+        assert_eq!((size(&mut dev, deleted), size(&mut dev, again)), (Ok(7), Ok(0)));
+
+        let mut dev = moved(&dev, dir.path(), copy.path());
+        let found = ask(&mut dev, FUSE_GETATTR, deleted, &[0; 16]).unwrap();
+        let word = |at: usize| u32::from_le_bytes(found[16 + at..][..4].try_into().unwrap());
+        assert_eq!((word(60) & 0o7777, word(64), word(68), word(72)), (0o400, 0, 5, 6), "mode, names and owner");
+        ask(&mut dev, FUSE_WRITE, deleted, &write(writer, 7, b" file")).unwrap();
+        assert_eq!(read_through(&mut dev, reader).as_deref(), Ok("deleted file"), "both descriptors have one file");
+        let mut cut = setattr(1 << 3 | FATTR_UID, 9, 0);
+        cut[16..24].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(number(&ask(&mut dev, FUSE_SETATTR, deleted, &cut).unwrap(), 24), 3);
+        assert_eq!(read_through(&mut dev, reader).as_deref(), Ok("del"));
+        assert_eq!(read_through(&mut dev, replaced_handle).as_deref(), Ok("replaced"));
+        assert_eq!(read_through(&mut dev, host_handle).as_deref(), Ok("of-host"));
+        ask(&mut dev, FUSE_WRITE, of_host, &write(host_handle, 0, b"x")).unwrap();
+
+        // Nothing of that is in the files that have the names now, and nothing is left beside them.
+        assert_eq!(size(&mut dev, again), Ok(0));
+        let files = fs::read_dir(copy.path()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let files: BTreeMap<_, _> = files.map(|name| (name.clone(), fs::read_to_string(copy.path().join(name)).unwrap())).collect();
+        let expected = [("deleted", ""), ("of-host", "edited"), ("replaced", "")];
+        assert_eq!(files, expected.map(|(name, content)| (name.to_owned(), content.to_owned())).into());
+
+        // It is gone with its last descriptor, and a second move takes along what the first one did.
+        let mut dev = moved(&dev, copy.path(), dir.path());
+        assert_eq!(read_through(&mut dev, reader).as_deref(), Ok("del"));
+        for handle in [writer, reader] {
+            ask(&mut dev, FUSE_RELEASE, deleted, &handle.to_le_bytes()).unwrap();
+        }
+        assert_eq!(size(&mut dev, deleted), Err(ENOENT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_a_snapshot_is_refused_with_more_deleted_content_than_it_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dev = device(dir.path());
+        for name in ["one", "two"] {
+            let made = ask(&mut dev, FUSE_CREATE, 1, &create(name)).unwrap();
+            let last = NAMELESS_BYTES_MAX as u64 / 2 - 1;
+            ask(&mut dev, FUSE_WRITE, 1, &write(number(&made, 128), last, &[1])).unwrap();
+        }
+        ask(&mut dev, FUSE_UNLINK, 1, b"one\0").unwrap();
+        ask(&mut dev, FUSE_UNLINK, 1, b"two\0").unwrap();
+        let handles: Vec<u64> = dev.handles.keys().copied().collect();
+        let saved = dev.files().unwrap().unwrap();
+        assert_eq!(saved.nameless.iter().map(|file| file.content.len()).sum::<usize>(), NAMELESS_BYTES_MAX);
+
+        ask(&mut dev, FUSE_WRITE, 1, &write(handles[0], NAMELESS_BYTES_MAX as u64 / 2, &[1])).unwrap();
+        let refused = dev.files().unwrap_err();
+        assert!(refused.contains("deleted files open"), "{refused}");
+        ask(&mut dev, FUSE_RELEASE, 1, &handles[0].to_le_bytes()).unwrap();
+        dev.files().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_a_snapshot_opens_nothing_outside_the_root() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(outside.path().join("private"), "no").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let absolute = outside.path().join("private").display().to_string();
+        let up = format!("../{}/private", outside.path().file_name().unwrap().to_str().unwrap());
+        for path in [absolute.as_str(), &up, "link/private"] {
+            let file = VirtioFsOpenedFile::Path(path.into());
+            let handle = VirtioFsHandle { number: 1, node: 7, is_writable: false, file };
+            let saved = VirtioFsSnapshot { handles: vec![handle], ..Default::default() };
+            assert!(device(dir.path()).restore_files(&saved).is_err(), "{path}");
+        }
+        let saved = VirtioFsSnapshot { nodes: vec![VirtioFsNode { node: 7, path: b"link/private".to_vec() }], ..Default::default() };
+        let mut dev = device(dir.path());
+        dev.restore_files(&saved).unwrap();
+        assert_eq!(size(&mut dev, 7), Err(ENOENT));
+    }
+
     #[cfg(unix)]
     #[test]
     fn virtiofs_the_log_has_every_change_of_the_guest_and_the_copy_that_follows_it_has_too() {
@@ -3672,7 +4044,7 @@ mod tests {
         bound.write(0x070, &0xfu32.to_le_bytes(), &mem);
         bound.queues = balloon_queues(&mem);
         let mut restored = slot_with(Box::new(VirtioBalloonDevice::default()));
-        restored.restore(&bound.snapshot());
+        restored.restore(&bound.snapshot().unwrap()).unwrap();
         assert!(restored.queues[1].ready && !restored.queues[3].ready);
         assert!(!restored.request_free_pages(&mem));
         assert_eq!(restored.interrupt_status, 0);

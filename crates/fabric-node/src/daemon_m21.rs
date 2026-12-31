@@ -25,6 +25,7 @@ use fabric_schema::runtime::{GuestIntegrationLevel, HaMode, IsolationClass, Vcpu
 use fabric_traits::{FabricError, FabricResult};
 use fabric_vmm::core_vmm::driver::{ISOLATION_CLASS, call_worker};
 use fabric_vmm::core_vmm::protocol::{CoreVmmBootSpec, CoreVmmWorkerReq, CoreVmmWorkerResp};
+use fabric_vmm::core_vmm::virtio::NAMELESS_BYTES_MAX;
 use fabric_vmm::workspace_steps::WorkspaceStep;
 use minicbor::{Decode, Encode};
 use overwire::derive_vm_vip;
@@ -41,25 +42,25 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 use crate::node_bound::size_of_disk;
 use crate::daemon::{
-    DaemonControlResp, DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp,
+    DaemonControlResp, DaemonVmInfo, FabricDaemon, MAX_DAEMON_FRAME_LEN, PeerEntry, PeerFrameEnvelope, PeerFrameOp,
     RemoteVmRoute, TrackedDaemonVm, compute_local_ws_hash, hex_encode, read_framed_bytes,
     sign_peer_frame, write_framed_bytes,
 };
 use crate::daemon_m20::{
-    DiskBlockEntry, RAM_PAGE_BYTES, RamPageEntry, ShadowEpochAckResp, ShadowSessionState,
+    DiskBlockEntry, MIG_DISK_BLOCK_BYTES, RAM_PAGE_BYTES, RamPageEntry, ShadowEpochAckResp, ShadowSessionState,
     apply_disk_blocks_1mb, apply_ram_pages_to_file, clone_base_disk_if_missing,
     hash_disk_blocks_1mb, read_dirty_disk_blocks_1mb, write_atomic_local,
 };
 use crate::l2_tcp_bridge::{Ended, bridge_l2_tcp_stream};
-use crate::daemon_swap::{HandoverExtent, SwapHandover};
+use crate::daemon_swap::{HANDOVER_BATCH, HandoverExtent, SwapHandover};
 use crate::epoch_disk::EpochDisk;
 use crate::gpu_rpc::GpuLease;
 use crate::host_scheduler::GuestRoom;
 use crate::offload::GUEST_ATTESTATION;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
-use crate::epoch_workspace::{EpochWorkspace, apply_steps};
-use crate::shadow_epoch::{EpochPart, Unacknowledged};
+use crate::epoch_workspace::{EpochWorkspace, STEP_BYTES_PER_BATCH, apply_steps};
+use crate::shadow_epoch::{DISK_BLOCKS_PER_BATCH, EpochPart, Unacknowledged};
 use crate::shadow_lease::{PrimaryLease, TIMING, VmStopped, WorkerPower};
 use crate::shadow_live::{
     ShadowLivePolicy, ShadowLiveStatus,
@@ -69,10 +70,22 @@ use crate::shadow_pacing::{EpochPacer, EpochSent};
 use crate::shadow_votes::ShadowVoters;
 use crate::sizing::MAX_FLEET_SWAP_BYTES;
 use crate::stop_signal::StopSignal;
+use crate::swap_tier::SWAP_EXTENT_BYTES;
 use crate::usage_receipts::parse_vm_id;
 use crate::workspace::{WorkspaceBundleManifest, owner_store};
 
 const CORE_VMM_PAGES_PER_BATCH: usize = 512; // 2 MiB per RPC frame (< 16 MiB limit)
+/// What the last frame of an epoch has besides the parts that are counted below: the state of the processors and devices, and what surrounds each part.
+const REST_OF_EPOCH_FRAME: usize = 2 * 1024 * 1024;
+const _: () = assert!(
+    CORE_VMM_PAGES_PER_BATCH * RAM_PAGE_BYTES
+        + DISK_BLOCKS_PER_BATCH * MIG_DISK_BLOCK_BYTES
+        + HANDOVER_BATCH * SWAP_EXTENT_BYTES as usize
+        + STEP_BYTES_PER_BATCH
+        + NAMELESS_BYTES_MAX
+        + REST_OF_EPOCH_FRAME
+        <= MAX_DAEMON_FRAME_LEN
+);
 /// How long after the last request of its source a non-shadow core.vmm migration staging entry is reaped.
 const CORE_VMM_STAGING_STALE_MS: u64 = 120_000;
 

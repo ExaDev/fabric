@@ -449,7 +449,7 @@ mod tests {
         fs::rename(&source, &moved).unwrap();
         fs::create_dir(&source).unwrap();
         fs::write(source.join("file"), "private").unwrap();
-        assert_eq!(read(tree.open_file(Path::new("file"), true, false).unwrap()), "shared");
+        assert_eq!(read(tree.open_file(Path::new("file"), false).unwrap()), "shared");
         HostShares::default().attach("0", tree, true).unwrap();
 
         let file = moved.join("file");

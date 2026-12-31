@@ -6,6 +6,7 @@
 mod core_vmm_guest;
 mod core_vmm_pair;
 
+use conformance_tests::held_files::{GO_ON, HOLD, WENT_ON};
 use core_vmm_pair::start_pair;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
 
@@ -15,6 +16,9 @@ const MEMORY: u64 = 1024 * MIB;
 const FREED: u64 = 256 * MIB;
 /// The size of the pages that a migration counts.
 const PAGE: u64 = 4096;
+/// Has a deleted file of the workspace open that is larger than what a move carries.
+const HOLD_LARGE: &str = "(exec 3>/workspace/large; rm /workspace/large; head -c 4194304 /dev/zero >&3; touch /run/large; while :; do sleep 1; done) > /dev/null 2>&1 & \
+    while [ ! -e /run/large ]; do sleep 0.1; done";
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM of core.vmm: see the head of this file"]
@@ -29,6 +33,7 @@ async fn a_migration_does_not_send_what_the_guest_let_go_of() {
     source.sh(&vm, &format!("{} && rm /tmp/work/freed", random("freed", FREED))).await;
     let sum = "/bin/busybox sha256sum /tmp/work/kept";
     let kept = source.sh(&vm, sum).await;
+    source.sh(&vm, HOLD).await;
 
     let moved = source.ask(DaemonControlReq::VmMigrate { vm_id_hex: vm, target_peer: "target".into() }).await;
     let DaemonControlResp::VmMigrated { new_vm_id_hex, dirty_pages_transferred, free_page_bytes, .. } = moved else {
@@ -39,6 +44,15 @@ async fn a_migration_does_not_send_what_the_guest_let_go_of() {
     println!("memory={MEMORY} freed={FREED} hinted={free} sent={sent}");
     assert!(sent < FREED, "{sent} bytes were sent, and what the guest let go of is {FREED}");
     assert!(free > FREED, "the guest named {free} bytes, and has more than {FREED} that it does not use");
-    // What it still uses went along.
+    // What it still uses went along, and so did the files that it has open.
+    assert_eq!(target.sh(&new_vm_id_hex, sum).await, kept);
+    assert_eq!(target.sh(&new_vm_id_hex, GO_ON).await, WENT_ON);
+
+    // A guest that cannot move runs on where it is.
+    target.sh(&new_vm_id_hex, HOLD_LARGE).await;
+    let back = DaemonControlReq::VmMigrate { vm_id_hex: new_vm_id_hex.clone(), target_peer: "source".into() };
+    let refused = target.ask(back).await;
+    let DaemonControlResp::Error { message } = &refused else { panic!("{refused:?}") };
+    assert!(message.contains("deleted files open"), "{message}");
     assert_eq!(target.sh(&new_vm_id_hex, sum).await, kept);
 }
