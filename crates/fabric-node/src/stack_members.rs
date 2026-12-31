@@ -155,12 +155,21 @@ impl IngressGate {
         Ok(AdmittedConnection { gate: self.clone(), vm_id_hex: vm_id_hex.to_string() })
     }
 
-    /// Refuse new connections from now until [`Self::open`], or until `hold` has passed, and return whether those there are ended within `limit`.
-    async fn drain(&self, vm_id_hex: &str, limit: Duration, hold: Duration) -> bool {
+    /// Refuse new connections from now until [`Self::open`], or until `hold` has passed.
+    fn close(&self, vm_id_hex: &str, hold: Duration) {
         self.0.send_modify(|gates| {
             gates.entry(vm_id_hex.to_string()).or_default().drained_until =
                 Some(Instant::now() + hold);
         });
+    }
+
+    pub(crate) fn is_drained(&self, vm_id_hex: &str) -> bool {
+        let gates = self.0.borrow();
+        gates.get(vm_id_hex).and_then(|gate| gate.drained_until).is_some_and(|until| until > Instant::now())
+    }
+
+    /// Wait until no connection is left, and return whether that was so within `limit`.
+    async fn emptied(&self, vm_id_hex: &str, limit: Duration) -> bool {
         let mut gates = self.0.subscribe();
         let ended = gates.wait_for(|gates| gates.get(vm_id_hex).is_none_or(|g| g.connections == 0));
         // The gate holds the sender, so waiting ends only with the connections or the limit.
@@ -267,11 +276,13 @@ impl FabricDaemon {
             }
             StackMemberReq::DrainIngress(member) => {
                 let id = local(member).await?;
-                let drained = self.ingress.drain(&id, DRAIN_LIMIT, DRAIN_HOLD).await;
-                Ok(StackMemberResp::Drained(drained))
+                self.ingress.close(&id, DRAIN_HOLD);
+                self.announce_endpoints().await;
+                Ok(StackMemberResp::Drained(self.ingress.emptied(&id, DRAIN_LIMIT).await))
             }
             StackMemberReq::OpenIngress(member) => {
                 self.ingress.open(&local(member).await?);
+                self.announce_endpoints().await;
                 Ok(StackMemberResp::Done)
             }
             StackMemberReq::SnapshotVolumes(member) => {
@@ -526,20 +537,25 @@ mod tests {
     async fn a_drained_vm_gets_no_new_connection_until_it_is_opened() {
         let gate = IngressGate::default();
         let first = gate.admit("a").unwrap();
-        assert!(!gate.drain("a", Duration::from_millis(10), HOLD).await);
+        gate.close("a", HOLD);
+        assert!(gate.is_drained("a") && !gate.is_drained("b"));
+        assert!(!gate.emptied("a", Duration::from_millis(10)).await);
         gate.admit("a").unwrap_err();
         drop(gate.admit("b").unwrap());
 
         let (draining, vm) = (gate.clone(), "a");
-        let drain = tokio::spawn(async move { draining.drain(vm, HOLD, HOLD).await });
+        let drain = tokio::spawn(async move { draining.emptied(vm, HOLD).await });
         drop(first);
         assert!(drain.await.unwrap());
         gate.admit("a").unwrap_err();
         gate.open("a");
+        assert!(!gate.is_drained("a"));
         drop(gate.admit("a").unwrap());
 
         // Nothing opened it, so it opens by itself.
-        assert!(gate.drain("a", LIMIT, Duration::ZERO).await);
+        gate.close("a", Duration::ZERO);
+        assert!(!gate.is_drained("a"));
+        assert!(gate.emptied("a", LIMIT).await);
         drop(gate.admit("a").unwrap());
         assert!(gate.0.borrow().is_empty());
     }
@@ -712,12 +728,13 @@ mod tests {
             let (ssh, _ssh_bridge) = connect(SSH_PORT);
             owner.ingress.0.subscribe().wait_for(|gates| !gates.is_empty()).await.unwrap();
             assert_eq!(connections(), 1);
-            assert!(!owner.ingress.drain(&id, Duration::from_millis(50), HOLD).await);
+            owner.ingress.close(&id, HOLD);
+            assert!(!owner.ingress.emptied(&id, Duration::from_millis(50)).await);
 
             drop(client);
             bridge.await.unwrap();
             // Only the session of the operator is left.
-            assert!(owner.ingress.drain(&id, LIMIT, HOLD).await);
+            assert!(owner.ingress.emptied(&id, LIMIT).await);
             // A connection that is refused ends after a few tries, and one that is given lasts as long as its client.
             let (_refused, bridge) = connect(80);
             tokio::time::timeout(HOLD / 2, bridge).await.expect("a drained microVM gets no connection").unwrap();

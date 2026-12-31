@@ -4,6 +4,7 @@ use super::*;
 use fabric_schema::identity::FabricId;
 
 use crate::daemon::tests::{enrolled_pair, enrolled_witness, pair_of_two_fabrics, track_fake_vm};
+use crate::daemon_m16::ClusterLeaseSyncPayload;
 use crate::host_sleep::tests::{Told, serve_worker};
 
 const VM: &str = "app";
@@ -416,7 +417,7 @@ async fn a_host_takes_nothing_over_that_a_member_tells_of_another_fabric() {
     c.refresh_local_persistent_leases().await;
     let news = || async {
         let lease = c.cluster_leases.lock().await[VM].0.clone();
-        crate::daemon_m16::ClusterLeaseSyncPayload { leases: vec![lease], vips: c.vips.records().await, decided: Vec::new() }
+        ClusterLeaseSyncPayload { leases: vec![lease], vips: c.vips.records().await, ..ClusterLeaseSyncPayload::default() }
     };
     let host = |daemon: &FabricDaemon| daemon.identity.host_id;
     a.merge_cluster_lease_sync(host(b), news().await).await;

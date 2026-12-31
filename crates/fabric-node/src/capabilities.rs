@@ -96,6 +96,8 @@ pub const DEVICE_ATTACH: &str = "device_attach";
 pub const RAM_BY_DIGEST: &str = "ram_by_digest";
 /// Keeps the workspace of a shadow as it was at the epoch of its memory.
 pub const EPOCH_WORKSPACES: &str = "epoch_workspaces";
+/// `PutWorkloadGroups` and `WorkloadGroups`.
+pub const WORKLOAD_GROUPS: &str = "workload_groups";
 
 /// A control request by its index, with the index of one of its fields, or `None` for the request itself.
 type ControlAddition = (u32, Option<u64>);
@@ -194,6 +196,7 @@ const CAPABILITIES: &[(&str, &[ControlAddition], &[PeerFrameOp])] = &[
     ),
     (RAM_BY_DIGEST, &[], &[PeerFrameOp::RamByDigest]),
     (EPOCH_WORKSPACES, &[], &[PeerFrameOp::ShadowWorkspace]),
+    (WORKLOAD_GROUPS, &[(73, None), (74, None)], &[]),
 ];
 
 /// Every name, as a daemon reports them.

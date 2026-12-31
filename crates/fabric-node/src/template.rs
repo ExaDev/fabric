@@ -191,6 +191,7 @@ impl FabricDaemon {
     /// `Denied` if `id` is not a template, and when this host has no room, already runs a microVM of that name, or the guest does not start. Nothing of it is left then.
     pub(crate) async fn scale_from(&self, id: String, vm_name: String) -> FabricResult<DaemonVmInfo> {
         Self::validate_safe_vm_name(&vm_name)?;
+        self.groups.check_is_free(&vm_name)?;
         if self.resolve_local_vm_id(&vm_name).await.is_some() {
             return Err(FabricError::InvalidState(format!("vm '{vm_name}' is already running on this host")));
         }

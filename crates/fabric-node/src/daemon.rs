@@ -940,6 +940,12 @@ pub enum DaemonControlReq {
         #[cbor(n(0), with = "minicbor::bytes")]
         gang_id: [u8; 16],
     },
+    /// Give workload groups their members, by the names of microVMs, on every host. A group without any is removed. Answered with `Ack`.
+    #[n(73)]
+    PutWorkloadGroups(#[n(0)] BTreeMap<String, BTreeSet<String>>),
+    /// List the workload groups and the endpoints of their members. Answered in kind.
+    #[n(74)]
+    WorkloadGroups,
 }
 
 /// A command to run in a guest, as `VmExec` and `VmShell` carry it.
@@ -1357,6 +1363,9 @@ pub enum DaemonControlResp {
     /// Answer to `GangReserve`.
     #[n(45)]
     GangReserved(#[n(0)] crate::gang::GangPlacement),
+    /// Answer to `WorkloadGroups`.
+    #[n(46)]
+    WorkloadGroups(#[n(0)] Vec<crate::workload_groups::GroupStatus>),
 }
 
 #[repr(u8)]
@@ -2401,6 +2410,7 @@ pub struct FabricDaemon {
     pub(crate) disk_store: Arc<DurableDiskStore>,
     pub(crate) paths: PeerPaths,
     pub(crate) vips: Arc<VipDirectory>,
+    pub(crate) groups: Arc<crate::workload_groups::WorkloadGroups>,
     pub(crate) tunnel: Arc<AsyncMutex<Option<Tunnel>>>,
     /// What the peers of this host need for a tunnel to it.
     tunnel_offer: Option<TunnelOffer>,
@@ -2416,6 +2426,9 @@ pub struct FabricDaemon {
     /// The requests that this host sent to peers.
     #[cfg(test)]
     pub(crate) sent_as: Arc<std::sync::Mutex<Vec<SentAs>>>,
+    /// Held by a round of gossip about the leases. A test that holds it sees only what the hosts tell each other at once.
+    #[cfg(test)]
+    pub(crate) gossip: Arc<AsyncMutex<()>>,
     pub(crate) swap_tier: Arc<crate::swap_tier::SwapTier>,
     pub(crate) swap_shards: Arc<crate::swap_tier::SwapShardHost>,
     /// The warm microVMs for the commands of peers. The task that maintains them owns the pool, which has a clone of this daemon.
@@ -2686,6 +2699,7 @@ impl FabricDaemon {
             identity.node_name.clone(),
         );
         let vips = VipDirectory::new(identity.fabric_id, identity.host_id, controller.clone());
+        let groups = crate::workload_groups::WorkloadGroups::open(&config.state_dir)?;
         let peering_grants = PeeringGrants::open(&config.state_dir, identity.host_id, &vips)?;
         let links = Arc::new(PeerLinks::new(&identity)?);
         let probe = probe_of(&identity, &links);
@@ -2731,6 +2745,7 @@ impl FabricDaemon {
             disk_store,
             paths,
             vips: Arc::new(vips),
+            groups: Arc::new(groups),
             tunnel: Arc::default(),
             tunnel_offer: tunnel.as_ref().map(TunnelConfig::offer),
             tunnel_keys: Arc::new(TunnelKeys::new()),
@@ -2743,6 +2758,8 @@ impl FabricDaemon {
             cut_off: Arc::default(),
             #[cfg(test)]
             sent_as: Arc::default(),
+            #[cfg(test)]
+            gossip: Arc::default(),
             swap_tier,
             swap_shards,
             warm_pool: Weak::new(),
@@ -4416,6 +4433,8 @@ impl FabricDaemon {
                 answer_with(self.reserve_gang(&request).await, DaemonControlResp::GangReserved)
             }
             DaemonControlReq::GangRelease { gang_id } => acknowledge(self.release_gang(gang_id).await),
+            DaemonControlReq::PutWorkloadGroups(groups) => acknowledge(self.put_workload_groups(groups).await),
+            DaemonControlReq::WorkloadGroups => DaemonControlResp::WorkloadGroups(self.workload_groups().await),
             DaemonControlReq::VmStop { vm_id_hex } => match self.vm_stop(&vm_id_hex).await {
                 Ok(()) => DaemonControlResp::Ack,
                 Err(e) => DaemonControlResp::Error {
@@ -5498,6 +5517,7 @@ impl FabricDaemon {
     ) -> FabricResult<DaemonVmInfo> {
         if let Some(ref name) = vm_name {
             Self::validate_safe_vm_name(name)?;
+            self.groups.check_is_free(name)?;
         }
         // Before anything reads the disk, which the holder of the lease may still write.
         let _lease = match vm_name.as_deref().filter(|_| persistent) {

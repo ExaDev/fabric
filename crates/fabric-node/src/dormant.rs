@@ -394,7 +394,7 @@ impl FabricDaemon {
             return None;
         }
         // A host that is gone would hold the lease until it runs out, and the other one has to know whom to ask for it.
-        let news = ClusterLeaseSyncPayload { leases: Vec::new(), vips: Vec::new(), decided: self.vm_leases.all_decided() };
+        let news = ClusterLeaseSyncPayload { decided: self.vm_leases.all_decided(), ..ClusterLeaseSyncPayload::default() };
         self.call_peer_entry(&known, PeerFrameOp::ClusterLeaseSync, minicbor::to_vec(news).ok()?).await.ok()?;
         Some(known)
     }
@@ -454,7 +454,7 @@ impl FabricDaemon {
     }
 
     async fn hear_of(&self, sender: HostId, lease: ClusterVmLease) {
-        let heard = ClusterLeaseSyncPayload { leases: vec![lease], vips: Vec::new(), decided: Vec::new() };
+        let heard = ClusterLeaseSyncPayload { leases: vec![lease], ..ClusterLeaseSyncPayload::default() };
         self.merge_cluster_lease_sync(sender, heard).await;
     }
 
@@ -493,7 +493,7 @@ impl FabricDaemon {
             *last_seen_ms = BootTime::now().as_millis();
             lease.clone()
         };
-        self.announce(&ClusterLeaseSyncPayload { leases: vec![changed.clone()], vips: Vec::new(), decided: Vec::new() }).await;
+        self.announce(&ClusterLeaseSyncPayload { leases: vec![changed.clone()], ..ClusterLeaseSyncPayload::default() }).await;
         Some(changed)
     }
 
@@ -548,7 +548,7 @@ impl FabricDaemon {
                 ..woken.clone()
             };
             leases.insert(name.clone(), (lease.clone(), BootTime::now().as_millis()));
-            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip], decided: self.vm_leases.all_decided() }
+            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip], decided: self.vm_leases.all_decided(), ..ClusterLeaseSyncPayload::default() }
         };
         self.sessions.forget(name)?;
         self.announce(&running).await;
@@ -714,7 +714,7 @@ impl FabricDaemon {
             };
             self.sessions.keep(&expired.vm_name, Some(&lease))?;
             leases.insert(expired.vm_name.clone(), (lease.clone(), BootTime::now().as_millis()));
-            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip], decided: Vec::new() }
+            ClusterLeaseSyncPayload { leases: vec![lease], vips: vec![vip], ..ClusterLeaseSyncPayload::default() }
         };
         self.announce(&adopted).await;
         Ok(())

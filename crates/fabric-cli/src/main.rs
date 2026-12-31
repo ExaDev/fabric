@@ -3,6 +3,7 @@
 
 mod egress_cmd;
 mod gang_cmd;
+mod group_cmd;
 mod ingress_cmd;
 mod owner_cmd;
 mod peering_cmd;
@@ -13,6 +14,7 @@ mod telemetry_cmd;
 use clap::{Parser, Subcommand, ValueEnum};
 use egress_cmd::{EgressSubCmd, ask_about_routes, run_egress_cmd};
 use gang_cmd::{GangSubCmd, run_gang_cmd};
+use group_cmd::{GroupSubCmd, run_group_cmd};
 use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
 use records_cmd::{RecordsSubCmd, run_records_cmd};
 use owner_cmd::{OwnerSubCmd, run_owner_cmd, say_when_fabric_joins, signed_ownership};
@@ -218,6 +220,11 @@ enum SubCmd {
     Gang {
         #[command(subcommand)]
         action: GangSubCmd,
+    },
+    /// Manage the groups of microVMs that serve as one, behind one name and address (put, remove, list).
+    Group {
+        #[command(subcommand)]
+        action: GroupSubCmd,
     },
     /// Manage the grants between this host and hosts of other fabrics (offer, accept, list).
     Peering {
@@ -1234,6 +1241,7 @@ async fn dispatch_daemon_or_probe(
         SubCmd::Records { action } => run_records_cmd(socket_path, action, json).await,
         SubCmd::Telemetry { action } => run_telemetry_cmd(action, socket_path).await,
         SubCmd::Gang { action } => run_gang_cmd(action, socket_path).await,
+        SubCmd::Group { action } => run_group_cmd(action, socket_path).await,
         SubCmd::Peering { action } => run_peering_cmd(action, socket_path, json).await,
         SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate, fabric } => {
             let signed = proof
@@ -2327,6 +2335,7 @@ async fn dispatch(
         | SubCmd::Records { .. }
         | SubCmd::Telemetry { .. }
         | SubCmd::Gang { .. }
+        | SubCmd::Group { .. }
         | SubCmd::Peering { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
@@ -3067,6 +3076,7 @@ async fn dispatch(
         | SubCmd::Records { .. }
         | SubCmd::Telemetry { .. }
         | SubCmd::Gang { .. }
+        | SubCmd::Group { .. }
         | SubCmd::Peering { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
