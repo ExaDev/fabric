@@ -11,6 +11,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,8 @@ const MEMORY: u64 = 512 << 20;
 /// How often to look for what another process does in its own time, and how long to wait in between.
 const TRIES: u32 = 150;
 const PAUSE: Duration = Duration::from_millis(100);
+/// How many interfaces of WireGuard a tunnel has, each with a port of its own.
+const UNDERLAYS: u16 = 3;
 
 fn path_from(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
@@ -55,6 +58,16 @@ struct Host {
     setting: Option<(&'static str, PathBuf)>,
 }
 
+/// A TCP port for a `fabricd` with the UDP ports that its tunnel takes from it on. They are free, and below those that the kernel hands out, one of which may be anybody's a moment later. No two calls return the same.
+fn ports_for_a_tunnel() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(20_000);
+    let is_free = |first: u16| {
+        // Bound to all of IPv6, a socket has the port of IPv4 too, as those of WireGuard have.
+        std::net::TcpListener::bind(("::", first)).is_ok() && (first..first + UNDERLAYS).all(|port| UdpSocket::bind(("::", port)).is_ok())
+    };
+    std::iter::repeat_with(|| NEXT.fetch_add(UNDERLAYS, Ordering::Relaxed)).find(|&first| is_free(first)).unwrap()
+}
+
 fn spawn_fabricd(dir: &Path, name: &str, setting: Option<&(&'static str, PathBuf)>) -> ProcessTree {
     let mut command = Command::new(path_from("FABRIC_TEST_FABRICD"));
     command
@@ -62,7 +75,7 @@ fn spawn_fabricd(dir: &Path, name: &str, setting: Option<&(&'static str, PathBuf
         .arg(dir.join("state"))
         .arg("--socket")
         .arg(dir.join("fabricd.sock"))
-        .args(["--listen", "127.0.0.1:0", "--node-name", name, "--ssh-proxy-listen", "off"])
+        .args(["--listen", &format!("127.0.0.1:{}", ports_for_a_tunnel()), "--node-name", name, "--ssh-proxy-listen", "off"])
         .envs(setting.map(|(name, value)| (name, value)))
         .stdout(Stdio::null());
     ProcessTree::spawn(&mut command)
