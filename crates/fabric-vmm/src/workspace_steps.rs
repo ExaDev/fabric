@@ -2,6 +2,8 @@
 //!
 //! [`WorkspaceReader`] reads what the marked paths lead to now, and [`WorkspaceWriter`] applies the steps in their order. A step says what is to be there and not what was done, so applying all of them again changes nothing.
 //!
+//! The owner of the host can change the workspace too, and nobody marks that. [`WorkspaceScan`] looks at all of it, and [`WorkspaceReader::compare`] finds what differs from what the reader has read and is in no mark.
+//!
 //! A guest chooses the names, and may put a link where a directory was. So neither of them follows a link, and the writer refuses a path that could lead out of the workspace.
 
 use minicbor::{Decode, Encode};
@@ -9,9 +11,9 @@ use minicbor::{Decode, Encode};
 use crate::guest_owner::GuestOwner;
 
 #[cfg(not(unix))]
-pub use other::{WorkspaceReader, WorkspaceWriter};
+pub use other::{WorkspaceReader, WorkspaceScan, WorkspaceSeen, WorkspaceWriter};
 #[cfg(unix)]
-pub use unix::{WorkspaceReader, WorkspaceWriter};
+pub use unix::{WorkspaceReader, WorkspaceScan, WorkspaceSeen, WorkspaceWriter};
 
 /// Bytes of a file in one step.
 pub const DATA_PER_STEP: usize = 1024 * 1024;
@@ -127,7 +129,7 @@ mod unix {
 
     use super::{DATA_PER_STEP, StepAttributes, WorkspaceStep};
     use crate::guest_owner::{GuestOwner, OwnerStore, owner_of_open_file, set_owner_of_open_file};
-    use crate::workspace_changes::{ByteRange, WorkspaceMarks, is_within};
+    use crate::workspace_changes::{ByteRange, WorkspaceChange, WorkspaceMarks, is_within};
 
     /// How a directory on the way to a file is opened. Linux needs no permission to list it.
     #[cfg(target_os = "linux")]
@@ -140,6 +142,39 @@ mod unix {
 
     /// Device and inode number, which are the same for all names of a file.
     type Identity = (u64, u64);
+
+    fn identity_of(stat: &Stat) -> Identity {
+        (wide(stat.st_dev), wide(stat.st_ino))
+    }
+
+    /// What tells that something else is at a path, or that somebody wrote to it, without reading it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Stamp {
+        identity: Identity,
+        mode: u32,
+        owner: (u32, u32),
+        /// The size and the last change of the content. Those of a directory follow from the paths in it.
+        content: Option<(u64, i64, u32)>,
+    }
+
+    impl Stamp {
+        fn of(stat: &Stat) -> Self {
+            let is_directory = kind_of(stat) == FileType::Directory;
+            Self {
+                identity: identity_of(stat),
+                mode: mode_of(stat),
+                owner: (stat.st_uid, stat.st_gid),
+                content: (!is_directory).then(|| {
+                    let (seconds, nanoseconds) = modified(stat);
+                    (wide(stat.st_size), seconds, nanoseconds)
+                }),
+            }
+        }
+    }
+
+    fn modified(stat: &Stat) -> (i64, u32) {
+        (wide(stat.st_mtime).cast_signed(), wide(stat.st_mtime_nsec) as u32)
+    }
 
     /// The width of the fields of [`Stat`] differs between systems.
     fn wide(value: impl Into<i128>) -> u64 {
@@ -288,9 +323,19 @@ mod unix {
 
         /// The names in the directory at `path`, in order.
         fn list(&self, path: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-            let dir = self.open_at(path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+            Self::names_in(self.open_at(path, OFlags::RDONLY | OFlags::DIRECTORY)?.into())
+        }
+
+        /// The same, if its mode and those of the directories above it allow that.
+        fn list_as_it_is(&self, path: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+            let (parent, name) = split(path);
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            Self::names_in(rustix::fs::openat(self.directory(parent)?, name, flags, Mode::empty())?)
+        }
+
+        fn names_in(dir: OwnedFd) -> io::Result<Vec<Vec<u8>>> {
             let mut names = Vec::new();
-            for entry in Dir::new(OwnedFd::from(dir))? {
+            for entry in Dir::new(dir)? {
                 let name = entry?.file_name().to_bytes().to_vec();
                 if name != b"." && name != b".." {
                     names.push(name);
@@ -335,6 +380,61 @@ mod unix {
         workspace: Workspace,
         /// The names of each file with hard links, as of the last time that one of them was read.
         links: BTreeMap<Identity, BTreeSet<Vec<u8>>>,
+        /// What was at each path when it was last read.
+        stamps: BTreeMap<Vec<u8>, Stamp>,
+        /// The paths at which [`Self::compare`] found something else, and what it was.
+        edited: BTreeMap<Vec<u8>, Option<Identity>>,
+    }
+
+    /// Looks at all of the workspace of a VM on this host.
+    #[derive(Debug)]
+    pub struct WorkspaceScan(Workspace);
+
+    /// What a [`WorkspaceScan`] found.
+    #[derive(Debug, Default)]
+    pub struct WorkspaceSeen {
+        stamps: BTreeMap<Vec<u8>, Stamp>,
+        /// The directories that this process may not list as they are.
+        unlisted: Vec<Vec<u8>>,
+    }
+
+    impl WorkspaceScan {
+        /// Look at the workspace at `root`.
+        ///
+        /// # Errors
+        ///
+        /// If `root` is no directory that this process may list.
+        pub fn open(root: &Path) -> io::Result<Self> {
+            Ok(Self(Workspace::open(root, OwnerStore::Fixed)?))
+        }
+
+        /// Look at everything once. Reads no file, and changes no mode, since the guest may run.
+        ///
+        /// # Errors
+        ///
+        /// If a directory cannot be read for another reason than its mode.
+        pub fn look(&self) -> io::Result<WorkspaceSeen> {
+            let mut seen = WorkspaceSeen::default();
+            let mut left = vec![Vec::new()];
+            while let Some(path) = left.pop() {
+                let stat = match if_there(self.0.stat(&path)) {
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        seen.unlisted.push(path);
+                        continue;
+                    }
+                    stat => stat?,
+                };
+                let Some(stat) = stat else { continue };
+                if kind_of(&stat) == FileType::Directory {
+                    match if_there(self.0.list_as_it_is(&path)) {
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => seen.unlisted.push(path.clone()),
+                        names => left.extend(names?.unwrap_or_default().iter().map(|name| child(&path, name))),
+                    }
+                }
+                seen.stamps.insert(path, Stamp::of(&stat));
+            }
+            Ok(seen)
+        }
     }
 
     /// Takes the steps of a read in their order. An error from it ends the read.
@@ -353,6 +453,21 @@ mod unix {
         }
     }
 
+    /// Remove `tree` and what is below it. This looks at nothing else, since a guest is stopped while it runs.
+    fn forget_within(stamps: &mut BTreeMap<Vec<u8>, Stamp>, tree: &[u8]) {
+        if tree.is_empty() {
+            stamps.clear();
+            return;
+        }
+        // The byte after the slash that ends the name of a directory is the zero.
+        let below = [tree, b"/"].concat()..[tree, b"0"].concat();
+        let paths: Vec<_> = stamps.range(below).map(|(path, _)| path.clone()).collect();
+        for path in paths {
+            stamps.remove(&path);
+        }
+        stamps.remove(tree);
+    }
+
     impl WorkspaceReader {
         /// Read the workspace at `root`, whose owners `owners` has.
         ///
@@ -360,7 +475,44 @@ mod unix {
         ///
         /// If `root` is no directory that this process may list.
         pub fn open(root: &Path, owners: OwnerStore) -> io::Result<Self> {
-            Ok(Self { workspace: Workspace::open(root, owners)?, links: BTreeMap::new() })
+            let workspace = Workspace::open(root, owners)?;
+            Ok(Self { workspace, links: BTreeMap::new(), stamps: BTreeMap::new(), edited: BTreeMap::new() })
+        }
+
+        /// Find what differs between `seen` and what was read. The next read has it, unless the marks of that say who changed it.
+        ///
+        /// If somebody else writes to a file in the same moments in which the guest does, only what the guest wrote is found.
+        ///
+        /// # Errors
+        ///
+        /// If one of the paths that differ cannot be looked at for another reason than a mode.
+        pub fn compare(&mut self, seen: &WorkspaceSeen) -> io::Result<()> {
+            let is_hidden = |path: &[u8]| seen.unlisted.iter().any(|hidden| path != hidden && is_within(path, hidden));
+            let changed = seen.stamps.iter().filter(|(path, stamp)| self.stamps.get(*path) != Some(*stamp)).map(|(path, _)| path);
+            let gone = self.stamps.keys().filter(|path| !seen.stamps.contains_key(*path) && !is_hidden(path));
+            for path in changed.chain(gone) {
+                // It may have been read since.
+                let now = match if_there(self.workspace.stat(path)) {
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+                    now => now?.map(|stat| Stamp::of(&stat)),
+                };
+                if now.as_ref() != self.stamps.get(path) {
+                    self.edited.insert(path.clone(), now.map(|stamp| stamp.identity));
+                }
+            }
+            Ok(())
+        }
+
+        /// `marks` with what [`Self::compare`] found and they do not explain.
+        fn with_edits(&mut self, mut marks: WorkspaceMarks) -> WorkspaceMarks {
+            // A write to one name of a file shows at all of them.
+            let touched: BTreeSet<Identity> = marks.touched().filter_map(|path| Some(self.stamps.get(path)?.identity)).collect();
+            for (path, identity) in std::mem::take(&mut self.edited) {
+                if !marks.cover(&path) && !identity.is_some_and(|identity| touched.contains(&identity)) {
+                    marks.note(Path::new(OsStr::from_bytes(&path)), WorkspaceChange::Name);
+                }
+            }
+            marks
         }
 
         /// What `marks` lead to now.
@@ -386,6 +538,7 @@ mod unix {
         /// Those of [`Self::read`] and of `sink`.
         pub fn read_into(&mut self, marks: WorkspaceMarks, sink: Sink<'_>) -> io::Result<()> {
             let mut found = Steps { sink, attributes: BTreeMap::new() };
+            let marks = self.with_edits(marks);
             let (trees, files): (Vec<_>, Vec<_>) = marks.into_paths().into_iter().partition(|mark| mark.ranges.is_none());
             for tree in &trees {
                 self.forget_names(&tree.path);
@@ -409,27 +562,29 @@ mod unix {
         }
 
         fn forget_names(&mut self, tree: &[u8]) {
+            forget_within(&mut self.stamps, tree);
             self.links.retain(|_, names| {
                 names.retain(|name| !is_within(name, tree));
                 !names.is_empty()
             });
         }
 
-        fn read_attributes(&self, path: &[u8], found: &mut Steps<'_>) -> io::Result<()> {
+        fn read_attributes(&mut self, path: &[u8], found: &mut Steps<'_>) -> io::Result<()> {
             if let Some(stat) = self.workspace.look(path)? {
                 self.note_attributes(path, &stat, found)?;
             }
             Ok(())
         }
 
-        fn note_attributes(&self, path: &[u8], stat: &Stat, found: &mut Steps<'_>) -> io::Result<()> {
+        fn note_attributes(&mut self, path: &[u8], stat: &Stat, found: &mut Steps<'_>) -> io::Result<()> {
+            self.stamps.insert(path.to_vec(), Stamp::of(stat));
             let is_link = kind_of(stat) == FileType::Symlink;
             // Whoever removed it meanwhile has marked it.
             let Some(owner) = if_there(self.workspace.owner(path, stat))? else { return Ok(()) };
             let attributes = StepAttributes {
                 mode: (!is_link).then_some(mode_of(stat) & PERMISSIONS),
                 owner,
-                modified: (wide(stat.st_mtime).cast_signed(), wide(stat.st_mtime_nsec) as u32),
+                modified: modified(stat),
             };
             found.attributes.insert(path.to_vec(), attributes);
             Ok(())
@@ -438,11 +593,15 @@ mod unix {
         /// The ranges `ranges` of the file at `path`, which was there before.
         fn read_file(&mut self, path: Vec<u8>, ranges: &[ByteRange], found: &mut Steps<'_>) -> io::Result<()> {
             let Some(stat) = self.workspace.look(&path)? else {
+                self.stamps.remove(&path);
                 found.push(WorkspaceStep::Remove { path })?;
                 return Ok(());
             };
             if kind_of(&stat) == FileType::RegularFile {
                 self.name_of(&stat, &path);
+                for name in self.links.get(&identity_of(&stat)).into_iter().flatten() {
+                    self.stamps.insert(name.clone(), Stamp::of(&stat));
+                }
                 let size = wide(stat.st_size);
                 if let Some(cut) = ranges.iter().find(|range| range.is_open() && range.start < size) {
                     found.push(WorkspaceStep::File { path: path.clone(), size: cut.start })?;
@@ -460,11 +619,10 @@ mod unix {
             if wide(stat.st_nlink) < 2 {
                 return None;
             }
-            let identity = |stat: &Stat| (wide(stat.st_dev), wide(stat.st_ino));
-            let names = self.links.entry(identity(stat)).or_default();
+            let names = self.links.entry(identity_of(stat)).or_default();
             let workspace = &self.workspace;
             let leads_there = |name: &&Vec<u8>| {
-                name.as_slice() != path && matches!(workspace.look(name), Ok(Some(other)) if identity(&other) == identity(stat))
+                name.as_slice() != path && matches!(workspace.look(name), Ok(Some(other)) if identity_of(&other) == identity_of(stat))
             };
             let other = names.iter().find(leads_there).cloned();
             names.insert(path.to_vec());
@@ -509,6 +667,7 @@ mod unix {
                     }
                     FileType::RegularFile => {
                         if let Some(existing) = self.name_of(&stat, &path) {
+                            self.stamps.insert(path.clone(), Stamp::of(&stat));
                             found.push(WorkspaceStep::HardLink { path, existing })?;
                             continue;
                         }
@@ -746,6 +905,29 @@ mod other {
             _marks: WorkspaceMarks,
             _sink: &mut dyn FnMut(WorkspaceStep) -> io::Result<()>,
         ) -> io::Result<()> {
+            match *self {}
+        }
+
+        pub fn compare(&mut self, _seen: &WorkspaceSeen) -> io::Result<()> {
+            match *self {}
+        }
+    }
+
+    /// See the module. There is never one here, since there is no scan.
+    #[derive(Debug)]
+    pub struct WorkspaceSeen;
+
+    /// See the module. There is never one here.
+    #[derive(Debug)]
+    pub enum WorkspaceScan {}
+
+    impl WorkspaceScan {
+        /// Always fails.
+        pub fn open(_root: &Path) -> io::Result<Self> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn look(&self) -> io::Result<WorkspaceSeen> {
             match *self {}
         }
     }
