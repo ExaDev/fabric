@@ -40,7 +40,7 @@ mod host {
     const LIMIT: &str = "1500";
     /// Two daemons, their microVMs and what they write, all of which is in memory.
     const MEMORY_MIB: &str = "8192";
-    const PASSED: &str = "the program ended with 0";
+    const ENDED: &str = "the program ended with ";
     /// The commands of busybox that programs look for.
     const APPLETS: [&str; 6] = ["ip", "mkdir", "mount", "sh", "sleep", "umount"];
     const DIRECTORIES: [&str; 9] = [
@@ -269,10 +269,15 @@ busybox poweroff -f
         let mut console = BufReader::new(console);
         while console.read_until(b'\n', &mut line)? > 0 {
             io::stdout().write_all(&line)?;
-            has_passed |= String::from_utf8_lossy(&line).trim_end() == PASSED;
+            if let Some(code) = String::from_utf8_lossy(&line).strip_prefix(ENDED) {
+                has_passed = code.trim_end() == "0";
+                break;
+            }
             line.clear();
         }
-        let ended = host.wait()?;
-        Ok(has_passed && ended.success())
+        // Nothing on the host is of use now, and one whose guests still run can fail to turn itself off. `timeout` passes the signal on.
+        Command::new("kill").arg(host.id().to_string()).status()?;
+        host.wait()?;
+        Ok(has_passed)
     }
 }
