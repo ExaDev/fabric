@@ -30,10 +30,11 @@ const MEMORY: u64 = 256 << 20;
 const INIT: &str = "#!/bin/busybox sh
 export PATH=/bin
 busybox mkdir -p /dev /proc /sys
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sys /sys
+busybox mount -t devtmpfs dev /dev
+# It links to the path of its own program, which it reads from /proc.
 busybox --install -s /bin
-mount -t proc proc /proc
-mount -t sysfs sys /sys
-mount -t devtmpfs dev /dev
 echo guest $guest is up
 while :; do
   while [ ! -b /dev/nvme0n1 ]; do usleep 100000; done
