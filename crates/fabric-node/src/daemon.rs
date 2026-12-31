@@ -54,7 +54,7 @@ use crate::offload::OffloadTarget;
 #[cfg(unix)]
 use crate::output_hold::HeldStream;
 use crate::output_hold::OutputHolds;
-use crate::peer_paths::PeerPaths;
+use crate::peer_paths::{PeerPaths, ProbeOf, over_peer_frames};
 use crate::peering::PeeringGrants;
 use crate::qos;
 #[cfg(unix)]
@@ -2532,6 +2532,18 @@ impl FabricDaemon {
         host_caps: LocalHostCapabilities,
         starter: Arc<dyn StartVm>,
     ) -> FabricResult<Self> {
+        Self::start_with_links(config, advertise_addr, extra_authorized_peers, host_caps, starter, over_peer_frames).await
+    }
+
+    /// The same as [`Self::start_on_host`], with `probe_of` for what measures the links of the host.
+    pub(crate) async fn start_with_links(
+        config: DaemonConfig,
+        advertise_addr: Option<String>,
+        extra_authorized_peers: Vec<HostId>,
+        host_caps: LocalHostCapabilities,
+        starter: Arc<dyn StartVm>,
+        probe_of: ProbeOf,
+    ) -> FabricResult<Self> {
         fs::create_dir_all(&config.state_dir)
             .map_err(|e| FabricError::Transport(format!("create state_dir: {e}")))?;
         fs::create_dir_all(config.state_dir.join("exec-work"))
@@ -2651,7 +2663,7 @@ impl FabricDaemon {
         );
         let vips = VipDirectory::new(identity.fabric_id, identity.host_id, controller.clone());
         let peering_grants = PeeringGrants::open(&config.state_dir, identity.host_id, &vips)?;
-        let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays));
+        let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays), probe_of(&identity));
         // The first peers are to hear of the direct links, which the monitor would find only later.
         if let Err(error) = monitor.refresh().await {
             eprintln!("fabricd: cannot read the underlays of this host: {error}");
@@ -9027,6 +9039,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     use crate::membership::tests::found_one_fabric;
     #[cfg(unix)]
+    use crate::peer_paths::tests::near_once_open;
+    #[cfg(unix)]
     use fabric_schema::exec::{DroppedCapabilities, ResourceLimit, SignalState};
 
     #[cfg(unix)]
@@ -10433,7 +10447,7 @@ pub(crate) mod tests {
                 socket_path: dir.join(format!("{name}.sock")),
                 bootstrap_peers: Vec::new(),
             };
-            FabricDaemon::start_on_host(config, None, Vec::new(), host_caps, starter)
+            FabricDaemon::start_with_links(config, None, Vec::new(), host_caps, starter, near_once_open)
         };
         let [of_a, of_b] = host_caps;
         let [on_a, on_b] = starters;
@@ -10457,7 +10471,7 @@ pub(crate) mod tests {
             bootstrap_peers: Vec::new(),
         };
         let caps = LocalHostCapabilities::probe();
-        let c = FabricDaemon::start_on_host(config, None, Vec::new(), caps, Arc::new(WithHostKernel)).await.unwrap();
+        let c = FabricDaemon::start_with_links(config, None, Vec::new(), caps, Arc::new(WithHostKernel), near_once_open).await.unwrap();
         for known in pair {
             known.enroll_peer(c.identity().host_id).await.unwrap();
             c.enroll_peer(known.identity().host_id).await.unwrap();

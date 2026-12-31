@@ -92,9 +92,9 @@ impl PeerPaths {
         identity: &HostIdentityAnchor,
         controller: OverwireController,
         discovery: Arc<dyn UnderlayDiscovery>,
+        probe: Arc<dyn DirectLinkProbe>,
     ) -> (Self, DirectLinkMonitor) {
         let router = Arc::default();
-        let probe: Arc<dyn DirectLinkProbe> = Arc::new(PeerFrameProbe(identity.clone()));
         let prober = DirectLinkProber::new(Arc::clone(&router), Arc::clone(&probe));
         let monitor = DirectLinkMonitor::new(controller, identity.host_id, discovery, prober);
         let paths = Self {
@@ -349,6 +349,14 @@ fn micros(rtt: Duration) -> u64 {
 /// The addresses in `peer`, of which a daemon older than the field has none.
 fn advertised_by(peer: &PeerMeta) -> &[UnderlayAddr] {
     peer.underlays.as_deref().unwrap_or_default()
+}
+
+/// What measures the links of the host with this identity.
+pub(crate) type ProbeOf = fn(&HostIdentityAnchor) -> Arc<dyn DirectLinkProbe>;
+
+/// The [`ProbeOf`] of a daemon.
+pub(crate) fn over_peer_frames(identity: &HostIdentityAnchor) -> Arc<dyn DirectLinkProbe> {
+    Arc::new(PeerFrameProbe(identity.clone()))
 }
 
 /// Measures links with a request that a peer answers from memory, in the signed frames of every other request.
@@ -615,7 +623,7 @@ pub(crate) mod tests {
     async fn plug(daemon: &mut FabricDaemon, cables: Vec<UnderlayPath>) -> DirectLinkMonitor {
         let id = &daemon.identity;
         let controller = OverwireController::new(id.fabric_id, id.host_id, "test");
-        let (paths, monitor) = PeerPaths::new(id, controller, Arc::new(Cables(cables)));
+        let (paths, monitor) = PeerPaths::new(id, controller, Arc::new(Cables(cables)), Arc::clone(&daemon.paths.probe));
         daemon.paths = paths;
         monitor
     }
@@ -885,6 +893,33 @@ pub(crate) mod tests {
         let refused = a.shadow_links(&peer).await;
         assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
         assert_eq!(measured.load(Ordering::SeqCst), MEASUREMENTS as usize);
+    }
+
+    /// Connects to a peer as a daemon does, and then finds it near, however long this machine takes to answer.
+    struct NearOnceOpen(PeerFrameProbe);
+
+    /// Keeps the connection that it was opened with.
+    struct Opened {
+        _session: Box<dyn ProbeSession>,
+    }
+
+    #[async_trait]
+    impl DirectLinkProbe for NearOnceOpen {
+        async fn open(&self, peer: HostId, addr: &str) -> FabricResult<Box<dyn ProbeSession>> {
+            Ok(Box::new(Opened { _session: self.0.open(peer, addr).await? }))
+        }
+    }
+
+    #[async_trait]
+    impl ProbeSession for Opened {
+        async fn round_trip(&mut self) -> FabricResult<()> {
+            Ok(())
+        }
+    }
+
+    /// The [`ProbeOf`] of a host whose peers are all near.
+    pub(crate) fn near_once_open(identity: &HostIdentityAnchor) -> Arc<dyn DirectLinkProbe> {
+        Arc::new(NearOnceOpen(PeerFrameProbe(identity.clone())))
     }
 
     /// Finds every address at once, whatever its port.
