@@ -27,6 +27,8 @@ const MIB: u64 = 1 << 20;
 const MEMORY: u64 = 512 * MIB;
 /// How much memory the tests move between the guest and the host. It is far more than the kernel and the agent use.
 const BLOCK: u64 = 256 * MIB;
+/// The size of the file that a guest keeps while its memory comes and goes.
+const KEPT: u64 = 16 * MIB;
 const PAUSE: Duration = Duration::from_millis(200);
 /// Prints the digest of the file that follows it.
 const SUM: &str = "/bin/busybox sha256sum <";
@@ -102,10 +104,10 @@ async fn kept(node: &Node, vm: &str) -> String {
     node.sh(vm, &format!("{SUM} /tmp/work/kept")).await
 }
 
-/// Let the guest use `bytes` of its memory, and see that it reads there what it wrote.
+/// Let the guest fill `bytes` of its memory with copies of the file that it keeps, and see that it reads there what it wrote. An emulated processor makes new content far more slowly than it copies.
 async fn use_memory(node: &Node, vm: &str, bytes: u64) {
-    let pattern = format!("busybox yes 'what the guest writes' | head -c {bytes}");
-    let digests = node.sh(vm, &format!("{pattern} | /bin/busybox sha256sum; {pattern} > /tmp/work/used; {SUM} /tmp/work/used")).await;
+    let copies = format!("for copy in $(/bin/busybox seq {}); do cat /tmp/work/kept; done", bytes / KEPT);
+    let digests = node.sh(vm, &format!("{copies} | /bin/busybox tee /tmp/work/used | /bin/busybox md5sum; /bin/busybox md5sum < /tmp/work/used")).await;
     let [written, read] = &digests.lines().collect::<Vec<_>>()[..] else { panic!("{digests}") };
     assert_eq!(written, read);
 }
@@ -121,7 +123,7 @@ async fn memory_that_the_balloon_takes_goes_to_the_host_and_comes_back() {
     let node = Node::start("example-host").await;
     let vm = node.boot("giver", MEMORY, None).await;
     let socket = worker_socket(&node, &vm);
-    let digest = keep_a_file(&node, &vm, 16 * MIB).await;
+    let digest = keep_a_file(&node, &vm, KEPT).await;
     use_memory(&node, &vm, BLOCK).await;
     node.sh(&vm, "rm /tmp/work/used").await;
     // The host does not learn of this from the guest alone.
@@ -155,7 +157,7 @@ async fn memory_that_is_unplugged_goes_to_the_host_and_comes_back() {
     let node = Node::start("example-host").await;
     let vm = node.boot_with("giver", MEMORY, Some(&disk), 1, true).await;
     let socket = worker_socket(&node, &vm);
-    let digest = keep_a_file(&node, &vm, 16 * MIB).await;
+    let digest = keep_a_file(&node, &vm, KEPT).await;
     let resized = async |bytes: u64| {
         resize(&node, "giver", MEMORY + bytes).await;
         eventually("the memory to have its new size", || async { (memory_status(&socket).1 == bytes).then_some(()) }).await;
