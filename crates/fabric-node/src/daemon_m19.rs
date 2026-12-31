@@ -771,7 +771,7 @@ impl FabricDaemon {
         let pool = self.worker_pool().await?;
         let targets: Vec<PoolNode> = pool.select(&nodes)?.into_iter().cloned().collect();
         let workspace_manifest = match vm_id_hex {
-            Some(id) if sync_workspace => Some(self.pack_local_workspace(id).await?),
+            Some(id) if sync_workspace => Some(self.pack_workspace_to_share(id).await?),
             _ => None,
         };
         let source = match vm_id_hex {

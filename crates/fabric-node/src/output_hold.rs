@@ -42,6 +42,10 @@ struct State {
 }
 
 impl State {
+    fn is_released(&self, mark: u64) -> Result<bool, Dropped> {
+        if self.is_dropped { Err(Dropped) } else { Ok(!self.is_holding || mark <= self.released) }
+    }
+
     fn wake(&mut self) {
         self.wakers.drain(..).for_each(Waker::wake);
     }
@@ -121,17 +125,19 @@ impl OutputHold {
     }
 
     /// The mark of something that has just been read from the guest.
-    fn mark(&self) -> u64 {
+    pub(crate) fn mark(&self) -> u64 {
         self.state().mark
+    }
+
+    /// Whether what has `mark` may leave now, or an error if it never may.
+    pub(crate) fn is_released(&self, mark: u64) -> Result<bool, Dropped> {
+        self.state().is_released(mark)
     }
 
     /// Ready once what has `mark` may leave, or with an error if it never may.
     fn poll_released(&self, mark: u64, cx: &mut Context<'_>) -> Poll<Result<(), Dropped>> {
         let mut state = self.state();
-        if state.is_dropped {
-            return Poll::Ready(Err(Dropped));
-        }
-        if !state.is_holding || mark <= state.released {
+        if state.is_released(mark)? {
             return Poll::Ready(Ok(()));
         }
         if !state.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
