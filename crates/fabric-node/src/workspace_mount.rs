@@ -131,6 +131,7 @@ mod linux {
         fn a_change_is_noted_as_what_it_is() {
             let log = Arc::new(WorkspaceLog::default());
             log.start();
+            assert!(log.take().is_everything());
             let notes = Notes(Arc::clone(&log));
             notes.changed(Path::new("file"), Change::Content { offset: 5, length: 7 });
             notes.changed(Path::new("mode"), Change::Attributes);

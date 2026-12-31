@@ -535,7 +535,6 @@ mod tests {
                 disk_blocks: Vec::new(),
                 config_json: None,
                 state_json: None,
-                workspace_manifest: None,
                 is_final: false,
                 writable_layer2: false,
                 lan_storage_domains: 3,
@@ -545,6 +544,7 @@ mod tests {
                 fencing_token: 2,
                 witness_nodes: Vec::new(),
                 swap_extents: Vec::new(),
+                workspace_steps: Vec::new(),
             };
             let frame = sign_peer_frame(daemon.identity(), 1, PeerFrameOp::ShadowEpochPush, encode(&epoch).unwrap());
             frames += usize::from(!encode(&frame).unwrap().is_empty());

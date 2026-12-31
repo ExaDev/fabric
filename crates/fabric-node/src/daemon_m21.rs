@@ -2143,7 +2143,7 @@ impl FabricDaemon {
             let mut workspace = if unmodified {
                 None
             } else {
-                let mut workspace = self.epoch_workspace(&src_vm_id_hex, &api_sock).await?;
+                let mut workspace = self.epoch_workspace(&src_vm_id_hex, Some(&api_sock)).await?;
                 self.send_whole_workspace(&shadow_peer, (&canonical_name, &mig_id), &mut workspace).await?;
                 Some(workspace)
             };

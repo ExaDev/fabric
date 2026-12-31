@@ -79,10 +79,10 @@ pub(crate) struct EpochWorkspace {
     reader: Arc<Mutex<WorkspaceReader>>,
     /// Held by whoever on this host writes to the workspace, so that no epoch has only a part of that.
     writers: Arc<AsyncMutex<Option<Digest32>>>,
-    /// What this host changes there itself.
+    /// What this host changes there itself, and what the guest does if this process serves the workspace to it.
     log: Arc<WorkspaceLog>,
-    /// The socket of the worker that serves the workspace to the guest and has the log of that.
-    worker: PathBuf,
+    /// The socket of the worker that serves the workspace to the guest otherwise, and has the log of that.
+    worker: Option<PathBuf>,
     /// What changed and is in no step yet.
     unread: WorkspaceMarks,
 }
@@ -90,12 +90,14 @@ pub(crate) struct EpochWorkspace {
 impl EpochWorkspace {
     /// What the guest and this host changed since the last call.
     fn take_marks(&self) -> FabricResult<WorkspaceMarks> {
-        let mut marks = match call_worker(&self.worker, &CoreVmmWorkerReq::TakeWorkspaceChanges)? {
-            CoreVmmWorkerResp::WorkspaceChanges(paths) => WorkspaceMarks::from(paths),
-            CoreVmmWorkerResp::Error(e) => return Err(failed("ask what changed in", e)),
-            other => return Err(failed("ask what changed in", format!("{other:?}"))),
-        };
-        marks.merge(self.log.take());
+        let mut marks = self.log.take();
+        if let Some(worker) = &self.worker {
+            match call_worker(worker, &CoreVmmWorkerReq::TakeWorkspaceChanges)? {
+                CoreVmmWorkerResp::WorkspaceChanges(paths) => marks.merge(WorkspaceMarks::from(paths)),
+                CoreVmmWorkerResp::Error(e) => return Err(failed("ask what changed in", e)),
+                other => return Err(failed("ask what changed in", format!("{other:?}"))),
+            }
+        }
         Ok(marks)
     }
 
@@ -141,12 +143,12 @@ pub(crate) async fn apply_steps(dir: PathBuf, owners: OwnerStore, steps: Vec<Wor
 }
 
 impl FabricDaemon {
-    /// Begin to note what changes in the workspace of the `core.vmm` microVM `vm_id_hex`, whose worker at `worker` does so already.
+    /// Begin to note what changes in the workspace of the microVM `vm_id_hex`. If `core.vmm` runs it, its worker at `worker` does so already.
     ///
     /// # Errors
     ///
     /// If the microVM is gone, or its workspace cannot be read.
-    pub(crate) async fn epoch_workspace(&self, vm_id_hex: &str, worker: &Path) -> FabricResult<EpochWorkspace> {
+    pub(crate) async fn epoch_workspace(&self, vm_id_hex: &str, worker: Option<&Path>) -> FabricResult<EpochWorkspace> {
         let vms = self.vms.lock().await;
         let vm = vms.get(vm_id_hex).ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} not found")))?;
         let dir = vm.workspace_dir.as_deref();
@@ -157,7 +159,7 @@ impl FabricDaemon {
             reader: Arc::new(Mutex::new(reader)),
             writers: Arc::clone(&vm.last_local_ws_hash),
             log: Arc::clone(&vm.workspace_log),
-            worker: worker.to_path_buf(),
+            worker: worker.map(Path::to_path_buf),
             unread: WorkspaceMarks::everything(),
         })
     }
@@ -218,9 +220,11 @@ impl FabricDaemon {
                 return Err(FabricError::Denied(format!("the shadow of '{vm_name}' changes only by a whole epoch")));
             }
         }
-        let staged = self.core_vmm_mig_staging.lock().await.get(&mig_id).map(|staged| staged.workspace_dir.clone());
-        let dir = staged.ok_or_else(|| FabricError::NotFound(format!("no VM is staged for the shadow of '{vm_name}'")))?;
-        apply_steps(dir, owner_store(false), steps).await
+        let core_vmm = self.core_vmm_mig_staging.lock().await.get(&mig_id).map(|staged| (staged.workspace_dir.clone(), false));
+        let kvm = self.live_mig_staging.lock().await.get(&mig_id).map(|staged| (staged.workspace_dir.clone(), true));
+        let staged = core_vmm.or(kvm);
+        let (dir, live_ch) = staged.ok_or_else(|| FabricError::NotFound(format!("no VM is staged for the shadow of '{vm_name}'")))?;
+        apply_steps(dir, owner_store(live_ch), steps).await
     }
 }
 
@@ -235,9 +239,9 @@ mod tests {
 
     use super::*;
     use crate::daemon::tests::{enrolled_pair, track_fake_vm};
-    use crate::daemon_m20::{ShadowEpochAckResp, ShadowSessionState};
+    use crate::daemon_m20::{ShadowEpochAckResp, ShadowEpochPushReq, ShadowSessionState};
     use crate::daemon_m21::CoreVmmShadowEpochPushReq;
-    use crate::node_bound::tests::{short_dir, staged_core_vmm_app};
+    use crate::node_bound::tests::{short_dir, staged_app, staged_core_vmm_app};
     use crate::vm_resources::tests::serve_fake_worker_with;
     use crate::workspace::WorkspaceTree;
 
@@ -318,7 +322,7 @@ mod tests {
         fs::write(here.join("old"), "old").unwrap();
         fs::hard_link(here.join("old"), here.join("name")).unwrap();
         symlink("nowhere", here.join("link")).unwrap();
-        let mut workspace = a.epoch_workspace(&id, &socket).await.unwrap();
+        let mut workspace = a.epoch_workspace(&id, Some(&socket)).await.unwrap();
         a.send_whole_workspace(&peer, ("app", "m"), &mut workspace).await.unwrap();
         assert_eq!(seen(&there), seen(&here));
 
@@ -375,5 +379,67 @@ mod tests {
         }
         assert_eq!(seen(&there), seen(&here));
         b.check_shadow_is_whole("app").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shadow_of_core_kvm_has_what_the_mount_of_its_workspace_noted() {
+        let tmp = short_dir();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let here = tmp.path().join("ws");
+        fs::create_dir(&here).unwrap();
+        fs::write(here.join("file"), "before").unwrap();
+        let id = track_fake_vm(a, [5; 16], Some("app"), tmp.path().join("v.sock")).await;
+        // Stands for the log of the mount, which is the one of this host.
+        let of_guest = Arc::<WorkspaceLog>::default();
+        {
+            let mut vms = a.vms.lock().await;
+            let vm = vms.get_mut(&id).unwrap();
+            vm.workspace_dir = Some(here.clone());
+            vm.workspace_log = Arc::clone(&of_guest);
+            vm.live_ch = true;
+        }
+        let primary = a.identity().host_id;
+        let staged = staged_app(b, primary, true).await;
+        let there = staged.workspace_dir.clone();
+        fs::create_dir_all(&there).unwrap();
+        b.live_mig_staging.lock().await.insert("m".into(), staged);
+        let session = ShadowSessionState::new("app", "m", "shadow", ("a", primary), "b");
+        b.shadow_sessions.lock().await.insert("app".into(), session);
+        let peer = a.resolve_target_peer("b").await.unwrap();
+
+        let mut workspace = a.epoch_workspace(&id, None).await.unwrap();
+        a.send_whole_workspace(&peer, ("app", "m"), &mut workspace).await.unwrap();
+        assert_eq!(seen(&there), seen(&here));
+
+        fs::write(here.join("file"), "after!").unwrap();
+        of_guest.note(Path::new("file"), WorkspaceChange::Content { offset: 0, length: 6 });
+        fs::write(here.join("new"), "new").unwrap();
+        of_guest.note(Path::new("new"), WorkspaceChange::Name);
+        let mut changes = Unacknowledged::default();
+        workspace.read(&VmStopped::for_test(), &mut changes).await.unwrap();
+        let frame = ShadowEpochPushReq {
+            vm_name: "app".into(),
+            mig_id: "m".into(),
+            epoch: 1,
+            ram_pages: Vec::new(),
+            disk_blocks: Vec::new(),
+            config_json: None,
+            state_json: None,
+            is_final: true,
+            writable_layer2: false,
+            lan_storage_domains: 3,
+            t_max_shadow_ms: 800,
+            rtt_us: 100,
+            primary_node: "a".into(),
+            fencing_token: 1,
+            witness_nodes: Vec::new(),
+            swap_extents: Vec::new(),
+            workspace_steps: changes.frames(1).flat_map(|part| part.workspace_steps).collect(),
+        };
+        let answer = a.call_peer_entry(&peer, PeerFrameOp::ShadowEpochPush, minicbor::to_vec(&frame).unwrap()).await.unwrap();
+        let ack: ShadowEpochAckResp = minicbor::decode(&answer.payload).unwrap();
+        assert!(ack.committed);
+        assert_eq!(ack.workspace_steps, changes.workspace_step_count());
+        assert_eq!(seen(&there), seen(&here));
     }
 }
