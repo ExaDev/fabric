@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::daemon::{FabricDaemon, PeerFrameOp};
+use crate::output_hold::OutputHold;
 use crate::stop_signal::StopSignal;
 use crate::workspace_lease::WorkspaceTurn;
 use crate::workspace::{
@@ -164,6 +165,20 @@ impl FabricDaemon {
         self.pack_workspace(id, tree).await
     }
 
+    /// The same, for something that the shadow of the microVM must not know less of: whoever gets it may act on it. Waits until the shadow has all of it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::pack_local_workspace`], and `Denied` if the shadow runs the microVM instead.
+    pub(crate) async fn pack_workspace_to_share(
+        &self,
+        vm_id_hex: &str,
+    ) -> FabricResult<WorkspaceBundleManifest> {
+        let manifest = self.pack_local_workspace(vm_id_hex).await?;
+        self.output_holds.of(vm_id_hex).pass().await?;
+        Ok(manifest)
+    }
+
     /// Pack the `/workspace` that has to move with the microVM `vm_id_hex` of this host. `None` when it has none, and `Unsupported` when a manifest cannot hold all of it.
     pub(crate) async fn pack_workspace_to_move(
         &self,
@@ -212,6 +227,8 @@ struct WorkspaceWatcher {
     ws_id: String,
     last_synced: Arc<AsyncMutex<Option<Digest32>>>,
     last_local: Arc<AsyncMutex<Option<Digest32>>>,
+    /// What the guest wrote to the workspace is something that it sent, if others get it.
+    hold: Arc<OutputHold>,
     unsent: Option<Unsent>,
     /// The push that each peer is busy with, and the root it sends. A peer gets one at a time, so an older state never arrives after a newer one.
     pushes: BTreeMap<HostId, (Digest32, JoinHandle<bool>)>,
@@ -220,6 +237,8 @@ struct WorkspaceWatcher {
 /// The state of a workspace after its last local change, and who does not have it yet.
 struct Unsent {
     manifest: WorkspaceBundleManifest,
+    /// The mark of the state in the hold of the microVM.
+    mark: u64,
     siblings: BTreeSet<String>,
     peers: BTreeMap<HostId, Attempt>,
     /// What each peer gets, once this host may publish the state.
@@ -261,6 +280,7 @@ impl WorkspaceWatcher {
             ws_id: vm.info.workspace_id.clone()?,
             last_synced: Arc::clone(&vm.last_synced_ws_root),
             last_local: Arc::clone(&vm.last_local_ws_hash),
+            hold: daemon.output_holds.of(vm_id_hex),
             unsent: None,
             pushes: BTreeMap::new(),
         };
@@ -269,8 +289,19 @@ impl WorkspaceWatcher {
 
     async fn look(&mut self) {
         self.take_finished_pushes().await;
-        self.pack_change().await;
-        self.send().await;
+        self.drop_superseded().await;
+        // A newer state would wait for a later epoch, so with a guest that writes all the time none would ever leave.
+        if self.may_leave() {
+            self.pack_change().await;
+        }
+        if self.may_leave() {
+            self.send().await;
+        }
+    }
+
+    /// Whether the shadow of the microVM has an epoch that covers the unsent state. True without a shadow or a state, and never again once the shadow runs the microVM.
+    fn may_leave(&self) -> bool {
+        self.unsent.as_ref().is_none_or(|unsent| matches!(self.hold.is_released(unsent.mark), Ok(true)))
     }
 
     /// Note which pushes arrived. The others stay in `unsent`.
@@ -296,10 +327,9 @@ impl WorkspaceWatcher {
         }
     }
 
-    /// If the workspace changed, pack it as the state to send. A change that could not be packed is found again at the next look.
-    async fn pack_change(&mut self) {
-        let mut last_synced = self.last_synced.lock().await;
-        // A peer sent a newer state, which this one would take back.
+    /// Forget the unsent state if a peer sent a newer one, which it would take back.
+    async fn drop_superseded(&mut self) {
+        let last_synced = self.last_synced.lock().await;
         if let Some(unsent) = self.unsent.take_if(|unsent| *last_synced != Some(unsent.manifest.root_digest)) {
             // What nobody was told of is found again as a change of the newer state.
             if unsent.payload.is_none() {
@@ -308,6 +338,15 @@ impl WorkspaceWatcher {
             if let Some(turn) = unsent.turn {
                 turn.give_back().await;
             }
+        }
+    }
+
+    /// If the workspace changed, pack it as the state to send. A change that could not be packed is found again at the next look.
+    async fn pack_change(&mut self) {
+        let mut last_synced = self.last_synced.lock().await;
+        // A newer state of a peer came since [`Self::drop_superseded`], which the next look sees to.
+        if self.unsent.as_ref().is_some_and(|unsent| *last_synced != Some(unsent.manifest.root_digest)) {
+            return;
         }
         let Ok(state) = WorkspaceState::read(&self.ws_dir, self.owners) else { return };
         if *self.last_local.lock().await == Some(state.hash()) {
@@ -338,8 +377,10 @@ impl WorkspaceWatcher {
         let peers = untried.iter().map(|host| (*host, Attempt::now())).collect();
         *self.last_local.lock().await = Some(state.hash());
         *last_synced = Some(manifest.root_digest);
+        // After the files were read, so an epoch that covers it has all of them.
+        let mark = self.hold.mark();
         let publishing = Attempt::now();
-        let before = self.unsent.replace(Unsent { manifest, siblings, peers, payload: None, publishing, turn: None, untried });
+        let before = self.unsent.replace(Unsent { manifest, mark, siblings, peers, payload: None, publishing, turn: None, untried });
         if let Some(turn) = before.and_then(|before| before.turn) {
             turn.give_back().await;
         }
@@ -485,6 +526,35 @@ mod tests {
         vm_a.write("live-auto.txt", "zero-cli-replication");
         arrives(&vm_b.dir, "live-auto.txt", "zero-cli-replication").await;
         arrives(&sibling.dir, "live-auto.txt", "zero-cli-replication").await;
+    }
+
+    #[tokio::test]
+    async fn a_workspace_leaves_once_the_shadow_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &enrolled_pair(tmp.path()).await;
+        let vm_a = FakeVm::start(a, 0x11, tmp.path().join("ws-a")).await;
+        let sibling = FakeVm::start(a, 0x12, tmp.path().join("ws-sibling")).await;
+        let vm_b = FakeVm::start(b, 0x22, tmp.path().join("ws-b")).await;
+        let hold = a.output_holds.of(&vm_a.id);
+        hold.seal(1);
+        vm_a.watch(a).await;
+
+        vm_a.write("file", "one");
+        until("the change is packed", async || vm_a.last_synced.lock().await.is_some()).await;
+        let mut shared = std::pin::pin!(a.pack_workspace_to_share(&vm_a.id));
+        // Several looks, in each of which the watcher could send it.
+        tokio::time::timeout(WATCH_INTERVAL * 3, &mut shared).await.unwrap_err();
+        assert!(!sibling.dir.join("file").exists() && !vm_b.dir.join("file").exists());
+
+        // The snapshot of this epoch has the file.
+        hold.seal(2);
+        hold.commit_epoch_ack(1);
+        tokio::time::timeout(WATCH_INTERVAL * 3, &mut shared).await.unwrap_err();
+        assert!(!sibling.dir.join("file").exists() && !vm_b.dir.join("file").exists());
+        hold.commit_epoch_ack(2);
+        shared.await.unwrap();
+        arrives(&vm_b.dir, "file", "one").await;
+        arrives(&sibling.dir, "file", "one").await;
     }
 
     #[tokio::test]

@@ -7427,7 +7427,7 @@ impl FabricDaemon {
                     }
                     return Ok(());
                 };
-                let manifest = match self.pack_local_workspace(vid).await {
+                let manifest = match self.pack_workspace_to_share(vid).await {
                     Ok(m) => m,
                     Err(e) => {
                         if let Ok(b) = send_resp(GuestFleetResp::Error {

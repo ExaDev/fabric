@@ -189,7 +189,7 @@ impl FabricDaemon {
         let (turn, was_behind) = self.delegate_workspace(id).await?;
         let published = async {
             if was_behind {
-                turn.publish(&self.pack_local_workspace(vm_id_hex).await?).await
+                turn.publish(&self.pack_workspace_to_share(vm_id_hex).await?).await
             } else {
                 turn.publish(manifest).await
             }

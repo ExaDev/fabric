@@ -362,7 +362,7 @@ impl FabricDaemon {
         vm_id_hex: Option<&str>,
     ) -> FabricResult<Option<WorkspaceBundleManifest>> {
         match vm_id_hex {
-            Some(id) => self.pack_local_workspace(id).await.map(Some),
+            Some(id) => self.pack_workspace_to_share(id).await.map(Some),
             None => Ok(None),
         }
     }
@@ -532,7 +532,7 @@ impl FabricDaemon {
             return Err(no_peer_for(target_arch));
         }
         if let Some(id) = workspace_of {
-            request.workspace_manifest = self.pack_local_workspace(id).await.ok();
+            request.workspace_manifest = self.pack_workspace_to_share(id).await.ok();
         }
         let Some(peer) = peer else {
             return self.run_local_exec_binary(&request).await;
