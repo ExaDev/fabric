@@ -4,9 +4,10 @@
 #![cfg(unix)]
 
 mod core_vmm_guest;
+mod core_vmm_pair;
 
-use core_vmm_guest::Node;
-use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, DaemonStatusReport};
+use core_vmm_pair::start_pair;
+use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
 
 const MIB: u64 = 1 << 20;
 const MEMORY: u64 = 1024 * MIB;
@@ -15,25 +16,10 @@ const FREED: u64 = 256 * MIB;
 /// The size of the pages that a migration counts.
 const PAGE: u64 = 4096;
 
-async fn status(node: &Node) -> DaemonStatusReport {
-    match node.ask(DaemonControlReq::Status).await {
-        DaemonControlResp::Status(status) => status,
-        other => panic!("{other:?}"),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a microVM of core.vmm: see the head of this file"]
 async fn a_migration_does_not_send_what_the_guest_let_go_of() {
-    let (source, target) = (Node::start("source").await, Node::start("target").await);
-    for (node, peer) in [(&source, &target), (&target, &source)] {
-        let host_id_hex = status(peer).await.host_id_hex;
-        let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: None, signed: None, fabric: None };
-        let answer = node.ask(request).await;
-        assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{answer:?}");
-    }
-    let joined = source.ask(DaemonControlReq::JoinPeer { addr: status(&target).await.listen_addr }).await;
-    assert!(matches!(joined, DaemonControlResp::Joined(_)), "{joined:?}");
+    let (source, target) = start_pair().await;
 
     let vm = source.boot("mover", MEMORY, None).await;
     let mount = format!("mkdir /tmp/work && mount -t tmpfs -o size={} tmpfs /tmp/work", 2 * FREED);
