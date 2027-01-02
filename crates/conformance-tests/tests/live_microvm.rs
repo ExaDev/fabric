@@ -528,6 +528,29 @@ async fn the_workspace_of_a_guest_is_mounted_as_long_as_its_microvm_and_its_daem
     assert_eq!((workspace_mounts(&host.state()).len(), points(&host)), (0, 0));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a microVM: see the head of this file"]
+async fn a_guest_sees_what_the_owner_of_the_host_changes_in_its_workspace() {
+    /// Has the content of a file in the memory of the guest and the file open, and reads it through that descriptor once it is told to.
+    const HOLD: &str = "(exec 3</workspace/shared; touch /run/held; while [ ! -e /run/go ]; do sleep 0.05; done; cat <&3 > /run/read; touch /run/done) > /dev/null 2>&1 & \
+        while [ ! -e /run/held ]; do sleep 0.05; done";
+    let host = Host::start(None).await;
+    let vm = host.boot("reader").await;
+    let workspace = host.state().join("workspaces").join(&vm);
+    assert_eq!(host.sh(&vm, "echo before > /workspace/shared; touch /workspace/gone; sync; cat /workspace/shared").await, "before\n");
+    host.sh(&vm, HOLD).await;
+
+    // As an editor does that keeps the file. Neither its size nor its node says that it is another content.
+    fs::write(workspace.join("shared"), "edited\n").unwrap();
+    fs::remove_file(workspace.join("gone")).unwrap();
+    fs::create_dir(workspace.join("new")).unwrap();
+    fs::write(workspace.join("new/file"), "made by the host\n").unwrap();
+    host.sh(&vm, "while ! grep -qx edited /workspace/shared || [ -e /workspace/gone ] || [ ! -e /workspace/new/file ]; do sleep 0.05; done").await;
+    assert_eq!(host.sh(&vm, "cat /workspace/new/file").await, "made by the host\n");
+    let read = "touch /run/go; while [ ! -e /run/done ]; do sleep 0.05; done; cat /run/read";
+    assert_eq!(host.sh(&vm, read).await, "edited\n", "a descriptor from before shows what was there then");
+}
+
 /// A TLS server on the loopback of this host that answers every request with `answer`, and the heads of the requests it got.
 async fn tls_server(authority: &CertifiedIssuer<'static, KeyPair>, answer: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
     let key = KeyPair::generate().unwrap();
