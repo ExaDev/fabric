@@ -136,6 +136,7 @@ async fn gate_m8_live_kvm_linux() {
     let cmdline = std::env::var("FABRIC_KVM_CMDLINE").unwrap_or_else(|_| default_cmd.into());
 
     let dir = tempfile::tempdir().unwrap();
+    let _logs = conformance_tests::microvm_logs::MicrovmLogsOnPanic::new(dir.path());
     let driver = CloudHypervisorDriver::open(dir.path(), ch_bin).unwrap();
     assert!(driver.is_binary_available(), "cloud-hypervisor binary missing");
 

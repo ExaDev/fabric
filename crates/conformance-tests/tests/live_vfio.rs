@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use conformance_tests::microvm_logs::MicrovmLogsOnPanic;
 use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_schema::identity::{EntityId, FabricId, HostId};
 use fabric_schema::runtime::{
@@ -134,15 +135,6 @@ impl Host {
         session
     }
 
-    /// Whether the VMM of `session` still answers, and what it and its guest have printed.
-    async fn state_of(&self, session: &Session) -> String {
-        let driver = self.runtime.driver();
-        let answer = driver.api_client(session.vm).await.unwrap().vm_info().await;
-        let vmm = fs::read_to_string(driver.slot_dir(session.vm).await.unwrap().join("vmm.stderr.log"));
-        let guest = driver.read_serial_log(session.vm).await;
-        format!("guest {}\nvm.info asked again: {answer:?}\nVMM: {vmm:?}\nguest: {guest:?}", session.name)
-    }
-
     /// Wait until the guest of `session` has printed `what`.
     async fn says(&self, session: &Session, what: &str) {
         let line = format!("guest {} {what}", session.name);
@@ -156,8 +148,7 @@ impl Host {
             }
         };
         if tokio::time::timeout(STEP_LIMIT, printed).await.is_err() {
-            let log = self.runtime.driver().read_serial_log(session.vm).await.unwrap_or_default();
-            panic!("the guest does not print '{line}': {log}");
+            panic!("the guest does not print '{line}'");
         }
     }
 }
@@ -170,12 +161,16 @@ async fn a_device_goes_from_one_session_to_the_next_and_keeps_its_session_here()
     assert!(driver.ends_with("vfio-pci"), "{device} is bound to {}", driver.display());
 
     let host = Host::new();
+    let _logs = MicrovmLogsOnPanic::new(host.dir.path());
     let (yields, _) = mpsc::unbounded_channel();
     let handler = KvmNodeBoundHandler::new(Arc::clone(&host.runtime), Arc::new(NoMover), yields, STEP_LIMIT);
     let plug = async |session: &Session, attach: bool| {
         let plugged = ends_within(STEP_LIMIT, &(session.name, attach), handler.vfio_hotplug(session.id, &device, attach)).await;
         if let Err(e) = plugged {
-            panic!("{e}, {}", host.state_of(session).await);
+            let answer = tokio::time::timeout(STEP_LIMIT, async {
+                host.runtime.driver().api_client(session.vm).await?.vm_info().await
+            }).await;
+            panic!("guest {}, attach={attach}: {e}; vm.info asked again: {answer:?}", session.name);
         }
     };
     let first = host.boot("first", 1).await;

@@ -368,6 +368,16 @@ jobs:
             # A microVM that a test leaves behind slows down the tests after it. The kernel keeps 15 characters of the name of a process.
             if pgrep --exact --list-full 'cloud-hyperviso|virtiofsd'; then
               echo "::error::$name left these processes behind"
+              while IFS= read -r pid; do
+                log="/proc/$pid/fd/2"
+                echo "== Cloud Hypervisor PID $pid stderr"
+                # The test's temporary directory can be gone while the VMM still has its log open.
+                if sudo test -f "$log"; then
+                  sudo tail -c 8000 "$log" || echo "Could not read the Cloud Hypervisor log"
+                else
+                  echo "No Cloud Hypervisor log file is open"
+                fi
+              done < <(pgrep --exact cloud-hyperviso)
               exit 1
             fi
           done

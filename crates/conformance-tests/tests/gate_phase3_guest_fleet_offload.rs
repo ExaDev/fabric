@@ -259,6 +259,8 @@ async fn gate_phase3_live_guest_offload_e2e() {
     let dir_b = tmp.path().join("peer-b");
     conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let ws_dir = tmp.path().join("ws-a");
+    let _host_logs = conformance_tests::microvm_logs::MicrovmLogsOnPanic::new(&dir_a);
+    let _peer_logs = conformance_tests::microvm_logs::MicrovmLogsOnPanic::new(&dir_b);
     fs::create_dir_all(&ws_dir).unwrap();
     let sock_a = dir_a.join("fabricd.sock");
     let sock_b = dir_b.join("fabricd.sock");
