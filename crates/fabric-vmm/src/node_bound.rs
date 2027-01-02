@@ -161,7 +161,18 @@ impl NodeBoundHandler for KvmNodeBoundHandler {
         if held.is_empty() {
             self.mover.resume_standby(session_id).await;
         }
-        done
+        match done {
+            Err(FabricError::Transport(message)) => {
+                let status = match self.runtime.driver().child_exit_status(slot.vm_id).await {
+                    Ok(Some(status)) => format!("exited with {status}"),
+                    Ok(None) => "still running".into(),
+                    Err(e) => format!("process status unavailable ({e})"),
+                };
+                let vm = crate::hex(&slot.vm_id);
+                Err(FabricError::Transport(format!("{message}; Cloud Hypervisor for VM {vm}: {status}")))
+            }
+            other => other,
+        }
     }
 
     /// Ask the present users of a device to yield it.

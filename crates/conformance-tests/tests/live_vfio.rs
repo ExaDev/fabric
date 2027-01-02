@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use conformance_tests::microvm_logs::MicrovmLogsOnPanic;
 use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_schema::identity::{EntityId, FabricId, HostId};
 use fabric_schema::runtime::{
@@ -170,6 +171,7 @@ async fn a_device_goes_from_one_session_to_the_next_and_keeps_its_session_here()
     assert!(driver.ends_with("vfio-pci"), "{device} is bound to {}", driver.display());
 
     let host = Host::new();
+    let _logs = MicrovmLogsOnPanic::new(host.dir.path());
     let (yields, _) = mpsc::unbounded_channel();
     let handler = KvmNodeBoundHandler::new(Arc::clone(&host.runtime), Arc::new(NoMover), yields, STEP_LIMIT);
     let plug = async |session: &Session, attach: bool| {

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -987,6 +987,16 @@ impl CloudHypervisorDriver {
             .get(&vm_id)
             .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
         Ok(s.child.as_ref().and_then(Child::id))
+    }
+
+    /// Read the exit status without waiting for the child. Returns `None` while the child is running, or an error if there is no child to inspect.
+    pub(crate) async fn child_exit_status(&self, vm_id: [u8; 16]) -> FabricResult<Option<ExitStatus>> {
+        let mut slots = self.slots.lock().await;
+        let child = slots
+            .get_mut(&vm_id)
+            .and_then(|slot| slot.child.as_mut())
+            .ok_or_else(|| FabricError::NotFound("Cloud Hypervisor child not found".into()))?;
+        child.try_wait().map_err(|e| FabricError::Transport(format!("check Cloud Hypervisor exit status: {e}")))
     }
 
     /// Have the VMM of `vm_id` send the VM here, as if to another VMM. The VM runs until its memory has nearly all been sent.
