@@ -5,6 +5,8 @@
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
+use crate::daemon::PeerMeta;
+
 /// Granularity used when rounding VM RAM ceilings downward (`256 MiB`).
 pub const RAM_ROUND_GRANULARITY_BYTES: u64 = 256 * 1024 * 1024;
 /// Granularity used when rounding swap ceilings upward (`64 KiB`).
@@ -30,6 +32,21 @@ pub struct HostHeadroomSample {
     pub psi_mem_bp: u32,
     #[n(6)]
     pub is_local: bool,
+}
+
+impl HostHeadroomSample {
+    /// What the peer `meta` last said of itself. One that leaves something out counts as a small host.
+    pub(crate) fn of_peer(meta: &PeerMeta) -> Self {
+        Self {
+            node_name: meta.node_name.clone(),
+            arch: meta.arch.clone(),
+            cpu_cores: meta.cpu_cores.unwrap_or(2),
+            mem_total_bytes: meta.mem_total_bytes.unwrap_or(8 << 30),
+            mem_free_bytes: meta.mem_free_bytes.unwrap_or(4 << 30),
+            psi_mem_bp: meta.psi_mem_some_avg10_bp.unwrap_or(0),
+            is_local: false,
+        }
+    }
 }
 
 /// Configurable bounds for headroom-aware right-sizing.
