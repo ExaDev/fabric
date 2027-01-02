@@ -231,6 +231,16 @@ impl FabricLedger {
         Ok(())
     }
 
+    /// Admit no usage under the grant `grant_id` from now on. One that is not registered is no error.
+    pub fn remove_peering_grant(&self, grant_id: [u8; 16]) -> FabricResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("ledger lock poisoned".into()))?;
+        guard.peerings.remove(&grant_id);
+        Ok(())
+    }
+
     /// Record which principal owns `host_id`. The ledger mints credit only from owners established here, never from a receipt's own claim.
     pub fn set_owner_principal(&self, host_id: HostId, principal: impl Into<String>) -> FabricResult<()> {
         let mut guard = self
@@ -1090,6 +1100,11 @@ mod tests {
 
         f.admit_at(&r, f.bob, BootTime::now()).unwrap();
         assert_eq!(f.credit(f.alice, f.bob).await, 200);
+
+        for _ in 0..2 {
+            f.ledger.remove_peering_grant([1; 16]).unwrap();
+        }
+        assert!(refused(f.admit_at(&successor(&r), f.bob, BootTime::now())));
     }
 
     #[tokio::test]
