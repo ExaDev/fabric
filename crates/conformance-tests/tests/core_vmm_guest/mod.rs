@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use conformance_tests::process_tree::ProcessTree;
 use conformance_tests::step::{EMULATED_GUEST_LIMIT, STEP_LIMIT, ends_within};
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
@@ -18,25 +19,20 @@ pub fn path_from(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
 }
 
-/// A `fabricd` of its own, which ends with the test.
+/// A `fabricd` of its own, which ends with the test, and its microVMs with it.
 pub struct Node {
+    // Before the directory, which the microVMs still use.
+    /// The parent of the workers of its microVMs.
+    pub fabricd: ProcessTree,
     /// Where the daemon keeps its state, in `state`.
     pub dir: TempDir,
-    /// The parent of the workers of its microVMs.
-    pub fabricd: Child,
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        drop(self.fabricd.kill());
-        drop(self.fabricd.wait());
-    }
 }
 
 impl Node {
     pub async fn start(name: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let fabricd = Command::new(path_from("FABRIC_TEST_FABRICD"))
+        let mut command = Command::new(path_from("FABRIC_TEST_FABRICD"));
+        command
             .arg("--state-dir")
             .arg(dir.path().join("state"))
             .arg("--socket")
@@ -44,17 +40,15 @@ impl Node {
             .args(["--listen", "127.0.0.1:0", "--node-name", name, "--ssh-proxy-listen", "off"])
             .args(["--guest-agent-limit", EMULATED_GUEST_LIMIT])
             .env("FABRIC_ID", conformance_tests::TEST_FABRIC)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let node = Self { dir, fabricd };
+            .stdout(Stdio::null());
+        let node = Self { fabricd: ProcessTree::spawn(&mut command), dir };
         for _ in 0..TRIES {
             if send_daemon_request(&node.socket(), &DaemonControlReq::Status).await.is_ok() {
                 return node;
             }
             tokio::time::sleep(PAUSE).await;
         }
-        panic!("fabricd {name} does not answer");
+        panic!("fabricd {name}, process {}, does not answer", node.fabricd.id());
     }
 
     fn socket(&self) -> PathBuf {

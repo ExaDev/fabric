@@ -51,6 +51,9 @@ remexec.workspace = true
 wire-mesh-kernel.workspace = true
 wire-mesh-tokio.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 ocishim.workspace = true
 sockbridge.workspace = true

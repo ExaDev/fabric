@@ -1,8 +1,10 @@
 //! A process under test, with everything that it starts.
 
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::Duration;
+
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 
 /// How often to look whether the processes are gone after they were killed, and how long to wait in between.
 const TRIES: u32 = 100;
@@ -35,21 +37,17 @@ impl ProcessTree {
     pub fn crash(&mut self) {
         self.0.kill().and_then(|()| self.0.wait()).unwrap_or_else(|error| panic!("kill process {}: {error}", self.id()));
     }
-
-    /// Send `signal` to the whole group. Returns whether there was anybody to take it.
-    fn signal_all(&self, signal: &str) -> bool {
-        let group = format!("-{}", self.id());
-        let sent = Command::new("kill").args([&format!("-{signal}"), "--", &group]).stderr(Stdio::null()).status();
-        sent.is_ok_and(|status| status.success())
-    }
 }
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
-        self.signal_all("KILL");
+        let group = Pid::from_child(&self.0);
+        if let Err(error) = kill_process_group(group, Signal::KILL) {
+            eprintln!("kill the group {}: {error}", self.id());
+        }
         drop(self.0.wait());
         for _ in 0..TRIES {
-            if !self.signal_all("0") {
+            if test_kill_process_group(group).is_err() {
                 return;
             }
             std::thread::sleep(PAUSE);
@@ -62,6 +60,7 @@ impl Drop for ProcessTree {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
 
     use super::*;
 

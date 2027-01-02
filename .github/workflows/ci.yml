@@ -123,8 +123,46 @@ jobs:
           sudo chmod a+rw /dev/userfaultfd
       - run: cargo test --locked -p fabric-schema -p fabric-linux-ffi -p fabric-vmm
 
-  # Boots microVMs with `core.vmm`. No runner lets a job boot ARM64 guests, so QEMU emulates a host that does. The kernel is that of the host and of its guests.
+  # The kernel of the release of Cloud Hypervisor has 250 ticks in each second. A guest of `core.vmm` reads its clock from a device, which ends its turn on the processor three times, and each tick reads the clock several times. On the emulated host of `core-vmm-guests` that takes as long as the time between two ticks, and the guest then does nothing else. This builds the same source with 100 ticks in each second, once for each commit of the source, and keeps the kernel in the cache of the repository.
+  guest-kernel-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      # The commit of the tag `ch-release-v7.2.8-20261223` of cloud-hypervisor/linux.
+      KERNEL_COMMIT: d5e944466b7626f26129301803d78d45223493a0
+    steps:
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/guest-kernel
+          key: guest-kernel-arm64-hz100-${{ env.KERNEL_COMMIT }}-1
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Build the kernel with 100 ticks in each second
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes flex bison libelf-dev bc libssl-dev dwarves
+          source="$RUNNER_TEMP/linux"
+          git init --quiet "$source"
+          git -C "$source" fetch --quiet --depth 1 https://github.com/cloud-hypervisor/linux "$KERNEL_COMMIT"
+          git -C "$source" checkout --quiet FETCH_HEAD
+          cd "$source"
+          make ch_defconfig
+          scripts/config --disable HZ_250 --enable HZ_100
+          make olddefconfig
+          grep --line-regexp CONFIG_HZ=100 .config
+          make -j"$(nproc)" Image
+          mkdir "$RUNNER_TEMP/guest-kernel"
+          cp arch/arm64/boot/Image "$RUNNER_TEMP/guest-kernel/Image"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-kernel-arm64
+          path: ${{ runner.temp }}/guest-kernel
+          if-no-files-found: error
+
+  # Boots microVMs with `core.vmm`. No runner lets a job boot ARM64 guests, so QEMU emulates a host that does. The host has the kernel of the release of Cloud Hypervisor, and its guests have that of `guest-kernel-arm64`. With the latter on the host too, `pages_of_a_guest_leave_and_return_while_it_uses_its_disk` does not end.
   core-vmm-guests:
+    needs: guest-kernel-arm64
     strategy:
       fail-fast: false
       matrix:
@@ -145,7 +183,11 @@ jobs:
       KERNEL_SHA256: deda10a095042b62036444d07548dc2ad39f580cb45f2f54caabc53698a7edc6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the emulator, the kernel and what the tests run
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-kernel-arm64
+          path: ${{ runner.temp }}/guest-kernel
+      - name: Install the emulator, the kernel of the host and what the tests run
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -153,7 +195,8 @@ jobs:
           kernel="$RUNNER_TEMP/Image"
           curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output "$kernel" "https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_VERSION/Image-arm64"
           echo "$KERNEL_SHA256  $kernel" | sha256sum --check
-          echo "FABRIC_TEST_KERNEL=$kernel" >> "$GITHUB_ENV"
+          echo "HOST_KERNEL=$kernel" >> "$GITHUB_ENV"
+          echo "FABRIC_TEST_KERNEL=$RUNNER_TEMP/guest-kernel/Image" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Emulated processors are slow, so everything is optimised.
@@ -171,7 +214,7 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p conformance-tests --example virtual_host
           export EXTRA_FILES="$PWD/target/release/fabric-vmm-worker:/usr/sbin/mke2fs:/etc/mke2fs.conf"
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/release/examples/virtual_host $FABRIC_TEST_KERNEL"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/release/examples/virtual_host $HOST_KERNEL"
           cargo test --release --locked -p fabric-linux-ffi --lib kvm_vmm -- --ignored --test-threads=1
           cargo test --release --locked -p conformance-tests ${{ matrix.tests }} -- ${{ matrix.filter }} --ignored --test-threads=1 --nocapture
 
