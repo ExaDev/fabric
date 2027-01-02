@@ -306,6 +306,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
 
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("node");
+    let _logs = conformance_tests::microvm_logs::MicrovmLogsOnPanic::new(&state_dir);
     let ws_dir = tmp.path().join("shared-ws");
     fs::create_dir_all(&ws_dir).unwrap();
     fs::write(ws_dir.join("from_host.txt"), b"hello-from-host\n").unwrap();
