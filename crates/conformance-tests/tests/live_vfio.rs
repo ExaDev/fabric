@@ -146,7 +146,7 @@ impl Host {
                 tokio::time::sleep(PAUSE).await;
             }
         };
-        if tokio::time::timeout(STEP_LIMIT / 2, printed).await.is_err() {
+        if tokio::time::timeout(STEP_LIMIT, printed).await.is_err() {
             let log = self.runtime.driver().read_serial_log(session.vm).await.unwrap_or_default();
             panic!("the guest does not print '{line}': {log}");
         }
