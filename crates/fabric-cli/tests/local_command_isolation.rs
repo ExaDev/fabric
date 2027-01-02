@@ -70,14 +70,19 @@ fn run_refuses_to_start_a_command_when_its_sandbox_cannot_start() {
 }
 
 #[cfg(target_os = "linux")]
-fn launch_with_broken_resolver(dir: &Path, state: &Path, args: &[&str]) -> std::process::Output {
-    // The sandbox probe has no network. The real launcher also binds /etc/hosts, where this outer namespace gives it a symlink loop.
-    let output = Command::new("/usr/bin/bwrap")
-        .args(["--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
-        .args(["--tmpfs", "/etc", "--symlink", "/etc/hosts", "/etc/hosts", "--bind"])
-        .arg(dir)
-        .arg(dir)
-        .arg("--")
+fn launch_with_broken_resolver(state: &Path, args: &[&str]) -> std::process::Output {
+    // The probe leaves networking unshared. The real launcher also binds /etc/hosts, where the test's private mount namespace gives it a symlink loop.
+    // Use the original root mount so the kernel lets both launchers create a user namespace.
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--propagation", "private", "--"])
+        .args([
+            "/bin/sh",
+            "-ec",
+            r#"mount -t tmpfs tmpfs /etc
+ln -s /etc/hosts /etc/hosts
+exec "$@""#,
+            "fabric-test",
+        ])
         .arg(env!("CARGO_BIN_EXE_fabric"))
         .arg("--state-dir")
         .arg(state)
@@ -98,7 +103,7 @@ fn launch_with_broken_resolver(dir: &Path, state: &Path, args: &[&str]) -> std::
 fn failed_sandbox_launch_creates_no_run_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("store");
-    let output = launch_with_broken_resolver(dir.path(), &state, &["run"]);
+    let output = launch_with_broken_resolver(&state, &["run"]);
     assert!(!state.join("checkpoints/dag.json").exists());
     assert!(!fs::read_dir(state.join("sessions")).unwrap().any(|entry| {
         entry.unwrap().path().extension().is_some_and(|ext| ext == "json")
@@ -117,7 +122,7 @@ fn failed_sandbox_launch_preserves_the_exec_checkpoint() {
     let record = state.join("sessions").join(format!("{session_id}.json"));
     let before = (fs::read(&dag).unwrap(), fs::read(&record).unwrap());
 
-    let output = launch_with_broken_resolver(dir.path(), &state, &["exec", session_id]);
+    let output = launch_with_broken_resolver(&state, &["exec", session_id]);
     assert_eq!(fs::read(dag).unwrap(), before.0);
     assert_eq!(fs::read(record).unwrap(), before.1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("sandbox did not start the command"));
