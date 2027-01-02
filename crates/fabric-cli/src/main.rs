@@ -28,6 +28,7 @@ use fabric_ledger::{FabricLedger, LedgerPolicy};
 use fabric_macos_ffi::probe_macos_dataplane;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
+use fabric_node::host_sandbox::WorkspaceSandbox;
 #[cfg(unix)]
 use fabric_node::daemon::{
     VmCommand, VmTerminal, open_daemon_vm_shell, read_cbor_frame, write_cbor_frame,
@@ -47,14 +48,14 @@ use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, MediaType, RuntimeId, StatePresenterKind,
 };
 use fabric_traits::{
-    CasLeaseStore, ExecutionRuntime, ExplainQuerySource, RuntimeClaimSpec, UsageLedger,
+    CasLeaseStore, ExecutionRuntime, ExplainQuerySource, FabricError, RuntimeClaimSpec, UsageLedger,
 };
 use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -98,10 +99,11 @@ enum SubCmd {
         #[arg(long, default_value = "local-node")]
         node_name: String,
     },
-    /// Claim a runtime slot (Unikraft/unikernel via --unikernel OR command sandbox) and record checkpoint.
+    /// Claim a runtime slot and record a checkpoint. Local commands require a working process sandbox.
     Run {
         #[arg(long, default_value = "core.kvm")]
         runtime: String,
+        /// Claim a Unikraft slot for this ELF payload.
         #[arg(long)]
         unikernel: Option<PathBuf>,
         #[arg(long)]
@@ -115,7 +117,9 @@ enum SubCmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Execute a command inside an existing session workspace and record an incremental checkpoint.
+    /// Execute a sandboxed command in a session workspace and record an incremental checkpoint.
+    ///
+    /// Requires a working host process sandbox.
     Exec {
         session_id: String,
         #[arg(last = true, required = true)]
@@ -136,7 +140,9 @@ enum SubCmd {
         ref_a: String,
         ref_b: String,
     },
-    /// Binary-search isolated checkpoint_cow sandboxes between good_ref and bad_ref.
+    /// Binary-search checkpoints in isolated sandboxes with network egress blocked.
+    ///
+    /// Requires a working host process sandbox for each checkpoint it tests.
     Bisect {
         good_ref: String,
         bad_ref: String,
@@ -743,12 +749,12 @@ fn run_sandbox_cmd(cwd: &Path, cmd: &[String], env: &BTreeMap<String, String>) -
     if cmd.is_empty() {
         return Ok(0);
     }
-    let status = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .current_dir(cwd)
-        .envs(env)
+    let mut sandboxed = WorkspaceSandbox::probe(cwd)
+        .and_then(|sandbox| sandbox.command(cwd, cmd, env.clone(), true))
+        .map_err(|e| e.to_string())?;
+    let status = sandboxed
         .status()
-        .map_err(|e| format!("spawn '{}': {e}", cmd[0]))?;
+        .map_err(|e| format!("start the process sandbox: {e}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -2802,31 +2808,35 @@ async fn dispatch(
             let good_id = resolve_checkpoint_id(state_dir, &dag, &good_ref)?;
             let bad_id = resolve_checkpoint_id(state_dir, &dag, &bad_ref)?;
             let snapshots = SnapshotStore::open(state_dir).map_err(|e| e.to_string())?;
-            let work_root = state_dir.join("bisect-tmp");
-            fs::create_dir_all(&work_root).map_err(|e| e.to_string())?;
+            let work_root = tempfile::Builder::new().prefix("bisect-").tempdir_in(state_dir)
+                .map_err(|e| format!("create the bisect workspace: {e}"))?;
+            let sandbox = std::cell::OnceCell::new();
+            // A failed predicate has a distinct status so a launcher error cannot be recorded as a bad checkpoint.
+            const PREDICATE_FAILED: i32 = 42;
+            let script = format!("if \"$@\"; then exit 0; else exit {PREDICATE_FAILED}; fi");
+            let predicate: Vec<_> = ["/bin/sh", "-c", &script, "fabric-bisect"]
+                .into_iter().map(str::to_owned).chain(command).collect();
 
             let res = dag
-                .bisect_chain(Stores { cas: &cas, snapshots: &snapshots.store }, &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
-                    let status = Command::new(&command[0])
-                        .args(&command[1..])
-                        .current_dir(mat_dir)
-                        .env("FABRIC_EGRESS", if ckpt.egress_blocked { "blocked" } else { "open" })
-                        .env("FABRIC_RECONCILE", &ckpt.reconcile_mode)
-                        .env(
-                            "FABRIC_BASE_VIEW",
-                            if ckpt.cold_base_view_snapshot_tcp {
-                                "snapshot"
-                            } else {
-                                "live"
-                            },
-                        )
+                .bisect_chain(Stores { cas: &cas, snapshots: &snapshots.store }, work_root.path(), &good_id, &bad_id, |mat_dir, ckpt| {
+                    let sandbox = sandbox.get_or_init(|| WorkspaceSandbox::probe(work_root.path()))
+                        .as_ref().map_err(Clone::clone)?;
+                    let env = BTreeMap::from([
+                        ("FABRIC_EGRESS".into(), "blocked".into()),
+                        ("FABRIC_RECONCILE".into(), ckpt.reconcile_mode.clone()),
+                        ("FABRIC_BASE_VIEW".into(), if ckpt.cold_base_view_snapshot_tcp { "snapshot" } else { "live" }.into()),
+                    ]);
+                    let status = sandbox.command(mat_dir, &predicate, env, false)?
                         .status()
-                        .map_err(|e| fabric_traits::FabricError::Transport(e.to_string()))?;
-                    Ok(status.success())
+                        .map_err(|e| FabricError::Transport(format!("start the bisect sandbox: {e}")))?;
+                    match status.code() {
+                        Some(0) => Ok(true),
+                        Some(PREDICATE_FAILED) => Ok(false),
+                        _ => Err(FabricError::Transport(format!("the bisect sandbox exited before reporting a result: {status}"))),
+                    }
                 })
                 .await
                 .map_err(|e| e.to_string())?;
-            let _ = fs::remove_dir_all(&work_root);
 
             let trace_id = new_trace_id(&res.culprit_checkpoint_id, res.checked_steps as u64);
             emit_4signal(

@@ -26,7 +26,7 @@ fn fabric_bin() -> std::path::PathBuf {
 }
 
 #[test]
-fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
+fn m1_single_node_unikernel_claim() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("fabric-state");
 
@@ -78,8 +78,31 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
         "the claim wrote {manifest_bytes} bytes for a {RUN_CLAIM_MEMORY_BYTES} byte guest"
     );
     assert!(uk_json["wg_vip"].as_str().unwrap().starts_with("fd"));
+}
 
-    // 3. Sandbox run -> exec -> exec (introducing BUG at step 3)
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn run_refuses_local_commands_on_a_host_without_a_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(fabric_bin())
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["run", "--", "sh", "-c", "echo command-started"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("no working process sandbox"), "{stderr}");
+    assert!(output.stdout.is_empty(), "the command ran without a sandbox");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn m1_single_node_checkpoint_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("fabric-state");
+
+    // Create three checkpoints, with the regression introduced in the third.
     let r1 = Command::new(fabric_bin())
         .args([
             "--state-dir",
@@ -133,7 +156,7 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
     let r3_json: serde_json::Value = serde_json::from_slice(&r3.stdout).unwrap();
     let ckpt3 = r3_json["head_checkpoint_id"].as_str().unwrap().to_string();
 
-    // 4. fabric fork (strips vault secrets & rotates wg_vip)
+    // Fork the session to check that its identity rotates and vault secrets are removed.
     let fk = Command::new(fabric_bin())
         .args([
             "--state-dir",
@@ -158,7 +181,7 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
     let output = String::from_utf8_lossy(&fork_exec.stdout);
     assert!(output.contains(&format!("member={member_id}\n")), "{output}");
 
-    // 5. fabric diff
+    // Diff the first and third checkpoints.
     let df = Command::new(fabric_bin())
         .args([
             "--state-dir",
@@ -178,7 +201,7 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
         .iter()
         .any(|v| v.as_str() == Some("state.txt")));
 
-    // 6. fabric bisect (pinpoints exact BUG checkpoint!)
+    // Bisect to locate the first failing checkpoint.
     let bs = Command::new(fabric_bin())
         .args([
             "--state-dir",
@@ -198,7 +221,7 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
     let bs_json: serde_json::Value = serde_json::from_slice(&bs.stdout).unwrap();
     assert_eq!(bs_json["culprit_checkpoint_id"], ckpt3);
 
-    // 7. fabric explain <trace_id> verifies 4-signal OTel trace fanout
+    // Check that the run produced all four OTel signals.
     let ex = Command::new(fabric_bin())
         .args([
             "--state-dir",
@@ -214,13 +237,11 @@ fn m1_single_node_end_to_end_unikernel_and_checkpoint_workflow() {
     assert_eq!(ex_json.as_array().unwrap().len(), 4);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_on_a_full_live_lower_stack_is_refused_before_its_command_starts() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("fabric-state");
-    let marker = dir.path().join("command-ran");
-    let touch = format!("touch '{}'", marker.display());
-
     let run_on = |base: Option<&str>, script: &str| {
         let mut args = vec!["--state-dir", state.to_str().unwrap(), "--json", "run"];
         if let Some(base) = base {
@@ -240,16 +261,19 @@ fn a_run_on_a_full_live_lower_stack_is_refused_before_its_command_starts() {
         head = session_of(&run_on(Some(&head), "true"));
     }
 
-    let refused = run_on(Some(&head), &touch);
+    let refused = run_on(Some(&head), "echo command-started");
     assert!(!refused.status.success(), "the 17th live-lower overlay must be refused");
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("max_overlay_depth"), "{stderr}");
-    assert!(!marker.exists(), "the command ran before the overlay was refused");
+    assert!(!String::from_utf8_lossy(&refused.stdout).contains("command-started"));
 }
 
 /// The session below keeps running commands of its own, so nothing that its overlay does may hold it up or reach it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_live_overlay_shows_what_the_session_below_writes_while_its_command_runs() {
+    use std::io::{BufRead, BufReader};
+
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("fabric-state");
     let fabric = |args: &[&str], script: &str| {
@@ -268,21 +292,19 @@ fn a_live_overlay_shows_what_the_session_below_writes_while_its_command_runs() {
     let live = ["run", "--overlay-of", &below, "--overlay-mode", "live-lower"];
 
     // It waits for what the session below has yet to write, and gives up if that never arrives.
-    let started = dir.path().join("started");
-    let script = format!(
-        "rm deleted; echo above > written; touch '{}'
-        for _ in $(seq 600); do grep -q 2 shared && test -e added && exit 0; sleep 0.1; done; exit 1",
-        started.display()
-    );
-    let mut above = fabric(&live, &script).stdout(std::process::Stdio::piped()).spawn().unwrap();
-    while !started.exists() {
-        assert!(above.try_wait().unwrap().is_none(), "the overlay ended before its command started");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let script = "rm deleted; echo above > written; echo started
+        for _ in $(seq 600); do grep -q 2 shared && test -e added && exit 0; sleep 0.1; done; exit 1";
+    let mut above = fabric(&live, script).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut stdout = BufReader::new(above.stdout.take().unwrap());
+    let mut started = String::new();
+    stdout.read_line(&mut started).unwrap();
+    assert_eq!(started, "started\n");
     session_of(fabric(&["exec", &below], "echo 2 > shared; echo 2 > added; echo 2 > deleted; echo 2 > written"));
-    let above = above.wait_with_output().unwrap();
-    assert!(above.status.success(), "the overlay never showed the change below");
-    let above: serde_json::Value = serde_json::from_slice(&above.stdout).unwrap();
+    let above: serde_json::Value = {
+        let result = serde_json::from_reader(stdout);
+        assert!(above.wait().unwrap().success(), "the overlay never showed the change below");
+        result.unwrap()
+    };
     let above = above["session_id"].as_str().unwrap();
 
     // Each has its own changes, and the overlay goes on showing those below.
