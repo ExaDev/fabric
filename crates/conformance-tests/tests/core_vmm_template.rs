@@ -142,3 +142,39 @@ async fn clones_go_on_from_a_template_as_guests_of_their_own() {
     }
     assert_eq!(disks(), 0);
 }
+
+/// The benchmark of gate I6 for the memory of a host: what twenty guests from one template take of it, beyond the one copy that they share.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(target_os = "linux")]
+#[ignore = "boots microVMs of core.vmm: see the head of this file"]
+async fn i6_twenty_clones_together_take_less_memory_than_their_template() {
+    const CLONES: usize = 20;
+
+    let assets = tempfile::tempdir().unwrap();
+    let disk = make_root_file_system(assets.path(), &path_from("FABRIC_TEST_BUSYBOX"));
+    let node = Node::start("example-host").await;
+    let warm = node.boot("warm", MEMORY, Some(&disk)).await;
+    // Something that every guest uses and none changes, as the files of a system are. Zeros would take no memory in any case.
+    node.sh(&warm, &format!("head -c {} /dev/urandom > /run/library; sha256sum /run/library > /run/sum; touch {TEMPLATE_READY_PATH}", MEMORY / 4)).await;
+    let answer = node.ask(DaemonControlReq::VmCaptureTemplate { vm: "warm".into() }).await;
+    let DaemonControlResp::VmTemplate { template, .. } = answer else { panic!("{answer:?}") };
+    let stopped = node.ask(DaemonControlReq::VmStop { vm_id_hex: warm }).await;
+    assert_eq!(stopped, DaemonControlResp::Ack);
+
+    let mut clones = Vec::new();
+    for number in 0..CLONES {
+        let request = DaemonControlReq::VmScaleFrom { template: template.clone(), vm_name: format!("clone-{number}") };
+        let answer = node.ask(request).await;
+        let DaemonControlResp::VmInfo(info) = answer else { panic!("{answer:?}") };
+        clones.push(info.vm_id_hex);
+    }
+    for clone in &clones {
+        node.sh(clone, "sha256sum -c /run/sum").await;
+    }
+
+    let own = own_bytes_of_mapped_memories();
+    assert_eq!(own.len(), CLONES, "{own:?}");
+    let together: u64 = own.iter().sum();
+    println!("{CLONES} clones of {MEMORY} bytes have {together} bytes of their own");
+    assert!(own.iter().all(|&bytes| bytes > 0) && together < MEMORY, "{own:?} of {MEMORY}");
+}

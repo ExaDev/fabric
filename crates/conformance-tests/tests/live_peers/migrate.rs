@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use fabric_checkpoint::{CHECKPOINT_ABI, CheckpointDag, CheckpointNode};
@@ -160,4 +161,56 @@ async fn a_session_goes_on_at_its_node_when_the_target_has_all_of_it_and_cannot_
     // The target writes the configuration to this place last, and starts the session from it.
     let session = goes_on_after_a_failed_move(&fleet, |snapshot| fs::create_dir(snapshot.join("config.json")).unwrap()).await;
     assert!(fleet.peer.vm_named(SESSION).await.is_none_or(|vm| vm == session.id), "the target has the session too");
+}
+
+/// Delays everything that the nodes say to each other until it is dropped.
+struct SlowLink;
+
+impl SlowLink {
+    /// Each direction takes half of a round trip of 50 ms. The queue has room for all that is on its way.
+    fn new() -> Self {
+        let added = Command::new("tc").args("qdisc add dev lo root netem delay 25ms limit 100000".split(' ')).status().unwrap();
+        assert!(added.success(), "tc: {added}");
+        Self
+    }
+}
+
+impl Drop for SlowLink {
+    fn drop(&mut self) {
+        let removed = Command::new("tc").args("qdisc del dev lo root".split(' ')).status();
+        if !removed.as_ref().is_ok_and(std::process::ExitStatus::success) {
+            eprintln!("the link stays slow: {removed:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs: see the head of main.rs"]
+async fn i6_a_session_moves_over_a_link_that_is_too_slow_for_a_shadow() {
+    let _link = SlowLink::new();
+    let fleet = Fleet::start().await;
+    let session = start(&fleet).await;
+    fleet.app.sh(&session.id, COPIER).await;
+
+    let enable = DaemonControlReq::VmShadowEnable {
+        vm_name: SESSION.into(),
+        shadow_peer: fleet.peer.name.clone(),
+        epoch_ms: 100,
+        writable_layer2: false,
+        bmc_pdu_fence: false,
+    };
+    let refused = fleet.app.ask(enable).await;
+    let DaemonControlResp::Error { message } = &refused else { panic!("{refused:?}") };
+    assert!(message.contains("direct LAN") || message.contains("RTT < 2 ms"), "{message}");
+
+    let moved = fleet.app.ask(migrate(&session, &fleet.peer)).await;
+    let DaemonControlResp::VmMigrated { new_vm_id_hex, live_precopy, precopy_rounds, dirty_pages_transferred, pause_ms, .. } = moved else {
+        panic!("{moved:?}");
+    };
+    println!("{dirty_pages_transferred:?} pages in {precopy_rounds:?} rounds, and a pause of {pause_ms:?} ms on this host");
+    assert_eq!(live_precopy, Some(true));
+    assert_eq!(boot_id(&fleet.peer, &new_vm_id_hex).await, session.boot_id);
+    eventually("the count to go on at the target", || async { count(&fleet.peer, &new_vm_id_hex).await.is_some_and(|count| count > session.count) }).await;
+    let copies = fleet.peer.sh(&new_vm_id_hex, CHECK).await;
+    assert!(copies.trim().parse::<u32>().is_ok_and(|count| count > 1), "{copies}");
 }

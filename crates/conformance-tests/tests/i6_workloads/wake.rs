@@ -20,12 +20,11 @@ const CANDIDATES: u8 = 64;
 const CLIENTS: usize = 100;
 const SLEEPS: usize = 8;
 
-/// A proxy of a session that sleeps.
-fn sleeping() -> SessionProxyController {
+/// A proxy of a session that sleeps, whose use `source` tells of.
+fn sleeping(source: LivenessAndIdleSource) -> SessionProxyController {
     let proxy = SessionProxyController::new(HostId([1; 32]));
     let candidates = (1..=CANDIDATES).map(|host| HostId([host; 32])).collect();
     let vip = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
-    let source = LivenessAndIdleSource::HostFlowAndProxy;
     proxy.register_session(SESSION, vip, source, candidates, 0, BootTime::from_millis(0));
     sleep(&proxy);
     proxy
@@ -37,7 +36,13 @@ fn sleep(proxy: &SessionProxyController) {
 
 #[test]
 fn clients_that_come_at_once_wake_a_session_once() {
-    let proxy = sleeping();
+    for source in [LivenessAndIdleSource::GuestSocketEbpf, LivenessAndIdleSource::HostFlowAndProxy, LivenessAndIdleSource::RuntimeReported] {
+        wakes_once(&sleeping(source));
+    }
+}
+
+/// Have [`CLIENTS`] at once wake the session of `proxy`, again and again.
+fn wakes_once(proxy: &SessionProxyController) {
     let mut hosts = BTreeSet::new();
     for _ in 0..SLEEPS {
         let start = Barrier::new(CLIENTS);
@@ -56,7 +61,7 @@ fn clients_that_come_at_once_wake_a_session_once() {
         assert_eq!(woke.len(), 1);
         assert!(answers.iter().all(|(host, _)| *host == woke[0].0));
         hosts.insert(woke[0].0);
-        sleep(&proxy);
+        sleep(proxy);
     }
     // Each wake is an epoch of its own, or the test could not tell one wake from many.
     assert!(hosts.len() > 1);
@@ -83,7 +88,7 @@ async fn every_client_of_a_sleeping_session_is_answered_by_the_host_that_woke() 
 
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
     let attach = Arc::new(SessionAttachController::default());
-    let server = LiveSleepProxyServer::start(Arc::new(sleeping()), attach, bind).await.unwrap();
+    let server = LiveSleepProxyServer::start(Arc::new(sleeping(LivenessAndIdleSource::HostFlowAndProxy)), attach, bind).await.unwrap();
     server.register_backend(SESSION, backend_addr);
     let proxy_addr = server.local_addr();
     let clients: Vec<_> = (0..CLIENTS)
