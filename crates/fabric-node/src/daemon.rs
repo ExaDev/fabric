@@ -5628,20 +5628,9 @@ impl FabricDaemon {
                     psi_mem_bp: local_meta.psi_mem_some_avg10_bp.unwrap_or(0),
                     is_local: true,
                 };
-                let peer_samples: Vec<crate::sizing::HostHeadroomSample> = self
-                    .peers
-                    .lock()
-                    .await
-                    .values()
-                    .map(|p| crate::sizing::HostHeadroomSample::of_peer(&p.meta))
-                    .collect();
-                let committed_swap_bytes = self.committed_swap_bytes();
-                let swap_ceiling = crate::sizing::compute_fleet_swap_ceiling_bytes(
-                    &local_sample,
-                    &peer_samples,
-                    memory_bytes,
-                    committed_swap_bytes,
-                );
+                let swap_ceiling = self
+                    .fleet_swap_ceiling(&local_sample, memory_bytes, self.committed_swap_bytes())
+                    .await;
                 full_cmdline = crate::daemon_m19::set_cmdline_swap_mb(&full_cmdline, swap_ceiling);
             }
             if !full_cmdline.contains("lsm=") {
