@@ -18,7 +18,7 @@ use minicbor::{Decode, Encode};
 use serde_json::Value;
 
 use crate::checkpoints::TEMPLATES;
-use crate::daemon::{DaemonVmInfo, FabricDaemon, hex_encode};
+use crate::daemon::{DaemonVmInfo, FabricDaemon, guest_agent_limit, hex_encode};
 use crate::daemon_m19::clone_disk_cow_or_copy;
 use crate::daemon_m20::{LiveMigBeginReq, LiveMigStaging};
 use crate::daemon_m21::{CoreVmmMigStaging, NewCoreVmm, new_core_vmm_id};
@@ -74,9 +74,6 @@ impl Vmm {
 
 /// The least memory of a guest.
 const MIN_MEMORY_BYTES: u64 = 64 << 20;
-
-/// How long the guest of a clone may take for one request. It waits up to six seconds for an address by DHCP.
-const CLONE_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 
 /// The keys of the metadata of a template that say how much of a host a clone takes.
 const VCPUS: &str = "vcpus";
@@ -211,7 +208,7 @@ impl FabricDaemon {
             vm.info.last_snapshot_root = info.last_snapshot_root;
         }
         self.own_vip(&vm_name).await;
-        if let Err(e) = self.thaw(&info.vm_id_hex, ANSWER_LIMIT).await {
+        if let Err(e) = self.thaw(&info.vm_id_hex, guest_agent_limit()).await {
             self.stop_local_vm_internal(&info.vm_id_hex, false).await?;
             return Err(FabricError::Transport(format!("the workloads of the clone did not start: {e}")));
         }
@@ -425,7 +422,7 @@ impl FabricDaemon {
 
     /// Ask the guest of a clone, which is not tracked yet, for something that it acknowledges.
     async fn tell_clone(agent: &Path, request: GuestAgentReq) -> FabricResult<()> {
-        let answer = tokio::time::timeout(CLONE_ANSWER_LIMIT, Self::ask_agent_at(agent, &request)).await;
+        let answer = tokio::time::timeout(guest_agent_limit(), Self::ask_agent_at(agent, &request)).await;
         match answer.map_err(|_| FabricError::Transport("the guest of a clone did not answer in time".into()))?? {
             GuestAgentResp::Ack => Ok(()),
             GuestAgentResp::Error { message } => Err(FabricError::Transport(format!("the guest of a clone: {message}"))),
