@@ -77,7 +77,6 @@ pub struct PacketTapSample {
 
 #[derive(Debug)]
 struct ProxyState {
-    local_host_id: HostId,
     sessions: BTreeMap<EntityId, TrackedSession>,
     streams: BTreeMap<[u8; 16], ProxyStreamBuffer>,
     codel_target_ms: u64,
@@ -93,12 +92,10 @@ pub struct SessionProxyController {
     inner: Mutex<ProxyState>,
 }
 
-impl SessionProxyController {
-    /// Construct a new proxy bound to `local_host_id`.
-    pub fn new(local_host_id: HostId) -> Self {
+impl Default for SessionProxyController {
+    fn default() -> Self {
         Self {
             inner: Mutex::new(ProxyState {
-                local_host_id,
                 sessions: BTreeMap::new(),
                 streams: BTreeMap::new(),
                 codel_target_ms: 5,
@@ -109,7 +106,9 @@ impl SessionProxyController {
             }),
         }
     }
+}
 
+impl SessionProxyController {
     /// Register a tracked workload/service session with its `LivenessAndIdleSource`.
     pub fn register_session(
         &self,
@@ -362,7 +361,7 @@ mod tests {
     fn sleep_proxy_lifecycle_1rtt_resume_and_codel() {
         let h1 = host(1);
         let h2 = host(2);
-        let proxy = SessionProxyController::new(h1);
+        let proxy = SessionProxyController::default();
         let ent = EntityId([0xAA; 32]);
         let vip: Ipv6Addr = "fd00:1::10".parse().unwrap();
 
@@ -425,7 +424,7 @@ mod tests {
 
     #[test]
     fn a_stream_resumes_with_the_mac_that_a_wire_mesh_peer_computes() {
-        let proxy = SessionProxyController::new(host(1));
+        let proxy = SessionProxyController::default();
         let (stream_id, session_key, ack_seq) = ([0x33; 16], [0x99; 32], 1_u64);
         proxy.buffer_stream_frame(stream_id, session_key, 1, b"one".to_vec());
         proxy.buffer_stream_frame(stream_id, session_key, 2, b"two".to_vec());

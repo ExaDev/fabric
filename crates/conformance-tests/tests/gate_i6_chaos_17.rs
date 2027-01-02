@@ -172,7 +172,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
     assert_eq!(fork_ckpt.parent_id.as_deref(), Some(base_ckpt.checkpoint_id.as_str()));
 
     // 2. Dormant wake via HRW(wg_vip, epoch) resolves
-    let proxy = SessionProxyController::new(host_a);
+    let proxy = SessionProxyController::default();
     let ent = EntityId([0x33; 32]);
     let vip = Ipv6Addr::new(0xfd00, 0xfa06, 0, 0, 0, 0, 0, 1);
     proxy.register_session(
@@ -484,7 +484,7 @@ fn usage_receipt(provider: HostId, cpu_core_ms: u64) -> UsageReceipt {
 async fn chaos_06_seam_05_scale_to_zero_and_requeue_waive() {
     let (h1, sk1) = keypair(1);
     let (h2, sk2) = keypair(2);
-    let proxy = SessionProxyController::new(h1);
+    let proxy = SessionProxyController::default();
     let ledger = FabricLedger::default();
     ledger.register_host_signer(h1, sk1).unwrap();
     ledger.register_host_signer(h2, sk2).unwrap();

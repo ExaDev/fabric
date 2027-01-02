@@ -46,7 +46,7 @@ async fn gate_m9_live_sleep_proxy_stream_resume_codel_and_session_attach() {
         }
     });
 
-    let proxy = Arc::new(SessionProxyController::new(h1));
+    let proxy = Arc::new(SessionProxyController::default());
     let attach = Arc::new(SessionAttachController::default());
     proxy.register_session(
         ent,

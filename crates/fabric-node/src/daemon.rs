@@ -2708,7 +2708,7 @@ impl FabricDaemon {
         if let Err(error) = monitor.refresh().await {
             eprintln!("fabricd: cannot read the underlays of this host: {error}");
         }
-        let ssh_proxy = SshSessionProxy::new(identity.host_id);
+        let ssh_proxy = SshSessionProxy::default();
         let sessions = Sessions::open(&config.state_dir, Arc::clone(&starter))?;
         let dormant_leases = sessions.leases(BootTime::now().as_millis());
 
