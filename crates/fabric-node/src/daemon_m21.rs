@@ -533,17 +533,16 @@ impl FabricDaemon {
         }
     }
 
-    /// What this host and every peer that runs `core.vmm` allow for one VM, or `None` if none of them runs it.
+    /// What this host and every peer of its fabric that runs `core.vmm` allow for one VM, or `None` if none of them runs it. A VM moves to no other host, so the others do not limit it.
     async fn core_vmm_pool_limits(&self) -> Option<PoolVmLimits> {
         let peers = self.core_vmm_peers().await;
         let here = self.host_caps.core_vmm_profile.as_ref().and_then(|profile| profile.host_cpu.as_ref());
         PoolVmLimits::of(peers.iter().chain(here))
     }
 
-    /// The processors of every peer that runs `core.vmm`.
+    /// The processors of every peer of this fabric that runs `core.vmm`.
     async fn core_vmm_peers(&self) -> Vec<Arm64HostCpu> {
-        let peers = self.peers.lock().await;
-        peers.values().filter_map(|peer| peer.meta.core_vmm.as_ref()?.host_cpu.clone()).collect()
+        self.member_entries().await.iter().filter_map(|peer| peer.meta.core_vmm.as_ref()?.host_cpu.clone()).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -650,21 +649,7 @@ impl FabricDaemon {
                 psi_mem_bp: local_meta.psi_mem_some_avg10_bp.unwrap_or(0),
                 is_local: true,
             };
-            let peer_samples: Vec<crate::sizing::HostHeadroomSample> = self
-                .peers
-                .lock()
-                .await
-                .values()
-                .map(|p| crate::sizing::HostHeadroomSample {
-                    node_name: p.meta.node_name.clone(),
-                    arch: p.meta.arch.clone(),
-                    cpu_cores: p.meta.cpu_cores.unwrap_or(2),
-                    mem_total_bytes: p.meta.mem_total_bytes.unwrap_or(8 << 30),
-                    mem_free_bytes: p.meta.mem_free_bytes.unwrap_or(4 << 30),
-                    psi_mem_bp: p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
-                    is_local: false,
-                })
-                .collect();
+            let peer_samples = self.member_samples().await;
             let (cv, cm) = crate::sizing::compute_max_cluster_topology(&local_sample, &peer_samples);
             (Some(cv.max(eff_vcpus)), Some(cm.max(eff_mem)))
         } else {
@@ -2863,6 +2848,8 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     use crate::daemon::tests::{enrolled_pair_on, track_fake_vm};
+    #[cfg(unix)]
+    use crate::membership::tests::{OTHER_FABRIC, peer_like};
     use crate::workspace::LocalHostCapabilities;
     use std::io::{Seek, Write};
 
@@ -3124,6 +3111,19 @@ pub(crate) mod tests {
         for daemon in daemons {
             daemon.shutdown();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_of_another_fabric_does_not_limit_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, _b] = &enrolled_pair_on(dir.path(), [arm64_host("a", 48, 64), arm64_host("a", 40, 123)]).await;
+        let limits = a.core_vmm_pool_limits().await;
+        let mut stranger = peer_like(&a.resolve_target_peer("b").await.unwrap(), "stranger", 7, OTHER_FABRIC);
+        let cpu = stranger.meta.core_vmm.as_mut().unwrap().host_cpu.as_mut().unwrap();
+        (cpu.max_ipa_bits, cpu.max_vcpus) = (36, 4);
+        a.add_peer(stranger).await;
+        assert_eq!(a.core_vmm_pool_limits().await, limits);
     }
 
     /// The reason of a refusal, or `None` for any other outcome.

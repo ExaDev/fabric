@@ -5626,15 +5626,7 @@ impl FabricDaemon {
                     .lock()
                     .await
                     .values()
-                    .map(|p| crate::sizing::HostHeadroomSample {
-                        node_name: p.meta.node_name.clone(),
-                        arch: p.meta.arch.clone(),
-                        cpu_cores: p.meta.cpu_cores.unwrap_or(2),
-                        mem_total_bytes: p.meta.mem_total_bytes.unwrap_or(8 << 30),
-                        mem_free_bytes: p.meta.mem_free_bytes.unwrap_or(4 << 30),
-                        psi_mem_bp: p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
-                        is_local: false,
-                    })
+                    .map(|p| crate::sizing::HostHeadroomSample::of_peer(&p.meta))
                     .collect();
                 let committed_swap_bytes = self.committed_swap_bytes();
                 let swap_ceiling = crate::sizing::compute_fleet_swap_ceiling_bytes(

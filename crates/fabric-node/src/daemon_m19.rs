@@ -20,12 +20,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use remexec::pool::{NO_RESULT, PoolNode};
 
-use crate::daemon::{DaemonVmInfo, ExecRunPayload, FabricDaemon, VmCommand};
+use crate::daemon::{DaemonVmInfo, ExecRunPayload, FabricDaemon, PeerEntry, VmCommand};
 #[cfg(unix)]
 use crate::daemon::write_framed_bytes;
 use crate::host_scheduler::{demand, larger, whole_vcpus};
 use crate::offload::OffloadSource;
-use crate::sizing::{ComputedVmSizing, HostHeadroomSample, SizingPolicy, compute_headroom_sizing};
+use crate::sizing::{
+    ComputedVmSizing, HostHeadroomSample, MAX_HEALTHY_PSI_MEM_BP, SizingPolicy, compute_active_host_budget,
+    compute_headroom_sizing,
+};
 use crate::workspace::{LentWorkspace, WorkspaceBundleManifest, owner_store};
 use fabric_vmm::core_vmm::driver::call_worker;
 use fabric_vmm::core_vmm::protocol::{CoreVmmWorkerReq, CoreVmmWorkerResp};
@@ -295,6 +298,36 @@ impl FabricDaemon {
         self.pack_workspace(workspace_id, tree).await.ok()
     }
 
+    /// The headroom of each host that a microVM of this one can move or fail over to, which are only those of its fabric.
+    pub(crate) async fn member_samples(&self) -> Vec<HostHeadroomSample> {
+        self.member_entries().await.iter().map(|peer| HostHeadroomSample::of_peer(&peer.meta)).collect()
+    }
+
+    /// The host of this fabric on which a `core.vmm` guest of `origin`, which runs here with `vcpus` and `memory_bytes`, could become the biggest, and the size that it could have there. `None` if it can move to no host where it could have more than now.
+    async fn best_bigger_member(
+        &self,
+        vcpus: u32,
+        memory_bytes: u64,
+        origin: Option<&GuestOrigin>,
+    ) -> Option<(PeerEntry, u32, u64)> {
+        let arch = self.local_meta().arch;
+        let may_take = |peer: &PeerEntry| {
+            peer.meta.arch == arch
+                && peer.meta.psi_mem_some_avg10_bp.unwrap_or(0) < MAX_HEALTHY_PSI_MEM_BP
+                && peer.meta.runtimes.iter().flatten().any(|runtime| runtime == "core.vmm")
+        };
+        let bigger = |peer: PeerEntry| {
+            let (most_vcpus, most_memory) =
+                compute_active_host_budget(&HostHeadroomSample::of_peer(&peer.meta), &SizingPolicy::default());
+            self.check_running_target(&peer.meta, vcpus, memory_bytes, origin).ok()?;
+            let room = self.scheduler.room_on(&peer.meta).ok()?;
+            let (most_vcpus, most_memory) = (most_vcpus.min(whole_vcpus(room)), most_memory.min(room.mem_bytes));
+            (most_vcpus > vcpus || most_memory > memory_bytes).then_some((peer, most_vcpus, most_memory))
+        };
+        let members = self.member_entries().await.into_iter();
+        members.filter(may_take).filter_map(bigger).max_by_key(|(_, vcpus, memory)| (*memory, *vcpus))
+    }
+
     /// Compute (and optionally apply via clean quiesced reboot) headroom-aware right-sizing for
     /// `vm_name` bounded across all healthy same-arch eligible failover peers.
     pub(crate) async fn vm_sizing_compute_and_apply(
@@ -312,20 +345,7 @@ impl FabricDaemon {
             psi_mem_bp: local_meta.psi_mem_some_avg10_bp.unwrap_or(0),
             is_local: true,
         };
-        let peers_raw = self.peers.lock().await;
-        let peer_samples: Vec<HostHeadroomSample> = peers_raw
-            .values()
-            .map(|p| HostHeadroomSample {
-                node_name: p.meta.node_name.clone(),
-                arch: p.meta.arch.clone(),
-                cpu_cores: p.meta.cpu_cores.unwrap_or(2),
-                mem_total_bytes: p.meta.mem_total_bytes.unwrap_or(8 << 30),
-                mem_free_bytes: p.meta.mem_free_bytes.unwrap_or(4 << 30),
-                psi_mem_bp: p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
-                is_local: false,
-            })
-            .collect();
-        drop(peers_raw);
+        let peer_samples = self.member_samples().await;
 
         let committed_swap_bytes = self.committed_swap_bytes();
         let mut sizing = compute_headroom_sizing(
@@ -616,8 +636,6 @@ impl FabricDaemon {
         let policy = SizingPolicy::default();
         let (local_budget_vcpus, local_budget_mem) =
             crate::sizing::compute_active_host_budget(&local_sample, &policy);
-        let peers_snapshot: Vec<crate::daemon::PeerEntry> =
-            self.peers.lock().await.values().cloned().collect();
 
         for (info, vm_name, api_sock, origin) in targets {
             let DaemonVmInfo { vm_id_hex, vcpus: cur_vcpus, memory_bytes: cur_mem, .. } = info;
@@ -656,34 +674,7 @@ impl FabricDaemon {
             let (mem_total_bytes, mem_available_bytes, psi_cpu_bp, psi_mem_bp) =
                 (cur_mem, cur_mem, 0u32, 0u32);
 
-            let best_peer: Option<(crate::daemon::PeerEntry, u32, u64)> = peers_snapshot
-                .iter()
-                .filter(|p| {
-                    p.meta.arch == local_meta.arch
-                        && p.meta.psi_mem_some_avg10_bp.unwrap_or(0)
-                            < crate::sizing::MAX_HEALTHY_PSI_MEM_BP
-                        && p.meta
-                            .runtimes
-                            .as_deref()
-                            .is_some_and(|rts| rts.iter().any(|r| r == "core.vmm"))
-                })
-                .filter_map(|p| {
-                    let ps = HostHeadroomSample {
-                        node_name: p.meta.node_name.clone(),
-                        arch: p.meta.arch.clone(),
-                        cpu_cores: p.meta.cpu_cores.unwrap_or(2),
-                        mem_total_bytes: p.meta.mem_total_bytes.unwrap_or(8 << 30),
-                        mem_free_bytes: p.meta.mem_free_bytes.unwrap_or(4 << 30),
-                        psi_mem_bp: p.meta.psi_mem_some_avg10_bp.unwrap_or(0),
-                        is_local: false,
-                    };
-                    let (bv, bm) = crate::sizing::compute_active_host_budget(&ps, &policy);
-                    self.check_running_target(&p.meta, cur_vcpus, cur_mem, origin.as_ref()).ok()?;
-                    let room = self.scheduler.room_on(&p.meta).ok()?;
-                    let (bv, bm) = (bv.min(whole_vcpus(room)), bm.min(room.mem_bytes));
-                    (bv > cur_vcpus || bm > cur_mem).then_some((p.clone(), bv, bm))
-                })
-                .max_by_key(|(_, bv, bm)| (*bm, *bv));
+            let best_peer = self.best_bigger_member(cur_vcpus, cur_mem, origin.as_ref()).await;
 
             let cooldown_active = self
                 .elastic_last_migrate
@@ -860,7 +851,11 @@ mod tests {
     use super::*;
     use crate::workspace::WorkspaceFileEntry;
     #[cfg(unix)]
-    use crate::daemon::DaemonConfig;
+    use crate::daemon::{DaemonConfig, tests::enrolled_pair_on};
+    #[cfg(unix)]
+    use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
+    #[cfg(unix)]
+    use crate::membership::tests::{OTHER_FABRIC, peer_like};
     #[cfg(unix)]
     use crate::workspace::LocalHostCapabilities;
     #[cfg(unix)]
@@ -873,6 +868,36 @@ mod tests {
         assert!(!out.contains("fabric.swap_mb=2048"));
         let clamped = set_cmdline_swap_mb("quiet", 512 * 1024 * 1024 * 1024);
         assert!(clamped.contains("fabric.swap_mb=131072"), "got {clamped}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_microvm_is_sized_for_and_moved_to_hosts_of_its_fabric_only() {
+        const GIB: u64 = 1 << 30;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host_caps = || LocalHostCapabilities {
+            core_vmm_profile: Some(host_profile("linux", 4096, 1_000_000_000)),
+            ..LocalHostCapabilities::probe()
+        };
+        let [a, _b] = &enrolled_pair_on(tmp.path(), [host_caps(), host_caps()]).await;
+        let mut like = a.resolve_target_peer("b").await.unwrap();
+        like.meta.runtimes = Some(vec!["core.vmm".into()]);
+        (like.meta.guests, like.meta.psi_mem_some_avg10_bp) = (None, Some(0));
+        a.peers.lock().await.clear();
+        let hosts = [("member", 8, a.identity().fabric_id, 32), ("stranger", 7, OTHER_FABRIC, 64)];
+        for (name, number, fabric, gib) in hosts {
+            let mut host = peer_like(&like, name, number, fabric);
+            host.meta.cpu_cores = Some(8);
+            (host.meta.mem_total_bytes, host.meta.mem_free_bytes) = (Some(gib * GIB), Some(gib * GIB));
+            a.add_peer(host).await;
+        }
+
+        let sizing = a.vm_sizing_compute_and_apply("app", false).await.unwrap();
+        assert_eq!(sizing.eligible_failover_peers, ["member"]);
+        let origin = origin_on(SILICON, VcpuElasticityMode::Fixed);
+        let best = a.best_bigger_member(1, GIB, Some(&origin)).await;
+        assert_eq!(best.map(|(peer, ..)| peer.meta.node_name).as_deref(), Some("member"));
     }
 
     #[cfg(unix)]
