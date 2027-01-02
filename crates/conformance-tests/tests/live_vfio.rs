@@ -182,6 +182,24 @@ async fn a_device_goes_from_one_session_to_the_next_and_keeps_its_session_here()
     let moved = handler.evacuate_to_host(first.id, THERE).await;
     assert!(matches!(&moved, Err(FabricError::HeldNodeBound(why)) if why.contains(&device)), "{moved:?}");
 
+    let pid = host.runtime.driver().child_pid(first.vm).await.unwrap().unwrap();
+    let killed = std::process::Command::new("/bin/busybox")
+        .args(["kill", "-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let stat = PathBuf::from(format!("/proc/{pid}/stat"));
+    ends_within(STEP_LIMIT, &"the killed VMM exits", async {
+        loop {
+            match fs::read_to_string(&stat) {
+                Ok(line) if line.rsplit_once(") ").is_some_and(|(_, fields)| fields.starts_with("Z ")) => break,
+                Ok(_) => tokio::time::sleep(PAUSE).await,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => panic!("could not read the VMM process state: {e}"),
+            }
+        }
+    }).await;
+    eprintln!("Proof: deliberately killed the first Cloud Hypervisor process");
     plug(&first, false).await;
     host.says(&first, "let go").await;
     assert!(!handler.block_dormant_if_held(first.id).await.unwrap());
