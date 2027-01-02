@@ -533,7 +533,7 @@ impl CloudHypervisorDriver {
             .map_err(|e| FabricError::Transport(format!("create vmm.stderr.log: {e}")))?;
 
         let mut cmd = Command::new(&self.binary_path);
-        cmd.arg("--api-socket")
+        cmd.arg("-v").arg("--api-socket")
             .arg(&api_sock)
             .arg("--seccomp")
             .arg(if spec.seccomp { "true" } else { "false" })
