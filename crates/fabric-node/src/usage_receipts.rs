@@ -977,7 +977,8 @@ pub(crate) mod tests {
         grant(provider, consumer).await;
         wait_for(1, "the microVM runs again", || directions(&orders) == [false, true]).await;
         wait_for(1, "its receipt is admitted", || recorded() >= 2).await;
-        assert!(!provider.usage.is_throttled(VM));
+        // The throttle ends only after the processors have started.
+        wait_for(1, "the throttle has ended", || !provider.usage.is_throttled(VM)).await;
     }
 
     #[tokio::test]
