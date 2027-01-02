@@ -165,7 +165,7 @@ impl NodeBoundHandler for KvmNodeBoundHandler {
             Err(FabricError::Transport(message)) => {
                 let status = match self.runtime.driver().child_exit_status(slot.vm_id).await {
                     Ok(Some(status)) => format!("exited with {status}"),
-                    Ok(None) => "still running".into(),
+                    Ok(None) => "exit not yet observed".into(),
                     Err(e) => format!("process status unavailable ({e})"),
                 };
                 let vm = crate::hex(&slot.vm_id);
