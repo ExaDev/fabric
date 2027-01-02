@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use fabric_schema::identity::FabricId;
 use tokio::net::UdpSocket;
 
 use crate::stop_signal::StopSignal;
@@ -134,19 +135,23 @@ pub fn build_dns_a_query(id: u16, name: &str) -> Vec<u8> {
 
 /// Check whether a normalized DNS query name targets `*.fabric.internal` (ASCII case-insensitive).
 pub fn extract_fabric_node_label(name: &str) -> Option<&str> {
+    let (node, fabric) = fabric_dns_target(name)?;
+    fabric.is_none().then_some(node)
+}
+
+/// Parse a short node name or a node name qualified by its fabric ID.
+pub(crate) fn fabric_dns_target(name: &str) -> Option<(&str, Option<FabricId>)> {
     let clean = name.trim().trim_end_matches('.');
-    if clean.len() <= FABRIC_DNS_SUFFIX.len() {
+    let split = clean.len().checked_sub(FABRIC_DNS_SUFFIX.len())?;
+    let (label, suffix) = clean.split_at_checked(split)?;
+    if label.is_empty() || !suffix.eq_ignore_ascii_case(FABRIC_DNS_SUFFIX) {
         return None;
     }
-    let split = clean.len() - FABRIC_DNS_SUFFIX.len();
-    if !clean[split..].eq_ignore_ascii_case(FABRIC_DNS_SUFFIX) {
-        return None;
+    match label.split_once('.') {
+        Some((node, fabric)) if !node.is_empty() => Some((node, Some(FabricId::from_hex(fabric).ok()?))),
+        Some(_) => None,
+        None => Some((label, None)),
     }
-    let node = &clean[..split];
-    if node.is_empty() || node.contains('.') {
-        return None;
-    }
-    Some(node)
 }
 
 /// Read host upstream IPv4 nameservers from `/etc/resolv.conf` (falling back to 1.1.1.1 / 8.8.8.8).

@@ -1,6 +1,6 @@
 //! What the daemon knows about each host, in the form in which `remexec` chooses between them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fabric_schema::guest_rpc::PoolNodeInfo;
 use fabric_schema::identity::HostId;
@@ -28,13 +28,13 @@ impl PeerMeta {
         }
     }
 
-    fn pool_node(&self) -> PoolNode {
+    fn pool_node(&self, node_name: String, dns_label: &str) -> PoolNode {
         let load = self.load();
         PoolNode {
             host_id: load.host_id,
             info: PoolNodeInfo {
-                mesh_fqdn: format!("{}.fabric.internal", load.node_name),
-                node_name: load.node_name,
+                mesh_fqdn: format!("{dns_label}{}", crate::net::FABRIC_DNS_SUFFIX),
+                node_name,
                 os: load.os,
                 arch: load.arch,
                 vcpus: load.vcpus,
@@ -109,16 +109,38 @@ impl FabricDaemon {
         ClusterHeadroom::new(&self.local_meta().load(), &peers, &self.inflight_offloads)
     }
 
-    /// This host and the peers that take work as one pool of workers.
+    /// This host and the peers that take work as one pool. A member keeps its short name when a foreign peer shares it. Colliding foreign peers use names qualified by fabric ID.
     ///
     /// # Errors
-    ///
-    /// Two of them have the same name.
+    /// Two workers of one fabric have the same name.
     pub(crate) async fn worker_pool(&self) -> FabricResult<WorkerPool> {
         let peers = self.usable_entries().await.into_iter().map(|peer| peer.meta).filter(|meta| !self.is_closed(meta));
         let metas = std::iter::once(self.local_meta()).chain(peers);
-        WorkerPool::new(metas.map(|meta| meta.pool_node()).collect())
+        let mut names_in_fabric = BTreeSet::new();
+        let mut counts = BTreeMap::new();
+        let mut workers = Vec::new();
+        for meta in metas {
+            let name = meta.node_name.to_ascii_lowercase();
+            let fabric = self.authorized_peers.fabric_of(&meta.host_id);
+            if !names_in_fabric.insert((fabric, name.clone())) {
+                return Err(FabricError::AlreadyExists(format!(
+                    "two nodes have the name '{}' in fabric {}", meta.node_name, fabric.to_hex()
+                )));
+            }
+            *counts.entry(name.clone()).or_insert(0_usize) += 1;
+            workers.push((meta, fabric, name));
+        }
+        let nodes = workers.iter().map(|(meta, fabric, name)| {
+            if *fabric == self.identity.fabric_id {
+                return meta.pool_node(meta.node_name.clone(), &meta.node_name);
+            }
+            let qualified = format!("{}.{}", meta.node_name, fabric.to_hex());
+            let name = if counts[name] > 1 { qualified.clone() } else { meta.node_name.clone() };
+            meta.pool_node(name, &qualified)
+        });
+        WorkerPool::new(nodes.collect())
     }
+
 }
 
 #[cfg(all(test, unix))]
@@ -139,6 +161,7 @@ mod tests {
         assert!(a.loads(&*a.peers.lock().await).is_empty());
         assert!(a.choose_best(std::env::consts::ARCH).await.is_none());
         assert_eq!(in_pool().await, 1);
+        assert!(a.resolve_fabric_dns("b.fabric.internal").await.is_empty());
         let entry = a.peer_entries().await.remove(0);
         assert!(matches!(a.choose(entry), Err(FabricError::Unsupported(_))));
 
@@ -147,6 +170,52 @@ mod tests {
         assert_eq!(a.loads(&*a.peers.lock().await).len(), 1);
         assert!(a.peer_loads().await.is_empty(), "a guest keeps its root filesystem in its fabric");
         assert_eq!(in_pool().await, 2);
+        assert_eq!(a.worker_pool().await.unwrap().select(&["b".into()]).unwrap()[0].host_id, b.identity.host_id);
+        assert_eq!(a.resolve_fabric_dns("b.fabric.internal").await.len(), 1);
+    }
+
+    /// A connected foreign worker and a same-fabric peer with the same name and a higher host ID.
+    async fn name_collision(dir: &std::path::Path) -> (FabricDaemon, FabricDaemon, HostId) {
+        let [local, foreign] = pair_of_two_fabrics(dir).await;
+        grant(&foreign, &local).await;
+        let mut peers = local.peers.lock().await;
+        let foreign_entry = peers.get_mut(&foreign.identity.host_id).unwrap();
+        foreign_entry.meta.listen_addr = "192.0.2.10:1".into();
+        let member_id = HostId([255; 32]);
+        assert!(foreign.identity.host_id < member_id);
+        let mut member = foreign_entry.clone();
+        member.meta.host_id = member_id;
+        member.meta.fabric_id = Some(local.identity.fabric_id);
+        member.meta.listen_addr = "192.0.2.20:1".into();
+        peers.insert(member_id, member);
+        drop(peers);
+        (local, foreign, member_id)
+    }
+
+    #[tokio::test]
+    async fn fabric_dns_prefers_a_member_with_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, foreign, _) = name_collision(dir.path()).await;
+        let fabric = foreign.identity.fabric_id.to_hex();
+        assert_eq!(local.resolve_fabric_dns("B.Fabric.Internal.").await, [[192, 0, 2, 20]]);
+        assert_eq!(
+            local.resolve_fabric_dns(&format!("b.{fabric}.fabric.internal")).await,
+            [[192, 0, 2, 10]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_name_collision_keeps_both_workers_in_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, foreign, member_id) = name_collision(dir.path()).await;
+        let pool = local.worker_pool().await.unwrap();
+        assert_eq!(pool.select(&[]).unwrap().len(), 3);
+        assert_eq!(pool.select(&["b".into()]).unwrap()[0].host_id, member_id);
+
+        let qualified = format!("b.{}", foreign.identity.fabric_id.to_hex());
+        let selected = pool.select(std::slice::from_ref(&qualified)).unwrap();
+        assert_eq!(selected[0].host_id, foreign.identity.host_id);
+        assert_eq!(selected[0].info.mesh_fqdn, format!("{qualified}.fabric.internal"));
     }
 
     /// A daemon with peers that are like its real one but for what `change` makes of their number and report.
