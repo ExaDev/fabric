@@ -19,7 +19,6 @@ use fabric_traits::{FabricError, FabricResult, UsageLedger};
 use minicbor::{Decode, Encode};
 
 use crate::daemon::{FabricDaemon, PeerFrameOp, write_state_file};
-use crate::usage_receipts::verifying_key;
 
 /// The directory of the log of the ledger, in the state directory.
 pub(crate) const LEDGER_DIR: &str = "ledger";
@@ -168,7 +167,7 @@ impl FabricDaemon {
                         return Ok(CheckpointAnswer::Signed(newest));
                     }
                 }
-                ledger.register_host_verifier(from, verifying_key(from)?, None)?;
+                self.trust_in_ledger(from)?;
                 let signed = ledger.counter_sign_checkpoint(from, proposal, own)?;
                 ledger.commit_balance_checkpoint(signed.clone()).await?;
                 Ok(CheckpointAnswer::Signed(signed))
@@ -179,7 +178,7 @@ impl FabricDaemon {
     /// Agree with `peer` on a checkpoint over what is recorded between the two.
     async fn propose_checkpoint(&self, peer: HostId) -> FabricResult<()> {
         let (own, ledger) = (self.identity.host_id, self.ledger());
-        ledger.register_host_verifier(peer, verifying_key(peer)?, None)?;
+        self.trust_in_ledger(peer)?;
         let proposal = ledger.next_balance_checkpoint(own, peer)?;
         let envelope = ledger.sign_balance_checkpoint(&proposal, &[own])?;
         match self.call_checkpoint(peer, &CheckpointCall::Propose(envelope)).await? {
@@ -270,6 +269,7 @@ mod tests {
 
     use crate::ingress::tests::until;
     use crate::usage_receipts::tests::{hosts, receipt};
+    use crate::usage_receipts::verifying_key;
 
     const T_CHECKPOINT: u64 = 3_600_000;
 

@@ -2650,6 +2650,9 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
+        if let Err(e) = self.check_tenant(env.sender_host_id, &req.vm_name_or_id).await {
+            return self.refuse_upgrade(&mut peer_stream, env.request_id, &e).await;
+        }
         // Held until the bridge ends. The peer does not say which port it is for, so one for SSH counts too.
         let admitted = self.admit_ingress(&req.vm_name_or_id, None).await;
         let net_sock = match &admitted {

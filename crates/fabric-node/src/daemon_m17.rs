@@ -214,7 +214,7 @@ impl FabricDaemon {
         }
     }
 
-    /// Where a stage of a pipe runs, with the first stage on the node `first`, or `None` for the first stage itself. The first of `peers` is for the first stage, and the second for the others. This host if there is no peer for it.
+    /// Where a stage of a pipe runs, with the first stage on the node `first`, or `None` for the first stage itself. The first of `peers` is for the first stage, and the second for the others. This host if there is no peer for it. One that is not named is of this fabric.
     pub(crate) async fn pipe_stage_peer(
         &self,
         peers: &[Option<String>; 2],
@@ -225,11 +225,10 @@ impl FabricDaemon {
             (None, Some(peer), _) | (Some(_), _, Some(peer)) => {
                 self.resolve_target_peer(peer).await.ok().and_then(|peer| self.choose(peer).ok())
             }
-            (None, None, _) => self.choose_best(std::env::consts::ARCH).await,
+            (None, None, _) => self.choose_best_member(std::env::consts::ARCH).await,
             (Some(first), _, None) => {
-                let peers = self.peers.lock().await;
-                let other = peers.values().find(|p| p.meta.node_name != *first && !self.is_closed(&p.meta)).cloned();
-                other.and_then(|peer| self.choose(peer).ok())
+                let mut others = self.member_entries().await.into_iter().filter(|p| p.meta.node_name != *first);
+                others.find_map(|peer| self.choose(peer).ok())
             }
         }
     }

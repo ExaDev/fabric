@@ -46,6 +46,7 @@ async fn gate_m15_loopback_route_gossip_and_strict_eaddrinuse() {
     let tmp = tempfile::tempdir().unwrap();
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
+    conformance_tests::found_one_fabric(["node-a", "node-b"].map(|name| tmp.path().join(name)));
     let node_b = FabricDaemon::start(DaemonConfig {
         state_dir: tmp.path().join("node-b"),
         node_name: "node-b".into(),
@@ -190,6 +191,7 @@ async fn gate_m15_binfmt_elf_match_fleet_exec_binary_and_nvidia_format() {
     // 2. FleetExecBinary round-trips a real host native binary (echo / /bin/sh) across two daemons.
     let tmp = tempfile::tempdir().unwrap();
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    conformance_tests::found_one_fabric(["exec-a", "exec-b"].map(|name| tmp.path().join(name)));
     let node_b = FabricDaemon::start(DaemonConfig {
         state_dir: tmp.path().join("exec-b"),
         node_name: "exec-b".into(),

@@ -58,21 +58,29 @@ impl FabricDaemon {
         self.peers.lock().await.values().cloned().collect()
     }
 
-    /// The load of every peer that takes work, for the rules of `remexec`.
+    /// The load of every peer that takes the commands of a guest of this host, for the rules of `remexec`. Each needs the root filesystem of the guest, which stays in its fabric.
     pub(crate) async fn peer_loads(&self) -> Vec<HostLoad> {
-        self.loads(&*self.peers.lock().await)
+        self.loads(&self.members().await)
     }
 
+    async fn members(&self) -> BTreeMap<HostId, PeerEntry> {
+        self.member_entries().await.into_iter().map(|peer| (peer.meta.host_id, peer)).collect()
+    }
+
+    /// The load of each of `peers` that takes work of this host.
     fn loads(&self, peers: &BTreeMap<HostId, PeerEntry>) -> Vec<HostLoad> {
-        peers.values().filter(|peer| !self.is_closed(&peer.meta)).map(|peer| peer.meta.load()).collect()
+        let takes_work =
+            |peer: &&PeerEntry| !self.is_closed(&peer.meta) && self.check_peered(peer.meta.host_id).is_ok();
+        peers.values().filter(takes_work).map(|peer| peer.meta.load()).collect()
     }
 
-    /// `entry` with one command more. Fails with `Unsupported`, because nothing has started, for a peer that takes no work.
+    /// `entry` with one command more. Fails with `Unsupported`, because nothing has started, for a peer that takes no work of this host.
     pub(crate) fn choose(&self, entry: PeerEntry) -> FabricResult<ChosenPeer> {
         if self.is_closed(&entry.meta) {
             let node = &entry.meta.node_name;
             return Err(FabricError::Unsupported(format!("the owner of {node} has taken it back")));
         }
+        self.check_peered(entry.meta.host_id).map_err(|e| FabricError::Unsupported(e.to_string()))?;
         let command = self.inflight_offloads.begin(entry.meta.host_id);
         Ok(ChosenPeer { entry, _command: command })
     }
@@ -80,7 +88,16 @@ impl FabricDaemon {
     /// The best peer for a command that needs the instruction set `arch`.
     pub(crate) async fn choose_best(&self, arch: &str) -> Option<ChosenPeer> {
         let peers = self.peers.lock().await;
-        let loads = self.loads(&peers);
+        self.reserve_best(&peers, arch)
+    }
+
+    /// As [`Self::choose_best`], for a command that may need the root filesystem of a guest, which stays in its fabric.
+    pub(crate) async fn choose_best_member(&self, arch: &str) -> Option<ChosenPeer> {
+        self.reserve_best(&self.members().await, arch)
+    }
+
+    fn reserve_best(&self, peers: &BTreeMap<HostId, PeerEntry>, arch: &str) -> Option<ChosenPeer> {
+        let loads = self.loads(peers);
         let (best, command) = self.inflight_offloads.reserve(&loads, arch)?;
         let entry = peers.get(&best.host_id)?.clone();
         Some(ChosenPeer { entry, _command: command })
@@ -98,7 +115,7 @@ impl FabricDaemon {
     ///
     /// Two of them have the same name.
     pub(crate) async fn worker_pool(&self) -> FabricResult<WorkerPool> {
-        let peers = self.peer_entries().await.into_iter().map(|peer| peer.meta).filter(|meta| !self.is_closed(meta));
+        let peers = self.usable_entries().await.into_iter().map(|peer| peer.meta).filter(|meta| !self.is_closed(meta));
         let metas = std::iter::once(self.local_meta()).chain(peers);
         WorkerPool::new(metas.map(|meta| meta.pool_node()).collect())
     }
@@ -107,7 +124,30 @@ impl FabricDaemon {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::daemon::tests::enrolled_pair;
+    use crate::daemon::tests::{enrolled_pair, pair_of_two_fabrics};
+    use crate::peering::tests::grant;
+
+    #[tokio::test]
+    async fn work_goes_to_a_host_of_another_fabric_only_under_a_grant() {
+        const MEMORY: u64 = 256 << 20;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &pair_of_two_fabrics(tmp.path()).await;
+        let named = || a.select_placement_peer(Some("b"), None, false, 1, MEMORY);
+        let in_pool = async || a.worker_pool().await.unwrap().select(&[]).unwrap().len();
+        assert!(matches!(named().await, Err(FabricError::Denied(_))));
+        assert!(a.loads(&*a.peers.lock().await).is_empty());
+        assert!(a.choose_best(std::env::consts::ARCH).await.is_none());
+        assert_eq!(in_pool().await, 1);
+        let entry = a.peer_entries().await.remove(0);
+        assert!(matches!(a.choose(entry), Err(FabricError::Unsupported(_))));
+
+        grant(b, a).await;
+        assert_eq!(named().await.unwrap().unwrap().meta.node_name, "b");
+        assert_eq!(a.loads(&*a.peers.lock().await).len(), 1);
+        assert!(a.peer_loads().await.is_empty(), "a guest keeps its root filesystem in its fabric");
+        assert_eq!(in_pool().await, 2);
+    }
 
     /// A daemon with peers that are like its real one but for what `change` makes of their number and report.
     async fn with_peers(dir: &std::path::Path, change: &[fn(&mut PeerMeta)]) -> FabricDaemon {

@@ -1,6 +1,8 @@
-//! The [`PeeringGrant`]s of this host, each of which lets one microVM send to a host of another fabric.
+//! The [`PeeringGrant`]s of this host, each of which lets one microVM send to a host of another fabric, and the two hosts use each other.
 //!
 //! The host of the microVM signs a grant for its address and offers it to a host of the other fabric. When the operator there accepts it, that host signs it too and returns it, and both install it. From then on the two hosts have a tunnel, and the filter of the other host admits what the first one sends from the address. Two microVMs reach each other once each of them has a grant.
+//!
+//! One grant, whichever of the two hosts issued it, also lets each of them boot microVMs and run commands on the other, and has the ledger of each admit the receipts for that (Architecture Section 6.10). When the last one ends, the receipts of what still runs are refused, and it is throttled as any microVM without signed receipts.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,6 +11,7 @@ use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use fabric_ledger::FabricLedger;
 use fabric_schema::cose::{CoseSignEnvelope, PEERING_GRANT_AAD, PeeringGrant};
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_traits::{FabricError, FabricResult};
@@ -103,6 +106,14 @@ impl Held {
     }
 }
 
+/// What counts the accepted grants of the host `local`: the filter of its tunnel, and its ledger.
+#[derive(Clone, Copy)]
+pub(crate) struct GrantUsers<'a> {
+    pub(crate) local: (HostId, FabricId),
+    pub(crate) vips: &'a VipDirectory,
+    pub(crate) ledger: &'a FabricLedger,
+}
+
 /// The grants and offers of this host that have not expired, as the state directory has them.
 pub(crate) struct PeeringGrants {
     state_dir: PathBuf,
@@ -110,8 +121,8 @@ pub(crate) struct PeeringGrants {
 }
 
 impl PeeringGrants {
-    /// Reads the grants of `state_dir`, and installs the accepted ones into the tunnel. One that cannot be installed is left out, such as a grant of the fabric that this host left.
-    pub(crate) fn open(state_dir: &Path, local: HostId, vips: &VipDirectory) -> FabricResult<Self> {
+    /// Reads the grants of `state_dir`, and installs the accepted ones for `users`. One that cannot be installed is left out, such as a grant of the fabric that this host left.
+    pub(crate) fn open(state_dir: &Path, users: GrantUsers<'_>) -> FabricResult<Self> {
         let now = unix_ms()?;
         let held: Vec<Held> = match fs::read(state_dir.join(GRANTS_FILE)) {
             Ok(bytes) => minicbor::decode(&bytes)
@@ -122,7 +133,7 @@ impl PeeringGrants {
         let mut grants = BTreeMap::new();
         for held in held.into_iter().filter(|held| now < held.grant.expires_at_ms) {
             if held.accepted {
-                if let Err(e) = install(vips, local, &held, now) {
+                if let Err(e) = install(users, &held, now) {
                     eprintln!("fabricd: the peering grant for {} does not count: {e}", held.vm_name);
                     continue;
                 }
@@ -162,7 +173,7 @@ impl PeeringGrants {
         self.lock().values().filter(|held| now_ms < held.grant.expires_at_ms).map(Held::info).collect()
     }
 
-    /// Whether `host` of the fabric `fabric` and this host accepted a grant, and so have a tunnel.
+    /// Whether `host` of the fabric `fabric` and this host accepted a grant, and so have a tunnel and may use each other.
     pub(crate) fn is_between(&self, host: HostId, fabric: FabricId, now_ms: u64) -> bool {
         self.lock().values().any(|held| {
             held.accepted
@@ -182,15 +193,16 @@ impl PeeringGrants {
             .collect()
     }
 
-    /// Forgets every grant and offer between this host and `peer`, and has the tunnel admit nothing under them.
-    pub(crate) fn forget(&self, peer: HostId, vips: &VipDirectory) -> FabricResult<()> {
+    /// Forgets every grant and offer between this host and `peer`, and has `users` admit nothing under them.
+    pub(crate) fn forget(&self, peer: HostId, users: GrantUsers<'_>) -> FabricResult<()> {
         let held = self.lock().clone();
         let of_peer: Vec<_> = held.values().filter(|held| held.peer == peer).collect();
         if of_peer.is_empty() {
             return Ok(());
         }
         for held in of_peer {
-            vips.remove_peering_grant(held.grant.grant_id)?;
+            users.vips.remove_peering_grant(held.grant.grant_id)?;
+            users.ledger.remove_peering_grant(held.grant.grant_id)?;
         }
         self.change(|held| {
             held.retain(|_, held| held.peer != peer);
@@ -199,14 +211,16 @@ impl PeeringGrants {
     }
 }
 
-/// Has the tunnel admit what `held` allows, once both hosts have signed it.
-fn install(vips: &VipDirectory, local: HostId, held: &Held, now_ms: u64) -> FabricResult<()> {
+/// Has `users` admit what `held` allows, once both hosts have signed it.
+fn install(users: GrantUsers<'_>, held: &Held, now_ms: u64) -> FabricResult<()> {
+    let GrantUsers { local: (local, fabric), vips, ledger } = users;
     let parties = [(local, verifying_key(local)?), (held.peer, verifying_key(held.peer)?)];
     let grant = PeeringGrant::verify(&held.envelope, parties[0], parties[1], now_ms)?;
     if grant != held.grant {
         return Err(FabricError::Denied("the signatures are for another grant".into()));
     }
-    vips.install_peering_grant(&held.envelope, parties, now_ms)
+    vips.install_peering_grant(&held.envelope, parties, now_ms)?;
+    ledger.register_peering_grant(&held.envelope, parties[0], parties[1], fabric, now_ms)
 }
 
 /// The fabric of `peer`, which has to be another one than `own`.
@@ -348,9 +362,14 @@ impl FabricDaemon {
         self.keep_accepted(&mut held)
     }
 
+    pub(crate) fn grant_users(&self) -> GrantUsers<'_> {
+        let local = (self.identity.host_id, self.identity.fabric_id);
+        GrantUsers { local, vips: &self.vips, ledger: &self.ledger }
+    }
+
     /// Installs and stores `held`, which both hosts signed.
     fn keep_accepted(&self, held: &mut Held) -> FabricResult<()> {
-        install(&self.vips, self.identity.host_id, held, unix_ms()?)?;
+        install(self.grant_users(), held, unix_ms()?)?;
         held.accepted = true;
         self.peering_grants.change(|grants| {
             grants.insert(held.grant.grant_id, held.clone());
@@ -370,7 +389,7 @@ impl FabricDaemon {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use fabric_schema::identity::derive_underlay_ula;
 
     use super::*;
@@ -410,6 +429,12 @@ mod tests {
     async fn offer(from: &FabricDaemon, to: &FabricDaemon) -> PeeringGrantInfo {
         let to = hex_encode(&to.identity().host_id.0);
         from.offer_peering(&to, VM.into(), HOUR_MS).await.unwrap()
+    }
+
+    /// Has `to` accept a grant of `from`.
+    pub(crate) async fn grant(from: &FabricDaemon, to: &FabricDaemon) {
+        let offered = offer(from, to).await;
+        to.accept_peering(&offered.grant_id_hex).await.unwrap();
     }
 
     #[tokio::test]

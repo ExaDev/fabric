@@ -385,12 +385,19 @@ async fn what_a_fabric_keeps_by_name_does_not_cross_into_another() {
         PeerFrameOp::DurableDiskCommitRoot,
         PeerFrameOp::DurableDiskGetRoot,
         PeerFrameOp::DurableDiskPutShard,
+        PeerFrameOp::RootfsBlockHashes,
+        PeerFrameOp::RootfsWriteBlocks,
+        PeerFrameOp::RootfsReadBlocks,
         PeerFrameOp::WorkspaceLatest,
         PeerFrameOp::WorkspaceSyncPush,
         PeerFrameOp::SessionWake,
         PeerFrameOp::GangMember,
         PeerFrameOp::LiveMigBegin,
         PeerFrameOp::CoreVmmMigBegin,
+        PeerFrameOp::CoreVmmTestPaging,
+        PeerFrameOp::ListenerSync,
+        PeerFrameOp::UdpExchangeRemote,
+        PeerFrameOp::UnixConnectRemote,
     ];
     let dir = tempfile::tempdir().unwrap();
     let [one, two] = ["one", "two"].map(|name| dir.path().join(name));
@@ -407,6 +414,64 @@ async fn what_a_fabric_keeps_by_name_does_not_cross_into_another() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn the_processors_and_gpus_of_another_fabric_are_used_only_under_a_grant() {
+    let ops = [
+        PeerFrameOp::VmBootRemote,
+        PeerFrameOp::ExecRun,
+        PeerFrameOp::ExecRunProcess,
+        PeerFrameOp::ExecRunProcessInput,
+        PeerFrameOp::ExecBinaryRemote,
+        PeerFrameOp::ExecBinaryProcessRemote,
+        PeerFrameOp::PipeCutThrough,
+        PeerFrameOp::GpuDispatchRemote,
+        PeerFrameOp::GpuSession,
+        PeerFrameOp::DeviceAttach,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = &pair_of_two_fabrics(dir.path()).await;
+    for is_granted in [false, true] {
+        if is_granted {
+            crate::peering::tests::grant(a, b).await;
+        }
+        for op in ops {
+            for (of, to) in [(a, b), (b, a)] {
+                for outcome in cross(op, of, to).await {
+                    // The payload is none, so a request that is let through fails for that.
+                    let is_refused = outcome.as_ref().is_err_and(|e| e.to_string().contains("no peering grant is in force"));
+                    assert_eq!(is_refused, !is_granted, "{op:?}: {outcome:?}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_command_of_another_fabric_gets_no_root_filesystem_by_the_name_of_its_microvm() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = &pair_of_two_fabrics(dir.path()).await;
+    crate::peering::tests::grant(a, b).await;
+    let request = crate::daemon::ExecRunPayload {
+        command: vec!["/bin/true".into()],
+        timeout_secs: 1,
+        workspace_manifest: None,
+        source_vm_name: Some(VM.into()),
+        rootfs_digest: None,
+        rootfs_epoch: None,
+        env: None,
+        cwd: None,
+        gpu_native: None,
+        exec_id: None,
+        process: None,
+        stdin: None,
+        attestation: None,
+    };
+    let payload = minicbor::to_vec(request).unwrap();
+    let frame = crate::daemon::sign_peer_frame(a.identity(), 1, PeerFrameOp::ExecRun, payload);
+    let why = b.handle_peer_envelope(frame).await.unwrap_err().to_string();
+    assert!(why.contains("the root filesystem of 'app' is only for hosts of one fabric"), "{why}");
 }
 
 #[tokio::test]

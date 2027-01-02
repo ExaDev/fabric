@@ -332,7 +332,7 @@ impl FabricDaemon {
         Ok(new)
     }
 
-    /// This host if it has `runtime`, or else a peer that has it and understands `ops`.
+    /// This host if it has `runtime`, or else a peer that has it, takes work of this host and understands `ops`.
     #[cfg(unix)]
     async fn host_with(&self, runtime: &str, ops: &[PeerFrameOp]) -> FabricResult<HostId> {
         let has_it = |meta: &crate::daemon::PeerMeta| meta.runtimes.iter().flatten().any(|id| id == runtime);
@@ -341,7 +341,8 @@ impl FabricDaemon {
         }
         let understands = |peer: &PeerEntry| ops.iter().try_for_each(|op| peer.check_understands(*op));
         let peers = self.peers.lock().await;
-        let with_it: Vec<_> = peers.values().filter(|peer| has_it(&peer.meta)).collect();
+        let may_serve = |peer: &&PeerEntry| has_it(&peer.meta) && self.check_peered(peer.meta.host_id).is_ok();
+        let with_it: Vec<_> = peers.values().filter(may_serve).collect();
         if let Some(peer) = with_it.iter().find(|peer| understands(peer).is_ok()) {
             return Ok(peer.meta.host_id);
         }

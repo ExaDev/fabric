@@ -260,6 +260,20 @@ impl FabricDaemon {
             .map_err(|e| FabricError::InvalidState(format!("decode StackMember: {e}")))
     }
 
+    /// Do what the host `sender` asks with a microVM or a snapshot of this host.
+    pub(crate) async fn stack_member_for(&self, sender: HostId, req: &StackMemberReq) -> FabricResult<StackMemberResp> {
+        match req {
+            StackMemberReq::IsRunning(member)
+            | StackMemberReq::DrainIngress(member)
+            | StackMemberReq::OpenIngress(member)
+            | StackMemberReq::SnapshotVolumes(member)
+            | StackMemberReq::Stop(member) => self.check_tenant(sender, member).await?,
+            // Only a host that was allowed to take a snapshot was told its digest.
+            StackMemberReq::RestoreVolumes { .. } | StackMemberReq::ForgetSnapshot { .. } => {}
+        }
+        self.stack_member_local(req).await
+    }
+
     /// Do what `req` asks with a microVM or a snapshot of this host.
     pub(crate) async fn stack_member_local(
         &self,
