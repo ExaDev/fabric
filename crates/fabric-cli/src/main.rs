@@ -749,12 +749,41 @@ fn run_sandbox_cmd(cwd: &Path, cmd: &[String], env: &BTreeMap<String, String>) -
     if cmd.is_empty() {
         return Ok(0);
     }
-    let mut sandboxed = WorkspaceSandbox::probe(cwd)
-        .and_then(|sandbox| sandbox.command(cwd, cmd, env.clone(), true))
-        .map_err(|e| e.to_string())?;
-    let status = sandboxed
+    let sandbox = WorkspaceSandbox::probe(cwd).map_err(|e| e.to_string())?;
+    let mut started = tempfile::Builder::new()
+        .prefix(".fabric-start-")
+        .tempfile_in(cwd)
+        .map_err(|e| format!("create the sandbox start marker: {e}"))?;
+    let marker = started.path().file_name().expect("the marker has a file name").to_string_lossy();
+    // The sandboxed shell unlinks the marker before the command runs. The host checks the original open file after the launcher exits, keeping the command's standard streams untouched.
+    let launch = [
+        "/bin/sh",
+        "-c",
+        r#"exec 3>"$1" && /bin/rm -- "$1" && printf . >&3 || exit
+exec 3>&-
+shift
+exec "$@""#,
+        "fabric",
+        &marker,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(cmd.iter().cloned())
+    .collect::<Vec<_>>();
+    let status = sandbox
+        .command(cwd, &launch, env.clone(), true)
+        .map_err(|e| e.to_string())?
         .status()
         .map_err(|e| format!("start the process sandbox: {e}"))?;
+    let marker_len = started
+        .as_file()
+        .metadata()
+        .map_err(|e| format!("read the sandbox start marker: {e}"))?
+        .len();
+    if marker_len == 0 {
+        return Err(format!("the sandbox did not start the command ({status})"));
+    }
+    started.disable_cleanup(true);
     Ok(status.code().unwrap_or(1))
 }
 
