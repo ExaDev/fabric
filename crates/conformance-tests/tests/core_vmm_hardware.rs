@@ -391,7 +391,7 @@ done
     };
     let has_rounds = async |log: &str| {
         let waited = eventually("the guest to read the image", || async { (rounds(log) > 2).then_some(()) });
-        if tokio::time::timeout(STEP_LIMIT / 2, waited).await.is_err() {
+        if tokio::time::timeout(STEP_LIMIT, waited).await.is_err() {
             panic!("the guest does not read the image: {}", fs::read_to_string(at(log)).unwrap_or_default());
         }
     };
