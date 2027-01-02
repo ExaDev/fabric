@@ -9,10 +9,19 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
+
+use crate::stop_signal::StopSignal;
 
 pub const FABRIC_DNS_SUFFIX: &str = ".fabric.internal";
 pub const FABRIC_BRIDGE_DEFAULT: &str = "fabricbr0";
+
+/// The address of this host on that bridge, where its microVMs ask for names.
+pub const FABRIC_BRIDGE_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
+
+/// The bridge of this host that microVMs are on if it is there: `FABRIC_NET_BRIDGE`, or else [`FABRIC_BRIDGE_DEFAULT`].
+pub fn host_bridge() -> String {
+    std::env::var("FABRIC_NET_BRIDGE").unwrap_or_else(|_| FABRIC_BRIDGE_DEFAULT.to_string())
+}
 pub const FABRIC_BRIDGE_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
 pub const FABRIC_BRIDGE_SUBNET: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 pub const FABRIC_MAC_PREFIX: [u8; 3] = [0x02, 0xfa, 0xb0];
@@ -187,7 +196,7 @@ pub async fn forward_dns_upstream(pkt: &[u8], upstreams: &[SocketAddr]) -> Optio
 /// all other domains upstream.
 pub async fn spawn_fabric_dns_server<F, Fut>(
     bind_addr: SocketAddr,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<StopSignal>,
     resolve_fn: F,
 ) -> std::io::Result<SocketAddr>
 where
@@ -342,7 +351,7 @@ pub fn handle_dhcp_packet(pkt: &[u8], leases: &mut DhcpLeaseTable) -> Option<Vec
 #[cfg(target_os = "linux")]
 pub async fn spawn_bridge_dhcp_server(
     bridge_name: &str,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     spawn_bridge_dhcp_server_with_leases(
         bridge_name,
@@ -357,7 +366,7 @@ pub async fn spawn_bridge_dhcp_server(
 pub async fn spawn_bridge_dhcp_server_with_leases(
     bridge_name: &str,
     leases: Arc<Mutex<DhcpLeaseTable>>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     if !std::path::Path::new("/sys/class/net").join(bridge_name).exists() {
         return Ok(());
@@ -400,7 +409,7 @@ pub async fn spawn_bridge_dhcp_server_with_leases(
 #[cfg(not(target_os = "linux"))]
 pub async fn spawn_bridge_dhcp_server(
     _bridge_name: &str,
-    _shutdown: Arc<Notify>,
+    _shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     Ok(())
 }
@@ -409,7 +418,7 @@ pub async fn spawn_bridge_dhcp_server(
 pub async fn spawn_bridge_dhcp_server_with_leases(
     _bridge_name: &str,
     _leases: Arc<std::sync::Mutex<DhcpLeaseTable>>,
-    _shutdown: Arc<Notify>,
+    _shutdown: Arc<StopSignal>,
 ) -> std::io::Result<()> {
     Ok(())
 }

@@ -189,7 +189,8 @@ fn is_bcast_or_mcast(ip: [u8; 4]) -> bool {
         || ip == [0, 0, 0, 0]
 }
 
-fn parse_host_nameservers() -> Vec<SocketAddr> {
+/// The IPv4 nameservers that this host uses, or public ones if it has none.
+pub fn host_nameservers() -> Vec<SocketAddr> {
     let mut out = Vec::new();
     if let Ok(raw) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in raw.lines() {
@@ -283,6 +284,7 @@ struct ConnectResult {
 
 /// Pure-Rust user-mode NAT gateway (DHCPv4, ICMP echo, DNS/UDP NAT, non-blocking TCP NAT).
 pub struct CoreVmmNatGateway {
+    nameservers: Box<dyn FnMut() -> Vec<SocketAddr> + Send>,
     udp_flows: BTreeMap<UdpFlowKey, UdpFlow>,
     tcp_flows: BTreeMap<TcpFlowKey, TcpFlow>,
     connect_tx: Sender<ConnectResult>,
@@ -291,16 +293,12 @@ pub struct CoreVmmNatGateway {
     next_iss: u32,
 }
 
-impl Default for CoreVmmNatGateway {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CoreVmmNatGateway {
-    pub fn new() -> Self {
+    /// `nameservers` says, for each question that a guest has for the gateway, whom to ask.
+    pub fn new(nameservers: impl FnMut() -> Vec<SocketAddr> + Send + 'static) -> Self {
         let (connect_tx, connect_rx) = mpsc::channel();
         Self {
+            nameservers: Box::new(nameservers),
             udp_flows: BTreeMap::new(),
             tcp_flows: BTreeMap::new(),
             connect_tx,
@@ -396,11 +394,11 @@ impl CoreVmmNatGateway {
             return false;
         }
 
-        let target_sa = if is_gw_dns {
-            let nameservers = parse_host_nameservers();
-            nameservers[0]
+        // The first that a datagram can be sent to gets it.
+        let targets = if is_gw_dns {
+            (self.nameservers)()
         } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::from(dst_ip)), dst_port)
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::from(dst_ip)), dst_port)]
         };
 
         let key = UdpFlowKey {
@@ -445,19 +443,10 @@ impl CoreVmmNatGateway {
         }
         if let Some(flow) = self.udp_flows.get_mut(&key) {
             flow.last_active = now;
-            if is_gw_dns {
-                let mut sent = false;
-                for ns in parse_host_nameservers() {
-                    if flow.sock.send_to(payload, ns).is_ok() {
-                        sent = true;
-                        break;
-                    }
+            for target in targets {
+                if flow.sock.send_to(payload, target).is_ok() {
+                    break;
                 }
-                if !sent {
-                    let _ = flow.sock.send_to(payload, target_sa);
-                }
-            } else {
-                let _ = flow.sock.send_to(payload, target_sa);
             }
         }
         true
@@ -1138,11 +1127,11 @@ impl CoreVmmNatGateway {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    fn build_guest_udp(
+    pub(in crate::core_vmm) fn build_guest_udp(
         src_ip: [u8; 4],
         src_port: u16,
         dst_ip: [u8; 4],
@@ -1201,7 +1190,7 @@ mod tests {
 
     #[test]
     fn dhcp_discover_and_request_assign_guest_ip() {
-        let mut gw = CoreVmmNatGateway::new();
+        let mut gw = CoreVmmNatGateway::new(host_nameservers);
         let mut rx = VecDeque::new();
         let mac = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
         let xid = [0xde, 0xad, 0xbe, 0xef];
@@ -1219,7 +1208,7 @@ mod tests {
 
     #[test]
     fn icmp_echo_replies_and_gateway_tcp_passes_through() {
-        let mut gw = CoreVmmNatGateway::new();
+        let mut gw = CoreVmmNatGateway::new(host_nameservers);
         let mut rx = VecDeque::new();
         let mac = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
 
@@ -1262,7 +1251,7 @@ mod tests {
             server.send_to(&b[..n], src).unwrap();
         });
 
-        let mut gw = CoreVmmNatGateway::new();
+        let mut gw = CoreVmmNatGateway::new(host_nameservers);
         let mut rx = VecDeque::new();
         let mac = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
         let pkt = build_guest_udp(NET_GUEST_IP, 51234, [127, 0, 0, 1], srv_port, b"hello-udp");
@@ -1298,7 +1287,7 @@ mod tests {
             s.write_all(&b[..n]).unwrap();
         });
 
-        let mut gw = CoreVmmNatGateway::new();
+        let mut gw = CoreVmmNatGateway::new(host_nameservers);
         let mut rx = VecDeque::new();
         let mac = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
 

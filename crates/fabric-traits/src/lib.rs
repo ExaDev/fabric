@@ -9,19 +9,26 @@
 use async_trait::async_trait;
 use fabric_schema::clock::{BootTime, ClockSourceKind};
 use fabric_schema::cose::{
-    BalanceCheckpoint, CoseSign1Envelope, CoseSignEnvelope, StorageSettlementReceipt, UsageReceipt,
+    CoseSign1Envelope, CoseSignEnvelope, StorageSettlementReceipt, UsageReceipt,
+};
+use fabric_schema::exec::{
+    HermeticMemoizeKey, MemoizeEntry, MemoizeOutput, MemoizeStdin, MemoizeTarget, ProcessAttributes,
+    SelfSyscallState,
 };
 use fabric_schema::identity::{EndpointRecord, EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, RootRefRecord, StackReleaseSpec};
 use fabric_schema::otel::{OtelSignalKind, W3cTraceContext};
-use fabric_schema::resources::{DeviceMetrics, EdgeLinkMetrics};
+use fabric_schema::resources::{DeviceMetrics, EdgeLinkMetrics, PairwiseLinkTier};
+use fabric_schema::route::ListenerUpdate;
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, LivenessAndIdleSource, RuntimeCapabilities, RuntimeId,
     StatePresenterKind,
 };
+use fabric_schema::tree::TreeDiff;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use thiserror::Error;
 
 /// Unified cross-repository error returned across all 17 Fabric trait boundaries.
@@ -101,14 +108,79 @@ pub enum TransportEvent {
     },
 }
 
+/// Physical medium of an underlay, read from the operating system's link metadata and never guessed from an interface name or an address range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnderlayMedium {
+    Thunderbolt,
+    /// A USB-C network function (NCM) between two machines.
+    UsbNcm,
+    /// A cable straight between two Ethernet adapters.
+    DirectEthernet,
+    /// A LAN shared with the peer, which this end is on by a cable.
+    Lan,
+    /// A LAN shared with the peer, which this end is on by Wi-Fi.
+    Wifi,
+    /// A path that leaves the site through a router or an overlay.
+    Wan,
+}
+
+impl UnderlayMedium {
+    /// Link tier this medium ranks as. The tier depends on nothing but the medium.
+    pub const fn link_tier(self) -> PairwiseLinkTier {
+        match self {
+            Self::Thunderbolt | Self::UsbNcm => PairwiseLinkTier::ThunderboltUsb4,
+            Self::DirectEthernet | Self::Lan | Self::Wifi => PairwiseLinkTier::LanDirect,
+            Self::Wan => PairwiseLinkTier::WanDirect,
+        }
+    }
+
+    /// Whether the medium is a cable between exactly two machines.
+    pub const fn is_direct_cable(self) -> bool {
+        match self {
+            Self::Thunderbolt | Self::UsbNcm | Self::DirectEthernet => true,
+            Self::Lan | Self::Wifi | Self::Wan => false,
+        }
+    }
+
+    /// Whether this end of a link inside the site is on a cable. The other end may still be on Wi-Fi.
+    pub const fn is_wired(self) -> bool {
+        match self {
+            Self::Thunderbolt | Self::UsbNcm | Self::DirectEthernet | Self::Lan => true,
+            Self::Wifi | Self::Wan => false,
+        }
+    }
+}
+
+/// Host-managed `/32` route to a machine that is reached through the neighbour at the far end of a direct cable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitRoute {
+    pub destination: Ipv4Addr,
+    /// Address of the neighbour that forwards to `destination`.
+    pub via: Ipv4Addr,
+}
+
+/// One local underlay, described by its physical medium.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnderlayPath {
     pub underlay_id: String,
     pub interface_name: String,
-    pub kind: String,
+    /// `None` when the discovery backend cannot tell which medium the interface uses. A consumer must not treat such a path as a direct cable.
+    pub medium: Option<UnderlayMedium>,
     pub local_addr: IpAddr,
     pub mtu: u16,
-    pub p2p_direct: bool,
+    /// `/32` routes that leave through this interface.
+    pub transit_routes: Vec<TransitRoute>,
+}
+
+impl UnderlayPath {
+    /// Whether the path is a direct cable that addresses itself from `169.254.0.0/16` or `fe80::/10`. A link-local address on any other medium is not reachable from a peer the fabric can name, so it does not count.
+    pub fn is_link_local_cable(&self) -> bool {
+        self.medium.is_some_and(UnderlayMedium::is_direct_cable)
+            && match self.local_addr {
+                IpAddr::V4(ip) => ip.is_link_local(),
+                IpAddr::V6(ip) => ip.is_unicast_link_local(),
+            }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +246,47 @@ pub struct ExecSpec {
     pub pty: bool,
     pub memoize_hermetic: bool,
     pub trace: Option<W3cTraceContext>,
+    pub state: SelfSyscallState,
+}
+
+/// Variables that carry the trace context, which is different for every invocation of the same command.
+const TRACE_VARIABLES: [&str; 3] = ["TRACEPARENT", "TRACESTATE", "BAGGAGE"];
+
+impl ExecSpec {
+    /// The part of this execution a guest applies to the process before it starts. The standard streams and the foreground process group in `state` are left out: they describe the caller's terminal, and the request that starts the command decides what the guest gives it instead.
+    pub fn process_attributes(&self) -> ProcessAttributes {
+        ProcessAttributes {
+            uid: self.uid,
+            gid: self.gid,
+            groups: self.state.groups.clone(),
+            umask: self.state.umask,
+            signals: self.state.signals,
+            rlimits: self.state.rlimits.clone(),
+            dropped_caps: self.state.dropped_caps,
+        }
+    }
+
+    /// Level-1 memoize key of this execution on `target`, or `None` when a standard stream rules out memoization.
+    pub fn memoize_key(&self, target: MemoizeTarget) -> Option<HermeticMemoizeKey> {
+        Some(HermeticMemoizeKey {
+            stdin: MemoizeStdin::from_stdio(self.state.stdin)?,
+            stdout: MemoizeOutput::from_stdio(self.state.stdout)?,
+            stderr: MemoizeOutput::from_stdio(self.state.stderr)?,
+            target,
+            argv: self.argv.clone(),
+            filtered_env: self
+                .env
+                .iter()
+                .filter(|(name, _)| !TRACE_VARIABLES.contains(&name.as_str()))
+                .cloned()
+                .collect(),
+            cwd: self.cwd.clone(),
+            umask: self.state.umask,
+            uid: self.uid,
+            gid: self.gid,
+            groups: self.state.groups.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,25 +296,7 @@ pub struct ExecProcessHandle {
     pub cutthrough_upgraded: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopbackScope {
-    Isolated,
-    MeshShared,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EndpointTuple {
-    Ip {
-        ip: IpAddr,
-        port: u16,
-        protocol: String,
-        v6only: bool,
-    },
-    Unix {
-        sun_path: String,
-        abstract_ns: bool,
-    },
-}
+pub use fabric_schema::route::{EndpointTuple, LoopbackScope};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerState {
@@ -257,6 +352,14 @@ pub struct RuntimeHandle {
     pub runtime_id: RuntimeId,
     pub host_id: HostId,
     pub wg_vip: Ipv6Addr,
+}
+
+/// Size of one claimed VM as it runs now, after its claim and every later resize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInstanceStatus {
+    pub session_id: [u8; 16],
+    pub active_vcpus: u32,
+    pub memory_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +468,43 @@ pub trait CasLeaseStore: Send + Sync {
         exclude_globs: &[String],
     ) -> FabricResult<ReconcileReport>;
     async fn pin_cas_pack(&self, root: &ArtifactRoot, ttl_ms: u64) -> FabricResult<Digest32>;
+
+    /// Store at most `CAS_CHUNK_BYTES` bytes under their BLAKE3 digest. Storing the same bytes again has no effect.
+    async fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32>;
+    /// Return the bytes stored under `digest`, having checked that they still hash to it; `NotFound` when absent.
+    async fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>>;
+    async fn has_chunk(&self, digest: Digest32) -> FabricResult<bool>;
+
+    /// Snapshot the regular files under the directory `source` and return the root of their `MerkleTree`.
+    async fn ingest_tree(&self, source: &Path) -> FabricResult<Digest32>;
+    /// Replace the directory `target` with the snapshot `root`. An unknown `root` is `NotFound` and leaves `target` as it was.
+    async fn materialise_tree(&self, root: Digest32, target: &Path) -> FabricResult<()>;
+    /// Changes that lead from the snapshot `base` to the snapshot `next`.
+    async fn diff_trees(&self, base: Digest32, next: Digest32) -> FabricResult<TreeDiff>;
+
+    /// Highest durable epoch, which a checkpoint compares with its own to refuse a rollback behind acknowledged writes.
+    async fn latest_fsync_epoch(&self) -> FabricResult<u64>;
+    /// Durably advance the epoch and return its new value. `commit_extents_fenced` advances it too, and nothing lowers it.
+    async fn advance_fsync_epoch(&self) -> FabricResult<u64>;
+
+    /// Write whole pages of the `class = ephemeral-swap` device `swap_id`.
+    ///
+    /// Swap extents hold guest memory: they take no part in CAS roots, leases or the fsync epoch, and need not survive a restart. An implementation that lets them leave the memory of the process encrypts them. Offsets and lengths of every swap operation are multiples of `CAS_CHUNK_BYTES`, and any other range is refused.
+    async fn write_swap_extent(&self, swap_id: [u8; 16], offset: u64, data: &[u8]) -> FabricResult<()>;
+    /// Read whole pages; a page never written, or discarded since, reads as zeros.
+    async fn read_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<Vec<u8>>;
+    /// Release whole pages and the storage behind them.
+    async fn discard_swap_extent(&self, swap_id: [u8; 16], offset: u64, len: u64) -> FabricResult<()>;
+}
+
+/// Page numbers covered by a swap range, refusing one that is not page-aligned or overflows.
+pub fn swap_pages(offset: u64, len: u64) -> FabricResult<std::ops::Range<u64>> {
+    const PAGE: u64 = fabric_schema::tree::CAS_CHUNK_BYTES as u64;
+    let end = offset.checked_add(len).filter(|end| offset.is_multiple_of(PAGE) && end.is_multiple_of(PAGE));
+    let end = end.ok_or_else(|| {
+        FabricError::InvalidState(format!("swap range at {offset} of {len} bytes is not whole pages"))
+    })?;
+    Ok(offset / PAGE..end / PAGE)
 }
 
 /// Trait #5 (`presenter-{cas-direct,vm-attach,fuse}` -> `ExecutionRuntime`, `fabric-adopt`).
@@ -388,21 +528,47 @@ pub trait RemoteRunner: Send + Sync {
     async fn resize_pty(&self, exec_id: [u8; 16], rows: u16, cols: u16) -> FabricResult<()>;
     async fn wait(&self, exec_id: [u8; 16]) -> FabricResult<i32>;
     async fn upgrade_pipefs_cutthrough(&self, exec_id: [u8; 16], pid: u32) -> FabricResult<bool>;
-    async fn lookup_hermetic_memoize(&self, cache_key: Digest32) -> FabricResult<Option<Digest32>>;
+    /// Clean executions recorded under `key`. The caller takes the output of one only after matching its `observed_input_root`.
+    async fn lookup_hermetic_memoize(&self, key: &HermeticMemoizeKey) -> FabricResult<Vec<MemoizeEntry>>;
 }
 
 /// Trait #7 (`fabric-control` / `overwire` -> `sockbridge`).
+///
+/// The table keeps two things. A reservation is an address that the control plane hands out to one entity, such as a published container port: [`publish_bind`](Self::publish_bind) refuses an overlap. A listener is a socket that a `bind()` in a session has already opened: [`replicate_listeners`](Self::replicate_listeners) takes every one, and overlaps are settled by [`ListenerReplica::routes`](fabric_schema::route::ListenerReplica::routes).
 #[async_trait]
 pub trait RouteTableSync: Send + Sync {
+    /// Reserves an address for `entity_id` by quorum and returns it, with a free port in place of 0 when `port_zero` is set.
+    ///
+    /// Not for the `bind()` of a workload, which must not wait for a quorum: the call names neither the member nor `SO_REUSEPORT`, so the table can only refuse an overlap.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::AddrInUse`] when the address overlaps another reservation, or a listener that another entity shares over the mesh.
     async fn publish_bind(
         &self,
         entity_id: EntityId,
         tuple: EndpointTuple,
         port_zero: bool,
     ) -> FabricResult<EndpointTuple>;
+    /// Writes the state of a reservation, or ends it when the count is 0. Leaves replicated listeners alone, since `state` does not say whose it is.
     async fn set_listen_refcount(&self, state: ListenerState) -> FabricResult<()>;
+    /// The reservations of `entity_id` and those of its listeners that have the route to their address.
     async fn query_endpoint(&self, entity_id: EntityId) -> FabricResult<Vec<ListenerState>>;
+    /// Ends a reservation whose first packet was rejected. To withdraw a replicated listener, replicate its record as [`withdrawn`](fabric_schema::route::ListenerRecord::withdrawn).
     async fn invalidate_rejected(&self, entity_id: EntityId, endpoint: EndpointTuple) -> FabricResult<()>;
+    /// Joins `update` into the table's replica of that session and returns the whole replica, for the caller to join into its own. An update without listeners only reads.
+    ///
+    /// Call it after a `bind()` has succeeded and outside its path. A failure is a reason to send the listeners again, never to fail the `bind()`. The join needs no quorum, because its result does not depend on the order of updates, so the hosts of a minority partition can use the table too.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::Unsupported`] from a table without this contract, which has then taken nothing. Do not fall back to [`publish_bind`](Self::publish_bind), which would lose the member and `SO_REUSEPORT`. [`FabricError::Schema`] for a listener with port 0. Never [`FabricError::AddrInUse`].
+    async fn replicate_listeners(&self, update: ListenerUpdate) -> FabricResult<ListenerUpdate> {
+        Err(FabricError::Unsupported(format!(
+            "this route table does not replicate listeners; {} were not taken",
+            update.listeners.len()
+        )))
+    }
 }
 
 /// Trait #8 (`devlease` -> `fabric-node`, `fabric-vmm`).
@@ -442,6 +608,17 @@ pub trait ExecutionRuntime: Send + Sync {
     fn capabilities(&self) -> &RuntimeCapabilities;
     async fn claim(&self, spec: RuntimeClaimSpec) -> FabricResult<RuntimeHandle>;
     async fn resize(&self, handle: &RuntimeHandle, vcpus: u32, memory_bytes: u64) -> FabricResult<()>;
+    /// Size of the claimed instance as it runs now. Read it after `claim` or `resize`, because a runtime may grant less or more than was asked.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::NotFound`] when `handle` names no claimed instance, and [`FabricError::Unsupported`] from a runtime that does not size its instances.
+    async fn instance_status(&self, handle: &RuntimeHandle) -> FabricResult<RuntimeInstanceStatus> {
+        Err(FabricError::Unsupported(format!(
+            "{} does not report instance status",
+            handle.runtime_id.as_str()
+        )))
+    }
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle>;
     async fn quiesce(&self, handle: &RuntimeHandle) -> FabricResult<()>;
 }
@@ -486,7 +663,11 @@ pub trait AttestationVerifier: Send + Sync {
     async fn issue_attestation_nonce(&self, host_id: HostId) -> FabricResult<[u8; 32]>;
     async fn verify_boot_quote(&self, quote_cbor: &[u8], nonce: &[u8; 32]) -> FabricResult<bool>;
     async fn verify_device_spdm(&self, spdm_transcript: &[u8]) -> FabricResult<bool>;
-    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8]) -> FabricResult<Vec<u8>>;
+    /// Release `kek`, a key that the caller has from its vault, to the guest of `host_id` that made the quote. Returns it encrypted to the ephemeral public key in the quote, so the host does not see it.
+    ///
+    /// Fails with `Denied` unless the quote answers the challenge that the host was issued last. It releases one key.
+    async fn release_kek(&self, host_id: HostId, quote_cbor: &[u8], kek: &[u8; 32]) -> FabricResult<Vec<u8>>;
+    /// The median of the clocks of the voters that are online, with a new random seed. Fails without a majority of the voters.
     async fn issue_quorum_clock_and_entropy(&self) -> FabricResult<QuorumClockStamp>;
 }
 
@@ -509,9 +690,20 @@ pub trait QuorumStore: Send + Sync {
 /// Trait #16 (Tier A `fabric-ledger` -> `fabric-sched`, `fabric-proxy`, `fabric-node`).
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
-    async fn record_window_receipt(&self, receipt: UsageReceipt) -> FabricResult<()>;
-    async fn counter_sign_receipt(&self, receipt: &UsageReceipt) -> FabricResult<CoseSignEnvelope>;
-    async fn commit_balance_checkpoint(&self, checkpoint: BalanceCheckpoint) -> FabricResult<()>;
+    /// Admit a `UsageReceipt` payload signed under `USAGE_RECEIPT_AAD` by its provider host and by one counter-signer.
+    ///
+    /// The receipt must extend the chain of its `(provider_host_id, workload_id)`. Same-owner usage and usage with an unknown owner are recorded without credit. An envelope that is refused leaves balances and the chain unchanged.
+    async fn record_window_receipt(&self, envelope: CoseSignEnvelope) -> FabricResult<()>;
+    /// Sign `receipt` as its provider host and as `counter_signer`, whose keys the ledger must both hold.
+    async fn counter_sign_receipt(
+        &self,
+        receipt: &UsageReceipt,
+        counter_signer: HostId,
+    ) -> FabricResult<CoseSignEnvelope>;
+    /// Commit a `BalanceCheckpoint` payload signed under `BALANCE_CHECKPOINT_AAD` by the two hosts it is between, or by a quorum.
+    ///
+    /// It states the balance that this ledger has after the records it covers, so a commit changes no balance. An envelope that is refused leaves the ledger unchanged.
+    async fn commit_balance_checkpoint(&self, envelope: CoseSignEnvelope) -> FabricResult<()>;
     async fn settle_storage_byte_hours(&self, settlement: StorageSettlementReceipt) -> FabricResult<()>;
     async fn query_balance(&self, a: HostId, b: HostId) -> FabricResult<i64>;
     async fn check_bilateral_and_debit_caps(&self, a: HostId, b: HostId, delta: i64) -> FabricResult<bool>;

@@ -22,4 +22,5 @@ zeroize.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tokio.workspace = true

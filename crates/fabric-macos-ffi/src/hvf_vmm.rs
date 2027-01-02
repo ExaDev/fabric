@@ -4,11 +4,12 @@
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use fabric_schema::arm64_state::{
-    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
-    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
-    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, CORE_VMM_VIRTIO_MEM_SECTION_BYTES, GicV3IccSnapshot,
-    GicV3RedistSnapshot, GicV3Snapshot,
+    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_DEVICE_STRIDE, CORE_VMM_GICD_BASE,
+    CORE_VMM_GICR_BASE, CORE_VMM_MAX_VCPUS, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
+    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, GicV3IccSnapshot, GicV3RedistSnapshot, GicV3Snapshot,
 };
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use fabric_schema::cpu_abi::{Arm64HostCpu, HvfMaskableIdRegs, LateIdRegs, UntrappedFeatures, hvf_maskable_id_regs};
 use fabric_schema::arm64_state::CoreVmmHostProfile;
 
 /// Decoded exit reason from one `hv_vcpu_run()` call on macOS ARM64.
@@ -85,9 +86,13 @@ pub fn probe_hvf_host_profile() -> Result<CoreVmmHostProfile, String> {
 mod darwin {
     use super::*;
     use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
     use std::ptr;
     use std::sync::Mutex;
 
+    /// Page size of XNU on Apple Silicon.
+    const HOST_PAGE_SIZE: u64 = 16_384;
     const HV_SUCCESS: i32 = 0;
     const HV_MEMORY_READ: u64 = 1 << 0;
     const HV_MEMORY_WRITE: u64 = 1 << 1;
@@ -110,7 +115,13 @@ mod darwin {
     const HV_FEATURE_REG_ID_AA64PFR0_EL1: u32 = 7;
     const HV_FEATURE_REG_ID_AA64PFR1_EL1: u32 = 8;
     const HV_FEATURE_REG_CTR_EL0: u32 = 9;
+    const HV_FEATURE_REG_CLIDR_EL1: u32 = 10;
     const HV_FEATURE_REG_DCZID_EL0: u32 = 11;
+    // From macOS 27.0 on.
+    const HV_FEATURE_REG_ID_AA64ISAR2_EL1: u32 = 14;
+    const HV_FEATURE_REG_ID_AA64PFR2_EL1: u32 = 15;
+    const HV_FEATURE_REG_ID_AA64MMFR3_EL1: u32 = 16;
+    const HV_FEATURE_REG_ID_AA64MMFR4_EL1: u32 = 17;
 
     // hv_reg_t values (hv_vcpu_types.h)
     const HV_REG_PC: u32 = 31;
@@ -124,12 +135,24 @@ mod darwin {
     const HV_SYS_REG_MPIDR_EL1: u32 = 0xc005;
     const HV_SYS_REG_ID_AA64PFR0_EL1: u32 = 0xc020;
     const HV_SYS_REG_ID_AA64PFR1_EL1: u32 = 0xc021;
+    // From macOS 27.0 on.
+    const HV_SYS_REG_ID_AA64PFR2_EL1: u32 = 0xc022;
+    // From macOS 15.2 on.
+    const HV_SYS_REG_ID_AA64ZFR0_EL1: u32 = 0xc024;
+    // From macOS 15.2 on.
+    const HV_SYS_REG_ID_AA64SMFR0_EL1: u32 = 0xc025;
     const HV_SYS_REG_ID_AA64DFR0_EL1: u32 = 0xc028;
     const HV_SYS_REG_ID_AA64ISAR0_EL1: u32 = 0xc030;
     const HV_SYS_REG_ID_AA64ISAR1_EL1: u32 = 0xc031;
+    // From macOS 27.0 on.
+    const HV_SYS_REG_ID_AA64ISAR2_EL1: u32 = 0xc032;
     const HV_SYS_REG_ID_AA64MMFR0_EL1: u32 = 0xc038;
     const HV_SYS_REG_ID_AA64MMFR1_EL1: u32 = 0xc039;
     const HV_SYS_REG_ID_AA64MMFR2_EL1: u32 = 0xc03a;
+    // From macOS 27.0 on.
+    const HV_SYS_REG_ID_AA64MMFR3_EL1: u32 = 0xc03b;
+    // From macOS 27.0 on.
+    const HV_SYS_REG_ID_AA64MMFR4_EL1: u32 = 0xc03c;
     const HV_SYS_REG_SCTLR_EL1: u32 = 0xc080;
     const HV_SYS_REG_ACTLR_EL1: u32 = 0xc081;
     const HV_SYS_REG_CPACR_EL1: u32 = 0xc082;
@@ -203,6 +226,7 @@ mod darwin {
     #[link(name = "Hypervisor", kind = "framework")]
     unsafe extern "C" {
         fn hv_vm_config_create() -> *mut c_void;
+        fn hv_vm_get_max_vcpu_count(max_vcpu_count: *mut u32) -> i32;
         fn hv_vm_config_get_max_ipa_size(ipa_bit_length: *mut u32) -> i32;
         fn hv_vm_config_set_ipa_size(config: *mut c_void, ipa_bit_length: u32) -> i32;
         fn hv_vm_create(config: *mut c_void) -> i32;
@@ -223,6 +247,8 @@ mod darwin {
         fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
         fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u32, value: u64) -> i32;
         fn hv_vcpu_set_vtimer_mask(vcpu: u64, masked: bool) -> i32;
+        fn hv_vcpu_get_vtimer_offset(vcpu: u64, vtimer_offset: *mut u64) -> i32;
+        fn hv_vcpu_set_vtimer_offset(vcpu: u64, vtimer_offset: u64) -> i32;
 
         fn hv_gic_config_create() -> *mut c_void;
         fn hv_gic_config_set_distributor_base(cfg: *mut c_void, base: u64) -> i32;
@@ -285,6 +311,25 @@ mod darwin {
         if rc == HV_SUCCESS { 4_096 } else { 16_384 }
     }
 
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_continuous_time() -> u64;
+    }
+
+    /// The time of the host that [`HvfArm64Vcpu::set_counter_offset`] is subtracted from. It stands still while the host sleeps.
+    pub fn host_counter() -> u64 {
+        // SAFETY: Reads a clock and has no preconditions.
+        unsafe { mach_absolute_time() }
+    }
+
+    /// For how much of the time since its boot the host slept, in ticks of [`host_counter`].
+    pub fn host_asleep() -> u64 {
+        // SAFETY: Reads two clocks and has no preconditions.
+        let (with_sleep, without) = unsafe { (mach_continuous_time(), mach_absolute_time()) };
+        // Nothing but sleep sets the clocks apart, and the second is read later.
+        with_sleep.saturating_sub(without)
+    }
+
     fn check_hv(op: &str, rc: i32) -> Result<(), String> {
         if rc == HV_SUCCESS {
             Ok(())
@@ -302,31 +347,124 @@ mod darwin {
         freq
     }
 
-    pub fn probe_hvf_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
-        // SAFETY: Queries immutable Hypervisor.framework feature registers without creating a VM.
-        unsafe {
-            let vcfg = hv_vcpu_config_create();
-            if vcfg.is_null() {
+    /// The value of a sysctl that is a 32-bit number.
+    fn sysctl_u32(name: &std::ffi::CStr) -> Result<u32, String> {
+        let mut value = 0u32;
+        let mut len = size_of::<u32>();
+        // SAFETY: `value` is writable for the `len` bytes that the call may write, and `name` ends in a zero byte.
+        let rc = unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &mut len, ptr::null_mut(), 0) };
+        if rc != 0 {
+            return Err(format!("sysctl {name:?}: {}", std::io::Error::last_os_error()));
+        }
+        if len != size_of::<u32>() {
+            return Err(format!("sysctl {name:?} has {len} bytes"));
+        }
+        Ok(value)
+    }
+
+    /// The version of the running system, such as `15.2.1`.
+    fn macos_version() -> Result<String, String> {
+        let name = c"kern.osproductversion";
+        let mut text = [0u8; 64];
+        let mut len = text.len();
+        // SAFETY: `text` is writable for the `len` bytes that the call may write, and `name` ends in a zero byte.
+        let rc = unsafe { libc::sysctlbyname(name.as_ptr(), text.as_mut_ptr().cast(), &mut len, ptr::null_mut(), 0) };
+        if rc != 0 {
+            return Err(format!("sysctl {name:?}: {}", std::io::Error::last_os_error()));
+        }
+        let version = std::ffi::CStr::from_bytes_until_nul(&text[..len]).map_err(|e| format!("sysctl {name:?}: {e}"))?;
+        Ok(version.to_string_lossy().into_owned())
+    }
+
+    /// The widest addresses that `core.vmm` gives to a VM on Hypervisor.framework.
+    const HVF_MAX_IPA_BITS: u32 = 40;
+
+    /// The configuration of a vCPU, from which the features of the processors are read.
+    struct VcpuConfig(*mut c_void);
+
+    impl VcpuConfig {
+        fn new() -> Result<Self, String> {
+            // SAFETY: Creates an object that this value owns until its drop.
+            let config = unsafe { hv_vcpu_config_create() };
+            if config.is_null() {
                 return Err("hv_vcpu_config_create returned null".into());
             }
-            let get = |reg: u32| -> u64 {
-                let mut v = 0u64;
-                let _ = hv_vcpu_config_get_feature_reg(vcfg, reg, &mut v);
-                v
-            };
-            let ctr = get(HV_FEATURE_REG_CTR_EL0);
-            let dczid = get(HV_FEATURE_REG_DCZID_EL0);
+            Ok(Self(config))
+        }
+
+        fn feature_reg(&self, reg: u32) -> Result<u64, String> {
+            let mut value = 0u64;
+            // SAFETY: The configuration lives as long as `self`, and `value` is writable.
+            check_hv(&format!("hv_vcpu_config_get_feature_reg({reg})"), unsafe {
+                hv_vcpu_config_get_feature_reg(self.0, reg, &mut value)
+            })?;
+            Ok(value)
+        }
+    }
+
+    impl Drop for VcpuConfig {
+        fn drop(&mut self) {
+            // SAFETY: `self` owns the object, and nothing uses it after this.
+            unsafe { os_release(self.0) };
+        }
+    }
+
+    /// What guests see of the untrapped features is what [`HvfArm64Vcpu::create`] makes of them, and [`HvfArm64Vcpu::untrapped_features`] reads it back from a vCPU.
+    fn probe_host_cpu(config: &VcpuConfig, id_aa64pfr1_el1: u64) -> Result<Arm64HostCpu, String> {
+        let get = |reg| config.feature_reg(reg);
+        let os_version = macos_version()?;
+        let maskable = hvf_maskable_id_regs(&os_version)?;
+        let present = if maskable.late {
+            Some(LateIdRegs {
+                id_aa64isar2_el1: get(HV_FEATURE_REG_ID_AA64ISAR2_EL1)?,
+                id_aa64pfr2_el1: get(HV_FEATURE_REG_ID_AA64PFR2_EL1)?,
+                id_aa64mmfr3_el1: get(HV_FEATURE_REG_ID_AA64MMFR3_EL1)?,
+                id_aa64mmfr4_el1: get(HV_FEATURE_REG_ID_AA64MMFR4_EL1)?,
+            })
+        } else {
+            None
+        };
+        let mut max_ipa_bits = 0u32;
+        // SAFETY: Writes the limit to `max_ipa_bits`.
+        check_hv("hv_vm_config_get_max_ipa_size", unsafe { hv_vm_config_get_max_ipa_size(&mut max_ipa_bits) })?;
+        let mut max_vcpus = 0u32;
+        // SAFETY: Writes the limit to `max_vcpus`.
+        check_hv("hv_vm_get_max_vcpu_count", unsafe { hv_vm_get_max_vcpu_count(&mut max_vcpus) })?;
+        Ok(Arm64HostCpu {
+            silicon: format!(
+                "apple:{:08x}:{}",
+                sysctl_u32(c"hw.cpufamily")?,
+                sysctl_u32(c"hw.cpusubfamily")?
+            ),
+            os_version: format!("macos {os_version}"),
+            ctr_el0: get(HV_FEATURE_REG_CTR_EL0)?,
+            clidr_el1: get(HV_FEATURE_REG_CLIDR_EL1)?,
+            max_ipa_bits: max_ipa_bits.min(HVF_MAX_IPA_BITS),
+            max_vcpus: max_vcpus.min(CORE_VMM_MAX_VCPUS),
+            midr_writable: false,
+            present: UntrappedFeatures::new(id_aa64pfr1_el1, present),
+            visible: UntrappedFeatures::new(0, maskable.late.then(LateIdRegs::default)),
+        })
+    }
+
+    pub fn probe_hvf_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
+        let config = VcpuConfig::new()?;
+        let get = |reg| config.feature_reg(reg);
+        // SAFETY: Looks up symbols of the loaded frameworks by name.
+        unsafe {
+            let ctr = get(HV_FEATURE_REG_CTR_EL0)?;
+            let dczid = get(HV_FEATURE_REG_DCZID_EL0)?;
             let raw = Arm64FeatureBaseline {
-                id_aa64pfr0_el1: get(HV_FEATURE_REG_ID_AA64PFR0_EL1),
-                id_aa64pfr1_el1: get(HV_FEATURE_REG_ID_AA64PFR1_EL1),
-                id_aa64isar0_el1: get(HV_FEATURE_REG_ID_AA64ISAR0_EL1),
-                id_aa64isar1_el1: get(HV_FEATURE_REG_ID_AA64ISAR1_EL1),
-                id_aa64mmfr0_el1: get(HV_FEATURE_REG_ID_AA64MMFR0_EL1),
-                id_aa64mmfr1_el1: get(HV_FEATURE_REG_ID_AA64MMFR1_EL1),
-                id_aa64mmfr2_el1: get(HV_FEATURE_REG_ID_AA64MMFR2_EL1),
-                id_aa64dfr0_el1: get(HV_FEATURE_REG_ID_AA64DFR0_EL1),
+                id_aa64pfr0_el1: get(HV_FEATURE_REG_ID_AA64PFR0_EL1)?,
+                id_aa64pfr1_el1: get(HV_FEATURE_REG_ID_AA64PFR1_EL1)?,
+                id_aa64isar0_el1: get(HV_FEATURE_REG_ID_AA64ISAR0_EL1)?,
+                id_aa64isar1_el1: get(HV_FEATURE_REG_ID_AA64ISAR1_EL1)?,
+                id_aa64mmfr0_el1: get(HV_FEATURE_REG_ID_AA64MMFR0_EL1)?,
+                id_aa64mmfr1_el1: get(HV_FEATURE_REG_ID_AA64MMFR1_EL1)?,
+                id_aa64mmfr2_el1: get(HV_FEATURE_REG_ID_AA64MMFR2_EL1)?,
+                id_aa64dfr0_el1: get(HV_FEATURE_REG_ID_AA64DFR0_EL1)?,
             };
-            os_release(vcfg);
+            let host_cpu = probe_host_cpu(&config, raw.id_aa64pfr1_el1)?;
 
             let sym = c"hv_vm_config_set_ipa_granule";
             let has_4k = !libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr()).is_null();
@@ -336,13 +474,15 @@ mod darwin {
             Ok(CoreVmmHostProfile {
                 os: "macos".to_string(),
                 arch: "aarch64".to_string(),
-                host_page_size: 16_384,
+                host_page_size: HOST_PAGE_SIZE,
                 ipa_granule_bytes: if has_4k { 4_096 } else { 16_384 },
                 cntfrq_hz: read_cntfrq_hz(),
                 cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(ctr, dczid),
                 host_dax_enabled: false,
                 supported: has_gic,
                 id_aa64: Arm64FeatureBaseline::sanitize_host(raw),
+                host_cpu: Some(host_cpu),
+                guest_cpu: None,
             })
         }
     }
@@ -366,6 +506,8 @@ mod darwin {
         hotplug_base_gpa: u64,
         ipa_granule_bytes: u64,
         meta: Mutex<RamMeta>,
+        /// Where the guest has what it only reads, where this process has it, and for how many bytes.
+        read_only: Mutex<Vec<(u64, usize, usize)>>,
     }
 
     // SAFETY: `ram_ptr` owns an anonymous `mmap` region valid until `Drop`; Hypervisor APIs
@@ -374,33 +516,10 @@ mod darwin {
     unsafe impl Sync for HvfArm64Vm {}
 
     impl HvfArm64Vm {
-        /// Create an HVF VM with canonical guest RAM at `CORE_VMM_RAM_BASE_GPA` and GICv3.
-        pub fn create(memory_bytes: u64) -> Result<Self, String> {
-            Self::create_with_hotplug(memory_bytes, memory_bytes)
-        }
-
-        /// Create an HVF VM with base RAM plus a sparse, initially unmapped `virtio-mem` region
-        /// so a smaller host never commits or Stage-2-maps unused elastic capacity (`M22-3`).
-        pub fn create_with_hotplug(
-            memory_bytes: u64,
-            max_memory_bytes: u64,
-        ) -> Result<Self, String> {
-            let aligned_len = ((memory_bytes.max(64 * 1024 * 1024) as usize) + (2 * 1024 * 1024 - 1))
-                & !(2 * 1024 * 1024 - 1);
-            let sec = CORE_VMM_VIRTIO_MEM_SECTION_BYTES as usize;
-            let extra_raw = max_memory_bytes.saturating_sub(aligned_len as u64) as usize;
-            // SAFETY: Queries Apple Silicon maximum supported IPA width before allocating/mapping.
-            let ipa_bits = unsafe {
-                let mut max_ipa = 0u32;
-                if hv_vm_config_get_max_ipa_size(&mut max_ipa) == HV_SUCCESS && max_ipa >= 36 {
-                    max_ipa.min(40)
-                } else {
-                    36
-                }
-            };
-            let max_hp_for_ipa = (1u64 << ipa_bits).saturating_sub(CORE_VMM_VIRTIO_MEM_BASE_GPA);
-            let clamped_extra = extra_raw.min(max_hp_for_ipa as usize);
-            let hotplug_len = (clamped_extra / sec) * sec;
+        /// Create an HVF VM whose guest has addresses of `ipa_bits`, base memory of `memory_bytes` at `CORE_VMM_RAM_BASE_GPA`, a GICv3 and a sparse, initially unmapped `virtio-mem` region of `hotplug_bytes`, so that a smaller host never commits or maps unused elastic capacity (`M22-3`). The caller aligns both sizes and has them end within the addresses.
+        pub fn create(memory_bytes: u64, hotplug_bytes: u64, ipa_bits: u32) -> Result<Self, String> {
+            let aligned_len = memory_bytes as usize;
+            let hotplug_len = hotplug_bytes as usize;
             // SAFETY: Allocates anonymous read-write page-aligned memory and initializes HVF VM + GICv3.
             unsafe {
                 let ptr = libc::mmap(
@@ -439,7 +558,15 @@ mod darwin {
                     libc::munmap(ptr, aligned_len);
                     return Err("hv_vm_config_create returned null".into());
                 }
-                let _ = hv_vm_config_set_ipa_size(cfg, ipa_bits);
+                let ipa_set = check_hv("hv_vm_config_set_ipa_size", hv_vm_config_set_ipa_size(cfg, ipa_bits));
+                if let Err(e) = ipa_set {
+                    os_release(cfg);
+                    if !hotplug_ptr.is_null() {
+                        libc::munmap(hotplug_ptr.cast(), hotplug_len);
+                    }
+                    libc::munmap(ptr, aligned_len);
+                    return Err(e);
+                }
                 let ipa_granule = try_set_4kb_ipa_granule(cfg);
                 let cr = hv_vm_create(cfg);
                 os_release(cfg);
@@ -504,8 +631,54 @@ mod darwin {
                         hotplug_plugged_2m: vec![false; hp_blocks],
                         hotplug_dirty_4k: vec![false; hp_4k],
                     }),
+                    read_only: Mutex::default(),
                 })
             }
+        }
+
+        /// Let the guest read the first `len` bytes of `file` at `gpa`, in the memory in which the host caches the file. What the guest writes there is reported like a write to a device.
+        ///
+        /// # Errors
+        ///
+        /// If the hypervisor refuses.
+        pub fn map_image(&self, gpa: u64, file: &File, len: usize) -> Result<(), String> {
+            // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("map an image of {len} bytes: {}", std::io::Error::last_os_error()));
+            }
+            self.show(gpa, ptr, len)
+        }
+
+        /// Let the guest read `content` at `gpa`, in memory of its own, so that it may load any number of bytes at once. A hypervisor cannot tell a device what a load of a pair of registers asks for. What the guest writes there is reported like a write to a device.
+        ///
+        /// # Errors
+        ///
+        /// If the hypervisor refuses, or `content` has more than [`CORE_VMM_DEVICE_STRIDE`] bytes, which is the length of the memory.
+        pub fn map_content(&self, gpa: u64, content: &[u8]) -> Result<(), String> {
+            let len = CORE_VMM_DEVICE_STRIDE;
+            if content.len() > len {
+                return Err(format!("{} bytes do not fit in {len}", content.len()));
+            }
+            // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("map {len} bytes for the guest to read: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: the mapping is longer than `content`, and nothing else has it.
+            unsafe { ptr::copy_nonoverlapping(content.as_ptr(), ptr.cast::<u8>(), content.len()) };
+            self.show(gpa, ptr, len)
+        }
+
+        /// Let the guest read the `len` bytes at `ptr`, which are a mapping that from here on lasts as long as the VM.
+        fn show(&self, gpa: u64, ptr: *mut c_void, len: usize) -> Result<(), String> {
+            self.read_only.lock().map_err(|_| "a thread panicked while it mapped memory")?.push((gpa, ptr as usize, len));
+            // SAFETY: the region is a mapping of its length that is unmapped only with the VM.
+            check_hv("hv_vm_map(read only)", unsafe { hv_vm_map(ptr, gpa, len, HV_MEMORY_READ | HV_MEMORY_EXEC) })
         }
 
         pub fn hotplug_base_gpa(&self) -> u64 {
@@ -601,18 +774,44 @@ mod darwin {
             Ok(())
         }
 
-        /// Advise XNU to reclaim one guest `4 KiB`-aligned page (for `virtio-balloon`).
-        pub fn reclaim_guest_page(&self, gpa: u64) {
-            if let Ok(off) = self.gpa_to_off(gpa & !0x3fff, 16_384) {
-                // SAFETY: Aligned 16 KiB host page inside owned base guest RAM.
-                unsafe {
-                    let _ = libc::madvise(
-                        self.ram_ptr.add(off).cast(),
-                        16_384,
-                        libc::MADV_FREE_REUSABLE,
-                    );
-                }
+        /// Size of one page of the host, in which XNU takes guest memory back.
+        pub fn host_page_size(&self) -> u64 {
+            HOST_PAGE_SIZE
+        }
+
+        /// Advise XNU that `[gpa, gpa + len)` of guest RAM is reusable (`MADV_FREE_REUSABLE`), for `virtio-balloon` inflate.
+        ///
+        /// `gpa` and `len` are multiples of the `16 KiB` host page and the range lies in base RAM or the `virtio-mem` region.
+        pub fn reclaim_host_frame(&self, gpa: u64, len: usize) -> Result<(), String> {
+            self.advise_host_frame(gpa, len, libc::MADV_FREE_REUSABLE, "MADV_FREE_REUSABLE")
+        }
+
+        /// Tell XNU that the guest uses `[gpa, gpa + len)` again (`MADV_FREE_REUSE`), before the guest touches it after a `virtio-balloon` deflate.
+        pub fn restore_host_frame(&self, gpa: u64, len: usize) -> Result<(), String> {
+            self.advise_host_frame(gpa, len, libc::MADV_FREE_REUSE, "MADV_FREE_REUSE")
+        }
+
+        fn advise_host_frame(
+            &self,
+            gpa: u64,
+            len: usize,
+            advice: libc::c_int,
+            name: &str,
+        ) -> Result<(), String> {
+            let page = HOST_PAGE_SIZE;
+            if !gpa.is_multiple_of(page) || !(len as u64).is_multiple_of(page) {
+                return Err(format!("{name} range 0x{gpa:x}+{len} is not host-page aligned"));
             }
+            let (base, off, _) = self.gpa_to_ptr_off(gpa, len)?;
+            // SAFETY: `gpa_to_ptr_off` bounds `[base + off, base + off + len)` inside one owned anonymous mapping.
+            let rc = unsafe { libc::madvise(base.add(off).cast(), len, advice) };
+            if rc != 0 {
+                return Err(format!(
+                    "madvise({name}) 0x{gpa:x}+{len}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
 
         pub fn ram_base_gpa(&self) -> u64 {
@@ -1022,6 +1221,50 @@ mod darwin {
             Ok(())
         }
 
+        /// Evict the whole IPA granule that holds `gpa`: one `4 KiB` page when the VM has `4 KiB` granules, else the four sub-pages of a `16 KiB` granule, of which the last takes the `16 KiB` host page away. A part of a `16 KiB` granule cannot be unmapped alone, so a granule is never left half out.
+        pub fn evict_granule(&self, gpa: u64) -> Result<(), String> {
+            let granule = self.ipa_granule_bytes;
+            let base = gpa & !(granule - 1);
+            for sub in 0..granule / 4096 {
+                self.evict_4kb_subpage(base + sub * 4096)?;
+            }
+            Ok(())
+        }
+
+        /// Put the whole content of an evicted IPA granule back, `data` being the granule.
+        ///
+        /// With `16 KiB` granules the page is filled in the host mapping before `hv_vm_map` gives it to the guest, so no vCPU sees a granule of which only some sub-pages are back. Errors when `data` is not exactly one granule or the granule is mapped already.
+        pub fn fault_in_granule(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+            let granule = self.ipa_granule_bytes;
+            if data.len() as u64 != granule {
+                return Err(format!("fault_in_granule expects {granule} bytes, got {}", data.len()));
+            }
+            if granule == 4096 {
+                return self.fault_in_4kb_subpage(gpa, data);
+            }
+            let base = gpa & !(granule - 1);
+            let off = self.gpa_to_off(base, granule as usize)?;
+            let host_idx = off / 16_384;
+            let mut meta = self.meta.lock().map_err(|_| "meta poisoned".to_string())?;
+            if meta.host_16k_mapped[host_idx] {
+                return Err(format!("granule 0x{base:x} is mapped already"));
+            }
+            // SAFETY: `off` is a 16 KiB-aligned offset inside the guest RAM mapping, checked above.
+            let host_ptr = unsafe { self.ram_ptr.add(off) };
+            // SAFETY: Marks the evicted host page reusable before it is written.
+            let _ = unsafe { libc::madvise(host_ptr.cast(), 16_384, libc::MADV_FREE_REUSE) };
+            // SAFETY: `data` is 16 KiB and the destination is the host page of this granule.
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), host_ptr, 16_384) };
+            // SAFETY: Re-maps the filled host page into guest IPA space.
+            check_hv(
+                "hv_vm_map(16k-granule)",
+                unsafe { hv_vm_map(host_ptr.cast(), base, 16_384, HV_MEMORY_RWX) },
+            )?;
+            meta.host_16k_mapped[host_idx] = true;
+            meta.subpage_prot[host_idx * 4..host_idx * 4 + 4].fill(HV_MEMORY_RWX as u8);
+            Ok(())
+        }
+
         pub fn set_spi(&self, intid: u32, level: bool) -> Result<(), String> {
             // SAFETY: Thread-safe Hypervisor.framework SPI assertion call for INTID >= 32.
             check_hv("hv_gic_set_spi", unsafe { hv_gic_set_spi(intid, level) })
@@ -1131,11 +1374,18 @@ mod darwin {
                     let _ = hv_vm_unmap(self.hotplug_base_gpa, self.hotplug_len);
                 }
                 let _ = hv_vm_unmap(self.ram_base_gpa, self.ram_len);
+                let read_only = self.read_only.get_mut().map(std::mem::take).unwrap_or_default();
+                for &(gpa, _, len) in &read_only {
+                    let _ = hv_vm_unmap(gpa, len);
+                }
                 let _ = hv_vm_destroy();
                 if !self.hotplug_ptr.is_null() {
                     let _ = libc::munmap(self.hotplug_ptr.cast(), self.hotplug_len);
                 }
                 let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
+                for (_, mapped, len) in read_only {
+                    let _ = libc::munmap(mapped as *mut c_void, len);
+                }
             }
         }
     }
@@ -1145,10 +1395,12 @@ mod darwin {
         vcpu: u64,
         exit_ptr: *mut HvVcpuExit,
         vcpu_index: u32,
+        maskable: HvfMaskableIdRegs,
     }
 
     impl HvfArm64Vcpu {
         pub fn create(vcpu_index: u32, baseline: Option<&Arm64FeatureBaseline>) -> Result<Self, String> {
+            let maskable = hvf_maskable_id_regs(&macos_version()?)?;
             let mut vcpu = 0u64;
             let mut exit_ptr: *mut HvVcpuExit = ptr::null_mut();
             // SAFETY: Creates one vCPU on the current thread inside the process-wide HVF VM.
@@ -1159,6 +1411,7 @@ mod darwin {
                 vcpu,
                 exit_ptr,
                 vcpu_index,
+                maskable,
             };
             // Set canonical KVM-compatible MPIDR_EL1 affinity (16 vCPUs per Aff0 cluster).
             let _ = me.set_sys_reg(
@@ -1166,22 +1419,48 @@ mod darwin {
                 0x8000_0000 | fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(vcpu_index),
             );
             if let Some(b) = baseline {
-                let _ = me.apply_feature_baseline(b);
+                me.apply_feature_baseline(b)?;
             }
             Ok(me)
+        }
+
+        /// Hide what `reg` names from the guest, or fail.
+        fn clear_id_reg(&self, reg: u32) -> Result<(), String> {
+            if self.get_sys_reg(reg)? == 0 {
+                return Ok(());
+            }
+            self.set_sys_reg(reg, 0)?;
+            match self.get_sys_reg(reg)? {
+                0 => Ok(()),
+                left => Err(format!("hv_vcpu_set_sys_reg(0x{reg:x}, 0) left 0x{left:x}")),
+            }
+        }
+
+        /// What the guest of this vCPU sees of the features that the framework does not trap.
+        pub fn untrapped_features(&self) -> Result<UntrappedFeatures, String> {
+            let late = if self.maskable.late {
+                Some(LateIdRegs {
+                    id_aa64isar2_el1: self.get_sys_reg(HV_SYS_REG_ID_AA64ISAR2_EL1)?,
+                    id_aa64pfr2_el1: self.get_sys_reg(HV_SYS_REG_ID_AA64PFR2_EL1)?,
+                    id_aa64mmfr3_el1: self.get_sys_reg(HV_SYS_REG_ID_AA64MMFR3_EL1)?,
+                    id_aa64mmfr4_el1: self.get_sys_reg(HV_SYS_REG_ID_AA64MMFR4_EL1)?,
+                })
+            } else {
+                None
+            };
+            Ok(UntrappedFeatures::new(self.get_sys_reg(HV_SYS_REG_ID_AA64PFR1_EL1)?, late))
         }
 
         pub fn raw_handle(&self) -> u64 {
             self.vcpu
         }
 
-        fn apply_id_reg_nibblewise(&self, reg: u32, target: u64) {
+        /// Set each field of the register that the framework lets the VMM choose. [`Self::untrapped_features`] tells what came of it for the fields that decide where the guest may move.
+        fn apply_id_reg_nibblewise(&self, reg: u32, target: u64) -> Result<(), String> {
             if self.set_sys_reg(reg, target).is_ok() {
-                return;
+                return Ok(());
             }
-            let Ok(mut cur) = self.get_sys_reg(reg) else {
-                return;
-            };
+            let mut cur = self.get_sys_reg(reg)?;
             for i in 0..16u32 {
                 let shift = i * 4;
                 let mask = 0xfu64 << shift;
@@ -1192,17 +1471,34 @@ mod darwin {
                     }
                 }
             }
+            Ok(())
         }
 
         pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64PFR0_EL1, b.id_aa64pfr0_el1);
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
-            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
+            let sve = (self.get_sys_reg(HV_SYS_REG_ID_AA64PFR0_EL1)? >> 32) & 0xf;
+            let sme = (self.get_sys_reg(HV_SYS_REG_ID_AA64PFR1_EL1)? >> 24) & 0xf;
+            if self.maskable.sve_and_sme && (sve != 0 || sme != 0) {
+                self.clear_id_reg(HV_SYS_REG_ID_AA64ZFR0_EL1)?;
+                self.clear_id_reg(HV_SYS_REG_ID_AA64SMFR0_EL1)?;
+            }
+            if self.maskable.late {
+                for reg in [
+                    HV_SYS_REG_ID_AA64ISAR2_EL1,
+                    HV_SYS_REG_ID_AA64PFR2_EL1,
+                    HV_SYS_REG_ID_AA64MMFR3_EL1,
+                    HV_SYS_REG_ID_AA64MMFR4_EL1,
+                ] {
+                    self.clear_id_reg(reg)?;
+                }
+            }
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64PFR0_EL1, b.id_aa64pfr0_el1)?;
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1)?;
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1)?;
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1)?;
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1)?;
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1)?;
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1)?;
+            self.apply_id_reg_nibblewise(HV_SYS_REG_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1)?;
             Ok(())
         }
 
@@ -1370,9 +1666,25 @@ mod darwin {
                 midr_el1: self.get_sys_reg(HV_SYS_REG_MIDR_EL1)?,
                 cntv_ctl_el0: self.get_sys_reg(HV_SYS_REG_CNTV_CTL_EL0)?,
                 cntv_cval_el0: self.get_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0)?,
+                cntvct_el0: Some(host_counter().wrapping_sub(self.counter_offset()?)),
             })
         }
 
+        /// What `CNTVCT_EL0` of this vCPU is behind [`host_counter`].
+        pub fn counter_offset(&self) -> Result<u64, String> {
+            let mut offset = 0u64;
+            // SAFETY: `offset` is writable, and this is the thread of the vCPU.
+            check_hv("hv_vcpu_get_vtimer_offset", unsafe { hv_vcpu_get_vtimer_offset(self.vcpu, &mut offset) })?;
+            Ok(offset)
+        }
+
+        /// Set [`Self::counter_offset`]. Every vCPU of a VM needs the same, since the framework keeps one for each and the guest expects one counter.
+        pub fn set_counter_offset(&self, offset: u64) -> Result<(), String> {
+            // SAFETY: This is the thread of the vCPU.
+            check_hv("hv_vcpu_set_vtimer_offset", unsafe { hv_vcpu_set_vtimer_offset(self.vcpu, offset) })
+        }
+
+        /// Give the vCPU its saved state. The counter is not part of it: [`Self::set_counter_offset`] comes first.
         pub fn restore_state(&self, st: &Arm64VcpuState) -> Result<(), String> {
             for (i, &val) in st.x.iter().take(31).enumerate() {
                 self.set_reg(i as u32, val)?;
@@ -1418,13 +1730,8 @@ mod darwin {
             self.set_sys_reg(HV_SYS_REG_AFSR1_EL1, st.afsr1_el1)?;
             let _ = self.set_sys_reg(HV_SYS_REG_MPIDR_EL1, st.mpidr_el1);
             let _ = self.set_sys_reg(HV_SYS_REG_MIDR_EL1, st.midr_el1);
-            let cval = if (st.cntv_ctl_el0 & 1) != 0 {
-                0u64
-            } else {
-                st.cntv_cval_el0
-            };
-            let _ = self.set_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0, cval);
-            let _ = self.set_sys_reg(HV_SYS_REG_CNTV_CTL_EL0, st.cntv_ctl_el0);
+            self.set_sys_reg(HV_SYS_REG_CNTV_CVAL_EL0, st.cntv_cval_el0)?;
+            self.set_sys_reg(HV_SYS_REG_CNTV_CTL_EL0, st.cntv_ctl_el0)?;
             // Unmask vtimer delivery immediately after restoring cross-OS timer state.
             let _ = unsafe { hv_vcpu_set_vtimer_mask(self.vcpu, false) };
             Ok(())
@@ -1521,7 +1828,7 @@ mod darwin {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use darwin::{HvfArm64Vcpu, HvfArm64Vm};
+pub use darwin::{HvfArm64Vcpu, HvfArm64Vm, host_asleep, host_counter};
 
 #[cfg(test)]
 mod tests {

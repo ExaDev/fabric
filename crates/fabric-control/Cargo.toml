@@ -12,11 +12,16 @@ workspace = true
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 async-trait.workspace = true
 blake3.workspace = true
+curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
+getrandom.workspace = true
 minicbor.workspace = true
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 serde.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

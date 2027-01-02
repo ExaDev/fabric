@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 description = "Golden vector round-trip tests and 17-trait contract verification suite for Fabric"
 
+# A process enters the jail of a VMM only while it has one thread.
+[[test]]
+name = "core_vmm_jail"
+harness = false
+
 [lints]
 workspace = true
 
@@ -36,9 +41,24 @@ fabric-linux-ffi = { path = "../fabric-linux-ffi" }
 fabric-remexec-preload = { path = "../fabric-remexec-preload" }
 fabric-cuda-shim = { path = "../fabric-cuda-shim" }
 tempfile = "3"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-blocking-client"] }
 serde_json.workspace = true
+cascade-leasefs.workspace = true
+overwire.workspace = true
+remexec.workspace = true
+wire-mesh-kernel.workspace = true
+wire-mesh-tokio.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "74026600a0080777afd4cbe5d2bd07d795579c4d" }
-remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "1adc68fb6f83b8981e728ff9cb7c76b897ad4ca6" }
-devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "75192927059c71fec87dd538fb449cf20d5e2a23" }
+ocishim.workspace = true
+sockbridge.workspace = true
+devlease.workspace = true
+linkd-fabric.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+memchr = "2"
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

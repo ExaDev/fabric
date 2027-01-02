@@ -12,7 +12,6 @@ use fabric_schema::lease::{Digest32, FencingToken};
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 
-pub const PEERING_GRANT_AAD: &[u8] = b"fabric/control/peering-grant/v1";
 pub const OFFLINE_QUOTE_AAD: &[u8] = b"fabric/control/offline-quote/v1";
 
 /// Enforces non-transitive cross-fabric peering (`peering_hop = 0`), region residency, and
@@ -30,21 +29,7 @@ impl PeeringGrantRegistry {
         peer_signer: (HostId, VerifyingKey),
         now_ms: u64,
     ) -> FabricResult<PeeringGrant> {
-        let mut keys = BTreeMap::new();
-        keys.insert(issuer_signer.0, issuer_signer.1);
-        keys.insert(peer_signer.0, peer_signer.1);
-        env.verify_ed25519_all(&keys, &[issuer_signer.0, peer_signer.0], PEERING_GRANT_AAD)?;
-
-        let grant: PeeringGrant = minicbor::decode(&env.payload)
-            .map_err(|e| FabricError::InvalidState(format!("decode PeeringGrant: {e}")))?;
-        grant.validate(now_ms)?;
-
-        if grant.issuer_fabric_id == grant.peer_fabric_id {
-            return Err(FabricError::Denied(
-                "PeeringGrant cannot target same fabric_id (spoof rejected)".into(),
-            ));
-        }
-
+        let grant = PeeringGrant::verify(env, issuer_signer, peer_signer, now_ms)?;
         let mut guard = self
             .grants
             .lock()
@@ -53,6 +38,9 @@ impl PeeringGrantRegistry {
         Ok(grant)
     }
 
+    /// A grant between the two fabrics that is valid at `now_ms` and allows `target_region`.
+    ///
+    /// Any one such grant is enough, so an expired grant does not stand in the way of its renewal. Fails with the reason that ruled out the last grant of the pair, or with `Denied` when there is none.
     pub fn authorize_cross_fabric_route(
         &self,
         src_fabric: FabricId,
@@ -70,27 +58,32 @@ impl PeeringGrantRegistry {
             .grants
             .lock()
             .map_err(|_| FabricError::Transport("peering registry lock poisoned".into()))?;
+        let mut refusal = FabricError::Denied(format!(
+            "no active PeeringGrant between {} and {}",
+            src_fabric.to_hex(),
+            dst_fabric.to_hex()
+        ));
         for g in guard.values() {
             let pair_match = (g.issuer_fabric_id == src_fabric && g.peer_fabric_id == dst_fabric)
                 || (g.issuer_fabric_id == dst_fabric && g.peer_fabric_id == src_fabric);
             if !pair_match {
                 continue;
             }
-            g.validate(now_ms)?;
+            if let Err(e) = g.validate(now_ms) {
+                refusal = e.into();
+                continue;
+            }
             if !g.residency_allow.is_empty()
                 && !g.residency_allow.iter().any(|r| r == target_region)
             {
-                return Err(FabricError::Denied(format!(
+                refusal = FabricError::Denied(format!(
                     "cross-fabric route to region '{target_region}' violates grant residency_allow"
-                )));
+                ));
+                continue;
             }
             return Ok(g.clone());
         }
-        Err(FabricError::Denied(format!(
-            "no active PeeringGrant between {} and {}",
-            src_fabric.to_hex(),
-            dst_fabric.to_hex()
-        )))
+        Err(refusal)
     }
 
     pub fn validate_residency_placement(eligible_hosts: usize, k: usize, m: usize) -> FabricResult<()> {

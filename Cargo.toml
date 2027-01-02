@@ -33,6 +33,7 @@ repository = "https://github.com/ExaDev/fabric"
 [workspace.dependencies]
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 blake3 = "1.5"
+curve25519-dalek = { version = "4", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "zeroize"] }
 rustix = { version = "1", features = ["time"] }
 serde = { version = "1", features = ["derive"] }
@@ -40,14 +41,29 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 async-trait = "0.1"
 zeroize = { version = "1", features = ["derive", "alloc"] }
+getrandom = "0.4"
 syn = { version = "2", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 cargo_metadata = "0.19"
 clap = { version = "4", features = ["derive"] }
+ext4-view = { version = "1.0.0", features = ["std"] }
 vm-fdt = "0.3"
 vm-memory = "0.18"
+
+# The standalone libraries. Each repository is pinned to one revision here and nowhere else, because Cargo builds two revisions of one repository as two crates with different types.
+cascade-leasefs = { git = "https://github.com/ExaDev/cascade.git", rev = "7a8745f8c98a86b2bd2fea527e956f08af1875b9" }
+cascade-presenter-fuse = { git = "https://github.com/ExaDev/cascade.git", rev = "7a8745f8c98a86b2bd2fea527e956f08af1875b9", default-features = false }
+devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "a1ce3eef00a7f9e30658147742b0ea09735ac99f" }
+fabric-stub-exec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
+linkd-fabric = { git = "https://github.com/Mearman/linkd.git", rev = "649cca0eb9e18c36ba01468c9c3d60286f78a1c2" }
+ocishim = { git = "https://github.com/ExaDev/ocishim.git", rev = "d70591df460e8fd307edcbdac5a07adc7ebf1c29" }
+overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "360ff84aee64f545d03ad48e70e8dbb13c10b2cd" }
+remexec = { git = "https://github.com/ExaDev/remexec.git", rev = "e4d685022ad583ff1a333c783e3d234d18d9c03c" }
+sockbridge = { git = "https://github.com/ExaDev/sockbridge.git", rev = "144730e3d5ef1e4a0626eb608d380bc9de574055" }
+wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "3e3966233e4891ebc65b0d236a2f3e7e904cff57" }
+wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "3e3966233e4891ebc65b0d236a2f3e7e904cff57" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -58,3 +74,9 @@ dbg_macro = "deny"
 [patch."https://github.com/ExaDev/fabric.git"]
 fabric-schema = { path = "crates/fabric-schema" }
 fabric-traits = { path = "crates/fabric-traits" }
+
+# Two hosts count as directly linked when a signed request is answered within the 2 ms of `DIRECT_LINK_RTT`. Without optimisation the two signatures and their checks alone take longer than that.
+[profile.dev.package]
+curve25519-dalek.opt-level = 3
+ed25519-dalek.opt-level = 3
+sha2.opt-level = 3

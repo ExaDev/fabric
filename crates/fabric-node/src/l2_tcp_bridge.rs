@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
 
 pub const L2_GUEST_MAC: [u8; 6] = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0x01];
 pub const L2_GW_MAC: [u8; 6] = [0x02, 0xfa, 0xb0, 0x00, 0x00, 0xfe];
@@ -267,14 +268,25 @@ impl TxSeg {
     }
 }
 
+/// How a stream to a guest ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The client or the program ended it.
+    Whole,
+    /// The microVM was lost, and with it an unknown part of what was sent.
+    Lost,
+}
+
 /// Bridge an async client stream (`AsyncRead + AsyncWrite`) to guest `10.200.0.42:<dst_port>`
-/// over a reconnectable framed Ethernet transport (`[u32 LE len][eth frame]`).
-pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
+/// over a reconnectable framed Ethernet transport (`[u32 LE len][eth frame]`). `established_to` is told when the guest accepts the connection.
+pub(crate) async fn bridge_l2_tcp_stream<S, T, F, Fut>(
     mut client: S,
     dst_port: u16,
     initial_eth: T,
     mut reconnect: F,
-) where
+    mut established_to: Option<oneshot::Sender<()>>,
+) -> Ended
+where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     T: AsyncRead + AsyncWrite + Unpin + Send,
     F: FnMut() -> Fut + Send,
@@ -288,7 +300,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
     let mut peer_win: usize = 65_535;
     let mut established = false;
     let mut client_eof = false;
-    let mut fin_sent = false;
+    let mut guest_eof = false;
     let mut eth_opt: Option<T> = Some(initial_eth);
     let mut tx_q: VecDeque<TxSeg> = VecDeque::new();
     let mut inflight_bytes: usize = 0;
@@ -312,7 +324,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                 tokio::time::sleep(Duration::from_millis(RECONNECT_RETRY_MS)).await;
             }
             let Some(mut s) = restored else {
-                break;
+                return Ended::Lost;
             };
             // Upon reconnect, immediately re-transmit oldest un-acked segment or send a keepalive ACK
             // so the guest re-learns the active host path immediately.
@@ -351,7 +363,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
             _ = tick.tick() => {
                 if !established {
                     if syn_started.elapsed() > Duration::from_secs(SYN_TIMEOUT_SECS) {
-                        break;
+                        return Ended::Lost;
                     }
                     if last_syn_tx.elapsed() >= Duration::from_millis(SYN_RETRANSMIT_MS) {
                         let syn = build_eth_ipv4_tcp(src_port, dst_port, iss, 0, TCP_SYN, 65_535, &[]);
@@ -362,7 +374,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                     }
                 } else {
                     if last_peer_activity.elapsed() > Duration::from_secs(PEER_IDLE_TIMEOUT_SECS) {
-                        break;
+                        return Ended::Lost;
                     }
                     if let Some(front) = tx_q.front_mut() {
                         if front.last_sent.elapsed() >= Duration::from_millis(RETRANSMIT_MS) {
@@ -387,28 +399,25 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                 match cli_res {
                     Ok(0) | Err(_) => {
                         client_eof = true;
-                        if !fin_sent {
-                            fin_sent = true;
-                            let seq = snd_nxt;
-                            snd_nxt = snd_nxt.wrapping_add(1);
-                            let fin = build_eth_ipv4_tcp(
-                                src_port,
-                                dst_port,
-                                seq,
-                                rcv_nxt,
-                                TCP_FIN | TCP_ACK,
-                                65_535,
-                                &[],
-                            );
-                            tx_q.push_back(TxSeg {
-                                seq,
-                                flags: TCP_FIN | TCP_ACK,
-                                payload: Vec::new(),
-                                last_sent: Instant::now(),
-                            });
-                            if write_eth_frame(eth, &fin).await.is_err() {
-                                eth_opt = None;
-                            }
+                        let seq = snd_nxt;
+                        snd_nxt = snd_nxt.wrapping_add(1);
+                        let fin = build_eth_ipv4_tcp(
+                            src_port,
+                            dst_port,
+                            seq,
+                            rcv_nxt,
+                            TCP_FIN | TCP_ACK,
+                            65_535,
+                            &[],
+                        );
+                        tx_q.push_back(TxSeg {
+                            seq,
+                            flags: TCP_FIN | TCP_ACK,
+                            payload: Vec::new(),
+                            last_sent: Instant::now(),
+                        });
+                        if write_eth_frame(eth, &fin).await.is_err() {
+                            eth_opt = None;
                         }
                     }
                     Ok(n) => {
@@ -461,7 +470,7 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                 last_peer_activity = Instant::now();
                 peer_win = usize::from(seg.window);
                 if (seg.flags & TCP_RST) != 0 {
-                    break;
+                    return Ended::Lost;
                 }
                 if !established {
                     if (seg.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
@@ -470,6 +479,10 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                         snd_una = seg.ack;
                         rcv_nxt = seg.seq.wrapping_add(1);
                         established = true;
+                        if let Some(established_to) = established_to.take() {
+                            // Nobody may be waiting for it any more.
+                            let _ = established_to.send(());
+                        }
                         let ack_pkt = build_eth_ipv4_tcp(
                             src_port,
                             dst_port,
@@ -495,9 +508,6 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                         } else {
                             break;
                         }
-                    }
-                    if client_eof && fin_sent && tx_q.is_empty() {
-                        break;
                     }
                 }
                 let mut send_ack = false;
@@ -526,21 +536,14 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                 }
                 if (seg.flags & TCP_FIN) != 0 {
                     let fin_seq = seg.seq.wrapping_add(seg.payload.len() as u32);
-                    if fin_seq == rcv_nxt {
+                    if !guest_eof && fin_seq == rcv_nxt {
+                        guest_eof = true;
                         rcv_nxt = rcv_nxt.wrapping_add(1);
-                        let ack_pkt = build_eth_ipv4_tcp(
-                            src_port,
-                            dst_port,
-                            snd_nxt,
-                            rcv_nxt,
-                            TCP_ACK,
-                            65_535,
-                            &[],
-                        );
-                        let _ = write_eth_frame(eth, &ack_pkt).await;
+                        // A client that is gone is found when it is read from.
                         let _ = client.shutdown().await;
-                        break;
                     }
+                    // The guest sends it again until it is acknowledged.
+                    send_ack = true;
                 }
                 if send_ack {
                     let ack_pkt = build_eth_ipv4_tcp(
@@ -556,17 +559,23 @@ pub async fn bridge_l2_tcp_stream<S, T, F, Fut>(
                         eth_opt = None;
                     }
                 }
+                // Each side may send on after the other has finished.
+                if guest_eof && client_eof && tx_q.is_empty() {
+                    break;
+                }
             }
         }
     }
+    Ended::Whole
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use tokio::io::duplex;
+    use tokio::io::{DuplexStream, duplex};
     use tokio::sync::Mutex;
+    use tokio::task::JoinHandle;
 
     #[test]
     fn checksum_and_arp_and_tcp_roundtrip_encode() {
@@ -591,6 +600,103 @@ mod tests {
         assert_eq!(&reply[28..32], &L2_GW_IP);
     }
 
+    /// A frame from port 22 of the guest to `dst_port` of the gateway.
+    fn guest_tcp(dst_port: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let tcp_len = 20 + payload.len();
+        let ip_len = 20 + tcp_len;
+        let mut tcp = vec![0u8; tcp_len];
+        tcp[0..2].copy_from_slice(&22u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        tcp[20..].copy_from_slice(payload);
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&L2_GUEST_IP);
+        ip[16..20].copy_from_slice(&L2_GW_IP);
+        let mut eth = vec![0u8; (14 + ip_len).max(60)];
+        eth[0..6].copy_from_slice(&L2_GW_MAC);
+        eth[6..12].copy_from_slice(&L2_GUEST_MAC);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+        eth[14..34].copy_from_slice(&ip);
+        eth[34..34 + tcp.len()].copy_from_slice(&tcp);
+        eth
+    }
+
+    /// The program in a guest that has taken a connection, and how far it is.
+    struct Program {
+        eth: DuplexStream,
+        port: u16,
+        seq: u32,
+        ack: u32,
+    }
+
+    impl Program {
+        async fn send(&mut self, flags: u8, payload: &[u8]) {
+            write_eth_frame(&mut self.eth, &guest_tcp(self.port, self.seq, self.ack, flags | TCP_ACK, payload)).await.unwrap();
+            self.seq += u32::try_from(payload.len()).unwrap() + u32::from(flags & (TCP_SYN | TCP_FIN) != 0);
+        }
+
+        /// The next bytes of the client, or nothing once it has finished. They are acknowledged.
+        async fn receive(&mut self) -> Vec<u8> {
+            loop {
+                let frame = read_eth_frame(&mut self.eth).await.unwrap();
+                let segment = parse_eth_ipv4_tcp(&frame).unwrap();
+                let is_end = segment.flags & TCP_FIN != 0;
+                if segment.seq == self.ack && (is_end || !segment.payload.is_empty()) {
+                    self.ack += u32::try_from(segment.payload.len()).unwrap() + u32::from(is_end);
+                    self.send(0, &[]).await;
+                    return segment.payload.to_vec();
+                }
+            }
+        }
+    }
+
+    /// A client whose connection the program in a guest has taken.
+    async fn connected() -> (DuplexStream, Program, JoinHandle<Ended>) {
+        let (client, near) = duplex(1024);
+        let (to_guest, mut eth) = duplex(1024);
+        let bridge = tokio::spawn(bridge_l2_tcp_stream(near, 22, to_guest, || async { None }, None));
+        let frame = read_eth_frame(&mut eth).await.unwrap();
+        let syn = parse_eth_ipv4_tcp(&frame).unwrap();
+        let mut program = Program { eth, port: syn.src_port, seq: 5000, ack: syn.seq + 1 };
+        program.send(TCP_SYN, &[]).await;
+        (client, program, bridge)
+    }
+
+    #[tokio::test]
+    async fn a_client_that_has_finished_gets_the_whole_answer() {
+        let (mut client, mut program, bridge) = connected().await;
+        client.write_all(b"question").await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(program.receive().await, b"question");
+        assert_eq!(program.receive().await, b"");
+        program.send(TCP_PSH, b"the whole ").await;
+        program.send(TCP_PSH, b"answer").await;
+        program.send(TCP_FIN, &[]).await;
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert_eq!(answer, "the whole answer");
+        assert_eq!(bridge.await.unwrap(), Ended::Whole);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_has_finished_gets_the_rest_from_its_client() {
+        let (mut client, mut program, bridge) = connected().await;
+        program.send(TCP_FIN, &[]).await;
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        client.write_all(b"the rest").await.unwrap();
+        assert_eq!(program.receive().await, b"the rest");
+        client.shutdown().await.unwrap();
+        assert_eq!(program.receive().await, b"");
+        assert_eq!(bridge.await.unwrap(), Ended::Whole);
+    }
+
     #[tokio::test]
     async fn l2_tcp_bridge_survives_mid_stream_reconnect_and_retransmit() {
         let (mut cli_app, cli_bridge) = duplex(16 * 1024);
@@ -603,37 +709,9 @@ mod tests {
             bridge_l2_tcp_stream(cli_bridge, 22, eth_b1, move || {
                 let rc = Arc::clone(&r_clone);
                 async move { rc.lock().await.take() }
-            })
+            }, None)
             .await;
         });
-
-        // Helper building guest -> gateway frame.
-        let guest_tcp = |dst_port: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]| {
-            let tcp_len = 20 + payload.len();
-            let ip_len = 20 + tcp_len;
-            let mut tcp = vec![0u8; tcp_len];
-            tcp[0..2].copy_from_slice(&22u16.to_be_bytes());
-            tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-            tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-            tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-            tcp[12] = 5 << 4;
-            tcp[13] = flags;
-            tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
-            tcp[20..].copy_from_slice(payload);
-            let mut ip = [0u8; 20];
-            ip[0] = 0x45;
-            ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
-            ip[9] = 6;
-            ip[12..16].copy_from_slice(&L2_GUEST_IP);
-            ip[16..20].copy_from_slice(&L2_GW_IP);
-            let mut eth = vec![0u8; (14 + ip_len).max(60)];
-            eth[0..6].copy_from_slice(&L2_GW_MAC);
-            eth[6..12].copy_from_slice(&L2_GUEST_MAC);
-            eth[12..14].copy_from_slice(&[0x08, 0x00]);
-            eth[14..34].copy_from_slice(&ip);
-            eth[34..34 + tcp.len()].copy_from_slice(&tcp);
-            eth
-        };
 
         // 1. Handshake on link 1.
         let syn_f = read_eth_frame(&mut eth_g1).await.unwrap();
@@ -672,13 +750,11 @@ mod tests {
         cli_app.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"pong");
 
-        // 5. Guest sends FIN to close cleanly.
-        write_eth_frame(
-            &mut eth_g2,
-            &guest_tcp(cli_port, g_iss + 5, retx.seq + 4, TCP_FIN | TCP_ACK, &[]),
-        )
-        .await
-        .unwrap();
+        // 5. Both close cleanly.
+        let mut program = Program { eth: eth_g2, port: cli_port, seq: g_iss + 5, ack: retx.seq + 4 };
+        program.send(TCP_FIN, &[]).await;
+        drop(cli_app);
+        assert_eq!(program.receive().await, b"");
         bridge_task.await.unwrap();
     }
 }

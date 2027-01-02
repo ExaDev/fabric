@@ -26,8 +26,8 @@ use fabric_node::workspace::{
 };
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp};
 use fabric_vmm::cloud_hypervisor::LiveKvmVmSpec;
+use fabric_vmm::guest_owner::OwnerStore;
 use tokio::net::{UdpSocket, UnixListener, UnixStream};
-use tokio::sync::Notify;
 
 #[tokio::test]
 async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
@@ -35,6 +35,7 @@ async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
     let tmp = tempfile::tempdir().unwrap();
     let dir_a = tmp.path().join("alpha");
     let dir_b = tmp.path().join("beta");
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let node_b = FabricDaemon::start(DaemonConfig {
@@ -69,7 +70,7 @@ async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
     assert!(node_a.resolve_fabric_dns("missing.fabric.internal").await.is_empty());
     assert_eq!(extract_fabric_node_label("Beta.Fabric.Internal"), Some("Beta"));
 
-    let shutdown = Arc::new(Notify::new());
+    let shutdown = Arc::new(fabric_node::stop_signal::StopSignal::default());
     let d_res = node_a.clone();
     let dns_addr = spawn_fabric_dns_server(
         "127.0.0.1:0".parse().unwrap(),
@@ -147,7 +148,7 @@ async fn gate_m14_dns_resolution_and_dhcp_mac_filter() {
     assert_eq!(&offer[16..20], &ack[16..20]);
     assert_eq!(&offer[16..19], &[10, 200, 0]);
 
-    shutdown.notify_waiters();
+    shutdown.stop();
     node_a.shutdown();
     node_b.shutdown();
 }
@@ -157,9 +158,9 @@ async fn gate_m14_auto_workspace_replication_hash_and_unmodified_configs() {
     let tmp = tempfile::tempdir().unwrap();
     let ws_a = tmp.path().join("ws-a");
     fs::create_dir_all(&ws_a).unwrap();
-    let h0 = compute_local_ws_hash(&ws_a).unwrap();
+    let h0 = compute_local_ws_hash(&ws_a, OwnerStore::Recorded).unwrap();
     fs::write(ws_a.join("auto.txt"), b"auto-sync-value").unwrap();
-    let h1 = compute_local_ws_hash(&ws_a).unwrap();
+    let h1 = compute_local_ws_hash(&ws_a, OwnerStore::Recorded).unwrap();
     assert_ne!(h0, h1);
 
     // Ensure serialization compatibility for WorkspaceBundleManifest + unmodified/virtio-gpu configs.
@@ -168,11 +169,14 @@ async fn gate_m14_auto_workspace_replication_hash_and_unmodified_configs() {
         mode: 0o644,
         digest: h1,
         size_bytes: 15,
+        owner: None,
     };
     let manifest = WorkspaceBundleManifest {
         workspace_id: Some("ws-auto".into()),
         root_digest: compute_workspace_root_digest(std::slice::from_ref(&entry)),
         files: vec![entry],
+        dirs: None,
+        owner: None,
     };
     let enc = minicbor::to_vec(&manifest).unwrap();
     let dec: WorkspaceBundleManifest = minicbor::decode(&enc).unwrap();

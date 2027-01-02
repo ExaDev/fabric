@@ -10,11 +10,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fabric_schema::clock::BootTime;
-use fabric_schema::guest_rpc::{GUEST_AGENT_VSOCK_PORT, GuestAgentReq, GuestAgentResp};
-use fabric_schema::identity::HostId;
+use fabric_schema::guest_rpc::{GuestAgentReq, GuestAgentResp};
+use fabric_schema::identity::{EndpointRecord, HostId};
 use fabric_schema::lease::Digest32;
-use fabric_traits::{FabricError, FabricResult};
+use fabric_schema::shadow_timing::SHADOW_RECOVERY_LIMIT_MS;
+use fabric_traits::{FabricError, FabricResult, QosClass};
 use minicbor::{Decode, Encode};
+use overwire::{VipMovedRecord, derive_vm_vip};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -22,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::net::UnixStream;
 
 use crate::daemon::{
-    FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp, read_framed_bytes,
+    DaemonVmInfo, FabricDaemon, PeerEntry, PeerFrameEnvelope, PeerFrameOp, read_framed_bytes,
     sign_peer_frame, write_framed_bytes,
 };
 use crate::durable_disk::{
@@ -34,7 +36,16 @@ use crate::failover::{
     ClusterVmLease, DEFAULT_VM_LEASE_TTL_MS, elect_standby_shadow,
     remote_lease_blocks_local_boot, should_take_over_expired_lease,
 };
-use crate::multipath::{VipMovedRecord, derive_vm_vip};
+use crate::lease_grant::{AUTHORITIES, LeaseKey};
+use crate::vm_lease::{Decided, vm_key};
+use crate::workload_groups::WorkloadGroup;
+#[cfg(unix)]
+use crate::output_hold::HeldStream;
+use crate::peer_link::check_sender;
+#[cfg(unix)]
+use crate::peer_link::PeerStream;
+#[cfg(unix)]
+use crate::resumable::{GuestReader, GuestWriter, new_stream_id};
 use crate::ssh_proxy::{VmTcpProxyReq, derive_vm_mac};
 #[cfg(target_os = "macos")]
 use crate::ssh_proxy::{format_mac, parse_macos_dhcpd_lease_ip};
@@ -63,56 +74,24 @@ fn hash_file_blocks(path: &std::path::Path) -> FabricResult<(u64, Vec<Digest32>)
     Ok((meta.len(), out))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub(crate) struct ClusterLeaseSyncPayload {
     #[n(0)]
     pub leases: Vec<ClusterVmLease>,
     #[n(1)]
     pub vips: Vec<VipMovedRecord>,
+    /// Who decides on each lease that the sender knows of. None from a host that does not know of them.
+    #[cbor(n(2), default)]
+    pub decided: Vec<(LeaseKey, Decided)>,
+    #[cbor(n(3), default)]
+    pub groups: Vec<WorkloadGroup>,
+    /// All endpoints of the sender, in place of those that it announced before. `None` if this is not about them.
+    #[n(4)]
+    pub endpoints: Option<Vec<EndpointRecord>>,
 }
 
 impl FabricDaemon {
-    /// Call a peer using `MultipathRouter` ordering (`direct-thunderbolt` -> `direct-lan` -> `wan`)
-    /// with automatic RTT measurement and instant failover onto the next healthy path.
-    pub(crate) async fn call_peer_entry(
-        &self,
-        peer: &PeerEntry,
-        op: PeerFrameOp,
-        payload: Vec<u8>,
-    ) -> FabricResult<PeerFrameEnvelope> {
-        let underlays = peer.meta.underlays.clone().unwrap_or_default();
-        let candidates = {
-            let mp = self.multipath.lock().await;
-            mp.rank_candidates(&underlays, &peer.connect_addr)
-        };
-        let mut last_err = FabricError::Transport(format!(
-            "no reachable underlay for peer {}",
-            peer.meta.node_name
-        ));
-        for (_tier, addr) in candidates {
-            let t0 = BootTime::now();
-            match self
-                .call_peer_addr_raw(&addr, op, payload.clone(), Some(peer.meta.host_id))
-                .await
-            {
-                Ok(reply) => {
-                    let rtt_us = BootTime::now().saturating_sub_ms(t0).saturating_mul(1000);
-                    self.multipath.lock().await.record_success(&addr, rtt_us);
-                    return Ok(reply);
-                }
-                Err(FabricError::Denied(msg)) => {
-                    return Err(FabricError::Denied(msg));
-                }
-                Err(e) => {
-                    self.multipath.lock().await.record_failure(&addr);
-                    last_err = e;
-                }
-            }
-        }
-        Err(last_err)
-    }
-
     /// Replicate a set of unique CAS chunks (plus manifest) to one peer using `CasHasChunks`
     /// deduplication and batched `CasPutChunkBatch` uploads (falling back cleanly to legacy
     /// single-chunk `CasPutChunk` if the peer does not support batch ops).
@@ -174,7 +153,7 @@ impl FabricDaemon {
             for group in missing.chunks(MAX_CAS_BATCH_CHUNKS) {
                 let mut entries = Vec::with_capacity(group.len());
                 for &d in group {
-                    let data = self.cas.get_chunk(d)?;
+                    let data = self.chunk_here(d).await?;
                     entries.push(CasChunkEntry { digest: d, data });
                 }
                 let count = entries.len() as u32;
@@ -189,7 +168,7 @@ impl FabricDaemon {
         }
 
         for &d in &missing {
-            let raw = self.cas.get_chunk(d)?;
+            let raw = self.chunk_here(d).await?;
             self.push_chunk_to_addr(&peer.connect_addr, d, raw).await?;
         }
         Ok(missing.len() as u32)
@@ -204,13 +183,13 @@ impl FabricDaemon {
     ) -> Option<FabricResult<(PeerFrameOp, Vec<u8>)>> {
         match op {
             PeerFrameOp::CasHasChunks => Some(
-                (|| {
+                async {
                     let req: CasHasChunksReq = minicbor::decode(payload).map_err(|e| {
                         FabricError::InvalidState(format!("decode CasHasChunksReq: {e}"))
                     })?;
                     let mut present = Vec::new();
                     for d in req.digests {
-                        if self.cas.get_chunk(d).is_ok() {
+                        if self.cas.has_chunk(d).await? {
                             present.push(d);
                         }
                     }
@@ -218,7 +197,8 @@ impl FabricDaemon {
                         FabricError::InvalidState(format!("encode CasHasChunksResp: {e}"))
                     })?;
                     Ok((PeerFrameOp::CasHasChunks, out))
-                })(),
+                }
+                .await,
             ),
             PeerFrameOp::CasPutChunkBatch => {
                 let res = async {
@@ -231,22 +211,22 @@ impl FabricDaemon {
                                 "batched CAS chunk BLAKE3 mismatch".into(),
                             ));
                         }
-                        let _ = self.cas.put_chunk(&entry.data)?;
+                        self.cas.put_chunk(&entry.data).await?;
                     }
-                    let _ = self.cas.bump_fsync_epoch().await?;
+                    self.cas.advance_fsync_epoch().await?;
                     Ok((PeerFrameOp::Ack, Vec::new()))
                 }
                 .await;
                 Some(res)
             }
             PeerFrameOp::CasGetChunkBatch => Some(
-                (|| {
+                async {
                     let req: CasGetChunkBatchReq = minicbor::decode(payload).map_err(|e| {
                         FabricError::InvalidState(format!("decode CasGetChunkBatchReq: {e}"))
                     })?;
                     let mut entries = Vec::new();
                     for d in req.digests {
-                        if let Ok(data) = self.cas.get_chunk(d) {
+                        if let Ok(data) = self.chunk_here(d).await {
                             entries.push(CasChunkEntry { digest: d, data });
                         }
                     }
@@ -254,7 +234,8 @@ impl FabricDaemon {
                         FabricError::InvalidState(format!("encode CasGetChunkBatchResp: {e}"))
                     })?;
                     Ok((PeerFrameOp::CasGetChunkBatch, out))
-                })(),
+                }
+                .await,
             ),
             PeerFrameOp::DurableDiskPutShard => Some(
                 (|| {
@@ -282,7 +263,7 @@ impl FabricDaemon {
                     let manifest: DiskRootManifest = minicbor::decode(payload).map_err(|e| {
                         FabricError::InvalidState(format!("decode DiskRootManifest: {e}"))
                     })?;
-                    let _ = self.disk_store.commit_root(&manifest)?;
+                    self.commit_root_of(sender_host_id, &manifest)?;
                     Ok((PeerFrameOp::Ack, Vec::new()))
                 })(),
             ),
@@ -315,6 +296,27 @@ impl FabricDaemon {
                 .await;
                 Some(res)
             }
+            PeerFrameOp::LeaseAsk => Some(
+                async {
+                    let ask = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode LeaseAsk: {e}")))?;
+                    let vote = self.vote_on_lease(sender_host_id, &ask).await?;
+                    let out = minicbor::to_vec(&vote)
+                        .map_err(|e| FabricError::InvalidState(format!("encode LeaseVote: {e}")))?;
+                    Ok((PeerFrameOp::LeaseAsk, out))
+                }
+                .await,
+            ),
+            PeerFrameOp::WorkspaceLatest => Some(
+                async {
+                    let id: String = minicbor::decode(payload)
+                        .map_err(|e| FabricError::InvalidState(format!("decode WorkspaceLatest: {e}")))?;
+                    let out = minicbor::to_vec(self.latest_workspace(&id).await)
+                        .map_err(|e| FabricError::InvalidState(format!("encode PublishedWorkspace: {e}")))?;
+                    Ok((PeerFrameOp::WorkspaceLatest, out))
+                }
+                .await,
+            ),
             _ => None,
         }
     }
@@ -329,6 +331,11 @@ impl FabricDaemon {
                 "persistent disk missing for vm '{vm_name}'"
             )));
         }
+        let guest = self.vms.lock().await.iter().find(|(_, vm)| vm.info.vm_name.as_deref() == Some(vm_name)).map(|(id, _)| id.clone());
+        if let Some(id) = guest {
+            // Another host may have taken it over, and its disk with it.
+            self.sleep.refuse_fenced(&id)?;
+        }
         let disk_path_clone = disk_path.clone();
         let (disk_size, mut hashes) = tokio::task::spawn_blocking(move || hash_file_blocks(&disk_path_clone))
             .await
@@ -336,6 +343,9 @@ impl FabricDaemon {
 
         let zero_full_digest = Digest32(*blake3::hash(&vec![0u8; DURABLE_BLOCK_SIZE]).as_bytes());
         let prev = self.disk_store.get_root(vm_name)?;
+        if let Some(m) = prev.as_ref().filter(|m| m.disk_size == disk_size && m.block_digests == hashes) {
+            return Ok((m.digest()?, 0, m.epoch));
+        }
         let base_hashes: Vec<Digest32> = if prev.is_none() {
             if let Some(ref base_str) = self.host_caps.default_rootfs {
                 let bp = std::path::PathBuf::from(base_str);
@@ -354,8 +364,7 @@ impl FabricDaemon {
         } else {
             Vec::new()
         };
-        let prev_epoch = prev.as_ref().map_or(0, |m| m.epoch);
-        let prev_token = prev.as_ref().map_or(0, |m| m.fencing_token);
+        let (next_epoch, next_token) = prev.as_ref().map_or((1, 1), DiskRootManifest::next_version);
         let mut dirty_indices = Vec::new();
         for (idx, h) in hashes.iter().enumerate() {
             if *h == zero_full_digest {
@@ -373,13 +382,7 @@ impl FabricDaemon {
             }
         }
 
-        if dirty_indices.is_empty() {
-            if let Some(m) = prev {
-                return Ok((m.digest()?, 0, m.epoch));
-            }
-        }
-
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.member_entries().await;
         let total_shards = usize::from(DEFAULT_PARITY_K) + usize::from(DEFAULT_PARITY_M);
         let mut blocks_synced = 0u64;
 
@@ -421,6 +424,7 @@ impl FabricDaemon {
                 *h.finalize().as_bytes()
             });
 
+            let mut stored = BTreeSet::new();
             for (s_idx, s_data) in shards.into_iter().enumerate().take(total_shards) {
                 let shard_payload = DiskShardPayload {
                     block_digest: digest,
@@ -432,27 +436,35 @@ impl FabricDaemon {
                 };
                 // Store locally for shard 0 AND distribute all shards across distinct ring nodes.
                 if s_idx == 0 {
-                    let _ = self.disk_store.put_shard(&shard_payload);
+                    self.disk_store.put_shard(&shard_payload)?;
+                    stored.insert(s_idx);
                 }
                 let (_, ref target_opt) = ring[s_idx % ring.len()];
                 match target_opt {
                     None => {
-                        let _ = self.disk_store.put_shard(&shard_payload);
+                        self.disk_store.put_shard(&shard_payload)?;
+                        stored.insert(s_idx);
                     }
                     Some(peer) => {
-                        if let Ok(enc) = minicbor::to_vec(&shard_payload) {
-                            let _ = self
-                                .call_peer_entry(peer, PeerFrameOp::DurableDiskPutShard, enc)
-                                .await;
+                        let enc = minicbor::to_vec(&shard_payload).map_err(|e| {
+                            FabricError::InvalidState(format!("encode DiskShardPayload: {e}"))
+                        })?;
+                        let sent = self.call_peer_entry(peer, PeerFrameOp::DurableDiskPutShard, enc);
+                        if sent.await.is_ok() {
+                            stored.insert(s_idx);
                         }
                     }
                 }
             }
+            if stored.len() < usize::from(DEFAULT_PARITY_K) {
+                return Err(FabricError::Transport(format!(
+                    "block {idx} of disk '{vm_name}' cannot be read back: {} of its shards are stored, and it takes {DEFAULT_PARITY_K}",
+                    stored.len()
+                )));
+            }
             blocks_synced = blocks_synced.saturating_add(1);
         }
 
-        let next_epoch = prev_epoch.max(1);
-        let next_token = prev_token.saturating_add(1);
         let manifest = DiskRootManifest {
             vm_name: vm_name.to_string(),
             disk_size,
@@ -463,17 +475,58 @@ impl FabricDaemon {
             parity_m: DEFAULT_PARITY_M,
             block_digests: hashes,
         };
-        let _ = self.disk_store.commit_root(&manifest)?;
-        let root_digest = manifest.digest()?;
+        self.commit_disk_root(&manifest, &peers).await?;
+        Ok((manifest.digest()?, blocks_synced, next_epoch))
+    }
 
-        if let Ok(enc) = minicbor::to_vec(&manifest) {
-            for peer in &peers {
-                let _ = self
-                    .call_peer_entry(peer, PeerFrameOp::DurableDiskCommitRoot, enc.clone())
-                    .await;
-            }
+    /// Wait until the shadow of `vm_name` has what the VM has written to its disk up to now, since a root of the disk is there for others to read.
+    ///
+    /// # Errors
+    ///
+    /// `Transport` when that takes longer than a failover, and `Denied` when the shadow runs the VM.
+    async fn pass_disk_output(&self, vm_name: &str) -> FabricResult<()> {
+        let Some(vm_id_hex) = self.resolve_local_vm_id(vm_name).await else {
+            return Ok(());
+        };
+        let hold = self.output_holds.of(&vm_id_hex);
+        tokio::time::timeout(Duration::from_millis(SHADOW_RECOVERY_LIMIT_MS), hold.pass())
+            .await
+            .map_err(|_| FabricError::Transport(format!("the shadow of '{vm_name}' does not have the latest blocks of its disk")))?
+    }
+
+    /// Commit `manifest` on this host, and on each of `peers` that answers.
+    async fn commit_disk_root(
+        &self,
+        manifest: &DiskRootManifest,
+        peers: &[PeerEntry],
+    ) -> FabricResult<()> {
+        self.pass_disk_output(&manifest.vm_name).await?;
+        self.check_has_lease(&manifest.vm_name).await?;
+        self.commit_root_of(self.identity.host_id, manifest)?;
+        let enc = minicbor::to_vec(manifest)
+            .map_err(|e| FabricError::InvalidState(format!("encode DiskRootManifest: {e}")))?;
+        for peer in peers {
+            // The calls before this one may have outlasted the lease.
+            self.check_has_lease(&manifest.vm_name).await?;
+            let _ = self
+                .call_peer_entry(peer, PeerFrameOp::DurableDiskCommitRoot, enc.clone())
+                .await;
         }
-        Ok((root_digest, blocks_synced, next_epoch))
+        Ok(())
+    }
+
+    /// Put the disk that `earlier` describes back to that state. This is a new root of the disk, so no host takes the contents in between for newer ones.
+    pub(crate) async fn restore_durable_disk(&self, earlier: &DiskRootManifest) -> FabricResult<()> {
+        let now = self.disk_store.get_root(&earlier.vm_name)?;
+        let (epoch, fencing_token) = now.as_ref().unwrap_or(earlier).next_version();
+        let restored = DiskRootManifest {
+            epoch,
+            fencing_token,
+            ..earlier.clone()
+        };
+        let peers = self.peer_entries().await;
+        self.write_durable_disk(&restored, &peers).await?;
+        self.commit_disk_root(&restored, &peers).await
     }
 
     /// Reconstruct local `disks/<vm_name>.ext4` from the highest-fencing-token `DiskRootManifest`
@@ -500,10 +553,19 @@ impl FabricDaemon {
                 }
             }
         }
-        let Some(manifest) = best else {
-            return Ok(0);
-        };
+        match best {
+            Some(manifest) => self.write_durable_disk(&manifest, &peers).await,
+            None => Ok(0),
+        }
+    }
 
+    /// Write the local `disks/<vm_name>.ext4` that `manifest` describes. Returns the number of blocks that were different.
+    async fn write_durable_disk(
+        &self,
+        manifest: &DiskRootManifest,
+        peers: &[PeerEntry],
+    ) -> FabricResult<u64> {
+        let vm_name = &manifest.vm_name;
         let disks_dir = self.config.state_dir.join("disks");
         fs::create_dir_all(&disks_dir)
             .map_err(|e| FabricError::Transport(format!("mkdir disks: {e}")))?;
@@ -599,7 +661,7 @@ impl FabricDaemon {
                     let Ok(req_bytes) = minicbor::to_vec(&req) else {
                         continue;
                     };
-                    for peer in &peers {
+                    for peer in peers {
                         if let Ok(resp) = self
                             .call_peer_entry(peer, PeerFrameOp::DurableDiskGetShard, req_bytes.clone())
                             .await
@@ -632,10 +694,37 @@ impl FabricDaemon {
                 .map_err(|e| FabricError::Transport(format!("write recovered block: {e}")))?;
             repaired = repaired.saturating_add(1);
         }
-        let _ = file.sync_all();
+        file.sync_all()
+            .map_err(|e| FabricError::Transport(format!("fsync {}: {e}", dst_path.display())))?;
         let _ = fs::write(&applied_path, format!("{target_hex}\n"));
-        let _ = self.disk_store.commit_root(&manifest);
+        let _ = self.disk_store.commit_root(manifest);
         Ok(repaired)
+    }
+
+    /// Take the addresses that `sender` says it has or passes on. It gets that of a microVM with a lease only once a majority of the authorities says that it has the lease.
+    pub(crate) async fn merge_vips(&self, sender: HostId, records: Vec<VipMovedRecord>) {
+        let mut others = Vec::with_capacity(records.len());
+        for record in records {
+            let has_lease = self.vm_leases.decided(&vm_key(&record.vm_name)).is_some();
+            if !has_lease || !self.vips.would_admit(sender, &record).await {
+                others.push(record);
+                continue;
+            }
+            self.vips.hear(record.clone()).await;
+            // Apart from this, because an authority that does not answer would hold up the gossip.
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                if daemon.is_home_of(&record.vm_name, sender).await {
+                    daemon.vips.merge(sender, vec![record]).await;
+                }
+            });
+        }
+        self.vips.merge(sender, others).await;
+    }
+
+    /// Whether another host claims the address of `vm_name` with a later epoch although this host has the lease. This host then has to claim it with a later one still, since hosts send requests to the latest.
+    async fn is_outbid(&self, vm_name: &str) -> bool {
+        self.vm_leases.has(vm_name) && self.vips.owner(vm_name).await.is_some_and(|owner| owner.owner_host_id != self.identity.host_id)
     }
 
     pub(crate) async fn merge_cluster_lease_sync(
@@ -643,19 +732,29 @@ impl FabricDaemon {
         sender_host_id: HostId,
         incoming: ClusterLeaseSyncPayload,
     ) -> ClusterLeaseSyncPayload {
+        // No error, because a host that got one would take this one for lost.
+        if self.authorized_peers.is_foreign(&sender_host_id) {
+            return ClusterLeaseSyncPayload::default();
+        }
+        // A host of this fabric may not have heard yet that another one is not of it.
+        let ClusterLeaseSyncPayload { mut leases, mut vips, decided, groups, endpoints } = incoming;
+        leases.retain(|lease| !self.authorized_peers.is_foreign(&lease.owner_host_id));
+        vips.retain(|record| !self.authorized_peers.is_foreign(&record.owner_host_id));
         let now_ms = BootTime::now().as_millis();
-        {
-            let mut mp = self.multipath.lock().await;
-            for v in incoming.vips {
-                mp.apply_vip_moved(v);
-            }
+        self.vm_leases.learn(decided).await;
+        self.merge_vips(sender_host_id, vips).await;
+        if let Err(e) = self.groups.take(groups) {
+            eprintln!("fabricd: cannot store the workload groups that a peer has: {e}");
+        }
+        if let Some(endpoints) = endpoints {
+            self.groups.hear(sender_host_id, endpoints);
         }
         {
-            let mut leases = self.cluster_leases.lock().await;
-            for cand in incoming.leases {
-                match leases.get(&cand.vm_name) {
+            let mut held = self.cluster_leases.lock().await;
+            for cand in leases {
+                match held.get(&cand.vm_name) {
                     None => {
-                        leases.insert(cand.vm_name.clone(), (cand, now_ms));
+                        held.insert(cand.vm_name.clone(), (cand, now_ms));
                     }
                     Some((existing, _)) => {
                         let incoming_key = (cand.epoch, cand.fencing_token);
@@ -665,7 +764,7 @@ impl FabricDaemon {
                                 && cand.owner_host_id == existing.owner_host_id
                                 && sender_host_id == cand.owner_host_id)
                         {
-                            leases.insert(cand.vm_name.clone(), (cand, now_ms));
+                            held.insert(cand.vm_name.clone(), (cand, now_ms));
                         }
                     }
                 }
@@ -678,10 +777,12 @@ impl FabricDaemon {
             .values()
             .map(|(l, _)| l.clone())
             .collect();
-        let out_vips = self.multipath.lock().await.all_vips();
         ClusterLeaseSyncPayload {
             leases: out_leases,
-            vips: out_vips,
+            vips: self.vips.records().await,
+            decided: self.vm_leases.all_decided(),
+            groups: self.groups.records(),
+            endpoints: Some(self.own_endpoints().await),
         }
     }
 
@@ -692,7 +793,8 @@ impl FabricDaemon {
             self.identity.node_name.clone(),
             std::env::consts::ARCH.to_string(),
         )];
-        for p in self.peers.lock().await.values() {
+        // A host that takes no guest could not start the microVM.
+        for p in self.member_entries().await.iter().filter(|p| !self.is_closed(&p.meta)) {
             all_nodes.push((p.meta.host_id, p.meta.node_name.clone(), p.meta.arch.clone()));
         }
 
@@ -712,6 +814,7 @@ impl FabricDaemon {
             .await
             .iter()
             .filter(|(_, v)| v.info.persistent == Some(true) && v.info.vm_name.is_some())
+            .filter(|(id, _)| !self.sleep.is_fenced(id))
             .map(|(id, v)| LocalPersistentVm {
                 vm_id_hex: id.clone(),
                 vm_name: v.info.vm_name.clone().unwrap_or_default(),
@@ -735,7 +838,7 @@ impl FabricDaemon {
             workspace_id: ws_id,
         } in locals
         {
-            let (vip, nat46) = derive_vm_vip(self.identity.fabric_id, &vm_name);
+            let (vip, _) = derive_vm_vip(self.identity.fabric_id, &vm_name);
             let vip_str = vip.to_string();
             let ws_bytes = self
                 .pack_local_workspace(&vm_id_hex)
@@ -750,15 +853,38 @@ impl FabricDaemon {
                 .flatten()
                 .and_then(|m| m.digest().ok());
 
-            let (epoch, token) = {
+            {
                 let mut leases = self.cluster_leases.lock().await;
+                // A stop takes the VM out of the table before it revokes the lease, which has to stay revoked.
+                if !self.vms.lock().await.contains_key(&vm_id_hex) {
+                    continue;
+                }
+                // The others would hear of an owner that they may already have replaced.
+                if self.vm_leases.is_lost(&vm_name) {
+                    continue;
+                }
                 let prev = leases.get(&vm_name).map(|(l, _)| l.clone());
+                // A VM that wakes is there before its guest answers.
+                let phase = prev.as_ref().and_then(|lease| lease.phase);
+                let kept_phase = phase.filter(|_| self.sessions.is_moving(&vm_name));
+                if phase.is_some() && kept_phase.is_none() {
+                    if let Err(e) = self.sessions.forget(&vm_name) {
+                        eprintln!("fabricd: session '{vm_name}' runs and is still on record as dormant: {e}");
+                    }
+                }
                 let (ep, tok) = match prev {
-                    Some(p) if p.owner_host_id == self.identity.host_id => {
+                    Some(p) if p.owner_host_id == self.identity.host_id && !self.is_outbid(&vm_name).await => {
+                        self.vips.keep(&vm_name, &self.identity.node_name, p.epoch).await;
                         (p.epoch, p.fencing_token.saturating_add(1))
                     }
-                    Some(p) => (p.epoch.saturating_add(1), 1),
-                    None => (1, 1),
+                    other => {
+                        let known = other.map_or(0, |p| p.epoch);
+                        let vip = self
+                            .vips
+                            .take_over(&vm_name, &self.identity.node_name, known)
+                            .await;
+                        (vip.epoch, 1)
+                    }
                 };
                 let shadow = elect_standby_shadow(
                     &vip_str,
@@ -767,6 +893,8 @@ impl FabricDaemon {
                     &all_nodes,
                     std::env::consts::ARCH,
                 );
+                let standby = all_nodes.iter().find(|(_, name, _)| Some(name) == shadow.as_ref()).map(|(host, ..)| *host);
+                self.vm_leases.set_standby(&vm_name, standby);
                 let lease = ClusterVmLease {
                     vm_name: vm_name.clone(),
                     wg_vip: vip_str.clone(),
@@ -786,27 +914,60 @@ impl FabricDaemon {
                     memory_bytes: mem,
                     active_vm_id_hex: Some(vm_id_hex.clone()),
                     workspace_manifest_cbor: ws_bytes,
+                    phase: kept_phase,
                 };
                 leases.insert(vm_name.clone(), (lease, now_ms));
-                (ep, tok)
-            };
-            let _ = token;
+            }
             self.ssh_proxy
                 .register_vm_endpoint(&vm_name, vip, self.identity.host_id);
-            let mut mp = self.multipath.lock().await;
-            mp.apply_vip_moved(VipMovedRecord {
-                vm_name,
-                wg_vip: vip_str,
-                nat46_v4: nat46.to_string(),
-                owner_host_id: self.identity.host_id,
-                owner_node: self.identity.node_name.clone(),
-                epoch,
-            });
+        }
+    }
+
+    /// Revoke the lease that this host has on a VM, here and on every peer that answers. The others learn it by gossip.
+    pub(crate) async fn revoke_cluster_lease(&self, vm_name: &str) {
+        let revoked = {
+            let mut leases = self.cluster_leases.lock().await;
+            let Some((lease, last_seen_ms)) = leases.get_mut(vm_name) else {
+                return;
+            };
+            if lease.owner_host_id != self.identity.host_id || lease.is_revoked() {
+                return;
+            }
+            *lease = lease.clone().revoked();
+            *last_seen_ms = BootTime::now().as_millis();
+            lease.clone()
+        };
+        self.tell_peers_of(revoked).await;
+    }
+
+    /// Send `lease` to every peer, and return when each has it or did not answer.
+    pub(crate) async fn tell_peers_of(&self, lease: ClusterVmLease) {
+        let vm_name = lease.vm_name.clone();
+        let payload = ClusterLeaseSyncPayload { leases: vec![lease], ..ClusterLeaseSyncPayload::default() };
+        let bytes = match minicbor::to_vec(&payload) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("fabricd: encode the lease of '{vm_name}': {e}");
+                return;
+            }
+        };
+        let peers = self.member_entries().await;
+        for peer in peers {
+            let sent = self.call_peer_entry(&peer, PeerFrameOp::ClusterLeaseSync, bytes.clone());
+            if let Err(e) = sent.await {
+                eprintln!(
+                    "fabricd: {} learns by gossip that the lease of '{vm_name}' has changed: {e}",
+                    peer.meta.node_name
+                );
+            }
         }
     }
 
     pub(crate) async fn gossip_and_check_failover_once(&self) {
+        #[cfg(test)]
+        let _round = self.gossip.lock().await;
         self.refresh_local_persistent_leases().await;
+        let endpoints = Some(self.own_endpoints().await);
         let payload_obj = ClusterLeaseSyncPayload {
             leases: self
                 .cluster_leases
@@ -815,12 +976,15 @@ impl FabricDaemon {
                 .values()
                 .map(|(l, _)| l.clone())
                 .collect(),
-            vips: self.multipath.lock().await.all_vips(),
+            vips: self.vips.records().await,
+            decided: self.vm_leases.all_decided(),
+            groups: self.groups.records(),
+            endpoints,
         };
         let Ok(enc) = minicbor::to_vec(&payload_obj) else {
             return;
         };
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.member_entries().await;
         let mut live_peer_ids = BTreeSet::new();
         let mut live_peers: Vec<(HostId, String, String)> = Vec::new();
         for peer in &peers {
@@ -829,11 +993,13 @@ impl FabricDaemon {
                 .await
             {
                 live_peer_ids.insert(peer.meta.host_id);
-                live_peers.push((
-                    peer.meta.host_id,
-                    peer.meta.node_name.clone(),
-                    peer.meta.arch.clone(),
-                ));
+                if !self.is_closed(&peer.meta) {
+                    live_peers.push((
+                        peer.meta.host_id,
+                        peer.meta.node_name.clone(),
+                        peer.meta.arch.clone(),
+                    ));
+                }
                 if let Ok(reply) = minicbor::decode::<ClusterLeaseSyncPayload>(&resp.payload) {
                     let _ = self
                         .merge_cluster_lease_sync(peer.meta.host_id, reply)
@@ -841,6 +1007,8 @@ impl FabricDaemon {
                 }
             }
         }
+
+        self.sleep.heard_from(live_peer_ids.clone());
 
         // Proactively keep standby_shadow local disk warm (P3).
         let now_ms = BootTime::now().as_millis();
@@ -864,6 +1032,10 @@ impl FabricDaemon {
                 continue;
             }
             let elapsed = now_ms.saturating_sub(last_seen_ms);
+            // The others leave this host out, and one of them takes the microVM.
+            if self.takes_no_guests() {
+                continue;
+            }
             if should_take_over_expired_lease(
                 &lease,
                 self.identity.host_id,
@@ -872,6 +1044,16 @@ impl FabricDaemon {
                 &live_peers,
                 elapsed,
             ) {
+                // Two hosts cannot tell a split from a crash, so neither takes over from the other.
+                if self.vm_leases.decided(&vm_key(&lease.vm_name)).is_some_and(|decided| decided.authorities.current.len() < AUTHORITIES) {
+                    continue;
+                }
+                if lease.phase.is_some() {
+                    if let Err(e) = self.adopt_dormant(&lease, &live_peers).await {
+                        eprintln!("fabricd: take the lease of the dormant session '{}': {e}", lease.vm_name);
+                    }
+                    continue;
+                }
                 eprintln!(
                     "fabricd: T_max expired ({elapsed}ms >= {}ms) for '{}' on {}; initiating automatic failover",
                     lease.lease_ttl_ms, lease.vm_name, lease.owner_node
@@ -886,6 +1068,17 @@ impl FabricDaemon {
         }
     }
 
+    /// Fails with `Denied` if this host has heard that another one has a later lease than `expired`.
+    pub(crate) async fn refuse_renewed(&self, expired: &ClusterVmLease) -> FabricResult<()> {
+        let leases = self.cluster_leases.lock().await;
+        match leases.get(&expired.vm_name) {
+            Some((lease, _)) if lease.owner_host_id != self.identity.host_id && lease.replaces(expired) => {
+                Err(FabricError::Denied(format!("{} has renewed the lease of '{}'", lease.owner_node, lease.vm_name)))
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn execute_automatic_failover(&self, expired: &ClusterVmLease) -> FabricResult<()> {
         let already_local = self
             .vms
@@ -896,15 +1089,54 @@ impl FabricDaemon {
         if already_local {
             return Ok(());
         }
-        let repaired = self.reconstruct_durable_disk(&expired.vm_name).await?;
+        self.refuse_renewed(expired).await?;
+        let started = self.sessions.starter.start_session(self, expired, None).await?;
+
+        // The owner may have woken while this host read the disk and booted.
+        if let Err(renewed) = self.refuse_renewed(expired).await {
+            self.stop_local_vm_internal_mode(&started, false, false).await?;
+            self.remove_persistent_vm_record(&expired.vm_name);
+            return Err(renewed);
+        }
+
+        let now_ms = BootTime::now().as_millis();
+        let vip = self
+            .vips
+            .take_over(&expired.vm_name, &self.identity.node_name, expired.epoch)
+            .await;
+        let new_lease = ClusterVmLease {
+            owner_host_id: self.identity.host_id,
+            owner_node: self.identity.node_name.clone(),
+            owner_arch: std::env::consts::ARCH.to_string(),
+            epoch: vip.epoch,
+            fencing_token: 1,
+            lease_ttl_ms: DEFAULT_VM_LEASE_TTL_MS,
+            active_vm_id_hex: Some(started),
+            ..expired.clone()
+        };
+        self.cluster_leases
+            .lock()
+            .await
+            .insert(expired.vm_name.clone(), (new_lease.clone(), now_ms));
+        // The connections that wait on the other hosts go on once those hear of it.
+        let taken_over = ClusterLeaseSyncPayload { leases: vec![new_lease], vips: vec![vip], decided: self.vm_leases.all_decided(), ..ClusterLeaseSyncPayload::default() };
+        self.announce(&taken_over).await;
+        Ok(())
+    }
+
+    /// Start the microVM of `lease` here from its replicated disk and workspace, with the kernel of this host.
+    pub(crate) async fn boot_from_lease(&self, lease: &ClusterVmLease) -> FabricResult<DaemonVmInfo> {
+        // The owner may run on the other side of a split, so silence alone is no reason to touch the disk.
+        let _lease = self.take_vm_lease(&lease.vm_name).await?;
+        let repaired = self.reconstruct_durable_disk(&lease.vm_name).await?;
         eprintln!(
             "fabricd: reconstructed {repaired} durable block(s) for failover vm '{}'",
-            expired.vm_name
+            lease.vm_name
         );
         let kernel = self.host_caps.default_kernel.clone().ok_or_else(|| {
             FabricError::NotFound("no default kernel for failover boot".into())
         })?;
-        let initrd = if expired.unmodified {
+        let initrd = if lease.unmodified {
             None
         } else {
             self.host_caps.default_initrd.clone()
@@ -913,56 +1145,32 @@ impl FabricDaemon {
             .vm_boot_interactive(
                 kernel,
                 initrd,
-                "quiet".to_string(),
-                expired.vcpus,
-                expired.memory_bytes,
+                crate::dormant::LEASE_CMDLINE.to_string(),
+                lease.vcpus,
+                lease.memory_bytes,
                 None,
                 None,
-                expired.workspace_id.clone(),
+                lease.workspace_id.clone(),
                 false,
-                Some(expired.vm_name.clone()),
+                Some(lease.vm_name.clone()),
                 Some("auto".to_string()),
                 true,
-                expired.unmodified,
-                expired.enable_gpu,
+                lease.unmodified,
+                lease.enable_gpu,
+                None,
             )
             .await?;
 
-        if !expired.workspace_manifest_cbor.is_empty() {
+        if !lease.workspace_manifest_cbor.is_empty() {
             if let Ok(manifest) = minicbor::decode::<crate::workspace::WorkspaceBundleManifest>(
-                &expired.workspace_manifest_cbor,
+                &lease.workspace_manifest_cbor,
             ) {
                 let _ = self
                     .hydrate_local_workspace(&info.vm_id_hex, &manifest)
                     .await;
             }
         }
-
-        let next_epoch = expired.epoch.saturating_add(1);
-        let now_ms = BootTime::now().as_millis();
-        let (vip, nat46) = derive_vm_vip(self.identity.fabric_id, &expired.vm_name);
-        let new_lease = ClusterVmLease {
-            owner_host_id: self.identity.host_id,
-            owner_node: self.identity.node_name.clone(),
-            owner_arch: std::env::consts::ARCH.to_string(),
-            epoch: next_epoch,
-            fencing_token: 1,
-            active_vm_id_hex: Some(info.vm_id_hex.clone()),
-            ..expired.clone()
-        };
-        self.cluster_leases
-            .lock()
-            .await
-            .insert(expired.vm_name.clone(), (new_lease, now_ms));
-        self.multipath.lock().await.apply_vip_moved(VipMovedRecord {
-            vm_name: expired.vm_name.clone(),
-            wg_vip: vip.to_string(),
-            nat46_v4: nat46.to_string(),
-            owner_host_id: self.identity.host_id,
-            owner_node: self.identity.node_name.clone(),
-            epoch: next_epoch,
-        });
-        Ok(())
+        Ok(info)
     }
 
     pub(crate) async fn startup_remote_lease_blocks_boot(&self, vm_name: &str) -> bool {
@@ -1032,7 +1240,7 @@ impl FabricDaemon {
                     "vm '{vm_name_or_id}' has neither reachable guest IP nor AF_VSOCK socket"
                 ))
             })?;
-        let mut guest = Self::vsock_connect_stream(&sock, GUEST_AGENT_VSOCK_PORT).await?;
+        let mut guest = self.connect_guest(&resolved_id, &sock).await?;
         let dial_bytes = minicbor::to_vec(&GuestAgentReq::TcpDial {
             addr: format!("127.0.0.1:{port}"),
         })
@@ -1052,7 +1260,7 @@ impl FabricDaemon {
     #[cfg(unix)]
     pub(crate) async fn serve_remote_vm_tcp_proxy_upgrade(
         &self,
-        mut peer_stream: TcpStream,
+        mut peer_stream: PeerStream,
         env: PeerFrameEnvelope,
     ) -> FabricResult<()> {
         if let Err(e) = self.authorize_inbound_peer_frame(&env).await {
@@ -1082,7 +1290,14 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
-        let target = if req.resume_key.is_some() {
+        if let Err(e) = self.check_tenant(env.sender_host_id, &req.vm_name_or_id).await {
+            return self.refuse_upgrade(&mut peer_stream, env.request_id, &e).await;
+        }
+        // Held until the connection ends.
+        let entered = self.enter_session(&req.vm_name_or_id, req.port).await;
+        let target = if let Err(e) = &entered {
+            Err(FabricError::InvalidState(e.to_string()))
+        } else if req.resume_key.is_some() {
             self.open_local_vm_tcp_resumable(&req.vm_name_or_id, req.port, &req)
                 .await
         } else {
@@ -1107,7 +1322,7 @@ impl FabricDaemon {
         let ack_bytes = minicbor::to_vec(&ack)
             .map_err(|e| FabricError::InvalidState(format!("encode Ack: {e}")))?;
         write_framed_bytes(&mut peer_stream, &ack_bytes).await?;
-        bridge_tcp_and_target(peer_stream, target).await;
+        bridge_peer_and_target(peer_stream, target).await;
         Ok(())
     }
 
@@ -1118,112 +1333,95 @@ impl FabricDaemon {
         vm_name_or_id: &str,
         port: u16,
     ) -> FabricResult<()> {
-        let mut sid = [0u8; 16];
-        let h = blake3::hash(format!("{vm_name_or_id}:{port}:{}", self.req_seq.fetch_add(1, Ordering::Relaxed)).as_bytes());
-        sid.copy_from_slice(&h.as_bytes()[..16]);
-
         let ok_b = minicbor::to_vec(&crate::daemon::DaemonControlResp::StreamReady)
             .map_err(|e| FabricError::InvalidState(format!("encode StreamReady: {e}")))?;
         write_framed_bytes(&mut cli, &ok_b).await?;
-        self.bridge_resumable_client(cli, vm_name_or_id, port, sid)
+        self.bridge_resumable_client(cli, vm_name_or_id, port, new_stream_id())
             .await;
         Ok(())
     }
 
+    /// Connect to `port` of a microVM without the means to resume the stream.
     #[cfg(unix)]
-    pub(crate) async fn open_proxy_backend_with_retry(
+    pub(crate) async fn open_proxy_backend(
         &self,
         vm_name_or_id: &str,
         port: u16,
         stream_id: [u8; 16],
     ) -> FabricResult<TcpStreamOrUnix> {
         let mut last_err = FabricError::NotFound(format!("vm '{vm_name_or_id}' unreachable"));
-        for _attempt in 0..8 {
-            if let Ok(t) = self.open_local_vm_tcp(vm_name_or_id, port).await {
-                return Ok(t);
-            }
-            // Resolve current owner via VIP-Moved / fleet list and dial over multi-path.
-            let target_peer = {
-                let vip_owner = self
-                    .multipath
-                    .lock()
-                    .await
-                    .get_vip(vm_name_or_id)
-                    .map(|v| v.owner_host_id);
-                if let Some(hid) = vip_owner {
-                    self.peers.lock().await.get(&hid).cloned()
-                } else {
-                    None
-                }
-            };
-            let peers_to_try = if let Some(p) = target_peer {
-                vec![p]
+        if let Ok(t) = self.open_local_vm_tcp(vm_name_or_id, port).await {
+            return Ok(t);
+        }
+        // Resolve current owner via VIP-Moved / fleet list and dial over multi-path.
+        let target_peer = {
+            let vip_owner = self
+                .vips
+                .owner(vm_name_or_id)
+                .await
+                .map(|v| v.owner_host_id);
+            if let Some(hid) = vip_owner {
+                self.peers.lock().await.get(&hid).cloned()
             } else {
-                self.peers.lock().await.values().cloned().collect()
-            };
-            let req = VmTcpProxyReq {
-                vm_name_or_id: vm_name_or_id.to_string(),
-                port,
-                stream_id,
-                resume_key: None,
-                resume: None,
-                ack_seq: None,
-                resume_mac: None,
-            };
-            let req_bytes = minicbor::to_vec(&req)
-                .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
-            for peer in peers_to_try {
-                let underlays = peer.meta.underlays.clone().unwrap_or_default();
-                let cands = {
-                    self.multipath
-                        .lock()
-                        .await
-                        .rank_candidates(&underlays, &peer.connect_addr)
+                None
+            }
+        };
+        let peers_to_try = if let Some(p) = target_peer {
+            vec![p]
+        } else {
+            self.peers.lock().await.values().cloned().collect()
+        };
+        let req = VmTcpProxyReq {
+            vm_name_or_id: vm_name_or_id.to_string(),
+            port,
+            stream_id,
+            resume_key: None,
+            resume: None,
+            ack_seq: None,
+            resume_mac: None,
+        };
+        let req_bytes = minicbor::to_vec(&req)
+            .map_err(|e| FabricError::InvalidState(format!("encode VmTcpProxyReq: {e}")))?;
+        for peer in peers_to_try {
+            for addr in self.paths.candidates(&peer) {
+                let connecting = self.links.dial(&addr, peer.meta.host_id, None, &[]);
+                let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(3), connecting).await else {
+                    self.paths.record_failure(peer.meta.host_id, &addr);
+                    continue;
                 };
-                for (_tier, addr) in cands {
-                    let Ok(Ok(mut s)) =
-                        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
-                            .await
-                    else {
-                        self.multipath.lock().await.record_failure(&addr);
-                        continue;
-                    };
-                    let _ = s.set_nodelay(true);
-                    let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-                    let env = sign_peer_frame(
-                        &self.identity,
-                        req_id,
-                        PeerFrameOp::VmTcpProxy,
-                        req_bytes.clone(),
+                let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                let env = sign_peer_frame(
+                    &self.identity,
+                    req_id,
+                    PeerFrameOp::VmTcpProxy,
+                    req_bytes.clone(),
+                );
+                let Ok(raw) = minicbor::to_vec(&env) else {
+                    continue;
+                };
+                if write_framed_bytes(&mut s, &raw).await.is_err() {
+                    continue;
+                }
+                let Ok(reply_raw) = read_framed_bytes(&mut s).await else {
+                    continue;
+                };
+                let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
+                    continue;
+                };
+                if self
+                    .authorize_peer_reply(&reply, Some(peer.meta.host_id))
+                    .await
+                    .is_ok()
+                    && reply.op == PeerFrameOp::Ack
+                {
+                    return Ok(TcpStreamOrUnix::Peer(Box::new(s)));
+                }
+                if reply.op == PeerFrameOp::Error {
+                    last_err = FabricError::Transport(
+                        String::from_utf8_lossy(&reply.payload).into_owned(),
                     );
-                    let Ok(raw) = minicbor::to_vec(&env) else {
-                        continue;
-                    };
-                    if write_framed_bytes(&mut s, &raw).await.is_err() {
-                        continue;
-                    }
-                    let Ok(reply_raw) = read_framed_bytes(&mut s).await else {
-                        continue;
-                    };
-                    let Ok(reply) = minicbor::decode::<PeerFrameEnvelope>(&reply_raw) else {
-                        continue;
-                    };
-                    if self
-                        .authorize_peer_reply(&reply, Some(peer.meta.host_id))
-                        .await
-                        .is_ok()
-                        && reply.op == PeerFrameOp::Ack
-                    {
-                        return Ok(TcpStreamOrUnix::Tcp(s));
-                    }
-                    if reply.op == PeerFrameOp::Error {
-                        last_err = FabricError::Transport(
-                            String::from_utf8_lossy(&reply.payload).into_owned(),
-                        );
-                    }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(750)).await;
         }
         Err(last_err)
     }
@@ -1249,11 +1447,7 @@ impl FabricDaemon {
                         let d = daemon.clone();
                         let vm = default_vm.clone();
                         tokio::spawn(async move {
-                            let mut sid = [0u8; 16];
-                            let seq = d.req_seq.fetch_add(1, Ordering::Relaxed);
-                            let h = blake3::hash(format!("ssh:{vm}:{seq}").as_bytes());
-                            sid.copy_from_slice(&h.as_bytes()[..16]);
-                            d.bridge_resumable_client(client, &vm, 22, sid).await;
+                            d.bridge_resumable_client(client, &vm, 22, new_stream_id()).await;
                         });
                     }
                 }
@@ -1262,21 +1456,33 @@ impl FabricDaemon {
         Ok(local)
     }
 
-    /// Helper performing raw single-address peer RPC (used by `MultipathRouter` candidate loop).
+    /// Send `payload` to the host at `addr` alone, and return its answer. It has to be `expected_peer`, or any enrolled one without that, and another is sent nothing. Only a connection to an `expected_peer` has the marks of `class`.
     pub(crate) async fn call_peer_addr_raw(
         &self,
         addr: &str,
         op: PeerFrameOp,
+        class: Option<QosClass>,
         payload: Vec<u8>,
         expected_peer: Option<HostId>,
     ) -> FabricResult<PeerFrameEnvelope> {
-        let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
-            .await
-            .map_err(|_| {
-                FabricError::Transport(format!("connect peer {addr}: timed out after 1500ms"))
-            })?
-            .map_err(|e| FabricError::Transport(format!("connect peer {addr}: {e}")))?;
-        let _ = stream.set_nodelay(true);
+        #[cfg(test)]
+        if expected_peer.is_some_and(|peer| self.cut_off.lock().unwrap().contains(&peer)) {
+            return Err(FabricError::Transport(format!("connect peer {addr}: the network is split")));
+        }
+        let connecting = async {
+            match expected_peer {
+                Some(peer) => self.links.dial(addr, peer, class, &[]).await,
+                None => self.links.dial_anyone(addr).await,
+            }
+        };
+        let mut stream = tokio::time::timeout(Duration::from_millis(1500), connecting).await.map_err(|_| {
+            FabricError::Transport(format!("connect peer {addr}: timed out after 1500ms"))
+        })??;
+        if expected_peer.is_none() && !self.authorized_peers.is_at(&stream) {
+            return Err(FabricError::Denied(format!("the host at {addr} is not an enrolled cluster member")));
+        }
+        #[cfg(test)]
+        self.sent_as.lock().unwrap().push((op, class));
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let env = sign_peer_frame(&self.identity, req_id, op, payload);
         let raw = minicbor::to_vec(&env)
@@ -1287,6 +1493,7 @@ impl FabricDaemon {
         let reply: PeerFrameEnvelope = minicbor::decode(&reply_raw)
             .map_err(|e| FabricError::InvalidState(format!("decode peer reply: {e}")))?;
         self.authorize_peer_reply(&reply, expected_peer).await?;
+        check_sender(&stream, reply.sender_host_id)?;
         if reply.op == PeerFrameOp::Error {
             return Err(FabricError::Denied(
                 String::from_utf8_lossy(&reply.payload).into_owned(),
@@ -1299,34 +1506,42 @@ impl FabricDaemon {
 #[cfg(unix)]
 pub(crate) enum TcpStreamOrUnix {
     Tcp(TcpStream),
-    Unix(UnixStream),
+    /// By way of the host that has the guest.
+    Peer(Box<PeerStream>),
+    Unix(HeldStream),
 }
 
 #[cfg(unix)]
-pub(crate) async fn bridge_tcp_and_target(a: TcpStream, b: TcpStreamOrUnix) {
-    let (mut ar, mut aw) = a.into_split();
-    match b {
-        TcpStreamOrUnix::Tcp(tb) => {
-            let (mut br, mut bw) = tb.into_split();
-            let t1 = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut ar, &mut bw).await;
-                let _ = bw.shutdown().await;
-            });
-            let _ = tokio::io::copy(&mut br, &mut aw).await;
-            let _ = aw.shutdown().await;
-            let _ = t1.await;
-        }
-        TcpStreamOrUnix::Unix(ub) => {
-            let (mut br, mut bw) = ub.into_split();
-            let t1 = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut ar, &mut bw).await;
-                let _ = bw.shutdown().await;
-            });
-            let _ = tokio::io::copy(&mut br, &mut aw).await;
-            let _ = aw.shutdown().await;
-            let _ = t1.await;
+impl TcpStreamOrUnix {
+    pub(crate) fn split(self) -> (GuestReader, GuestWriter) {
+        match self {
+            Self::Tcp(stream) => {
+                let (reader, writer) = stream.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
+            Self::Peer(stream) => {
+                let (reader, writer) = tokio::io::split(*stream);
+                (Box::new(reader), Box::new(writer))
+            }
+            Self::Unix(stream) => {
+                let (reader, writer) = stream.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
         }
     }
+}
+
+#[cfg(unix)]
+pub(crate) async fn bridge_peer_and_target(peer: PeerStream, target: TcpStreamOrUnix) {
+    let (mut from_peer, mut to_peer) = tokio::io::split(peer);
+    let (mut from_target, mut to_target) = target.split();
+    let t1 = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_peer, &mut to_target).await;
+        let _ = to_target.shutdown().await;
+    });
+    let _ = tokio::io::copy(&mut from_target, &mut to_peer).await;
+    let _ = to_peer.shutdown().await;
+    let _ = t1.await;
 }
 
 #[cfg(test)]
@@ -1369,10 +1584,11 @@ mod tests {
             memory_bytes: 1_073_741_824,
             active_vm_id_hex: None,
             workspace_manifest_cbor: Vec::new(),
+            phase: None,
         };
         let payload = ClusterLeaseSyncPayload {
             leases: vec![lease.clone()],
-            vips: Vec::new(),
+            ..ClusterLeaseSyncPayload::default()
         };
         let _ = daemon.merge_cluster_lease_sync(owner, payload.clone()).await;
         let ts_initial = daemon
@@ -1405,5 +1621,83 @@ mod tests {
             .1;
         assert!(ts_after_owner > ts_initial);
         daemon.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_vm_that_is_stopped_for_good_is_not_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let [owner, standby] = &crate::daemon::tests::enrolled_pair(dir.path()).await;
+        let stop = async |forget: bool| {
+            let sock = dir.path().join("no-agent.sock");
+            let id = crate::daemon::tests::track_fake_vm(owner, [7; 16], Some("db"), sock).await;
+            owner.vms.lock().await.get_mut(&id).unwrap().info.persistent = Some(true);
+            owner.gossip_and_check_failover_once().await;
+            // No driver knows the VM, so the stop reports an error after it did the rest.
+            drop(owner.stop_local_vm_internal(&id, forget).await);
+        };
+        let lease = async |daemon: &FabricDaemon| daemon.cluster_leases.lock().await["db"].0.clone();
+        let owner_id = owner.identity.host_id;
+
+        // A restart of the daemon stops its VMs too, and they come back.
+        stop(false).await;
+        for daemon in [owner, standby] {
+            assert!(lease(daemon).await.persistent);
+        }
+        assert!(remote_lease_blocks_local_boot(standby.identity.host_id, 1, &lease(standby).await));
+
+        stop(true).await;
+        for daemon in [owner, standby] {
+            assert!(lease(daemon).await.is_revoked());
+        }
+        owner.gossip_and_check_failover_once().await;
+        let revoked = lease(standby).await;
+        assert!(revoked.is_revoked() && revoked.owner_host_id == owner_id);
+        let (id, arch) = (standby.identity.host_id, std::env::consts::ARCH);
+        assert!(!should_take_over_expired_lease(&revoked, id, "b", arch, &[], u64::MAX));
+        assert!(!remote_lease_blocks_local_boot(id, 1, &revoked));
+
+        // The VM can be started again.
+        stop(false).await;
+        assert!(lease(standby).await.persistent);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_disk_root_is_committed_only_if_its_blocks_can_be_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let [daemon, peer] = &crate::daemon::tests::enrolled_pair_without_rootfs(dir.path()).await;
+        daemon.reconcile_peers_once().await;
+        let known = daemon.peers.lock().await[&peer.identity.host_id].clone();
+        // Most hosts do not answer, so for most blocks too few shards are stored. Which ones follows from the random id of this host.
+        for number in 1..=40 {
+            let mut gone = known.clone();
+            gone.meta.host_id = HostId([number; 32]);
+            gone.meta.underlays = None;
+            gone.connect_addr = "127.0.0.1:1".into();
+            daemon.peers.lock().await.insert(gone.meta.host_id, gone);
+        }
+        let disks = daemon.config.state_dir.join("disks");
+        fs::create_dir_all(&disks).unwrap();
+        let mut refused = Vec::new();
+        for content in 1..=20u8 {
+            let name = format!("db{content}");
+            let disk = disks.join(format!("{name}.ext4"));
+            fs::write(&disk, vec![content; 4096]).unwrap();
+            if daemon.sync_durable_disk_once(&name).await.is_ok() {
+                fs::remove_file(&disk).unwrap();
+                daemon.reconstruct_durable_disk(&name).await.unwrap();
+                assert_eq!(fs::read(&disk).unwrap(), vec![content; 4096]);
+            } else {
+                assert!(daemon.disk_store.get_root(&name).unwrap().is_none());
+                refused.push(name);
+            }
+        }
+        assert!(!refused.is_empty());
+
+        daemon.peers.lock().await.retain(|id, _| *id == peer.identity.host_id);
+        for name in refused {
+            daemon.sync_durable_disk_once(&name).await.unwrap();
+        }
     }
 }

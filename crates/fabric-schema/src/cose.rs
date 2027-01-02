@@ -2,9 +2,10 @@
 //! (RFC 9052) plus all 8 security verifier obligations and mutual-credit receipts.
 
 use crate::SchemaError;
-use crate::clock::{BootTime, ClockSourceKind};
-use crate::identity::{EntityId, FabricId, HostId};
+use crate::clock::BootTime;
+use crate::identity::{FabricId, HostId, PrincipalId};
 use crate::lease::{Digest32, TargetKind};
+use crate::runtime::RuntimeId;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -36,18 +37,20 @@ impl CoseAlgorithm {
 }
 
 /// Protected header encoded inside `COSE_Sign1` / `COSE_Sign` (`bstr` of canonical CBOR).
+///
+/// Labels are the RFC 9052 common header parameters: `1` alg, `2` crit, `3` content type, `4` kid (the bare 32-byte signer identity as a `bstr`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct CoseProtectedHeader {
     #[n(1)]
     pub alg: CoseAlgorithm,
-    #[n(4)]
-    pub kid: Option<HostId>,
+    /// Critical header IDs that verifiers must understand (Obligation #1). Omitted from the wire when empty, because RFC 9052 Section 3.1 requires at least one label in a `crit` that is present.
+    #[cbor(n(2), skip_if = "Vec::is_empty")]
+    pub crit: Vec<i64>,
     #[n(3)]
     pub content_type: Option<String>,
-    /// Critical header IDs that verifiers must understand (Obligation #1).
-    #[n(2)]
-    pub crit: Vec<i64>,
+    #[n(4)]
+    pub kid: Option<HostId>,
 }
 
 /// Single-signer RFC 9052 `COSE_Sign1` envelope (`[protected, unprotected, payload, signature]`).
@@ -56,7 +59,7 @@ pub struct CoseProtectedHeader {
 pub struct CoseSign1Envelope {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub protected_bytes: Vec<u8>,
-    #[n(1)]
+    #[cbor(n(1), with = "crate::extension_bag")]
     pub unprotected: BTreeMap<i64, Vec<u8>>,
     #[cbor(n(2), with = "minicbor::bytes")]
     pub payload: Vec<u8>,
@@ -70,7 +73,7 @@ pub struct CoseSign1Envelope {
 pub struct CoseSignatureEntry {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub protected_bytes: Vec<u8>,
-    #[n(1)]
+    #[cbor(n(1), with = "crate::extension_bag")]
     pub unprotected: BTreeMap<i64, Vec<u8>>,
     #[cbor(n(2), with = "minicbor::bytes")]
     pub signature: Vec<u8>,
@@ -82,7 +85,7 @@ pub struct CoseSignatureEntry {
 pub struct CoseSignEnvelope {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub protected_bytes: Vec<u8>,
-    #[n(1)]
+    #[cbor(n(1), with = "crate::extension_bag")]
     pub unprotected: BTreeMap<i64, Vec<u8>>,
     #[cbor(n(2), with = "minicbor::bytes")]
     pub payload: Vec<u8>,
@@ -213,31 +216,45 @@ impl CoseSignEnvelope {
         let protected_bytes =
             minicbor::to_vec(&body_header).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
 
-        let mut signatures = Vec::with_capacity(signers.len());
-        for (kid, sk) in signers {
-            let sign_header = CoseProtectedHeader {
-                alg: CoseAlgorithm::EdDsa,
-                kid: Some(*kid),
-                content_type: None,
-                crit: Vec::new(),
-            };
-            let sign_protected =
-                minicbor::to_vec(&sign_header).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
-            let tbs = sig_structure_multisign(&protected_bytes, &sign_protected, external_aad, &payload)?;
-            let sig = sk.sign(&tbs).to_bytes().to_vec();
-            signatures.push(CoseSignatureEntry {
-                protected_bytes: sign_protected,
-                unprotected: BTreeMap::new(),
-                signature: sig,
-            });
-        }
-
-        Ok(Self {
+        let mut envelope = Self {
             protected_bytes,
             unprotected: BTreeMap::new(),
             payload,
-            signatures,
-        })
+            signatures: Vec::with_capacity(signers.len()),
+        };
+        for signer in signers {
+            envelope.add_ed25519_signature(*signer, external_aad)?;
+        }
+        Ok(envelope)
+    }
+
+    /// Add the signature of one more signer over the same payload. The signatures that are there stay valid, because none covers another.
+    pub fn add_ed25519_signature(
+        &mut self,
+        (kid, signing_key): (HostId, &SigningKey),
+        external_aad: &[u8],
+    ) -> Result<(), SchemaError> {
+        let header = CoseProtectedHeader {
+            alg: CoseAlgorithm::EdDsa,
+            kid: Some(kid),
+            content_type: None,
+            crit: Vec::new(),
+        };
+        let protected_bytes =
+            minicbor::to_vec(&header).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
+        let to_be_signed = sig_structure_multisign(
+            &self.protected_bytes,
+            &protected_bytes,
+            external_aad,
+            &self.payload,
+        )?;
+        let signature = signing_key.sign(&to_be_signed).to_bytes().to_vec();
+        self.signatures.push(CoseSignatureEntry {
+            protected_bytes,
+            unprotected: BTreeMap::new(),
+            signature,
+        });
+        Ok(())
     }
 
     /// Verify every signature entry against `key_lookup(kid)` and require all listed `required_signers`.
@@ -323,6 +340,8 @@ fn validate_protected_header(header: &CoseProtectedHeader) -> Result<(), SchemaE
 
 // ---------------------------------------------------------------------------
 // Core & Fabric Canonical Security Envelope Payloads (Integer Keys 1..N)
+//
+// The `n(..)` indices below are the canonical key map every implementation of these envelopes shares. An index is never renumbered or reused; `tests/wire_encoding.rs` pins them.
 // ---------------------------------------------------------------------------
 
 /// Envelope #1: Attenuatable capability token (`wire-mesh-kernel` + Fabric).
@@ -359,7 +378,7 @@ pub struct CapabilityToken {
     pub memoize_scope: Option<String>,
     #[cbor(n(15), with = "minicbor::bytes")]
     pub nonce: [u8; 16],
-    #[n(16)]
+    #[cbor(n(16), with = "crate::extension_bag")]
     pub extra: BTreeMap<String, Vec<u8>>,
 }
 
@@ -425,6 +444,9 @@ pub struct HandleRecord {
     pub expires_at_ms: u64,
 }
 
+/// External AAD that both signatures of a `PeeringGrant` cover.
+pub const PEERING_GRANT_AAD: &[u8] = b"fabric/control/peering-grant/v1";
+
 /// Cross-tenant / bilateral peering grant (`peering_hop = 0` forbids transitive forwarding).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -446,6 +468,30 @@ pub struct PeeringGrant {
 }
 
 impl PeeringGrant {
+    /// The grant in `envelope`, once a signer of each of its two fabrics has been shown to have signed it and [`Self::validate`] accepts it at `now_ms`.
+    ///
+    /// The caller has established that each signer speaks for its fabric.
+    pub fn verify(
+        envelope: &CoseSignEnvelope,
+        issuer_signer: (HostId, VerifyingKey),
+        peer_signer: (HostId, VerifyingKey),
+        now_ms: u64,
+    ) -> Result<Self, SchemaError> {
+        let refused = |reason: &str| SchemaError::ObligationFailed { obligation: 7, reason: reason.into() };
+        if issuer_signer.0 == peer_signer.0 {
+            return Err(refused("one signer cannot speak for both sides of a PeeringGrant"));
+        }
+        let keys = BTreeMap::from([issuer_signer, peer_signer]);
+        envelope.verify_ed25519_all(&keys, &[issuer_signer.0, peer_signer.0], PEERING_GRANT_AAD)?;
+        let grant: Self = minicbor::decode(&envelope.payload)
+            .map_err(|e| SchemaError::CborDecode(e.to_string()))?;
+        if grant.issuer_fabric_id == grant.peer_fabric_id {
+            return Err(refused("a PeeringGrant names one fabric as both sides"));
+        }
+        grant.validate(now_ms)?;
+        Ok(grant)
+    }
+
     pub fn validate(&self, now_ms: u64) -> Result<(), SchemaError> {
         if self.peering_hop != 0 {
             return Err(SchemaError::ObligationFailed {
@@ -463,65 +509,254 @@ impl PeeringGrant {
     }
 }
 
-/// Bilateral & TEE/proxy co-signed compute/network usage receipt (`COSE_Sign`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-pub struct UsageReceipt {
-    #[cbor(n(1), with = "minicbor::bytes")]
-    pub receipt_id: [u8; 16],
-    #[n(2)]
-    pub provider_host_id: HostId,
-    #[n(3)]
-    pub consumer_host_id: HostId,
-    #[n(4)]
-    pub owner_entity_id: EntityId,
-    #[n(5)]
-    pub clock_source: ClockSourceKind,
-    #[n(6)]
-    pub window_start_boot: BootTime,
-    #[n(7)]
-    pub window_end_boot: BootTime,
-    #[n(8)]
-    pub wall_clock_ms: u64,
-    #[n(9)]
-    pub cpu_core_ms: u64,
-    #[n(10)]
-    pub mem_kib_ms: u64,
-    #[n(11)]
-    pub gpu_ms: u64,
-    #[n(12)]
-    pub storage_kib_ms: u64,
-    #[n(13)]
-    pub net_bytes: u64,
-    #[n(14)]
-    pub charging_chain: Vec<HostId>,
-    #[n(15)]
-    pub pmc_cycles: Option<u64>,
-}
+/// External AAD every `UsageReceipt` signature covers.
+pub const USAGE_RECEIPT_AAD: &[u8] = b"fabric/ledger/usage-receipt/v1";
 
-impl UsageReceipt {
-    /// Enforce anti-self-dealing (`provider_host_id != consumer_host_id`) and monotonic window checks.
-    pub fn validate_invariants(&self) -> Result<(), SchemaError> {
-        if self.provider_host_id == self.consumer_host_id {
-            return Err(SchemaError::AntiSelfDealingViolation);
-        }
-        if self.window_end_boot <= self.window_start_boot || self.wall_clock_ms == 0 {
-            return Err(SchemaError::InvalidUsageWindow);
-        }
-        Ok(())
+/// Content type of a `COSE_Sign` envelope whose payload is a `UsageReceipt`.
+pub const USAGE_RECEIPT_CONTENT_TYPE: &str = "application/fabric-usage-receipt+cbor";
+
+/// Performance weight of a resource tier, in thousandths (`1000` is `1.0x`), so signed receipts carry no floating point value.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+#[cbor(transparent)]
+pub struct TierPerfWeight(pub u32);
+
+impl TierPerfWeight {
+    /// `1.0x`.
+    pub const ONE: Self = Self(1_000);
+    /// Recorded without contributing any unit, for evidence such as performance-counter readings.
+    pub const ZERO: Self = Self(0);
+
+    /// `raw_quantity x weight`, rounded down; fails when the product exceeds `u64`.
+    pub fn effective_unit(self, raw_quantity: u64) -> Result<u64, SchemaError> {
+        u64::try_from(u128::from(raw_quantity) * u128::from(self.0) / u128::from(Self::ONE.0))
+            .map_err(|_| SchemaError::InvalidUsageResource("effective_unit overflow".into()))
     }
 }
 
-/// Mutual-credit bilateral balance checkpoint with anti-hoarding credit/debit limits.
+/// One metered dimension of a `UsageReceipt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct ResourceUsage {
+    /// Open Section 6.1 dimension (`core.*` or `ext.<org>/*`).
+    #[n(1)]
+    pub dimension_id: String,
+    #[n(2)]
+    pub raw_quantity: u64,
+    #[n(3)]
+    pub tier_perf_weight: TierPerfWeight,
+    #[n(4)]
+    pub effective_unit: u64,
+}
+
+impl ResourceUsage {
+    /// Processor time in core-milliseconds, bounded by the wall clock and the allocated slot cap.
+    pub const CPU_CORE_MS: &'static str = "core.compute/cpu_core_ms";
+    /// Hardware-attested active cycles, bounded by the physical frequency ceiling. Evidence only, so its weight is `TierPerfWeight::ZERO`.
+    pub const PMC_CYCLES: &'static str = "core.compute/pmc_cycles";
+
+    /// Weigh `raw_quantity` of `dimension_id`.
+    pub fn weighted(
+        dimension_id: impl Into<String>,
+        raw_quantity: u64,
+        tier_perf_weight: TierPerfWeight,
+    ) -> Result<Self, SchemaError> {
+        Ok(Self {
+            dimension_id: dimension_id.into(),
+            raw_quantity,
+            tier_perf_weight,
+            effective_unit: tier_perf_weight.effective_unit(raw_quantity)?,
+        })
+    }
+}
+
+/// Co-signed usage of one workload on one provider over one metering window, exchanged as a `COSE_Sign` envelope.
+///
+/// Receipts form a hash chain per `(provider_host_id, workload_id)`, so concurrent workloads never serialise on one writer. The consumer side is the envelope's other signer: the consumer host, its `ledger.meter` proxy, or the attested guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct UsageReceipt {
+    #[n(1)]
+    pub provider_host_id: HostId,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub workload_id: [u8; 16],
+    /// Position in the chain, starting at `FIRST_SEQ`.
+    #[n(3)]
+    pub receipt_seq: u64,
+    /// `chain_hash` of the receipt before this one, or `CHAIN_START` for the first.
+    #[n(4)]
+    pub prev_receipt_hash: Digest32,
+    /// Window bounds on the provider's suspend-aware clock.
+    #[n(5)]
+    pub window_start_boot: BootTime,
+    #[n(6)]
+    pub window_end_boot: BootTime,
+    #[n(7)]
+    pub runtime_id: RuntimeId,
+    /// `ArtifactRoot::root_hash` of the artefact that ran.
+    #[n(8)]
+    pub artifact_root: Digest32,
+    /// `oci.manifest.digest`, absent for an artefact that is not an OCI image.
+    #[n(9)]
+    pub oci_manifest_digest: Option<String>,
+    /// `fabric.kernel.digest`, absent for a runtime that boots no kernel.
+    #[n(10)]
+    pub fabric_kernel_digest: Option<Digest32>,
+    /// Owner of the provider host, absent when the provider does not know it.
+    #[n(11)]
+    pub provider_owner_principal: Option<PrincipalId>,
+    /// Principals charged for the usage, root owner first; empty when the root owner is not known.
+    #[n(12)]
+    pub consumer_charging_chain: Vec<PrincipalId>,
+    #[n(13)]
+    pub pool_scope: Option<String>,
+    #[cbor(n(14), with = "minicbor::bytes")]
+    pub trace_id: Option<[u8; 16]>,
+    /// Non-zero dimensions in strictly ascending `dimension_id` order.
+    #[n(15)]
+    pub resource_vector: Vec<ResourceUsage>,
+}
+
+impl UsageReceipt {
+    pub const FIRST_SEQ: u64 = 1;
+    pub const CHAIN_START: Digest32 = Digest32([0; 32]);
+
+    /// Digest that the next receipt of the same chain carries as `prev_receipt_hash`.
+    pub fn chain_hash(&self) -> Result<Digest32, SchemaError> {
+        let bytes = minicbor::to_vec(self).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
+        Ok(Digest32(*blake3::hash(&bytes).as_bytes()))
+    }
+
+    /// Length of the metering window in milliseconds.
+    pub fn window_ms(&self) -> u64 {
+        self.window_end_boot.saturating_sub_ms(self.window_start_boot)
+    }
+
+    /// Root owner charged for the usage, when known.
+    pub fn consumer_root_owner_principal(&self) -> Option<&PrincipalId> {
+        self.consumer_charging_chain.first()
+    }
+
+    /// Metered quantity of `dimension_id`, or zero for a dimension the sparse vector leaves out.
+    pub fn raw_quantity(&self, dimension_id: &str) -> u64 {
+        self.resource_vector
+            .iter()
+            .find(|usage| usage.dimension_id == dimension_id)
+            .map_or(0, |usage| usage.raw_quantity)
+    }
+
+    /// Check the properties a receipt has on its own: a non-empty window, a well-formed chain position, and a canonical resource vector whose effective units follow from their weights.
+    ///
+    /// Same-owner usage is valid: it is recorded for showback and `mintable_units` grants it no credit. Linkage to the previous receipt needs that receipt, so the ledger checks it.
+    pub fn validate_invariants(&self) -> Result<(), SchemaError> {
+        if self.window_end_boot <= self.window_start_boot {
+            return Err(SchemaError::InvalidUsageWindow);
+        }
+        let is_first = self.receipt_seq == Self::FIRST_SEQ;
+        if self.receipt_seq < Self::FIRST_SEQ
+            || is_first != (self.prev_receipt_hash == Self::CHAIN_START)
+        {
+            return Err(SchemaError::InvalidReceiptChain { seq: self.receipt_seq });
+        }
+        if !self.resource_vector.is_sorted_by(|a, b| a.dimension_id < b.dimension_id) {
+            return Err(SchemaError::InvalidUsageResource(
+                "dimensions repeated or out of order".into(),
+            ));
+        }
+        for usage in &self.resource_vector {
+            if usage.raw_quantity == 0 {
+                return Err(SchemaError::InvalidUsageResource(format!(
+                    "dimension '{}' is zero in a sparse vector",
+                    usage.dimension_id
+                )));
+            }
+            if usage.effective_unit != usage.tier_perf_weight.effective_unit(usage.raw_quantity)? {
+                return Err(SchemaError::InvalidUsageResource(format!(
+                    "effective_unit of '{}' does not follow from its weight",
+                    usage.dimension_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Total effective units metered, whoever owns the two sides.
+    pub fn total_units(&self) -> Result<u64, SchemaError> {
+        self.resource_vector
+            .iter()
+            .try_fold(0_u64, |sum, usage| sum.checked_add(usage.effective_unit))
+            .ok_or_else(|| SchemaError::InvalidUsageResource("total units overflow".into()))
+    }
+
+    /// Units the provider earns as mutual credit, given the owners the caller has established for each side.
+    ///
+    /// Credit is minted only between two known, different owners ([`mints_credit`]): the same owner on both sides, or an unknown owner on either, earns zero.
+    pub fn mintable_units(
+        &self,
+        provider_owner: Option<&PrincipalId>,
+        consumer_root_owner: Option<&PrincipalId>,
+    ) -> Result<u64, SchemaError> {
+        if mints_credit(provider_owner, consumer_root_owner) {
+            self.total_units()
+        } else {
+            Ok(0)
+        }
+    }
+}
+
+/// The anti-wash-trading rule every mutual-credit accrual follows: credit is minted only between two known, different owners.
+///
+/// The same owner on both sides is admitted for showback and earns zero, and an owner that is unknown on either side earns zero (fail closed), because credit between parties that may be one owner could be wash-traded.
+pub fn mints_credit(provider_owner: Option<&PrincipalId>, consumer_owner: Option<&PrincipalId>) -> bool {
+    matches!((provider_owner, consumer_owner), (Some(provider), Some(consumer)) if provider != consumer)
+}
+
+/// Domain separation of `BalanceCheckpoint` signatures (the `COSE_Sign` external AAD).
+pub const BALANCE_CHECKPOINT_AAD: &[u8] = b"fabric/ledger/balance-checkpoint/v1";
+
+/// Content type of a signed `BalanceCheckpoint` payload.
+pub const BALANCE_CHECKPOINT_CONTENT_TYPE: &str = "application/fabric-balance-checkpoint+cbor";
+
+/// The newest receipt of one chain that a [`BalanceCheckpoint`] covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct CoveredChain {
+    #[n(1)]
+    pub provider_host_id: HostId,
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub workload_id: [u8; 16],
+    #[n(3)]
+    pub receipt_seq: u64,
+    /// [`UsageReceipt::chain_hash`] of that receipt.
+    #[n(4)]
+    pub receipt_hash: Digest32,
+}
+
+/// The newest storage settlement of one storer that a [`BalanceCheckpoint`] covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct CoveredSettlement {
+    #[n(1)]
+    pub storer_host_id: HostId,
+    #[n(2)]
+    pub pos_challenge_epoch: u64,
+}
+
+/// What two hosts owe each other after the receipts and settlements that it covers, exchanged as a `COSE_Sign` envelope that both hosts or a quorum sign.
+///
+/// Once a ledger has committed it, the balance follows from it and from later records alone, so what it covers can be reclaimed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
 pub struct BalanceCheckpoint {
+    /// Position in the chain of checkpoints of the two hosts, starting at `FIRST_EPOCH`.
     #[n(1)]
     pub checkpoint_epoch: u64,
     #[n(2)]
     pub creditor_host: HostId,
     #[n(3)]
     pub debtor_host: HostId,
+    /// What the debtor owes, never negative.
     #[n(4)]
     pub net_balance_units: i64,
     #[n(5)]
@@ -530,6 +765,52 @@ pub struct BalanceCheckpoint {
     pub max_debit: u64,
     #[n(7)]
     pub k_factor: u32,
+    /// [`Self::chain_hash`] of the checkpoint before this one, or `CHAIN_START` for the first.
+    #[n(8)]
+    pub prev_checkpoint_hash: Digest32,
+    /// Every chain between the two hosts, in strictly ascending order of provider and workload.
+    #[n(9)]
+    pub covered_chains: Vec<CoveredChain>,
+    /// By each of the two hosts that stored for the other, in strictly ascending order.
+    #[n(10)]
+    pub covered_settlements: Vec<CoveredSettlement>,
+}
+
+impl BalanceCheckpoint {
+    pub const FIRST_EPOCH: u64 = 1;
+    pub const CHAIN_START: Digest32 = Digest32([0; 32]);
+
+    /// Digest that the next checkpoint of the same two hosts carries as `prev_checkpoint_hash`.
+    pub fn chain_hash(&self) -> Result<Digest32, SchemaError> {
+        let bytes = minicbor::to_vec(self).map_err(|e| SchemaError::CborEncode(e.to_string()))?;
+        Ok(Digest32(*blake3::hash(&bytes).as_bytes()))
+    }
+}
+
+/// One lender's share of a borrow-drain plan.
+///
+/// Wire form: a CBOR map with integer keys; new fields take the next unused key, so a reader that predates one skips it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct BorrowAllocation {
+    #[n(1)]
+    pub lender_host_id: HostId,
+    #[n(2)]
+    pub borrow_units: i64,
+}
+
+/// The lenders a host that is draining can borrow from, within the bilateral and aggregate-debit caps.
+///
+/// Every allocation names a lender whose lending would mint credit under [`mints_credit`], and the allocations sum to `total_borrowed`. Wire form: a CBOR map with integer keys, additive as for [`BorrowAllocation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct BorrowDrainPlan {
+    #[n(1)]
+    pub draining_host: HostId,
+    #[n(2)]
+    pub total_borrowed: i64,
+    #[n(3)]
+    pub allocations: Vec<BorrowAllocation>,
 }
 
 /// Proof-of-storage settlement receipt for hosted CAS replication byte-hours.
@@ -546,6 +827,23 @@ pub struct StorageSettlementReceipt {
     pub byte_hours: u64,
     #[n(5)]
     pub pos_challenge_epoch: u64,
+}
+
+impl StorageSettlementReceipt {
+    /// Units the storer earns as mutual credit, given the owners the caller has established for the storer and for the host whose data it holds.
+    ///
+    /// The receipt names hosts, not owners, so the caller supplies the owners it has on record. The rule is [`mints_credit`], the same as for a `UsageReceipt`.
+    pub fn mintable_units(
+        &self,
+        storer_owner: Option<&PrincipalId>,
+        data_owner: Option<&PrincipalId>,
+    ) -> u64 {
+        if mints_credit(storer_owner, data_owner) {
+            self.byte_hours
+        } else {
+            0
+        }
+    }
 }
 
 /// Canonical persisted `minicbor` log record for ledger / control-plane WAL append.
@@ -683,7 +981,7 @@ impl CapabilityVerifier {
                     });
                 }
 
-                // Obligation 5: Strict capability, expiry, residency, and charging_chain attenuation.
+                // Obligation 5: a child allows no more than its parent in any field. A child that starts earlier does not, because every token of the chain has to be valid now.
                 for cap in &token.capabilities {
                     if !parent.capabilities.contains(cap) {
                         return Err(SchemaError::ObligationFailed {
@@ -696,6 +994,24 @@ impl CapabilityVerifier {
                     return Err(SchemaError::ObligationFailed {
                         obligation: 5,
                         reason: "child token expiry exceeds parent expiry".into(),
+                    });
+                }
+                if token.max_hops > parent.max_hops {
+                    return Err(SchemaError::ObligationFailed {
+                        obligation: 5,
+                        reason: format!("child max_hops {} exceeds parent max_hops {}", token.max_hops, parent.max_hops),
+                    });
+                }
+                if token.audience != parent.audience {
+                    return Err(SchemaError::ObligationFailed {
+                        obligation: 5,
+                        reason: format!("child audience '{}' is not that of its parent, '{}'", token.audience, parent.audience),
+                    });
+                }
+                if token.memoize_scope.is_some() && token.memoize_scope != parent.memoize_scope {
+                    return Err(SchemaError::ObligationFailed {
+                        obligation: 5,
+                        reason: "child memoize_scope is not that of its parent".into(),
                     });
                 }
                 if !parent.residency_allow.is_empty() {

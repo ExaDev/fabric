@@ -9,6 +9,8 @@ use fabric_guest_init::agent::{run_ns_exec_helper, run_offload_cli, run_pty_exec
 #[cfg(unix)]
 use fabric_guest_init::devtrap::run_devtrap_exec;
 #[cfg(unix)]
+use fabric_guest_init::held_connection::{HOLD_ARG, hold};
+#[cfg(unix)]
 use fabric_guest_init::pid1::run_guest_init;
 #[cfg(unix)]
 use fabric_guest_init::seams::{
@@ -21,14 +23,7 @@ fn main() -> ExitCode {
         println!("fabric-guest-init {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    if args.iter().any(|a| a == "--check-policy") {
-        let policy = DaemonProtectionPolicy::default();
-        println!(
-            "{}",
-            serde_json::to_string(&policy).expect("serialize policy")
-        );
-        return ExitCode::SUCCESS;
-    }
+    // First, because the arguments after the name of a helper belong to a guest command.
     #[cfg(unix)]
     {
         if args.get(1).map(String::as_str) == Some("__pty-exec") {
@@ -47,6 +42,21 @@ fn main() -> ExitCode {
             let code = run_stub_exec(&args[2..]);
             return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
         }
+        if args.get(1).map(String::as_str) == Some(HOLD_ARG) {
+            let code = hold(&args[2..]);
+            return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+        }
+    }
+    if args.iter().any(|a| a == "--check-policy") {
+        let policy = DaemonProtectionPolicy::default();
+        println!(
+            "{}",
+            serde_json::to_string(&policy).expect("serialize policy")
+        );
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(unix)]
+    {
         if matches!(
             args.get(1).map(String::as_str),
             Some("deconfig" | "bound" | "renew" | "nak" | "leasefail")

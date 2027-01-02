@@ -28,6 +28,7 @@ pub struct DiskRootManifest {
     pub vm_name: String,
     #[n(1)]
     pub disk_size: u64,
+    /// Number of the snapshot. Each one that changes the disk has a later number, by which a warm microVM knows which to show.
     #[n(2)]
     pub epoch: u64,
     #[n(3)]
@@ -48,6 +49,11 @@ impl DiskRootManifest {
         let raw = minicbor::to_vec(self)
             .map_err(|e| FabricError::InvalidState(format!("encode DiskRootManifest: {e}")))?;
         Ok(Digest32(*blake3::hash(&raw).as_bytes()))
+    }
+
+    /// Epoch and fencing token of the snapshot after this one.
+    pub(crate) fn next_version(&self) -> (u64, u64) {
+        (self.epoch.saturating_add(1), self.fencing_token.saturating_add(1))
     }
 }
 
@@ -424,7 +430,7 @@ impl DurableDiskStore {
     }
 }
 
-fn write_atomic(target: &Path, data: &[u8]) -> FabricResult<()> {
+pub(crate) fn write_atomic(target: &Path, data: &[u8]) -> FabricResult<()> {
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = target.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));

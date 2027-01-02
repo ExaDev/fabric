@@ -3,47 +3,50 @@
 //! (`kvm` on Linux ARM64, `Hypervisor.framework` on macOS ARM64).
 
 #[cfg(unix)]
-use std::io::{Read, Write};
+use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::fd::AsFd;
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
 
 #[cfg(unix)]
+use fabric_vmm::core_vmm::jail;
+#[cfg(unix)]
+use fabric_vmm::core_vmm::requests::{HostFile, HostFiles, receive_request, write_frame};
+#[cfg(unix)]
 use fabric_vmm::core_vmm::{CoreVmmInstance, CoreVmmWorkerReq, CoreVmmWorkerResp};
 
+const USAGE: &str = "usage: fabric-vmm-worker <socket, where the standard input is one that takes requests> | --host-profile";
+
+/// The socket on which `fabricd` sends requests. It is the standard input, so that this process binds no path.
 #[cfg(unix)]
-fn read_frame(s: &mut UnixStream) -> Option<Vec<u8>> {
-    let mut len_b = [0u8; 4];
-    s.read_exact(&mut len_b).ok()?;
-    let len = u32::from_le_bytes(len_b) as usize;
-    if len == 0 || len > 16 * 1024 * 1024 {
-        return None;
-    }
-    let mut buf = vec![0u8; len];
-    s.read_exact(&mut buf).ok()?;
-    Some(buf)
+fn requests_socket() -> std::io::Result<UnixListener> {
+    let listener = UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    // Fails for what is no Unix socket.
+    listener.local_addr()?;
+    Ok(listener)
 }
 
 #[cfg(unix)]
-fn write_frame(s: &mut UnixStream, resp: &CoreVmmWorkerResp) {
-    if let Ok(bytes) = minicbor::to_vec(resp) {
-        let _ = s.write_all(&(bytes.len() as u32).to_le_bytes());
-        let _ = s.write_all(&bytes);
-        let _ = s.flush();
-    }
-}
-
-#[cfg(unix)]
-fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (CoreVmmWorkerResp, bool) {
+fn handle_req(
+    inst: &mut Option<CoreVmmInstance>,
+    req: CoreVmmWorkerReq,
+    mut files: HostFiles,
+) -> (CoreVmmWorkerResp, bool) {
     match req {
         CoreVmmWorkerReq::Ping => (CoreVmmWorkerResp::Ack, false),
-        CoreVmmWorkerReq::HostProfile => match CoreVmmInstance::probe_host_profile() {
-            Ok(p) => (CoreVmmWorkerResp::HostProfile(p), false),
-            Err(e) => (CoreVmmWorkerResp::Error(e), false),
-        },
-        CoreVmmWorkerReq::Boot { spec } => match CoreVmmInstance::boot(&spec) {
+        CoreVmmWorkerReq::HostProfile => {
+            let profile = match inst {
+                Some(vm) => Ok(vm.host_profile().clone()),
+                None => CoreVmmInstance::probe_host_profile(),
+            };
+            match profile {
+                Ok(p) => (CoreVmmWorkerResp::HostProfile(Box::new(p)), false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            }
+        }
+        CoreVmmWorkerReq::Boot { spec } => match CoreVmmInstance::boot(&spec, files) {
             Ok(vm) => {
                 *inst = Some(vm);
                 (CoreVmmWorkerResp::Ack, false)
@@ -52,8 +55,8 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
         },
         CoreVmmWorkerReq::Pause => match inst {
             Some(vm) => {
-                vm.pause();
-                (CoreVmmWorkerResp::Ack, false)
+                let paused = vm.pause_checked();
+                (paused.map_or_else(CoreVmmWorkerResp::Error, |()| CoreVmmWorkerResp::Ack), false)
             }
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
@@ -78,8 +81,8 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
-        CoreVmmWorkerReq::Snapshot { out_dir } => match inst {
-            Some(vm) => match vm.snapshot_to_dir(Path::new(&out_dir)) {
+        CoreVmmWorkerReq::Snapshot { .. } => match inst {
+            Some(vm) => match vm.snapshot(files) {
                 Ok((state_bytes, ram_bytes, snapshot)) => (
                     CoreVmmWorkerResp::SnapshotDone {
                         state_bytes,
@@ -92,11 +95,7 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
-        CoreVmmWorkerReq::Restore {
-            snap_dir,
-            spec,
-            resume,
-        } => match CoreVmmInstance::restore(&spec, Path::new(&snap_dir), resume) {
+        CoreVmmWorkerReq::Restore { spec, resume, generation, .. } => match CoreVmmInstance::restore(&spec, files, resume, generation) {
             Ok(vm) => {
                 *inst = Some(vm);
                 (CoreVmmWorkerResp::Ack, false)
@@ -125,21 +124,25 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             }
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
+        CoreVmmWorkerReq::TakeWorkspaceChanges => match inst {
+            Some(vm) => (CoreVmmWorkerResp::WorkspaceChanges(vm.workspace_log().take().into_paths()), false),
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
         CoreVmmWorkerReq::Shutdown => {
             if let Some(mut vm) = inst.take() {
                 vm.shutdown();
             }
             (CoreVmmWorkerResp::Ack, true)
         }
-        CoreVmmWorkerReq::DumpRamLive { out_path } => match inst {
-            Some(vm) => match vm.dump_ram_live(Path::new(&out_path)) {
-                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+        CoreVmmWorkerReq::DumpRamLive { .. } => match inst {
+            Some(vm) => match vm.dump_ram_live(files) {
+                Ok(free_page_bytes) => (CoreVmmWorkerResp::RamDumped { free_page_bytes }, false),
                 Err(e) => (CoreVmmWorkerResp::Error(e), false),
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
-        CoreVmmWorkerReq::TakeDirtyRamDelta { out_path } => match inst {
-            Some(vm) => match vm.take_dirty_ram_delta(Path::new(&out_path)) {
+        CoreVmmWorkerReq::TakeDirtyRamDelta { .. } => match inst {
+            Some(vm) => match vm.take_dirty_ram_delta(files) {
                 Ok((page_count, bytes)) => (
                     CoreVmmWorkerResp::DirtyDeltaDone { page_count, bytes },
                     false,
@@ -148,12 +151,8 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
-        CoreVmmWorkerReq::SnapshotDelta {
-            out_dir,
-            resume_after,
-            full_ram,
-        } => match inst {
-            Some(vm) => match vm.snapshot_delta_to_dir(Path::new(&out_dir), resume_after, full_ram) {
+        CoreVmmWorkerReq::SnapshotDelta { resume_after, full_ram, .. } => match inst {
+            Some(vm) => match vm.snapshot_delta(files, resume_after, full_ram) {
                 Ok((state_bytes, ram_bytes, snapshot)) => (
                     CoreVmmWorkerResp::SnapshotDone {
                         state_bytes,
@@ -196,65 +195,108 @@ fn handle_req(inst: &mut Option<CoreVmmInstance>, req: CoreVmmWorkerReq) -> (Cor
             },
             None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
         },
+        CoreVmmWorkerReq::AttachShare { name, read_only, .. } => match inst {
+            Some(vm) => {
+                let attached = files
+                    .tree(HostFile::Share)
+                    .and_then(|source| vm.shares().attach(&name, source, read_only));
+                match attached {
+                    Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                    Err(e) => (CoreVmmWorkerResp::Error(e), false),
+                }
+            }
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::HoldFrames { change } => match inst {
+            Some(vm) => {
+                vm.frames().change(change);
+                (CoreVmmWorkerResp::Ack, false)
+            }
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::DetachShare { name } => match inst {
+            Some(vm) => match vm.shares().detach(&name) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
+        CoreVmmWorkerReq::SetCpuBudget { active_vcpus } => match inst {
+            Some(vm) => match vm.set_active_vcpus(active_vcpus) {
+                Ok(()) => (CoreVmmWorkerResp::Ack, false),
+                Err(e) => (CoreVmmWorkerResp::Error(e), false),
+            },
+            None => (CoreVmmWorkerResp::Error("no active VM".into()), false),
+        },
     }
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = fabric_macos_ffi::clock::register_continuous_clock() {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<String> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
         println!("fabric-vmm-worker {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
-        println!("usage: fabric-vmm-worker --api-socket <path>");
+    // A diagnostic for the tests that check each binary's startup.
+    if matches!(args.get(1).map(String::as_str), Some("--print-clock-source")) {
+        println!("{}", fabric_schema::clock::clock_source_name());
         return ExitCode::SUCCESS;
+    }
+    if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    // Writes the `core.vmm` profile of this host as CBOR to standard output, for the daemon that decides which hosts a microVM may move between. The worker is the process that touches the hypervisor, so it is the one that reads the profile.
+    #[cfg(unix)]
+    if matches!(args.get(1).map(String::as_str), Some("--host-profile")) {
+        return match CoreVmmInstance::probe_host_profile()
+            .and_then(|profile| minicbor::to_vec(&profile).map_err(|e| format!("encode host profile: {e}")))
+        {
+            Ok(bytes) => match std::io::stdout().write_all(&bytes) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("write host profile: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(e) => {
+                eprintln!("host profile: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     #[cfg(unix)]
     {
-        let mut sock_path: Option<PathBuf> = None;
-        let mut i = 1;
-        while i < args.len() {
-            if args[i] == "--api-socket" && i + 1 < args.len() {
-                sock_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-        let Some(sock) = sock_path else {
-            eprintln!("usage: fabric-vmm-worker --api-socket <path>");
-            return ExitCode::from(2);
-        };
-        let _ = std::fs::remove_file(&sock);
-        let listener = match UnixListener::bind(&sock) {
-            Ok(l) => l,
+        let listener = match requests_socket() {
+            Ok(listener) => listener,
             Err(e) => {
-                eprintln!("bind {}: {e}", sock.display());
-                return ExitCode::FAILURE;
+                eprintln!("{USAGE}: {e}");
+                return ExitCode::from(2);
             }
         };
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+        // The guest is in a process that reaches nothing of the host but what it is given, or in none.
+        if let Err(e) = jail::enter() {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
         }
         let mut inst: Option<CoreVmmInstance> = None;
         for conn in listener.incoming() {
             let Ok(mut s) = conn else { continue };
-            let Some(raw) = read_frame(&mut s) else { continue };
-            let req = match minicbor::decode::<CoreVmmWorkerReq>(&raw) {
-                Ok(r) => r,
-                Err(e) => {
-                    write_frame(&mut s, &CoreVmmWorkerResp::Error(format!("decode: {e}")));
-                    continue;
-                }
+            let (resp, stop) = match receive_request(&mut s) {
+                Ok((req, files)) => handle_req(&mut inst, req, files),
+                Err(e) => (CoreVmmWorkerResp::Error(format!("receive a request: {e}")), false),
             };
-            let (resp, stop) = handle_req(&mut inst, req);
-            write_frame(&mut s, &resp);
+            // Fails if the sender has gone, which changes nothing for the VM.
+            let _ = write_frame(&mut s, &resp);
             if stop {
                 break;
             }
         }
-        let _ = std::fs::remove_file(&sock);
         ExitCode::SUCCESS
     }
     #[cfg(not(unix))]

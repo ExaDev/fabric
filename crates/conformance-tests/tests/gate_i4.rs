@@ -9,16 +9,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use fabric_adopt::{ADOPTION_GRANT_AAD, AdoptionGrant, FabricAdoptBridge};
-use fabric_node::NodeBoundController;
-use fabric_node::plugin_supervisor::{PluginServer, RuntimePluginSupervisor};
+use fabric_node::plugin_files::{CasFile, CasFiles};
+use fabric_node::plugin_supervisor::{PluginRuntime, PluginServer, RuntimePluginSupervisor};
 use fabric_node::roaming::{
-    FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager,
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
 };
 use fabric_schema::clock::BootTime;
 use fabric_schema::cose::CoseSign1Envelope;
@@ -33,9 +35,10 @@ use fabric_sched::resize_consolidate::{
     ConsolidatableWorkload, ConsolidationPlanner, HostConsolidationSnapshot, HostPowerTelemetry,
     LiveAllocation, PowerPosture, PowerSchedulePolicy, ResizeBounds, VerticalResizeController,
 };
+use fabric_sched::sleep_gate::{AwakeRequirements, SleepGate, SleepState};
 use fabric_traits::{
     AdoptionPosture, CheckpointHandle, ExecutionRuntime, FabricError, FabricResult,
-    HostAdoptionBridge, NodeBoundHandler, PreemptReason, RuntimeClaimSpec, RuntimeHandle,
+    HostAdoptionBridge, PreemptReason, RuntimeClaimSpec, RuntimeHandle,
 };
 
 fn keypair(seed: u8) -> (HostId, SigningKey) {
@@ -48,6 +51,7 @@ struct MockPytorchPluginRuntime {
     caps: RuntimeCapabilities,
     host_id: HostId,
     claims: Mutex<BTreeMap<[u8; 16], (u32, u64)>>,
+    weights: Mutex<Vec<u8>>,
 }
 
 impl MockPytorchPluginRuntime {
@@ -66,6 +70,7 @@ impl MockPytorchPluginRuntime {
             },
             host_id,
             claims: Mutex::new(BTreeMap::new()),
+            weights: Mutex::default(),
         }
     }
 }
@@ -125,16 +130,61 @@ impl ExecutionRuntime for MockPytorchPluginRuntime {
     }
 }
 
+/// Reads the weights through the descriptors that came with the claim.
+#[async_trait]
+impl PluginRuntime for MockPytorchPluginRuntime {
+    async fn claim_with_files(
+        &self,
+        spec: RuntimeClaimSpec,
+        files: Vec<CasFile>,
+    ) -> FabricResult<RuntimeHandle> {
+        let mut weights = Vec::new();
+        for mut file in files {
+            let mut chunk = Vec::new();
+            file.file.read_to_end(&mut chunk).unwrap();
+            if *blake3::hash(&chunk).as_bytes() != file.digest.0 {
+                return Err(FabricError::Denied("another chunk than named".into()));
+            }
+            weights.extend(chunk);
+        }
+        *self.weights.lock().unwrap() = weights;
+        self.claim(spec).await
+    }
+}
+
+/// The chunks of every artifact, as files of a content store.
+struct Chunks(Vec<std::path::PathBuf>);
+
+#[async_trait]
+impl CasFiles for Chunks {
+    async fn open(&self, _: &ArtifactRoot) -> FabricResult<Vec<CasFile>> {
+        Ok(self
+            .0
+            .iter()
+            .map(|path| CasFile {
+                digest: Digest32(*blake3::hash(&fs::read(path).unwrap()).as_bytes()),
+                size_bytes: fs::metadata(path).unwrap().len(),
+                file: fs::File::open(path).unwrap(),
+            })
+            .collect())
+    }
+}
+
 #[tokio::test]
-async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
+async fn gate_i4_live_unix_plugin_abi() {
     let dir = tempfile::tempdir().unwrap();
     let (host_id, _) = keypair(11);
     let sock_path = dir.path().join("ext.acme.pytorch-distributed.sock");
 
     let plugin = Arc::new(MockPytorchPluginRuntime::new(host_id));
-    let _server = PluginServer::bind(&sock_path, plugin).unwrap();
+    let _server = PluginServer::bind(&sock_path, Arc::clone(&plugin) as _).unwrap();
 
-    let supervisor = RuntimePluginSupervisor::new(dir.path());
+    let chunks = ["first half, ", "second half"].map(|chunk| {
+        let path = dir.path().join(format!("{}.chunk", chunk.len()));
+        fs::write(&path, chunk).unwrap();
+        path
+    });
+    let supervisor = RuntimePluginSupervisor::new(dir.path(), Arc::new(Chunks(chunks.into())));
     let discovered = supervisor.discover_plugins().await.unwrap();
     let target_id = RuntimeId::new("ext.acme/pytorch-distributed").unwrap();
     assert_eq!(discovered, vec![target_id.clone()]);
@@ -168,6 +218,7 @@ async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
 
     let handle = client.claim(spec).await.unwrap();
     assert_eq!(handle.runtime_id, target_id);
+    assert_eq!(*plugin.weights.lock().unwrap(), b"first half, second half");
     client
         .resize(&handle, 8, 8 * 1024 * 1024 * 1024)
         .await
@@ -176,18 +227,6 @@ async fn gate_i4_live_unix_plugin_abi_and_node_bound_controller() {
     assert_eq!(ckpt.checkpoint_id, [0xC1; 16]);
     client.quiesce(&handle).await.unwrap();
     assert!(client.checkpoint(&handle).await.is_err());
-
-    let node_bound = NodeBoundController::default();
-    node_bound
-        .vfio_hotplug(session_id, "0000:41:00.0", true)
-        .await
-        .unwrap();
-    assert!(node_bound.block_dormant_if_held(session_id).await.unwrap());
-    node_bound
-        .evacuate_to_host(session_id, HostId([0xBB; 32]))
-        .await
-        .unwrap();
-    assert!(!node_bound.block_dormant_if_held(session_id).await.unwrap());
 }
 
 #[tokio::test]
@@ -386,10 +425,19 @@ fn gate_i4_resize_consolidation_and_power_scheduling() {
     }];
 
     let t0 = BootTime::from_millis(50_000);
-    assert!(consolidator.evaluate(t0, &snaps, &workloads).is_empty());
-    let moves = consolidator.evaluate(t0.saturating_add_ms(5_500), &snaps, &workloads);
-    assert_eq!(moves.len(), 1);
-    assert_eq!(moves[0].to_host, host_b);
+    let mut sleep = SleepState::default();
+    let required = AwakeRequirements {
+        voters: [host_a, host_b].into(),
+        t_quorum: 1,
+        ..AwakeRequirements::default()
+    };
+    let gate = SleepGate::new(&sleep, &required).unwrap();
+    assert!(consolidator.evaluate(t0, &snaps, &workloads, gate.clone()).moves.is_empty());
+    let plan = consolidator.evaluate(t0.saturating_add_ms(5_500), &snaps, &workloads, gate);
+    assert_eq!(plan.moves.len(), 1);
+    assert_eq!(plan.moves[0].to_host, host_b);
+    sleep.commit(&plan.sleep, &required).unwrap();
+    assert_eq!(*sleep.sleeping(), [host_a].into());
 
     let mut power = PowerSchedulePolicy::new(5_000);
     power.update(
@@ -476,26 +524,24 @@ fn gate_i4_roaming_untether_tether_vip_deprecation_and_offline_sync() {
     mgr.record_fleet_edit(sess_id, "fleet-new.txt", b"from-fleet".to_vec())
         .unwrap();
 
-    let (fleet_host, fleet_sk) = keypair(99);
-    let invite = CoseSign1Envelope::sign_ed25519(
-        &fleet_sk,
-        fleet_host,
-        None,
-        target_fab.0.to_vec(),
-        FLEET_INVITE_AAD,
-    )
-    .unwrap();
+    let (_, fleet_sk) = keypair(99);
+    let invite = FleetPolicy::default().invite(target_fab).sign(&fleet_sk).unwrap();
 
     let tethered = mgr
         .tether(
-            sess_id,
-            target_fab,
-            false,
-            &invite,
-            &fleet_sk.verifying_key(),
-            &standalone_kek,
-            &fleet_kek,
-            BootTime::from_millis(30_000),
+            &TetherAdmission {
+                session_id: sess_id,
+                target_fabric_id: target_fab,
+                explicit_user_approval: false,
+                fleet_invite: &invite,
+                fleet_verifying_key: &fleet_sk.verifying_key(),
+                host: HostId([1; 32]),
+                owned_hosts: &BTreeSet::new(),
+                start: TetherStart::Live,
+                evidence: None,
+                now_boot: BootTime::from_millis(30_000),
+            },
+            &TetherKeys { standalone_kek: &standalone_kek, fleet_kek: &fleet_kek },
         )
         .unwrap();
     assert_eq!(tethered.phase, RoamingPhase::TetheredToFleet);
@@ -516,7 +562,7 @@ fn gate_i4_roaming_untether_tether_vip_deprecation_and_offline_sync() {
 
     // Unwrapped DEK under new fleet KEK recovers exact original session DEK!
     let updated = mgr.get_session(sess_id).unwrap();
-    assert_eq!(*updated.dek_envelope.unwrap_with_kek(&fleet_kek), session_dek);
+    assert_eq!(*updated.dek_envelope.open(&fleet_kek, sess_id).unwrap(), session_dek);
     assert_eq!(
         updated.local_overlay.get("shared.txt.offline-conflict"),
         Some(&b"fleet-shared".to_vec())

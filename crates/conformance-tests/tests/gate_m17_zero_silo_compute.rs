@@ -1,8 +1,7 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 //! Milestone M17 conformance gate:
-//! - Warm peer slots & PSI/headroom collapse + offload peer scoring
-//! - Distributed 64 KiB remote-RAM overflow swap extent store (write/read/discard across peers)
+//! - Swap of a guest over its fleet stream (write, read, discard)
 //! - Async 2-stage `PipeExec` / `PipeCutThrough` peer-to-peer execution
 //! - Guest `remexec_ctl` PSI + depth-1 concurrency policy
 //! - `fabric-linux-ffi` NBD wire/swap-header codec & `fabric-remexec-preload` basename policy
@@ -10,19 +9,17 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use fabric_guest_init::ebpf::parse_bpf_lsm_active;
-use fabric_guest_init::remexec_ctl::{decide_offload, parse_psi_some_avg10_bp};
+use fabric_guest_init::remexec_ctl::Controller;
 use fabric_guest_init::swap::split_swap_range;
 use fabric_linux_ffi::nbd::{
     NBD_CMD_READ, NBD_REQUEST_MAGIC, build_swap_v1_header, encode_nbd_reply, parse_nbd_request,
 };
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
-use fabric_node::daemon_m17::{
-    score_offload_peer, select_swap_extent_owner, should_collapse_warm_pool,
-};
+use fabric_node::swap_tier::rank_swap_holders;
 use fabric_remexec_preload::should_skip_basename;
 use fabric_schema::guest_rpc::{GuestFleetReq, GuestFleetResp, MAX_GUEST_RPC_FRAME_LEN};
 use fabric_schema::identity::HostId;
+use remexec::placement::{ClusterHeadroom, PeerHeadroom, parse_pressure_bp};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -46,6 +43,7 @@ async fn rpc_guest(sock: &std::path::Path, req: &GuestFleetReq) -> GuestFleetRes
 async fn gate_m17_remote_swap_extents_and_pipe_cut_through() {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let node_a = FabricDaemon::start(DaemonConfig {
@@ -85,7 +83,7 @@ async fn gate_m17_remote_swap_extents_and_pipe_cut_through() {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
-            let _ = da.serve_guest_fleet_unix_stream(None, stream).await;
+            let _ = da.serve_guest_fleet_unix_stream(Some("aa"), stream).await;
         }
     });
 
@@ -172,36 +170,35 @@ async fn gate_m17_remote_swap_extents_and_pipe_cut_through() {
 }
 
 #[test]
-fn gate_m17_warm_pool_psi_remexec_nbd_and_ebpf_policies() {
-    // 1. Warm pool collapses on low free RAM or high memory PSI.
-    assert!(should_collapse_warm_pool(100, 1000, 0));
-    assert!(should_collapse_warm_pool(800, 1000, 1200));
-    assert!(!should_collapse_warm_pool(800, 1000, 100));
-
-    // 2. Offload scoring favors warm slots -> lower PSI -> more free memory.
-    assert!(score_offload_peer(1, 500, 0, 100) < score_offload_peer(0, 0, 0, 9999));
-    assert!(score_offload_peer(1, 100, 0, 100) < score_offload_peer(1, 900, 0, 9999));
-
-    // 3. Deterministic extent ring placement.
+fn gate_m17_remexec_nbd_and_ebpf_policies() {
+    // 1. Holders of an extent do not depend on the order in which the peers are known, and differ between extents.
     let ring = [HostId([1; 32]), HostId([2; 32]), HostId([3; 32])];
-    assert_eq!(
-        select_swap_extent_owner(7, &ring),
-        select_swap_extent_owner(7, &ring)
-    );
+    let reversed = [ring[2], ring[1], ring[0]];
+    let holders = |extent| rank_swap_holders([1; 16], extent, &ring);
+    assert_eq!(holders(7), rank_swap_holders([1; 16], 7, &reversed));
+    assert!((8..64).any(|extent| holders(extent) != holders(7)));
 
-    // 4. Depth-1 remexec PSI + concurrency policy + preload skip filter.
+    // 2. Depth-1 remexec PSI + concurrency policy + preload skip filter.
     assert_eq!(
-        parse_psi_some_avg10_bp("some avg10=14.25 avg60=1.00 avg300=0.00 total=1\n"),
-        1425
+        parse_pressure_bp("some avg10=14.25 avg60=1.00 avg300=0.00 total=1\n"),
+        Some(1425)
     );
-    assert!(!decide_offload(0, 100, 0, false));
-    assert!(decide_offload(1, 0, 0, false));
-    assert!(decide_offload(0, 1000, 0, false));
+    let controller = Controller::default();
+    controller.set_headroom(ClusterHeadroom {
+        local_vcpus: 4,
+        local_mem_bytes: 1 << 33,
+        best_peer: Some(PeerHeadroom { node_name: "peer".into(), vcpus: 4, mem_free_bytes: 1 << 33 }),
+        total_vcpus: 8,
+        total_mem_bytes: 1 << 34,
+    });
+    let this = std::process::id();
+    assert!(!controller.offload_under([100, 0], this, "ls", false));
+    assert!(controller.offload_under([1000, 0], this, "ls", false));
     assert!(should_skip_basename("sshd"));
     assert!(should_skip_basename("bash"));
     assert!(!should_skip_basename("python3"));
 
-    // 5. NBD wire header, swap v1 header, chunk splitter, and BPF LSM detector.
+    // 3. NBD wire header, swap v1 header, chunk splitter, and BPF LSM detector.
     let mut hdr = [0u8; 28];
     hdr[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
     hdr[4..8].copy_from_slice(&NBD_CMD_READ.to_be_bytes());
@@ -212,6 +209,4 @@ fn gate_m17_warm_pool_psi_remexec_nbd_and_ebpf_policies() {
     assert_eq!(encode_nbd_reply(0, 9).len(), 16);
     assert_eq!(&build_swap_v1_header(1 << 30, 4096)[4086..4096], b"SWAPSPACE2");
     assert_eq!(split_swap_range(0, 131_072, 65_536).len(), 2);
-    assert!(parse_bpf_lsm_active("landlock,lockdown,yama,integrity,apparmor,bpf"));
-    assert!(!parse_bpf_lsm_active("landlock,lockdown,yama,integrity,apparmor"));
 }

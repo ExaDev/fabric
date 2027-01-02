@@ -10,13 +10,16 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::{SecretHandlingPolicy, StackReleaseSpec, VolumeRollbackPolicy};
 use fabric_traits::{FabricError, FabricResult};
 
-/// Lifecycle state of an admitted `StackRelease` rollout.
+/// The longest rollout lease. Another host may take a rollout over once its lease has run out.
+const ROLLOUT_LEASE_MS: u64 = 15_000;
+
+/// Where the rollout of a release has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RolloutStatus {
-    Admitted,
+    /// Admitted, while the release before it is still the active one.
     Upgrading,
     Active,
-    FailedPreUpgrade,
+    /// Given up before cutover. The release before it stays the active one.
     RolledBack,
 }
 
@@ -41,15 +44,17 @@ pub struct StackRolloutController {
 }
 
 impl StackRolloutController {
-    /// Admit & execute a `StackRelease` upgrade behind an `HRW(stack_id, membership_epoch)`
-    /// lease capped by `local_epoch_e_expiry_ms` and guarded by monotonic `release_epoch`.
+    /// Admit the rollout of `spec` and lease it to its `HRW(stack_id, membership_epoch)` owner until `local_epoch_e_expiry_ms` at the latest. End it with [`Self::commit_upgrade`] or [`Self::abort_upgrade`].
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::InvalidState`] if `release_epoch` is not above that of the last rollout, or if that one still runs under its lease.
     pub fn begin_upgrade(
         &mut self,
         spec: &StackReleaseSpec,
         candidates: &[HostId],
         now_boot: BootTime,
         local_epoch_e_expiry_ms: u64,
-        pre_upgrade_ok: bool,
     ) -> FabricResult<StackRolloutRecord> {
         let topo_order = spec.validate_acyclic()?;
         let hrw_owner = spec
@@ -59,13 +64,15 @@ impl StackRolloutController {
         if let Some(prev) = self.rollouts.get(&spec.stack_id) {
             if spec.release_epoch <= prev.release_epoch {
                 return Err(FabricError::InvalidState(format!(
-                    "stale release_epoch {} <= active {} for stack '{}'",
+                    "stale release_epoch {} <= {} of stack '{}'",
                     spec.release_epoch, prev.release_epoch, spec.stack_id
                 )));
             }
-            if prev.status == RolloutStatus::Upgrading {
+            if prev.status == RolloutStatus::Upgrading
+                && !prev.lease_expires_at_boot.is_expired_at(now_boot)
+            {
                 return Err(FabricError::InvalidState(format!(
-                    "concurrent rollout already Upgrading for stack '{}'",
+                    "a rollout of stack '{}' is under way",
                     spec.stack_id
                 )));
             }
@@ -73,42 +80,96 @@ impl StackRolloutController {
 
         let capped_ms = now_boot
             .as_millis()
-            .saturating_add(15_000)
+            .saturating_add(ROLLOUT_LEASE_MS)
             .min(local_epoch_e_expiry_ms);
-        let lease_expires_at_boot = BootTime::from_millis(capped_ms);
-
-        let mut rec = StackRolloutRecord {
+        let rec = StackRolloutRecord {
             stack_id: spec.stack_id.clone(),
             release_epoch: spec.release_epoch,
             membership_epoch: spec.membership_epoch,
             hrw_owner,
             topo_order,
             status: RolloutStatus::Upgrading,
-            lease_expires_at_boot,
+            lease_expires_at_boot: BootTime::from_millis(capped_ms),
             rolled_back_volumes: Vec::new(),
             retained_volumes: Vec::new(),
         };
-
-        if !pre_upgrade_ok {
-            rec.status = RolloutStatus::FailedPreUpgrade;
-            for node in &spec.nodes {
-                match node.volume_rollback {
-                    VolumeRollbackPolicy::RollbackWithStack
-                    | VolumeRollbackPolicy::SnapshotBeforeCutover => {
-                        rec.rolled_back_volumes.push(node.node_id.clone());
-                    }
-                    VolumeRollbackPolicy::RetainAcrossRollout => {
-                        rec.retained_volumes.push(node.node_id.clone());
-                    }
-                }
-            }
-            rec.status = RolloutStatus::RolledBack;
-        } else {
-            rec.status = RolloutStatus::Active;
-        }
-
         self.rollouts.insert(spec.stack_id.clone(), rec.clone());
         Ok(rec)
+    }
+
+    /// Make the release that is being rolled out the active one.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::InvalidState`] if `release_epoch` is not what is being rolled out, which it no longer is after another host took the rollout over.
+    pub fn commit_upgrade(
+        &mut self,
+        stack_id: &str,
+        release_epoch: u64,
+    ) -> FabricResult<StackRolloutRecord> {
+        let rec = self.under_way(stack_id, release_epoch)?;
+        rec.status = RolloutStatus::Active;
+        Ok(rec.clone())
+    }
+
+    /// Give up the rollout of `spec`, and say which volumes go back with it and which stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::commit_upgrade`].
+    pub fn abort_upgrade(&mut self, spec: &StackReleaseSpec) -> FabricResult<StackRolloutRecord> {
+        let rec = self.under_way(&spec.stack_id, spec.release_epoch)?;
+        rec.status = RolloutStatus::RolledBack;
+        for node in &spec.nodes {
+            match node.volume_rollback {
+                VolumeRollbackPolicy::RollbackWithStack
+                | VolumeRollbackPolicy::SnapshotBeforeCutover => {
+                    rec.rolled_back_volumes.push(node.node_id.clone());
+                }
+                VolumeRollbackPolicy::RetainAcrossRollout => {
+                    rec.retained_volumes.push(node.node_id.clone());
+                }
+            }
+        }
+        Ok(rec.clone())
+    }
+
+    fn under_way(
+        &mut self,
+        stack_id: &str,
+        release_epoch: u64,
+    ) -> FabricResult<&mut StackRolloutRecord> {
+        self.rollouts
+            .get_mut(stack_id)
+            .filter(|rec| {
+                rec.status == RolloutStatus::Upgrading && rec.release_epoch == release_epoch
+            })
+            .ok_or_else(|| {
+                FabricError::InvalidState(format!(
+                    "release_epoch {release_epoch} of stack '{stack_id}' is not being rolled out"
+                ))
+            })
+    }
+
+    /// Take `spec` as the active release, as a control plane does that learns of it from what it stored.
+    pub(crate) fn restore(&mut self, spec: &StackReleaseSpec, owner: HostId) -> FabricResult<()> {
+        let rec = StackRolloutRecord {
+            stack_id: spec.stack_id.clone(),
+            release_epoch: spec.release_epoch,
+            membership_epoch: spec.membership_epoch,
+            hrw_owner: owner,
+            topo_order: spec.validate_acyclic()?,
+            status: RolloutStatus::Active,
+            lease_expires_at_boot: BootTime::from_millis(0),
+            rolled_back_volumes: Vec::new(),
+            retained_volumes: Vec::new(),
+        };
+        self.rollouts.insert(spec.stack_id.clone(), rec);
+        Ok(())
+    }
+
+    pub(crate) fn forget(&mut self, stack_id: &str) {
+        self.rollouts.remove(stack_id);
     }
 
     /// Fork a `StackReleaseSpec`, stripping `vault_secret_ref*` entries under
@@ -193,27 +254,33 @@ mod tests {
     fn rollout_hrw_monotonic_fence_rollback_and_fork_strip() {
         let mut ctrl = StackRolloutController::default();
         let candidates = [host(1), host(2), host(3)];
+        let at = BootTime::from_millis;
         let s1 = base_stack(1);
-        let r1 = ctrl
-            .begin_upgrade(&s1, &candidates, BootTime::from_millis(1_000), 10_000, true)
-            .unwrap();
-        assert_eq!(r1.status, RolloutStatus::Active);
-        assert_eq!(r1.lease_expires_at_boot, BootTime::from_millis(10_000));
+        let r1 = ctrl.begin_upgrade(&s1, &candidates, at(1_000), 10_000).unwrap();
+        assert_eq!(r1.status, RolloutStatus::Upgrading);
+        assert_eq!(r1.lease_expires_at_boot, at(10_000));
         assert_eq!(r1.topo_order, vec!["pg".to_string(), "web".to_string()]);
+        assert_eq!(ctrl.commit_upgrade("shop-prod", 1).unwrap().status, RolloutStatus::Active);
+        assert!(ctrl.commit_upgrade("shop-prod", 1).is_err());
 
-        // Stale epoch rejected cleanly!
-        assert!(ctrl
-            .begin_upgrade(&s1, &candidates, BootTime::from_millis(2_000), 20_000, true)
-            .is_err());
+        // An epoch is used once.
+        assert!(ctrl.begin_upgrade(&s1, &candidates, at(2_000), 20_000).is_err());
 
-        // Pre-upgrade failure rolls back `web` while retaining `pg`!
+        // A release that is given up takes `web` back and leaves `pg` as it is.
         let s2 = base_stack(2);
-        let r2 = ctrl
-            .begin_upgrade(&s2, &candidates, BootTime::from_millis(2_000), 20_000, false)
-            .unwrap();
+        ctrl.begin_upgrade(&s2, &candidates, at(2_000), 20_000).unwrap();
+        let r2 = ctrl.abort_upgrade(&s2).unwrap();
         assert_eq!(r2.status, RolloutStatus::RolledBack);
         assert_eq!(r2.rolled_back_volumes, vec!["web".to_string()]);
         assert_eq!(r2.retained_volumes, vec!["pg".to_string()]);
+        assert!(ctrl.commit_upgrade("shop-prod", 2).is_err());
+
+        // Another host takes a rollout over when its lease has run out, and the first can no longer commit it.
+        ctrl.begin_upgrade(&base_stack(3), &candidates, at(3_000), 5_000).unwrap();
+        assert!(ctrl.begin_upgrade(&base_stack(4), &candidates, at(4_000), 9_000).is_err());
+        ctrl.begin_upgrade(&base_stack(4), &candidates, at(5_000), 9_000).unwrap();
+        assert!(ctrl.commit_upgrade("shop-prod", 3).is_err());
+        ctrl.commit_upgrade("shop-prod", 4).unwrap();
 
         // Fork strips `vault_secret_ref*` and enforces `egress = blocked` + `loopback_scope = isolated`!
         let forked = StackRolloutController::fork_stack_release(&s2, "shop-staging");

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,21 +24,25 @@ use devlease::{
 use ed25519_dalek::SigningKey;
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_sched::{
-    FabricScheduler, HostCapacityProfile, SynchronicityClass, WorkloadPlacementRequest,
+    FabricScheduler, HostCapacityProfile, StoragePoolHeadroom, StorageUse, SynchronicityClass,
+    WorkloadPlacementRequest,
 };
 use fabric_schema::clock::BootTime;
-use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId};
+use fabric_schema::exec::{HermeticMemoizeKey, MemoizeEntry};
+use fabric_schema::identity::{EntityId, FaultDomainTuple, HostId, MemberId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::resources::PairwiseLinkTier;
+use fabric_schema::route::{ListenerContractVersion, ListenerUpdate};
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{
     EndpointTuple, ExecProcessHandle, ExecSpec, FabricError, FabricResult, LoopbackScope,
-    RemoteDeviceTransport, RemoteRunner,
+    RemoteDeviceTransport, RemoteRunner, RouteTableSync,
 };
+use overwire::HostRouteTable;
 use remexec::{
-    BprmExecContext, BypassReason, DispatchOutcome, LocalSimulatedRemoteRunner, PeerCred,
-    PipeRejectReason, PipefsCutThroughDecision, RemexecDispatcher, StdFdStat, StubAgent,
+    BprmExecContext, BypassReason, DispatchOutcome, DroppedCaps, GuestProfile, LocalSimulatedRemoteRunner, PeerCred,
+    PipeRejectReason, PipefsCutThroughDecision, RemexecDispatcher, StdFdKind, StdFdStat, StubAgent,
     StubAgentConfig, StubHandoffRequest,
 };
 use sockbridge::{
@@ -57,9 +62,18 @@ fn sample_fault_domain(site: &str, host: &str) -> FaultDomainTuple {
     }
 }
 
+/// The session that every listener of this gate belongs to.
+const SESSION: [u8; 16] = [0x5e; 16];
+
+/// The route table of one host, with a control plane of its own.
+fn host_route_table() -> HostRouteTable {
+    HostRouteTable::new(Arc::new(LocalRouteTableSync::default()))
+}
+
 #[tokio::test]
 async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
     let host = HostId([0x12; 32]);
+    let member = MemberId([0xed; 32]);
     let ent_a = EntityId([0xaa; 32]);
     let ent_b = EntityId([0xbb; 32]);
 
@@ -67,7 +81,7 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         BindEnforcementMode::BpfLsmSocketBind,
         BindEnforcementMode::FourSocketSentinel,
     ] {
-        let ctrl = SockbridgeController::new(host, LocalRouteTableSync::default(), mode);
+        let ctrl = SockbridgeController::new(SESSION, host, member, host_route_table(), mode);
 
         // 1. Multi-family loopback & wildcard bind matrix + ephemeral port=0 assignment.
         let (ep_v4, cnt_v4) = ctrl
@@ -83,7 +97,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::MeshShared,
             )
-            .await
             .expect("v4 port=0 bind");
         assert_eq!(cnt_v4, 1);
         let assigned_port = match ep_v4 {
@@ -108,7 +121,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::MeshShared,
             )
-            .await
             .expect_err("distinct entity on MeshShared must fail with AddrInUse");
         assert!(matches!(conflict, FabricError::AddrInUse(_)), "{conflict:?}");
 
@@ -133,7 +145,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::Isolated,
             )
-            .await
             .expect("Isolated scope bind should succeed");
         assert_eq!(iso_cnt, 1);
 
@@ -146,7 +157,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         };
         let (_, dual_cnt) = ctrl
             .bind_and_listen_tcp(4, ent_a, dual_ep.clone(), false, LoopbackScope::MeshShared)
-            .await
             .expect("dual-stack v6only=false bind");
         assert_eq!(dual_cnt, 1);
 
@@ -163,7 +173,6 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
                 false,
                 LoopbackScope::MeshShared,
             )
-            .await
             .expect_err("v6only=true overlap with dual-stack must reject");
         assert!(
             matches!(dual_conflict, FabricError::AddrInUse(_)),
@@ -179,19 +188,17 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
         };
         let (_, c1) = ctrl
             .bind_and_listen_tcp(10, ent_a, rp_ep.clone(), true, LoopbackScope::MeshShared)
-            .await
             .unwrap();
         let (_, c2) = ctrl
             .bind_and_listen_tcp(11, ent_a, rp_ep.clone(), true, LoopbackScope::MeshShared)
-            .await
             .unwrap();
         assert_eq!((c1, c2), (1, 2));
         ctrl.accept_connection(100, ent_a).unwrap();
         assert_eq!(ctrl.listen_count(ent_a, &rp_ep), 2);
         assert_eq!(ctrl.established_count(), 1);
-        assert_eq!(ctrl.release_socket(10).await.unwrap(), Some(1));
-        assert_eq!(ctrl.release_socket(11).await.unwrap(), Some(0));
-        assert_eq!(ctrl.release_socket(100).await.unwrap(), None);
+        assert_eq!(ctrl.release_socket(10).unwrap(), Some(1));
+        assert_eq!(ctrl.release_socket(11).unwrap(), Some(0));
+        assert_eq!(ctrl.release_socket(100).unwrap(), None);
 
         // 6. NETLINK_SOCK_DIAG hydration restores listener & conflict exclusion.
         let diag_ep = EndpointTuple::Ip {
@@ -210,12 +217,10 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
             so_reuseport: false,
             loopback_scope: LoopbackScope::MeshShared,
         }])
-        .await
         .expect("sock_diag restore");
         assert_eq!(ctrl.listen_count(ent_a, &diag_ep), 1);
         let post_restore_conflict = ctrl
             .bind_and_listen_tcp(78, ent_b, diag_ep, false, LoopbackScope::MeshShared)
-            .await
             .expect_err("restored listener must reject foreign bind");
         assert!(matches!(
             post_restore_conflict,
@@ -248,16 +253,50 @@ async fn gate_m12_1_cross_os_bind_eaddrinuse_matrix_and_waypipe() {
     assert_eq!(args, vec!["--socket", bridge_sock, "--no-gpu", "client"]);
 
     let ctrl = SockbridgeController::new(
+        SESSION,
         host,
-        LocalRouteTableSync::default(),
+        member,
+        host_route_table(),
         BindEnforcementMode::BpfLsmSocketBind,
     );
     let unix_cnt = plan
         .bind_and_register(&ctrl, 99, ent_a, LoopbackScope::MeshShared)
-        .await
         .expect("register waypipe unix rewrite");
-    assert_eq!(unix_cnt, 1);
+    assert_eq!(unix_cnt, 0, "a stream socket that does not listen yet is not ready");
+    assert_eq!(ctrl.listen_unix_socket(99).expect("listen"), 1);
     assert_eq!(ctrl.rewrite_unix_connect_path(guest_sock), bridge_sock);
+}
+
+/// A listener that a guest on one host opened takes its port in the same session on another host, once the hosts have exchanged their route tables.
+#[tokio::test]
+async fn gate_m12_1_a_listener_on_one_host_refuses_the_bind_on_another() {
+    let tables = [host_route_table(), host_route_table()];
+    let [here, there] = [(1, &tables[0]), (2, &tables[1])].map(|(host, table)| {
+        let mode = BindEnforcementMode::BpfLsmSocketBind;
+        SockbridgeController::new(SESSION, HostId([host; 32]), MemberId([host; 32]), table.clone(), mode)
+    });
+    let at = |port| EndpointTuple::Ip {
+        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        protocol: "tcp".into(),
+        v6only: false,
+    };
+    let bind = |controller: &SockbridgeController<HostRouteTable>, cookie, entity, port| {
+        controller.bind_and_listen_tcp(cookie, EntityId([entity; 32]), at(port), false, LoopbackScope::MeshShared)
+    };
+    bind(&here, 1, 1, 21021).unwrap();
+    bind(&there, 2, 2, 21022).unwrap();
+    assert_eq!(here.replicate().await.unwrap(), []);
+
+    let of_here = |listeners| ListenerUpdate { version: ListenerContractVersion::V1, session_id: SESSION, listeners };
+    let known = tables[0].replicate_listeners(of_here(Vec::new())).await.unwrap();
+    assert_eq!(known.listeners.len(), 1);
+    tables[1].replicate_listeners(known).await.unwrap();
+    assert_eq!(there.replicate().await.unwrap(), []);
+
+    let refused = bind(&there, 3, 2, 21021);
+    assert!(matches!(refused, Err(FabricError::AddrInUse(_))), "{refused:?}");
+    bind(&there, 4, 2, 21023).unwrap();
 }
 
 #[derive(Debug)]
@@ -317,8 +356,18 @@ impl RemoteRunner for FabricDaemonRemoteRunner {
         Ok(true)
     }
 
-    async fn lookup_hermetic_memoize(&self, _cache_key: Digest32) -> FabricResult<Option<Digest32>> {
-        Ok(None)
+    async fn lookup_hermetic_memoize(&self, _key: &HermeticMemoizeKey) -> FabricResult<Vec<MemoizeEntry>> {
+        Ok(Vec::new())
+    }
+}
+
+fn guest_profile() -> GuestProfile {
+    GuestProfile {
+        arch: std::env::consts::ARCH.into(),
+        cpu_isa: "baseline-v1".into(),
+        cpu_abi_profile: "sysv".into(),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
+        artifact_root: Digest32([0x44; 32]),
     }
 }
 
@@ -349,6 +398,7 @@ async fn send_stub_handoff(
 async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     let mac_state = tempfile::tempdir().unwrap();
     let linux_state = tempfile::tempdir().unwrap();
+    conformance_tests::found_one_fabric([&mac_state, &linux_state]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let linux_srv = FabricDaemon::start(DaemonConfig {
@@ -400,12 +450,14 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     let agent = StubAgent::new(
         runner,
         StubAgentConfig {
-            arch: std::env::consts::ARCH.into(),
-            cpu_isa_profile: "baseline-v1".into(),
+            guest: guest_profile(),
             verifying_key: vk,
             memoize_hermetic: false,
             input_tree_root: Digest32([0x33; 32]),
             session_id: [0x55; 16],
+            session_pid: std::process::id(),
+            // The kernel of a test host has no exec hook.
+            require_in_stub: false,
         },
     );
 
@@ -425,32 +477,40 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
         tracestate: Some("fabric=m12".into()),
         baggage: Vec::new(),
     };
+    // The agent opens this descriptor of the process that sends the handoff, to read what it is.
+    let executable = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
     let req = StubHandoffRequest {
         peer_cred: PeerCred {
             pid: cred.pid().unwrap() as u32,
             uid: cred.uid(),
             gid: cred.gid(),
         },
-        execfd: 7,
+        execfd: executable.as_raw_fd(),
         fd_cloexec_verified: true,
         argv: vec!["/bin/echo".into(), "m12-depth1-ok".into()],
         env: vec![("LANG".into(), "C".into())],
         cwd: "/".into(),
         umask: 0o022,
         sigprocmask: 0,
-        dropped_caps: 0,
+        dropped_caps: DroppedCaps::default(),
         tcgetpgrp: -1,
         groups: vec![cred.gid()],
-        std_fds: vec![StdFdStat {
-            fd: 1,
-            mode: 0o010000,
-            is_pipe_or_tty: true,
-            o_append: false,
-        }],
+        std_fds: (0..3)
+            .map(|fd| StdFdStat {
+                fd,
+                mode: 0o020666,
+                kind: StdFdKind::DevNull,
+                o_append: false,
+            })
+            .collect(),
         traceparent: Some(trace.to_traceparent()),
         tracestate: trace.tracestate.clone(),
         baggage: Vec::new(),
         binary_blake3: vec![0x99; 32],
+        ignored_signals: 0,
+        rlimits: Vec::new(),
+        page_size: 4096,
+        securebits: 0,
     };
 
     let reply = send_stub_handoff(&agent_sock, &req).await;
@@ -498,9 +558,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             [0x55; 16],
             &BprmExecContext::default(),
             &req,
-            std::env::consts::ARCH,
-            "baseline-v1",
-            Digest32([0x99; 32]),
+            &guest_profile(),
             Digest32([0x33; 32]),
             &vk,
             false,
@@ -543,6 +601,62 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             },
             BypassReason::StdFdOAppend,
         ),
+        (
+            BprmExecContext {
+                securebits: 1,
+                ..BprmExecContext::default()
+            },
+            BypassReason::Securebits,
+        ),
+        (
+            BprmExecContext {
+                nsproxy_differs: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::NamespaceMismatch,
+        ),
+        (
+            BprmExecContext {
+                user_ns_differs: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::NamespaceMismatch,
+        ),
+        (
+            BprmExecContext {
+                root_differs: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::ChrootMismatch,
+        ),
+        (
+            BprmExecContext {
+                mm_users: 2,
+                ..BprmExecContext::default()
+            },
+            BypassReason::SharedMm,
+        ),
+        (
+            BprmExecContext {
+                secureexec: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::SecureExec,
+        ),
+        (
+            BprmExecContext {
+                executable_unlinked: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::UnlinkedExecutable,
+        ),
+        (
+            BprmExecContext {
+                inherits_descriptor: true,
+                ..BprmExecContext::default()
+            },
+            BypassReason::InheritedDescriptor,
+        ),
     ];
     for (ctx, expected_reason) in bypass_cases {
         let out = disp
@@ -550,9 +664,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
                 [0x55; 16],
                 &ctx,
                 &req,
-                "aarch64",
-                "baseline-v1",
-                Digest32([0x99; 32]),
+                &guest_profile(),
                 Digest32([0x33; 32]),
                 &vk,
                 true,
@@ -571,11 +683,8 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     let cached_root = Digest32([0xee; 32]);
     let stored = disp
         .record_completion(
-            "aarch64",
-            "baseline-v1",
-            Digest32([0x99; 32]),
-            &req.argv,
-            &req.env,
+            &req,
+            &guest_profile(),
             Digest32([0x33; 32]),
             cached_root,
             0,
@@ -589,9 +698,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             [0x55; 16],
             &ok_ctx,
             &req,
-            "aarch64",
-            "baseline-v1",
-            Digest32([0x99; 32]),
+            &guest_profile(),
             Digest32([0x33; 32]),
             &vk,
             true,
@@ -611,9 +718,7 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
             [0x56; 16],
             &ok_ctx,
             &req,
-            "aarch64",
-            "baseline-v1",
-            Digest32([0xaa; 32]),
+            &guest_profile(),
             Digest32([0x33; 32]),
             &vk,
             false,
@@ -628,7 +733,6 @@ async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     // 3. Depth-1 pipefs cut-through (Host A relay -> direct Host B -> Host C).
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
         let (rx, tx) = std::io::pipe().expect("std::io::pipe");
         let pid = std::process::id();
         let clean = remexec::procfs::inspect_pipeline(
@@ -777,13 +881,14 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
         supported_runtimes: vec![rt_cuda.clone()],
         arch: "aarch64".into(),
         cpu_abi_profile: "linux-arm64".into(),
+        silicon: None,
         region: "lon".into(),
-        fault_domain: sample_fault_domain("lon", "spark-cuda"),
+        fault_domain: sample_fault_domain("lon", "node-a-cuda"),
         cpu_total_millis: 20_000,
         cpu_free_millis: 18_000,
         mem_total_bytes: 120 << 30,
         mem_free_bytes: 100 << 30,
-        storage_free_bytes: 500 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(500 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -794,13 +899,14 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
         supported_runtimes: vec![rt_rocm.clone()],
         arch: "x86_64".into(),
         cpu_abi_profile: "linux-amd64".into(),
+        silicon: None,
         region: "lon".into(),
         fault_domain: sample_fault_domain("lon", "amd-rocm"),
         cpu_total_millis: 16_000,
         cpu_free_millis: 14_000,
         mem_total_bytes: 64 << 30,
         mem_free_bytes: 50 << 30,
-        storage_free_bytes: 300 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(300 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -811,13 +917,14 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
         supported_runtimes: vec![rt_metal.clone(), rt_mlx.clone(), rt_ane],
         arch: "aarch64".into(),
         cpu_abi_profile: "darwin-arm64".into(),
+        silicon: None,
         region: "lon".into(),
         fault_domain: sample_fault_domain("lon", "apple-silicon"),
         cpu_total_millis: 16_000,
         cpu_free_millis: 12_000,
         mem_total_bytes: 64 << 30,
         mem_free_bytes: 48 << 30,
-        storage_free_bytes: 200 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(200 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -843,6 +950,7 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
                     cpu_millis: 1_000,
                     mem_bytes: 1 << 30,
                     storage_bytes: 1 << 30,
+                    storage_use: StorageUse::HotStaging,
                     residency_allow: vec!["lon".into()],
                     anti_affinity_sites: Vec::new(),
                     preferred_peer: None,
@@ -874,18 +982,20 @@ async fn gate_m12_3_heterogeneous_cuda_rocm_metal_mlx_pooling_and_scm_rights() {
     let sess = [0x99; 16];
     let att = engine.open_stub("gpu/cuda-0", 1).await.unwrap();
     engine.attach_remote(sess, &att).await.unwrap();
-    let (epoch, _) = engine
+    let (epoch, seq) = engine
         .begin_topology_change(sess, "gpu/cuda-0", now, 5_000)
         .unwrap();
     assert!(
         engine
             .detach_at_boot(sess, "gpu/cuda-0", now.saturating_add_ms(100))
+            .await
             .is_err(),
         "must block detach before topology_ack"
     );
-    engine.ack_topology(sess, "gpu/cuda-0", epoch).unwrap();
+    engine.ack_topology(sess, "gpu/cuda-0", epoch, seq).unwrap();
     engine
         .detach_at_boot(sess, "gpu/cuda-0", now.saturating_add_ms(200))
+        .await
         .unwrap();
     let ptr_err = engine
         .reject_pointer_ioctl_to_node_bound("gpu/cuda-0", 0xC020_4620)

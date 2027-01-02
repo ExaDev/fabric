@@ -10,7 +10,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct FabricId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 5]);
+#[cbor(transparent)]
+pub struct FabricId(#[cbor(with = "minicbor::bytes")] pub [u8; 5]);
 
 impl FabricId {
     /// Parse a 10-hex-character 40-bit Fabric ID.
@@ -29,19 +30,97 @@ impl FabricId {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct HostId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 32]);
+#[cbor(transparent)]
+pub struct HostId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 
 /// 256-bit deterministic entity identifier used for `wg_vip` allocation.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct EntityId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 32]);
+#[cbor(transparent)]
+pub struct EntityId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
 
 /// 256-bit group / team / tenant membership identifier.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
 )]
-pub struct MemberId(#[cbor(n(0), with = "minicbor::bytes")] pub [u8; 32]);
+#[cbor(transparent)]
+pub struct MemberId(#[cbor(with = "minicbor::bytes")] pub [u8; 32]);
+
+/// Owner principal (`User`, `Team`, `Dept` or `Org`) that contributes hosts, is charged for usage, and holds credit.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode,
+)]
+#[cbor(transparent)]
+pub struct PrincipalId(pub String);
+
+impl PrincipalId {
+    /// Check that this is the only spelling of its principal: one or more `/`-separated segments, each of one or more of `a-z`, `0-9`, `.`, `_`, `-`, `@` and `:`.
+    ///
+    /// Credit is minted between owners that differ, so a second accepted spelling of one owner (another case, a space) would let that owner earn credit from itself. Such a spelling is refused, never rewritten.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.0.split('/').all(is_name_segment) {
+            Ok(())
+        } else {
+            Err(SchemaError::InvalidPrincipal(self.0.clone()))
+        }
+    }
+}
+
+/// Whether `segment` is one level of a [`PrincipalId`] or a [`PoolPath`].
+fn is_name_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'_' | b'-' | b'@' | b':')
+        })
+}
+
+/// A group of machines in a tree of groups, such as `pool/org/lab/tier` (Architecture Section 6.6).
+///
+/// The tree says who administers and shares machines together. It says nothing about which of them fail together.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Encode, Decode)]
+#[cbor(transparent)]
+pub struct PoolPath(pub String);
+
+impl PoolPath {
+    /// Check that this is the only spelling of its group: `pool` and then one or more segments, each spelt as one of [`PrincipalId::validate`].
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        match self.0.strip_prefix("pool/") {
+            Some(groups) if groups.split('/').all(is_name_segment) => Ok(()),
+            Some(_) | None => Err(SchemaError::InvalidPool(self.0.clone())),
+        }
+    }
+
+    /// Whether `other` is this group or one below it.
+    pub fn contains(&self, other: &Self) -> bool {
+        other
+            .0
+            .strip_prefix(&self.0)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    }
+}
+
+/// Which principal owns the machine with a host key, as bound at Day-0 enrolment (Architecture Section 6.6).
+///
+/// Wire form: a CBOR map with integer keys; new fields take the next unused key, so a reader that predates one skips it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+#[cbor(map)]
+pub struct MachineOwnership {
+    #[n(1)]
+    pub host_id: HostId,
+    #[n(2)]
+    pub owner_principal: PrincipalId,
+    /// [`Self::DAY0_EPOCH`] at enrolment; each transfer to another owner raises it by one.
+    #[n(3)]
+    pub ownership_epoch: u64,
+}
+
+impl MachineOwnership {
+    /// `ownership_epoch` of the owner bound at enrolment.
+    pub const DAY0_EPOCH: u64 = 1;
+}
 
 /// Domain-separated entity identifier derivation:
 /// `entity_id = BLAKE3("fabric/entity_id" || u32_le(len(hw_pubkey)) || hw_pubkey || local_session_id)`.

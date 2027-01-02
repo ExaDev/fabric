@@ -1,6 +1,7 @@
 //! Single-source resource taxonomy, aggregation semantics, quantized deadband
 //! encoder, and compiled schema structs for `core.*` and `ext.<org>/*`.
 
+use crate::clock::BootTime;
 use crate::otel::OtelMetricDescriptor;
 use fabric_schema_macros::FabricMetricRecord;
 use minicbor::{Decode, Encode};
@@ -51,20 +52,43 @@ pub enum MetricRole {
     PressureTrigger,
 }
 
-/// Origin trustworthiness / verification class of a metric sample.
+/// Direction in which a metric improves, so a scheduler can rank a metric it has no special knowledge of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[serde(rename_all = "snake_case")]
+#[cbor(index_only)]
+pub enum MetricPolarity {
+    #[n(0)]
+    HigherBetter,
+    #[n(1)]
+    LowerBetter,
+    /// The sample is a condition that holds or does not; its magnitude carries no order.
+    #[n(2)]
+    ThresholdBool,
+}
+
+/// Who or what produced a metric sample, which decides how far a consumer trusts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
+#[serde(rename_all = "snake_case")]
 #[cbor(index_only)]
 pub enum SourceClass {
+    /// A counter or inventory value the host reads from its own hardware or kernel.
     #[n(0)]
-    KernelMeasured,
+    HardwareCounter,
+    /// Linux pressure-stall information.
     #[n(1)]
-    GuestMeasured,
+    KernelPsi,
+    /// Derived from traffic the host already carries.
     #[n(2)]
-    HardwareProbe,
+    ActiveFlow,
+    /// Measured by the consuming peer, never claimed by the peer being measured.
     #[n(3)]
-    ControlPlane,
+    PeerMeasured,
+    /// Reported by the gateway of a shared uplink.
     #[n(4)]
-    Synthetic,
+    GatewayReported,
+    /// Stated by an operator and not measured.
+    #[n(5)]
+    OperatorDeclared,
 }
 
 /// Media tier of a `core.storage.pool/*` provider.
@@ -93,6 +117,19 @@ pub enum EnduranceClass {
     StandardReadIntensive,
     #[n(2)]
     VolatileRam,
+    /// Flash with few write cycles, such as QLC. It holds cold chunks and never write-heavy data.
+    #[n(3)]
+    WriteAverse,
+}
+
+impl EnduranceClass {
+    /// Whether a pool of this class may hold data that is rewritten often: staging, the write-ahead log, a standby shadow or ephemeral swap.
+    pub const fn accepts_write_heavy(self) -> bool {
+        match self {
+            Self::EnterpriseHighDwpd | Self::StandardReadIntensive | Self::VolatileRam => true,
+            Self::WriteAverse => false,
+        }
+    }
 }
 
 /// Cost tier for `core.net.link/*` WAN-aware routing & transfer steering.
@@ -146,6 +183,32 @@ impl DeadbandFilter {
     }
 }
 
+/// Publication deadline of a resource manifest whose values have not crossed their deadband.
+///
+/// A manifest is published at once when `DeadbandFilter::should_publish` holds for any of its metrics, and otherwise no later than `due_at`. The interval is one third of the shortest `freshness_ttl` in the manifest, so a consumer that misses one refresh receives the next before any metric expires, while the metrics of a publisher that stops expire without a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestRefresh {
+    interval_ms: u64,
+}
+
+impl ManifestRefresh {
+    /// Derive the refresh deadline of a manifest carrying `metrics`, or `None` when it carries no metric and nothing can expire.
+    pub fn for_metrics<'a>(
+        metrics: impl IntoIterator<Item = &'a OtelMetricDescriptor>,
+    ) -> Option<Self> {
+        metrics
+            .into_iter()
+            .map(|metric| metric.freshness_ttl_ms)
+            .min()
+            .map(|shortest_ttl_ms| Self { interval_ms: shortest_ttl_ms / 3 })
+    }
+
+    /// Latest time, on the publisher's boot clock, for the publication that follows one made at `last_published`.
+    pub const fn due_at(self, last_published: BootTime) -> BootTime {
+        last_published.saturating_add_ms(self.interval_ms)
+    }
+}
+
 /// `core.compute/*` host compute capability and pressure record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode, FabricMetricRecord)]
 #[fabric_record(version = 1)]
@@ -166,6 +229,10 @@ pub struct HostComputeMetrics {
         scope = "host",
         agg = "divisible_pool",
         role = "constraint_predicate",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 100.0
     )]
     pub cpu_free_millis: u64,
@@ -176,10 +243,38 @@ pub struct HostComputeMetrics {
         scope = "host",
         agg = "shared_contended",
         role = "pressure_trigger",
+        polarity = "lower_better",
+        window = "10s",
+        freshness_ttl = "30s",
+        source_class = "kernel_psi",
         delta = 0.02,
         exemplar = "fabric.workload_id"
     )]
     pub cpu_psi_some_avg10: f64,
+}
+
+/// `core.compute/*` record of one VM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode, FabricMetricRecord)]
+#[fabric_record(version = 1)]
+#[cbor(map)]
+pub struct VmComputeMetrics {
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub session_id: [u8; 16],
+    /// vCPUs that run in the VM now. They change while it runs, so they are never part of `RuntimeCapabilities`.
+    #[n(2)]
+    #[fabric(
+        name = "core.compute.active_vcpus",
+        unit = "1",
+        scope = "instance",
+        agg = "non_schedulable_signal_only",
+        role = "scoring_signal",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
+        delta = 1.0
+    )]
+    pub active_vcpus: u32,
 }
 
 /// `core.memory/*` host RAM & pressure record.
@@ -194,6 +289,10 @@ pub struct HostMemoryMetrics {
         scope = "host",
         agg = "divisible_pool",
         role = "constraint_predicate",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 67108864.0
     )]
     pub free_bytes: u64,
@@ -204,6 +303,10 @@ pub struct HostMemoryMetrics {
         scope = "host",
         agg = "shared_contended",
         role = "pressure_trigger",
+        polarity = "lower_better",
+        window = "10s",
+        freshness_ttl = "30s",
+        source_class = "kernel_psi",
         delta = 0.02,
         exemplar = "fabric.workload_id"
     )]
@@ -215,6 +318,10 @@ pub struct HostMemoryMetrics {
         scope = "host",
         agg = "partitioned_slice",
         role = "constraint_predicate",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 4.0
     )]
     pub hugepages_2m_free: u64,
@@ -238,6 +345,10 @@ pub struct StoragePoolMetrics {
         scope = "host",
         agg = "shared_contended",
         role = "scoring_signal",
+        polarity = "higher_better",
+        window = "10s",
+        freshness_ttl = "60s",
+        source_class = "hardware_counter",
         delta = 1000.0
     )]
     pub rand_iops: u64,
@@ -248,6 +359,10 @@ pub struct StoragePoolMetrics {
         scope = "host",
         agg = "shared_contended",
         role = "scoring_signal",
+        polarity = "higher_better",
+        window = "10s",
+        freshness_ttl = "60s",
+        source_class = "hardware_counter",
         delta = 52428800.0
     )]
     pub seq_bw_bytes_sec: u64,
@@ -258,6 +373,10 @@ pub struct StoragePoolMetrics {
         scope = "host",
         agg = "divisible_pool",
         role = "constraint_predicate",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 134217728.0
     )]
     pub staging_space_bytes: u64,
@@ -277,6 +396,10 @@ pub struct NetAdapterMetrics {
         scope = "host",
         agg = "shared_contended",
         role = "scoring_signal",
+        polarity = "lower_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 5000.0
     )]
     pub tx_pps: u64,
@@ -287,6 +410,10 @@ pub struct NetAdapterMetrics {
         scope = "host",
         agg = "non_schedulable_signal_only",
         role = "pressure_trigger",
+        polarity = "lower_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 1.0
     )]
     pub ring_drops: u64,
@@ -310,6 +437,10 @@ pub struct DeviceMetrics {
         scope = "host",
         agg = "divisible_pool",
         role = "constraint_predicate",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 268435456.0
     )]
     pub vram_bytes: u64,
@@ -320,6 +451,10 @@ pub struct DeviceMetrics {
         scope = "host",
         agg = "partitioned_slice",
         role = "constraint_predicate",
+        polarity = "higher_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "hardware_counter",
         delta = 1.0
     )]
     pub sriov_slices: u32,
@@ -347,6 +482,10 @@ pub struct EdgeLinkMetrics {
         scope = "edge",
         agg = "shared_contended",
         role = "headroom_derater",
+        polarity = "higher_better",
+        window = "5s",
+        freshness_ttl = "30s",
+        source_class = "peer_measured",
         delta = 10000000.0
     )]
     pub bw_up_bps: u64,
@@ -357,6 +496,10 @@ pub struct EdgeLinkMetrics {
         scope = "edge",
         agg = "shared_contended",
         role = "headroom_derater",
+        polarity = "higher_better",
+        window = "5s",
+        freshness_ttl = "30s",
+        source_class = "peer_measured",
         delta = 10000000.0
     )]
     pub bw_down_bps: u64,
@@ -367,6 +510,10 @@ pub struct EdgeLinkMetrics {
         scope = "edge",
         agg = "non_schedulable_signal_only",
         role = "scoring_signal",
+        polarity = "lower_better",
+        window = "5s",
+        freshness_ttl = "30s",
+        source_class = "peer_measured",
         delta = 1.5,
         exemplar = "fabric.stream_id"
     )]
@@ -378,6 +525,10 @@ pub struct EdgeLinkMetrics {
         scope = "edge",
         agg = "non_schedulable_signal_only",
         role = "pressure_trigger",
+        polarity = "lower_better",
+        window = "2s",
+        freshness_ttl = "30s",
+        source_class = "peer_measured",
         delta = 2.0
     )]
     pub bufferbloat_ms: f64,
@@ -392,6 +543,10 @@ pub struct EdgeLinkMetrics {
         scope = "edge",
         agg = "non_schedulable_signal_only",
         role = "pressure_trigger",
+        polarity = "lower_better",
+        window = "5s",
+        freshness_ttl = "30s",
+        source_class = "peer_measured",
         delta = 1048576.0
     )]
     pub remote_wan_flow_bytes: u64,
@@ -411,6 +566,10 @@ pub struct SharedWanMetrics {
         scope = "shared_domain",
         agg = "shared_contended",
         role = "headroom_derater",
+        polarity = "lower_better",
+        window = "5s",
+        freshness_ttl = "30s",
+        source_class = "gateway_reported",
         delta = 0.05
     )]
     pub shared_uplink_utilization: f64,
@@ -421,6 +580,10 @@ pub struct SharedWanMetrics {
         scope = "shared_domain",
         agg = "divisible_pool",
         role = "constraint_predicate",
+        polarity = "higher_better",
+        window = "10s",
+        freshness_ttl = "60s",
+        source_class = "gateway_reported",
         delta = 1073741824.0
     )]
     pub remaining_quota_bytes: u64,
@@ -433,6 +596,7 @@ pub type ExtensionBag = BTreeMap<String, Vec<u8>>;
 pub fn all_core_metric_descriptors() -> Vec<&'static OtelMetricDescriptor> {
     let mut out = Vec::new();
     out.extend(HostComputeMetrics::otel_descriptors().iter());
+    out.extend(VmComputeMetrics::otel_descriptors().iter());
     out.extend(HostMemoryMetrics::otel_descriptors().iter());
     out.extend(StoragePoolMetrics::otel_descriptors().iter());
     out.extend(NetAdapterMetrics::otel_descriptors().iter());

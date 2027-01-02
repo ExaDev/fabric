@@ -47,6 +47,7 @@ async fn phase3_guest_fleet_proxy_exec_tcp_tunnel_workspace_sync_and_gpu_dispatc
     let tmp = tempfile::tempdir().unwrap();
     let dir_a = tmp.path().join("node-a");
     let dir_b = tmp.path().join("node-b");
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let sock_a = dir_a.join("fabricd.sock");
     let sock_b = dir_b.join("fabricd.sock");
     let loopback = "127.0.0.1:0".parse().unwrap();
@@ -169,11 +170,14 @@ async fn phase3_guest_fleet_proxy_exec_tcp_tunnel_workspace_sync_and_gpu_dispatc
         mode: 0o644,
         digest: manifest_digest,
         size_bytes: marker_bytes.len() as u64,
+        owner: None,
     };
     let manifest = WorkspaceBundleManifest {
         workspace_id: Some("ws-phase3".into()),
         root_digest: compute_workspace_root_digest(std::slice::from_ref(&entry)),
         files: vec![entry],
+        dirs: None,
+        owner: None,
     };
     let out = node_a
         .exec_remote_with_workspace(
@@ -253,6 +257,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
     let tmp = tempfile::tempdir().unwrap();
     let dir_a = tmp.path().join("host-a");
     let dir_b = tmp.path().join("peer-b");
+    conformance_tests::found_one_fabric([&dir_a, &dir_b]);
     let ws_dir = tmp.path().join("ws-a");
     fs::create_dir_all(&ws_dir).unwrap();
     let sock_a = dir_a.join("fabricd.sock");
@@ -303,6 +308,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             persistent: Some(false),
             unmodified: Some(false),
             enable_gpu: Some(false),
+            network_namespace: None,
         },
     )
     .await
@@ -321,6 +327,11 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -354,6 +365,11 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -389,6 +405,11 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -405,7 +426,7 @@ async fn gate_phase3_live_guest_offload_e2e() {
             if cfg!(target_arch = "x86_64") {
                 assert_eq!(out_s, "hello-mesh-tcp");
             } else {
-                // Existing /tmp/phase1-arm64/initrd.cpio is rebuilt on spark in Phase 4.
+                // Existing /tmp/phase1-arm64/initrd.cpio is rebuilt on an arm64 host in Phase 4.
                 assert!(
                     out_s.starts_with("hello-mesh-tcp"),
                     "unexpected dial stdout: {out_s:?}"
@@ -429,6 +450,11 @@ async fn gate_phase3_live_guest_offload_e2e() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await

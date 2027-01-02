@@ -10,7 +10,11 @@ description = "Tier A open RuntimeId scheduler, 5-class synchronicity, lexicogra
 workspace = true
 
 [dependencies]
+fabric-control = { path = "../fabric-control" }
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
 blake3.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true

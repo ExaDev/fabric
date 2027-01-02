@@ -5,7 +5,10 @@
 
 use crate::SchemaError;
 use crate::identity::{encode_hex, decode_hex};
-use crate::resources::{AggregationSemantics, MetricRole, ResourceScope};
+use crate::clock::BootTime;
+use crate::resources::{
+    AggregationSemantics, MetricPolarity, MetricRole, ResourceScope, SourceClass,
+};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,7 +27,7 @@ pub enum OtelSignalKind {
     Profiles,
 }
 
-/// Compile-time descriptor emitted 1:1 for every `#[fabric_metric(...)]` field.
+/// Compile-time descriptor emitted 1:1 for every `#[fabric(...)]` field.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OtelMetricDescriptor {
     pub field_name: &'static str,
@@ -33,8 +36,21 @@ pub struct OtelMetricDescriptor {
     pub scope: ResourceScope,
     pub aggregation: AggregationSemantics,
     pub role: MetricRole,
+    pub polarity: MetricPolarity,
+    /// EWMA sampling window in milliseconds, between 500 ms and 10 s.
+    pub window_ms: u64,
+    /// How long a consumer may use a received sample, in milliseconds, before it expires without any message.
+    pub freshness_ttl_ms: u64,
+    pub source_class: SourceClass,
     pub delta_publish: f64,
     pub exemplar_attribute: Option<&'static str>,
+}
+
+impl OtelMetricDescriptor {
+    /// Deadline on the consumer's own boot clock after which a sample it received at `received_at` is stale.
+    pub const fn expires_at(&self, received_at: BootTime) -> BootTime {
+        received_at.saturating_add_ms(self.freshness_ttl_ms)
+    }
 }
 
 /// Canonical OTel Resource descriptor attached to spans, metrics, logs, and profiles.

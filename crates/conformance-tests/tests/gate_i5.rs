@@ -8,6 +8,7 @@
 //!   `-EXDEV` `emptyDir` rename, live ConfigMap/Secret swap without restart, and $O(1)$ Merkle `docker commit`)
 
 use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
@@ -17,10 +18,13 @@ use fabric_oci::{
     BuildkitSecretMount, EmptyDirMountMode, FabricOciRuntime, OciArtifactPolicy, OciLayerBacking,
     OciRegistryEntry, OciStackBundleSpec, OciStackNodeBundle,
 };
+use conformance_tests::detached_process_state;
 use fabric_schema::clock::BootTime;
-use fabric_schema::identity::{FabricId, HostId};
+use fabric_schema::identity::{EntityId, FabricId, HostId, MemberId};
 use fabric_schema::lease::{SecretHandlingPolicy, VolumeRollbackPolicy};
-use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, LoopbackScope, RouteTableSync};
+use fabric_schema::route::{ListenerContractVersion, ListenerRecord, ListenerUpdate};
+use fabric_traits::{ContainerRuntime, EndpointTuple, ExecSpec, FabricError, LoopbackScope, RouteTableSync};
+use overwire::route_table::HostRouteTable;
 
 fn host(seed: u8) -> (HostId, SigningKey) {
     let sk = SigningKey::from_bytes(&[seed; 32]);
@@ -40,8 +44,10 @@ async fn gate_i5_tier_a_stack_release_and_tier_c_oci_pods() {
 
     let quorum = Arc::new(ControlQuorum::new(h1, vec![h1, h2, h3], keys));
     let fab_id = FabricId([0xfa, 0xb4, 0, 0, 1]);
+    let routes = Arc::new(HostRouteTable::new(quorum.clone()));
     let oci = FabricOciRuntime::new(
-        Arc::clone(&quorum),
+        quorum.clone(),
+        routes.clone(),
         h1,
         fab_id,
         OciArtifactPolicy::SignedDigestOnly,
@@ -191,9 +197,10 @@ async fn gate_i5_tier_a_stack_release_and_tier_c_oci_pods() {
         .import_oci_stack_bundle("oci://ghcr.io/exadev/ai-stack:v2")
         .await
         .unwrap();
-    let rollout = quorum
-        .begin_stack_upgrade(&spec, &[h1, h2, h3], BootTime::from_millis(5_000), 25_000, false)
+    quorum
+        .begin_stack_upgrade(&spec, &[h1, h2, h3], BootTime::from_millis(5_000), 25_000)
         .unwrap();
+    let rollout = quorum.abort_stack_upgrade(&spec).unwrap();
     assert_eq!(rollout.status, RolloutStatus::RolledBack);
     assert_eq!(rollout.rolled_back_volumes, vec!["gateway".to_string()]);
     assert_eq!(rollout.retained_volumes, vec!["vec-db".to_string()]);
@@ -229,7 +236,23 @@ async fn gate_i5_tier_a_stack_release_and_tier_c_oci_pods() {
         1
     );
 
-    // Isolated loopback port publish writes to ControlQuorum route table!
+    // A port goes through the table of the host: the quorum reserves it, but not when a guest shares a listener on it that only the host knows of.
+    let (ip, protocol) = (Ipv6Addr::UNSPECIFIED.into(), "tcp".to_owned());
+    let listener = ListenerRecord {
+        entity_id: EntityId([7; 32]),
+        endpoint: EndpointTuple::Ip { ip, port: 9443, protocol, v6only: true },
+        member_id: MemberId([7; 32]),
+        host_id: h1,
+        seq: 1,
+        so_reuseport: false,
+        loopback_scope: LoopbackScope::MeshShared,
+        listen_refcount: 1,
+    };
+    let update = ListenerUpdate { version: ListenerContractVersion::V1, session_id: [7; 16], listeners: vec![listener] };
+    routes.replicate_listeners(update).await.unwrap();
+    let taken = oci.publish_port("pod-default-api", 9443, LoopbackScope::MeshShared).await;
+    assert!(matches!(taken, Err(FabricError::AddrInUse(_))), "{taken:?}");
+    assert!(quorum.query_endpoint(pod_init.entity_id).await.unwrap().is_empty());
     oci.publish_port("pod-default-api", 8443, LoopbackScope::Isolated)
         .await
         .unwrap();
@@ -255,6 +278,7 @@ async fn gate_i5_tier_a_stack_release_and_tier_c_oci_pods() {
                 pty: false,
                 memoize_hermetic: false,
                 trace: None,
+                state: detached_process_state(),
             },
         )
         .await

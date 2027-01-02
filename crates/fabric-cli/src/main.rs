@@ -1,40 +1,61 @@
 #![forbid(unsafe_code)]
 //! Single-node & local-first `fabric` CLI (`init`, `run`, `exec`, `fork`, `diff`, `bisect`, `explain`).
 
+mod egress_cmd;
+mod gang_cmd;
+mod group_cmd;
+mod ingress_cmd;
+mod owner_cmd;
+mod peering_cmd;
+mod records_cmd;
 mod stack_cmd;
+mod telemetry_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use egress_cmd::{EgressSubCmd, ask_about_routes, run_egress_cmd};
+use gang_cmd::{GangSubCmd, run_gang_cmd};
+use group_cmd::{GroupSubCmd, run_group_cmd};
+use ingress_cmd::{IngressSubCmd, run_ingress_cmd};
+use records_cmd::{RecordsSubCmd, run_records_cmd};
+use owner_cmd::{OwnerSubCmd, run_owner_cmd, say_when_fabric_joins, signed_ownership};
+use peering_cmd::{PeeringSubCmd, run_peering_cmd};
 use stack_cmd::{StackSubCmd, run_stack_cmd};
-use fabric_checkpoint::{CheckpointDag, LocalCasStore};
+use telemetry_cmd::{TelemetrySubCmd, run_telemetry_cmd};
+use fabric_checkpoint::{CheckpointDag, Stores};
 use fabric_control::zero_trust::ShredCoordinator;
-use fabric_guest_init::{GuestLifecycleMachine, RestoreEntropySource, rotate_clone_identity};
+use fabric_guest_init::{GuestLifecycleMachine, rotate_clone_identity};
 use fabric_ledger::{FabricLedger, LedgerPolicy};
 use fabric_macos_ffi::probe_macos_dataplane;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
+use fabric_node::host_sandbox::WorkspaceSandbox;
 #[cfg(unix)]
-use fabric_node::daemon::{open_daemon_vm_shell, read_cbor_frame, write_cbor_frame};
+use fabric_node::daemon::{
+    VmCommand, VmTerminal, open_daemon_vm_shell, read_cbor_frame, write_cbor_frame,
+};
 #[cfg(unix)]
 use fabric_schema::guest_rpc::ShellFrame;
+use fabric_node::live_lower::{LiveLower, LiveSession};
+use fabric_node::local_cas::SnapshotStore;
 use fabric_node::packaging::{AirGapEnclaveBundle, RollingUpgradeNegotiator};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::session_attach::SessionAttachController;
-use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
-use fabric_schema::identity::{FabricId, HostId, derive_entity_id, derive_wg_vip};
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::{FabricId, HostId, PrincipalId, derive_entity_id, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::otel::OtelSignalKind;
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, BootPayloadSpec, MediaType, RuntimeId, StatePresenterKind,
 };
 use fabric_traits::{
-    CasLeaseStore, ExecutionRuntime, ExplainQuerySource, RuntimeClaimSpec, UsageLedger,
+    CasLeaseStore, ExecutionRuntime, ExplainQuerySource, FabricError, RuntimeClaimSpec, UsageLedger,
 };
 use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -66,7 +87,7 @@ impl OverlayModeArg {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Snapshot => "snapshot",
-            Self::LiveLower => "live-lower",
+            Self::LiveLower => fabric_checkpoint::OVERLAY_MODE_LIVE_LOWER,
         }
     }
 }
@@ -78,10 +99,11 @@ enum SubCmd {
         #[arg(long, default_value = "local-node")]
         node_name: String,
     },
-    /// Claim a runtime slot (Unikraft/unikernel via --unikernel OR command sandbox) and record checkpoint.
+    /// Claim a runtime slot and record a checkpoint. Local commands require a working process sandbox.
     Run {
         #[arg(long, default_value = "core.kvm")]
         runtime: String,
+        /// Claim a Unikraft slot for this ELF payload.
         #[arg(long)]
         unikernel: Option<PathBuf>,
         #[arg(long)]
@@ -95,7 +117,9 @@ enum SubCmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Execute a command inside an existing session workspace and record an incremental checkpoint.
+    /// Execute a sandboxed command in a session workspace and record an incremental checkpoint.
+    ///
+    /// Requires a working host process sandbox.
     Exec {
         session_id: String,
         #[arg(last = true, required = true)]
@@ -116,7 +140,9 @@ enum SubCmd {
         ref_a: String,
         ref_b: String,
     },
-    /// Binary-search isolated checkpoint_cow sandboxes between good_ref and bad_ref.
+    /// Binary-search checkpoints in isolated sandboxes with network egress blocked.
+    ///
+    /// Requires a working host process sandbox for each checkpoint it tests.
     Bisect {
         good_ref: String,
         bad_ref: String,
@@ -166,7 +192,51 @@ enum SubCmd {
     /// Join a remote fabricd peer over TCP via local fabricd.sock.
     Join { addr: String },
     /// Enroll a peer Ed25519 host key (64 hex chars) into authorized_peers.
-    EnrollPeer { host_id_hex: String },
+    EnrollPeer {
+        host_id_hex: String,
+        /// Principal that owns the host, for example `org/lab`, which `fabric owner` shows how to sign for. With the key of this host itself, it only records this host's owner. An enrolment never changes a recorded owner.
+        #[arg(long, requires_all = ["proof", "certificate"])]
+        owner: Option<String>,
+        /// What `fabric owner prove` printed on the host.
+        #[arg(long, requires = "owner")]
+        proof: Option<String>,
+        /// What `fabric owner certify` printed for the owner.
+        #[arg(long, requires = "owner")]
+        certificate: Option<String>,
+        /// Fabric that this host joins, as `fabric daemon-status` shows it on the peer. An enrolment with an owner brings it along with the challenge. Only hosts of one fabric take over each other's microVMs.
+        #[arg(long, value_parser = FabricId::from_hex)]
+        fabric: Option<FabricId>,
+    },
+    /// Sign for the ownership of a machine that is enrolled.
+    Owner {
+        #[command(subcommand)]
+        action: OwnerSubCmd,
+    },
+    /// Read telemetry and audit records of this host or a peer, or allow another host to.
+    Records {
+        #[command(subcommand)]
+        action: RecordsSubCmd,
+    },
+    /// Manage the collector that this host sends its telemetry to (export-to, stop-export, export).
+    Telemetry {
+        #[command(subcommand)]
+        action: TelemetrySubCmd,
+    },
+    /// Hold room on several hosts for microVMs that start together (reserve, release).
+    Gang {
+        #[command(subcommand)]
+        action: GangSubCmd,
+    },
+    /// Manage the groups of microVMs that serve as one, behind one name and address (put, remove, list).
+    Group {
+        #[command(subcommand)]
+        action: GroupSubCmd,
+    },
+    /// Manage the grants between this host and hosts of other fabrics (offer, accept, list).
+    Peering {
+        #[command(subcommand)]
+        action: PeeringSubCmd,
+    },
     /// Revoke an enrolled peer Ed25519 host key.
     RevokePeer { host_id_hex: String },
     /// List enrolled peer Ed25519 host keys.
@@ -197,6 +267,9 @@ enum SubCmd {
     },
     /// Probe native macOS host dataplane (objc2 Virtualization, FSKit, APFS F_FULLFSYNC).
     ProbeMacos,
+    /// Print the clock `BootTime::now()` reads in this process. A diagnostic for the tests that check each binary's startup.
+    #[command(hide = true)]
+    ClockSource,
     /// Detach a roaming session offline, hydrating its files to local disk (via fabricd.sock).
     Untether {
         session_id: String,
@@ -244,6 +317,18 @@ enum SubCmd {
         #[command(subcommand)]
         action: StackSubCmd,
     },
+    /// Manage the servers that microVMs reach with a credential they never have (put, remove, list).
+    Egress {
+        #[command(subcommand)]
+        action: EgressSubCmd,
+    },
+    /// Manage the ports of microVMs that are reached from outside the fabric (put, remove, list).
+    Ingress {
+        #[command(subcommand)]
+        action: IngressSubCmd,
+    },
+    /// Show how the secrets of the routes that were put on this host are shared, and what keeps a revoked holder from losing its share.
+    Vaults,
 }
 
 #[derive(Subcommand)]
@@ -353,6 +438,7 @@ enum VmSubCmd {
         vm_id: String,
         #[arg(long)]
         shadow: String,
+        /// Longest interval between two epochs in milliseconds. The interval is shorter while the guest changes little.
         #[arg(long, default_value_t = 150)]
         epoch_ms: u64,
         #[arg(long)]
@@ -429,6 +515,15 @@ enum VmSubCmd {
         /// Optional pure-Rust libcuda.so.1 shim embedded at lib/fabric/libcuda.so.1.
         #[arg(long)]
         cuda_shim: Option<PathBuf>,
+        /// The static `fabric-stub-exec` of remexec, embedded at lib/fabric/fabric-stub-exec. A guest kernel with the exec hook starts it for a command that may run elsewhere.
+        #[arg(long)]
+        exec_stub: Option<PathBuf>,
+        /// The `sockbridge-ebpf` BPF object of sockbridge, embedded at lib/fabric/sockbridge-ebpf.o. With it the guest kernel refuses a bind that conflicts with a listener of another microVM in every network namespace of the guest.
+        #[arg(long, requires = "sockbridge_unix_connect")]
+        sockbridge_ebpf: Option<PathBuf>,
+        /// The `sockbridge-unix-connect` BPF object of the same build, embedded at lib/fabric/sockbridge-unix-connect.o.
+        #[arg(long, requires = "sockbridge_ebpf")]
+        sockbridge_unix_connect: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -442,6 +537,33 @@ enum VmSubCmd {
     },
     /// Stop and quiesce a microVM managed by fabricd.
     Stop { vm_id: String },
+    /// Let a persistent microVM go dormant. The next connection to it starts it again.
+    Dormant { vm_id: String },
+    /// Templates that clones of a microVM start from.
+    #[command(subcommand)]
+    Template(TemplateSubCmd),
+}
+
+#[derive(Subcommand, Debug)]
+enum TemplateSubCmd {
+    /// Capture a microVM of this host as the template of its name, which takes the place of the one before it. Its workload has to have made /run/fabric/template-ready, and nothing outside may be connected to it.
+    Capture {
+        /// The id or the name of the microVM.
+        vm: String,
+    },
+    /// Start a microVM on this host from a template. It has an identity, addresses and a disk of its own.
+    Clone {
+        /// The template, as `capture` prints it.
+        template: String,
+        /// The name of the new microVM.
+        #[arg(long)]
+        name: String,
+    },
+    /// Let clones start from a template no more. Those that run go on.
+    Retire {
+        /// The template, as `capture` prints it.
+        template: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -466,6 +588,12 @@ struct SessionRecord {
     overlay_of: Option<String>,
     overlay_mode: Option<String>,
     vault_secret_refs: BTreeMap<String, String>,
+    /// Variables that give the commands of a fork its own identity. Empty for a session that is no fork.
+    #[serde(default)]
+    identity_env: BTreeMap<String, String>,
+    /// Only of a session that is a live overlay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_lower: Option<LiveLower>,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -617,19 +745,25 @@ async fn emit_4signal(
     Ok(())
 }
 
-fn run_sandbox_cmd(cwd: &Path, cmd: &[String]) -> Result<i32, String> {
+fn run_sandbox_cmd(cwd: &Path, cmd: &[String], env: &BTreeMap<String, String>) -> Result<i32, String> {
     if cmd.is_empty() {
         return Ok(0);
     }
-    let status = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .current_dir(cwd)
+    let mut sandboxed = WorkspaceSandbox::probe(cwd)
+        .and_then(|sandbox| sandbox.command(cwd, cmd, env.clone(), true))
+        .map_err(|e| e.to_string())?;
+    let status = sandboxed
         .status()
-        .map_err(|e| format!("spawn '{}': {e}", cmd[0]))?;
+        .map_err(|e| format!("start the process sandbox: {e}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = fabric_macos_ffi::clock::register_continuous_clock() {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
     let spawned = std::thread::Builder::new()
         .name("fabric-main".into())
         .stack_size(8 * 1024 * 1024)
@@ -731,11 +865,8 @@ async fn run_interactive_vm_shell(
         let stream = open_daemon_vm_shell(
             socket_path,
             vm_id,
-            command,
-            cwd,
-            Some(use_tty),
-            Some(rows),
-            Some(cols),
+            VmCommand { argv: command, cwd, ..Default::default() },
+            VmTerminal { tty: Some(use_tty), rows: Some(rows), cols: Some(cols) },
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -848,6 +979,7 @@ async fn dispatch_daemon_or_probe(
     json: bool,
 ) -> Result<String, String> {
     match cmd {
+        SubCmd::ClockSource => Ok(fabric_schema::clock::clock_source_name().to_string()),
         SubCmd::ProbeMacos => {
             let report = probe_macos_dataplane(state_dir);
             if json {
@@ -1041,8 +1173,9 @@ async fn dispatch_daemon_or_probe(
                             .map(|a| format!(" ssh_proxy={a}"))
                             .unwrap_or_default();
                         Ok(format!(
-                            "node={} host_id={} os={}/{} clock={:?} persisted_gen={} fsync_epoch={} peers=[{}]{underlay_part}{ssh_part}",
+                            "node={} fabric={} host_id={} os={}/{} clock={:?} persisted_gen={} fsync_epoch={} peers=[{}]{underlay_part}{ssh_part}",
                             s.node_name,
+                            s.fabric_id_hex,
                             &s.host_id_hex[..16],
                             s.os,
                             s.arch,
@@ -1110,12 +1243,24 @@ async fn dispatch_daemon_or_probe(
                 other => Err(format!("unexpected join response: {other:?}")),
             }
         }
-        SubCmd::EnrollPeer { host_id_hex } => {
-            let resp = send_daemon_request(socket_path, &DaemonControlReq::EnrollPeer { host_id_hex })
+        SubCmd::Owner { action } => run_owner_cmd(socket_path, action).await,
+        SubCmd::Records { action } => run_records_cmd(socket_path, action, json).await,
+        SubCmd::Telemetry { action } => run_telemetry_cmd(action, socket_path).await,
+        SubCmd::Gang { action } => run_gang_cmd(action, socket_path).await,
+        SubCmd::Group { action } => run_group_cmd(action, socket_path).await,
+        SubCmd::Peering { action } => run_peering_cmd(action, socket_path, json).await,
+        SubCmd::EnrollPeer { host_id_hex, owner, proof, certificate, fabric } => {
+            let signed = proof
+                .zip(certificate)
+                .map(|(proof, certificate)| signed_ownership(&proof, &certificate))
+                .transpose()?;
+            let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: owner.map(PrincipalId), signed, fabric };
+            let resp = send_daemon_request(socket_path, &request)
                 .await
                 .map_err(|e| e.to_string())?;
             match resp {
                 DaemonControlResp::EnrolledPeers(peers) => {
+                    say_when_fabric_joins(socket_path, fabric).await?;
                     if json {
                         serde_json::to_string_pretty(&peers).map_err(|e| e.to_string())
                     } else {
@@ -1252,6 +1397,8 @@ async fn dispatch_daemon_or_probe(
                         nodes: target_nodes,
                         argv: command,
                         timeout_secs,
+                        process: None,
+                        vm_id_hex: None,
                     },
                 )
                 .await
@@ -1820,6 +1967,8 @@ async fn dispatch_daemon_or_probe(
                         dirty_pages_transferred,
                         pause_ms,
                         restore_ms,
+                        free_page_bytes,
+                        known_page_bytes,
                     } => {
                         if json {
                             Ok(serde_json::json!({
@@ -1834,16 +1983,20 @@ async fn dispatch_daemon_or_probe(
                                 "dirty_pages_transferred": dirty_pages_transferred,
                                 "pause_ms": pause_ms,
                                 "restore_ms": restore_ms,
+                                "free_page_bytes": free_page_bytes,
+                                "known_page_bytes": known_page_bytes,
                             })
                             .to_string())
                         } else {
                             Ok(format!(
-                                "vm migrated {old_vm_id_hex} ({source_node}) -> {new_vm_id_hex} ({target_node}) live={} rounds={:?} dirty_pages={:?} pause_ms={:?} restore_ms={:?} files={files_migrated} root={workspace_root_hex}",
+                                "vm migrated {old_vm_id_hex} ({source_node}) -> {new_vm_id_hex} ({target_node}) live={} rounds={:?} dirty_pages={:?} pause_ms={:?} restore_ms={:?} free_page_bytes={:?} known_page_bytes={:?} files={files_migrated} root={workspace_root_hex}",
                                 live_precopy.unwrap_or(false),
                                 precopy_rounds,
                                 dirty_pages_transferred,
                                 pause_ms,
                                 restore_ms,
+                                free_page_bytes,
+                                known_page_bytes,
                             ))
                         }
                     }
@@ -1896,6 +2049,11 @@ async fn dispatch_daemon_or_probe(
                         cwd,
                         env: Vec::new(),
                         stdin: Vec::new(),
+                        exec_id: None,
+                        process: None,
+                        root: None,
+                        pid_namespace: None,
+                        join_pid_namespace: None,
                     },
                 )
                 .await
@@ -1977,12 +2135,28 @@ async fn dispatch_daemon_or_probe(
                 busybox,
                 modules_dir,
                 cuda_shim,
+                exec_stub,
+                sockbridge_ebpf,
+                sockbridge_unix_connect,
                 out,
             } => {
-                let extras: Vec<(&str, &Path, u32)> = cuda_shim
-                    .as_deref()
-                    .map(|p| vec![("lib/fabric/libcuda.so.1", p, 0o755)])
-                    .unwrap_or_default();
+                let extras: Vec<(&str, &Path, u32)> = [
+                    ("lib/fabric/libcuda.so.1", cuda_shim.as_deref(), 0o755),
+                    ("lib/fabric/fabric-stub-exec", exec_stub.as_deref(), 0o755),
+                    (
+                        "lib/fabric/sockbridge-ebpf.o",
+                        sockbridge_ebpf.as_deref(),
+                        0o644,
+                    ),
+                    (
+                        "lib/fabric/sockbridge-unix-connect.o",
+                        sockbridge_unix_connect.as_deref(),
+                        0o644,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(dest, src, mode)| Some((dest, src?, mode)))
+                .collect();
                 let bytes = build_guest_initrd_cpio_with_extras(
                     &init_bin,
                     &busybox,
@@ -2083,6 +2257,32 @@ async fn dispatch_daemon_or_probe(
                     other => Err(format!("unexpected vm snapshot response: {other:?}")),
                 }
             }
+            VmSubCmd::Template(command) => {
+                let request = match command {
+                    TemplateSubCmd::Capture { vm } => DaemonControlReq::VmCaptureTemplate { vm },
+                    TemplateSubCmd::Clone { template, name } => DaemonControlReq::VmScaleFrom { template, vm_name: name },
+                    TemplateSubCmd::Retire { template } => DaemonControlReq::VmRetireTemplate { template },
+                };
+                match send_daemon_request(socket_path, &request).await.map_err(|e| e.to_string())? {
+                    DaemonControlResp::VmTemplate { template, cas_root } => {
+                        let root = hex(&cas_root.0);
+                        Ok(if json {
+                            serde_json::json!({ "template": template, "cas_root": root }).to_string()
+                        } else {
+                            format!("vm template {template} root={root}")
+                        })
+                    }
+                    DaemonControlResp::VmInfo(info) => Ok(if json {
+                        serde_json::json!({ "vm_id_hex": info.vm_id_hex, "vm_name": info.vm_name }).to_string()
+                    } else {
+                        format!("vm id={}", info.vm_id_hex)
+                    }),
+                    DaemonControlResp::Ack if json => Ok(serde_json::json!({ "retired": true }).to_string()),
+                    DaemonControlResp::Ack => Ok("vm template retired".into()),
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm template response: {other:?}")),
+                }
+            }
             VmSubCmd::Stop { vm_id } => {
                 let resp = send_daemon_request(
                     socket_path,
@@ -2102,6 +2302,20 @@ async fn dispatch_daemon_or_probe(
                     other => Err(format!("unexpected vm stop response: {other:?}")),
                 }
             }
+            VmSubCmd::Dormant { vm_id } => {
+                let resp = send_daemon_request(
+                    socket_path,
+                    &DaemonControlReq::VmDormant { vm_id_hex: vm_id },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match resp {
+                    DaemonControlResp::Ack if json => Ok(serde_json::json!({ "dormant": true }).to_string()),
+                    DaemonControlResp::Ack => Ok("vm dormant".into()),
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected vm dormant response: {other:?}")),
+                }
+            }
         },
         _ => unreachable!(),
     }
@@ -2116,12 +2330,19 @@ async fn dispatch(
     if matches!(
         cmd,
         SubCmd::ProbeMacos
+            | SubCmd::ClockSource
             | SubCmd::Untether { .. }
             | SubCmd::Tether { .. }
             | SubCmd::Adopt { .. }
             | SubCmd::DaemonStatus
             | SubCmd::Join { .. }
         | SubCmd::EnrollPeer { .. }
+        | SubCmd::Owner { .. }
+        | SubCmd::Records { .. }
+        | SubCmd::Telemetry { .. }
+        | SubCmd::Gang { .. }
+        | SubCmd::Group { .. }
+        | SubCmd::Peering { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
             | SubCmd::Pool { .. }
@@ -2135,7 +2356,8 @@ async fn dispatch(
         return dispatch_daemon_or_probe(state_dir, socket_path, cmd, json).await;
     }
 
-    let cas = LocalCasStore::open(state_dir, LeaseTimingPolicy::default())
+    let cas = fabric_node::local_cas::open(state_dir)
+        .await
         .map_err(|e| e.to_string())?;
     let mut dag = CheckpointDag::open(state_dir, CheckpointDag::DEFAULT_RING_CAP)
         .map_err(|e| e.to_string())?;
@@ -2177,6 +2399,15 @@ async fn dispatch(
             exclude_globs,
             command,
         } => {
+            let parent_ckpt_id = overlay_of
+                .as_deref()
+                .map(|base| resolve_checkpoint_id(state_dir, &dag, base))
+                .transpose()?;
+            if parent_ckpt_id.is_some() {
+                dag.check_overlay_depth(parent_ckpt_id.as_deref(), Some(overlay_mode.as_str()))
+                    .map_err(|e| e.to_string())?;
+            }
+
             let mut node = load_or_init_node(state_dir, None)?;
             let seq = node.next_session_seq;
             node.next_session_seq = seq.saturating_add(1);
@@ -2201,13 +2432,23 @@ async fn dispatch(
             let workspace_dir = state_dir.join("sessions").join(&session_id).join("root");
             fs::create_dir_all(&workspace_dir).map_err(|e| e.to_string())?;
 
-            let mut parent_ckpt_id = None;
-            if let Some(ref base_sess_id) = overlay_of {
-                let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
-                cas.materialize_tree(base_root, &workspace_dir)
-                    .map_err(|e| e.to_string())?;
-                if let Ok(base_ckpt) = resolve_checkpoint_id(state_dir, &dag, base_sess_id) {
-                    parent_ckpt_id = Some(base_ckpt);
+            let session = LiveSession { cas: &cas, session_id: &session_id, workspace: &workspace_dir };
+            let mut live_lower = None;
+            if let Some(ref base) = overlay_of {
+                let base_root = resolve_cas_root(state_dir, &dag, base)?;
+                match overlay_mode {
+                    OverlayModeArg::Snapshot => cas
+                        .materialise_tree(base_root, &workspace_dir)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    OverlayModeArg::LiveLower => {
+                        // A checkpoint never changes, so its volume is made when something is first laid on it.
+                        if dag.get(base).is_some() {
+                            cas.publish_volume(base, base_root).map_err(|e| e.to_string())?;
+                        }
+                        let made = session.create(base, include_globs.clone(), exclude_globs.clone());
+                        live_lower = Some(made.await.map_err(|e| e.to_string())?);
+                    }
                 }
             }
 
@@ -2272,39 +2513,54 @@ async fn dispatch(
             let claim_latency_ms = u64::try_from(claim_start.elapsed().as_millis()).unwrap_or(0);
 
             let mut guest = GuestLifecycleMachine::new(false);
-            let exit_code = run_sandbox_cmd(&workspace_dir, &command)?;
+            let exit_code = match live_lower.as_mut() {
+                Some(live) => {
+                    let (workspace, command) = (workspace_dir.clone(), command.clone());
+                    let run = move || run_sandbox_cmd(&workspace, &command, &BTreeMap::new());
+                    session.run(live, run).await.map_err(|e| e.to_string())??
+                }
+                None => run_sandbox_cmd(&workspace_dir, &command, &BTreeMap::new())?,
+            };
 
-            // Optionally apply overlay include/exclude filtering when reconciling workspace changes.
-            let raw_root = cas
-                .ingest_directory(&workspace_dir)
-                .map_err(|e| e.to_string())?;
-            let final_root = if let Some(ref base_sess_id) = overlay_of {
-                let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
-                cas.reconcile_merkle(base_root, raw_root, &include_globs, &exclude_globs)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .new_cas_root
+            let final_root = if let Some(live) = live_lower.as_mut() {
+                session.commit(live).await.map_err(|e| e.to_string())?
             } else {
-                raw_root
+                let raw_root = cas
+                    .ingest_tree(&workspace_dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // Optionally apply overlay include/exclude filtering when reconciling workspace changes.
+                if let Some(ref base_sess_id) = overlay_of {
+                    let base_root = resolve_cas_root(state_dir, &dag, base_sess_id)?;
+                    cas.reconcile_merkle(base_root, raw_root, &include_globs, &exclude_globs)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .new_cas_root
+                } else {
+                    raw_root
+                }
             };
 
             let _snap_report = guest.prepare_snapshot().map_err(|e| e.to_string())?;
-            let _ = guest.restore(RestoreEntropySource::HostVirtioRngAndClock, false);
-            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            guest.restore().map_err(|e| e.to_string())?;
             let mut meta = BTreeMap::new();
             meta.insert("runtime_id".into(), runtime.clone());
             meta.insert("exit_code".into(), exit_code.to_string());
             let ckpt = dag
                 .record_checkpoint(
+                    &cas,
                     parent_ckpt_id,
                     session_id.clone(),
                     final_root,
-                    fsync_epoch,
                     overlay_of.clone(),
                     overlay_of.as_ref().map(|_| overlay_mode.as_str().to_string()),
                     meta,
                 )
+                .await
                 .map_err(|e| e.to_string())?;
+            if live_lower.is_none() {
+                cas.publish_volume(&session_id, final_root).map_err(|e| e.to_string())?;
+            }
 
             let liveness_label = format!("{:?}", vmm.capabilities().liveness_and_idle_source);
             let rec = SessionRecord {
@@ -2319,6 +2575,8 @@ async fn dispatch(
                 overlay_of,
                 overlay_mode: Some(overlay_mode.as_str().to_string()),
                 vault_secret_refs: BTreeMap::from([("vault_secret_ref/default".into(), "secret://local/dev".into())]),
+                identity_env: BTreeMap::new(),
+                live_lower,
             };
             save_session(state_dir, &rec)?;
             vmm.quiesce(&handle).await.map_err(|e| e.to_string())?;
@@ -2366,22 +2624,31 @@ async fn dispatch(
             command,
         } => {
             let mut rec = load_session(state_dir, &session_id)?;
-            let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command)?;
-            let new_root = cas
-                .ingest_directory(&rec.workspace_dir)
-                .map_err(|e| e.to_string())?;
-            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
+            let session = LiveSession { cas: &cas, session_id: &session_id, workspace: &rec.workspace_dir };
+            let (exit_code, new_root) = if let Some(live) = rec.live_lower.as_mut() {
+                let (workspace, command, env) = (rec.workspace_dir.clone(), command.clone(), rec.identity_env.clone());
+                let run = move || run_sandbox_cmd(&workspace, &command, &env);
+                let exit_code = session.run(live, run).await.map_err(|e| e.to_string())??;
+                (exit_code, session.commit(live).await.map_err(|e| e.to_string())?)
+            } else {
+                let exit_code = run_sandbox_cmd(&rec.workspace_dir, &command, &rec.identity_env)?;
+                (exit_code, cas.ingest_tree(&rec.workspace_dir).await.map_err(|e| e.to_string())?)
+            };
             let ckpt = dag
                 .record_checkpoint(
+                    &cas,
                     rec.head_checkpoint_id.clone(),
                     rec.session_id.clone(),
                     new_root,
-                    fsync_epoch,
                     None,
                     None,
                     BTreeMap::from([("exit_code".into(), exit_code.to_string())]),
                 )
+                .await
                 .map_err(|e| e.to_string())?;
+            if rec.live_lower.is_none() {
+                cas.publish_volume(&session_id, new_root).map_err(|e| e.to_string())?;
+            }
             rec.head_checkpoint_id = Some(ckpt.checkpoint_id.clone());
             save_session(state_dir, &rec)?;
 
@@ -2421,8 +2688,8 @@ async fn dispatch(
         SubCmd::Fork {
             session_id,
             overlay_mode,
-            include_globs: _,
-            exclude_globs: _,
+            include_globs,
+            exclude_globs,
         } => {
             let mut node = load_or_init_node(state_dir, None)?;
             let parent_rec = load_session(state_dir, &session_id)?;
@@ -2441,19 +2708,31 @@ async fn dispatch(
             let clone_id = rotate_clone_identity(fabric_id, &hw_pk, fork_id.as_bytes())
                 .map_err(|e| e.to_string())?;
 
-            let fsync_epoch = cas.bump_fsync_epoch().await.map_err(|e| e.to_string())?;
             let forked_ckpt = dag
                 .fork_cow(
+                    &cas,
                     &parent_ckpt,
                     fork_id.clone(),
-                    fsync_epoch,
                     Some(overlay_mode.as_str().to_string()),
                 )
+                .await
                 .map_err(|e| e.to_string())?;
 
             let workspace_dir = state_dir.join("sessions").join(&fork_id).join("root");
-            cas.materialize_tree(forked_ckpt.cas_root, &workspace_dir)
-                .map_err(|e| e.to_string())?;
+            let live_lower = match overlay_mode {
+                OverlayModeArg::Snapshot => {
+                    cas.materialise_tree(forked_ckpt.cas_root, &workspace_dir)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    cas.publish_volume(&fork_id, forked_ckpt.cas_root).map_err(|e| e.to_string())?;
+                    None
+                }
+                OverlayModeArg::LiveLower => {
+                    let session = LiveSession { cas: &cas, session_id: &fork_id, workspace: &workspace_dir };
+                    let made = session.create(&session_id, include_globs, exclude_globs);
+                    Some(made.await.map_err(|e| e.to_string())?)
+                }
+            };
 
             let fork_rec = SessionRecord {
                 session_id: fork_id.clone(),
@@ -2467,6 +2746,8 @@ async fn dispatch(
                 overlay_of: Some(session_id.clone()),
                 overlay_mode: Some(overlay_mode.as_str().to_string()),
                 vault_secret_refs: BTreeMap::new(), // vault_secret_ref stripped on fork!
+                identity_env: clone_id.environment().map(|(name, value)| (name.into(), value)).into(),
+                live_lower,
             };
             save_session(state_dir, &fork_rec)?;
 
@@ -2502,7 +2783,14 @@ async fn dispatch(
         SubCmd::Diff { ref_a, ref_b } => {
             let root_a = resolve_cas_root(state_dir, &dag, &ref_a)?;
             let root_b = resolve_cas_root(state_dir, &dag, &ref_b)?;
-            let diff = cas.diff_trees(root_a, root_b).map_err(|e| e.to_string())?;
+            let of_vms = [&ref_a, &ref_b].iter().all(|name| dag.get(name).is_some_and(|node| node.vm_abi().is_some()));
+            let diff = if of_vms {
+                let snapshots = SnapshotStore::open(state_dir).map_err(|e| e.to_string())?;
+                snapshots.store.diff_trees(root_a, root_b).await
+            } else {
+                cas.diff_trees(root_a, root_b).await
+            };
+            let diff = diff.map_err(|e| e.to_string())?;
             if json {
                 serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())
             } else {
@@ -2519,30 +2807,36 @@ async fn dispatch(
         } => {
             let good_id = resolve_checkpoint_id(state_dir, &dag, &good_ref)?;
             let bad_id = resolve_checkpoint_id(state_dir, &dag, &bad_ref)?;
-            let work_root = state_dir.join("bisect-tmp");
-            fs::create_dir_all(&work_root).map_err(|e| e.to_string())?;
+            let snapshots = SnapshotStore::open(state_dir).map_err(|e| e.to_string())?;
+            let work_root = tempfile::Builder::new().prefix("bisect-").tempdir_in(state_dir)
+                .map_err(|e| format!("create the bisect workspace: {e}"))?;
+            let sandbox = std::cell::OnceCell::new();
+            // A failed predicate has a distinct status so a launcher error cannot be recorded as a bad checkpoint.
+            const PREDICATE_FAILED: i32 = 42;
+            let script = format!("if \"$@\"; then exit 0; else exit {PREDICATE_FAILED}; fi");
+            let predicate: Vec<_> = ["/bin/sh", "-c", &script, "fabric-bisect"]
+                .into_iter().map(str::to_owned).chain(command).collect();
 
             let res = dag
-                .bisect_chain(&cas, &work_root, &good_id, &bad_id, |mat_dir, ckpt| {
-                    let status = Command::new(&command[0])
-                        .args(&command[1..])
-                        .current_dir(mat_dir)
-                        .env("FABRIC_EGRESS", if ckpt.egress_blocked { "blocked" } else { "open" })
-                        .env("FABRIC_RECONCILE", &ckpt.reconcile_mode)
-                        .env(
-                            "FABRIC_BASE_VIEW",
-                            if ckpt.cold_base_view_snapshot_tcp {
-                                "snapshot"
-                            } else {
-                                "live"
-                            },
-                        )
+                .bisect_chain(Stores { cas: &cas, snapshots: &snapshots.store }, work_root.path(), &good_id, &bad_id, |mat_dir, ckpt| {
+                    let sandbox = sandbox.get_or_init(|| WorkspaceSandbox::probe(work_root.path()))
+                        .as_ref().map_err(Clone::clone)?;
+                    let env = BTreeMap::from([
+                        ("FABRIC_EGRESS".into(), "blocked".into()),
+                        ("FABRIC_RECONCILE".into(), ckpt.reconcile_mode.clone()),
+                        ("FABRIC_BASE_VIEW".into(), if ckpt.cold_base_view_snapshot_tcp { "snapshot" } else { "live" }.into()),
+                    ]);
+                    let status = sandbox.command(mat_dir, &predicate, env, false)?
                         .status()
-                        .map_err(|e| fabric_traits::FabricError::Transport(e.to_string()))?;
-                    Ok(status.success())
+                        .map_err(|e| FabricError::Transport(format!("start the bisect sandbox: {e}")))?;
+                    match status.code() {
+                        Some(0) => Ok(true),
+                        Some(PREDICATE_FAILED) => Ok(false),
+                        _ => Err(FabricError::Transport(format!("the bisect sandbox exited before reporting a result: {status}"))),
+                    }
                 })
+                .await
                 .map_err(|e| e.to_string())?;
-            let _ = fs::remove_dir_all(&work_root);
 
             let trace_id = new_trace_id(&res.culprit_checkpoint_id, res.checked_steps as u64);
             emit_4signal(
@@ -2586,7 +2880,8 @@ async fn dispatch(
                     return Ok(lines.join("\n"));
                 }
             }
-            let entries = otel.decode_entries(id.as_deref()).await;
+            let entries =
+                otel.decode_entries(id.as_deref()).await.map_err(|e| e.to_string())?;
             if json {
                 serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
             } else {
@@ -2646,25 +2941,33 @@ async fn dispatch(
             }
         }
         SubCmd::Drain { borrow, units } => {
-            let node = load_or_init_node(state_dir, None)?;
-            let local_bytes: [u8; 32] = unhex(&node.host_id_hex)?
-                .try_into()
-                .map_err(|_| "invalid local host_id".to_string())?;
-            let local = HostId(local_bytes);
             if borrow {
-                let ledger = FabricLedger::default();
-                let peer = HostId([0xee; 32]);
-                let plan = ledger
-                    .plan_borrow_drain(local, &[peer], units)
+                // The daemon holds the ledger and its owners, so the plan is made there, never here.
+                let resp = send_daemon_request(socket_path, &DaemonControlReq::PlanBorrowDrain { units })
+                    .await
                     .map_err(|e| e.to_string())?;
-                if json {
-                    serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
-                } else {
-                    Ok(format!(
-                        "drain --borrow planned total_borrowed={} peers={}",
-                        plan.total_borrowed,
-                        plan.allocations.len()
-                    ))
+                match resp {
+                    DaemonControlResp::BorrowDrainPlan(plan) => {
+                        if json {
+                            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+                        } else {
+                            let mut out = format!(
+                                "drain --borrow planned total_borrowed={} peers={}",
+                                plan.total_borrowed,
+                                plan.allocations.len()
+                            );
+                            for allocation in &plan.allocations {
+                                out.push_str(&format!(
+                                    "\n  lender={} units={}",
+                                    hex(&allocation.lender_host_id.0),
+                                    allocation.borrow_units
+                                ));
+                            }
+                            Ok(out)
+                        }
+                    }
+                    DaemonControlResp::Error { message } => Err(message),
+                    other => Err(format!("unexpected drain --borrow response: {other:?}")),
                 }
             } else if json {
                 Ok(serde_json::json!({ "drained": true, "borrow": false }).to_string())
@@ -2750,6 +3053,9 @@ async fn dispatch(
                 ))
             }
         }
+        SubCmd::Egress { action } => run_egress_cmd(action, socket_path).await,
+        SubCmd::Ingress { action } => run_ingress_cmd(action, socket_path).await,
+        SubCmd::Vaults => ask_about_routes(&DaemonControlReq::VaultStates, |_| None, socket_path).await,
         SubCmd::Stack { action } => {
             let node = load_or_init_node(state_dir, None)?;
             let local_bytes: [u8; 32] = unhex(&node.host_id_hex)?
@@ -2760,6 +3066,7 @@ async fn dispatch(
                 .map_err(|_| "invalid local fabric_id".to_string())?;
             run_stack_cmd(
                 state_dir,
+                socket_path,
                 HostId(local_bytes),
                 FabricId(fid_bytes),
                 action,
@@ -2768,12 +3075,19 @@ async fn dispatch(
             .await
         }
         SubCmd::ProbeMacos
+        | SubCmd::ClockSource
         | SubCmd::Untether { .. }
         | SubCmd::Tether { .. }
         | SubCmd::Adopt { .. }
         | SubCmd::DaemonStatus
         | SubCmd::Join { .. }
         | SubCmd::EnrollPeer { .. }
+        | SubCmd::Owner { .. }
+        | SubCmd::Records { .. }
+        | SubCmd::Telemetry { .. }
+        | SubCmd::Gang { .. }
+        | SubCmd::Group { .. }
+        | SubCmd::Peering { .. }
         | SubCmd::RevokePeer { .. }
         | SubCmd::EnrolledPeers
         | SubCmd::Pool { .. }

@@ -18,6 +18,10 @@ ed25519-dalek.workspace = true
 minicbor.workspace = true
 serde.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+zeroize.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 fabric-macos-ffi = { path = "../fabric-macos-ffi" }
 

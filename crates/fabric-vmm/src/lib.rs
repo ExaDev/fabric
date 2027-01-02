@@ -6,27 +6,43 @@
 pub mod cloud_hypervisor;
 pub mod confidential;
 pub mod core_vmm;
+pub mod departing_vm;
+#[cfg(unix)]
+pub mod descriptors;
+pub mod guest_owner;
 pub mod initramfs;
 pub mod macos_runtimes;
+pub mod node_bound;
+mod pod_network;
+#[cfg(unix)]
+pub mod qemu;
 pub mod remote_runner;
+pub mod workspace_changes;
+pub mod workspace_steps;
+#[cfg_attr(not(target_os = "linux"), path = "written_pages_unsupported.rs")]
+pub mod written_pages;
 
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{HostId, derive_wg_vip};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
-    ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
-    MobilityMode, RuntimeCapabilities, RuntimeId, StatePresenterKind,
+    ArtifactRoot, AttestationProfile, CheckpointAbi, GuestIntegrationLevel, IsolationClass,
+    LivenessAndIdleSource, MediaType, MobilityMode, RuntimeCapabilities, RuntimeId,
+    StatePresenterKind, VcpuElasticityMode,
 };
 use fabric_traits::kvm_internal::VmmDriver;
 use fabric_traits::{
     CheckpointHandle, ExecutionRuntime, FabricError, FabricResult, RuntimeClaimSpec, RuntimeHandle,
+    RuntimeInstanceStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -95,6 +111,7 @@ impl SplitDaxPinTable {
         Ok(())
     }
 
+    /// Map the extent `digest` once more, and return how. The different extents that are mapped with DAX together take at most `dax_window_max` bytes, and one that does not fit beside them is read through the page cache of the guest.
     pub fn map_extent(
         &mut self,
         digest: Digest32,
@@ -103,7 +120,11 @@ impl SplitDaxPinTable {
         dax_enabled: bool,
         dax_window_max: u64,
     ) -> DaxBackingMode {
-        let backing = Self::select_backing(byte_len, dax_enabled, dax_window_max);
+        let others = self.entries.values().filter(|other| {
+            other.digest != digest && other.active_map_count > 0 && other.backing != DaxBackingMode::ErofsBuffered
+        });
+        let window = others.map(|other| other.byte_len).fold(byte_len, u64::saturating_add);
+        let backing = Self::select_backing(byte_len, dax_enabled && window <= dax_window_max, dax_window_max);
         let rec = self.entries.entry(digest).or_insert(DaxPinRecord {
             digest,
             byte_len,
@@ -113,8 +134,12 @@ impl SplitDaxPinTable {
             map_private_cow_pages: 0,
             host_page_size,
         });
+        // Whoever maps it already keeps it mapped as it is.
+        if rec.active_map_count == 0 {
+            rec.backing = backing;
+        }
         rec.active_map_count = rec.active_map_count.saturating_add(1);
-        backing
+        rec.backing
     }
 
     pub fn add_map_private_cow(&mut self, digest: Digest32, cow_pages: u64) -> FabricResult<()> {
@@ -269,6 +294,11 @@ impl LocalSandboxVmmDriver {
         })
     }
 
+    /// Number of pre-warmed slots a claim can still take, so a claim that creates a VM instead of taking one is observable.
+    pub async fn warm_slots_available(&self) -> usize {
+        self.warm_pool.lock().await.len()
+    }
+
     /// Inspect ELF magic (`\x7fELF`) for Level 0 declarative `BootPayloadSpec` images on disk.
     pub fn verify_elf_file(path: &Path) -> FabricResult<Digest32> {
         let bytes =
@@ -291,10 +321,10 @@ impl VmmDriver for LocalSandboxVmmDriver {
         let vm_id = {
             let mut pool = self.warm_pool.lock().await;
             pool.pop().unwrap_or_else(|| {
-                let ts = BootTime::now().as_millis();
                 let mut id = [0u8; 16];
-                id[0..8].copy_from_slice(&ts.to_le_bytes());
+                id[0..8].copy_from_slice(&BootTime::now().as_millis().to_le_bytes());
                 id[8] = 0x01;
+                id[9..].copy_from_slice(&next_slot_number());
                 id
             })
         };
@@ -413,6 +443,23 @@ impl VmmDriver for LocalSandboxVmmDriver {
     }
 }
 
+/// A number that no other slot of this process has, for a slot id that also holds the time in milliseconds.
+pub(crate) fn next_slot_number() -> [u8; 7] {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let [number @ .., _] = NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    number
+}
+
+/// VM behind one claimed session, with the size last granted to it.
+#[derive(Debug, Clone)]
+struct KvmSlotState {
+    vm_id: [u8; 16],
+    vcpus: u32,
+    memory_bytes: u64,
+    /// PCI addresses of the devices that are passed through to the VM. Locked while one of them or the VM itself is on the move.
+    held_devices: Arc<Mutex<BTreeSet<String>>>,
+}
+
 /// Tier B `core.kvm` `ExecutionRuntime` composing `VmmDriver` internally without leaking it to Tier A.
 #[derive(Debug)]
 pub struct CoreKvmRuntime<D: VmmDriver> {
@@ -420,7 +467,7 @@ pub struct CoreKvmRuntime<D: VmmDriver> {
     host_id: HostId,
     fabric_id: fabric_schema::identity::FabricId,
     caps: RuntimeCapabilities,
-    sessions: Mutex<BTreeMap<[u8; 16], [u8; 16]>>,
+    sessions: Mutex<BTreeMap<[u8; 16], KvmSlotState>>,
 }
 
 impl<D: VmmDriver> CoreKvmRuntime<D> {
@@ -458,7 +505,18 @@ impl<D: VmmDriver> CoreKvmRuntime<D> {
             MobilityMode::LivePreCopy,
             MobilityMode::ShadowLiveRemus,
         ])
-        .with_checkpoint_abi(CheckpointAbi::KvmDirtyRam);
+        .with_checkpoint_abi(CheckpointAbi::KvmDirtyRam)
+        .with_vcpu_elasticity_mode(if cfg!(target_arch = "aarch64") {
+            VcpuElasticityMode::PsciHotplug
+        } else {
+            VcpuElasticityMode::AcpiHotplug
+        })
+        .with_isolation_class(IsolationClass::HardwareVm)
+        .with_guest_integration_level(match level {
+            KvmLevel::Level0Unikernel => GuestIntegrationLevel::BlackBox,
+            KvmLevel::Level1Vsock => GuestIntegrationLevel::CooperativeVsock,
+            KvmLevel::Level2FullGuest => GuestIntegrationLevel::FullAgent,
+        });
         Self {
             driver,
             host_id,
@@ -470,6 +528,20 @@ impl<D: VmmDriver> CoreKvmRuntime<D> {
 
     pub fn driver(&self) -> &D {
         &self.driver
+    }
+
+    /// The id by which [`driver`](Self::driver) knows the VM of a claimed session.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::NotFound`] when `handle` names no claimed session.
+    pub async fn vm_id(&self, handle: &RuntimeHandle) -> FabricResult<[u8; 16]> {
+        self.sessions
+            .lock()
+            .await
+            .get(&handle.session_id)
+            .map(|slot| slot.vm_id)
+            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))
     }
 }
 
@@ -487,15 +559,28 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
                 spec.runtime_id.as_str()
             )));
         }
-        let vm_id = self
+        let vcpus = spec.vcpus.max(1);
+        let memory_bytes = spec.memory_bytes.max(16 * 1024 * 1024);
+        let vm_id = self.driver.claim_warm_vm(vcpus, memory_bytes).await?;
+        if let Err(error) = self
             .driver
-            .claim_warm_vm(spec.vcpus.max(1), spec.memory_bytes.max(16 * 1024 * 1024))
-            .await?;
-        self.driver
             .attach_vm_payload(vm_id, &spec.artifact_root)
-            .await?;
+            .await
+        {
+            // No session names the VM yet, so nothing else would end it.
+            self.driver.quiesce(vm_id).await?;
+            return Err(error);
+        }
         let wg_vip: Ipv6Addr = derive_wg_vip(self.fabric_id, &spec.entity_id);
-        self.sessions.lock().await.insert(spec.session_id, vm_id);
+        self.sessions.lock().await.insert(
+            spec.session_id,
+            KvmSlotState {
+                vm_id,
+                vcpus,
+                memory_bytes,
+                held_devices: Arc::default(),
+            },
+        );
         Ok(RuntimeHandle {
             session_id: spec.session_id,
             runtime_id: spec.runtime_id,
@@ -505,24 +590,39 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
     }
 
     async fn resize(&self, handle: &RuntimeHandle, vcpus: u32, memory_bytes: u64) -> FabricResult<()> {
-        let vm_id = *self
-            .sessions
-            .lock()
-            .await
-            .get(&handle.session_id)
+        let vcpus = vcpus.max(1);
+        // The lock is held across both driver calls, so a concurrent resize cannot leave the recorded size different from the VM's.
+        let mut sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get_mut(&handle.session_id)
             .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))?;
-        self.driver.set_vcpu_acpi_psci(vm_id, vcpus).await?;
-        self.driver.resize_virtio_mem(vm_id, memory_bytes).await?;
+        self.driver.set_vcpu_acpi_psci(slot.vm_id, vcpus).await?;
+        slot.vcpus = vcpus;
+        self.driver.resize_virtio_mem(slot.vm_id, memory_bytes).await?;
+        slot.memory_bytes = memory_bytes;
         Ok(())
     }
 
+    async fn instance_status(&self, handle: &RuntimeHandle) -> FabricResult<RuntimeInstanceStatus> {
+        let sessions = self.sessions.lock().await;
+        let slot = sessions
+            .get(&handle.session_id)
+            .ok_or_else(|| FabricError::NotFound("core.kvm session not claimed".into()))?;
+        Ok(RuntimeInstanceStatus {
+            session_id: handle.session_id,
+            active_vcpus: slot.vcpus,
+            memory_bytes: slot.memory_bytes,
+        })
+    }
+
     async fn checkpoint(&self, handle: &RuntimeHandle) -> FabricResult<CheckpointHandle> {
-        let vm_id = *self
+        let vm_id = self
             .sessions
             .lock()
             .await
             .get(&handle.session_id)
-            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))?;
+            .ok_or_else(|| FabricError::NotFound("session vm not claimed".into()))?
+            .vm_id;
         let digest = Digest32(*blake3::hash(&vm_id).as_bytes());
         Ok(CheckpointHandle {
             checkpoint_id: handle.session_id,
@@ -532,7 +632,7 @@ impl<D: VmmDriver + std::fmt::Debug> ExecutionRuntime for CoreKvmRuntime<D> {
     }
 
     async fn quiesce(&self, handle: &RuntimeHandle) -> FabricResult<()> {
-        let vm_id = self
+        let KvmSlotState { vm_id, .. } = self
             .sessions
             .lock()
             .await
@@ -558,27 +658,9 @@ mod tests {
     use fabric_schema::identity::{FabricId, derive_entity_id};
     use fabric_schema::runtime::BootPayloadSpec;
 
-    #[tokio::test]
-    async fn level0_unikernel_claim_and_lifecycle() {
-        let dir = tempfile::tempdir().unwrap();
-        let elf_path = dir.path().join("unikraft.elf");
-        fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00unikraft-boot").unwrap();
-        let kernel_digest = LocalSandboxVmmDriver::verify_elf_file(&elf_path).unwrap();
-
-        let driver = LocalSandboxVmmDriver::open(dir.path(), 8, 4096).unwrap();
-        let runtime = CoreKvmRuntime::new(
-            driver,
-            HostId([0x11; 32]),
-            FabricId([0xfa, 0xb0, 0x01, 0x02, 0x03]),
-            KvmLevel::Level0Unikernel,
-        );
-        assert_eq!(
-            runtime.capabilities().liveness_and_idle_source,
-            LivenessAndIdleSource::HostFlowAndProxy
-        );
-
+    fn claim_spec(kernel_digest: Digest32) -> RuntimeClaimSpec {
         let ent = derive_entity_id(b"host_pk", b"unikernel-1").unwrap();
-        let spec = RuntimeClaimSpec {
+        RuntimeClaimSpec {
             session_id: [0x22; 16],
             entity_id: ent,
             runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).unwrap(),
@@ -602,15 +684,56 @@ mod tests {
             vcpus: 1,
             memory_bytes: 64 * 1024 * 1024,
             extra: BTreeMap::new(),
-        };
+        }
+    }
 
-        let handle = runtime.claim(spec).await.unwrap();
+    #[tokio::test]
+    async fn level0_unikernel_claim_and_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let elf_path = dir.path().join("unikraft.elf");
+        fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00unikraft-boot").unwrap();
+        let kernel_digest = LocalSandboxVmmDriver::verify_elf_file(&elf_path).unwrap();
+
+        let driver = LocalSandboxVmmDriver::open(dir.path(), 8, 4096).unwrap();
+        let runtime = CoreKvmRuntime::new(
+            driver,
+            HostId([0x11; 32]),
+            FabricId([0xfa, 0xb0, 0x01, 0x02, 0x03]),
+            KvmLevel::Level0Unikernel,
+        );
+        assert_eq!(
+            runtime.capabilities().liveness_and_idle_source,
+            LivenessAndIdleSource::HostFlowAndProxy
+        );
+
+        let handle = runtime.claim(claim_spec(kernel_digest)).await.unwrap();
         assert_eq!(handle.runtime_id.as_str(), RuntimeId::CORE_KVM);
 
         runtime.resize(&handle, 2, 128 * 1024 * 1024).await.unwrap();
         let ckpt = runtime.checkpoint(&handle).await.unwrap();
         assert_ne!(ckpt.cas_root.0, [0u8; 32]);
         runtime.quiesce(&handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_payload_is_refused_ends_its_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = LocalSandboxVmmDriver::open(dir.path(), 1, 4096).unwrap();
+        let vm_id = driver.warm_pool.lock().await[0];
+        // A directory where the manifest goes makes the write fail on every platform.
+        let manifest = format!("vmm/slots/{}/artifact_root.cbor", hex(&vm_id));
+        fs::create_dir_all(dir.path().join(manifest)).unwrap();
+        let runtime = CoreKvmRuntime::new(
+            driver,
+            HostId([0x11; 32]),
+            FabricId([0xfa, 0xb0, 0x01, 0x02, 0x03]),
+            KvmLevel::Level0Unikernel,
+        );
+
+        let refused = runtime.claim(claim_spec(Digest32([0x33; 32]))).await;
+        assert!(matches!(refused, Err(FabricError::Transport(_))));
+        assert!(runtime.driver().vms.lock().await[&vm_id].quiesced);
+        assert!(runtime.sessions.lock().await.is_empty());
     }
 
     #[test]
@@ -643,5 +766,24 @@ mod tests {
 
         assert!(SplitDaxPinTable::validate_migration_page_size(4096, 4096).is_ok());
         assert!(SplitDaxPinTable::validate_migration_page_size(4096, 65536).is_err());
+    }
+
+    #[test]
+    fn extents_are_mapped_with_dax_only_while_they_fit_the_window_together() {
+        const MIB: u64 = 1024 * 1024;
+        let dax = DaxBackingMode::VirtioFsDax { window_bytes: 16 * MIB };
+        let mut table = SplitDaxPinTable::default();
+        let map = |table: &mut SplitDaxPinTable, extent, mib| {
+            table.map_extent(Digest32([extent; 32]), mib * MIB, 4096, true, 16 * MIB)
+        };
+        assert_eq!(map(&mut table, 1, 17), DaxBackingMode::ErofsBuffered);
+        assert_eq!(map(&mut table, 2, 10), dax);
+        assert_eq!(map(&mut table, 2, 10), dax, "the same extent takes no more");
+        assert_eq!(map(&mut table, 3, 7), DaxBackingMode::ErofsBuffered);
+        assert_eq!(map(&mut table, 4, 6), dax);
+        for _ in 0..2 {
+            table.munmap(Digest32([2; 32]));
+        }
+        assert_eq!(map(&mut table, 5, 10), dax, "an extent that is not mapped takes nothing");
     }
 }

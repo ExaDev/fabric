@@ -289,15 +289,30 @@ pub fn attach_nbd_device<B: NbdBackend>(
     }
 }
 
+/// Bring what is swapped to `dev_path` back into memory, and swap to it no more.
+///
+/// # Errors
+///
+/// `OutOfMemory` when the memory has no room for it. The device stays in use then.
+#[cfg(target_os = "linux")]
+pub fn swapoff_device(dev_path: &str) -> io::Result<()> {
+    let path = std::ffi::CString::new(dev_path)?;
+    // SAFETY: `path` is a valid NUL-terminated C string that outlives the call.
+    if unsafe { libc::swapoff(path.as_ptr()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Enable Linux swap directly via `swapon(2)` without needing external `swapon` or `busybox`.
-pub fn swapon_device(dev_path: &str) -> io::Result<()> {
+pub fn swapon_device(dev_path: &str, discard_pages: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
         let cpath = CString::new(dev_path)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in swap path"))?;
-        // SAFETY: `cpath` is a valid NUL-terminated C string; `swapflags = 0` uses default priority.
-        let rc = unsafe { libc::swapon(cpath.as_ptr(), 0) };
+        /// `SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_PAGES` of `linux/swap.h`, which leaves the device as a whole alone.
+        const DISCARD_PAGES: libc::c_int = 0x1_0000 | 0x4_0000;
+        let flags = if discard_pages { DISCARD_PAGES } else { 0 };
+        // SAFETY: `cpath` is a valid NUL-terminated C string; flags without a priority use the default one.
+        let rc = unsafe { libc::swapon(cpath.as_ptr(), flags) };
         if rc == 0 {
             Ok(())
         } else {
@@ -306,7 +321,7 @@ pub fn swapon_device(dev_path: &str) -> io::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = dev_path;
+        let _ = (dev_path, discard_pages);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "swapon requires Linux",

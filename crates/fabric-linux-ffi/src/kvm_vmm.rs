@@ -2,11 +2,12 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use fabric_schema::arm64_state::{
-    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_GICD_BASE,
-    CORE_VMM_GICR_BASE, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
-    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, CORE_VMM_VIRTIO_MEM_SECTION_BYTES, GicV3IccSnapshot,
-    GicV3RedistSnapshot, GicV3Snapshot,
+    Arm64CacheGeometry, Arm64FeatureBaseline, Arm64VcpuState, CORE_VMM_DEVICE_STRIDE, CORE_VMM_GICD_BASE,
+    CORE_VMM_GICR_BASE, CORE_VMM_MAX_VCPUS, CORE_VMM_RAM_BASE_GPA, CORE_VMM_VIRTIO_MEM_BASE_GPA,
+    CORE_VMM_VIRTIO_MEM_BLOCK_BYTES, GicV3Snapshot,
 };
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use fabric_schema::cpu_abi::{Arm64HostCpu, CTR_IDC, LateIdRegs, UntrappedFeatures, clidr_without_idc};
 use fabric_schema::arm64_state::CoreVmmHostProfile;
 
 /// Decoded exit event from one `KVM_RUN` iteration on Linux ARM64.
@@ -43,11 +44,16 @@ pub fn probe_kvm_host_profile() -> Result<CoreVmmHostProfile, String> {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod linux_arm64 {
     use super::*;
+    use crate::host_identity::host_identity;
     use crate::kvm_uffd::KvmUserfaultfd;
+    use crate::kvm_dirty::dirty_bitmap_to_4kb_pages;
+    use crate::kvm_vgic::{self, VgicDevice};
     use kvm_bindings::{
         KVM_ARM_VCPU_PSCI_0_2, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
         KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
-        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, KVM_MEM_LOG_DIRTY_PAGES, KVM_MP_STATE_RUNNABLE,
+        KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT, KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+        KVM_MP_STATE_RUNNABLE,
         KVM_MP_STATE_STOPPED, KVM_REG_ARM_CORE, KVM_REG_ARM64, KVM_REG_ARM64_SYSREG,
         KVM_REG_ARM64_SYSREG_CRM_MASK, KVM_REG_ARM64_SYSREG_CRM_SHIFT,
         KVM_REG_ARM64_SYSREG_CRN_MASK, KVM_REG_ARM64_SYSREG_CRN_SHIFT,
@@ -56,33 +62,33 @@ mod linux_arm64 {
         KVM_REG_ARM64_SYSREG_OP2_MASK, KVM_REG_ARM64_SYSREG_OP2_SHIFT, KVM_REG_SIZE_U64,
         KVM_REG_SIZE_U128, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
         kvm_create_device, kvm_device_attr, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_mp_state,
-        kvm_userspace_memory_region, kvm_vcpu_init,
+        kvm_userspace_memory_region, kvm_vcpu_init, VGIC_LEVEL_INFO_LINE_LEVEL,
     };
     use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Once};
 
     const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
     const KVM_ARM_IRQ_TYPE_SHIFT: u32 = 24;
 
-    const GICD_CTLR: u64 = 0x0000;
-    const GICD_IGROUPR1: u64 = 0x0084;
-    const GICD_ISENABLER1: u64 = 0x0104;
-    const GICD_ISPENDR1: u64 = 0x0204;
-    const GICD_ISACTIVER1: u64 = 0x0304;
-    const GICD_IPRIORITYR8: u64 = 0x0420;
-    const GICD_ICFGR2: u64 = 0x0c08;
-    const GICD_IROUTER32: u64 = 0x6100;
-
-    const GICR_CTLR: u64 = 0x0000;
-    const GICR_WAKER: u64 = 0x0014;
-    const GICR_IGROUPR0: u64 = 0x10080;
-    const GICR_ISENABLER0: u64 = 0x10100;
-    const GICR_ISPENDR0: u64 = 0x10200;
-    const GICR_ISACTIVER0: u64 = 0x10300;
-    const GICR_IPRIORITYR0: u64 = 0x10400;
-    const GICR_ICFGR0: u64 = 0x10c00;
-    const GICR_ICFGR1: u64 = 0x10c04;
+    // The portable GIC code in `kvm_vgic` carries its own copies of these uapi values.
+    const _: () = {
+        assert!(kvm_vgic::GRP_DIST_REGS == KVM_DEV_ARM_VGIC_GRP_DIST_REGS);
+        assert!(kvm_vgic::GRP_REDIST_REGS == KVM_DEV_ARM_VGIC_GRP_REDIST_REGS);
+        assert!(kvm_vgic::GRP_CPU_SYSREGS == KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS);
+        assert!(kvm_vgic::GRP_LEVEL_INFO == KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO);
+        assert!(kvm_vgic::LEVEL_INFO_SHIFT == KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT);
+        assert!(kvm_vgic::LEVEL_INFO_LINE_LEVEL == VGIC_LEVEL_INFO_LINE_LEVEL as u64);
+        assert!(kvm_vgic::MPIDR_SHIFT == KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT);
+        assert!(kvm_vgic::SYSREG_OP0_SHIFT == KVM_REG_ARM64_SYSREG_OP0_SHIFT);
+        assert!(kvm_vgic::SYSREG_OP1_SHIFT == KVM_REG_ARM64_SYSREG_OP1_SHIFT);
+        assert!(kvm_vgic::SYSREG_CRN_SHIFT == KVM_REG_ARM64_SYSREG_CRN_SHIFT);
+        assert!(kvm_vgic::SYSREG_CRM_SHIFT == KVM_REG_ARM64_SYSREG_CRM_SHIFT);
+        assert!(kvm_vgic::SYSREG_OP2_SHIFT == KVM_REG_ARM64_SYSREG_OP2_SHIFT);
+    };
 
     const fn sys_reg_id(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
         KVM_REG_ARM64
@@ -93,15 +99,6 @@ mod linux_arm64 {
             | ((crn << KVM_REG_ARM64_SYSREG_CRN_SHIFT) & (KVM_REG_ARM64_SYSREG_CRN_MASK as u64))
             | ((crm << KVM_REG_ARM64_SYSREG_CRM_SHIFT) & (KVM_REG_ARM64_SYSREG_CRM_MASK as u64))
             | ((op2 << KVM_REG_ARM64_SYSREG_OP2_SHIFT) & (KVM_REG_ARM64_SYSREG_OP2_MASK as u64))
-    }
-
-    const fn icc_attr(mpidr_aff0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
-        let enc = (3u64 << KVM_REG_ARM64_SYSREG_OP0_SHIFT)
-            | (op1 << KVM_REG_ARM64_SYSREG_OP1_SHIFT)
-            | (crn << KVM_REG_ARM64_SYSREG_CRN_SHIFT)
-            | (crm << KVM_REG_ARM64_SYSREG_CRM_SHIFT)
-            | (op2 << KVM_REG_ARM64_SYSREG_OP2_SHIFT);
-        (mpidr_aff0 << 32) | (enc & 0xffff_ffff)
     }
 
     const fn core_reg_id(u64_offset: u64) -> u64 {
@@ -125,6 +122,7 @@ mod linux_arm64 {
     const SR_MPIDR_EL1: u64 = sys_reg_id(3, 0, 0, 0, 5);
     const SR_ID_AA64PFR0_EL1: u64 = sys_reg_id(3, 0, 0, 4, 0);
     const SR_ID_AA64PFR1_EL1: u64 = sys_reg_id(3, 0, 0, 4, 1);
+    const SR_ID_AA64PFR2_EL1: u64 = sys_reg_id(3, 0, 0, 4, 2);
     const SR_ID_AA64DFR0_EL1: u64 = sys_reg_id(3, 0, 0, 5, 0);
     const SR_ID_AA64ISAR0_EL1: u64 = sys_reg_id(3, 0, 0, 6, 0);
     const SR_ID_AA64ISAR1_EL1: u64 = sys_reg_id(3, 0, 0, 6, 1);
@@ -132,6 +130,9 @@ mod linux_arm64 {
     const SR_ID_AA64MMFR0_EL1: u64 = sys_reg_id(3, 0, 0, 7, 0);
     const SR_ID_AA64MMFR1_EL1: u64 = sys_reg_id(3, 0, 0, 7, 1);
     const SR_ID_AA64MMFR2_EL1: u64 = sys_reg_id(3, 0, 0, 7, 2);
+    const SR_ID_AA64MMFR3_EL1: u64 = sys_reg_id(3, 0, 0, 7, 3);
+    const SR_ID_AA64MMFR4_EL1: u64 = sys_reg_id(3, 0, 0, 7, 4);
+    const SR_CLIDR_EL1: u64 = sys_reg_id(3, 1, 0, 0, 1);
     const SR_SCTLR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 0);
     const SR_ACTLR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 1);
     const SR_CPACR_EL1: u64 = sys_reg_id(3, 0, 1, 0, 2);
@@ -157,6 +158,7 @@ mod linux_arm64 {
     // Linux KVM UAPI historically swaps KVM_REG_ARM_TIMER_CVAL and KVM_REG_ARM_TIMER_CNT
     // (see asm/kvm.h); (3, 3, 14, 0, 2) addresses CNTV_CVAL_EL0 while (3, 3, 14, 3, 2) is CNTVCT_EL0.
     const SR_CNTV_CVAL_EL0: u64 = sys_reg_id(3, 3, 14, 0, 2);
+    const SR_CNTVCT_EL0: u64 = sys_reg_id(3, 3, 14, 3, 2);
     const SR_CTR_EL0: u64 = sys_reg_id(3, 3, 0, 0, 1);
 
     extern "C" fn noop_sigusr1(_: libc::c_int) {}
@@ -213,12 +215,42 @@ mod linux_arm64 {
             .map_err(|e| format!("KVM_SET_ONE_REG(0x{id:x}): {e}"))
     }
 
+    /// Size of one page of this host.
+    fn host_page_size() -> Result<u64, String> {
+        // SAFETY: `sysconf` with a valid name has no preconditions.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        u64::try_from(size)
+            .ok()
+            .filter(|s| s.is_power_of_two() && *s >= 4096)
+            .ok_or_else(|| format!("sysconf(_SC_PAGESIZE) returned {size}"))
+    }
+
+    fn open_kvm() -> Result<Kvm, String> {
+        let device = crate::vmm_devices::kvm()?.try_clone_to_owned().map_err(|e| format!("/dev/kvm: {e}"))?;
+        // SAFETY: the descriptor is one of `/dev/kvm`, and nothing else owns it.
+        Ok(unsafe { Kvm::from_raw_fd(device.into_raw_fd()) })
+    }
+
+    /// The width of the addresses of a VM of type 0, the only one of a kernel without `KVM_CAP_ARM_VM_IPA_SIZE`.
+    const DEFAULT_IPA_BITS: u32 = 40;
+
+    fn max_ipa_bits(kvm: &Kvm) -> u32 {
+        match u32::try_from(kvm.check_extension_int(Cap::ArmVmIPASize)) {
+            Ok(bits) if bits > 0 => bits,
+            _ => DEFAULT_IPA_BITS,
+        }
+    }
+
+    fn create_vm(kvm: &Kvm, ipa_bits: u32) -> Result<VmFd, String> {
+        let vm_type = if ipa_bits == DEFAULT_IPA_BITS { 0 } else { u64::from(ipa_bits) };
+        kvm.create_vm_with_type(vm_type)
+            .map_err(|e| format!("KVM_CREATE_VM with {ipa_bits}-bit addresses: {e}"))
+    }
+
     pub fn probe_kvm_host_profile_inner() -> Result<CoreVmmHostProfile, String> {
-        let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
-        let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
-        let vm = kvm
-            .create_vm_with_type(ipa_size)
-            .map_err(|e| format!("create probe vm: {e}"))?;
+        let kvm = open_kvm()?;
+        let max_ipa_bits = max_ipa_bits(&kvm);
+        let vm = create_vm(&kvm, max_ipa_bits)?;
         let vcpu = vm.create_vcpu(0).map_err(|e| format!("create probe vcpu: {e}"))?;
         let mut kvi = kvm_vcpu_init::default();
         vm.get_preferred_target(&mut kvi)
@@ -227,19 +259,39 @@ mod linux_arm64 {
         vcpu.vcpu_init(&kvi)
             .map_err(|e| format!("KVM_ARM_VCPU_INIT: {e}"))?;
 
-        let ctr = get_one_u64(&vcpu, SR_CTR_EL0).unwrap_or(0x8444_c004);
+        let vcpu = KvmArm64Vcpu { vcpu, vcpu_index: 0 };
+        let get = |reg| get_one_u64(&vcpu.vcpu, reg);
+        let ctr = get(SR_CTR_EL0)?;
         let (freq, dczid) = read_cntfrq_and_dczid();
         let raw = Arm64FeatureBaseline {
-            id_aa64pfr0_el1: get_one_u64(&vcpu, SR_ID_AA64PFR0_EL1).unwrap_or(0),
-            id_aa64pfr1_el1: get_one_u64(&vcpu, SR_ID_AA64PFR1_EL1).unwrap_or(0),
-            id_aa64isar0_el1: get_one_u64(&vcpu, SR_ID_AA64ISAR0_EL1).unwrap_or(0),
-            id_aa64isar1_el1: get_one_u64(&vcpu, SR_ID_AA64ISAR1_EL1).unwrap_or(0),
-            id_aa64mmfr0_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR0_EL1).unwrap_or(0),
-            id_aa64mmfr1_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR1_EL1).unwrap_or(0),
-            id_aa64mmfr2_el1: get_one_u64(&vcpu, SR_ID_AA64MMFR2_EL1).unwrap_or(0),
-            id_aa64dfr0_el1: get_one_u64(&vcpu, SR_ID_AA64DFR0_EL1).unwrap_or(0),
+            id_aa64pfr0_el1: get(SR_ID_AA64PFR0_EL1)?,
+            id_aa64pfr1_el1: get(SR_ID_AA64PFR1_EL1)?,
+            id_aa64isar0_el1: get(SR_ID_AA64ISAR0_EL1)?,
+            id_aa64isar1_el1: get(SR_ID_AA64ISAR1_EL1)?,
+            id_aa64mmfr0_el1: get(SR_ID_AA64MMFR0_EL1)?,
+            id_aa64mmfr1_el1: get(SR_ID_AA64MMFR1_EL1)?,
+            id_aa64mmfr2_el1: get(SR_ID_AA64MMFR2_EL1)?,
+            id_aa64dfr0_el1: get(SR_ID_AA64DFR0_EL1)?,
         };
-        let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let id_aa64 = Arm64FeatureBaseline::sanitize_host(raw);
+        let present = vcpu.untrapped_features()?;
+        let midr = get(SR_MIDR_EL1)?;
+        // Another revision of the same processor, which a kernel that lets a VMM choose the register accepts.
+        let midr_writable = set_one_u64(&vcpu.vcpu, SR_MIDR_EL1, midr ^ 1).is_ok();
+        vcpu.apply_feature_baseline(&id_aa64)?;
+        let identity = host_identity()?;
+        let host_cpu = Arm64HostCpu {
+            silicon: identity.silicon.clone(),
+            os_version: identity.os_version.clone(),
+            ctr_el0: ctr,
+            clidr_el1: get(SR_CLIDR_EL1)?,
+            max_ipa_bits,
+            max_vcpus: CORE_VMM_MAX_VCPUS.min(u32::try_from(kvm.get_max_vcpus()).unwrap_or(u32::MAX)),
+            midr_writable,
+            present,
+            visible: vcpu.untrapped_features()?,
+        };
+        let host_page_size = host_page_size()?;
         Ok(CoreVmmHostProfile {
             os: "linux".to_string(),
             arch: "aarch64".to_string(),
@@ -249,7 +301,9 @@ mod linux_arm64 {
             cache_geometry: Arm64CacheGeometry::from_ctr_and_dczid(ctr, dczid),
             host_dax_enabled: false,
             supported: host_page_size <= 16_384,
-            id_aa64: Arm64FeatureBaseline::sanitize_host(raw),
+            id_aa64,
+            host_cpu: Some(host_cpu),
+            guest_cpu: None,
         })
     }
 
@@ -260,41 +314,35 @@ mod linux_arm64 {
         gic: DeviceFd,
         ram_ptr: *mut u8,
         ram_len: usize,
+        /// Whether the base memory is a private mapping of a file ([`Self::map_ram`]).
+        ram_is_file: AtomicBool,
         ram_base_gpa: u64,
         hotplug_ptr: *mut u8,
         hotplug_len: usize,
         hotplug_base_gpa: u64,
         hotplug_plugged_2m: Mutex<Vec<bool>>,
         host_dirty_hp_4k: Mutex<Vec<bool>>,
-        uffd: Mutex<Option<KvmUserfaultfd>>,
+        /// Why there is none is told to whoever pages.
+        uffd: Mutex<Result<KvmUserfaultfd, String>>,
         dirty_logging: Mutex<bool>,
         host_dirty_4k: Mutex<Vec<bool>>,
+        host_page_size: u64,
+        /// Where this process has what the guest only reads, and for how many bytes. The first is in slot 2 of KVM.
+        read_only: Mutex<Vec<(usize, usize)>>,
     }
 
-    // SAFETY: `ram_ptr` owns an anonymous `mmap` region alive until `Drop`; KVM FDs are thread-safe.
+    // SAFETY: `ram_ptr` owns a private `mmap` region alive until `Drop`; KVM FDs are thread-safe.
     unsafe impl Send for KvmArm64Vm {}
     unsafe impl Sync for KvmArm64Vm {}
 
     impl KvmArm64Vm {
-        pub fn create(memory_bytes: u64) -> Result<Self, String> {
-            Self::create_with_hotplug(memory_bytes, memory_bytes)
-        }
-
-        pub fn create_with_hotplug(
-            memory_bytes: u64,
-            max_memory_bytes: u64,
-        ) -> Result<Self, String> {
+        /// Create a VM whose guest has addresses of `ipa_bits`, base memory of `memory_bytes` and a sparse `virtio-mem` region of `hotplug_bytes`. The caller aligns both sizes and has them end within the addresses.
+        pub fn create(memory_bytes: u64, hotplug_bytes: u64, ipa_bits: u32) -> Result<Self, String> {
             install_pause_signal_handler();
-            let aligned_len = ((memory_bytes.max(64 * 1024 * 1024) as usize) + (2 * 1024 * 1024 - 1))
-                & !(2 * 1024 * 1024 - 1);
-            let sec = CORE_VMM_VIRTIO_MEM_SECTION_BYTES as usize;
-            let extra_raw = max_memory_bytes.saturating_sub(aligned_len as u64) as usize;
-            let hotplug_len = (extra_raw / sec) * sec;
-            let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
-            let ipa_size = kvm.check_extension_int(Cap::ArmVmIPASize).max(40) as u64;
-            let vm = kvm
-                .create_vm_with_type(ipa_size)
-                .map_err(|e| format!("KVM_CREATE_VM: {e}"))?;
+            let aligned_len = memory_bytes as usize;
+            let hotplug_len = hotplug_bytes as usize;
+            let kvm = open_kvm()?;
+            let vm = create_vm(&kvm, ipa_bits)?;
 
             // SAFETY: Allocates anonymous read-write page-aligned guest RAM.
             let ptr = unsafe {
@@ -377,13 +425,14 @@ mod linux_arm64 {
 
             let hp_blocks = hotplug_len / (CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize);
             let hp_4k = hotplug_len / 4096;
-            let uffd = KvmUserfaultfd::open_and_register(ptr as usize, aligned_len).ok();
+            let uffd = KvmUserfaultfd::open_and_register(ptr as usize, aligned_len);
             Ok(Self {
                 _kvm: kvm,
                 vm,
                 gic,
                 ram_ptr: ptr.cast::<u8>(),
                 ram_len: aligned_len,
+                ram_is_file: AtomicBool::new(false),
                 ram_base_gpa: CORE_VMM_RAM_BASE_GPA,
                 hotplug_ptr,
                 hotplug_len,
@@ -393,7 +442,101 @@ mod linux_arm64 {
                 uffd: Mutex::new(uffd),
                 dirty_logging: Mutex::new(true),
                 host_dirty_4k: Mutex::new(vec![false; aligned_len / 4096]),
+                host_page_size: host_page_size()?,
+                read_only: Mutex::default(),
             })
+        }
+
+        /// Make the contents of `file` the base memory of the guest, before any vCPU runs. A page that the guest does not write to stays in the memory in which the host caches the file, which all VMs with this file share, so nothing may ever change the file.
+        ///
+        /// No page of this memory can be evicted, because `userfaultfd` does not see a mapping of a file.
+        ///
+        /// # Errors
+        ///
+        /// If the file is not as long as the memory, or cannot be mapped. The VM is of no use then.
+        pub fn map_ram(&self, file: &File) -> Result<(), String> {
+            let bytes = file.metadata().map_err(|e| format!("look at the memory file: {e}"))?.len();
+            if bytes != self.ram_len as u64 {
+                return Err(format!("the memory file has {bytes} bytes and the guest has {}", self.ram_len));
+            }
+            *self.uffd.lock().map_err(|_| "uffd lock")? = Err("the memory of a copy of a guest cannot be evicted".into());
+            self.replace_ram(0, self.ram_len, Some(file))?;
+            self.ram_is_file.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        /// Have the pages at `off` of the base memory start again as those of `file`, or as zeroes.
+        fn replace_ram(&self, off: usize, len: usize, file: Option<&File>) -> Result<(), String> {
+            let (flags, fd) = file.map_or((libc::MAP_ANON, -1), |file| (0, file.as_raw_fd()));
+            // SAFETY: the caller has checked that the range is in the base memory, which this VM owns and only reaches through its address.
+            let mapped = unsafe {
+                libc::mmap(
+                    self.ram_ptr.add(off).cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED | flags,
+                    fd,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(format!("map {len} bytes of guest memory: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        /// Let the guest read the first `len` bytes of `file` at `gpa`, in the memory in which the host caches the file. What the guest writes there is reported like a write to a device.
+        ///
+        /// # Errors
+        ///
+        /// If KVM refuses.
+        pub fn map_image(&self, gpa: u64, file: &File, len: usize) -> Result<(), String> {
+            // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("map an image of {len} bytes: {}", std::io::Error::last_os_error()));
+            }
+            self.show(gpa, ptr, len)
+        }
+
+        /// Let the guest read `content` at `gpa`, in memory of its own, so that it may load any number of bytes at once. A hypervisor cannot tell a device what a load of a pair of registers asks for. What the guest writes there is reported like a write to a device.
+        ///
+        /// # Errors
+        ///
+        /// If the hypervisor refuses, or `content` has more than [`CORE_VMM_DEVICE_STRIDE`] bytes, which is the length of the memory.
+        pub fn map_content(&self, gpa: u64, content: &[u8]) -> Result<(), String> {
+            let len = CORE_VMM_DEVICE_STRIDE;
+            if content.len() > len {
+                return Err(format!("{} bytes do not fit in {len}", content.len()));
+            }
+            // SAFETY: a new mapping at an address that the kernel chooses touches no other memory.
+            let ptr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("map {len} bytes for the guest to read: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: the mapping is longer than `content`, and nothing else has it.
+            unsafe { ptr::copy_nonoverlapping(content.as_ptr(), ptr.cast::<u8>(), content.len()) };
+            self.show(gpa, ptr, len)
+        }
+
+        /// Let the guest read the `len` bytes at `ptr`, which are a mapping that from here on lasts as long as the VM.
+        fn show(&self, gpa: u64, ptr: *mut libc::c_void, len: usize) -> Result<(), String> {
+            let mut read_only = self.read_only.lock().map_err(|_| "a thread panicked while it mapped memory")?;
+            let slot = 2 + read_only.len() as u32;
+            read_only.push((ptr as usize, len));
+            let region = kvm_userspace_memory_region {
+                slot,
+                flags: KVM_MEM_READONLY,
+                guest_phys_addr: gpa,
+                memory_size: len as u64,
+                userspace_addr: ptr as u64,
+            };
+            // SAFETY: the region is a mapping of its length that is unmapped only with the VM.
+            unsafe { self.vm.set_user_memory_region(region) }.map_err(|e| format!("KVM_SET_USER_MEMORY_REGION(slot{slot}): {e}"))
         }
 
         pub fn hotplug_base_gpa(&self) -> u64 {
@@ -453,12 +596,33 @@ mod linux_arm64 {
             Ok(())
         }
 
-        pub fn reclaim_guest_page(&self, gpa: u64) {
-            if let Ok(off) = self.gpa_to_off(gpa & !0xfff, 4096) {
-                unsafe {
-                    let _ = libc::madvise(self.ram_ptr.add(off).cast(), 4096, libc::MADV_DONTNEED);
-                }
+        /// Size of one page of the host, in which the host takes guest memory back.
+        pub fn host_page_size(&self) -> u64 {
+            self.host_page_size
+        }
+
+        /// Drop the backing of `[gpa, gpa + len)` of guest RAM, which the guest reads back as zeroes.
+        ///
+        /// `gpa` and `len` are multiples of the host page size and the range lies in base RAM or the `virtio-mem` region.
+        pub fn reclaim_host_frame(&self, gpa: u64, len: usize) -> Result<(), String> {
+            let page = self.host_page_size;
+            if !gpa.is_multiple_of(page) || !(len as u64).is_multiple_of(page) {
+                return Err(format!("reclaim range 0x{gpa:x}+{len} is not host-page aligned"));
             }
+            let (base, off, _) = self.gpa_to_ptr_off(gpa, len)?;
+            if base == self.ram_ptr && self.ram_is_file.load(Ordering::Acquire) {
+                // The advice would bring the contents of the file back.
+                return self.replace_ram(off, len, None);
+            }
+            // SAFETY: `gpa_to_ptr_off` bounds `[base + off, base + off + len)` inside one owned anonymous mapping.
+            let rc = unsafe { libc::madvise(base.add(off).cast(), len, libc::MADV_DONTNEED) };
+            if rc != 0 {
+                return Err(format!(
+                    "madvise(MADV_DONTNEED) 0x{gpa:x}+{len}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
 
         /// Finalize GICv3 address map and initialize after creating all vCPUs.
@@ -510,7 +674,7 @@ mod linux_arm64 {
                 .map_err(|e| format!("KVM_ARM_VCPU_INIT({vcpu_index}): {e}"))?;
             let wrap = KvmArm64Vcpu { vcpu, vcpu_index };
             if let Some(b) = baseline {
-                let _ = wrap.apply_feature_baseline(b);
+                wrap.apply_feature_baseline(b)?;
             }
             Ok(wrap)
         }
@@ -604,24 +768,45 @@ mod linux_arm64 {
                 .map_err(|e| format!("KVM_IRQ_LINE({intid}, {level}): {e}"))
         }
 
+        /// Take the 4 KiB guest pages written since the last call, in ascending order.
+        ///
+        /// Errors when either memory slot's dirty log cannot be read. KVM clears a log as it hands it over, so when the hotplug slot fails after the base slot has been read, the base slot's pages are kept in the host-side flags and the next call reports them.
         pub fn take_dirty_4kb_pages(&self) -> Result<Vec<u64>, String> {
-            let bitmap = self
+            let ram_bitmap = self
                 .vm
                 .get_dirty_log(0, self.ram_len)
-                .map_err(|e| format!("KVM_GET_DIRTY_LOG: {e}"))?;
-            let mut dirty = Vec::new();
-            let total_pages = self.ram_len / 4096;
-            for (wi, &word) in bitmap.iter().enumerate() {
-                let mut w = word;
-                while w != 0 {
-                    let tz = w.trailing_zeros() as usize;
-                    let page_idx = wi * 64 + tz;
-                    if page_idx < total_pages {
-                        dirty.push(self.ram_base_gpa + (page_idx as u64) * 4096);
+                .map_err(|e| format!("KVM_GET_DIRTY_LOG(slot 0): {e}"))?;
+            let mut dirty = dirty_bitmap_to_4kb_pages(
+                &ram_bitmap,
+                self.host_page_size,
+                self.ram_len as u64,
+                self.ram_base_gpa,
+            )?;
+            let hotplug_pages = if !self.hotplug_ptr.is_null() && self.hotplug_len > 0 {
+                self.vm
+                    .get_dirty_log(1, self.hotplug_len)
+                    .map_err(|e| format!("KVM_GET_DIRTY_LOG(slot 1): {e}"))
+                    .and_then(|bitmap| {
+                        dirty_bitmap_to_4kb_pages(
+                            &bitmap,
+                            self.host_page_size,
+                            self.hotplug_len as u64,
+                            self.hotplug_base_gpa,
+                        )
+                    })
+            } else {
+                Ok(Vec::new())
+            };
+            let hotplug_pages = match hotplug_pages {
+                Ok(pages) => pages,
+                Err(e) => {
+                    let mut flags = self.host_dirty_4k.lock().map_err(|_| "host dirty lock".to_string())?;
+                    for gpa in &dirty {
+                        flags[((gpa - self.ram_base_gpa) / 4096) as usize] = true;
                     }
-                    w &= w - 1;
+                    return Err(e);
                 }
-            }
+            };
             if let Ok(mut hd) = self.host_dirty_4k.lock() {
                 for (page_idx, flag) in hd.iter_mut().enumerate() {
                     if *flag {
@@ -631,36 +816,26 @@ mod linux_arm64 {
                 }
             }
             if !self.hotplug_ptr.is_null() && self.hotplug_len > 0 {
-                let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES as usize;
+                let bs = CORE_VMM_VIRTIO_MEM_BLOCK_BYTES;
                 let plugged = self
                     .hotplug_plugged_2m
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                if let Ok(hp_bitmap) = self.vm.get_dirty_log(1, self.hotplug_len) {
-                    let total_hp_pages = self.hotplug_len / 4096;
-                    for (wi, &word) in hp_bitmap.iter().enumerate() {
-                        let mut w = word;
-                        while w != 0 {
-                            let tz = w.trailing_zeros() as usize;
-                            let page_idx = wi * 64 + tz;
-                            if page_idx < total_hp_pages {
-                                let b_idx = (page_idx * 4096) / bs;
-                                if plugged.get(b_idx).copied().unwrap_or(false) {
-                                    dirty.push(self.hotplug_base_gpa + (page_idx as u64) * 4096);
-                                }
-                            }
-                            w &= w - 1;
-                        }
-                    }
-                }
+                let is_plugged = |gpa: u64| {
+                    plugged
+                        .get(((gpa - self.hotplug_base_gpa) / bs) as usize)
+                        .copied()
+                        .unwrap_or(false)
+                };
+                dirty.extend(hotplug_pages.into_iter().filter(|&gpa| is_plugged(gpa)));
                 if let Ok(mut hd) = self.host_dirty_hp_4k.lock() {
                     for (page_idx, flag) in hd.iter_mut().enumerate() {
                         if *flag {
                             *flag = false;
-                            let b_idx = (page_idx * 4096) / bs;
-                            if plugged.get(b_idx).copied().unwrap_or(false) {
-                                dirty.push(self.hotplug_base_gpa + (page_idx as u64) * 4096);
+                            let gpa = self.hotplug_base_gpa + (page_idx as u64) * 4096;
+                            if is_plugged(gpa) {
+                                dirty.push(gpa);
                             }
                         }
                     }
@@ -688,42 +863,46 @@ mod linux_arm64 {
             Ok(())
         }
 
-        pub fn evict_4kb_page(&self, gpa: u64) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
+        /// Drop the backing of the host page that holds `gpa` (see [`KvmUserfaultfd::evict_page`]); `gpa` is in base RAM.
+        pub fn evict_host_page(&self, gpa: u64) -> Result<(), String> {
+            let page = self.host_page_size;
+            let off = self.gpa_to_off(gpa & !(page - 1), page as usize)?;
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            let Some(ref uffd) = *guard else {
-                return Err("userfaultfd unavailable".into());
-            };
-            uffd.evict_4kb_page((self.ram_ptr as usize) + off)
+            guard.as_ref().map_err(Clone::clone)?.evict_page((self.ram_ptr as usize) + off)
         }
 
+        /// The start of a host page that the guest faulted on, if one is waiting.
         pub fn poll_uffd_fault_gpa(&self) -> Result<Option<u64>, String> {
+            self.wait_uffd_fault_gpa(0)
+        }
+
+        /// Wait up to `timeout_ms` for a fault on an evicted host page and return the start of that page.
+        pub fn wait_uffd_fault_gpa(&self, timeout_ms: i32) -> Result<Option<u64>, String> {
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            let Some(ref uffd) = *guard else {
+            let Ok(uffd) = guard.as_ref() else {
                 return Ok(None);
             };
-            let Some(haddr) = uffd.poll_missing_fault()? else {
+            let Some(haddr) = uffd.wait_missing_fault(timeout_ms)? else {
                 return Ok(None);
             };
-            let off = haddr.saturating_sub(self.ram_ptr as u64);
+            let off = haddr
+                .checked_sub(self.ram_ptr as u64)
+                .filter(|&off| off < self.ram_len as u64)
+                .ok_or_else(|| format!("userfaultfd fault at 0x{haddr:x} is outside guest RAM"))?;
             Ok(Some(self.ram_base_gpa + off))
         }
 
+        /// Fill the evicted host page that holds `gpa` with `data`, the whole page, and wake whoever faulted on it.
         pub fn resolve_uffd_page(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
-            let off = self.gpa_to_off(gpa & !0xfff, 4096)?;
+            let page = self.host_page_size;
+            let off = self.gpa_to_off(gpa & !(page - 1), page as usize)?;
             let guard = self.uffd.lock().map_err(|_| "uffd lock".to_string())?;
-            let Some(ref uffd) = *guard else {
-                return Err("userfaultfd unavailable".into());
-            };
-            uffd.resolve_4kb_page((self.ram_ptr as usize) + off, data)
+            guard.as_ref().map_err(Clone::clone)?.resolve_page((self.ram_ptr as usize) + off, data)
         }
 
-        pub fn uffd_is_user_mode_only(&self) -> bool {
-            self.uffd
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(KvmUserfaultfd::is_user_mode_only))
-                .unwrap_or(false)
+        /// Whether guest faults on evicted pages can reach a fault server: a descriptor was opened, and it comes from `/dev/userfaultfd` so it sees the faults that the kernel takes for the guest.
+        pub fn uffd_serves_evictions(&self) -> bool {
+            self.uffd.lock().ok().is_some_and(|g| g.is_ok())
         }
 
         fn gic_get_u32(&self, group: u32, attr: u64) -> Result<u32, String> {
@@ -785,154 +964,26 @@ mod linux_arm64 {
         }
 
         pub fn save_gic_snapshot(&self, vcpus_count: u32) -> Result<GicV3Snapshot, String> {
-            let gicd_ctlr = self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR)?;
-            let mut gicd_igroupr = Vec::with_capacity(4);
-            let mut gicd_isenabler = Vec::with_capacity(4);
-            let mut gicd_ispendr = Vec::with_capacity(4);
-            let mut gicd_isactiver = Vec::with_capacity(4);
-            for i in 0..4u64 {
-                gicd_igroupr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IGROUPR1 + i * 4)?);
-                gicd_isenabler.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISENABLER1 + i * 4)?);
-                gicd_ispendr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISPENDR1 + i * 4)?);
-                gicd_isactiver.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISACTIVER1 + i * 4)?);
-            }
-            let mut gicd_ipriorityr = Vec::with_capacity(32);
-            for i in 0..32u64 {
-                gicd_ipriorityr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IPRIORITYR8 + i * 4)?);
-            }
-            let mut gicd_icfgr = Vec::with_capacity(8);
-            for i in 0..8u64 {
-                gicd_icfgr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ICFGR2 + i * 4)?);
-            }
-            let mut gicd_irouter = Vec::with_capacity(128);
-            for i in 0..128u64 {
-                gicd_irouter.push(self.gic_get_u64(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IROUTER32 + i * 8)?);
-            }
-
-            let mut redistributors = Vec::with_capacity(vcpus_count as usize);
-            let mut icc = Vec::with_capacity(vcpus_count as usize);
-            for v in 0..vcpus_count {
-                let mpidr = fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(v);
-                let rd = |off: u64| (mpidr << 32) | off;
-                let mut ipriorityr = Vec::with_capacity(8);
-                for i in 0..8u64 {
-                    ipriorityr.push(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IPRIORITYR0 + i * 4))?);
-                }
-                redistributors.push(GicV3RedistSnapshot {
-                    vcpu_index: v,
-                    ctlr: u64::from(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_CTLR)).unwrap_or(0)),
-                    waker: u64::from(self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_WAKER)).unwrap_or(0)),
-                    igroupr0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IGROUPR0))?,
-                    isenabler0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISENABLER0))?,
-                    ispendr0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISPENDR0))?,
-                    isactiver0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISACTIVER0))?,
-                    ipriorityr,
-                    icfgr0: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR0))?,
-                    icfgr1: self.gic_get_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR1))?,
-                });
-                let gi = |op1, crn, crm, op2| {
-                    self.gic_get_u64(KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, icc_attr(mpidr, op1, crn, crm, op2))
-                        .unwrap_or(0)
-                };
-                icc.push(GicV3IccSnapshot {
-                    vcpu_index: v,
-                    pmr_el1: gi(0, 4, 6, 0),
-                    bpr0_el1: gi(0, 12, 8, 3),
-                    ap0r0_el1: gi(0, 12, 8, 4),
-                    ap1r0_el1: gi(0, 12, 9, 0),
-                    bpr1_el1: gi(0, 12, 12, 3),
-                    ctlr_el1: gi(0, 12, 12, 4),
-                    sre_el1: gi(0, 12, 12, 5),
-                    igrpen0_el1: gi(0, 12, 12, 6),
-                    igrpen1_el1: gi(0, 12, 12, 7),
-                });
-            }
-            Ok(GicV3Snapshot {
-                gicd_ctlr,
-                gicd_igroupr,
-                gicd_isenabler,
-                gicd_ispendr,
-                gicd_isactiver,
-                gicd_ipriorityr,
-                gicd_icfgr,
-                gicd_irouter,
-                spi_line_levels: vec![0; 4],
-                redistributors,
-                icc,
-            })
+            kvm_vgic::save(self, vcpus_count)
         }
 
         pub fn restore_gic_snapshot(&self, snap: &GicV3Snapshot) -> Result<(), String> {
-            for (i, &w) in snap.gicd_igroupr.iter().take(4).enumerate() {
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IGROUPR1 + (i as u64) * 4, w)?;
-            }
-            for (i, &w) in snap.gicd_ipriorityr.iter().take(32).enumerate() {
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IPRIORITYR8 + (i as u64) * 4, w)?;
-            }
-            for (i, &w) in snap.gicd_icfgr.iter().take(8).enumerate() {
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ICFGR2 + (i as u64) * 4, w)?;
-            }
-            for (i, &w) in snap.gicd_irouter.iter().take(128).enumerate() {
-                self.gic_set_u64(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_IROUTER32 + (i as u64) * 8, w)?;
-            }
-            for (i, &w) in snap.gicd_isenabler.iter().take(4).enumerate() {
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISENABLER1 + (i as u64) * 4, w)?;
-            }
-            for (i, &w) in snap.gicd_isactiver.iter().take(4).enumerate() {
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISACTIVER1 + (i as u64) * 4, w)?;
-            }
-            for (i, &w) in snap.gicd_ispendr.iter().take(4).enumerate() {
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_ISPENDR1 + (i as u64) * 4, w)?;
-            }
-            self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR, snap.gicd_ctlr)?;
+            kvm_vgic::restore(self, snap)
+        }
+    }
 
-            for rd_s in &snap.redistributors {
-                let mpidr = fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(rd_s.vcpu_index);
-                let rd = |off: u64| (mpidr << 32) | off;
-                // Explicitly clear GICR_WAKER.ProcessorSleep = 0 and restore GICR_CTLR (`M21-1`).
-                let _ = self.gic_set_u32(
-                    KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
-                    rd(GICR_WAKER),
-                    (rd_s.waker as u32) & !(1 << 1),
-                );
-                let _ = self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_CTLR), rd_s.ctlr as u32);
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IGROUPR0), rd_s.igroupr0)?;
-                for (i, &w) in rd_s.ipriorityr.iter().take(8).enumerate() {
-                    self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_IPRIORITYR0 + (i as u64) * 4), w)?;
-                }
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR0), rd_s.icfgr0)?;
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ICFGR1), rd_s.icfgr1)?;
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISENABLER0), rd_s.isenabler0)?;
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISACTIVER0), rd_s.isactiver0)?;
-                self.gic_set_u32(KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, rd(GICR_ISPENDR0), rd_s.ispendr0)?;
-            }
-            for ic in &snap.icc {
-                let mpidr = fabric_schema::arm64_state::arm64_vcpu_mpidr_aff(ic.vcpu_index);
-                let si = |op1, crn, crm, op2, val| {
-                    let _ = self.gic_set_u64(
-                        KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
-                        icc_attr(mpidr, op1, crn, crm, op2),
-                        val,
-                    );
-                };
-                si(0, 12, 12, 5, ic.sre_el1);
-                si(0, 4, 6, 0, ic.pmr_el1);
-                si(0, 12, 8, 3, ic.bpr0_el1);
-                si(0, 12, 12, 3, ic.bpr1_el1);
-                si(0, 12, 8, 4, ic.ap0r0_el1);
-                si(0, 12, 9, 0, ic.ap1r0_el1);
-                si(0, 12, 12, 4, ic.ctlr_el1);
-                si(0, 12, 12, 6, ic.igrpen0_el1);
-                si(0, 12, 12, 7, ic.igrpen1_el1);
-            }
-            for (wi, &word) in snap.spi_line_levels.iter().take(4).enumerate() {
-                for bit in 0..32u32 {
-                    if (word >> bit) & 1 != 0 {
-                        let _ = self.set_spi(32 + (wi as u32) * 32 + bit, true);
-                    }
-                }
-            }
-            Ok(())
+    impl VgicDevice for KvmArm64Vm {
+        fn get_u32(&self, group: u32, attr: u64) -> Result<u32, String> {
+            self.gic_get_u32(group, attr)
+        }
+        fn set_u32(&self, group: u32, attr: u64, val: u32) -> Result<(), String> {
+            self.gic_set_u32(group, attr, val)
+        }
+        fn get_u64(&self, group: u32, attr: u64) -> Result<u64, String> {
+            self.gic_get_u64(group, attr)
+        }
+        fn set_u64(&self, group: u32, attr: u64, val: u64) -> Result<(), String> {
+            self.gic_set_u64(group, attr, val)
         }
     }
 
@@ -943,6 +994,9 @@ mod linux_arm64 {
                     let _ = libc::munmap(self.hotplug_ptr.cast(), self.hotplug_len);
                 }
                 let _ = libc::munmap(self.ram_ptr.cast(), self.ram_len);
+                for (mapped, len) in self.read_only.get_mut().map(std::mem::take).unwrap_or_default() {
+                    let _ = libc::munmap(mapped as *mut libc::c_void, len);
+                }
             }
         }
     }
@@ -954,13 +1008,12 @@ mod linux_arm64 {
     }
 
     impl KvmArm64Vcpu {
-        fn apply_id_reg_nibblewise(vcpu: &VcpuFd, reg_id: u64, target: u64) {
+        /// Set each field of the register that the kernel lets the VMM choose. [`Self::untrapped_features`] tells what came of it for the fields that decide where the guest may move.
+        fn apply_id_reg_nibblewise(vcpu: &VcpuFd, reg_id: u64, target: u64) -> Result<(), String> {
             if set_one_u64(vcpu, reg_id, target).is_ok() {
-                return;
+                return Ok(());
             }
-            let Ok(mut cur) = get_one_u64(vcpu, reg_id) else {
-                return;
-            };
+            let mut cur = get_one_u64(vcpu, reg_id)?;
             for i in 0..16u32 {
                 let shift = i * 4;
                 let mask = 0xfu64 << shift;
@@ -971,6 +1024,33 @@ mod linux_arm64 {
                     }
                 }
             }
+            Ok(())
+        }
+
+        /// What the guest of this vCPU sees of the features that KVM does not trap.
+        pub fn untrapped_features(&self) -> Result<UntrappedFeatures, String> {
+            let get = |reg| get_one_u64(&self.vcpu, reg);
+            Ok(UntrappedFeatures::new(
+                get(SR_ID_AA64PFR1_EL1)?,
+                Some(LateIdRegs {
+                    id_aa64isar2_el1: get(SR_ID_AA64ISAR2_EL1)?,
+                    id_aa64pfr2_el1: get(SR_ID_AA64PFR2_EL1)?,
+                    id_aa64mmfr3_el1: get(SR_ID_AA64MMFR3_EL1)?,
+                    id_aa64mmfr4_el1: get(SR_ID_AA64MMFR4_EL1)?,
+                }),
+            ))
+        }
+
+        /// Take the bits `hidden` of `CTR_EL0` from the guest, which Linux allows from 6.11 on. Returns `CTR_EL0` and `CLIDR_EL1` as the guest then sees them, so the caller learns if the kernel refused.
+        pub fn hide_coherence(&self, hidden: u64) -> Result<(u64, u64), String> {
+            let ctr = get_one_u64(&self.vcpu, SR_CTR_EL0)?;
+            let lowered = ctr & !hidden;
+            // The kernel keeps CTR_EL0 for the VM and CLIDR_EL1 for each vCPU, so a later vCPU finds the first one lowered already.
+            let hides = hidden != 0 && (lowered == ctr || set_one_u64(&self.vcpu, SR_CTR_EL0, lowered).is_ok());
+            if hides && hidden & CTR_IDC != 0 {
+                set_one_u64(&self.vcpu, SR_CLIDR_EL1, clidr_without_idc(lowered))?;
+            }
+            Ok((get_one_u64(&self.vcpu, SR_CTR_EL0)?, get_one_u64(&self.vcpu, SR_CLIDR_EL1)?))
         }
 
         pub fn apply_feature_baseline(&self, b: &Arm64FeatureBaseline) -> Result<(), String> {
@@ -979,15 +1059,17 @@ mod linux_arm64 {
             } else {
                 b.id_aa64pfr0_el1
             };
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR0_EL1, pfr0);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR2_EL1, 0);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1);
-            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1);
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR0_EL1, pfr0)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64PFR1_EL1, b.id_aa64pfr1_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR0_EL1, b.id_aa64isar0_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64ISAR1_EL1, b.id_aa64isar1_el1)?;
+            for reg in [SR_ID_AA64ISAR2_EL1, SR_ID_AA64PFR2_EL1, SR_ID_AA64MMFR3_EL1, SR_ID_AA64MMFR4_EL1] {
+                Self::apply_id_reg_nibblewise(&self.vcpu, reg, 0)?;
+            }
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR0_EL1, b.id_aa64mmfr0_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR1_EL1, b.id_aa64mmfr1_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64MMFR2_EL1, b.id_aa64mmfr2_el1)?;
+            Self::apply_id_reg_nibblewise(&self.vcpu, SR_ID_AA64DFR0_EL1, b.id_aa64dfr0_el1)?;
             Ok(())
         }
 
@@ -1107,9 +1189,16 @@ mod linux_arm64 {
                 midr_el1: get_one_u64(&self.vcpu, SR_MIDR_EL1)?,
                 cntv_ctl_el0: get_one_u64(&self.vcpu, SR_CNTV_CTL_EL0)?,
                 cntv_cval_el0: get_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0)?,
+                cntvct_el0: Some(get_one_u64(&self.vcpu, SR_CNTVCT_EL0)?),
             })
         }
 
+        /// Let `CNTVCT_EL0` of the whole VM go on from `counter`. The kernel keeps one offset for all vCPUs.
+        pub fn set_counter(&self, counter: u64) -> Result<(), String> {
+            set_one_u64(&self.vcpu, SR_CNTVCT_EL0, counter)
+        }
+
+        /// Give the vCPU its saved state. The counter of the VM is not part of it: [`Self::set_counter`] comes first.
         pub fn restore_state(&self, st: &Arm64VcpuState) -> Result<(), String> {
             for (i, &val) in st.x.iter().take(31).enumerate() {
                 set_one_u64(&self.vcpu, core_reg_id(i as u64), val)?;
@@ -1156,13 +1245,8 @@ mod linux_arm64 {
             set_one_u64(&self.vcpu, SR_AFSR1_EL1, st.afsr1_el1)?;
             let _ = set_one_u64(&self.vcpu, SR_MPIDR_EL1, st.mpidr_el1);
             let _ = set_one_u64(&self.vcpu, SR_MIDR_EL1, st.midr_el1);
-            let cval = if (st.cntv_ctl_el0 & 1) != 0 {
-                0u64
-            } else {
-                st.cntv_cval_el0
-            };
-            let _ = set_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0, cval);
-            let _ = set_one_u64(&self.vcpu, SR_CNTV_CTL_EL0, st.cntv_ctl_el0);
+            set_one_u64(&self.vcpu, SR_CNTV_CVAL_EL0, st.cntv_cval_el0)?;
+            set_one_u64(&self.vcpu, SR_CNTV_CTL_EL0, st.cntv_ctl_el0)?;
             self.set_powered_on(st.powered_on)?;
             Ok(())
         }
@@ -1173,3 +1257,146 @@ mod linux_arm64 {
 pub use linux_arm64::{
     KvmArm64Vcpu, KvmArm64Vm, current_pthread_id, install_pause_signal_handler, kick_vcpu_pthread,
 };
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod tests {
+    use std::fs;
+
+    use fabric_schema::arm64_state::CORE_VMM_RAM_BASE_GPA;
+
+    use super::{KvmArm64Vcpu, KvmArm64Vm, KvmVcpuExitEvent};
+
+    /// A multiple of the page size of every host.
+    const RAM: usize = 1 << 20;
+
+    /// A VM with one vCPU and an interrupt controller that takes interrupts.
+    fn vm() -> (KvmArm64Vm, KvmArm64Vcpu) {
+        let vm = KvmArm64Vm::create(RAM as u64, 0, 40).unwrap();
+        let vcpu = vm.create_vcpu(0, None).unwrap();
+        vm.finalize_gic().unwrap();
+        (vm, vcpu)
+    }
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn the_interrupt_lines_that_a_device_holds_are_held_in_the_restored_vm() {
+        /// In the first and in the second word of the lines, which start at interrupt 32.
+        const HELD: [u32; 2] = [40, 70];
+        let (source, _source_vcpu) = vm();
+        // As a guest does, since they start as edge-triggered ones, whose lines have no level.
+        let mut level_sensitive = source.save_gic_snapshot(1).unwrap();
+        level_sensitive.gicd_icfgr.fill(0);
+        source.restore_gic_snapshot(&level_sensitive).unwrap();
+        for line in HELD {
+            source.set_spi(line, true).unwrap();
+        }
+        let saved = source.save_gic_snapshot(1).unwrap();
+        assert_eq!(saved.spi_line_levels[..2], [1 << 8, 1 << 6]);
+
+        let (restored, _restored_vcpu) = vm();
+        // The kernel of the restored VM is asked, not what was written to it.
+        let lines = || restored.save_gic_snapshot(1).unwrap().spi_line_levels;
+        assert!(lines().iter().all(|&word| word == 0));
+        restored.restore_gic_snapshot(&saved).unwrap();
+        assert_eq!(lines(), saved.spi_line_levels);
+
+        // The device lets go of its line in the restored VM, as it would have in the source.
+        restored.set_spi(HELD[0], false).unwrap();
+        assert_eq!(lines()[..2], [0, 1 << 6]);
+
+        let redistributor = |snapshot: fabric_schema::arm64_state::GicV3Snapshot| {
+            let [only] = snapshot.redistributors.try_into().unwrap();
+            only
+        };
+        let (before, after) = (redistributor(saved), redistributor(restored.save_gic_snapshot(1).unwrap()));
+        assert_eq!(after.waker & 0b10, 0, "the redistributor of a restored vCPU sleeps");
+        assert_eq!(after.ctlr, before.ctlr);
+    }
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn the_state_of_the_interrupt_controller_of_a_missing_vcpu_is_an_error() {
+        let (vm, _vcpu) = vm();
+        assert!(vm.save_gic_snapshot(2).is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn a_guest_that_reads_an_evicted_page_gets_what_the_fault_server_puts_there() {
+        /// `ldr x1, [x0]`, `movz x2, #0x900, lsl #16`, `str x1, [x2]`, `b .`
+        const PROGRAM: [u32; 4] = [0xf940_0001, 0xd2a1_2002, 0xf900_0041, 0x1400_0000];
+        /// Where the program writes what it read. Nothing is there, so the write comes to the VMM.
+        const REPORT: u64 = 0x0900_0000;
+        const EVICTED: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+        const SERVED: u64 = 0x1122_3344_5566_7788;
+        /// Milliseconds after which a fault that does not come fails the test.
+        const LIMIT: i32 = 60_000;
+
+        let (vm, mut vcpu) = vm();
+        assert!(vm.uffd_serves_evictions());
+        let program: Vec<u8> = PROGRAM.iter().flat_map(|instruction| instruction.to_le_bytes()).collect();
+        vm.write_guest(CORE_VMM_RAM_BASE_GPA, &program).unwrap();
+        let page = usize::try_from(vm.host_page_size()).unwrap();
+        let data = CORE_VMM_RAM_BASE_GPA + (RAM / 2) as u64;
+        vm.write_guest(data, &EVICTED.to_le_bytes()).unwrap();
+        vm.evict_host_page(data).unwrap();
+
+        vcpu.set_boot_regs(CORE_VMM_RAM_BASE_GPA, data).unwrap();
+        vcpu.set_powered_on(true).unwrap();
+        std::thread::scope(|scope| {
+            let guest = scope.spawn(|| loop {
+                if let KvmVcpuExitEvent::MmioWrite { ipa, data, len } = vcpu.run_once_with_mmio(|_, _| {}, |_, _| {}).unwrap() {
+                    break (ipa, u64::from_le_bytes(data), len);
+                }
+            });
+            let fault = vm.wait_uffd_fault_gpa(LIMIT);
+            let mut contents = vec![0; page];
+            contents[..8].copy_from_slice(&SERVED.to_le_bytes());
+            // Before anything can fail, because the vCPU waits in the kernel until then.
+            vm.resolve_uffd_page(data, &contents).unwrap();
+            assert_eq!(fault, Ok(Some(data)));
+            assert_eq!(guest.join().unwrap(), (REPORT, SERVED, 8));
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a host with KVM"]
+    fn guests_with_the_memory_of_one_file_keep_what_they_write_to_themselves() {
+        /// A multiple of the page size of every host.
+        const BLOCK: usize = 1 << 16;
+        const BLOCKS: usize = 4;
+        let path = std::env::temp_dir().join(format!("map-ram-{}", std::process::id()));
+        fs::write(&path, vec![7; BLOCKS * BLOCK]).unwrap();
+        let create = || KvmArm64Vm::create((BLOCKS * BLOCK) as u64, 0, 40).unwrap();
+        let guests = [(); 2].map(|()| {
+            let guest = create();
+            guest.map_ram(&fs::File::open(&path).unwrap()).unwrap();
+            guest
+        });
+        let at = |block: usize| CORE_VMM_RAM_BASE_GPA + (block * BLOCK) as u64;
+        let first_bytes = |guest: &KvmArm64Vm| {
+            [0, 1, 2, 3].map(|block| {
+                let mut byte = [0];
+                guest.read_guest(at(block), &mut byte).unwrap();
+                byte[0]
+            })
+        };
+
+        guests[0].write_guest(at(1), &[1; 8]).unwrap();
+        // One that the guest wrote to, and one that is still that of the file.
+        for block in [1, 2] {
+            guests[0].reclaim_host_frame(at(block), BLOCK).unwrap();
+        }
+        guests[0].write_guest(at(3), &[1; 8]).unwrap();
+        assert_eq!(first_bytes(&guests[0]), [7, 0, 0, 1]);
+        assert_eq!(first_bytes(&guests[1]), [7; 4]);
+        assert!(fs::read(&path).unwrap().iter().all(|&byte| byte == 7), "a guest changed the file");
+        assert!(guests[0].evict_host_page(at(0)).is_err());
+
+        let short = path.with_extension("short");
+        fs::write(&short, vec![7; BLOCK]).unwrap();
+        assert!(create().map_ram(&fs::File::open(&short).unwrap()).is_err());
+        fs::remove_file(short).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+}

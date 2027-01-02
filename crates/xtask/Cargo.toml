@@ -18,3 +18,6 @@ minicbor.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 cargo_metadata.workspace = true
+sha2 = "0.10"
+syn = { workspace = true, features = ["visit"] }
+proc-macro2 = { workspace = true, features = ["span-locations"] }

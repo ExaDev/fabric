@@ -5,8 +5,11 @@
 //! - Adoption postures (`ReadOnlySnapshot`, `StrictLockstep`, `ReconcileEager`, `ReconcileLazy`)
 //! - External host file mutation watcher (`watch_external_mutations`)
 //! - Authenticated host socket projection & non-Linux accelerator bridges (`macos://`, `windows://`)
+//! - Agents of the host that answer with credentials ([`auth_agent`])
 //! - Owner HID / thermal / yield preemption queue (`poll_owner_preempt_signals`)
 
+#[cfg(unix)]
+pub mod auth_agent;
 pub mod linux_watch;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -253,6 +256,9 @@ impl FabricAdoptBridge {
 impl HostAdoptionBridge for FabricAdoptBridge {
     async fn adopt_path(&self, host_path: &str, posture: AdoptionPosture) -> FabricResult<Digest32> {
         self.require_grant(host_path, false)?;
+        refuse_missing(Path::new(host_path))?;
+        // Before the scan, so that a change during it is an event or in the hashes.
+        let watcher = ActivePathWatcher::start(Path::new(host_path))?;
         let (file_hashes, root_digest) = scan_tree_hashes(Path::new(host_path))?;
 
         let mut adopted = self
@@ -269,19 +275,16 @@ impl HostAdoptionBridge for FabricAdoptBridge {
         );
         drop(adopted);
 
-        if let Ok(watcher) = ActivePathWatcher::start(Path::new(host_path)) {
-            let mut watchers = self
-                .watchers
-                .lock()
-                .map_err(|_| FabricError::Transport("watchers lock poisoned".into()))?;
-            watchers.insert(host_path.to_string(), watcher);
-        }
+        self.watchers
+            .lock()
+            .map_err(|_| FabricError::Transport("watchers lock poisoned".into()))?
+            .insert(host_path.to_string(), watcher);
         Ok(root_digest)
     }
 
     async fn watch_external_mutations(&self, host_path: &str) -> FabricResult<Vec<String>> {
         self.require_grant(host_path, false)?;
-        let kernel_events = self.poll_kernel_watch_events(host_path).unwrap_or_default();
+        let kernel_events = self.poll_kernel_watch_events(host_path)?;
         let (new_hashes, new_root) = scan_tree_hashes(Path::new(host_path))?;
 
         let mut adopted = self
@@ -396,14 +399,15 @@ impl HostAdoptionBridge for FabricAdoptBridge {
     }
 }
 
-fn scan_tree_hashes(root: &Path) -> FabricResult<(BTreeMap<String, [u8; 32]>, Digest32)> {
-    if !root.exists() {
-        return Err(FabricError::NotFound(format!(
-            "host adoption path '{}' does not exist",
-            root.display()
-        )));
+fn refuse_missing(root: &Path) -> FabricResult<()> {
+    if root.exists() {
+        return Ok(());
     }
+    Err(FabricError::NotFound(format!("host adoption path '{}' does not exist", root.display())))
+}
 
+fn scan_tree_hashes(root: &Path) -> FabricResult<(BTreeMap<String, [u8; 32]>, Digest32)> {
+    refuse_missing(root)?;
     let mut files = BTreeMap::new();
     if root.is_file() {
         let data = fs::read(root)

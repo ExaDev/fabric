@@ -2,26 +2,74 @@
 //! Guest PID 1 protection, Tier 2 `/run/fabric/pressure.sock` framed `minicbor`
 //! protocol, non-CVM vs. CVM snapshot quiesce/restore state machines, and clone rotation.
 
+#[cfg(target_os = "linux")]
+pub mod active_vcpus;
 #[cfg(unix)]
 pub mod agent;
 #[cfg(unix)]
+pub mod binds;
+#[cfg(target_os = "linux")]
+mod clone;
+#[cfg(unix)]
+mod commands;
+pub mod cvm_restore;
+#[cfg(unix)]
 pub mod devtrap;
 #[cfg(unix)]
-pub mod ebpf;
+pub mod egress;
+#[cfg(unix)]
+pub mod fabric_net;
+#[cfg(target_os = "linux")]
+pub mod freeze;
+#[cfg(unix)]
+pub mod held_connection;
+#[cfg(target_os = "linux")]
+mod host_link;
+#[cfg(target_os = "linux")]
+pub mod intercept;
+#[cfg(unix)]
+pub mod loopback;
+#[cfg(target_os = "linux")]
+pub mod network;
+#[cfg(unix)]
+mod offload_signals;
+#[cfg(unix)]
+pub mod otlp;
+#[cfg(unix)]
+mod own_state;
 #[cfg(unix)]
 pub mod pid1;
+#[cfg(target_os = "linux")]
+pub mod exec_agent;
+#[cfg(target_os = "linux")]
+#[path = "../../fabric-remexec-preload/src/local_programs.rs"]
+mod local_programs;
+#[cfg(target_os = "linux")]
+mod posix_locks;
+#[cfg(unix)]
+pub mod relay;
 #[cfg(unix)]
 pub mod remexec_ctl;
+#[cfg(target_os = "linux")]
+pub mod rootfs;
 #[cfg(unix)]
 pub mod seams;
+#[cfg(unix)]
+pub mod secrets;
+#[cfg(target_os = "linux")]
+pub mod sock_diag;
 pub mod swap;
+#[cfg(target_os = "linux")]
+pub mod template;
 
 use fabric_schema::clock::BootTime;
-use fabric_schema::identity::{EntityId, FabricId, derive_entity_id, derive_wg_vip};
+use fabric_schema::identity::{EntityId, FabricId, MemberId, derive_entity_id, derive_wg_vip};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
 use thiserror::Error;
+
+use cvm_restore::{ColdBootReason, CvmPlatform, CvmRestoreSite, CvmRestored, NtsTier};
 
 pub const PRESSURE_SOCKET_PATH: &str = "/run/fabric/pressure.sock";
 
@@ -33,6 +81,10 @@ pub enum GuestInitError {
     ResidualKeyMaterialPresent,
     #[error("CVM restore rejected: host clock/RNG untrusted in confidential mode")]
     UntrustedHostEntropyInCvm,
+    #[error("confidential VM not attested: {0}")]
+    NotAttested(String),
+    #[error("memory of the confidential VM not imported: {0}")]
+    MemoryNotImported(String),
     #[error("CVM swap anti-rollback AEAD verification failed on page {page_idx}: {reason}")]
     SwapAntiRollbackViolation { page_idx: u64, reason: &'static str },
     #[error("identity derivation error: {0}")]
@@ -90,14 +142,12 @@ pub enum GuestPowerState {
     Running,
     QuiescingForSnapshot,
     Quiesced,
+    /// The memory of a confidential VM is being imported on another machine.
+    ImportingStage0,
+    /// The memory of a confidential VM is given up.
+    AwaitingColdBoot,
     RestoringStage1,
     RestoringStage2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RestoreEntropySource {
-    HostVirtioRngAndClock,
-    HardwareSiliconRdseedAndCvmTsc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,86 +218,183 @@ impl GuestLifecycleMachine {
         })
     }
 
-    /// Restore after snapshot resume enforcing Stage-1/Stage-2 CVM vs. non-CVM invariants.
-    pub fn restore(
-        &mut self,
-        entropy_source: RestoreEntropySource,
-        quote_attested: bool,
-    ) -> Result<Vec<&'static str>, GuestInitError> {
-        if self.state != GuestPowerState::Quiesced {
-            return Err(GuestInitError::InvalidTransition {
-                from: self.state,
-                action: "restore",
-            });
-        }
-        let mut steps = Vec::new();
-        if self.cvm_mode {
-            if self.keys_present {
-                return Err(GuestInitError::ResidualKeyMaterialPresent);
-            }
-            if entropy_source != RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc {
-                return Err(GuestInitError::UntrustedHostEntropyInCvm);
-            }
-            self.state = GuestPowerState::RestoringStage1;
-            steps.push("verify_zero_leftover_keys");
-            steps.push("stage1_silicon_rndaddentropy_rndreseedcrng");
-            steps.push("blkdiscard_ephemeral_swap");
-            steps.push("init_fresh_aead_and_ublk_mkswap");
-            self.swap_active = true;
+    fn expect(&self, state: GuestPowerState, action: &'static str) -> Result<(), GuestInitError> {
+        if self.state == state { Ok(()) } else { Err(GuestInitError::InvalidTransition { from: self.state, action }) }
+    }
 
-            if !quote_attested {
-                return Err(GuestInitError::InvalidTransition {
-                    from: self.state,
-                    action: "stage2_unattested_quote",
-                });
-            }
-            self.state = GuestPowerState::RestoringStage2;
-            steps.push("stage2_verify_quote_nts_reseed");
-            self.keys_present = true;
-            self.wg_up = true;
-        } else {
-            self.state = GuestPowerState::RestoringStage1;
-            steps.push("read_vsock_vmgenid_kvm_clock");
-            steps.push("ptp_kvm_and_rndaddentropy");
-            self.keys_present = true;
-            self.wg_up = true;
+    /// Restore a VM that is not confidential, with the clock and the random numbers of the host.
+    pub fn restore(&mut self) -> Result<Vec<&'static str>, GuestInitError> {
+        self.expect(GuestPowerState::Quiesced, "restore")?;
+        if self.cvm_mode {
+            return Err(GuestInitError::UntrustedHostEntropyInCvm);
         }
+        self.keys_present = true;
+        self.wg_up = true;
         self.state = GuestPowerState::Running;
-        Ok(steps)
+        Ok(vec!["read_vsock_vmgenid_kvm_clock", "ptp_kvm_and_rndaddentropy"])
+    }
+
+    /// Restore a confidential VM on `platform`.
+    ///
+    /// For a new VM this starts with Stage 0: attest it, have the key of the checkpoint released to it, and import the memory. The VM that the snapshot was taken of still has its memory, so no key is released for it. Both then run Stage 1, before anything is sent, and Stage 2, which attests the restored VM.
+    ///
+    /// Without what [`cvm_restore::CvmRestoreSupport::check_import`] asks for, no key is released and the VM waits for [`Self::cold_boot`]. So does one whose import failed, because its key is used up.
+    pub fn restore_cvm(
+        &mut self,
+        site: CvmRestoreSite,
+        platform: &mut dyn CvmPlatform,
+    ) -> Result<CvmRestored, GuestInitError> {
+        self.expect(GuestPowerState::Quiesced, "restore_cvm")?;
+        if !self.cvm_mode {
+            return Err(GuestInitError::InvalidTransition { from: self.state, action: "restore_cvm" });
+        }
+        if self.keys_present {
+            return Err(GuestInitError::ResidualKeyMaterialPresent);
+        }
+        let support = platform.support();
+        let mut steps = Vec::new();
+        match site {
+            CvmRestoreSite::SourceInPlace => {
+                if !support.silicon_reseed_verified {
+                    return Err(GuestInitError::UntrustedHostEntropyInCvm);
+                }
+            }
+            CvmRestoreSite::Target => {
+                let firmware = match support.check_import() {
+                    Ok(firmware) => firmware,
+                    Err(reason) => return Ok(self.give_up_memory(reason)),
+                };
+                let tee = platform.attest()?;
+                let key = platform.release_checkpoint_key(&tee)?;
+                self.state = GuestPowerState::ImportingStage0;
+                if let Err(e) = platform.import_private_memory(firmware, key) {
+                    self.state = GuestPowerState::AwaitingColdBoot;
+                    return Err(e);
+                }
+                steps.extend([
+                    "stage0_attest_target_tee",
+                    "stage0_release_checkpoint_key",
+                    "stage0_import_private_guest_memfd",
+                ]);
+            }
+        }
+        let nts = self.start_attested(platform, &mut steps)?;
+        Ok(CvmRestored::Running { steps, nts })
+    }
+
+    /// Boot a confidential VM whose memory was given up from the files that are committed. It is attested anew, and gets no key of a checkpoint.
+    pub fn cold_boot(
+        &mut self,
+        platform: &mut dyn CvmPlatform,
+    ) -> Result<(Vec<&'static str>, NtsTier), GuestInitError> {
+        self.expect(GuestPowerState::AwaitingColdBoot, "cold_boot")?;
+        let mut steps = vec!["boot_from_committed_files"];
+        let nts = self.start_attested(platform, &mut steps)?;
+        Ok((steps, nts))
+    }
+
+    fn give_up_memory(&mut self, reason: ColdBootReason) -> CvmRestored {
+        self.state = GuestPowerState::AwaitingColdBoot;
+        CvmRestored::NeedsColdBoot(reason)
+    }
+
+    /// Stage 1 and Stage 2. A VM that fails its attestation gets no keys and cannot be restored again.
+    fn start_attested(
+        &mut self,
+        platform: &mut dyn CvmPlatform,
+        steps: &mut Vec<&'static str>,
+    ) -> Result<NtsTier, GuestInitError> {
+        self.state = GuestPowerState::RestoringStage1;
+        steps.extend([
+            "verify_zero_leftover_keys",
+            "stage1_silicon_rndaddentropy_rndreseedcrng",
+            "blkdiscard_ephemeral_swap",
+            "init_fresh_aead_and_ublk_mkswap",
+        ]);
+        self.swap_active = true;
+        self.state = GuestPowerState::RestoringStage2;
+        let nts = platform.attest()?.nts_tier();
+        steps.push(match nts {
+            NtsTier::BoundedByTeeClock => "stage2_verify_quote_nts_reseed",
+            NtsTier::Excluded => "stage2_verify_quote_reseed",
+        });
+        self.keys_present = true;
+        self.wg_up = true;
+        self.state = GuestPowerState::Running;
+        Ok(nts)
     }
 }
 
-/// Rotated clone identity derived when forking or restoring a clone microVM.
+/// Identity that a clone microVM has instead of the one in its snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloneIdentity {
     pub machine_id: String,
+    /// Identity of this clone alone, also among the replicas of one Workload Group.
+    pub member_id: MemberId,
+    /// The entity whose address the clone has: itself, or its Workload Group.
     pub entity_id: EntityId,
     pub wg_vip: Ipv6Addr,
     pub otel_service_instance_id: String,
     pub rotated_at_boot: BootTime,
 }
 
-/// Rotate `/etc/machine-id`, `wg_vip`, and OTel instance identifiers cleanly for cloned guests.
+impl CloneIdentity {
+    /// Variables for every process that starts in the clone from now on.
+    pub fn environment(&self) -> [(&'static str, String); 2] {
+        let member_id = to_hex(&self.member_id.0);
+        let resource = format!(
+            "service.instance.id={},fabric.member_id={member_id}",
+            self.otel_service_instance_id
+        );
+        [(MEMBER_ID_VARIABLE, member_id), ("OTEL_RESOURCE_ATTRIBUTES", resource)]
+    }
+}
+
+/// Environment variable with the [`MemberId`] of the microVM in hexadecimal.
+pub const MEMBER_ID_VARIABLE: &str = "FABRIC_MEMBER_ID";
+
+/// Identity of a standalone fork, which has an address of its own. `new_session_id` is what no other clone has.
 pub fn rotate_clone_identity(
     fabric_id: FabricId,
     hw_pubkey: &[u8],
     new_session_id: &[u8],
 ) -> Result<CloneIdentity, GuestInitError> {
-    let entity_id = derive_entity_id(hw_pubkey, new_session_id)
-        .map_err(|e| GuestInitError::Identity(e.to_string()))?;
-    let wg_vip = derive_wg_vip(fabric_id, &entity_id);
-    let mut mid_hash = blake3::Hasher::new();
-    mid_hash.update(b"fabric/machine-id");
-    mid_hash.update(&entity_id.0);
-    let mid_bytes = mid_hash.finalize();
-    let hex_str = to_hex(&mid_bytes.as_bytes()[0..16]);
-    Ok(CloneIdentity {
-        machine_id: hex_str.clone(),
-        entity_id,
-        wg_vip,
-        otel_service_instance_id: format!("inst-{hex_str}"),
+    let own = clone_entity(hw_pubkey, new_session_id)?;
+    Ok(clone_identity(fabric_id, own, own))
+}
+
+/// Identity of another replica of `workload_group`, which keeps the address of the group and differs from the other replicas in everything else.
+pub fn rotate_replica_identity(
+    fabric_id: FabricId,
+    workload_group: EntityId,
+    hw_pubkey: &[u8],
+    new_session_id: &[u8],
+) -> Result<CloneIdentity, GuestInitError> {
+    let own = clone_entity(hw_pubkey, new_session_id)?;
+    Ok(clone_identity(fabric_id, own, workload_group))
+}
+
+fn clone_entity(hw_pubkey: &[u8], session_id: &[u8]) -> Result<EntityId, GuestInitError> {
+    derive_entity_id(hw_pubkey, session_id).map_err(|e| GuestInitError::Identity(e.to_string()))
+}
+
+/// The identity of the clone `own`, which is reached at the address of `addressed_as`.
+fn clone_identity(fabric_id: FabricId, own: EntityId, addressed_as: EntityId) -> CloneIdentity {
+    let derive = |domain: &[u8]| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(domain);
+        hash.update(&own.0);
+        *hash.finalize().as_bytes()
+    };
+    let machine_id = to_hex(&derive(b"fabric/machine-id")[..16]);
+    CloneIdentity {
+        otel_service_instance_id: format!("inst-{machine_id}"),
+        machine_id,
+        member_id: MemberId(derive(b"fabric/member-id")),
+        entity_id: addressed_as,
+        wg_vip: derive_wg_vip(fabric_id, &addressed_as),
         rotated_at_boot: BootTime::now(),
-    })
+    }
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -370,26 +517,14 @@ mod tests {
         assert!(snap.swapoff_completed);
         assert!(snap.steps_executed.iter().any(|s| s == "swapoff_enomem_safe"));
 
-        // Host clock/RNG must be rejected in CVM mode.
-        assert!(matches!(
-            cvm.restore(RestoreEntropySource::HostVirtioRngAndClock, true),
-            Err(GuestInitError::UntrustedHostEntropyInCvm)
-        ));
-
-        let steps = cvm
-            .restore(RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc, true)
-            .unwrap();
-        assert_eq!(steps[0], "verify_zero_leftover_keys");
-        assert_eq!(steps.last(), Some(&"stage2_verify_quote_nts_reseed"));
-        assert_eq!(cvm.state, GuestPowerState::Running);
+        // The clock and the random numbers of the host are not for a confidential VM.
+        assert_eq!(cvm.restore(), Err(GuestInitError::UntrustedHostEntropyInCvm));
 
         // Non-CVM flow uses host vsock / VMGENID / PTP_KVM cleanly.
         let mut non_cvm = GuestLifecycleMachine::new(false);
         assert!(non_cvm.prepare_snapshot().unwrap().keys_zeroized);
-        let nc_steps = non_cvm
-            .restore(RestoreEntropySource::HostVirtioRngAndClock, false)
-            .unwrap();
-        assert!(nc_steps.contains(&"read_vsock_vmgenid_kvm_clock"));
+        assert!(non_cvm.restore().unwrap().contains(&"read_vsock_vmgenid_kvm_clock"));
+        assert_eq!(non_cvm.state, GuestPowerState::Running);
 
         // Clone rotation gives distinct machine-id & wg_vip.
         let fid = FabricId([1, 2, 3, 4, 5]);
@@ -398,6 +533,8 @@ mod tests {
         assert_ne!(id1.machine_id, id2.machine_id);
         assert_ne!(id1.wg_vip, id2.wg_vip);
         assert_eq!(id1.machine_id.len(), 32);
+        assert_ne!(id1.member_id, id2.member_id);
+        assert_ne!(id1.environment(), id2.environment());
 
         // PressureMessage minicbor round-trip.
         let msg = PressureMessage::MemoryPressure {
@@ -407,5 +544,23 @@ mod tests {
         let encoded = minicbor::to_vec(&msg).unwrap();
         let decoded: PressureMessage = minicbor::decode(&encoded).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn a_replica_keeps_the_address_of_its_group_and_nothing_else() {
+        let fabric = FabricId([1, 2, 3, 4, 5]);
+        let first = rotate_clone_identity(fabric, b"hw", b"first").unwrap();
+        let replica = |session| {
+            rotate_replica_identity(fabric, first.entity_id, b"hw", session).unwrap()
+        };
+        let (second, third) = (replica(b"second"), replica(b"third"));
+        for (one, other) in [(&first, &second), (&second, &third)] {
+            assert_eq!((one.wg_vip, one.entity_id), (other.wg_vip, other.entity_id));
+            assert_ne!(one.member_id, other.member_id);
+            assert_ne!(one.machine_id, other.machine_id);
+            assert_ne!(one.otel_service_instance_id, other.otel_service_instance_id);
+        }
+        let fork = rotate_clone_identity(fabric, b"hw", b"second").unwrap();
+        assert_ne!(fork.wg_vip, second.wg_vip);
     }
 }

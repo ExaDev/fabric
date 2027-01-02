@@ -1,13 +1,15 @@
 //! Unit tests for `core.vmm` FDT, feature masking, cross-OS gates, GICv3 snapshots, and RAM paging.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, CORE_VMM_RAM_BASE_GPA, CORE_VMM_SNAPSHOT_MAGIC,
     CoreVmmHostProfile, CoreVmmSnapshot, GicV3Snapshot, MotherboardDeviceSnapshot,
-    validate_core_vmm_migration_pair,
+    GuestTimerSource, validate_core_vmm_migration_pair,
 };
+use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
 use fabric_schema::identity::{FabricId, HostId, derive_entity_id};
 use fabric_schema::runtime::{
     ArtifactRoot, AttestationProfile, CheckpointAbi, LivenessAndIdleSource, MediaType,
@@ -18,6 +20,7 @@ use fabric_traits::{ExecutionRuntime, RuntimeClaimSpec};
 use crate::core_vmm::devices::GicSpiShadow;
 use crate::core_vmm::driver::CoreVmmRuntime;
 use crate::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
+use crate::core_vmm::host_tree::HostTree;
 use crate::core_vmm::memory::{CoreVmmMemory, InMemoryRamPager};
 
 #[test]
@@ -126,6 +129,18 @@ fn arm64_feature_baseline_and_cross_os_gates() {
     assert_eq!(geom.dczva_block_bytes, 64);
     assert!(!geom.dczva_prohibited);
 
+    let features = UntrappedFeatures { ssbs: 0, late: Some(LateIdRegs::default()) };
+    let cpu = Arm64HostCpu {
+        silicon: "apple:1".into(),
+        os_version: "macos 27.0".into(),
+        ctr_el0: 0x8444_c004,
+        clidr_el1: 0,
+        max_ipa_bits: 36,
+        max_vcpus: 64,
+        midr_writable: false,
+        present: features,
+        visible: features,
+    };
     let mac = CoreVmmHostProfile {
         os: "macos".into(),
         arch: "aarch64".into(),
@@ -136,6 +151,8 @@ fn arm64_feature_baseline_and_cross_os_gates() {
         host_dax_enabled: false,
         supported: true,
         id_aa64: san,
+        host_cpu: Some(cpu.clone()),
+        guest_cpu: Some(cpu.guest(2, 36)),
     };
     let mut lin = mac.clone();
     lin.os = "linux".into();
@@ -143,54 +160,59 @@ fn arm64_feature_baseline_and_cross_os_gates() {
     lin.cntfrq_hz = 1_000_000_000;
 
     // Cross-OS Linux guest passes with DAX off.
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, false).is_ok());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ParavirtualTimer).is_ok());
     // Non-Linux Level 0 guest rejects mismatched CNTFRQ_EL0.
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, true).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ArchitecturalCounter).is_err());
     // Cross-page-size with DAX enabled fails closed.
     let mut lin_dax = lin.clone();
     lin_dax.host_dax_enabled = true;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, GuestTimerSource::ParavirtualTimer).is_err());
     // 64 KiB Linux host fails closed.
     let mut lin_64k = lin.clone();
     lin_64k.host_page_size = 65_536;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, GuestTimerSource::ParavirtualTimer).is_err());
+    // A pair that does not tell what the guest was given, or what the destination has, fails closed.
+    let untold = CoreVmmHostProfile { guest_cpu: None, ..mac.clone() };
+    assert!(validate_core_vmm_migration_pair(&untold, &lin, GuestTimerSource::ParavirtualTimer).unwrap_err().contains("source"));
+    let untold = CoreVmmHostProfile { host_cpu: None, ..lin.clone() };
+    assert!(validate_core_vmm_migration_pair(&mac, &untold, GuestTimerSource::ParavirtualTimer).unwrap_err().contains("destination"));
+    // The guest of the source is what has to fit, not the processors of the source.
+    let mut few_vcpus = lin.clone();
+    few_vcpus.host_cpu = Some(Arm64HostCpu { max_vcpus: 1, ..cpu });
+    assert!(validate_core_vmm_migration_pair(&mac, &few_vcpus, GuestTimerSource::ParavirtualTimer).unwrap_err().contains("2 vCPUs"));
     // Cache geometry mismatch fails closed.
     let mut lin_diff_cache = lin;
     lin_diff_cache.cache_geometry.dcache_line_bytes = 128;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_diff_cache, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_diff_cache, GuestTimerSource::ParavirtualTimer).is_err());
 }
 
 #[test]
 fn memory_pin_shadow_live_exclusion_and_remote_paging() {
     let mem = CoreVmmMemory::new_mock(64 * 1024);
-    let pager = InMemoryRamPager::default();
+    mem.attach_pager(Arc::new(InMemoryRamPager::default())).unwrap();
     let gpa = CORE_VMM_RAM_BASE_GPA + 8192;
     let payload = [0x5au8; 4096];
     mem.write_guest(gpa, &payload).unwrap();
 
     // Eviction denied when DMA-pinned.
     let guard = mem.pin_range(gpa, 128).unwrap();
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     drop(guard);
 
     // Eviction denied when shadow_live is active.
     mem.set_shadow_live_active(true);
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     mem.set_shadow_live_active(false);
 
     // Eviction denied on non-wired / WAN links.
     mem.set_wired_link_ok(false);
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     mem.set_wired_link_ok(true);
 
-    // Evict -> zeroed in mock backing -> fault-in restores exact bytes.
-    mem.evict_4kb_page(gpa, &pager).unwrap();
+    // Evict -> the backing is gone -> prefault restores the exact bytes.
+    mem.evict_page(gpa).unwrap();
     assert!(mem.is_page_evicted(gpa));
-    let mut zero_check = [0u8; 4096];
-    mem.read_guest(gpa, &mut zero_check).unwrap();
-    assert!(zero_check.iter().all(|&b| b == 0));
-
-    assert_eq!(mem.prefault_all_evicted(&pager).unwrap(), 1);
+    assert_eq!(mem.prefault_all_evicted().unwrap(), 1);
     assert!(!mem.is_page_evicted(gpa));
     let mut restored = [0u8; 4096];
     mem.read_guest(gpa, &mut restored).unwrap();
@@ -228,6 +250,8 @@ fn gic_spi_shadow_and_snapshot_cbor_roundtrip() {
             host_dax_enabled: false,
             supported: true,
             id_aa64: Arm64FeatureBaseline::default(),
+            host_cpu: None,
+            guest_cpu: None,
         },
         effective_baseline: Arm64FeatureBaseline::default(),
         vcpus: Vec::new(),
@@ -305,21 +329,25 @@ fn fdt_prepends_guards_before_level0_init_args() {
     assert!(idx_clk < idx_dash);
 }
 
+fn tree(dir: &Path) -> HostTree {
+    HostTree::open(dir, false).unwrap()
+}
+
 #[test]
 fn virtiofs_resolves_deterministic_inode_on_fresh_instance() {
     let dir = std::env::temp_dir().join(format!("fabric-vfs-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("marker.txt");
-    std::fs::write(&marker, b"HELLO").unwrap();
+    let marker = Path::new("marker.txt");
+    std::fs::write(dir.join(marker), b"HELLO").unwrap();
 
-    let fs1 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
-    let ino1 = fs1.deterministic_inode_for(&marker);
+    let fs1 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", tree(&dir));
+    let ino1 = fs1.deterministic_inode_for(marker);
     assert!(ino1 >= 2);
 
-    let mut fs2 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
+    let mut fs2 = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", tree(&dir));
     let resolved = fs2.resolve_inode(ino1);
-    assert_eq!(resolved.as_deref(), Some(marker.as_path()));
+    assert_eq!(resolved.as_deref(), Some(marker));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -348,7 +376,7 @@ fn virtiofs_fuse_create_and_mkdir_use_linux_offsets() {
     let dir = std::env::temp_dir().join(format!("fabric-vfs-create-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut dev = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", &dir);
+    let mut dev = crate::core_vmm::virtio::VirtioFsDevice::new("workspace", tree(&dir));
 
     let mut create_req = Vec::new();
     create_req.extend_from_slice(&0u32.to_le_bytes()); // len (unused by handle_fuse)

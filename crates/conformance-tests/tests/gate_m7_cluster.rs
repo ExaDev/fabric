@@ -21,6 +21,7 @@ async fn gate_m7_three_daemon_cluster_cas_replication_exec_and_restart() {
     let dir1 = tempfile::tempdir().unwrap();
     let dir2 = tempfile::tempdir().unwrap();
     let dir3 = tempfile::tempdir().unwrap();
+    conformance_tests::found_one_fabric([&dir1, &dir2, &dir3]);
 
     let sock1 = dir1.path().join("fabricd.sock");
     let sock2 = dir2.path().join("fabricd.sock");
@@ -220,6 +221,7 @@ async fn gate_m7_three_daemon_cluster_cas_replication_exec_and_restart() {
         d1.listen_addr(),
         &sock1,
     );
+    assert!(unit.contains("Delegate=yes"));
     assert!(unit.contains("[Service]") && unit.contains("ExecStart=/usr/local/bin/fabricd"));
 
     let plist = render_launchd_plist(

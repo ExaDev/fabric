@@ -2,7 +2,7 @@
 //! Tier C Native OCI Runtime (`FabricOciRuntime`) implementing [`ContainerRuntime`].
 //!
 //! Maps OCI images (`eStargz`/`Nydus` EROFS DAX vs CVM `dm-verity` vs `CONFIG_FUSE_IO_URING`),
-//! optional OCI-packaged `StackRelease` bundles (delegated to Tier A `ControlQuorum`),
+//! optional OCI-packaged `StackRelease` bundles (delegated to Tier A `QuorumStore`),
 //! BuildKit `nlink == 1` unshared `tmpfs` secrets (`nosuid,nodev,noexec`), `-EXDEV` `emptyDir`
 //! separation, live ConfigMap/Secret swaps, $O(1)$ Merkle `docker commit`, and `1 Pod = 1 microVM`
 //! cleanly onto Tiers A and B without leaking OCI types down into Tier A.
@@ -12,8 +12,6 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fabric_checkpoint::CAS_CHUNK_BYTES;
-use fabric_control::ControlQuorum;
 use fabric_schema::identity::{EntityId, FabricId, HostId, derive_entity_id, derive_wg_vip};
 use fabric_schema::lease::{
     Digest32, SecretHandlingPolicy, StackEdgeSpec, StackNodeSpec, StackReleaseSpec,
@@ -167,22 +165,24 @@ struct OciRuntimeState {
 }
 
 /// Tier C OCI/Containerd/Kubernetes bridge implementing [`ContainerRuntime`].
-#[derive(Debug)]
 pub struct FabricOciRuntime {
-    quorum: Arc<ControlQuorum>,
+    releases: Arc<dyn QuorumStore>,
+    routes: Arc<dyn RouteTableSync>,
     inner: Mutex<OciRuntimeState>,
 }
 
 impl FabricOciRuntime {
+    /// `releases` admits the stack bundles that are imported. `routes` is the route table of the host, which reserves the published ports.
     pub fn new(
-        quorum: Arc<ControlQuorum>,
+        releases: Arc<dyn QuorumStore>,
+        routes: Arc<dyn RouteTableSync>,
         local_host: HostId,
         fabric_id: FabricId,
         artifact_policy: OciArtifactPolicy,
     ) -> Self {
-        let _chunk_bytes_check = CAS_CHUNK_BYTES;
         Self {
-            quorum,
+            releases,
+            routes,
             inner: Mutex::new(OciRuntimeState {
                 local_host,
                 fabric_id,
@@ -368,7 +368,7 @@ impl ContainerRuntime for FabricOciRuntime {
             edges,
         };
         // Delegate validation & admission directly to Tier A QuorumStore (no OCI leakage!).
-        let _topo = self.quorum.admit_stack_release(&spec).await?;
+        let _topo = self.releases.admit_stack_release(&spec).await?;
         Ok(spec)
     }
 
@@ -502,7 +502,7 @@ impl ContainerRuntime for FabricOciRuntime {
             LoopbackScope::MeshShared => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         };
         let _ = self
-            .quorum
+            .routes
             .publish_bind(
                 entity_id,
                 EndpointTuple::Ip {

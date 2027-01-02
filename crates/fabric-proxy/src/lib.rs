@@ -1,24 +1,35 @@
 #![forbid(unsafe_code)]
-//! Tier B session sleep proxy (`SessionProxyController`):
+//! Tier A session sleep proxy (`SessionProxyController`):
 //! - `ActiveBusy <-> ActiveIdle <-> Dormant` lifecycle driven by `LivenessAndIdleSource` + `BootTime`
 //! - Single-flight `< 10 ms` `HRW(wg_vip, epoch)` dormant wake
 //! - 1-RTT keyed BLAKE3 `STREAM_RESUME` proxy recovery buffer
-//! - `HRW(trigger_id, fire_slot)` scheduled trigger claiming (`PENDING -> CLAIMED -> COMPLETED`)
+//! - Egress gateway that adds the credentials of microVMs ([`egress`])
 //! - `CoDel` AQM sojourn evaluator & diagnostic packet `tap` observer
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv6Addr;
 use std::sync::Mutex;
 
+pub mod egress;
+pub mod ingress;
 pub mod live_server;
 pub mod session_attach;
+mod tls;
 
 use fabric_schema::clock::BootTime;
+use fabric_schema::guest_rpc::compute_stream_resume_mac;
 use fabric_schema::identity::{EntityId, HostId};
 use fabric_schema::runtime::LivenessAndIdleSource;
 use serde::{Deserialize, Serialize};
 
-/// Session operational state managed by the Tier B sleep proxy.
+/// Whether `name` can be a segment of a path and a file name as it is.
+pub fn is_route_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Session operational state managed by the sleep proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProxyLifecycleState {
     ActiveBusy,
@@ -46,14 +57,6 @@ struct ProxyStreamBuffer {
     unacked_frames: Vec<(u64, Vec<u8>)>,
 }
 
-/// Lifecycle state for an `HRW(trigger_id, fire_slot)` scheduled trigger claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TriggerClaimState {
-    Pending,
-    Claimed(HostId),
-    Completed(HostId),
-}
-
 /// `CoDel` AQM packet verdict over `CLOCK_BOOTTIME` queue sojourn time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoDelVerdict {
@@ -74,10 +77,8 @@ pub struct PacketTapSample {
 
 #[derive(Debug)]
 struct ProxyState {
-    local_host_id: HostId,
     sessions: BTreeMap<EntityId, TrackedSession>,
     streams: BTreeMap<[u8; 16], ProxyStreamBuffer>,
-    triggers: BTreeMap<([u8; 16], u64), TriggerClaimState>,
     codel_target_ms: u64,
     codel_interval_ms: u64,
     codel_first_above_boot: Option<BootTime>,
@@ -85,21 +86,18 @@ struct ProxyState {
     tap_capacity: usize,
 }
 
-/// Stateful Tier B L4/L7 sleep proxy controller.
+/// Stateful L4/L7 sleep proxy controller.
 #[derive(Debug)]
 pub struct SessionProxyController {
     inner: Mutex<ProxyState>,
 }
 
-impl SessionProxyController {
-    /// Construct a new proxy bound to `local_host_id`.
-    pub fn new(local_host_id: HostId) -> Self {
+impl Default for SessionProxyController {
+    fn default() -> Self {
         Self {
             inner: Mutex::new(ProxyState {
-                local_host_id,
                 sessions: BTreeMap::new(),
                 streams: BTreeMap::new(),
-                triggers: BTreeMap::new(),
                 codel_target_ms: 5,
                 codel_interval_ms: 100,
                 codel_first_above_boot: None,
@@ -108,7 +106,9 @@ impl SessionProxyController {
             }),
         }
     }
+}
 
+impl SessionProxyController {
     /// Register a tracked workload/service session with its `LivenessAndIdleSource`.
     pub fn register_session(
         &self,
@@ -243,13 +243,9 @@ impl SessionProxyController {
         Ok((winner, was_in_flight))
     }
 
-    /// Compute keyed BLAKE3 `STREAM_RESUME` authenticator for 1-RTT reconnects.
+    /// The `STREAM_RESUME` authenticator that the peer of the stream computes, from the definition that this crate shares with the guest agent.
     pub fn compute_resume_mac(session_key: &[u8; 32], stream_id: &[u8; 16], ack_seq: u64) -> [u8; 32] {
-        let mut h = blake3::Hasher::new_keyed(session_key);
-        h.update(b"fabric/proxy_stream_resume/v1");
-        h.update(stream_id);
-        h.update(&ack_seq.to_le_bytes());
-        *h.finalize().as_bytes()
+        compute_stream_resume_mac(session_key, stream_id, ack_seq)
     }
 
     /// Register or queue outbound stream bytes in proxy 1-RTT recovery buffer.
@@ -293,53 +289,6 @@ impl SessionProxyController {
         st.highest_acked_seq = st.highest_acked_seq.max(ack_seq);
         st.unacked_frames.retain(|(s, _)| *s > st.highest_acked_seq);
         Ok(st.unacked_frames.clone())
-    }
-
-    /// Deterministically elect single owner for `(trigger_id, fire_slot)` via `HRW(trigger_id, fire_slot)`
-    /// and advance state `Pending -> Claimed -> Completed`.
-    pub fn try_claim_and_complete_trigger(
-        &self,
-        trigger_id: [u8; 16],
-        fire_slot: u64,
-        proxies: &[HostId],
-    ) -> Result<Option<TriggerClaimState>, String> {
-        if proxies.is_empty() {
-            return Err("no proxy candidates for trigger HRW".into());
-        }
-        let mut best: Option<(u64, HostId)> = None;
-        for &p in proxies {
-            let mut h = blake3::Hasher::new();
-            h.update(b"fabric/hrw_trigger/v1");
-            h.update(&trigger_id);
-            h.update(&fire_slot.to_le_bytes());
-            h.update(&p.0);
-            let dig = h.finalize();
-            let score = u64::from_le_bytes(dig.as_bytes()[0..8].try_into().unwrap_or([0; 8]));
-            match best {
-                None => best = Some((score, p)),
-                Some((bs, bp)) if score > bs || (score == bs && p < bp) => best = Some((score, p)),
-                _ => {}
-            }
-        }
-        let owner = best.map(|(_, h)| h).ok_or_else(|| "empty proxies".to_string())?;
-        let mut g = self.inner.lock().map_err(|_| "proxy lock poisoned".to_string())?;
-        if owner != g.local_host_id {
-            return Ok(None);
-        }
-        let slot = g
-            .triggers
-            .entry((trigger_id, fire_slot))
-            .or_insert(TriggerClaimState::Pending);
-        match *slot {
-            TriggerClaimState::Pending => {
-                *slot = TriggerClaimState::Claimed(owner);
-                *slot = TriggerClaimState::Completed(owner);
-                Ok(Some(*slot))
-            }
-            already @ (TriggerClaimState::Claimed(_) | TriggerClaimState::Completed(_)) => {
-                Ok(Some(already))
-            }
-        }
     }
 
     /// Evaluate packet queue sojourn with `CoDel` AQM and record a non-intrusive `tap` sample.
@@ -409,10 +358,10 @@ mod tests {
     }
 
     #[test]
-    fn sleep_proxy_lifecycle_1rtt_resume_hrw_trigger_and_codel() {
+    fn sleep_proxy_lifecycle_1rtt_resume_and_codel() {
         let h1 = host(1);
         let h2 = host(2);
-        let proxy = SessionProxyController::new(h1);
+        let proxy = SessionProxyController::default();
         let ent = EntityId([0xAA; 32]);
         let vip: Ipv6Addr = "fd00:1::10".parse().unwrap();
 
@@ -449,19 +398,6 @@ mod tests {
         let replayed = proxy.resume_stream_1rtt(sid, &mac, 1).unwrap();
         assert_eq!(replayed, vec![(2, b"two".to_vec())]);
 
-        // HRW trigger claim: find a proxy matching the winner and assert COMPLETED once.
-        let trig = [0x44; 16];
-        let candidates = vec![h1, h2];
-        let p2 = SessionProxyController::new(h2);
-        let c1 = proxy
-            .try_claim_and_complete_trigger(trig, 10, &candidates)
-            .unwrap();
-        let c2 = p2
-            .try_claim_and_complete_trigger(trig, 10, &candidates)
-            .unwrap();
-        // Exactly one proxy owns the slot and transitions Pending -> Claimed -> Completed!
-        assert_ne!(c1.is_some(), c2.is_some());
-
         // CoDel AQM + tap.
         assert_eq!(
             proxy.inspect_and_enqueue_codel(
@@ -484,5 +420,25 @@ mod tests {
             CoDelVerdict::MarkEcn
         );
         assert_eq!(proxy.tap_samples().len(), 2);
+    }
+
+    #[test]
+    fn a_stream_resumes_with_the_mac_that_a_wire_mesh_peer_computes() {
+        let proxy = SessionProxyController::default();
+        let (stream_id, session_key, ack_seq) = ([0x33; 16], [0x99; 32], 1_u64);
+        proxy.buffer_stream_frame(stream_id, session_key, 1, b"one".to_vec());
+        proxy.buffer_stream_frame(stream_id, session_key, 2, b"two".to_vec());
+
+        // Built from the literal domain, so a change of the shared function cannot hide a mismatch.
+        let mac_under = |domain: &[u8]| {
+            let input = [domain, &stream_id[..], &ack_seq.to_le_bytes()[..]].concat();
+            *blake3::keyed_hash(&session_key, &input).as_bytes()
+        };
+        let another_domain = mac_under(b"fabric/proxy_stream_resume/v1");
+        assert!(proxy.resume_stream_1rtt(stream_id, &another_domain, ack_seq).is_err());
+        assert_eq!(
+            proxy.resume_stream_1rtt(stream_id, &mac_under(b"wire-mesh/stream-resume/v1"), ack_seq),
+            Ok(vec![(2, b"two".to_vec())])
+        );
     }
 }

@@ -4,12 +4,15 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::{DaemonProtectionPolicy, PRESSURE_SOCKET_PATH, PressureMessage};
+use fabric_schema::guest_rpc::{ACTIVE_VCPUS_FLAG, NETWORK_GIVEN};
 use fabric_schema::runtime::{
     GUEST_RUN_EXIT_PREFIX, GUEST_RUN_STDERR_PREFIX, GUEST_RUN_STDOUT_PREFIX, GuestRunSpec,
 };
@@ -29,6 +32,10 @@ pub struct KernelCmdlineFlags {
     pub rootfs_dev: Option<String>,
     /// `fabric.epoch=<unix_secs>`: host UTC epoch seconds to initialize guest `CLOCK_REALTIME`.
     pub epoch_secs: Option<u64>,
+    /// [`NETWORK_GIVEN`]: leave the interfaces alone until the host says what they are.
+    pub network_given: bool,
+    /// [`ACTIVE_VCPUS_FLAG`]: how many of the vCPUs everything in the guest uses.
+    pub active_vcpus: Option<u32>,
 }
 
 impl Default for KernelCmdlineFlags {
@@ -42,6 +49,8 @@ impl Default for KernelCmdlineFlags {
             workspace_tag: "workspace".to_string(),
             rootfs_dev: None,
             epoch_secs: None,
+            network_given: false,
+            active_vcpus: None,
         }
     }
 }
@@ -54,6 +63,8 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
             out.cvm = true;
         } else if tok == "fabric.selftest=poweroff" {
             out.selftest_poweroff = true;
+        } else if tok == NETWORK_GIVEN {
+            out.network_given = true;
         } else if tok == "fabric.mode=daemon" {
             out.daemon_mode = true;
         } else if let Some(tag) = tok.strip_prefix("fabric.workspace_tag=") {
@@ -68,6 +79,8 @@ pub fn parse_guest_flags(cmdline: &str, args: &[String]) -> KernelCmdlineFlags {
             if let Ok(secs) = ep.parse::<u64>() {
                 out.epoch_secs = Some(secs);
             }
+        } else if let Some(count) = tok.strip_prefix(ACTIVE_VCPUS_FLAG) {
+            out.active_vcpus = count.parse().ok();
         } else if let Some(path) = tok.strip_prefix("fabric.run=") {
             if !path.is_empty() {
                 out.run_spec = Some(PathBuf::from(path));
@@ -381,7 +394,15 @@ fn configure_workload_cgroup_memory_headroom() {
 }
 
 #[cfg(target_os = "linux")]
-fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result<()> {
+fn use_vcpus(count: Option<u32>) {
+    // The host holds the guest to the time of as many processors in any case.
+    if let Some(Err(e)) = count.map(crate::active_vcpus::set_active_vcpus) {
+        eprintln!("use only some of the vCPUs: {e}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool, active_vcpus: Option<u32>) -> io::Result<()> {
     use rustix::mount::{MountFlags, mount, mount_bind};
 
     let dev_path = Path::new(dev);
@@ -477,6 +498,7 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
     }
     let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
     configure_workload_cgroup_memory_headroom();
+    use_vcpus(active_vcpus);
 
     // Launch stock openssh-server using a RAM-only sshd_config that enables fail-open LD_PRELOAD
     // depth-1 offloading without touching /etc/ssh/sshd_config on the persistent rootfs disk.
@@ -484,12 +506,15 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
         let _ = fs::create_dir_all("/run/sshd");
         let sshd_cfg = Path::new("/run/fabric/sshd_config");
         let preload_line = if Path::new("/run/fabric/lib/libfabric_remexec_preload.so").is_file() {
-            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib LD_PRELOAD=/run/fabric/lib/libfabric_remexec_preload.so\n"
+            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib LD_PRELOAD=/run/fabric/lib/libfabric_remexec_preload.so"
         } else {
-            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib\n"
+            "SetEnv PATH=/run/fabric/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/run/fabric/lib"
         };
+        let telemetry = crate::otlp::endpoint_variable()
+            .map(|(name, value)| format!(" {name}={value}"))
+            .unwrap_or_default();
         let cfg_body = format!(
-            "Include /etc/ssh/sshd_config\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nPasswordAuthentication no\nUsePAM no\n{preload_line}"
+            "Include /etc/ssh/sshd_config\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nPasswordAuthentication no\nUsePAM no\n{preload_line}{telemetry}\n"
         );
         let args: &[&str] = if fs::write(sshd_cfg, cfg_body).is_ok() {
             &["-D", "-e", "-f", "/run/fabric/sshd_config"]
@@ -518,7 +543,7 @@ fn switch_to_persistent_rootfs(dev: &str, workspace_mounted: bool) -> io::Result
 }
 
 #[cfg(not(target_os = "linux"))]
-fn switch_to_persistent_rootfs(dev: &str, _workspace_mounted: bool) -> io::Result<()> {
+fn switch_to_persistent_rootfs(dev: &str, _workspace_mounted: bool, _active_vcpus: Option<u32>) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!("persistent ext4 rootfs ({dev}) requires Linux"),
@@ -541,6 +566,9 @@ fn stage_in_ram_fabric_seams() {
     let stub_path = Path::new(crate::seams::FABRIC_STUB_EXEC_PATH);
     if init_path.is_file() && fs::copy(init_path, stub_path).is_ok() {
         let _ = fs::set_permissions(stub_path, fs::Permissions::from_mode(0o755));
+    }
+    if let Err(e) = fs::copy("/bin/busybox", crate::seams::FABRIC_BUSYBOX_PATH) {
+        eprintln!("stage busybox: {e}");
     }
     for tool in ["fabric-offload", "fabric-ctl", "fabric-gpu", "fabric-pool", "nvidia-smi", "stub-exec"] {
         let link_path = Path::new(crate::seams::FABRIC_BIN_DIR).join(tool);
@@ -565,10 +593,21 @@ fn stage_in_ram_fabric_seams() {
         let _ = fs::set_permissions(&preload_dst, fs::Permissions::from_mode(0o755));
     }
 
-    let ebpf_src = Path::new("/lib/fabric/sockbridge-ebpf.o");
-    let ebpf_dst = Path::new(crate::seams::FABRIC_LIB_DIR).join("sockbridge-ebpf.o");
-    if ebpf_src.is_file() {
-        let _ = fs::copy(ebpf_src, &ebpf_dst);
+    let handoff_src = Path::new("/lib/fabric/fabric-stub-exec");
+    let handoff_dst = Path::new(crate::intercept::HANDOFF_STUB_PATH);
+    if handoff_src.is_file() && fs::copy(handoff_src, handoff_dst).is_ok() {
+        let _ = fs::set_permissions(handoff_dst, fs::Permissions::from_mode(0o755));
+    }
+
+    for object in [crate::loopback::PROGRAMS_OBJECT, crate::loopback::UNIX_CONNECT_OBJECT] {
+        let bundled = Path::new(crate::loopback::BUNDLED_LIB_DIR).join(object);
+        // A bundle may be built without the BPF programs, which the loopback bridge then reports.
+        if bundled.is_file() {
+            let staged = Path::new(crate::seams::FABRIC_LIB_DIR).join(object);
+            if let Err(error) = fs::copy(&bundled, &staged) {
+                eprintln!("staging {}: {error}", bundled.display());
+            }
+        }
     }
 
     let nbd_src = Path::new("/lib/modules/nbd.ko");
@@ -598,21 +637,26 @@ fn stage_in_ram_fabric_seams() {
     let _ = fs::write("/etc/resolv.conf", "nameserver 127.0.0.53\noptions edns0\n");
 }
 
+/// Ask for an address on the interface that is not that of the fabric, if there is one. What it had goes. It is no error when nobody offers an address.
+///
+/// # Errors
+///
+/// The programs for it cannot be started.
 #[cfg(target_os = "linux")]
-fn configure_guest_virtio_net() {
-    let _ = std::process::Command::new("/bin/busybox")
-        .args(["ifconfig", "lo", "127.0.0.1", "netmask", "255.0.0.0", "up"])
-        .status();
-    if Path::new("/sys/class/net/eth0").exists() {
-        let _ = std::process::Command::new("/bin/busybox")
-            .args(["ifconfig", "eth0", "up"])
-            .status();
-        let _ = std::process::Command::new("/bin/busybox")
-            .args([
-                "udhcpc", "-f", "-q", "-n", "-t", "6", "-T", "1", "-i", "eth0", "-s", "/init",
-            ])
-            .status();
+pub(crate) fn configure_guest_virtio_net() -> io::Result<()> {
+    // Nothing answers DHCP on the interface of the fabric, whose address comes from the host.
+    let has_dhcp = |name| matches!(crate::fabric_net::is_fabric_nic(name), Ok(false));
+    if has_dhcp("eth0") {
+        // Both were staged before the root file system of the guest took the place of the initramfs.
+        let busybox = crate::seams::FABRIC_BUSYBOX_PATH;
+        std::process::Command::new(busybox).args(["ifconfig", "eth0", "up"]).status()?;
+        let handler = crate::seams::FABRIC_STUB_EXEC_PATH;
+        fs::metadata(handler)?;
+        std::process::Command::new(busybox)
+            .args(["udhcpc", "-f", "-q", "-n", "-t", "6", "-T", "1", "-i", "eth0", "-s", handler])
+            .status()?;
     }
+    Ok(())
 }
 
 /// Run the guest init lifecycle: early mounts when PID 1, `pressure.sock` listener, readiness banner.
@@ -645,7 +689,14 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             stage_in_ram_fabric_seams();
-            configure_guest_virtio_net();
+            if let Err(e) = crate::network::bring_up_loopback() {
+                eprintln!("loopback interface: {e}");
+            }
+            if !flags.network_given {
+                if let Err(e) = configure_guest_virtio_net() {
+                    eprintln!("ask for an address: {e}");
+                }
+            }
         }
         ws
     } else {
@@ -653,8 +704,13 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
     };
 
     if flags.daemon_mode && (is_pid1 || force_pid1) {
+        // Before sshd starts, which hands the OTLP endpoint to its sessions. The host must not read the telemetry or the requests of a confidential guest.
+        if !flags.cvm {
+            crate::otlp::start_in_guest();
+            crate::egress::start_in_guest();
+        }
         if let Some(ref dev) = flags.rootfs_dev {
-            switch_to_persistent_rootfs(dev, workspace_mounted)?;
+            switch_to_persistent_rootfs(dev, workspace_mounted, flags.active_vcpus)?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -671,14 +727,33 @@ pub fn run_guest_init(args: &[String]) -> io::Result<()> {
                 }
                 let _ = fs::create_dir_all("/sys/fs/cgroup/fabric-workloads");
                 configure_workload_cgroup_memory_headroom();
+                use_vcpus(flags.active_vcpus);
+            }
+            // A command with a mount namespace of its own takes the later mounts of the guest, such as binds, only from a shared one.
+            use rustix::mount::{MountPropagationFlags, mount_change};
+            let shared = MountPropagationFlags::SHARED | MountPropagationFlags::REC;
+            if let Err(e) = mount_change("/", shared) {
+                eprintln!("share later mounts: {e}");
+            }
+            let controller = Arc::new(crate::remexec_ctl::Controller::from_env());
+            let hooked = crate::intercept::register_programs().and_then(|hooked| {
+                if hooked {
+                    let socket = Path::new(crate::intercept::HANDOFF_SOCKET_PATH);
+                    crate::exec_agent::spawn_exec_agent(socket, Arc::clone(&controller))?;
+                }
+                Ok(hooked)
+            });
+            match hooked {
+                Ok(true) => println!("FABRIC_GUEST_EXEC_HOOK ready"),
+                Ok(false) => {}
+                Err(e) => eprintln!("exec hook: {e}"),
             }
             crate::seams::register_foreign_binfmt_misc();
             crate::seams::spawn_guest_dns_proxy();
-            crate::ebpf::spawn_sockbridge_ebpf();
-            crate::remexec_ctl::spawn_remexec_listener();
-            crate::seams::spawn_cluster_headroom_poller();
-            crate::swap::spawn_remote_nbd_swap();
-            crate::seams::spawn_loopback_mesh_thread();
+            crate::remexec_ctl::spawn_remexec_listener(Arc::clone(&controller));
+            crate::seams::spawn_cluster_headroom_poller(controller);
+            crate::swap::spawn_remote_swap();
+            crate::loopback::spawn_loopback_mesh_thread();
             crate::devtrap::spawn_devtrap_supervisor();
             crate::seams::spawn_gpu_sysfs_discovery();
         }
@@ -794,23 +869,28 @@ fn run_vsock_daemon_loop(is_pid1: bool, workspace_mounted: bool, kernel: &str) -
             return Ok(());
         }
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let tx = shutdown_tx.clone();
                 let k = kernel.to_string();
                 std::thread::spawn(move || {
-                    let _ = crate::agent::serve_guest_agent_stream(
+                    let served = crate::agent::serve_guest_agent_stream(
                         stream,
                         workspace_mounted,
                         &k,
                         Some(tx),
                     );
+                    // The host only sees that the connection ends.
+                    if let Err(e) = served {
+                        eprintln!("the connection of {peer} to the agent failed: {e}");
+                    }
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
+            Err(e) => {
+                eprintln!("accept a connection to the agent: {e}");
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
@@ -844,6 +924,14 @@ mod tests {
         assert_eq!(flags.rootfs_dev.as_deref(), Some("/dev/vda"));
         assert_eq!(flags.workspace_tag, "ws");
         assert_eq!(parse_guest_flags("quiet", &[]).rootfs_dev, None);
+    }
+
+    #[test]
+    fn a_guest_configures_its_interfaces_unless_it_is_given_its_network() {
+        assert!(!parse_guest_flags("quiet", &[]).network_given);
+        assert!(parse_guest_flags(&format!("quiet {NETWORK_GIVEN}"), &[]).network_given);
+        assert_eq!(parse_guest_flags("quiet", &[]).active_vcpus, None);
+        assert_eq!(parse_guest_flags(&format!("{ACTIVE_VCPUS_FLAG}3 quiet"), &[]).active_vcpus, Some(3));
     }
 
     #[test]

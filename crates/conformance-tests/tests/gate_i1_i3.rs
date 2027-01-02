@@ -1,6 +1,6 @@
 //! Milestone M2 Gate `I1` (Multi-Host Mesh, Shared CAS & Lease Failover) and core Gate `I3`:
 //! End-to-end verification stitching Tier A (`ControlQuorum`, `FabricScheduler`,
-//! `LocalCasStore`, `CasRebalanceLoop`, `WorkloadFailoverLoop`, `OtelRingStore`) and
+//! `LocalCasLeaseStore`, `CasRebalanceLoop`, `WorkloadFailoverLoop`, `OtelRingStore`) and
 //! Tier B (`SessionProxyController`) strictly over `CLOCK_BOOTTIME` (`BootTime`) and
 //! open `RuntimeId` contracts.
 
@@ -9,14 +9,17 @@ use std::net::Ipv6Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
-use fabric_checkpoint::LocalCasStore;
+use cascade_leasefs::LocalCasLeaseStore;
 use fabric_checkpoint::loops::{CasRebalanceLoop, StripeHealthRecord, WorkloadFailoverLoop};
+use fabric_control::sealed::{Between, EncryptedMessage, MessageKey};
 use fabric_control::{BootQuotePayload, ControlQuorum};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::{CoDelVerdict, ProxyLifecycleState, SessionProxyController};
+use fabric_sched::admission::PlacementScope;
+use fabric_sched::gang_lock::gang_arbiter;
 use fabric_sched::{
-    FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
-    SynchronicityClass, WorkloadPlacementRequest,
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
+    StoragePoolHeadroom, StorageUse, SynchronicityClass, WorkloadPlacementRequest,
 };
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::cose::{CoseAlgorithm, CoseProtectedHeader, CoseSign1Envelope};
@@ -83,6 +86,7 @@ fn host_profile(
         supported_runtimes: runtimes,
         arch: "x86_64".into(),
         cpu_abi_profile: "x86_64-v3".into(),
+        silicon: None,
         region: region.into(),
         fault_domain: FaultDomainTuple {
             site: site.into(),
@@ -95,7 +99,7 @@ fn host_profile(
         cpu_free_millis: 16_000,
         mem_total_bytes: 64 * 1024 * 1024 * 1024,
         mem_free_bytes: 64 * 1024 * 1024 * 1024,
-        storage_free_bytes: 1_000_000_000_000,
+        storage_pools: vec![StoragePoolHeadroom::standard(1_000_000_000_000)],
         tier_ceiling_pct: 90,
         net_credit_balance: 0,
         max_debit: 1_000,
@@ -183,6 +187,7 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
     assert_eq!(topo, vec!["storage".to_string(), "worker".to_string()]);
     quorum.advance_ownership_epoch(MemberId([1u8; 32]), 2).await.unwrap();
 
+    let guest_key = MessageKey::new().unwrap();
     let att_nonce = quorum.issue_attestation_nonce(voters[1]).await.unwrap();
     let quote_bytes = minicbor::to_vec(sign_cose1(
         &signers[1],
@@ -192,13 +197,17 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
             nonce: att_nonce,
             profile_kind: "sev-snp".into(),
             measurements_digest: Digest32([0x42; 32]),
+            ephemeral_public_key: guest_key.public_key().to_vec(),
         })
         .unwrap(),
         b"fabric-boot-quote",
     ))
     .unwrap();
-    let kek = quorum.release_kek(voters[1], &quote_bytes).await.unwrap();
-    assert_eq!(kek.len(), 32);
+    let kek = [0x5a; 32];
+    let released = quorum.release_kek(voters[1], &quote_bytes, &kek).await.unwrap();
+    let released: EncryptedMessage = minicbor::decode(&released).unwrap();
+    let between = Between { from: voters[0], to: voters[1] };
+    assert_eq!(guest_key.open(&released, between).unwrap().as_slice(), kek);
 
     // Minority partition (2/5) fails closed cleanly.
     quorum.set_voter_offline(voters[2], true);
@@ -264,6 +273,7 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
                 cpu_millis: 2_000,
                 mem_bytes: 512 * 1024 * 1024,
                 storage_bytes: 1_000_000,
+                storage_use: StorageUse::HotStaging,
                 residency_allow: vec!["eu-west".into()],
                 anti_affinity_sites: vec!["site-lon-1".into()],
                 preferred_peer: Some(voters[0]),
@@ -276,18 +286,26 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
     assert_eq!(placement.host_id, voters[1]);
 
     // Static-site gang placement co-locates 2 workers in `site-lon-2`.
-    let gang = sched
-        .place_gang_static_site(&GangPlacementSpec {
-            gang_id: [0x55; 16],
-            site_id: "site-lon-2".into(),
-            runtime_id: rt_ext.clone(),
-            per_member_cpu: 1_000,
-            per_member_mem: 1_024,
-            gang_size: 2,
-            residency_allow: vec!["eu-west".into()],
-        })
-        .unwrap();
-    assert_eq!(gang.len(), 2);
+    let site_hosts = [voters[1], voters[2]];
+    let claim = ArbiterClaim {
+        arbiter: gang_arbiter("site-lon-2", 1, site_hosts).unwrap(),
+        arbiter_epoch: 1,
+        reservation_ttl_ms: 1_000,
+    };
+    let spec = GangPlacementSpec {
+        gang_id: [0x55; 16],
+        site_id: "site-lon-2".into(),
+        runtime_id: rt_ext.clone(),
+        per_member_cpu: 1_000,
+        per_member_mem: 1_024,
+        gang_size: 2,
+        residency_allow: vec!["eu-west".into()],
+    };
+    let now = BootTime::from_millis(11_000);
+    let gang = sched.reserve_gang(&spec, &claim, &PlacementScope::default(), now).unwrap();
+    let members = [EntityId([0x56; 32]), EntityId([0x57; 32])];
+    let placed = sched.commit_gang(&gang, "t1", &members, now).unwrap();
+    assert_eq!(BTreeSet::from_iter(placed), BTreeSet::from(site_hosts));
 
     // 4KB live migration dedup skips already-present destination blocks.
     let page_same = [0xAAu8; 4096];
@@ -301,7 +319,7 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
     // 3. SessionProxyController Active-Idle <-> Dormant, <10ms HRW wake, 1-RTT STREAM_RESUME, CoDel, tap.
     let fab_id = FabricId([0xfa, 0xb0, 0, 0, 1]);
     let vip: Ipv6Addr = derive_wg_vip(fab_id, &ent);
-    let proxy = SessionProxyController::new(voters[0]);
+    let proxy = SessionProxyController::default();
     proxy.register_session(
         ent,
         vip,
@@ -329,9 +347,9 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
         CoDelVerdict::Forward
     );
 
-    // 4. LocalCasStore + Loop 1 rebalance & C1 GC + Loop 2 host-death failover & fence rejection + OTel ring!
-    let cas = LocalCasStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
-    let gen0 = cas.latest_fsync_epoch().await;
+    // 4. LocalCasLeaseStore + Loop 1 rebalance & C1 GC + Loop 2 host-death failover & fence rejection + OTel ring!
+    let cas = LocalCasLeaseStore::open(&scratch, LeaseTimingPolicy::default()).unwrap();
+    let gen0 = cas.latest_fsync_epoch().await.unwrap();
     let fence1 = FencingToken::new(gen0, 1);
     let cas_now_boot = BootTime::now();
     let lease1 = LeaseRecord {

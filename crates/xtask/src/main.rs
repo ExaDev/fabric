@@ -1,22 +1,34 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust Fabric workspace automation:
 //! - `emit-vectors`: emits deterministic `conformance/*.json` golden vectors
-//! - `check-pure-rust`: rejects any non-Rust source files in git/workspace
-//! - `check-tier-isolation`: verifies acyclic Cargo DAG & Tier A boundary isolation
+//! - `check-pure-rust`: default-reject allowlist guard over every file in the workspace
+//! - `check-tier-isolation`: verifies Tier A crate classification, dependency and source isolation
+//! - `check-test-clock`: fails an assertion in test code that bounds elapsed time
+//! - `check-docs`: verifies `docs/**/*.md` (baseline pin, agnosticism, privacy, tables, anchors,
+//!   Mermaid, parentheses, milestone DAG)
 
+mod docs_check;
+mod docs_md;
+mod git_sources;
+mod pure_rust;
 mod release;
+mod test_clock;
+mod tier_isolation;
+mod wire_indices;
+#[cfg(test)]
+mod testutil;
 
-use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::cose::{
     CapabilityToken, CoseSign1Envelope, CoseSignEnvelope, HandleRecord, PeerAdvert, PeeringGrant,
-    RevocationEntry, UsageReceipt,
+    ResourceUsage, RevocationEntry, TierPerfWeight, USAGE_RECEIPT_AAD, USAGE_RECEIPT_CONTENT_TYPE,
+    UsageReceipt,
 };
 use fabric_schema::identity::{
     EndpointRecord, EndpointState, FabricId, FaultDomainTuple, HostId, MemberId,
-    derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
+    PrincipalId, derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
     ipv4_to_nat64_v6,
 };
 use fabric_schema::lease::{
@@ -24,12 +36,12 @@ use fabric_schema::lease::{
     StackNodeSpec, StackReleaseSpec, TargetKind, VolumeRollbackPolicy,
 };
 use fabric_schema::otel::{OtelMetricDescriptor, W3cTraceContext};
-use fabric_schema::resources::{DeadbandFilter, all_core_metric_descriptors};
+use fabric_schema::resources::{DeadbandFilter, MetricPolarity, SourceClass, all_core_metric_descriptors};
 use fabric_schema::runtime::{
     ArtifactRoot, BootPayloadSpec, MediaType, RuntimeId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -45,10 +57,21 @@ struct Cli {
 enum Command {
     /// Emit canonical `conformance/*.json` golden vectors from `fabric-schema`.
     EmitVectors,
-    /// Fail if any disallowed non-Rust source file exists in the repository.
+    /// Fail if any file in the repository is not admitted by the pure-Rust allowlist.
     CheckPureRust,
-    /// Fail if Cargo dependencies cycle or Tier A crates couple to KVM/OCI/FUSE/OTLP-SDK.
+    /// Fail if `docs/` violates the documentation contract (pin, agnosticism, privacy, structure), or `docs/wire-indices.md` differs from the wire types.
+    CheckDocs {
+        /// Fail instead of reporting a skip when no fleet-identifier list is supplied; also
+        /// enabled by `CI_REQUIRE_FLEET_LIST=1`.
+        #[arg(long)]
+        require_fleet_list: bool,
+    },
+    /// Fail if a Tier A crate couples to Tier B/C, FFI or exporter code, closes the runtime set or dispatches on a runtime id.
     CheckTierIsolation,
+    /// Fail if `Cargo.lock` has two revisions of one git repository, or a copy of a workspace crate from git.
+    CheckGitSources,
+    /// Fail if an assertion in test code bounds elapsed time instead of the work done.
+    CheckTestClock,
     /// Compute next semantic version from conventional commits since the latest `v*` tag.
     ReleasePlan {
         /// Optional path to write parsed commits JSON for `release-render-notes`.
@@ -134,6 +157,10 @@ pub struct SchemaMetricEntry {
     pub field_name: String,
     pub metric_name: String,
     pub unit: String,
+    pub polarity: MetricPolarity,
+    pub window_ms: u64,
+    pub freshness_ttl_ms: u64,
+    pub source_class: SourceClass,
     pub delta_publish: f64,
     pub exemplar_attribute: Option<String>,
 }
@@ -307,27 +334,35 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
         expires_at_ms: 90_000,
     };
     let receipt = UsageReceipt {
-        receipt_id: [0x88; 16],
         provider_host_id: mid_id,
-        consumer_host_id: leaf_id,
-        owner_entity_id: entity_id,
-        clock_source: ClockSourceKind::LinuxClockBoottime,
+        workload_id: [0x88; 16],
+        receipt_seq: UsageReceipt::FIRST_SEQ,
+        prev_receipt_hash: UsageReceipt::CHAIN_START,
         window_start_boot: BootTime::from_millis(10_000),
         window_end_boot: BootTime::from_millis(70_000),
-        wall_clock_ms: 60_000,
-        cpu_core_ms: 120_000,
-        mem_kib_ms: 60_000 * 1024 * 1024,
-        gpu_ms: 0,
-        storage_kib_ms: 4096,
-        net_bytes: 65536,
-        charging_chain: vec![root_id, mid_id],
-        pmc_cycles: Some(9_000_000),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).map_err(|e| e.to_string())?,
+        artifact_root: Digest32([0x89; 32]),
+        oci_manifest_digest: Some(format!("sha256:{}", hex(&[0x8a; 32]))),
+        fabric_kernel_digest: Some(Digest32([0x8b; 32])),
+        provider_owner_principal: Some(PrincipalId("org-provider".into())),
+        consumer_charging_chain: vec![
+            PrincipalId("org-consumer".into()),
+            PrincipalId("org-consumer/team".into()),
+        ],
+        pool_scope: Some("pool/example/lab".into()),
+        trace_id: Some([0x8c; 16]),
+        resource_vector: vec![
+            ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, 120_000, TierPerfWeight(1_500))
+                .map_err(|e| e.to_string())?,
+            ResourceUsage::weighted(ResourceUsage::PMC_CYCLES, 9_000_000, TierPerfWeight::ZERO)
+                .map_err(|e| e.to_string())?,
+        ],
     };
     let receipt_env = CoseSignEnvelope::sign_ed25519_multi(
         &[(mid_id, &mid_sk), (leaf_id, &leaf_sk)],
-        Some("application/fabric-receipt+cbor"),
+        Some(USAGE_RECEIPT_CONTENT_TYPE),
         minicbor::to_vec(&receipt).map_err(|e| e.to_string())?,
-        b"fabric-ledger",
+        USAGE_RECEIPT_AAD,
     )
     .map_err(|e| e.to_string())?;
     let grant = PeeringGrant {
@@ -412,6 +447,10 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
             field_name: d.field_name.to_string(),
             metric_name: d.metric_name.to_string(),
             unit: d.unit.to_string(),
+            polarity: d.polarity,
+            window_ms: d.window_ms,
+            freshness_ttl_ms: d.freshness_ttl_ms,
+            source_class: d.source_class,
             delta_publish: d.delta_publish,
             exemplar_attribute: d.exemplar_attribute.map(ToOwned::to_owned),
         })
@@ -501,149 +540,6 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_check_pure_rust(root: &Path) -> Result<(), Vec<String>> {
-    const FORBIDDEN_EXTS: &[&str] = &[
-        "c", "h", "cc", "cpp", "cxx", "hpp", "ts", "tsx", "js", "mjs", "cjs", "py", "go",
-        "proto", "udl", "cddl", "cue", "swift", "kt", "kts", "sh",
-    ];
-    let mut violations = Vec::new();
-    walk_dir_pure_rust(root, root, FORBIDDEN_EXTS, &mut violations);
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
-}
-
-fn walk_dir_pure_rust(
-    root: &Path,
-    dir: &Path,
-    forbidden_exts: &[&str],
-    violations: &mut Vec<String>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == ".git" || name == "target" {
-            continue;
-        }
-        if path.is_dir() {
-            walk_dir_pure_rust(root, &path, forbidden_exts, violations);
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if forbidden_exts.contains(&ext.to_ascii_lowercase().as_str()) {
-                let rel = path.strip_prefix(root).unwrap_or(&path);
-                violations.push(rel.display().to_string());
-            }
-        }
-    }
-}
-
-pub fn run_check_tier_isolation(root: &Path) -> Result<(), Vec<String>> {
-    let manifest = root.join("Cargo.toml");
-    let meta = MetadataCommand::new()
-        .manifest_path(&manifest)
-        .exec()
-        .map_err(|e| vec![format!("cargo_metadata failed: {e}")])?;
-
-    let tier_a_names: BTreeSet<&str> = [
-        "fabric-schema",
-        "fabric-schema-macros",
-        "fabric-traits",
-        "fabric-sched",
-        "fabric-control",
-        "fabric-checkpoint",
-        "fabric-ledger",
-    ]
-    .into_iter()
-    .collect();
-
-    let forbidden_tier_a_deps: &[&str] = &[
-        "fabric-oci",
-        "ocishim",
-        "fabric-vmm",
-        "fuser",
-        "fuse",
-        "ttrpc",
-        "prost",
-        "opentelemetry_sdk",
-        "opentelemetry-otlp",
-        "kvm-ioctls",
-        "cloud-hypervisor",
-    ];
-
-    let mut errors = Vec::new();
-    for pkg in &meta.packages {
-        if tier_a_names.contains(pkg.name.as_str()) {
-            for dep in &pkg.dependencies {
-                if forbidden_tier_a_deps.contains(&dep.name.as_str()) {
-                    errors.push(format!(
-                        "Tier A crate '{}' depends on forbidden crate '{}'",
-                        pkg.name, dep.name
-                    ));
-                }
-            }
-
-            // AST/source-token hygiene check on Tier A source files.
-            if pkg.name == "fabric-schema"
-                || pkg.name == "fabric-sched"
-                || pkg.name == "fabric-control"
-                || pkg.name == "fabric-checkpoint"
-                || pkg.name == "fabric-ledger"
-            {
-                let src_dir = Path::new(pkg.manifest_path.as_str())
-                    .parent()
-                    .map(|p| p.join("src"));
-                if let Some(dir) = src_dir {
-                    scan_tier_a_sources(&dir, &mut errors);
-                }
-            }
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
-}
-
-fn scan_tier_a_sources(dir: &Path, errors: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_tier_a_sources(&path, errors);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            if let Ok(text) = fs::read_to_string(&path) {
-                for (idx, line) in text.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("//") {
-                        continue;
-                    }
-                    let code = trimmed.split("//").next().unwrap_or("");
-                    for forbidden in ["std::time::Instant", "VmmDriver", "fabric_oci", "ContainerRuntime"] {
-                        if code.contains(forbidden) {
-                            errors.push(format!(
-                                "{}:{}: forbidden Tier A token '{}'",
-                                path.display(),
-                                idx + 1,
-                                forbidden
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let root = workspace_root();
@@ -655,23 +551,96 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::CheckPureRust => match run_check_pure_rust(&root) {
+        Command::CheckPureRust => match pure_rust::run(&root) {
             Ok(()) => {
-                println!("check-pure-rust PASSED (0 forbidden files)");
+                println!("check-pure-rust PASSED (every file is on the allowlist)");
                 ExitCode::SUCCESS
             }
-            Err(v) => {
-                eprintln!("check-pure-rust FAILED: forbidden files found: {v:?}");
+            Err(violations) => {
+                eprintln!("check-pure-rust FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
+                eprintln!("admitted files:");
+                for rule in pure_rust::describe_allowlist() {
+                    eprintln!("  {rule}");
+                }
                 ExitCode::FAILURE
             }
         },
-        Command::CheckTierIsolation => match run_check_tier_isolation(&root) {
+        Command::CheckDocs { require_fleet_list } => {
+            let required = docs_check::fleet_list_required(
+                require_fleet_list,
+                std::env::var_os(docs_check::REQUIRE_FLEET_LIST_ENV).as_deref(),
+            );
+            let list = match docs_check::resolve_fleet_list(
+                std::env::var_os(docs_check::FLEET_IDENTIFIERS_FILE_ENV).as_deref(),
+                required,
+            ) {
+                Ok(list) => list,
+                Err(e) => {
+                    eprintln!("check-docs FAILED:\n  {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Reported before the corpus check, so a run that also finds violations still says it skipped.
+            let check = list.check();
+            let line = check.report_line();
+            if check == docs_check::FleetCheck::Skipped && std::env::var_os("GITHUB_ACTIONS").is_some() {
+                // A GitHub annotation, so a skipped check shows on the run summary.
+                println!("::warning title=check-docs::{line}");
+            } else {
+                println!("{line}");
+            }
+            let mut violations = docs_check::run_from_workspace(&root, list).err().unwrap_or_default();
+            violations.extend(wire_indices::run(&root));
+            if violations.is_empty() {
+                println!("check-docs PASSED");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("check-docs FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
+                ExitCode::FAILURE
+            }
+        }
+        Command::CheckTierIsolation => match tier_isolation::run(&root) {
             Ok(()) => {
-                println!("check-tier-isolation PASSED (Tier A isolated & DAG valid)");
+                println!("check-tier-isolation PASSED");
                 ExitCode::SUCCESS
             }
-            Err(v) => {
-                eprintln!("check-tier-isolation FAILED: {v:#?}");
+            Err(violations) => {
+                eprintln!("check-tier-isolation FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Command::CheckGitSources => match git_sources::run(&root) {
+            Ok(()) => {
+                println!("check-git-sources PASSED");
+                ExitCode::SUCCESS
+            }
+            Err(violations) => {
+                eprintln!("check-git-sources FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Command::CheckTestClock => match test_clock::run(&root) {
+            Ok(()) => {
+                println!("check-test-clock PASSED");
+                ExitCode::SUCCESS
+            }
+            Err(violations) => {
+                eprintln!("check-test-clock FAILED:");
+                for v in violations {
+                    eprintln!("  {v}");
+                }
                 ExitCode::FAILURE
             }
         },

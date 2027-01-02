@@ -15,7 +15,7 @@ use fabric_schema::runtime::{
 };
 use fabric_traits::ExecutionRuntime;
 use fabric_traits::kvm_internal::VmmDriver;
-use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec, QemuKvmLauncher};
+use fabric_vmm::cloud_hypervisor::{CloudHypervisorDriver, LiveKvmVmSpec};
 use fabric_vmm::initramfs::build_guest_initramfs;
 use fabric_vmm::macos_runtimes::{CoreHvfRuntime, CoreVzRuntime};
 
@@ -25,27 +25,10 @@ async fn gate_m8_contract_initramfs_vmm_macos_runtimes_and_daemon_vm_rpc() {
     assert!(initrd.starts_with(b"070701"));
     assert!(initrd.windows(b"TRAILER!!!\0".len()).any(|w| w == b"TRAILER!!!\0"));
 
-    let qemu = QemuKvmLauncher::host_default();
-    let spec = LiveKvmVmSpec {
-        kernel_path: PathBuf::from("/tmp/Image"),
-        initrd_path: Some(PathBuf::from("/tmp/initrd.cpio")),
-        cmdline: "console=hvc0 fabric.selftest=poweroff".into(),
-        vcpus: 1,
-        memory_bytes: 256 * 1024 * 1024,
-        seccomp: true,
-        enable_vsock: true,
-        disks: Vec::new(),
-        pmem_files: Vec::new(),
-        virtiofs_sockets: Vec::new(),
-        net_taps: Vec::new(),
-    };
-    let q_args = qemu.build_args(&spec);
-    assert!(q_args.iter().any(|a| a.contains("accel=kvm")));
-
     let fid = FabricId([0xaa, 0xbb, 0x01, 0x02, 0x03]);
     let hid = HostId([0x55; 32]);
     let ent = derive_entity_id(b"pk-m8", b"sess-m8").unwrap();
-    let vz = CoreVzRuntime::new(hid, fid);
+    let vz = CoreVzRuntime::for_arch(hid, fid, "aarch64");
     let h_vz = vz
         .claim(fabric_traits::RuntimeClaimSpec {
             session_id: [0x33; 16],
@@ -180,12 +163,10 @@ async fn gate_m8_live_kvm_linux() {
     let info = client.vm_info().await.unwrap();
     assert_eq!(info["state"], "Running");
 
-    // Pause, take a real 4 KB BLAKE3 CAS snapshot, and resume before clean poweroff.
-    client.vm_pause().await.unwrap();
+    // Take a real 4 KB BLAKE3 CAS snapshot of the running VM before clean poweroff.
     let (snap_dir, manifest) = driver.snapshot_to_4kb_cas(vm_id, "m8-live").await.unwrap();
     assert!(!manifest.files.is_empty(), "empty snapshot manifest");
     assert!(snap_dir.join("cas-4kb").is_dir());
-    client.vm_resume().await.unwrap();
 
     let exited = driver.wait_exit(vm_id, Duration::from_secs(30)).await.unwrap();
     let serial = driver.read_serial_log(vm_id).await.unwrap();

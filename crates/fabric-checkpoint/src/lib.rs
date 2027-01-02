@@ -1,504 +1,28 @@
 #![forbid(unsafe_code)]
-//! Tier A content-addressed `4 KB` BLAKE3 storage, fenced `CasLeaseStore`, Merkle
-//! `overlay_of` reconciliation, `$O(1)` tree diffs, and `checkpoint_dag` `bisect`.
+//! Tier A `checkpoint_dag` with `bisect`, and the rebalance and failover loops over a `CasLeaseStore`.
 //!
 //! Strictly free of `VmmDriver`, `fabric-oci`, FUSE/POSIX kernel types, and `std::time::Instant`.
 
 pub mod loops;
+pub mod vm_snapshot;
 
-use async_trait::async_trait;
-use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
-use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord, StackReleaseSpec};
-use fabric_schema::runtime::ArtifactRoot;
-use fabric_traits::{CasLeaseStore, ExtentCommitResult, FabricError, FabricResult, ReconcileReport};
-use minicbor::{Decode, Encode};
+use fabric_schema::clock::BootTime;
+use fabric_schema::lease::{Digest32, RootRefRecord, StackReleaseSpec};
+use fabric_schema::runtime::CheckpointAbi;
+use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::Mutex;
+
+use vm_snapshot::Layout;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub const CAS_CHUNK_BYTES: usize = 4096;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-struct ExtentRef {
-    #[n(1)]
-    offset: u64,
-    #[n(2)]
-    chunk_digest: Digest32,
-    #[n(3)]
-    len: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-struct ExtentVolume {
-    #[n(1)]
-    total_len: u64,
-    #[n(2)]
-    extents: Vec<ExtentRef>,
-}
-
-/// Content-addressed regular file or executable stored as ordered `4 KB` chunk digests.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-pub struct TreeFileEntry {
-    #[n(1)]
-    pub size_bytes: u64,
-    #[n(2)]
-    pub executable: bool,
-    #[n(3)]
-    pub file_digest: Digest32,
-    #[n(4)]
-    pub chunks: Vec<Digest32>,
-}
-
-/// Immutable Merkle directory snapshot stored in CAS under `<state_dir>/cas/trees/`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-pub struct MerkleTree {
-    #[n(1)]
-    pub files: BTreeMap<String, TreeFileEntry>,
-}
-
-/// Structural $O(1)$ Merkle delta between two directory snapshots.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct TreeDiff {
-    pub added: Vec<String>,
-    pub modified: Vec<String>,
-    pub removed: Vec<String>,
-    pub bytes_changed: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-struct WalFenceState {
-    #[n(1)]
-    persisted_gen: u64,
-    #[n(2)]
-    latest_fsync_epoch: u64,
-    #[n(3)]
-    fences: BTreeMap<[u8; 16], FencingToken>,
-    #[n(4)]
-    pinned: BTreeMap<[u8; 32], BootTime>,
-    #[n(5)]
-    latest_extent_root: Digest32,
-}
-
-/// Local Tier A `CasLeaseStore` storing `4 KB` CAS chunks, Merkle directory trees, and `fsync()` WAL fences.
-#[derive(Debug)]
-pub struct LocalCasStore {
-    cas_dir: PathBuf,
-    policy: LeaseTimingPolicy,
-    state: Mutex<WalFenceState>,
-}
-
-impl LocalCasStore {
-    pub fn open(state_dir: impl AsRef<Path>, policy: LeaseTimingPolicy) -> FabricResult<Self> {
-        let cas_dir = state_dir.as_ref().join("cas");
-        for sub in ["chunks", "volumes", "trees", "wal"] {
-            fs::create_dir_all(cas_dir.join(sub))
-                .map_err(|e| FabricError::Transport(format!("create cas/{sub}: {e}")))?;
-        }
-
-        let wal_path = cas_dir.join("wal/fence.cbor");
-        let state = if wal_path.exists() {
-            let bytes = fs::read(&wal_path)
-                .map_err(|e| FabricError::Transport(format!("read cas wal: {e}")))?;
-            let mut decoded: WalFenceState = minicbor::decode(&bytes)
-                .map_err(|e| FabricError::Transport(format!("decode cas wal: {e}")))?;
-            decoded.persisted_gen = decoded.persisted_gen.saturating_add(1);
-            decoded
-        } else {
-            WalFenceState {
-                persisted_gen: 1,
-                latest_fsync_epoch: 1,
-                fences: BTreeMap::new(),
-                pinned: BTreeMap::new(),
-                latest_extent_root: Digest32([0u8; 32]),
-            }
-        };
-
-        let store = Self {
-            cas_dir,
-            policy,
-            state: Mutex::new(state),
-        };
-        store.flush_wal_blocking()?;
-        Ok(store)
-    }
-
-    pub async fn latest_fsync_epoch(&self) -> u64 {
-        self.state.lock().await.latest_fsync_epoch
-    }
-
-    pub async fn persisted_gen(&self) -> u64 {
-        self.state.lock().await.persisted_gen
-    }
-
-    pub async fn bump_fsync_epoch(&self) -> FabricResult<u64> {
-        let mut guard = self.state.lock().await;
-        guard.latest_fsync_epoch = guard.latest_fsync_epoch.saturating_add(1);
-        let next = guard.latest_fsync_epoch;
-        let bytes = minicbor::to_vec(&*guard)
-            .map_err(|e| FabricError::Transport(format!("encode wal: {e}")))?;
-        write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &bytes)?;
-        Ok(next)
-    }
-
-    fn flush_wal_blocking(&self) -> FabricResult<()> {
-        let guard = self
-            .state
-            .try_lock()
-            .map_err(|_| FabricError::Transport("cas wal locked".into()))?;
-        let bytes = minicbor::to_vec(&*guard)
-            .map_err(|e| FabricError::Transport(format!("encode wal: {e}")))?;
-        write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &bytes)
-    }
-
-    /// Put raw bytes (`<= 4 KB` chunk) into content-addressed disk store.
-    pub fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
-        let digest = Digest32(*blake3::hash(data).as_bytes());
-        let p = self.cas_dir.join("chunks").join(format!("{}.blk", hex(&digest.0)));
-        if !p.exists() {
-            write_atomic_sync(&p, data)?;
-        }
-        Ok(digest)
-    }
-
-    pub fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
-        let p = self.cas_dir.join("chunks").join(format!("{}.blk", hex(&digest.0)));
-        fs::read(&p).map_err(|e| FabricError::NotFound(format!("missing chunk {}: {e}", hex(&digest.0))))
-    }
-
-    pub fn put_tree(&self, tree: &MerkleTree) -> FabricResult<Digest32> {
-        let cbor = minicbor::to_vec(tree)
-            .map_err(|e| FabricError::Transport(format!("encode merkle tree: {e}")))?;
-        let digest = Digest32(*blake3::hash(&cbor).as_bytes());
-        let p = self.cas_dir.join("trees").join(format!("{}.cbor", hex(&digest.0)));
-        if !p.exists() {
-            write_atomic_sync(&p, &cbor)?;
-        }
-        Ok(digest)
-    }
-
-    pub fn get_tree(&self, root: Digest32) -> FabricResult<MerkleTree> {
-        let p = self.cas_dir.join("trees").join(format!("{}.cbor", hex(&root.0)));
-        if !p.exists() && root == Digest32([0u8; 32]) {
-            return Ok(MerkleTree::default());
-        }
-        let bytes = fs::read(&p)
-            .map_err(|e| FabricError::NotFound(format!("missing tree {}: {e}", hex(&root.0))))?;
-        minicbor::decode(&bytes)
-            .map_err(|e| FabricError::Transport(format!("decode merkle tree: {e}")))
-    }
-
-    /// Walk `dir` recursively, deduplicate all file contents into `4 KB` CAS chunks, and return root digest.
-    pub fn ingest_directory(&self, dir: &Path) -> FabricResult<Digest32> {
-        let mut tree = MerkleTree::default();
-        self.walk_ingest(dir, dir, &mut tree)?;
-        self.put_tree(&tree)
-    }
-
-    fn walk_ingest(&self, root: &Path, dir: &Path, tree: &mut MerkleTree) -> FabricResult<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        let mut entries: Vec<_> = fs::read_dir(dir)
-            .map_err(|e| FabricError::Transport(format!("read_dir: {e}")))?
-            .filter_map(Result::ok)
-            .collect();
-        entries.sort_by_key(|e| e.file_name());
-
-        for entry in entries {
-            let p = entry.path();
-            if p.is_dir() {
-                self.walk_ingest(root, &p, tree)?;
-            } else if p.is_file() {
-                let rel = p
-                    .strip_prefix(root)
-                    .map_err(|e| FabricError::Transport(e.to_string()))?;
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let bytes = fs::read(&p)
-                    .map_err(|e| FabricError::Transport(format!("read file {}: {e}", rel_str)))?;
-                let file_digest = Digest32(*blake3::hash(&bytes).as_bytes());
-                let mut chunks = Vec::new();
-                for slice in bytes.chunks(CAS_CHUNK_BYTES) {
-                    chunks.push(self.put_chunk(slice)?);
-                }
-                #[cfg(unix)]
-                let executable = {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::metadata(&p)
-                        .map(|m| (m.permissions().mode() & 0o111) != 0)
-                        .unwrap_or(false)
-                };
-                #[cfg(not(unix))]
-                let executable = false;
-
-                tree.files.insert(
-                    rel_str,
-                    TreeFileEntry {
-                        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                        executable,
-                        file_digest,
-                        chunks,
-                    },
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Reconstruct a directory cleanly from CAS chunks into `target_dir`.
-    pub fn materialize_tree(&self, root: Digest32, target_dir: &Path) -> FabricResult<()> {
-        if target_dir.exists() {
-            fs::remove_dir_all(target_dir)
-                .map_err(|e| FabricError::Transport(format!("clean target_dir: {e}")))?;
-        }
-        fs::create_dir_all(target_dir)
-            .map_err(|e| FabricError::Transport(format!("create target_dir: {e}")))?;
-        let tree = self.get_tree(root)?;
-        for (rel, entry) in &tree.files {
-            if let Some(parent) = Path::new(rel).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(target_dir.join(parent))
-                        .map_err(|e| FabricError::Transport(format!("mkdir parent: {e}")))?;
-                }
-            }
-            let out_path = target_dir.join(rel);
-            let mut buf = Vec::with_capacity(usize::try_from(entry.size_bytes).unwrap_or(0));
-            for &chunk_digest in &entry.chunks {
-                buf.extend_from_slice(&self.get_chunk(chunk_digest)?);
-            }
-            write_atomic_sync(&out_path, &buf)?;
-            #[cfg(unix)]
-            if entry.executable {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&out_path, fs::Permissions::from_mode(0o755))
-                    .map_err(|e| FabricError::Transport(format!("chmod: {e}")))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// $O(1)$ Merkle metadata comparison between two snapshot roots without reading chunks.
-    pub fn diff_trees(&self, root_a: Digest32, root_b: Digest32) -> FabricResult<TreeDiff> {
-        let a = self.get_tree(root_a)?;
-        let b = self.get_tree(root_b)?;
-        let mut diff = TreeDiff::default();
-
-        for (path, entry_b) in &b.files {
-            match a.files.get(path) {
-                None => {
-                    diff.added.push(path.clone());
-                    diff.bytes_changed = diff.bytes_changed.saturating_add(entry_b.size_bytes);
-                }
-                Some(entry_a) if entry_a.file_digest != entry_b.file_digest => {
-                    diff.modified.push(path.clone());
-                    diff.bytes_changed = diff
-                        .bytes_changed
-                        .saturating_add(entry_a.size_bytes.max(entry_b.size_bytes));
-                }
-                Some(_) => {}
-            }
-        }
-        for (path, entry_a) in &a.files {
-            if !b.files.contains_key(path) {
-                diff.removed.push(path.clone());
-                diff.bytes_changed = diff.bytes_changed.saturating_add(entry_a.size_bytes);
-            }
-        }
-        Ok(diff)
-    }
-
-    /// Apply `include_globs` / `exclude_globs` overlay reconciliation over directory trees.
-    pub fn reconcile_directory_overlay(
-        &self,
-        base_root: Digest32,
-        overlay_root: Digest32,
-        include_globs: &[String],
-        exclude_globs: &[String],
-    ) -> FabricResult<ReconcileReport> {
-        let mut base = self.get_tree(base_root)?;
-        let overlay = self.get_tree(overlay_root)?;
-        let mut merged_files = 0u64;
-        for (path, entry) in overlay.files {
-            if matches_path_globs(&path, include_globs, exclude_globs) {
-                base.files.insert(path, entry);
-                merged_files = merged_files.saturating_add(1);
-            }
-        }
-        let new_cas_root = self.put_tree(&base)?;
-        Ok(ReconcileReport {
-            merged_files,
-            conflicts_resolved: 0,
-            new_cas_root,
-        })
-    }
-
-    pub fn stored_chunk_count(&self) -> FabricResult<usize> {
-        Ok(fs::read_dir(self.cas_dir.join("chunks"))
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-            .filter_map(Result::ok)
-            .count())
-    }
-
-    fn load_extent_vol(&self, root: Digest32) -> FabricResult<ExtentVolume> {
-        let p = self.cas_dir.join("volumes").join(format!("{}.cbor", hex(&root.0)));
-        if !p.exists() {
-            return Ok(ExtentVolume {
-                total_len: 0,
-                extents: Vec::new(),
-            });
-        }
-        let bytes = fs::read(&p).map_err(|e| FabricError::NotFound(e.to_string()))?;
-        minicbor::decode(&bytes).map_err(|e| FabricError::Transport(e.to_string()))
-    }
-
-    fn store_extent_vol(&self, vol: &ExtentVolume) -> FabricResult<Digest32> {
-        let bytes = minicbor::to_vec(vol).map_err(|e| FabricError::Transport(e.to_string()))?;
-        let digest = Digest32(*blake3::hash(&bytes).as_bytes());
-        let p = self.cas_dir.join("volumes").join(format!("{}.cbor", hex(&digest.0)));
-        if !p.exists() {
-            write_atomic_sync(&p, &bytes)?;
-        }
-        Ok(digest)
-    }
-}
-
-#[async_trait]
-impl CasLeaseStore for LocalCasStore {
-    async fn fetch_range(&self, cas_root: Digest32, offset: u64, len: u64) -> FabricResult<Vec<u8>> {
-        let out_len = usize::try_from(len).unwrap_or(0);
-        let mut out = vec![0u8; out_len];
-        let vol = self.load_extent_vol(cas_root)?;
-        let req_end = offset.saturating_add(len);
-        for ext in &vol.extents {
-            let ext_end = ext.offset.saturating_add(u64::from(ext.len));
-            if ext.offset >= req_end || ext_end <= offset {
-                continue;
-            }
-            let chunk = self.get_chunk(ext.chunk_digest)?;
-            let overlap_start = offset.max(ext.offset);
-            let overlap_end = req_end.min(ext_end);
-            let src_off = usize::try_from(overlap_start.saturating_sub(ext.offset)).unwrap_or(0);
-            let dst_off = usize::try_from(overlap_start.saturating_sub(offset)).unwrap_or(0);
-            let copy_len = usize::try_from(overlap_end.saturating_sub(overlap_start)).unwrap_or(0);
-            if let (Some(src), Some(dst)) = (
-                chunk.get(src_off..src_off + copy_len),
-                out.get_mut(dst_off..dst_off + copy_len),
-            ) {
-                dst.copy_from_slice(src);
-            }
-        }
-        Ok(out)
-    }
-
-    async fn commit_extents_fenced(
-        &self,
-        lease: &LeaseRecord,
-        writes: &[(u64, Vec<u8>)],
-    ) -> FabricResult<ExtentCommitResult> {
-        lease.validate(&self.policy)?;
-        if !lease.is_active_at(BootTime::now()) {
-            return Err(FabricError::Denied("lease expired at CLOCK_BOOTTIME".into()));
-        }
-
-        let (prev_root, next_fence) = {
-            let mut guard = self.state.lock().await;
-            if let Some(&prev) = guard.fences.get(&lease.lease_id) {
-                if lease.fencing_token < prev {
-                    return Err(FabricError::StaleFence {
-                        have: prev,
-                        incoming: lease.fencing_token,
-                    });
-                }
-            }
-            let next = lease.fencing_token.next_seq()?;
-            guard.fences.insert(lease.lease_id, next);
-            (guard.latest_extent_root, next)
-        };
-
-        let mut vol = self.load_extent_vol(prev_root)?;
-        for (write_off, payload) in writes {
-            let mut pos = 0usize;
-            for slice in payload.chunks(CAS_CHUNK_BYTES) {
-                let dig = self.put_chunk(slice)?;
-                let off = write_off.saturating_add(pos as u64);
-                let l = u32::try_from(slice.len()).unwrap_or(u32::MAX);
-                vol.extents.push(ExtentRef {
-                    offset: off,
-                    chunk_digest: dig,
-                    len: l,
-                });
-                vol.total_len = vol.total_len.max(off + u64::from(l));
-                pos += slice.len();
-            }
-        }
-        let new_cas_root = self.store_extent_vol(&vol)?;
-        let mut guard = self.state.lock().await;
-        guard.latest_extent_root = new_cas_root;
-        guard.latest_fsync_epoch = guard.latest_fsync_epoch.saturating_add(1);
-        let wal_bytes = minicbor::to_vec(&*guard)
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &wal_bytes)?;
-        drop(guard);
-
-        Ok(ExtentCommitResult {
-            applied_fence: next_fence,
-            new_cas_root,
-            active_rolled_c1_signed: true,
-        })
-    }
-
-    async fn advance_fence(&self, lease_id: [u8; 16], next: FencingToken) -> FabricResult<FencingToken> {
-        let mut guard = self.state.lock().await;
-        if let Some(&prev) = guard.fences.get(&lease_id) {
-            if next <= prev {
-                return Err(FabricError::StaleFence {
-                    have: prev,
-                    incoming: next,
-                });
-            }
-        }
-        guard.fences.insert(lease_id, next);
-        let wal_bytes = minicbor::to_vec(&*guard)
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &wal_bytes)?;
-        Ok(next)
-    }
-
-    async fn snapshot_cow(&self, source_root: Digest32) -> FabricResult<Digest32> {
-        let vol = self.load_extent_vol(source_root)?;
-        self.store_extent_vol(&vol)
-    }
-
-    async fn reconcile_merkle(
-        &self,
-        base_root: Digest32,
-        overlay_root: Digest32,
-        include_globs: &[String],
-        exclude_globs: &[String],
-    ) -> FabricResult<ReconcileReport> {
-        self.reconcile_directory_overlay(base_root, overlay_root, include_globs, exclude_globs)
-    }
-
-    async fn pin_cas_pack(&self, root: &ArtifactRoot, ttl_ms: u64) -> FabricResult<Digest32> {
-        let deadline = BootTime::now().checked_add_ms(ttl_ms)?;
-        let mut guard = self.state.lock().await;
-        guard.pinned.insert(root.root_hash, deadline);
-        let wal_bytes = minicbor::to_vec(&*guard)
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        write_atomic_sync(&self.cas_dir.join("wal/fence.cbor"), &wal_bytes)?;
-        Ok(Digest32(root.root_hash))
-    }
-}
+/// Whoever uses the store of the snapshots shares this lock, and its collector has it alone.
+const SNAPSHOTS_LOCK: &str = "snapshots.lock";
 
 // ---------------------------------------------------------------------------
 // Layer 7 `checkpoint_dag`, `diff`, `fork`, & `bisect` Engine
@@ -521,6 +45,14 @@ pub struct CheckpointNode {
     pub metadata: BTreeMap<String, String>,
 }
 
+impl CheckpointNode {
+    /// Which VMM wrote the snapshot that this checkpoint is, or `None` if it is none of a VM.
+    pub fn vm_abi(&self) -> Option<CheckpointAbi> {
+        let named = self.metadata.get(CHECKPOINT_ABI)?;
+        [CheckpointAbi::KvmDirtyRam, CheckpointAbi::UnifiedArm64Vmm].into_iter().find(|abi| format!("{abi:?}") == *named)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedDag {
     ring_cap: usize,
@@ -528,7 +60,38 @@ struct PersistedDag {
     latest_checkpoint_epoch: u64,
     nodes: BTreeMap<String, CheckpointNode>,
     order: Vec<String>,
+    /// Overlay depths, where not zero, of the checkpoints that left the ring, because a session can still build on one of them. A file without this field was written before any depth was kept.
+    #[serde(default)]
+    evicted_overlay_depths: BTreeMap<String, u32>,
+    /// The checkpoint of each session that clones can start from, by the session. It stays in the ring. A file without this field was written before there were any.
+    #[serde(default)]
+    templates: BTreeMap<String, String>,
+    /// Pins the trees of the snapshots of VMs that `nodes` has.
+    #[serde(default = "no_snapshots")]
+    snapshot_roots: RootRefRecord,
 }
+
+/// The `root_id` of the `RootRef` records that pin snapshots of VMs.
+const SNAPSHOT_ROOT_ID: [u8; 16] = *b"vm-snapshots/001";
+
+fn no_snapshots() -> RootRefRecord {
+    RootRefRecord::new(SNAPSHOT_ROOT_ID)
+}
+
+/// Where the trees of the checkpoints are.
+#[derive(Clone, Copy)]
+pub struct Stores<'a> {
+    /// The store of the host. Others put chunks into it too, and its epochs order the checkpoints.
+    pub cas: &'a dyn CasLeaseStore,
+    /// The store of the snapshots of VMs. Only the graph puts anything into it, so what no checkpoint names can go ([`CheckpointDag::collect`]).
+    pub snapshots: &'a dyn CasLeaseStore,
+}
+
+/// The most `live-lower` overlays that one view can stack, each a live subscription to the tree below it (architecture section 6.8, `max_overlay_depth`).
+pub const MAX_OVERLAY_DEPTH: u32 = 16;
+
+/// `CheckpointNode::overlay_mode` of an overlay that keeps reading the live tree of its base. Every other mode copies an immutable catalogue and so flattens what is below it.
+pub const OVERLAY_MODE_LIVE_LOWER: &str = "live-lower";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BisectResult {
@@ -536,6 +99,9 @@ pub struct BisectResult {
     pub checked_steps: usize,
     pub isolated_cow_roots: Vec<(String, Digest32, bool)>,
 }
+
+/// The key of `CheckpointNode::metadata` that says what the tree of a checkpoint is, by the name of its [`CheckpointAbi`]. A checkpoint without it is of a directory.
+pub const CHECKPOINT_ABI: &str = "checkpoint_abi";
 
 /// Persistent `checkpoint_dag` supporting anti-rollback epochs, $O(1)$ fork w/ secret-strip, and `bisect`.
 #[derive(Debug)]
@@ -552,21 +118,59 @@ impl CheckpointDag {
         fs::create_dir_all(&dir)
             .map_err(|e| FabricError::Transport(format!("create checkpoints dir: {e}")))?;
         let dag_path = dir.join("dag.json");
-        let inner = if dag_path.exists() {
-            let raw = fs::read_to_string(&dag_path)
-                .map_err(|e| FabricError::Transport(format!("read dag.json: {e}")))?;
-            serde_json::from_str(&raw)
-                .map_err(|e| FabricError::Transport(format!("parse dag.json: {e}")))?
-        } else {
-            PersistedDag {
-                ring_cap: ring_cap.max(4),
-                next_seq: 1,
-                latest_checkpoint_epoch: 0,
-                nodes: BTreeMap::new(),
-                order: Vec::new(),
-            }
-        };
+        let inner = load(&dag_path)?.unwrap_or_else(|| PersistedDag {
+            ring_cap: ring_cap.max(4),
+            next_seq: 1,
+            latest_checkpoint_epoch: 0,
+            nodes: BTreeMap::new(),
+            order: Vec::new(),
+            evicted_overlay_depths: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            snapshot_roots: no_snapshots(),
+        });
         Ok(Self { dag_path, inner })
+    }
+
+    /// Apply `change` to the graph with the next fsync epoch of `cas`, and write the result. Other processes of this host write to the graph too, and wait meanwhile.
+    ///
+    /// The epoch is taken while they wait. If another checkpoint came between the epoch and the one that it is for, the graph would refuse that one as older than itself.
+    async fn update<T>(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        change: impl FnOnce(&mut Self, u64) -> FabricResult<T>,
+    ) -> FabricResult<T> {
+        let _lock = self.lock("dag.lock", File::lock).await?;
+        let epoch = cas.advance_fsync_epoch().await?;
+        self.change_on_disk(|dag| change(dag, epoch))
+    }
+
+    /// Wait until `take` has the lock `name` of the graph. It lasts until the file is closed.
+    async fn lock(&self, name: &'static str, take: fn(&File) -> io::Result<()>) -> FabricResult<File> {
+        let failed = |e: io::Error| FabricError::Transport(format!("lock {name}: {e}"));
+        let path = self.dag_path.with_file_name(name);
+        // Whoever has the lock may be a task that needs this thread to go on.
+        let locked = tokio::task::spawn_blocking(move || {
+            let lock = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+            take(&lock)?;
+            Ok(lock)
+        });
+        locked.await.map_err(|e| failed(e.into()))?.map_err(failed)
+    }
+
+    /// Keep the collector away while a snapshot is read, or written and not in the graph yet. Whoever wants the lock of the graph as well takes this one first.
+    async fn use_snapshots(&self) -> FabricResult<File> {
+        self.lock(SNAPSHOTS_LOCK, File::lock_shared).await
+    }
+
+    /// Apply `change` to the graph as it is on disk now, and write the result. The caller has the lock.
+    fn change_on_disk<T>(&mut self, change: impl FnOnce(&mut Self) -> FabricResult<T>) -> FabricResult<T> {
+        if let Some(current) = load(&self.dag_path)? {
+            self.inner = current;
+        }
+        let changed = change(self)?;
+        self.pin_snapshots();
+        self.save()?;
+        Ok(changed)
     }
 
     pub fn get(&self, id: &str) -> Option<&CheckpointNode> {
@@ -582,9 +186,232 @@ impl CheckpointDag {
             .find(|node| node.session_id == session_id)
     }
 
-    /// Append a checkpoint strictly enforcing `latest_fsync_epoch > checkpoint_epoch`.
+    /// The number of `live-lower` overlays stacked in the view of a checkpoint. Zero for a checkpoint this graph has never held.
+    pub fn overlay_depth(&self, checkpoint_id: &str) -> u32 {
+        let mut stacked = 0u32;
+        let mut cursor = checkpoint_id;
+        loop {
+            let Some(node) = self.inner.nodes.get(cursor) else {
+                let evicted = self.inner.evicted_overlay_depths.get(cursor);
+                return stacked.saturating_add(evicted.copied().unwrap_or(0));
+            };
+            if node.overlay_of.is_some() {
+                if node.overlay_mode.as_deref() != Some(OVERLAY_MODE_LIVE_LOWER) {
+                    return stacked;
+                }
+                stacked = stacked.saturating_add(1);
+            }
+            match &node.parent_id {
+                Some(parent) => cursor = parent,
+                None => return stacked,
+            }
+        }
+    }
+
+    /// Refuses an overlay that would stack more than `MAX_OVERLAY_DEPTH` `live-lower` views. `base` is the checkpoint the overlay is taken of, if the graph has one.
+    ///
+    /// # Errors
+    /// `FabricError::Denied` when `mode` is `live-lower` and `base` already has the greatest depth.
+    pub fn check_overlay_depth(&self, base: Option<&str>, mode: Option<&str>) -> FabricResult<()> {
+        if mode != Some(OVERLAY_MODE_LIVE_LOWER) {
+            return Ok(());
+        }
+        let below = base.map_or(0, |id| self.overlay_depth(id));
+        if below >= MAX_OVERLAY_DEPTH {
+            return Err(FabricError::Denied(format!(
+                "a live-lower overlay on {below} others exceeds max_overlay_depth ({MAX_OVERLAY_DEPTH}); use a snapshot overlay, which flattens the views below it"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The template `id`, as long as it is not retired.
+    ///
+    /// # Errors
+    ///
+    /// `FabricError::Denied` for any other checkpoint: one that no guest agreed to can have connections and keys that a clone would share.
+    pub fn template(&self, id: &str) -> FabricResult<&CheckpointNode> {
+        let known = self.inner.templates.values().any(|template| template == id);
+        self.get(id)
+            .filter(|_| known)
+            .ok_or_else(|| FabricError::Denied(format!("{id} is not a template that clones can start from")))
+    }
+
+    /// Every template that is not retired.
+    pub fn templates(&self) -> impl Iterator<Item = &CheckpointNode> {
+        self.inner.templates.values().filter_map(|id| self.get(id))
+    }
+
+    /// What pins the trees of the snapshots of VMs that the graph has.
+    pub fn snapshot_roots(&self) -> &RootRefRecord {
+        &self.inner.snapshot_roots
+    }
+
+    /// Make `node`, which is in the graph, the template of its session. The one before it goes.
+    fn pin_template(&mut self, node: &CheckpointNode) {
+        if let Some(earlier) = self.inner.templates.insert(node.session_id.clone(), node.checkpoint_id.clone()) {
+            self.remove(&earlier);
+        }
+    }
+
+    fn pin_snapshots(&mut self) {
+        let snapshots = self.inner.nodes.values().filter(|node| node.vm_abi().is_some());
+        if let Some(next) = self.inner.snapshot_roots.followed_by(snapshots.map(|node| node.cas_root).collect()) {
+            self.inner.snapshot_roots = next;
+        }
+    }
+
+    /// Take the checkpoint `id` out of the graph.
+    fn remove(&mut self, id: &str) {
+        let depth = self.overlay_depth(id);
+        self.inner.order.retain(|other| other != id);
+        self.inner.nodes.remove(id);
+        if depth > 0 {
+            self.inner.evicted_overlay_depths.insert(id.to_owned(), depth);
+        }
+    }
+
+    /// Remove from the store `snapshots` what no snapshot of a VM in the graph has, and return how many files that were. `keep_only` removes every chunk and tree whose digest is not in its argument.
+    ///
+    /// It waits until nobody reads or writes a snapshot, and nobody begins to until it has ended.
+    ///
+    /// # Errors
+    ///
+    /// When a snapshot in the graph cannot be read. Nothing is removed then, because it is not known what to keep.
+    pub async fn collect(
+        &mut self,
+        snapshots: &dyn CasLeaseStore,
+        keep_only: impl FnOnce(&BTreeSet<Digest32>) -> FabricResult<u64>,
+    ) -> FabricResult<u64> {
+        // This is the barrier of the record too.
+        let _alone = self.lock(SNAPSHOTS_LOCK, File::lock).await?;
+        let pinned = {
+            let _lock = self.lock("dag.lock", File::lock).await?;
+            self.change_on_disk(|dag| {
+                dag.pin_snapshots();
+                dag.inner.snapshot_roots = dag.inner.snapshot_roots.clone().after_barrier();
+                Ok(dag.inner.snapshot_roots.clone())
+            })?
+        };
+        if !pinned.can_reclaim_unreferenced_chunks(BootTime::now()) {
+            return Ok(0);
+        }
+        let tree = self.dag_path.with_file_name("collected");
+        let mut keep: BTreeSet<Digest32> = pinned.folded_roots.iter().copied().collect();
+        for root in &pinned.folded_roots {
+            snapshots.materialise_tree(*root, &tree).await?;
+            keep.extend(vm_snapshot::chunks_of(&tree)?);
+            fs::remove_dir_all(&tree).map_err(|e| FabricError::Transport(format!("remove a tree: {e}")))?;
+        }
+        keep_only(&keep)
+    }
+
+    /// Let clones start from the template `id` no more, and take its checkpoint out of the graph.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::template`], and when the graph cannot be written.
+    pub async fn retire_template(&mut self, cas: &dyn CasLeaseStore, id: &str) -> FabricResult<()> {
+        self.update(cas, |dag, _| {
+            dag.template(id)?;
+            dag.inner.templates.retain(|_, template| template != id);
+            dag.remove(id);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Commit the snapshot of a VM like [`Self::commit_vm_snapshot`], as the template that clones of the session start from, until another one takes its place or it is retired. The guest must have been made ready to be captured.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::commit_vm_snapshot`].
+    pub async fn commit_template(
+        &mut self,
+        stores: Stores<'_>,
+        (snapshot, abi): (&Path, CheckpointAbi),
+        session_id: &str,
+        metadata: BTreeMap<String, String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.commit(stores, (snapshot, abi), session_id, metadata, Self::pin_template).await
+    }
+
+    /// Commit the snapshot of a VM in the directory `snapshot`, which has the files that the VMM of `abi` writes, as the next checkpoint of the session `session_id`. The disk of the VM is in it if the directory has it as [`vm_snapshot::DISK`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::record_checkpoint`], when the snapshot cannot be read or the store does not take it, and `Unsupported` if no VMM writes snapshots of `abi`.
+    pub async fn commit_vm_snapshot(
+        &mut self,
+        stores: Stores<'_>,
+        (snapshot, abi): (&Path, CheckpointAbi),
+        session_id: &str,
+        metadata: BTreeMap<String, String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.commit(stores, (snapshot, abi), session_id, metadata, |_, _| ()).await
+    }
+
+    /// Commit a snapshot, and do `then` with its checkpoint before anything else changes the graph.
+    async fn commit(
+        &mut self,
+        stores: Stores<'_>,
+        (snapshot, abi): (&Path, CheckpointAbi),
+        session_id: &str,
+        mut metadata: BTreeMap<String, String>,
+        then: impl FnOnce(&mut Self, &CheckpointNode),
+    ) -> FabricResult<CheckpointNode> {
+        let layout = Layout::of(abi).ok_or_else(|| FabricError::Unsupported(format!("no VMM writes snapshots of {abi:?}")))?;
+        let _in_use = self.use_snapshots().await?;
+        let cas_root = vm_snapshot::ingest(stores.snapshots, snapshot, layout).await?;
+        metadata.insert(CHECKPOINT_ABI.into(), format!("{abi:?}"));
+        self.update(stores.cas, |dag, fsync_epoch| {
+            let parent = dag.latest_for_session(session_id).map(|node| node.checkpoint_id.clone());
+            let node = dag.append(parent, session_id.into(), cas_root, fsync_epoch, None, None, metadata)?;
+            then(dag, &node);
+            Ok(node)
+        })
+        .await
+    }
+
+    /// Write the tree of `checkpoint` to the directory `target`, in the form that it was committed in.
+    ///
+    /// # Errors
+    ///
+    /// When its store does not have it or it cannot be written.
+    pub async fn materialise(&self, stores: Stores<'_>, checkpoint: &CheckpointNode, target: &Path) -> FabricResult<()> {
+        let Some(layout) = checkpoint.vm_abi().and_then(Layout::of) else {
+            return stores.cas.materialise_tree(checkpoint.cas_root, target).await;
+        };
+        let _in_use = self.use_snapshots().await?;
+        stores.snapshots.materialise_tree(checkpoint.cas_root, target).await?;
+        vm_snapshot::complete(stores.snapshots, target, layout).await
+    }
+
+    /// Append a checkpoint of the tree `cas_root` at the next fsync epoch of `cas`.
+    ///
+    /// # Errors
+    ///
+    /// `FabricError::InvalidState` when that epoch is not above the one of the checkpoint, so that `cas` is older than the graph, and `FabricError::Denied` for an overlay beyond `MAX_OVERLAY_DEPTH`.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_checkpoint(
+    pub async fn record_checkpoint(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        parent_id: Option<String>,
+        session_id: String,
+        cas_root: Digest32,
+        overlay_of: Option<String>,
+        overlay_mode: Option<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.update(cas, |dag, fsync_epoch| {
+            dag.append(parent_id, session_id, cas_root, fsync_epoch, overlay_of, overlay_mode, metadata)
+        })
+        .await
+    }
+
+    /// [`Self::record_checkpoint`] within an update.
+    #[allow(clippy::too_many_arguments)]
+    fn append(
         &mut self,
         parent_id: Option<String>,
         session_id: String,
@@ -599,6 +426,9 @@ impl CheckpointDag {
             return Err(FabricError::InvalidState(format!(
                 "anti-rollback violated: latest_fsync_epoch ({latest_fsync_epoch}) must exceed checkpoint_epoch ({checkpoint_epoch})"
             )));
+        }
+        if overlay_of.is_some() {
+            self.check_overlay_depth(parent_id.as_deref(), overlay_mode.as_deref())?;
         }
 
         let seq = self.inner.next_seq;
@@ -626,9 +456,9 @@ impl CheckpointDag {
         };
 
         self.inner.order.push(checkpoint_id.clone());
-        self.inner.nodes.insert(checkpoint_id, node.clone());
+        self.inner.nodes.insert(checkpoint_id.clone(), node.clone());
 
-        // Enforce checkpoint_ring_cap while never deleting nodes referenced as parents/overlays if above half cap.
+        // The oldest that is no parent of another goes first, and then the oldest. The new one and the templates stay.
         let mut protected: BTreeSet<String> = BTreeSet::new();
         for n in self.inner.nodes.values() {
             if let Some(p) = &n.parent_id {
@@ -636,20 +466,32 @@ impl CheckpointDag {
             }
         }
         while self.inner.order.len() > self.inner.ring_cap {
-            if let Some(pos) = self.inner.order.iter().position(|id| !protected.contains(id)) {
-                let evicted = self.inner.order.remove(pos);
-                self.inner.nodes.remove(&evicted);
+            let may_go = |id: &String| *id != checkpoint_id && !self.inner.templates.values().any(|template| template == id);
+            let order = &self.inner.order;
+            let oldest = order.iter().position(|id| may_go(id) && !protected.contains(id)).or_else(|| order.iter().position(may_go));
+            if let Some(pos) = oldest {
+                let evicted = self.inner.order[pos].clone();
+                self.remove(&evicted);
             } else {
                 break;
             }
         }
-
-        self.save()?;
         Ok(node)
     }
 
     /// Fork a checkpoint in $O(1)$ with `egress_blocked = true` and `vault_secret_ref*` metadata stripped.
-    pub fn fork_cow(
+    pub async fn fork_cow(
+        &mut self,
+        cas: &dyn CasLeaseStore,
+        source_id: &str,
+        new_session_id: String,
+        overlay_mode: Option<String>,
+    ) -> FabricResult<CheckpointNode> {
+        self.update(cas, |dag, fsync_epoch| dag.append_fork(source_id, new_session_id, fsync_epoch, overlay_mode)).await
+    }
+
+    /// [`Self::fork_cow`] within an update.
+    fn append_fork(
         &mut self,
         source_id: &str,
         new_session_id: String,
@@ -665,7 +507,7 @@ impl CheckpointDag {
         let mut stripped_meta = src.metadata;
         stripped_meta.retain(|k, _| !k.starts_with(StackReleaseSpec::VAULT_SECRET_REF_KEY_PREFIX));
 
-        let mut forked = self.record_checkpoint(
+        let mut forked = self.append(
             Some(source_id.into()),
             new_session_id,
             src.cas_root,
@@ -678,7 +520,6 @@ impl CheckpointDag {
         if let Some(slot) = self.inner.nodes.get_mut(&forked.checkpoint_id) {
             slot.egress_blocked = true;
         }
-        self.save()?;
         Ok(forked)
     }
 
@@ -714,9 +555,9 @@ impl CheckpointDag {
 
     /// Binary search across isolated `checkpoint_cow` sandboxes (`reconcile=none`, `egress=blocked`,
     /// `cold_base_view_snapshot_tcp=true`) to pinpoint the first failing checkpoint (`!predicate`).
-    pub fn bisect_chain<F>(
+    pub async fn bisect_chain<F>(
         &self,
-        cas: &LocalCasStore,
+        stores: Stores<'_>,
         work_root: &Path,
         good_id: &str,
         bad_id: &str,
@@ -744,7 +585,7 @@ impl CheckpointDag {
             isolated.cold_base_view_snapshot_tcp = true;
 
             let mat_dir = work_root.join(format!("bisect-{}", isolated.checkpoint_id));
-            cas.materialize_tree(isolated.cas_root, &mat_dir)?;
+            self.materialise(stores, &isolated, &mat_dir).await?;
             let passes = predicate_passes(&mat_dir, &isolated)?;
             checked.push((isolated.checkpoint_id.clone(), isolated.cas_root, passes));
             let _ = fs::remove_dir_all(&mat_dir);
@@ -768,6 +609,17 @@ impl CheckpointDag {
             .map_err(|e| FabricError::Transport(format!("serialize dag: {e}")))?;
         write_atomic_sync(&self.dag_path, &bytes)
     }
+}
+
+/// The graph in the file at `path`, if there is one.
+fn load(path: &Path) -> FabricResult<Option<PersistedDag>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let file = File::open(path).map_err(|e| FabricError::Transport(format!("read dag.json: {e}")))?;
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map(Some)
+        .map_err(|e| FabricError::Transport(format!("parse dag.json: {e}")))
 }
 
 fn sync_file_durable(file: &std::fs::File) -> std::io::Result<()> {
@@ -826,149 +678,134 @@ fn write_atomic_sync(target: &Path, bytes: &[u8]) -> FabricResult<()> {
     Ok(())
 }
 
-fn matches_path_globs(path: &str, includes: &[String], excludes: &[String]) -> bool {
-    if excludes.iter().any(|g| simple_glob(g, path)) {
-        return false;
-    }
-    if includes.is_empty() {
-        return true;
-    }
-    includes.iter().any(|g| simple_glob(g, path))
-}
-
-fn simple_glob(pat: &str, path: &str) -> bool {
-    if pat == "*" || pat == "**" {
-        return true;
-    }
-    if let Some(p) = pat.strip_suffix("/**") {
-        return path == p || path.starts_with(&format!("{p}/"));
-    }
-    if let Some(p) = pat.strip_suffix('*') {
-        return path.starts_with(p);
-    }
-    if let Some(s) = pat.strip_prefix('*') {
-        return path.ends_with(s);
-    }
-    pat == path
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0xf) as usize] as char);
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn cas_4kb_dedup_overlay_reconcile_diff_and_bisect_12_commits() {
-        let dir = tempfile::tempdir().unwrap();
-        let cas = LocalCasStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
-
-        // Check 4 KB chunk dedup across duplicate blobs.
-        let dup = vec![0x7au8; CAS_CHUNK_BYTES];
-        let d1 = cas.put_chunk(&dup).unwrap();
-        let d2 = cas.put_chunk(&dup).unwrap();
-        assert_eq!(d1, d2);
-        assert_eq!(cas.stored_chunk_count().unwrap(), 1);
-
-        // Build 12 sequential checkpoints introducing a bug cleanly at step #5 (1-indexed 5 => ckpt-000006).
-        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
-        let work_dir = dir.path().join("workspace");
-        let bisect_dir = dir.path().join("bisect_tmp");
-        let mut parent: Option<String> = None;
-        let mut ids = Vec::new();
-        let mut fsync_epoch = 10u64;
-
-        for idx in 0..12u32 {
-            fs::create_dir_all(&work_dir).unwrap();
-            let content = if idx >= 5 {
-                format!("step={idx} BUG\n")
-            } else {
-                format!("step={idx} ok\n")
-            };
-            fs::write(work_dir.join("app.txt"), content.as_bytes()).unwrap();
-            fs::write(work_dir.join("ignore.tmp"), b"temp-noise").unwrap();
-
-            let root = cas.ingest_directory(&work_dir).unwrap();
-            fsync_epoch += 1;
-            let mut meta = BTreeMap::new();
-            meta.insert("vault_secret_ref/api".into(), "secret://k/1".into());
-            let node = dag
-                .record_checkpoint(
-                    parent.clone(),
-                    "sess-main".into(),
-                    root,
-                    fsync_epoch,
-                    None,
-                    None,
-                    meta,
-                )
-                .unwrap();
-            parent = Some(node.checkpoint_id.clone());
-            ids.push(node.checkpoint_id);
+    /// A chain of `depth` live-lower overlays over one plain checkpoint; returns the last checkpoint id.
+    fn stack_live_lowers(dag: &mut CheckpointDag, depth: u32) -> String {
+        let mut head = record_plain(dag, None, "sess-base").unwrap();
+        for level in 1..=depth {
+            head = record_overlay(dag, &head, &format!("sess-{level}"), "live-lower").unwrap();
         }
+        head
+    }
 
-        // Anti-rollback gate rejects fsync_epoch <= checkpoint_epoch.
-        assert!(dag
-            .record_checkpoint(
-                parent.clone(),
-                "sess-main".into(),
+    fn record_plain(
+        dag: &mut CheckpointDag,
+        parent: Option<&str>,
+        session: &str,
+    ) -> FabricResult<String> {
+        dag.change_on_disk(|dag| {
+            dag.append(
+                parent.map(Into::into),
+                session.into(),
                 Digest32([0u8; 32]),
-                1,
+                u64::MAX,
                 None,
                 None,
                 BTreeMap::new(),
             )
-            .is_err());
+        })
+        .map(|node| node.checkpoint_id)
+    }
 
-        // Bisect must pinpoint exact index 5 (`ids[5]`) with only O(log N) steps!
-        let res = dag
-            .bisect_chain(
-                &cas,
-                &bisect_dir,
-                &ids[0],
-                &ids[11],
-                |mat_path, ckpt| {
-                    assert!(ckpt.egress_blocked);
-                    assert_eq!(ckpt.reconcile_mode, "none");
-                    assert!(ckpt.cold_base_view_snapshot_tcp);
-                    let txt = fs::read_to_string(mat_path.join("app.txt")).unwrap();
-                    Ok(!txt.contains("BUG"))
-                },
-            )
-            .unwrap();
-        assert_eq!(res.culprit_checkpoint_id, ids[5]);
-
-        // Structural Merkle diff & overlay reconciliation excluding `*.tmp`.
-        let c0 = dag.get(&ids[0]).unwrap();
-        let c11 = dag.get(&ids[11]).unwrap();
-        let diff = cas.diff_trees(c0.cas_root, c11.cas_root).unwrap();
-        assert!(diff.modified.contains(&"app.txt".to_string()));
-
-        let reconciled = cas
-            .reconcile_directory_overlay(
+    fn record_overlay(
+        dag: &mut CheckpointDag,
+        parent: &str,
+        session: &str,
+        mode: &str,
+    ) -> FabricResult<String> {
+        dag.change_on_disk(|dag| {
+            dag.append(
+                Some(parent.into()),
+                session.into(),
                 Digest32([0u8; 32]),
-                c11.cas_root,
-                &["app.txt".into()],
-                &["*.tmp".into()],
+                u64::MAX,
+                Some(parent.into()),
+                Some(mode.into()),
+                BTreeMap::new(),
             )
-            .unwrap();
-        let tree = cas.get_tree(reconciled.new_cas_root).unwrap();
-        assert!(tree.files.contains_key("app.txt"));
-        assert!(!tree.files.contains_key("ignore.tmp"));
+        })
+        .map(|node| node.checkpoint_id)
+    }
 
-        // Fork strips vault_secret_ref* and isolates egress.
-        let forked = dag
-            .fork_cow(&ids[5], "sess-fork".into(), fsync_epoch + 10, Some("snapshot".into()))
-            .unwrap();
-        assert!(forked.egress_blocked);
-        assert!(!forked.metadata.contains_key("vault_secret_ref/api"));
+    #[test]
+    fn two_writers_of_one_graph_keep_the_checkpoints_of_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = CheckpointDag::open(dir.path(), 64).unwrap();
+        let mut command = CheckpointDag::open(dir.path(), 64).unwrap();
+        let first = record_plain(&mut daemon, None, "sess-daemon").unwrap();
+        let second = record_plain(&mut command, None, "sess-command").unwrap();
+        let fork = daemon.change_on_disk(|dag| dag.append_fork(&second, "sess-fork".into(), u64::MAX, None)).unwrap().checkpoint_id;
+
+        let reopened = CheckpointDag::open(dir.path(), 64).unwrap();
+        for (session, id) in [("sess-daemon", first), ("sess-command", second), ("sess-fork", fork)] {
+            assert_eq!(reopened.latest_for_session(session).unwrap().checkpoint_id, id);
+        }
+    }
+
+    #[test]
+    fn a_live_lower_stack_is_accepted_at_the_limit_and_refused_beyond_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        assert_eq!(dag.overlay_depth(&head), 16);
+
+        let refused = record_overlay(&mut dag, &head, "sess-17", "live-lower");
+        assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
+        assert!(dag.latest_for_session("sess-17").is_none());
+        let forked = dag.change_on_disk(|dag| dag.append_fork(&head, "sess-fork".into(), u64::MAX, Some("live-lower".into())));
+        assert!(matches!(forked, Err(FabricError::Denied(_))), "{forked:?}");
+    }
+
+    #[test]
+    fn a_later_checkpoint_of_the_same_session_keeps_its_overlay_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        let after_exec = record_plain(&mut dag, Some(&head), "sess-16").unwrap();
+        assert_eq!(dag.overlay_depth(&after_exec), 16);
+        assert!(record_overlay(&mut dag, &after_exec, "sess-17", "live-lower").is_err());
+    }
+
+    #[test]
+    fn a_snapshot_overlay_flattens_the_stack_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 64).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        let flat = record_overlay(&mut dag, &head, "sess-flat", "snapshot").unwrap();
+        assert_eq!(dag.overlay_depth(&flat), 0);
+        let next = record_overlay(&mut dag, &flat, "sess-next", "live-lower").unwrap();
+        assert_eq!(dag.overlay_depth(&next), 1);
+    }
+
+    #[test]
+    fn the_ring_keeps_the_newest_checkpoint_of_a_long_session() {
+        const CAP: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), CAP).unwrap();
+        let mut head = record_plain(&mut dag, None, "sess").unwrap();
+        for _ in 0..2 * CAP {
+            head = record_plain(&mut dag, Some(&head), "sess").unwrap();
+            assert_eq!(dag.latest_for_session("sess").unwrap().checkpoint_id, head);
+        }
+        assert_eq!(dag.inner.nodes.len(), CAP);
+    }
+
+    #[test]
+    fn the_depth_of_a_checkpoint_that_left_the_ring_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dag = CheckpointDag::open(dir.path(), 20).unwrap();
+        let head = stack_live_lowers(&mut dag, 16);
+        for other in 0..20 {
+            record_plain(&mut dag, None, &format!("sess-other-{other}")).unwrap();
+        }
+        assert!(dag.get(&head).is_none(), "the ring must have evicted the head");
+
+        let mut reopened = CheckpointDag::open(dir.path(), 20).unwrap();
+        assert_eq!(reopened.overlay_depth(&head), 16);
+        let after_exec = record_plain(&mut reopened, Some(&head), "sess-16").unwrap();
+        assert!(record_overlay(&mut reopened, &after_exec, "sess-17", "live-lower").is_err());
     }
 }

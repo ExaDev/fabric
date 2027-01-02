@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fabric_schema::clock::BootTime;
+use fabric_schema::guest_rpc::FABRIC_NIC_PREFIX;
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::ArtifactRoot;
@@ -21,11 +22,20 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+use crate::departing_vm::DepartingVm;
+use crate::pod_network::{PodDevices, PodNetwork};
+
 const CAS_CHUNK_SIZE: usize = 4096;
+/// How long a VMM may take to make its API socket, or to open a connection that it was asked for.
+const API_SOCKET_WAIT: Duration = Duration::from_secs(5);
+/// How long a VMM sends what the guest has written meanwhile, before it pauses a VM that writes faster than that.
+const LONGEST_PRECOPY: Duration = Duration::from_secs(60);
+/// What the VMM answers while it sends its VM.
+const IS_SENDING: &str = "migrating";
 
 /// Pure-Rust HTTP/1.1 client over an `AF_UNIX` stream socket for `cloud-hypervisor --api-socket`.
 #[derive(Debug, Clone)]
@@ -104,6 +114,12 @@ impl ChApiClient {
             .map_err(|e| FabricError::InvalidState(format!("parse vm.info JSON: {e}")))
     }
 
+    /// Whether the memory of the VM is encrypted against this host. SEV-SNP is the only confidential platform that the VMM has a setting for.
+    pub async fn vm_is_confidential(&self) -> FabricResult<bool> {
+        let info = self.vm_info().await?;
+        Ok(info.pointer("/config/platform/sev_snp").and_then(Value::as_bool).unwrap_or(false))
+    }
+
     pub async fn vm_pause(&self) -> FabricResult<()> {
         let _ = self.request("PUT", "/api/v1/vm.pause", None).await?;
         Ok(())
@@ -160,25 +176,37 @@ impl ChApiClient {
         Ok(())
     }
 
-    pub async fn vm_send_migration(&self, dest_url: &str) -> FabricResult<()> {
+    /// Pass the VFIO device at `sysfs_path` through to the VM under the name `id`.
+    pub async fn vm_add_device(&self, sysfs_path: &str, id: &str) -> FabricResult<()> {
+        let body = json!({ "path": sysfs_path, "id": id });
         let _ = self
-            .request(
-                "PUT",
-                "/api/v1/vm.send-migration",
-                Some(&json!({ "destination_url": dest_url })),
-            )
+            .request("PUT", "/api/v1/vm.add-device", Some(&body))
             .await?;
         Ok(())
     }
 
-    pub async fn vm_receive_migration(&self, receiver_url: &str) -> FabricResult<()> {
+    /// Ask the guest to let go of the device `id`. The VM has the device until [`Self::vm_has_device`] says otherwise.
+    pub async fn vm_remove_device(&self, id: &str) -> FabricResult<()> {
         let _ = self
-            .request(
-                "PUT",
-                "/api/v1/vm.receive-migration",
-                Some(&json!({ "receiver_url": receiver_url })),
-            )
+            .request("PUT", "/api/v1/vm.remove-device", Some(&json!({ "id": id })))
             .await?;
+        Ok(())
+    }
+
+    /// Whether the VM has the device `id`. One that a removal has taken out of the configuration stays in the device tree until the guest lets go of it.
+    pub async fn vm_has_device(&self, id: &str) -> FabricResult<bool> {
+        let info = self.vm_info().await?;
+        let configured = info["config"]["devices"]
+            .as_array()
+            .is_some_and(|devices| devices.iter().any(|device| device["id"] == id));
+        Ok(configured || info["device_tree"].get(id).is_some())
+    }
+
+    /// Plug a virtio-fs device with the id `id` into the running VM. Its server listens on `socket`.
+    pub async fn vm_add_fs(&self, id: &str, tag: &str, socket: &Path) -> FabricResult<()> {
+        let mut device = fs_device(tag, socket);
+        device["id"] = json!(id);
+        self.request("PUT", "/api/v1/vm.add-fs", Some(&device)).await?;
         Ok(())
     }
 
@@ -285,6 +313,52 @@ async fn read_http_message(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> 
     Ok(raw)
 }
 
+/// Configuration of a virtio-fs device whose server listens on `socket`.
+fn fs_device(tag: &str, socket: &Path) -> Value {
+    json!({
+        "tag": tag,
+        "socket": socket.display().to_string(),
+        "num_queues": 1,
+        "queue_size": 1024,
+    })
+}
+
+/// The major and minor version of the first `virtiofsd` that does not lose what a guest asks just as it goes on after a pause (<https://github.com/rust-vmm/vhost/pull/343>). The guest waits for the answer for ever, and so does all that uses the same directory afterwards.
+const KEEPS_REQUESTS: (u32, u32) = (1, 14);
+
+/// Fails unless what `virtiofsd --version` printed is of one that a guest can go on with after a pause.
+fn check_can_go_on(printed: &str) -> FabricResult<()> {
+    let version = printed.trim().trim_start_matches("virtiofsd ");
+    let mut numbers = version.split('.').map(str::parse);
+    let (Some(Ok(major)), Some(Ok(minor))) = (numbers.next(), numbers.next()) else {
+        return Err(FabricError::InvalidState(format!("'{version}' is not a version of virtiofsd")));
+    };
+    if (major, minor) >= KEEPS_REQUESTS {
+        return Ok(());
+    }
+    let (major, minor) = KEEPS_REQUESTS;
+    Err(FabricError::Unsupported(format!(
+        "virtiofsd {version} can lose a request of a guest that goes on after a pause: use {major}.{minor}.0 or later and start the microVM again"
+    )))
+}
+
+/// A command that runs `virtiofsd` with only the bind of `source` on `mount_point` in its mount namespace, read-only if `read_only`. The bind is gone when the process ends, and nothing outside it, such as the removal of the directory of the VM, can reach `source` through it.
+fn virtiofsd_with_bind(source: &Path, mount_point: &Path, read_only: bool) -> Command {
+    const BIND_AND_RUN: &str = r#"
+        mount --bind "$1" "$2"
+        if [ "$3" = ro ]; then mount -o remount,bind,ro "$2"; fi
+        shift 3
+        exec "$@"
+    "#;
+    let mut command = Command::new("unshare");
+    command
+        .args(["--mount", "--propagation", "private", "sh", "-ec", BIND_AND_RUN, "sh"])
+        .arg(source)
+        .arg(mount_point)
+        .arg(if read_only { "ro" } else { "rw" });
+    command
+}
+
 /// Live VM launch specification for `CloudHypervisorDriver::boot_live_vm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveKvmVmSpec {
@@ -300,6 +374,54 @@ pub struct LiveKvmVmSpec {
     pub virtiofs_sockets: Vec<(String, PathBuf)>,
     #[serde(default)]
     pub net_taps: Vec<(String, String)>,
+}
+
+fn fabric_nic_prefix() -> String {
+    FABRIC_NIC_PREFIX.map(|byte| format!("{byte:02x}:")).concat()
+}
+
+/// The network interface of the microVM `vm_id` for its fabric: the name of its tap on the host, and its hardware address in the guest. The VMM makes the tap, which goes when the VMM ends.
+pub fn fabric_nic(vm_id: [u8; 16]) -> (String, String) {
+    let digest = blake3::hash(&vm_id);
+    let bytes = digest.as_bytes();
+    let mac = format!("{}{:02x}:{:02x}:{:02x}", fabric_nic_prefix(), bytes[4], bytes[5], bytes[6]);
+    (format!("fabvm{}", crate::hex(&bytes[..4])), mac)
+}
+
+/// The network interface of the microVM `vm_id` for a bridge of the host: the name of its tap on the host, and its hardware address in the guest.
+pub fn bridge_nic(vm_id: [u8; 16]) -> (String, String) {
+    let digest = blake3::hash(&vm_id);
+    let bytes = digest.as_bytes();
+    let mac = format!("02:fa:b0:{:02x}:{:02x}:{:02x}", bytes[3], bytes[4], bytes[5]);
+    (format!("fbtap{}", crate::hex(&bytes[..3])), mac)
+}
+
+/// Give the network interfaces in `config`, that of a snapshot, the hardware addresses of the microVM `vm_id`, whose interfaces for bridges are `bridge_nics`. Returns each that changed, with its new one. The guest has the old ones until it changes them itself, since the VMM restores its devices with them.
+pub fn rename_nics(config: &mut Value, vm_id: [u8; 16], bridge_nics: &[(String, String)]) -> Vec<(String, String)> {
+    let mut others = bridge_nics.iter().map(|(_, mac)| mac.clone());
+    let mut changes = Vec::new();
+    for net in config.get_mut("net").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(old) = net["mac"].as_str().map(str::to_owned) else { continue };
+        let is_fabric = old.to_ascii_lowercase().starts_with(&fabric_nic_prefix());
+        if let Some(own) = if is_fabric { Some(fabric_nic(vm_id).1) } else { others.next() } {
+            net["mac"] = json!(own);
+            changes.push((old, own));
+        }
+    }
+    changes
+}
+
+/// Give the interfaces `nets` of a snapshot the taps of this host: `fabric_tap` to that of the fabric, and `others` in turn to the rest. The guest keeps its hardware addresses.
+fn replace_taps(nets: &mut [Value], fabric_tap: &str, others: &[(String, String)]) {
+    let prefix = fabric_nic_prefix();
+    let mut others = others.iter().map(|(tap, _)| tap.as_str());
+    for net in nets.iter_mut().filter_map(Value::as_object_mut) {
+        let mac = net.get("mac").and_then(Value::as_str);
+        let is_fabric = mac.is_some_and(|mac| mac.to_ascii_lowercase().starts_with(&prefix));
+        if let Some(tap) = if is_fabric { Some(fabric_tap) } else { others.next() } {
+            net.insert("tap".into(), json!(tap));
+        }
+    }
 }
 
 /// Snapshot manifest capturing 4 KB BLAKE3 CAS chunk digests over Cloud Hypervisor state files.
@@ -340,6 +462,8 @@ struct LiveChSlot {
     helper_children: Vec<Child>,
     #[cfg(target_os = "linux")]
     tap_names: Vec<String>,
+    /// The network namespace that the VM stands for, which its process runs in.
+    pod_network: Option<PodNetwork>,
 }
 
 impl std::fmt::Debug for LiveChSlot {
@@ -387,7 +511,7 @@ impl CloudHypervisorDriver {
 
     /// Spawn `cloud-hypervisor --api-socket <sock>`, `vm.create`, and `vm.boot`.
     pub async fn boot_live_vm(&self, vm_id: [u8; 16], spec: &LiveKvmVmSpec) -> FabricResult<ChApiClient> {
-        let (slot_dir, api_sock, serial_log, vsock_sock) = {
+        let (slot_dir, api_sock, serial_log, vsock_sock, namespace) = {
             let slots = self.slots.lock().await;
             let s = slots
                 .get(&vm_id)
@@ -397,6 +521,7 @@ impl CloudHypervisorDriver {
                 s.api_socket.clone(),
                 s.serial_log.clone(),
                 s.vsock_socket.clone(),
+                s.pod_network.as_ref().map(|network| network.namespace().clone()),
             )
         };
 
@@ -414,13 +539,16 @@ impl CloudHypervisorDriver {
             .arg(if spec.seccomp { "true" } else { "false" })
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_log));
+        if let Some(namespace) = namespace {
+            namespace.start_in(cmd.as_std_mut());
+        }
 
         let mut child = cmd
             .spawn()
             .map_err(|e| FabricError::Transport(format!("spawn cloud-hypervisor: {e}")))?;
 
         let client = ChApiClient::new(&api_sock);
-        if let Err(e) = wait_for_unix_socket(&api_sock, Duration::from_secs(5)).await {
+        if let Err(e) = wait_for_unix_socket(&api_sock, API_SOCKET_WAIT).await {
             let _ = child.kill().await;
             let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
             return Err(FabricError::Transport(format!(
@@ -493,14 +621,7 @@ impl CloudHypervisorDriver {
                 let fs_list: Vec<Value> = spec
                     .virtiofs_sockets
                     .iter()
-                    .map(|(tag, sock)| {
-                        json!({
-                            "tag": tag,
-                            "socket": sock.display().to_string(),
-                            "num_queues": 1,
-                            "queue_size": 1024,
-                        })
-                    })
+                    .map(|(tag, sock)| fs_device(tag, sock))
                     .collect();
                 obj.insert("fs".into(), Value::Array(fs_list));
             }
@@ -588,7 +709,9 @@ impl CloudHypervisorDriver {
             .then(|| PathBuf::from("virtiofsd"))
     }
 
-    /// Spawn a `virtiofsd` sidecar for `tag` serving `shared_dir`, tracked in the VM slot.
+    /// Spawn a `virtiofsd` sidecar for `tag` serving the directory `shared_dir`, tracked in the VM slot.
+    ///
+    /// Nothing here looks at `shared_dir`, which can be a mount that this process serves. A thread that waits for its own process does not end if that is killed, and keeps all of it from ending.
     pub async fn spawn_virtiofsd(
         &self,
         vm_id: [u8; 16],
@@ -597,15 +720,77 @@ impl CloudHypervisorDriver {
     ) -> FabricResult<PathBuf> {
         let bin = Self::find_virtiofsd()
             .ok_or_else(|| FabricError::Unsupported("virtiofsd not found on host".into()))?;
-        fs::create_dir_all(shared_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir shared_dir: {e}")))?;
+        let (sock_path, child) = self.start_virtiofsd(vm_id, tag, shared_dir, Command::new(&bin)).await?;
+        self.keep_helper(vm_id, child).await?;
+        Ok(sock_path)
+    }
+
+    /// Plug a virtio-fs device into the running VM that has `source`, a file or a directory of this host. `name` is its tag, and its id. Returns the path of `source` in it, which is empty for a directory.
+    ///
+    /// What is mounted below a read-only `source` is not in the device.
+    pub async fn attach_bind(
+        &self,
+        vm_id: [u8; 16],
+        name: &str,
+        source: &Path,
+        read_only: bool,
+    ) -> FabricResult<&'static str> {
+        const FILE: &str = "file";
+        let failed = |what: &str, e: std::io::Error| FabricError::Transport(format!("{what}: {e}"));
+        let bin = Self::find_virtiofsd()
+            .ok_or_else(|| FabricError::Unsupported("virtiofsd not found on host".into()))?;
+        let is_directory = fs::metadata(source)
+            .map_err(|e| failed(&source.display().to_string(), e))?
+            .is_dir();
+        let stage = self.slot_dir(vm_id).await?.join(format!("bind-{name}"));
+        fs::create_dir(&stage).map_err(|e| failed("make a directory for the bind", e))?;
+        // `virtiofsd` serves directories only, and not every version of it can refuse changes.
+        let (shared, entry, command) = if !is_directory {
+            let file = stage.join(FILE);
+            fs::File::create(&file).map_err(|e| failed("make a mount point for the bind", e))?;
+            let mut command = virtiofsd_with_bind(source, &file, read_only);
+            command.arg(&bin);
+            (stage.as_path(), FILE, command)
+        } else if read_only {
+            let mut command = virtiofsd_with_bind(source, &stage, read_only);
+            command.arg(&bin);
+            (stage.as_path(), "", command)
+        } else {
+            (source, "", Command::new(&bin))
+        };
+        let (socket, mut child) = self.start_virtiofsd(vm_id, name, shared, command).await?;
+        let plugged = match self.api_client(vm_id).await {
+            Ok(client) => client.vm_add_fs(name, name, &socket).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = plugged {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        self.keep_helper(vm_id, child).await?;
+        Ok(entry)
+    }
+
+    /// Unplug what [`Self::attach_bind`] plugged in as `name`, which the guest no longer has mounted. Its server ends when the VM closes the connection.
+    pub async fn detach_bind(&self, vm_id: [u8; 16], name: &str) -> FabricResult<()> {
+        self.api_client(vm_id).await?.vm_remove_device(name).await
+    }
+
+    /// Run `command`, which is `virtiofsd` without its arguments, to serve `shared_dir` as `tag`. Returns its socket once it listens on it.
+    async fn start_virtiofsd(
+        &self,
+        vm_id: [u8; 16],
+        tag: &str,
+        shared_dir: &Path,
+        mut command: Command,
+    ) -> FabricResult<(PathBuf, Child)> {
         let slot_dir = self.slot_dir(vm_id).await?;
         let sock_path = slot_dir.join(format!("virtiofs-{tag}.sock"));
         let _ = fs::remove_file(&sock_path);
         let log_path = slot_dir.join(format!("virtiofs-{tag}.log"));
         let log_file = fs::File::create(&log_path)
             .map_err(|e| FabricError::Transport(format!("create virtiofs log: {e}")))?;
-        let mut child = Command::new(&bin)
+        let mut child = command
             .arg("--socket-path")
             .arg(&sock_path)
             .arg("--shared-dir")
@@ -627,15 +812,54 @@ impl CloudHypervisorDriver {
             )));
         }
 
+        Ok((sock_path, child))
+    }
+
+    /// Fails if a pause of the VM could be the end of what it shares with this host.
+    async fn check_helpers(&self, vm_id: [u8; 16]) -> FabricResult<()> {
+        let running: Vec<u32> = {
+            let mut slots = self.slots.lock().await;
+            let slot = slots.get_mut(&vm_id).ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
+            slot.helper_children.retain_mut(|helper| !matches!(helper.try_wait(), Ok(Some(_))));
+            slot.helper_children.iter().filter_map(Child::id).collect()
+        };
+        for pid in running {
+            // The file that it was started from can be of another version by now.
+            let printed = Command::new(format!("/proc/{pid}/exe")).arg("--version").output().await;
+            let printed = printed.map_err(|e| FabricError::Transport(format!("ask virtiofsd for its version: {e}")))?;
+            check_can_go_on(&String::from_utf8_lossy(&printed.stdout))?;
+        }
+        Ok(())
+    }
+
+    /// End `child` with the VM.
+    async fn keep_helper(&self, vm_id: [u8; 16], mut child: Child) -> FabricResult<()> {
         let mut slots = self.slots.lock().await;
         if let Some(s) = slots.get_mut(&vm_id) {
+            // The servers of devices that were unplugged have ended.
+            s.helper_children.retain_mut(|helper| !matches!(helper.try_wait(), Ok(Some(_))));
             s.helper_children.push(child);
-        } else {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(FabricError::NotFound("vm_id removed while spawning virtiofsd".into()));
+            return Ok(());
         }
-        Ok(sock_path)
+        drop(slots);
+        let _ = child.kill().await;
+        Err(FabricError::NotFound("vm_id removed while spawning virtiofsd".into()))
+    }
+
+    /// Have the VM, which has not booted, stand for the network namespace at `path` until it is released: its process runs there, and it gets every frame that arrives at an interface there. The guest has to be given the network that is returned. Fails for a namespace that another VM stands for.
+    pub async fn attach_pod_network(&self, vm_id: [u8; 16], path: &Path) -> FabricResult<PodDevices> {
+        let (network, devices) = PodNetwork::connect(path).await?;
+        if let Some(slot) = self.slots.lock().await.get_mut(&vm_id) {
+            slot.pod_network = Some(network);
+            return Ok(devices);
+        }
+        network.disconnect().await;
+        Err(FabricError::NotFound("vm_id removed while it was connected to a network namespace".into()))
+    }
+
+    /// Whether the VM stands for a network namespace of this host.
+    pub async fn has_pod_network(&self, vm_id: [u8; 16]) -> bool {
+        self.slots.lock().await.get(&vm_id).is_some_and(|slot| slot.pod_network.is_some())
     }
 
     /// Create and attach a persistent-bridge TAP interface for `vm_id` if `bridge_name` exists.
@@ -649,10 +873,7 @@ impl CloudHypervisorDriver {
             if !Path::new("/sys/class/net").join(bridge_name).exists() {
                 return Ok(None);
             }
-            let digest = blake3::hash(&vm_id);
-            let db = digest.as_bytes();
-            let tap = format!("fbtap{}", crate::hex(&db[0..3]));
-            let mac = format!("02:fa:b0:{:02x}:{:02x}:{:02x}", db[3], db[4], db[5]);
+            let (tap, mac) = bridge_nic(vm_id);
 
             let add_out = Command::new("ip")
                 .args(["tuntap", "add", "dev", &tap, "mode", "tap"])
@@ -668,17 +889,9 @@ impl CloudHypervisorDriver {
                     )));
                 }
             }
-            let master_out = Command::new("ip")
-                .args(["link", "set", &tap, "master", bridge_name])
-                .output()
-                .await
-                .map_err(|e| FabricError::Transport(format!("spawn ip link master {tap}: {e}")))?;
-            if !master_out.status.success() {
+            if let Err(e) = Self::set_bridge_of(&tap, Some(bridge_name)).await {
                 let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
-                return Err(FabricError::Transport(format!(
-                    "ip link set {tap} master {bridge_name} failed: {}",
-                    String::from_utf8_lossy(&master_out.stderr).trim()
-                )));
+                return Err(e);
             }
             let up_out = Command::new("ip")
                 .args(["link", "set", &tap, "up"])
@@ -709,6 +922,26 @@ impl CloudHypervisorDriver {
             let _ = (vm_id, bridge_name);
             Ok(None)
         }
+    }
+
+    /// Make `tap` a port of `bridge`, or of none, so that nothing reaches the VM behind it and the VM reaches nothing.
+    ///
+    /// # Errors
+    ///
+    /// When `ip` cannot do that.
+    pub async fn set_bridge_of(tap: &str, bridge: Option<&str>) -> FabricResult<()> {
+        let mut command = Command::new("ip");
+        command.args(["link", "set", tap]);
+        match bridge {
+            Some(bridge) => command.args(["master", bridge]),
+            None => command.arg("nomaster"),
+        };
+        let output = command.output().await.map_err(|e| FabricError::Transport(format!("run ip for {tap}: {e}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let reason = String::from_utf8_lossy(&output.stderr);
+        Err(FabricError::Transport(format!("set the bridge of {tap} to {bridge:?}: {}", reason.trim())))
     }
 
     pub async fn read_serial_log(&self, vm_id: [u8; 16]) -> FabricResult<String> {
@@ -756,54 +989,107 @@ impl CloudHypervisorDriver {
         Ok(s.child.as_ref().and_then(Child::id))
     }
 
-    /// Locate the guest RAM `memfd:ch_ram` path under `/proc/{pid}/fd` on Linux.
-    pub fn find_guest_ram_memfd(pid: u32) -> FabricResult<PathBuf> {
-        #[cfg(target_os = "linux")]
+    /// Have the VMM of `vm_id` send the VM here, as if to another VMM. The VM runs until its memory has nearly all been sent.
+    ///
+    /// # Errors
+    ///
+    /// When the VMM does not start to send it.
+    pub async fn send_vm(&self, vm_id: [u8; 16]) -> FabricResult<DepartingVm> {
+        let how = json!({
+            "memory_mode": "Precopy",
+            "timeout_s": LONGEST_PRECOPY.as_secs(),
+            "timeout_strategy": "Ignore",
+        });
+        self.send_vm_with(vm_id, how).await
+    }
+
+    /// Like [`Self::send_vm`], but the VM stays: it is paused once its configuration was accepted, and it is still paused when everything was.
+    ///
+    /// # Errors
+    ///
+    /// When the VMM does not start to send it.
+    pub async fn show_vm(&self, vm_id: [u8; 16]) -> FabricResult<DepartingVm> {
+        self.send_vm_with(vm_id, json!({ "memory_mode": "MemFDs", "preserve_source": true })).await
+    }
+
+    async fn send_vm_with(&self, vm_id: [u8; 16], how: Value) -> FabricResult<DepartingVm> {
+        #[cfg(unix)]
         {
-            let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
-            let entries = fs::read_dir(&fd_dir).map_err(|e| {
-                FabricError::Transport(format!("read {}: {e}", fd_dir.display()))
-            })?;
-            for entry in entries.flatten() {
-                if let Ok(target) = fs::read_link(entry.path()) {
-                    if target.to_string_lossy().contains("memfd:ch_ram") {
-                        return Ok(entry.path());
-                    }
-                }
-            }
-            Err(FabricError::NotFound(format!(
-                "no memfd:ch_ram found under {}",
-                fd_dir.display()
-            )))
+            let failed = |what: &str, e: std::io::Error| FabricError::Transport(format!("{what}: {e}"));
+            let socket = self.slot_dir(vm_id).await?.join("departure.sock");
+            let _ = fs::remove_file(&socket);
+            let listener = UnixListener::bind(&socket).map_err(|e| failed("listen for a VM that departs", e))?;
+            let mut request = how;
+            request["destination_url"] = format!("unix:{}", socket.display()).into();
+            let client = self.api_client(vm_id).await?;
+            let sent = client.request("PUT", "/api/v1/vm.send-migration", Some(&request)).await;
+            let connected = match sent {
+                Ok(_) => tokio::time::timeout(API_SOCKET_WAIT, listener.accept())
+                    .await
+                    .map_err(|_| FabricError::Transport("Cloud Hypervisor does not send the VM".into()))
+                    .and_then(|accepted| accepted.map_err(|e| failed("take a VM that departs", e))),
+                Err(e) => Err(e),
+            };
+            let _ = fs::remove_file(&socket);
+            Ok(DepartingVm::new(connected?.0))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
-            let _ = pid;
-            Err(FabricError::Unsupported(
-                "memfd:ch_ram scanning is Linux-only".into(),
-            ))
+            let _ = (vm_id, how);
+            Err(FabricError::Unsupported("Cloud Hypervisor requires Unix domain sockets".into()))
         }
     }
 
-    /// Pause the live VM, write a Cloud Hypervisor snapshot into `snap_dir`, and optionally resume.
-    pub async fn pause_and_snapshot(
-        &self,
-        vm_id: [u8; 16],
-        snap_dir: &Path,
-        resume_after: bool,
-    ) -> FabricResult<()> {
+    /// Wait until the VMM of `vm_id` has the VM back that [`Self::show_vm`] had it send, which is paused then.
+    ///
+    /// # Errors
+    ///
+    /// When that does not happen.
+    pub async fn wait_until_paused(&self, vm_id: [u8; 16]) -> FabricResult<()> {
         let client = self.api_client(vm_id).await?;
-        if snap_dir.exists() {
-            let _ = fs::remove_dir_all(snap_dir);
+        let paused = async {
+            while client.vm_info().await?["state"] != "Paused" {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(API_SOCKET_WAIT, paused)
+            .await
+            .map_err(|_| FabricError::Transport("Cloud Hypervisor does not keep the VM paused".into()))?
+    }
+
+    /// Have the VM run again that its VMM could not send because of `error`. Returns `error` with what the VMM said about it.
+    pub async fn after_failed_departure(&self, vm_id: [u8; 16], error: FabricError) -> FabricError {
+        match self.take_back(vm_id).await {
+            Ok(None) => error,
+            Ok(Some(why)) => FabricError::Transport(format!("{error}; the VMM says: {why}")),
+            Err(stopped) => FabricError::Transport(format!("{error}, and the VM does not run again: {stopped}")),
         }
-        fs::create_dir_all(snap_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir snap_dir: {e}")))?;
-        client.vm_pause().await?;
-        let snap_res = client.vm_snapshot(snap_dir).await;
-        if resume_after {
-            let _ = client.vm_resume().await;
+    }
+
+    /// Wait until the VMM of `vm_id` has the VM back that it could not send, and have it run. Returns what the VMM said last about an error.
+    ///
+    /// # Errors
+    ///
+    /// When the VM does not run.
+    async fn take_back(&self, vm_id: [u8; 16]) -> FabricResult<Option<String>> {
+        let client = self.api_client(vm_id).await?;
+        let deadline = Instant::now() + API_SOCKET_WAIT;
+        loop {
+            match client.vm_resume().await {
+                Ok(()) => break,
+                Err(e) if e.to_string().contains(IS_SENDING) && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // The VMM has resumed it already.
+                Err(_) if client.vm_info().await?["state"] == "Running" => break,
+                Err(e) => return Err(e),
+            }
         }
-        snap_res
+        let log = fs::read(self.slot_dir(vm_id).await?.join("vmm.stderr.log"))
+            .map_err(|e| FabricError::Transport(format!("read the log of a VMM: {e}")))?;
+        let log = String::from_utf8_lossy(&log);
+        Ok(log.lines().rfind(|line| line.contains("ERROR")).map(str::to_owned))
     }
 
     /// Pre-spawn an idle `cloud-hypervisor --api-socket` waiting for fast `vm.restore`.
@@ -832,7 +1118,7 @@ impl CloudHypervisorDriver {
             .stderr(Stdio::from(stderr_log))
             .spawn()
             .map_err(|e| FabricError::Transport(format!("spawn waiting cloud-hypervisor: {e}")))?;
-        if let Err(e) = wait_for_unix_socket(&api_sock, Duration::from_secs(5)).await {
+        if let Err(e) = wait_for_unix_socket(&api_sock, API_SOCKET_WAIT).await {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let stderr_msg = fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -888,12 +1174,7 @@ impl CloudHypervisorDriver {
             }
         }
         if let Some(nets) = cfg.get_mut("net").and_then(Value::as_array_mut) {
-            for (i, net_dev) in nets.iter_mut().enumerate() {
-                if let (Some(obj), Some((tap_name, _))) = (net_dev.as_object_mut(), net_taps.get(i))
-                {
-                    obj.insert("tap".into(), json!(tap_name));
-                }
-            }
+            replace_taps(nets, &fabric_nic(vm_id).0, net_taps);
         }
         let rewritten = serde_json::to_string(&cfg)
             .map_err(|e| FabricError::InvalidState(format!("encode snapshot config.json: {e}")))?;
@@ -934,25 +1215,53 @@ impl CloudHypervisorDriver {
         Ok(client)
     }
 
+    /// Write the state and the memory of a VM that runs to a directory for `name`, whose contents are replaced, and with `disk` also a copy of the file that comes first in it, under the name that comes second. The processors stand still meanwhile and run again afterwards, whether this succeeds or not. The caller sees to it that the guest writes nothing back to the disk then.
+    ///
+    /// # Errors
+    ///
+    /// When `name` is not the name of a directory, the guest could not go on with its `virtiofsd`, the VMM refuses, or the files cannot be written. The directory is not there then.
+    pub async fn capture(&self, vm_id: [u8; 16], name: &str, disk: Option<(&Path, &str)>) -> FabricResult<PathBuf> {
+        let mut parts = Path::new(name).components();
+        if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(only)), None) if only == name) {
+            return Err(FabricError::InvalidState(format!("'{name}' cannot be the name of a snapshot")));
+        }
+        self.check_helpers(vm_id).await?;
+        let dir = self.slot_dir(vm_id).await?.join("snapshots").join(name);
+        let client = self.api_client(vm_id).await?;
+        // The VMM writes only files that are not there.
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(FabricError::Transport(format!("remove an earlier snapshot: {e}")));
+            }
+            _ => fs::create_dir_all(&dir).map_err(|e| FabricError::Transport(format!("mkdir snapshot dir: {e}")))?,
+        }
+        client.vm_pause().await?;
+        let written = async {
+            client.vm_snapshot(&dir).await?;
+            let Some((disk, copy)) = disk else { return Ok(()) };
+            let (disk, copy) = (disk.to_owned(), dir.join(copy));
+            tokio::task::spawn_blocking(move || fs::copy(disk, copy))
+                .await
+                .map_err(std::io::Error::from)
+                .and_then(|copied| copied)
+                .map(|_| ())
+                .map_err(|e| FabricError::Transport(format!("copy the disk of a VM: {e}")))
+        }
+        .await;
+        let captured = client.vm_resume().await.and(written);
+        if captured.is_err() {
+            fs::remove_dir_all(&dir).map_err(|e| FabricError::Transport(format!("remove a snapshot: {e}")))?;
+        }
+        captured.map(|()| dir)
+    }
+
     /// Snapshot live VM via `vm.snapshot` and chunk resulting snapshot artifacts into 4 KB BLAKE3 CAS.
     pub async fn snapshot_to_4kb_cas(
         &self,
         vm_id: [u8; 16],
         snap_name: &str,
     ) -> FabricResult<(PathBuf, CasSnapshotManifest)> {
-        let (client, snap_dir) = {
-            let slots = self.slots.lock().await;
-            let s = slots
-                .get(&vm_id)
-                .ok_or_else(|| FabricError::NotFound("vm_id not found".into()))?;
-            (
-                ChApiClient::new(&s.api_socket),
-                s.slot_dir.join("snapshots").join(snap_name),
-            )
-        };
-        fs::create_dir_all(&snap_dir)
-            .map_err(|e| FabricError::Transport(format!("mkdir snapshot dir: {e}")))?;
-        client.vm_snapshot(&snap_dir).await?;
+        let snap_dir = self.capture(vm_id, snap_name, None).await?;
         let manifest = chunk_directory_4kb_cas(&snap_dir)?;
         Ok((snap_dir, manifest))
     }
@@ -1049,8 +1358,7 @@ impl VmmDriver for CloudHypervisorDriver {
         vm_id[0] = 0xc4;
         let nonce = BootTime::now().as_millis();
         vm_id[1..9].copy_from_slice(&nonce.to_le_bytes());
-        let id_len = u64::try_from(self.slots.lock().await.len()).unwrap_or(0) + 1;
-        vm_id[9..16].copy_from_slice(&id_len.to_le_bytes()[0..7]);
+        vm_id[9..16].copy_from_slice(&crate::next_slot_number());
 
         let slot_dir = self.state_dir.join(format!("ch-vms/{}", crate::hex(&vm_id)));
         fs::create_dir_all(&slot_dir)
@@ -1079,6 +1387,7 @@ impl VmmDriver for CloudHypervisorDriver {
             helper_children: Vec::new(),
             #[cfg(target_os = "linux")]
             tap_names: Vec::new(),
+            pod_network: None,
         };
         self.slots.lock().await.insert(vm_id, slot);
         Ok(vm_id)
@@ -1250,6 +1559,9 @@ impl VmmDriver for CloudHypervisorDriver {
         for tap in slot.tap_names {
             let _ = Command::new("ip").args(["link", "del", &tap]).status().await;
         }
+        if let Some(network) = slot.pod_network {
+            network.disconnect().await;
+        }
         let _ = fs::remove_file(&slot.api_socket);
         let _ = fs::remove_file(&slot.vsock_socket);
         let _ = fs::remove_file(PathBuf::from(format!("{}_5001", slot.vsock_socket.display())));
@@ -1257,65 +1569,46 @@ impl VmmDriver for CloudHypervisorDriver {
     }
 }
 
-/// QEMU `/dev/kvm` fallback launcher matching Cloud Hypervisor guest flags on ARM64 & x86_64.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QemuKvmLauncher {
-    pub binary_path: PathBuf,
-    pub arch: String,
-}
-
-impl QemuKvmLauncher {
-    pub fn host_default() -> Self {
-        let arch = std::env::consts::ARCH.to_string();
-        let bin = match arch.as_str() {
-            "x86_64" => "qemu-system-x86_64",
-            _ => "qemu-system-aarch64",
-        };
-        Self {
-            binary_path: PathBuf::from(bin),
-            arch,
-        }
-    }
-
-    pub fn build_args(&self, spec: &LiveKvmVmSpec) -> Vec<String> {
-        let mem_mib = (spec.memory_bytes / (1024 * 1024)).max(128);
-        let mut args = match self.arch.as_str() {
-            "x86_64" => vec![
-                "-machine".into(),
-                "q35,accel=kvm".into(),
-                "-cpu".into(),
-                "host".into(),
-            ],
-            _ => vec![
-                "-machine".into(),
-                "virt,accel=kvm".into(),
-                "-cpu".into(),
-                "host".into(),
-            ],
-        };
-        args.extend([
-            "-nographic".into(),
-            "-no-reboot".into(),
-            "-smp".into(),
-            spec.vcpus.max(1).to_string(),
-            "-m".into(),
-            mem_mib.to_string(),
-            "-kernel".into(),
-            spec.kernel_path.display().to_string(),
-            "-append".into(),
-            spec.cmdline.clone(),
-        ]);
-        if let Some(initrd) = &spec.initrd_path {
-            args.push("-initrd".into());
-            args.push(initrd.display().to_string());
-        }
-        args
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restored_interface_gets_the_tap_of_its_kind() {
+        let (tap, mac) = fabric_nic([1; 16]);
+        assert!(tap.len() < 16, "{tap} is longer than the name of an interface may be");
+        assert_ne!(fabric_nic([2; 16]), (tap.clone(), mac.clone()));
+        let net = |tap: &str, mac: &str| json!({ "tap": tap, "mac": mac });
+        let bridge = "02:fa:b0:01:02:03";
+        let mut nets = [net("old", &mac.to_uppercase()), net("old", bridge), net("old", bridge)];
+        replace_taps(&mut nets, "fabric", &[("bridge".into(), String::new())]);
+        // The last one has no tap here, and the VMM says so.
+        assert_eq!(nets, [net("fabric", &mac.to_uppercase()), net("bridge", bridge), net("old", bridge)]);
+    }
+
+    #[test]
+    fn a_virtiofsd_that_loses_requests_after_a_pause_is_refused() {
+        for keeps in ["virtiofsd 1.14.0\n", "virtiofsd 1.15.0\n", "virtiofsd 2.0.0\n"] {
+            check_can_go_on(keeps).unwrap();
+        }
+        assert!(matches!(check_can_go_on("virtiofsd 1.13.2\n"), Err(FabricError::Unsupported(why)) if why.contains("1.13.2")));
+        assert!(matches!(check_can_go_on("QEMU"), Err(FabricError::InvalidState(_))));
+    }
+
+    #[test]
+    fn a_clone_has_hardware_addresses_of_its_own() {
+        let (template, clone) = ([1; 16], [2; 16]);
+        let net = |mac: String| json!({ "tap": "tap", "mac": mac });
+        let macs = [bridge_nic(template).1, fabric_nic(template).1.to_uppercase(), "02:00:00:00:00:01".to_owned()];
+        let mut config = json!({ "net": macs.clone().map(net) });
+        let changes = rename_nics(&mut config, clone, &[bridge_nic(clone)]);
+        let own = [bridge_nic(clone).1, fabric_nic(clone).1];
+        // This host has no interface for the last one.
+        assert_eq!(changes, [(macs[0].clone(), own[0].clone()), (macs[1].clone(), own[1].clone())]);
+        assert_eq!(config["net"], json!([net(own[0].clone()), net(own[1].clone()), net(macs[2].clone())]));
+        assert_eq!(rename_nics(&mut json!({}), clone, &[]), []);
+    }
+
     use tokio::net::UnixListener;
 
     #[tokio::test]
@@ -1383,5 +1676,58 @@ mod tests {
         drv.resize_virtio_mem(vm_id, 256 * 1024 * 1024).await.unwrap();
         drv.multifd_precopy(vm_id, HostId([9; 32])).await.unwrap();
         drv.quiesce(vm_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_virtio_fs_device_is_plugged_into_a_running_vm_and_out_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mock-ch.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for answer in ["200 OK\r\nContent-Length: 2\r\n\r\n{}", "204 No Content\r\n\r\n"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = String::from_utf8(read_http_message(&mut stream).await.unwrap()).unwrap();
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                let body: Value = serde_json::from_str(body).unwrap();
+                seen.push((head.lines().next().unwrap().to_owned(), body));
+                stream.write_all(format!("HTTP/1.1 {answer}").as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let client = ChApiClient::new(&sock);
+        client.vm_add_fs("bind0", "bind0", Path::new("/run/fs.sock")).await.unwrap();
+        client.vm_remove_device("bind0").await.unwrap();
+
+        let device = json!({
+            "id": "bind0", "tag": "bind0", "socket": "/run/fs.sock", "num_queues": 1, "queue_size": 1024,
+        });
+        let expected = [
+            ("PUT /api/v1/vm.add-fs HTTP/1.1".to_owned(), device),
+            ("PUT /api/v1/vm.remove-device HTTP/1.1".to_owned(), json!({ "id": "bind0" })),
+        ];
+        assert_eq!(server.await.unwrap(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root"]
+    async fn a_bind_for_virtiofsd_is_read_only_if_asked_and_in_no_other_mount_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, mount_point) = (dir.path().join("source"), dir.path().join("stage"));
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&mount_point).unwrap();
+        fs::write(source.join("file"), "x").unwrap();
+        for (read_only, name) in [(true, "refused"), (false, "made")] {
+            // In place of `virtiofsd`.
+            let mut command = virtiofsd_with_bind(&source, &mount_point, read_only);
+            command.args(["sh", "-c", "cat \"$1/file\"; touch \"$1/$2\"", "sh"]).arg(&mount_point).arg(name);
+            let output = command.output().await.unwrap();
+            let shown = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.stdout, b"x", "{shown}");
+            assert_eq!(source.join(name).exists(), !read_only, "{shown}");
+            assert_eq!(fs::read_dir(&mount_point).unwrap().count(), 0, "the bind is in this namespace too");
+        }
     }
 }

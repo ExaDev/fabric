@@ -2,9 +2,8 @@
 //! canonical `24 MHz` `arm,armv7-timer-mem`, PSCI 1.1, and emulated SMCCC `PTP_KVM`).
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -89,14 +88,8 @@ pub struct Pl011Uart {
 const PL011_ID: [u8; 8] = [0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 
 impl Pl011Uart {
-    pub fn new(serial_log: Option<&Path>, spi: Arc<GicSpiShadow>) -> Self {
-        let log_file = serial_log.and_then(|p| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .ok()
-        });
+    /// A UART whose output is written to `log_file`, if there is one.
+    pub fn new(log_file: Option<File>, spi: Arc<GicSpiShadow>) -> Self {
         Self {
             cr: 0x0300,
             imsc: 0,
@@ -292,7 +285,7 @@ impl Pl031Rtc {
     }
 }
 
-/// `microsoft,vmgenid` 128-bit generation UUID device (`0x0902_0000`, SPI 3, Linux >= 6.10).
+/// `microsoft,vmgenid` 128-bit generation UUID (`0x0902_0000`, SPI 3, Linux >= 6.10). The guest reads it in memory that has what [`Self::snapshot`] returns, and this tells it to.
 pub struct VmGenIdDevice {
     uuid: [u8; 16],
     spi: Arc<GicSpiShadow>,
@@ -303,15 +296,8 @@ impl VmGenIdDevice {
         Self { uuid, spi }
     }
 
-    pub fn read(&self, off: u64, out: &mut [u8]) {
-        for (i, b) in out.iter_mut().enumerate() {
-            let idx = (off as usize).saturating_add(i);
-            *b = self.uuid.get(idx).copied().unwrap_or(0);
-        }
-    }
-
-    pub fn rotate_and_notify(&mut self, new_uuid: [u8; 16]) {
-        self.uuid = new_uuid;
+    /// Have the guest read its generation again.
+    pub fn notify(&self) {
         self.spi.pulse_spi(CORE_VMM_VMGENID_SPI);
     }
 
@@ -475,10 +461,23 @@ impl ArmV7TimerMem {
     }
 }
 
+/// The four registers in which a hypervisor of KVM's kind says who it is (`ARM_SMCCC_VENDOR_HYP_UID_KVM_REG_*` of Linux).
+const KVM_UID: [u32; 4] = [0xb66f_b428, 0xe911_c52e, 0x564b_caa9, 0x743a_004d];
+
+/// `ARM_SMCCC_KVM_FUNC_FEATURES` and `ARM_SMCCC_KVM_FUNC_PTP` of Linux, as a bitmap.
+const KVM_SERVICES: u32 = 1 << 0 | 1 << 1;
+
+const KVM_PTP_VIRT_COUNTER: u64 = 0;
+
+const NOT_SUPPORTED: PsciOutcome = PsciOutcome::Return(u64::MAX);
+
 /// Outcome of an emulated PSCI 1.1 / SMCCC / `PTP_KVM` `HVC` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PsciOutcome {
+    /// `x0`. The guest keeps the other registers.
     Return(u64),
+    /// `w0` to `w3`.
+    Return4([u32; 4]),
     CpuOn {
         target_mpidr: u64,
         entry_gpa: u64,
@@ -489,13 +488,31 @@ pub enum PsciOutcome {
     SystemReset,
 }
 
-/// Emulate PSCI 1.1, SMCCC version/features, and vendor `PTP_KVM` clock query (`0x8600_*`).
-pub fn handle_psci_or_smccc(fid: u32, x1: u64, x2: u64, x3: u64) -> PsciOutcome {
+/// The counter of a guest and the wall clock of its host at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockSample {
+    /// `CNTVCT_EL0` as the guest reads it.
+    pub counter: u64,
+    /// Since the Unix epoch.
+    pub wall_ns: u64,
+}
+
+/// Emulate PSCI 1.1, SMCCC 1.1 and the services of KVM by which Linux sets its clock (`PTP_KVM`). `clock` reads the counter of the calling guest and the wall clock at one moment.
+pub fn handle_psci_or_smccc(
+    fid: u32,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    clock: impl FnOnce() -> Result<ClockSample, String>,
+) -> PsciOutcome {
     match fid {
         // SMCCC_VERSION (1.1)
         0x8000_0000 => PsciOutcome::Return(0x0001_0001),
         // SMCCC_ARCH_FEATURES
-        0x8000_0001 => PsciOutcome::Return(u64::MAX), // NOT_SUPPORTED
+        0x8000_0001 => match x1 as u32 {
+            0x8000_0000 | 0x8000_0001 => PsciOutcome::Return(0),
+            _ => NOT_SUPPORTED,
+        },
         // PSCI_VERSION (1.1)
         0x8400_0000 => PsciOutcome::Return(0x0001_0001),
         // PSCI_CPU_SUSPEND (32/64)
@@ -516,24 +533,63 @@ pub fn handle_psci_or_smccc(fid: u32, x1: u64, x2: u64, x3: u64) -> PsciOutcome 
         0x8400_0008 => PsciOutcome::SystemOff,
         // PSCI_SYSTEM_RESET
         0x8400_0009 => PsciOutcome::SystemReset,
-        // PSCI_FEATURES
+        // PSCI_FEATURES. Linux looks for SMCCC 1.1, and with it for every service below, only if this names SMCCC_VERSION.
         0x8400_000a => match x1 as u32 {
-            0x8400_0000 | 0x8400_0001 | 0xc400_0001 | 0x8400_0002 | 0x8400_0003 | 0xc400_0003
+            0x8000_0000 | 0x8400_0000 | 0x8400_0001 | 0xc400_0001 | 0x8400_0002 | 0x8400_0003 | 0xc400_0003
             | 0x8400_0004 | 0xc400_0004 | 0x8400_0006 | 0x8400_0008 | 0x8400_0009 | 0x8400_000a => {
                 PsciOutcome::Return(0)
             }
-            _ => PsciOutcome::Return(u64::MAX),
+            _ => NOT_SUPPORTED,
         },
-        // Emulated SMCCC PTP_KVM (ARM64 `ptp_kvm` vendor hypercalls)
-        0x8600_ff01 => PsciOutcome::Return(0), // VENDOR_HYP_UID check unsupported -> graceful skip
-        0x8600_0000 => PsciOutcome::Return(0),
-        0x8600_0001 => {
-            let now_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            PsciOutcome::Return(now_ns)
+        // VENDOR_HYP_CALL_UID
+        0x8600_ff01 => PsciOutcome::Return4(KVM_UID),
+        // VENDOR_HYP_KVM_FEATURES
+        0x8600_0000 => PsciOutcome::Return4([KVM_SERVICES, 0, 0, 0]),
+        // VENDOR_HYP_KVM_PTP. A guest at EL1 has its timers on the virtual counter and never asks for the physical one.
+        0x8600_0001 if x1 == KVM_PTP_VIRT_COUNTER => match clock() {
+            Ok(ClockSample { counter, wall_ns }) => PsciOutcome::Return4([
+                (wall_ns >> 32) as u32,
+                wall_ns as u32,
+                (counter >> 32) as u32,
+                counter as u32,
+            ]),
+            Err(_) => NOT_SUPPORTED,
+        },
+        _ => NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod smccc_tests {
+    use super::*;
+
+    fn call(fid: u32, x1: u64) -> PsciOutcome {
+        let clock = || Ok(ClockSample { counter: 0x0123_4567_89ab_cdef, wall_ns: 0x18a5_0000_dead_beef });
+        handle_psci_or_smccc(fid, x1, 0, 0, clock)
+    }
+
+    /// The calls that Linux makes from `psci_init_smccc` to `kvm_arch_ptp_get_crosststamp`, in their order.
+    #[test]
+    fn linux_finds_the_clock_of_the_host() {
+        const PSCI_FEATURES: u32 = 0x8400_000a;
+        const SMCCC_VERSION: u32 = 0x8000_0000;
+        assert_eq!(call(PSCI_FEATURES, u64::from(SMCCC_VERSION)), PsciOutcome::Return(0));
+        assert_eq!(call(SMCCC_VERSION, 0), PsciOutcome::Return(0x1_0001));
+        let uid = PsciOutcome::Return4([0xb66f_b428, 0xe911_c52e, 0x564b_caa9, 0x743a_004d]);
+        assert_eq!(call(0x8600_ff01, 0), uid);
+        let PsciOutcome::Return4([services, 0, 0, 0]) = call(0x8600_0000, 0) else {
+            panic!("the services take four registers");
+        };
+        assert_eq!(services & (1 << 1), 1 << 1, "the clock is one of the services");
+        assert_eq!(call(0x8600_0001, 0), PsciOutcome::Return4([0x18a5_0000, 0xdead_beef, 0x0123_4567, 0x89ab_cdef]));
+    }
+
+    #[test]
+    fn a_call_that_is_not_answered_fails_in_its_first_register() {
+        for (fid, x1) in [(0x8600_0001, 1), (0x8600_0002, 0), (0x8000_0001, 0x8000_8000), (0x8400_000a, 0x8400_0099)] {
+            assert_eq!(call(fid, x1), PsciOutcome::Return(u64::MAX), "{fid:#x}");
         }
-        _ => PsciOutcome::Return(u64::MAX),
+        let unread = handle_psci_or_smccc(0x8600_0001, 0, 0, 0, || Err("no clock".into()));
+        assert_eq!(unread, PsciOutcome::Return(u64::MAX));
     }
 }

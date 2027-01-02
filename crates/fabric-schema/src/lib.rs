@@ -8,12 +8,20 @@ extern crate self as fabric_schema;
 pub mod arm64_state;
 pub mod clock;
 pub mod cose;
+pub mod cpu_abi;
+pub mod exec;
+pub mod extension_bag;
+pub mod gpu;
 pub mod guest_rpc;
 pub mod identity;
 pub mod lease;
 pub mod otel;
+pub mod ownership;
 pub mod resources;
+pub mod route;
 pub mod runtime;
+pub mod shadow_timing;
+pub mod tree;
 
 pub use fabric_schema_macros::FabricMetricRecord;
 
@@ -24,12 +32,16 @@ use thiserror::Error;
 pub enum SchemaError {
     #[error("timestamp arithmetic overflow")]
     TimestampOverflow,
+    #[error("the clock source of this process is already fixed")]
+    ClockSourceFixed,
     #[error("sequence arithmetic overflow")]
     SequenceOverflow,
     #[error("input too large for length-prefixed hashing")]
     InputTooLarge,
     #[error("invalid lease TTL {requested_ms} ms (allowed 1..={max_ms} ms)")]
     InvalidLeaseTtl { requested_ms: u64, max_ms: u64 },
+    #[error("shadow_live timing breaks the rule {rule}")]
+    ShadowTiming { rule: &'static str },
     #[error("invalid hex length: expected {expected} chars, got {actual}")]
     InvalidHexLength { expected: usize, actual: usize },
     #[error("invalid hex character '{0}'")]
@@ -42,10 +54,22 @@ pub enum SchemaError {
     UnknownStackNode(String),
     #[error("cycle detected in StackRelease DAG at node '{node}'")]
     StackCycleDetected { node: String },
-    #[error("anti-self-dealing violation: provider_host_id == consumer_host_id")]
-    AntiSelfDealingViolation,
+    #[error("invalid owner principal '{0}' (one or more segments of a-z, 0-9, '.', '_', '-', '@', ':' joined by '/')")]
+    InvalidPrincipal(String),
+    #[error("invalid machine group: {0:?}")]
+    InvalidPool(String),
+    #[error("invalid machine ownership: {0}")]
+    InvalidOwnership(String),
     #[error("invalid usage accounting window")]
     InvalidUsageWindow,
+    #[error("usage receipt {seq} has a previous hash that does not fit its chain position")]
+    InvalidReceiptChain { seq: u64 },
+    #[error("invalid usage resource vector: {0}")]
+    InvalidUsageResource(String),
+    #[error("invalid process attributes: {0}")]
+    InvalidProcessAttributes(String),
+    #[error("a listener is described with port 0 instead of the port it was given")]
+    UnresolvedListenerPort,
     #[error("invalid W3C traceparent header")]
     InvalidTraceparent,
     #[error("CBOR encode failure: {0}")]
@@ -59,14 +83,15 @@ pub enum SchemaError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+    use crate::clock::{BootTime, LeaseTimingPolicy};
     use crate::cose::{
         CapabilityToken, CapabilityVerifier, CoseAlgorithm, CoseProtectedHeader, CoseSign1Envelope,
-        CoseSignEnvelope, PeeringGrant, UsageReceipt, VerificationContext,
+        CoseSignEnvelope, PeeringGrant, ResourceUsage, TierPerfWeight, UsageReceipt,
+        VerificationContext,
     };
     use crate::identity::{
-        EndpointRecord, EndpointState, EntityId, FabricId, FaultDomainTuple, HostId, MemberId,
-        derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
+        EndpointRecord, EndpointState, FabricId, FaultDomainTuple, HostId, MemberId,
+        PrincipalId, derive_entity_id, derive_nat64_cgnat_v4, derive_underlay_ula, derive_wg_vip,
         ipv4_to_nat64_v6,
     };
     use crate::lease::{
@@ -419,27 +444,120 @@ mod tests {
         ));
     }
 
+    /// A token of `parent` for its subject, and one that the subject passes on after `change`, verified as a chain.
+    fn delegate(
+        parent: impl FnOnce(&mut CapabilityToken),
+        change: impl FnOnce(&mut CapabilityToken),
+    ) -> Result<CapabilityToken, SchemaError> {
+        let [(root_id, root_sk), (mid_id, mid_sk), (leaf_id, _)] = [1, 2, 3].map(sample_signing_key);
+        let mut root = CapabilityToken {
+            token_id: [10; 16],
+            issuer_id: root_id,
+            subject_id: mid_id,
+            capabilities: vec!["cas.read".into()],
+            issued_at_ms: 1_000,
+            not_before_ms: 1_000,
+            expires_at_ms: 10_000,
+            hop_count: 0,
+            max_hops: 2,
+            audience: "fabric/lease-fs".into(),
+            residency_allow: vec!["eu-west".into()],
+            parent_token_digest: None,
+            charging_chain: vec![root_id],
+            memoize_scope: Some("hermetic".into()),
+            nonce: [11; 16],
+            extra: BTreeMap::new(),
+        };
+        parent(&mut root);
+        let mut child = CapabilityToken {
+            token_id: [12; 16],
+            issuer_id: mid_id,
+            subject_id: leaf_id,
+            hop_count: 1,
+            parent_token_digest: Some(root.canonical_digest()?),
+            charging_chain: vec![root_id, mid_id],
+            nonce: [13; 16],
+            ..root.clone()
+        };
+        change(&mut child);
+        let sign = |token: &CapabilityToken, key| {
+            CoseSign1Envelope::sign_ed25519(key, token.issuer_id, None, minicbor::to_vec(token).unwrap(), b"aad")
+        };
+        let trusted = BTreeMap::from([(root_id, root_sk.verifying_key()), (mid_id, mid_sk.verifying_key())]);
+        let ctx = VerificationContext {
+            now_ms: 2_000,
+            max_clock_skew_ms: 500,
+            expected_audience: "fabric/lease-fs",
+            presenter_id: leaf_id,
+            target_region: Some("eu-west"),
+            trusted_keys: &trusted,
+            revoked_token_ids: &BTreeSet::new(),
+            external_aad: b"aad",
+        };
+        CapabilityVerifier::new().verify_chain(&[&sign(&root, &root_sk)?, &sign(&child, &mid_sk)?], &ctx)
+    }
+
+    #[test]
+    fn a_delegated_token_allows_no_more_than_its_parent() {
+        type Change = fn(&mut CapabilityToken);
+        let nothing: Change = |_| {};
+        let narrower: [(&str, Change); 5] = [
+            ("the same", nothing),
+            ("max_hops", |child| child.max_hops = 1),
+            ("expires_at_ms", |child| child.expires_at_ms = 9_000),
+            ("capabilities", |child| child.capabilities.clear()),
+            ("memoize_scope", |child| child.memoize_scope = None),
+        ];
+        for (field, change) in narrower {
+            let verified = delegate(nothing, change);
+            assert!(verified.is_ok(), "{field}: {verified:?}");
+        }
+
+        // What the parent has where it is not as above, and what the child makes of it.
+        let wider: [(&str, Change, Change); 8] = [
+            ("max_hops", nothing, |child| child.max_hops = 3),
+            ("expires_at_ms", nothing, |child| child.expires_at_ms = 10_001),
+            ("capabilities", nothing, |child| child.capabilities.push("cas.write".into())),
+            ("residency_allow", nothing, |child| child.residency_allow.push("us-east".into())),
+            ("residency_allow, dropped", nothing, |child| child.residency_allow.clear()),
+            ("audience", |parent| parent.audience = "fabric/other".into(), |child| child.audience = "fabric/lease-fs".into()),
+            ("memoize_scope", nothing, |child| child.memoize_scope = Some("fleet".into())),
+            ("memoize_scope, added", |parent| parent.memoize_scope = None, |child| child.memoize_scope = Some("hermetic".into())),
+        ];
+        let allowed: Vec<&str> = wider
+            .into_iter()
+            .filter(|(_, parent, change)| {
+                !matches!(delegate(parent, change), Err(SchemaError::ObligationFailed { obligation: 5, .. }))
+            })
+            .map(|(field, ..)| field)
+            .collect();
+        assert!(allowed.is_empty(), "a child may exceed its parent in {allowed:?}");
+    }
+
     #[test]
     fn cose_multisign_usage_receipt_and_peering_grant() {
         let (provider_id, provider_sk) = sample_signing_key(21);
         let (consumer_id, consumer_sk) = sample_signing_key(22);
 
         let receipt = UsageReceipt {
-            receipt_id: [31u8; 16],
             provider_host_id: provider_id,
-            consumer_host_id: consumer_id,
-            owner_entity_id: EntityId([9u8; 32]),
-            clock_source: ClockSourceKind::LinuxClockBoottime,
+            workload_id: [31u8; 16],
+            receipt_seq: UsageReceipt::FIRST_SEQ,
+            prev_receipt_hash: UsageReceipt::CHAIN_START,
             window_start_boot: BootTime::from_millis(1_000),
             window_end_boot: BootTime::from_millis(61_000),
-            wall_clock_ms: 60_000,
-            cpu_core_ms: 240_000,
-            mem_kib_ms: 60_000 * 1024 * 512,
-            gpu_ms: 0,
-            storage_kib_ms: 1_000,
-            net_bytes: 8_192,
-            charging_chain: vec![provider_id],
-            pmc_cycles: Some(123_456_789),
+            runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).unwrap(),
+            artifact_root: Digest32([9u8; 32]),
+            oci_manifest_digest: None,
+            fabric_kernel_digest: Some(Digest32([8u8; 32])),
+            provider_owner_principal: Some(PrincipalId("org/provider".into())),
+            consumer_charging_chain: vec![PrincipalId("org/consumer".into())],
+            pool_scope: None,
+            trace_id: Some([7u8; 16]),
+            resource_vector: vec![
+                ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, 240_000, TierPerfWeight::ONE)
+                    .unwrap(),
+            ],
         };
         receipt.validate_invariants().unwrap();
 

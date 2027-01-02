@@ -9,18 +9,97 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use conformance_tests::step::{STEP_LIMIT, ends_within};
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
 use fabric_node::bundle::build_guest_initrd_cpio;
 use fabric_node::daemon::{
-    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, open_daemon_vm_shell,
-    read_cbor_frame, send_daemon_request, write_cbor_frame,
+    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, VmCommand, VmTerminal,
+    open_daemon_vm_shell, read_cbor_frame, send_daemon_request, write_cbor_frame,
 };
+use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit};
 use fabric_schema::guest_rpc::{
-    GuestAgentReq, GuestAgentResp, GuestFleetReq, GuestFleetResp, GuestPeerSummary, ShellFrame,
+    GuestAgentReq, GuestAgentResp, GuestExecId, GuestFleetReq, GuestFleetResp,
+    GuestPeerSummary, ShellFrame,
 };
+
+/// The answer of the daemon at `sock` to `request`.
+async fn ask(sock: &Path, request: &DaemonControlReq) -> DaemonControlResp {
+    ends_within(STEP_LIMIT, request, send_daemon_request(sock, request)).await.unwrap()
+}
+
+/// The ways that the daemon starts a command in a guest for a client.
+#[derive(Debug, Clone, Copy)]
+enum Start {
+    Exec,
+    ShellOnPipes,
+    ShellOnTerminal,
+}
+
+const EVERY_START: [Start; 3] = [Start::Exec, Start::ShellOnPipes, Start::ShellOnTerminal];
+
+/// Run `command` in the guest as `start` says, and return its exit code and its output, with `\n` for every line end.
+async fn run_in_guest(sock: &Path, vm_id_hex: &str, start: Start, command: VmCommand) -> (i32, String) {
+    let tty = match start {
+        Start::Exec => {
+            let VmCommand { argv, cwd, env, exec_id, process, root, pid_namespace, join_pid_namespace } =
+                command;
+            let request = DaemonControlReq::VmExec {
+                vm_id_hex: vm_id_hex.to_string(),
+                argv,
+                cwd,
+                env,
+                stdin: Vec::new(),
+                exec_id,
+                process,
+                root,
+                pid_namespace: pid_namespace.then_some(true),
+                join_pid_namespace,
+            };
+            return match ask(sock, &request).await {
+                DaemonControlResp::GuestExec { exit_code, stdout, .. } => {
+                    (exit_code, String::from_utf8_lossy(&stdout).into_owned())
+                }
+                other => panic!("unexpected exec resp: {other:?}"),
+            };
+        }
+        Start::ShellOnPipes => false,
+        Start::ShellOnTerminal => true,
+    };
+    let terminal = VmTerminal { tty: Some(tty), rows: tty.then_some(24), cols: tty.then_some(80) };
+    let stream = open_daemon_vm_shell(sock, vm_id_hex, command, terminal)
+        .await
+        .expect("open_daemon_vm_shell");
+    let (mut reader, mut writer) = stream.into_split();
+    write_cbor_frame(&mut writer, &ShellFrame::Eof).await.unwrap();
+    let mut output = Vec::new();
+    let code = loop {
+        match read_cbor_frame::<_, ShellFrame>(&mut reader).await.unwrap() {
+            ShellFrame::Stdout(data) => output.extend_from_slice(&data),
+            ShellFrame::Exit(code) => break code,
+            ShellFrame::Stderr(_) | ShellFrame::Stdin(_) | ShellFrame::Eof | ShellFrame::Resize { .. } => {}
+        }
+    };
+    (code, String::from_utf8_lossy(&output).replace("\r\n", "\n"))
+}
+
+/// Run in a directory that holds `marker`, with the busybox of the guest and no other program. Writes what its surroundings are, and starts a child that leaves the session of the command; `$0` is the number of seconds that the child sleeps, which names it.
+const SURROUNDINGS_SCRIPT: &str = r#"
+/bin/busybox cat marker
+echo "pid $$"
+if [ -d /workspace ]; then echo outside-visible; else echo outside-hidden; fi
+/bin/busybox setsid /bin/busybox sh -c ': > ready; exec /bin/busybox sleep "$0"' "$0" < /dev/null > /dev/null 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e ready ] && break
+    /bin/busybox sleep 1
+done
+[ -e ready ] || { echo "the child never ran"; exit 3; }
+"#;
+
+/// The directory in the guest that is made the root of a command, with the busybox of the guest as its only program.
+const IMAGE: &str = "/tmp/image";
 
 #[test]
 fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
@@ -52,7 +131,7 @@ fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
     }
 
     let fleet_req = GuestFleetReq::FleetExec {
-        peer: Some("spark".into()),
+        peer: Some("node-a".into()),
         arch: Some("aarch64".into()),
         argv: vec!["uname".into(), "-sm".into()],
         sync_workspace: true,
@@ -63,7 +142,7 @@ fn phase1_guest_rpc_and_initrd_bundle_roundtrip() {
     assert_eq!(fleet_req, dec);
 
     let fleet_resp = GuestFleetResp::Peers(vec![GuestPeerSummary {
-        node_name: "spark".into(),
+        node_name: "node-a".into(),
         os: "linux".into(),
         arch: "aarch64".into(),
         listen_addr: "100.70.112.58:17443".into(),
@@ -216,6 +295,7 @@ fn phase1_guest_agent_stream_ping_exec_shell_dial_shutdown() {
     t.join().unwrap().unwrap();
 }
 
+/// Boots a microVM and runs commands in it. It needs a host with KVM or Virtualization.framework, a guest kernel with `CONFIG_PID_NS` and a `busybox` with the `setsid` applet in the initrd, which `FABRIC_LIVE_PHASE1_KERNEL` and `FABRIC_LIVE_PHASE1_INITRD` name.
 #[tokio::test]
 #[ignore = "requires FABRIC_LIVE_PHASE1_KERNEL and FABRIC_LIVE_PHASE1_INITRD"]
 async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
@@ -241,7 +321,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     .await
     .expect("start fabricd");
 
-    let boot_resp = send_daemon_request(
+    let boot_resp = ask(
         &sock,
         &DaemonControlReq::VmBootInteractive {
             kernel_path: kernel,
@@ -257,24 +337,21 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             persistent: Some(false),
             unmodified: Some(false),
             enable_gpu: Some(false),
+            network_namespace: None,
         },
-    )
-    .await
-    .expect("VmBootInteractive rpc");
+    ).await;
     let vm_id_hex = match boot_resp {
         DaemonControlResp::VmInfo(info) => info.vm_id_hex,
         other => panic!("unexpected boot resp: {other:?}"),
     };
 
     // 1. Ping confirms virtio-fs /workspace mount.
-    match send_daemon_request(
+    match ask(
         &sock,
         &DaemonControlReq::VmPing {
             vm_id_hex: vm_id_hex.clone(),
         },
-    )
-    .await
-    .unwrap()
+    ).await
     {
         DaemonControlResp::VmPong {
             kernel,
@@ -292,7 +369,7 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     }
 
     // 2. VmExec uname + read host file + write guest file.
-    match send_daemon_request(
+    match ask(
         &sock,
         &DaemonControlReq::VmExec {
             vm_id_hex: vm_id_hex.clone(),
@@ -304,10 +381,13 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
         },
-    )
-    .await
-    .unwrap()
+    ).await
     {
         DaemonControlResp::GuestExec {
             exit_code,
@@ -326,15 +406,96 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     let from_guest = fs::read_to_string(ws_dir.join("from_guest.txt")).unwrap();
     assert_eq!(from_guest.trim(), "hello-from-guest");
 
-    // 3. Interactive VmShell round-trip.
+    // 3. VmExec with a user, a umask, limits and a dropped capability, which the process itself reports.
+    let process = ProcessAttributes {
+        uid: 1000,
+        gid: 1001,
+        groups: vec![10, 20],
+        umask: 0o027,
+        rlimits: vec![ResourceLimit { resource: 7, soft: 256, hard: 512 }],
+        dropped_caps: DroppedCapabilities { bounding: 1 << 21, ..Default::default() },
+        ..Default::default()
+    };
+    match ask(
+        &sock,
+        &DaemonControlReq::VmExec {
+            vm_id_hex: vm_id_hex.clone(),
+            argv: vec!["cat".into(), "/proc/self/status".into(), "/proc/self/limits".into()],
+            cwd: Some("/".into()),
+            env: Vec::new(),
+            stdin: Vec::new(),
+            exec_id: None,
+            process: Some(process),
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
+        },
+    ).await
+    {
+        DaemonControlResp::GuestExec { exit_code, stdout, stderr } => {
+            let report = String::from_utf8_lossy(&stdout);
+            assert_eq!(exit_code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+            let field = |name: &str| -> Vec<&str> {
+                let line = report.lines().find(|line| line.starts_with(name));
+                let line = line.unwrap_or_else(|| panic!("no {name} in {report}"));
+                line[name.len()..].split_whitespace().collect()
+            };
+            assert_eq!(field("Uid:"), ["1000"; 4]);
+            assert_eq!(field("Gid:"), ["1001"; 4]);
+            assert_eq!(field("Groups:"), ["10", "20"]);
+            assert_eq!(field("Umask:"), ["0027"]);
+            assert_eq!(field("Max open files"), ["256", "512", "files"]);
+            let bounding = u64::from_str_radix(field("CapBnd:")[0], 16).unwrap();
+            assert_eq!(bounding & (1 << 21), 0, "CAP_SYS_ADMIN stays in the bounding set");
+            println!("PHASE1 PROCESS STATE OK");
+        }
+        other => panic!("unexpected exec resp: {other:?}"),
+    }
+
+    // 4. A signal reaches a command that is still running.
+    let exec_id = GuestExecId([7; 16]);
+    let running = DaemonControlReq::VmExec {
+        vm_id_hex: vm_id_hex.clone(),
+        argv: vec!["sleep".into(), "1000".into()],
+        cwd: None,
+        env: Vec::new(),
+        stdin: Vec::new(),
+        exec_id: Some(exec_id),
+        process: None,
+        root: None,
+        pid_namespace: None,
+        join_pid_namespace: None,
+    };
+    let running = tokio::spawn({
+        let sock = sock.clone();
+        async move { ask(&sock, &running).await }
+    });
+    let signal = DaemonControlReq::VmSignal {
+        vm_id_hex: vm_id_hex.clone(),
+        exec_id,
+        signal: 15,
+        all: false,
+    };
+    // The guest refuses the signal until it has started the command.
+    while !matches!(ask(&sock, &signal).await, DaemonControlResp::Ack) {
+        assert!(!running.is_finished(), "the command ended before it was signalled");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    match running.await.unwrap() {
+        DaemonControlResp::GuestExec { exit_code, .. } => assert_eq!(exit_code, 128 + 15),
+        other => panic!("unexpected exec resp: {other:?}"),
+    }
+    println!("PHASE1 SIGNAL OK");
+
+    assert_commands_join_a_pid_namespace(&sock, &vm_id_hex).await;
+    println!("PHASE1 JOINED PID NAMESPACE OK");
+
+    // 5. Interactive VmShell round-trip.
     let shell_stream = open_daemon_vm_shell(
         &sock,
         &vm_id_hex,
-        vec!["/bin/sh".into()],
-        None,
-        Some(false),
-        None,
-        None,
+        VmCommand { argv: vec!["/bin/sh".into()], ..Default::default() },
+        VmTerminal { tty: Some(false), ..Default::default() },
     )
         .await
         .expect("open_daemon_vm_shell");
@@ -360,16 +521,72 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
     assert!(shell_s.contains("shell-1") && shell_s.contains("hello-from-host"));
     println!("PHASE1 SHELL OK: {}", shell_s.trim().replace('\n', " | "));
 
-    // 4. Clean stop.
+    // 5b. A root and a PID namespace of their own, for every way that the daemon starts a command, and without them as the control.
+    let image_setup = format!(
+        "mkdir -p {IMAGE}/bin {IMAGE}/work && cp /bin/busybox {IMAGE}/bin/busybox && echo inside > {IMAGE}/work/marker && rm -f {IMAGE}/work/ready"
+    );
+    let (code, output) = run_in_guest(
+        &sock,
+        &vm_id_hex,
+        Start::Exec,
+        VmCommand { argv: vec!["/bin/sh".into(), "-c".into(), image_setup], ..Default::default() },
+    )
+    .await;
+    assert_eq!(code, 0, "{output}");
+    let mut seconds = 3_000_200_u32;
+    for start in EVERY_START {
+        for (root, own_pids) in [(false, false), (true, false), (false, true), (true, true)] {
+            seconds += 1;
+            let label = format!("{start:?} with root {root} and own PIDs {own_pids}");
+            let command = VmCommand {
+                argv: vec![
+                    "/bin/busybox".into(),
+                    "sh".into(),
+                    "-c".into(),
+                    SURROUNDINGS_SCRIPT.into(),
+                    seconds.to_string(),
+                ],
+                cwd: Some(if root { "/work".into() } else { format!("{IMAGE}/work") }),
+                root: root.then(|| IMAGE.to_string()),
+                pid_namespace: own_pids,
+                ..Default::default()
+            };
+            let (code, output) = run_in_guest(&sock, &vm_id_hex, start, command).await;
+            assert_eq!(code, 0, "{label} (the guest busybox needs the setsid applet): {output}");
+            let lines: Vec<&str> = output.lines().collect();
+            let [marker, pid, outside] = lines[..] else { panic!("{label}: {output}") };
+            assert_eq!(marker, "inside", "{label}");
+            assert_eq!(pid == "pid 1", own_pids, "{label}: {pid}");
+            assert_eq!(outside, if root { "outside-hidden" } else { "outside-visible" }, "{label}");
+
+            // The child left the session of the command, so only the end of a PID namespace takes it along.
+            // The brackets keep the pattern from matching the command that looks for it.
+            let digits = seconds.to_string();
+            let pattern = format!("[{}]{}", &digits[..1], &digits[1..]);
+            let after = format!(
+                "n=$(/bin/busybox ps | /bin/busybox grep -c '{pattern}'); echo \"$n\"; for p in $(/bin/busybox ps | /bin/busybox grep '{pattern}' | /bin/busybox awk '{{print $1}}'); do kill \"$p\"; done; rm -f {IMAGE}/work/ready"
+            );
+            let (code, left) = run_in_guest(
+                &sock,
+                &vm_id_hex,
+                Start::Exec,
+                VmCommand { argv: vec!["/bin/sh".into(), "-c".into(), after], ..Default::default() },
+            )
+            .await;
+            assert_eq!(code, 0, "{label}: {left}");
+            assert_eq!(left.trim(), if own_pids { "0" } else { "1" }, "{label}: children left");
+        }
+    }
+    println!("PHASE1 ROOT AND PID NAMESPACE OK");
+
+    // 6. Clean stop.
     assert_eq!(
-        send_daemon_request(
+        ask(
             &sock,
             &DaemonControlReq::VmStop {
                 vm_id_hex: vm_id_hex.clone(),
             },
-        )
-        .await
-        .unwrap(),
+        ).await,
         DaemonControlResp::Ack
     );
     daemon.shutdown();
@@ -378,4 +595,85 @@ async fn gate_phase1_live_interactive_vm_vsock_and_virtiofs() {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+}
+
+/// Start commands in the PID namespace of a running one, as `exec` into a container does, and check that they are among its processes and end with it. Needs a guest kernel with `CONFIG_PID_NS`.
+async fn assert_commands_join_a_pid_namespace(sock: &Path, vm_id_hex: &str) {
+    let [container, joined] = [0x51, 0x52].map(|id| GuestExecId([id; 16]));
+    let exec = |argv: &[&str], exec_id, target: Option<GuestExecId>| DaemonControlReq::VmExec {
+        vm_id_hex: vm_id_hex.to_string(),
+        argv: argv.iter().map(ToString::to_string).collect(),
+        cwd: Some("/".into()),
+        env: Vec::new(),
+        stdin: Vec::new(),
+        exec_id,
+        process: None,
+        root: None,
+        pid_namespace: target.is_none().then_some(true),
+        join_pid_namespace: target,
+    };
+    let in_background = |request: DaemonControlReq| {
+        let sock = sock.to_path_buf();
+        tokio::spawn(async move { ask(&sock, &request).await })
+    };
+    let signal = |exec_id, signal| DaemonControlReq::VmSignal {
+        vm_id_hex: vm_id_hex.to_string(),
+        exec_id,
+        signal,
+        all: false,
+    };
+    // The guest refuses a signal until it has started the command; 18 is `SIGCONT`, which changes nothing.
+    let running = async |exec_id| {
+        for _ in 0..200 {
+            let answer = ask(sock, &signal(exec_id, 18)).await;
+            if matches!(answer, DaemonControlResp::Ack) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the command {exec_id:?} was never there");
+    };
+
+    let first = in_background(exec(&["sleep", "4000001"], Some(container), None));
+    running(container).await;
+    let list = ["sh", "-c", "cat /proc/1/cmdline; echo; echo $$"];
+    let seen = ask(sock, &exec(&list, None, Some(container))).await;
+    let DaemonControlResp::GuestExec { exit_code: 0, stdout, .. } = seen else { panic!("{seen:?}") };
+    let output = String::from_utf8(stdout).unwrap();
+    assert!(output.starts_with("sleep") && output.contains("4000001"), "{output}");
+    assert_ne!(output.lines().last(), Some("1"), "{output}");
+
+    let command = VmCommand {
+        argv: list.map(ToString::to_string).to_vec(),
+        cwd: Some("/".into()),
+        join_pid_namespace: Some(container),
+        ..Default::default()
+    };
+    for tty in [false, true] {
+        let terminal = VmTerminal { tty: Some(tty), ..Default::default() };
+        let mut stream =
+            open_daemon_vm_shell(sock, vm_id_hex, command.clone(), terminal).await.unwrap();
+        let mut output = Vec::new();
+        let code = loop {
+            match read_cbor_frame::<_, ShellFrame>(&mut stream).await.unwrap() {
+                ShellFrame::Stdout(data) => output.extend(data),
+                ShellFrame::Exit(code) => break code,
+                _ => {}
+            }
+        };
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(code, 0, "{output}");
+        assert!(output.starts_with("sleep") && output.contains("4000001"), "{output}");
+    }
+
+    let second = in_background(exec(&["sleep", "4000002"], Some(joined), Some(container)));
+    running(joined).await;
+    let killed = ask(sock, &signal(container, 9)).await;
+    assert!(matches!(killed, DaemonControlResp::Ack), "{killed:?}");
+    for ended in [first, second] {
+        let ended = ended.await.unwrap();
+        assert!(matches!(ended, DaemonControlResp::GuestExec { exit_code: 137, .. }), "{ended:?}");
+    }
+    let refused = ask(sock, &exec(&["true"], None, Some(container))).await;
+    assert!(matches!(refused, DaemonControlResp::Error { .. }), "{refused:?}");
 }

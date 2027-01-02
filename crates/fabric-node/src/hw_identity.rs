@@ -3,22 +3,17 @@
 //! - Non-interactive macOS `Security.framework` / Keychain readiness probe
 //! - Non-interactive Linux TPM 2.0 device probe (`/dev/tpmrm0` / `/dev/tpm0`)
 
-use std::collections::hash_map::RandomState;
-use std::fs::{self, OpenOptions};
-use std::hash::BuildHasher;
-use std::io::{Read, Write};
+use std::fs;
 use std::path::Path;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use fabric_schema::clock::BootTime;
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use crate::daemon::write_state_file;
 
 /// Backing security anchor discovered on the host OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
@@ -65,28 +60,6 @@ impl HostIdentityAnchor {
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing_key().verifying_key()
     }
-}
-
-fn generate_seed(state_dir: &Path, node_name: &str) -> [u8; 32] {
-    #[cfg(unix)]
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 32];
-        if f.read_exact(&mut buf).is_ok() && buf != [0u8; 32] {
-            return buf;
-        }
-    }
-
-    let mut h = blake3::Hasher::new();
-    h.update(b"fabric/host-identity-seed/v1");
-    h.update(node_name.as_bytes());
-    h.update(state_dir.to_string_lossy().as_bytes());
-    h.update(&BootTime::now().as_millis().to_le_bytes());
-    h.update(&std::process::id().to_le_bytes());
-    for i in 0u64..8 {
-        let r = RandomState::new().hash_one(i);
-        h.update(&r.to_le_bytes());
-    }
-    *h.finalize().as_bytes()
 }
 
 fn probe_hardware_backend() -> (HardwareKeyBackend, bool, String) {
@@ -146,24 +119,10 @@ pub fn load_or_create_host_identity(
         buf.copy_from_slice(&raw);
         Zeroizing::new(buf)
     } else {
-        let generated = Zeroizing::new(generate_seed(state_dir, node_name));
-        let tmp = state_dir.join("identity.key.tmp");
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)
-                .map_err(|e| FabricError::Transport(format!("create identity.key.tmp: {e}")))?;
-            f.write_all(&*generated)
-                .and_then(|()| f.sync_all())
-                .map_err(|e| FabricError::Transport(format!("sync identity.key.tmp: {e}")))?;
-            #[cfg(unix)]
-            fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| FabricError::Transport(format!("chmod identity.key.tmp: {e}")))?;
-        }
-        fs::rename(&tmp, &key_path)
-            .map_err(|e| FabricError::Transport(format!("rename identity.key: {e}")))?;
+        let mut generated = Zeroizing::new([0u8; 32]);
+        getrandom::fill(generated.as_mut())
+            .map_err(|e| FabricError::InvalidState(format!("no randomness for identity.key: {e}")))?;
+        write_state_file(state_dir, "identity.key", &*generated)?;
         generated
     };
 

@@ -3,11 +3,16 @@
 //! `FSKit` / `FileProvider`, `Security.framework`, `utun*` / `bridge*`,
 //! `CLOCK_MONOTONIC_RAW`, and APFS `F_FULLFSYNC`).
 
+#[cfg(target_os = "macos")]
+pub mod clock;
 pub mod fsevents_watch;
 pub mod hvf_driver;
 pub mod hvf_vmm;
 pub mod iokit_preempt;
-pub mod metal_compute;
+pub mod network_path;
+pub mod system_power;
+#[cfg(target_os = "macos")]
+pub mod vmm_sandbox;
 pub mod vz_driver;
 
 use std::path::Path;

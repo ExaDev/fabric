@@ -10,16 +10,14 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use fabric_guest_init::agent::{read_frame, serve_guest_agent_stream, write_frame};
-use fabric_node::multipath::UnderlayTier;
 use fabric_node::shadow_live::{
-    BufferedIntent, DivergenceAction, ShadowEpochBuffer, ShadowLivePolicy, ShadowLiveStatus,
+    DivergenceAction, DivergenceDetector, FenceEvidence, ShadowLivePolicy, ShadowLiveStatus,
     evaluate_shadow_live_admission,
 };
 use fabric_schema::guest_rpc::{
     GuestAgentReq, GuestAgentResp, StreamRelayFrame, compute_stream_resume_mac,
 };
 use fabric_schema::identity::{FabricId, HostId};
-use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::{
     AttestationProfile, CheckpointAbi, HaMode, LivenessAndIdleSource, MediaType, MobilityMode,
     RuntimeCapabilities, RuntimeId, StatePresenterKind,
@@ -27,6 +25,7 @@ use fabric_schema::runtime::{
 use fabric_traits::ExecutionRuntime;
 use fabric_vmm::macos_runtimes::{CoreHvfRuntime, CoreVzRuntime};
 use fabric_vmm::{CoreKvmRuntime, KvmLevel, LocalSandboxVmmDriver};
+use overwire::UnderlayTier;
 
 #[test]
 fn gate_m20_runtime_capabilities_extra_roundtrip_and_defaults() {
@@ -71,7 +70,7 @@ fn gate_m20_runtime_capabilities_extra_roundtrip_and_defaults() {
             .contains(&MobilityMode::ShadowLiveRemus)
     );
 
-    let vz = CoreVzRuntime::new(host, fid);
+    let vz = CoreVzRuntime::for_arch(host, fid, "aarch64");
     assert_eq!(vz.capabilities().checkpoint_abi(), CheckpointAbi::OpaqueCasDag);
     assert_eq!(vz.capabilities().mobility_modes(), vec![MobilityMode::ColdCheckpoint]);
 
@@ -102,6 +101,7 @@ fn gate_m20_guest_resumable_stream_survives_vsock_disconnect() {
         assert_eq!(&second, b"PING");
         sock.write_all(b"PONG").unwrap();
         sock.flush().unwrap();
+        assert_eq!(sock.read(&mut second).unwrap(), 0, "the host is done sending");
     });
 
     let stream_id = [0x42u8; 16];
@@ -218,12 +218,15 @@ fn gate_m20_guest_resumable_stream_survives_vsock_disconnect() {
     }
     assert!(got_pong);
     write_frame(&mut host2, &StreamRelayFrame::Fin).unwrap();
-    let _ = agent2.join();
+    // The server closes only now, and the host drops its connection once both are done.
+    while !matches!(read_frame::<_, StreamRelayFrame>(&mut host2).unwrap(), StreamRelayFrame::Fin) {}
+    drop(host2);
+    agent2.join().unwrap();
     srv.join().unwrap();
 }
 
 #[test]
-fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
+fn gate_m20_shadow_live_policy_and_divergence_contract() {
     let base = ShadowLivePolicy {
         confidential: false,
         underlay_tier: UnderlayTier::DirectLan,
@@ -234,6 +237,7 @@ fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
         t_max_shadow_ms: 800,
         lan_storage_domains: 3,
         writable_layer2: true,
+        node_bound_lease: false,
     };
     let ok = evaluate_shadow_live_admission(&base);
     assert!(ok.admitted);
@@ -248,20 +252,16 @@ fn gate_m20_shadow_live_policy_and_epoch_buffer_contract() {
     ro_2_1.writable_layer2 = false;
     assert!(evaluate_shadow_live_admission(&ro_2_1).admitted);
 
-    let mut buf = ShadowEpochBuffer::new(1);
-    buf.push(2, BufferedIntent::CasPutRoot(Digest32([3; 32])));
-    assert_eq!(buf.buffered_count(), 1);
-    assert!(buf.commit_epoch_ack(1).is_empty());
-    assert_eq!(buf.commit_epoch_ack(2).len(), 1);
+    let mut detector = DivergenceDetector::default();
     for _ in 0..3 {
-        let _ = buf.record_epoch_transfer(50_000_000, 10, 100_000_000);
+        let _ = detector.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false);
     }
     assert_eq!(
-        buf.record_epoch_transfer(50_000_000, 10, 100_000_000),
+        detector.record_epoch_transfer(50_000_000, std::time::Duration::from_millis(10), false),
         DivergenceAction::DegradePendingWitness
     );
-    assert!(buf.try_degrade_to_default(false, false).is_err());
-    assert!(buf.try_degrade_to_default(true, false).is_ok());
+    assert!(detector.try_degrade_to_default(None).is_err());
+    assert!(detector.try_degrade_to_default(Some(FenceEvidence::WitnessMajority)).is_ok());
 
     let st = ShadowLiveStatus {
         vm_name: "demo".into(),

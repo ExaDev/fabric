@@ -10,13 +10,15 @@ use fabric_node::l2_tcp_bridge::{
 };
 use fabric_schema::arm64_state::{
     Arm64CacheGeometry, Arm64FeatureBaseline, CORE_VMM_RAM_BASE_GPA, CoreVmmHostProfile,
-    validate_core_vmm_migration_pair,
+    GuestTimerSource, validate_core_vmm_migration_pair,
 };
+use fabric_schema::cpu_abi::{Arm64HostCpu, LateIdRegs, UntrappedFeatures};
 use fabric_schema::identity::{FabricId, HostId};
 use fabric_schema::runtime::{CheckpointAbi, MobilityMode, RuntimeId};
 use fabric_traits::ExecutionRuntime;
 use fabric_vmm::core_vmm::driver::CoreVmmRuntime;
 use fabric_vmm::core_vmm::fdt::{Arm64FdtSpec, build_arm64_fdt};
+use fabric_vmm::core_vmm::host_tree::HostTree;
 use fabric_vmm::core_vmm::memory::{CoreVmmMemory, InMemoryRamPager};
 use fabric_vmm::core_vmm::virtio::{VirtioFsDevice, VirtioNetDevice};
 
@@ -36,6 +38,18 @@ fn gate_m21_core_vmm_capabilities_and_cross_os_gates() {
     );
 
     let geom = Arm64CacheGeometry::from_ctr_and_dczid(0x8444_c004, 0x4);
+    let features = UntrappedFeatures { ssbs: 0, late: Some(LateIdRegs::default()) };
+    let cpu = Arm64HostCpu {
+        silicon: "apple:1".into(),
+        os_version: "macos 27.0".into(),
+        ctr_el0: 0x8444_c004,
+        clidr_el1: 0,
+        max_ipa_bits: 36,
+        max_vcpus: 64,
+        midr_writable: false,
+        present: features,
+        visible: features,
+    };
     let mac = CoreVmmHostProfile {
         os: "macos".into(),
         arch: "aarch64".into(),
@@ -50,41 +64,43 @@ fn gate_m21_core_vmm_capabilities_and_cross_os_gates() {
             id_aa64mmfr0_el1: 0x1000_0f10_0002,
             ..Default::default()
         }),
+        guest_cpu: Some(cpu.guest(2, 36)),
+        host_cpu: Some(cpu),
     };
     let mut lin = mac.clone();
     lin.os = "linux".into();
     lin.host_page_size = 4096;
     lin.cntfrq_hz = 1_000_000_000;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, false).is_ok());
-    assert!(validate_core_vmm_migration_pair(&mac, &lin, true).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ParavirtualTimer).is_ok());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin, GuestTimerSource::ArchitecturalCounter).is_err());
 
     let mut lin_64k = lin.clone();
     lin_64k.host_page_size = 65_536;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_64k, GuestTimerSource::ParavirtualTimer).is_err());
 
     let mut lin_dax = lin.clone();
     lin_dax.host_dax_enabled = true;
-    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, false).is_err());
+    assert!(validate_core_vmm_migration_pair(&mac, &lin_dax, GuestTimerSource::ParavirtualTimer).is_err());
     let _ = BTreeMap::<String, String>::new();
 }
 
 #[test]
 fn gate_m21_level0_paging_guards_and_fdt_virtio_invariants() {
     let mem = CoreVmmMemory::new_mock(64 * 1024);
-    let pager = InMemoryRamPager::default();
+    mem.attach_pager(std::sync::Arc::new(InMemoryRamPager::default())).unwrap();
     let gpa = CORE_VMM_RAM_BASE_GPA + 4096;
     mem.write_guest(gpa, &[0xab; 4096]).unwrap();
 
     let pin = mem.pin_range(gpa, 64).unwrap();
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     drop(pin);
 
     mem.set_shadow_live_active(true);
-    assert!(mem.evict_4kb_page(gpa, &pager).is_err());
+    assert!(mem.evict_page(gpa).is_err());
     mem.set_shadow_live_active(false);
 
-    mem.evict_4kb_page(gpa, &pager).unwrap();
-    assert_eq!(mem.prefault_all_evicted(&pager).unwrap(), 1);
+    mem.evict_page(gpa).unwrap();
+    assert_eq!(mem.prefault_all_evicted().unwrap(), 1);
     let mut out = [0u8; 4096];
     mem.read_guest(gpa, &mut out).unwrap();
     assert!(out.iter().all(|&b| b == 0xab));
@@ -104,12 +120,12 @@ fn gate_m21_level0_paging_guards_and_fdt_virtio_invariants() {
     let dir = std::env::temp_dir().join(format!("gate-m21-vfs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("check.txt");
-    std::fs::write(&file, b"ok").unwrap();
-    let f1 = VirtioFsDevice::new("workspace", &dir);
-    let ino = f1.deterministic_inode_for(&file);
-    let mut f2 = VirtioFsDevice::new("workspace", &dir);
-    assert_eq!(f2.resolve_inode(ino).as_deref(), Some(file.as_path()));
+    let file = std::path::Path::new("check.txt");
+    std::fs::write(dir.join(file), b"ok").unwrap();
+    let f1 = VirtioFsDevice::new("workspace", HostTree::open(&dir, false).unwrap());
+    let ino = f1.deterministic_inode_for(file);
+    let mut f2 = VirtioFsDevice::new("workspace", HostTree::open(&dir, false).unwrap());
+    assert_eq!(f2.resolve_inode(ino).as_deref(), Some(file));
     let _ = std::fs::remove_dir_all(&dir);
 
     let mut arp_req = vec![0u8; 42];
@@ -131,7 +147,7 @@ fn gate_m21_level0_paging_guards_and_fdt_virtio_invariants() {
 fn gate_m21_zero_cutover_default_runtime_and_nat_isolation() {
     use fabric_node::daemon::FabricDaemon;
     use fabric_vmm::core_vmm::net_nat::{
-        CoreVmmNatGateway, NET_GUEST_IP, NET_GW_IP, NET_GW_MAC,
+        CoreVmmNatGateway, NET_GUEST_IP, NET_GW_IP, NET_GW_MAC, host_nameservers,
     };
     use std::collections::VecDeque;
 
@@ -182,7 +198,7 @@ fn gate_m21_zero_cutover_default_runtime_and_nat_isolation() {
     );
 
     // Built-in NAT gateway leaves inbound/gateway TCP (guest -> 10.200.0.1) untouched for Level 0 SSH bridging.
-    let mut gw = CoreVmmNatGateway::new();
+    let mut gw = CoreVmmNatGateway::new(host_nameservers);
     let mut rx = VecDeque::new();
     let mut gw_tcp = build_eth_ipv4_tcp(22, 41234, 10, 0, 0x02, 65535, &[]);
     // Swap IPv4 src/dst so the frame is guest (10.200.0.42) -> gateway (10.200.0.1).

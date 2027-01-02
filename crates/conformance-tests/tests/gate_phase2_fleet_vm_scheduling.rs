@@ -11,8 +11,8 @@ use std::fs;
 use std::net::SocketAddr;
 
 use fabric_node::daemon::{
-    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, open_daemon_vm_shell,
-    read_cbor_frame, send_daemon_request, write_cbor_frame,
+    DaemonConfig, DaemonControlReq, DaemonControlResp, FabricDaemon, VmCommand, VmTerminal,
+    open_daemon_vm_shell, read_cbor_frame, send_daemon_request, write_cbor_frame,
 };
 use fabric_node::workspace::{
     WorkspaceBundleManifest, WorkspaceFileEntry, collect_workspace_files,
@@ -25,6 +25,7 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
     let d1 = tempfile::tempdir().unwrap();
     let d2 = tempfile::tempdir().unwrap();
     let d3 = tempfile::tempdir().unwrap();
+    conformance_tests::found_one_fabric([&d1, &d2, &d3]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let n1 = FabricDaemon::start(DaemonConfig {
@@ -69,6 +70,7 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
     let peers3: Vec<String> = n3
         .status()
         .await
+        .unwrap()
         .peers
         .into_iter()
         .map(|p| p.node_name)
@@ -116,6 +118,7 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
             mode,
             digest: dig,
             size_bytes: data.len() as u64,
+            owner: None,
         });
     }
     let root = compute_workspace_root_digest(&entries);
@@ -123,6 +126,8 @@ async fn phase2_peer_gossip_scheduler_and_workspace_manifest_roundtrip() {
         workspace_id: Some("ws-1".into()),
         root_digest: root,
         files: entries,
+        dirs: None,
+        owner: None,
     };
     let enc = minicbor::to_vec(&manifest).unwrap();
     let dec: WorkspaceBundleManifest = minicbor::decode(&enc).unwrap();
@@ -223,6 +228,11 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
             cwd: None,
             env: Vec::new(),
             stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
         },
     )
     .await
@@ -243,11 +253,8 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
     let sh = open_daemon_vm_shell(
         &sock,
         &vm_id,
-        vec!["/bin/sh".into()],
-        None,
-        Some(false),
-        None,
-        None,
+        VmCommand { argv: vec!["/bin/sh".into()], ..Default::default() },
+        VmTerminal { tty: Some(false), ..Default::default() },
     )
         .await
         .expect("remote shell");
@@ -302,6 +309,11 @@ async fn gate_phase2_live_cross_host_boot_exec_shell_and_migrate() {
                 cwd: None,
                 env: Vec::new(),
                 stdin: Vec::new(),
+                exec_id: None,
+                process: None,
+                root: None,
+                pid_namespace: None,
+                join_pid_namespace: None,
             },
         )
         .await

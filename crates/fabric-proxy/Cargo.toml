@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Tier B L4/L7 sleep proxy, <10ms HRW dormant wake, 1-RTT STREAM_RESUME, HRW trigger claims, CoDel AQM, and packet tap"
+description = "Tier A L4/L7 sleep proxy, <10ms HRW dormant wake, 1-RTT STREAM_RESUME, HRW trigger claims, CoDel AQM, and packet tap"
 
 [lints]
 workspace = true
@@ -12,7 +12,26 @@ workspace = true
 [dependencies]
 fabric-schema = { path = "../fabric-schema" }
 fabric-traits = { path = "../fabric-traits" }
+async-trait.workspace = true
+base64 = "0.22.1"
 blake3.workspace = true
+http = "1.6"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["client", "http1", "http2", "server"] }
+hyper-rustls = { version = "0.27.11", default-features = false, features = ["aws-lc-rs", "http1", "http2", "tls12"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 minicbor.workspace = true
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower-service = "0.3.3"
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+futures-util = { version = "0.3", default-features = false }
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }

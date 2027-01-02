@@ -1,6 +1,9 @@
 //! Pure-Rust fail-open `LD_PRELOAD` `execve` interceptor routing 2nd+ concurrent or
 //! PSI-pressured depth-1 commands to `/run/fabric/stub-exec --depth1`.
 
+mod local_programs;
+pub use local_programs::should_skip_basename;
+
 pub const REMEXEC_CTL_SOCK: &str = "/run/fabric/remexec.sock";
 pub const STUB_EXEC_PATH: &str = "/run/fabric/stub-exec";
 
@@ -40,61 +43,6 @@ pub fn strip_fabric_lib_from_ld_path(ld_path: &str) -> String {
         .filter(|seg| !seg.is_empty() && seg.trim_end_matches('/') != "/run/fabric/lib")
         .collect::<Vec<_>>()
         .join(":")
-}
-
-/// Returns `true` for shells, system/network tools, and Fabric helpers that must always run locally.
-pub fn should_skip_basename(base: &str) -> bool {
-    matches!(
-        base,
-        "" | "sh"
-            | "bash"
-            | "dash"
-            | "ash"
-            | "zsh"
-            | "fish"
-            | "sshd"
-            | "ssh"
-            | "scp"
-            | "sftp"
-            | "sudo"
-            | "su"
-            | "login"
-            | "stub-exec"
-            | "fabric-offload"
-            | "fabric-ctl"
-            | "nvidia-smi"
-            | "busybox"
-            | "init"
-            | "mount"
-            | "umount"
-            | "ip"
-            | "ifconfig"
-            | "route"
-            | "udhcpc"
-            | "mkswap"
-            | "swapon"
-            | "swapoff"
-            | "insmod"
-            | "modprobe"
-            | "lsmod"
-            | "kill"
-            | "pkill"
-            | "pgrep"
-            | "sync"
-            | "env"
-            | "true"
-            | "false"
-            | "test"
-            | "dmesg"
-            | "chroot"
-            | "ssh-keygen"
-            | "apt-get"
-            | "apt"
-            | "dpkg"
-            | "ldconfig"
-            | "swapon.real"
-            | "mkswap.real"
-    )
 }
 
 #[cfg(target_os = "linux")]
@@ -151,7 +99,20 @@ mod linux_hook {
         }
     }
 
-    unsafe fn build_env_with_depth_one(envp: *const *const c_char, node_bound: bool) -> Vec<CString> {
+    /// Where an intercepted command goes.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Route {
+        /// To `stub-exec`, which asks the fleet only for a command without a depth, and sets the depth if it runs the command itself.
+        Stub,
+        /// Runs in place, with a depth that keeps the commands that it starts in place too.
+        Local,
+    }
+
+    /// Copies `envp` for a command that takes `route`.
+    ///
+    /// # Safety
+    /// `envp` is null or a NUL-terminated vector of NUL-terminated strings, as for `execve`.
+    unsafe fn build_env(envp: *const *const c_char, node_bound: bool, route: Route) -> Vec<CString> {
         let mut out = Vec::new();
         if !envp.is_null() {
             let mut idx = 0usize;
@@ -191,7 +152,9 @@ mod linux_hook {
                 idx += 1;
             }
         }
-        out.push(CString::new("FABRIC_REMEXEC_DEPTH=1").expect("static env"));
+        if route == Route::Local {
+            out.push(CString::new("FABRIC_REMEXEC_DEPTH=1").expect("static env"));
+        }
         if node_bound {
             out.push(CString::new("FABRIC_NODE_BOUND_ACTIVE=1").expect("static env"));
         }
@@ -305,12 +268,17 @@ mod linux_hook {
             .is_some_and(|v| v == b"1");
 
         let offload = route_gpu_native || (!node_bound && query_remexec_decision(base, force));
+        let route = if offload && Path::new(STUB_EXEC_PATH).is_file() {
+            Route::Stub
+        } else {
+            Route::Local
+        };
         // SAFETY: Builds owned CStrings from NUL-terminated `envp`.
-        let new_envs = unsafe { build_env_with_depth_one(envp, node_bound) };
+        let new_envs = unsafe { build_env(envp, node_bound, route) };
         let mut new_envp: Vec<*const c_char> = new_envs.iter().map(|s| s.as_ptr()).collect();
         new_envp.push(std::ptr::null());
 
-        if offload && Path::new(STUB_EXEC_PATH).is_file() {
+        if route == Route::Stub {
             let mut owned_args = vec![CString::new(STUB_EXEC_PATH).expect("stub path")];
             if route_gpu_native {
                 owned_args.push(CString::new("--gpu-native").expect("flag"));
@@ -340,7 +308,6 @@ mod linux_hook {
             return unsafe { real(stub_c, new_argv.as_ptr(), new_envp.as_ptr()) };
         }
 
-        // Mark depth=1 on local execution so grandchildren stay local.
         // SAFETY: `pathname` and `argv` are caller-provided; `new_envp` is NUL-terminated and live.
         unsafe { real(pathname, argv, new_envp.as_ptr()) }
     }

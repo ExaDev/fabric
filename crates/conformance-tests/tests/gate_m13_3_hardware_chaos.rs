@@ -15,13 +15,17 @@ use devlease::{
     AppleThermalState,
 };
 use ed25519_dalek::SigningKey;
-use fabric_checkpoint::LocalCasStore;
+use cascade_leasefs::LocalCasLeaseStore;
 use fabric_node::daemon::{DaemonConfig, FabricDaemon};
 use fabric_node::packaging::RollingUpgradeNegotiator;
-use fabric_node::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use fabric_node::roaming::{
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
+};
 use fabric_proxy::SessionProxyController;
 use fabric_sched::{
-    FabricScheduler, HostCapacityProfile, SynchronicityClass, WorkloadPlacementRequest,
+    FabricScheduler, HostCapacityProfile, StoragePoolHeadroom, StorageUse, SynchronicityClass,
+    WorkloadPlacementRequest,
 };
 use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
 use fabric_schema::cose::CoseSign1Envelope;
@@ -29,6 +33,7 @@ use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId};
 use fabric_schema::lease::Digest32;
 use fabric_schema::resources::PairwiseLinkTier;
 use fabric_schema::runtime::{AttestationProfile, LivenessAndIdleSource, RuntimeId};
+use fabric_traits::CasLeaseStore;
 use fabric_vmm::SplitDaxPinTable;
 use fabric_vmm::confidential::{
     CollateralRecord, HardwareTeeQuote, OfflinePccsCrlCache, PCCS_COLLATERAL_AAD, PCCS_CRL_AAD,
@@ -67,13 +72,14 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
         supported_runtimes: vec![rt_vz, rt_hvf, rt_metal, rt_mlx],
         arch: "aarch64".into(),
         cpu_abi_profile: "darwin-arm64".into(),
+        silicon: None,
         region: "lon".into(),
         fault_domain: fault_domain("lon", "macos-arm64"),
         cpu_total_millis: 10_000,
         cpu_free_millis: 8_000,
         mem_total_bytes: 32 << 30,
         mem_free_bytes: 20 << 30,
-        storage_free_bytes: 200 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(200 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -84,13 +90,14 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
         supported_runtimes: vec![rt_kvm.clone(), rt_rocm, rt_tee.clone()],
         arch: "x86_64".into(),
         cpu_abi_profile: "linux-amd64".into(),
+        silicon: None,
         region: "lon".into(),
         fault_domain: fault_domain("lon", "linux-x86_64"),
         cpu_total_millis: 8_000,
         cpu_free_millis: 6_000,
         mem_total_bytes: 16 << 30,
         mem_free_bytes: 12 << 30,
-        storage_free_bytes: 100 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(100 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -101,13 +108,14 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
         supported_runtimes: vec![rt_kvm, rt_cuda],
         arch: "aarch64".into(),
         cpu_abi_profile: "linux-arm64".into(),
+        silicon: None,
         region: "lon".into(),
         fault_domain: fault_domain("lon", "linux-arm64"),
         cpu_total_millis: 20_000,
         cpu_free_millis: 18_000,
         mem_total_bytes: 120 << 30,
         mem_free_bytes: 100 << 30,
-        storage_free_bytes: 500 << 30,
+        storage_pools: vec![StoragePoolHeadroom::standard(500 << 30)],
         tier_ceiling_pct: 100,
         net_credit_balance: 0,
         max_debit: 100,
@@ -127,6 +135,7 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
                 cpu_millis: 1_000,
                 mem_bytes: 2 << 30,
                 storage_bytes: 2 << 30,
+                storage_use: StorageUse::HotStaging,
                 residency_allow: vec!["lon".into()],
                 anti_affinity_sites: Vec::new(),
                 preferred_peer: None,
@@ -202,9 +211,9 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
 
     // 2. MacBook lid-sleep untether -> offline edit -> wake tether + APFS F_FULLFSYNC / fsync epoch.
     let cas_dir = tempfile::tempdir().unwrap();
-    let cas = LocalCasStore::open(cas_dir.path(), LeaseTimingPolicy::default()).unwrap();
-    let _d = cas.put_chunk(b"seam17-fsync-coherent-payload").unwrap();
-    assert!(cas.bump_fsync_epoch().await.unwrap() >= 1);
+    let cas = LocalCasLeaseStore::open(cas_dir.path(), LeaseTimingPolicy::default()).unwrap();
+    let _d = cas.put_chunk(b"seam17-fsync-coherent-payload").await.unwrap();
+    assert!(cas.advance_fsync_epoch().await.unwrap() >= 1);
 
     let f1 = FabricId([1, 7, 1, 7, 1]);
     let f2 = FabricId([2, 7, 2, 7, 2]);
@@ -233,32 +242,30 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
     std::fs::write(hyd.path().join("notes.md"), b"after-wake").unwrap();
 
     let fleet_sk = SigningKey::from_bytes(&[0x44; 32]);
-    let invite = CoseSign1Envelope::sign_ed25519(
-        &fleet_sk,
-        HostId(fleet_sk.verifying_key().to_bytes()),
-        None,
-        f2.0.to_vec(),
-        FLEET_INVITE_AAD,
-    )
-    .unwrap();
+    let invite = FleetPolicy::default().invite(f2).sign(&fleet_sk).unwrap();
     let rec = mgr
         .tether_from_disk(
-            sid,
             hyd.path(),
-            f2,
-            true,
-            &invite,
-            &fleet_sk.verifying_key(),
-            &sk_k,
-            &fl_k,
-            now.saturating_add_ms(5_000),
+            &TetherAdmission {
+                session_id: sid,
+                target_fabric_id: f2,
+                explicit_user_approval: true,
+                fleet_invite: &invite,
+                fleet_verifying_key: &fleet_sk.verifying_key(),
+                host: HostId([1; 32]),
+                owned_hosts: &BTreeSet::new(),
+                start: TetherStart::Live,
+                evidence: None,
+                now_boot: now.saturating_add_ms(5_000),
+            },
+            &TetherKeys { standalone_kek: &sk_k, fleet_kek: &fl_k },
         )
         .unwrap();
     assert!(rec.secondary_binding.standalone_deprecated);
     assert_eq!(rec.new_key_epoch, 2);
 
     // 3. Thunderbolt pull -> LAN failover with 1-RTT STREAM_RESUME.
-    let proxy = SessionProxyController::new(h_mac);
+    let proxy = SessionProxyController::default();
     let vip: Ipv6Addr = "fd00:17::1".parse().unwrap();
     let ent = EntityId([0x17; 32]);
     proxy.register_session(
@@ -317,6 +324,7 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
     let dir1 = tempfile::tempdir().unwrap();
     let dir2 = tempfile::tempdir().unwrap();
     let dir3 = tempfile::tempdir().unwrap();
+    conformance_tests::found_one_fabric([&dir1, &dir2, &dir3]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let n1 = FabricDaemon::start(DaemonConfig {
@@ -394,7 +402,7 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
     .await
     .unwrap();
     assert_eq!(n2_back.identity().host_id, n2_host_id);
-    assert_eq!(n2_back.status().await.persisted_gen, 2);
+    assert_eq!(n2_back.status().await.unwrap().persisted_gen, 2);
     assert_eq!(n2_back.cas_get(manifest_digest).await.unwrap(), payload);
 
     // N / N-1 rolling ABI upgrade guard.
@@ -407,7 +415,7 @@ async fn gate_m13_3_mixed_os_three_daemon_chaos_failover() {
 }
 
 #[tokio::test]
-#[ignore = "requires FABRIC_LIVE_M13_PEERS=<spark_addr>,<i5_addr> live fabricd daemons"]
+#[ignore = "requires FABRIC_LIVE_M13_PEERS=<first_peer_addr>,<second_peer_addr> live fabricd daemons"]
 async fn gate_m13_3_live_fleet_3arch_lan_cluster() {
     let raw_peers = std::env::var("FABRIC_LIVE_M13_PEERS").expect("FABRIC_LIVE_M13_PEERS");
     let peer_addrs: Vec<String> = raw_peers

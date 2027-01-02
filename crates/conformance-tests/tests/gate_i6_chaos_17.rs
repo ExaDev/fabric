@@ -7,23 +7,26 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use fabric_checkpoint::loops::{CasRebalanceLoop, StripeHealthRecord, WorkloadFailoverLoop};
-use fabric_checkpoint::{CheckpointDag, LocalCasStore};
+use cascade_leasefs::LocalCasLeaseStore;
+use fabric_checkpoint::CheckpointDag;
 use fabric_control::ControlQuorum;
 use fabric_control::stack_release::RolloutStatus;
 use fabric_control::zero_trust::{
     AttestationCollateralCache, ChipCollateralEntry, OFFLINE_QUOTE_AAD, OfflineQuotePayload,
-    PEERING_GRANT_AAD, PeeringGrantRegistry, ShredCoordinator, SplitRecoveryCoordinator,
+    PeeringGrantRegistry, ShredCoordinator, SplitRecoveryCoordinator,
 };
 use fabric_guest_init::{
-    CvmSwapAntiRollbackTable, GuestInitError, GuestLifecycleMachine, RestoreEntropySource,
+    CvmSwapAntiRollbackTable, GuestInitError, GuestLifecycleMachine,
 };
 use fabric_ledger::{FabricLedger, LedgerPolicy};
-use fabric_node::NodeBoundController;
 use fabric_node::packaging::{
     AB_IMAGE_AAD, AbSlot, AirGapEnclaveBundle, ImmutableAbSlotManager, PackagingMode,
     RollingUpgradeNegotiator, SignedRootfsImage,
 };
-use fabric_node::roaming::{FLEET_INVITE_AAD, JoinPolicy, RoamingPhase, RoamingSessionManager};
+use fabric_node::roaming::{
+    FleetPolicy, JoinPolicy, RoamingPhase, RoamingSessionManager, TetherAdmission, TetherKeys,
+    TetherStart,
+};
 use fabric_oci::{EmptyDirMountMode, FabricOciRuntime, OciArtifactPolicy, OciLayerBacking};
 use fabric_otel::{AttestedOtlpExporter, OtelRingStore};
 use fabric_proxy::SessionProxyController;
@@ -34,15 +37,21 @@ use fabric_sched::resize_consolidate::{
     ConsolidatableWorkload, ConsolidationPlanner, HostConsolidationSnapshot, HostPowerTelemetry,
     LiveAllocation, PowerPosture, PowerSchedulePolicy, ResizeBounds, VerticalResizeController,
 };
+use fabric_sched::admission::PlacementScope;
+use fabric_sched::gang_lock::gang_arbiter;
+use fabric_sched::sleep_gate::{AwakeRequirements, SleepGate, SleepState};
 use fabric_sched::{
-    FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
-    SynchronicityClass,
+    ArbiterClaim, FabricScheduler, GangPlacementSpec, HostCapacityProfile, LiveMigrationPlan,
+    StoragePoolHeadroom, SynchronicityClass,
 };
-use fabric_schema::clock::{BootTime, ClockSourceKind, LeaseTimingPolicy};
+use remexec::{BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision, InterceptFlags};
+use conformance_tests::{detached_process_state, sample_memoize_key};
+use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::cose::{
-    CoseSign1Envelope, CoseSignEnvelope, PeeringGrant, UsageReceipt,
+    CoseSign1Envelope, CoseSignEnvelope, PEERING_GRANT_AAD, PeeringGrant, ResourceUsage, TierPerfWeight, UsageReceipt,
 };
-use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId};
+use fabric_schema::exec::MemoizeEntry;
+use fabric_schema::identity::{EntityId, FabricId, FaultDomainTuple, HostId, PrincipalId};
 use fabric_schema::lease::{
     Digest32, FencingToken, LeaseRecord, RootRefRecord, SecretHandlingPolicy, StackEdgeSpec,
     StackNodeSpec, StackReleaseSpec, TargetKind, VolumeRollbackPolicy,
@@ -54,7 +63,7 @@ use fabric_schema::runtime::{
 };
 use fabric_traits::{
     CasLeaseStore, ContainerRuntime, EndpointTuple, ExecSpec, ExecutionRuntime, FabricError,
-    ListenerState, LoopbackScope, NodeBoundHandler, RemoteRunner, RouteTableSync, RuntimeClaimSpec,
+    ListenerState, LoopbackScope, RemoteRunner, RouteTableSync, RuntimeClaimSpec,
     UsageLedger,
 };
 use fabric_vmm::remote_runner::{Level2RemoteRunner, PipeCutthroughEligibility};
@@ -81,6 +90,7 @@ fn fd(site: &str, host: &str) -> FaultDomainTuple {
     }
 }
 
+/// The storage and write costs of the `1 + m` journal and its `(8, 2)` stripes are measured on running daemons, in `i6_journal_compaction.rs` and `i6_journal_amplification.rs`.
 #[tokio::test]
 async fn gate_i6_quantitative_sla_benchmarks() {
     let tmp = tempfile::tempdir().unwrap();
@@ -124,7 +134,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .await
         .unwrap();
 
-    let cas = LocalCasStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
+    let cas = LocalCasLeaseStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
     let mut dag = CheckpointDag::open(tmp.path(), CheckpointDag::DEFAULT_RING_CAP).unwrap();
     let cas_now = BootTime::now();
     let lease = LeaseRecord {
@@ -149,10 +159,12 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .new_cas_root;
 
     let base_ckpt = dag
-        .record_checkpoint(None, "sla".into(), root, 2, None, None, BTreeMap::new())
+        .record_checkpoint(&cas, None, "sla".into(), root, None, None, BTreeMap::new())
+        .await
         .unwrap();
     let fork_ckpt = dag
-        .fork_cow(&base_ckpt.checkpoint_id, "sla-fork".into(), 3, None)
+        .fork_cow(&cas, &base_ckpt.checkpoint_id, "sla-fork".into(), None)
+        .await
         .unwrap();
     // Copy-on-write is structural: the fork records the same CAS root (no extent is copied)
     // and links back to its source, so its cost does not scale with the checkpoint's size.
@@ -160,7 +172,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
     assert_eq!(fork_ckpt.parent_id.as_deref(), Some(base_ckpt.checkpoint_id.as_str()));
 
     // 2. Dormant wake via HRW(wg_vip, epoch) resolves
-    let proxy = SessionProxyController::new(host_a);
+    let proxy = SessionProxyController::default();
     let ent = EntityId([0x33; 32]);
     let vip = Ipv6Addr::new(0xfd00, 0xfa06, 0, 0, 0, 0, 0, 1);
     proxy.register_session(
@@ -176,11 +188,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .wake_dormant_single_flight(ent, BootTime::from_millis(16_100))
         .unwrap();
 
-    // 3. `(8, 2)` 1.25x storage redundancy & `>= 50%` 4 KB live-migration CAS dedup
-    let k_shards = 8u64;
-    let m_shards = 2u64;
-    assert_eq!((k_shards + m_shards) * 100 / k_shards, 125);
-
+    // 3. `>= 50%` 4 KB live-migration CAS dedup
     let shared_p = vec![0x7au8; 4096];
     let dirty_p = vec![0x8bu8; 4096];
     let mut known = BTreeSet::new();
@@ -193,23 +201,27 @@ async fn gate_i6_quantitative_sla_benchmarks() {
     assert!(mig_plan.skipped_dedup_pages * 100 / mig_plan.total_pages >= 50);
 
     // 4. Nested overlay depth `<= 16` bound check & fixed $O(1)$ OTel ring under 1000-record flood
-    let max_overlay_depth = 16usize;
+    let max_overlay_depth = fabric_checkpoint::MAX_OVERLAY_DEPTH;
     let mut prev = Some(base_ckpt.checkpoint_id);
-    for d in 1..max_overlay_depth {
+    for _ in 0..max_overlay_depth {
         let node = dag
             .record_checkpoint(
+                &cas,
                 prev.clone(),
                 "sla-depth".into(),
                 root,
-                u64::try_from(d + 10).unwrap(),
                 prev,
                 Some("live-lower".into()),
                 BTreeMap::new(),
             )
+            .await
             .unwrap();
         prev = Some(node.checkpoint_id);
     }
-    assert!(dag.latest_for_session("sla-depth").is_some());
+    let deepest = prev.unwrap();
+    assert_eq!(dag.overlay_depth(&deepest), max_overlay_depth);
+    let refused = dag.fork_cow(&cas, &deepest, "sla-too-deep".into(), Some("live-lower".into())).await;
+    assert!(matches!(refused, Err(FabricError::Denied(_))), "{refused:?}");
 
     let otel = OtelRingStore::open(tmp.path(), 32).unwrap();
     for i in 0..1000u32 {
@@ -227,7 +239,7 @@ async fn gate_i6_quantitative_sla_benchmarks() {
         .await
         .unwrap();
     }
-    let (ring_len, total_appended, dropped) = otel.ring_stats(OtelSignalKind::Metrics).await;
+    let (ring_len, total_appended, dropped) = otel.ring_stats(OtelSignalKind::Metrics).await.unwrap();
     assert_eq!(ring_len, 32);
     assert_eq!(total_appended, 1000);
     assert_eq!(dropped, 968);
@@ -323,29 +335,21 @@ fn chaos_02_seam_01_split_dax_and_map_private_pin() {
 #[tokio::test]
 async fn chaos_03_seam_02_hermetic_clean_exit_and_isa_guard() {
     let runner = Level2RemoteRunner::new(host_id(3));
-    let key = Digest32([0xab; 32]);
-    let res = Digest32([0xcd; 32]);
+    let key = sample_memoize_key("x86_64", "avx512");
+    let entry = MemoizeEntry {
+        observed_input_root: Digest32([0xab; 32]),
+        output_root: Digest32([0xcd; 32]),
+    };
 
     // Non-zero exit (SIGKILL/OOM) MUST record 0 memoization entries.
-    assert!(
-        !runner
-            .record_hermetic_result("x86_64", "avx512", key, res, 137)
-            .unwrap()
-    );
-    assert_eq!(runner.lookup_hermetic_memoize(key).await.unwrap(), None);
+    assert!(!runner.record_hermetic_result(&key, entry, 137).unwrap());
+    assert_eq!(runner.lookup_hermetic_memoize(&key).await.unwrap(), []);
 
     // Clean exit under avx512 records hit; scalar probe rejects cross-ISA poisoning.
-    assert!(
-        runner
-            .record_hermetic_result("x86_64", "avx512", key, res, 0)
-            .unwrap()
-    );
-    assert_eq!(runner.lookup_hermetic_memoize(key).await.unwrap(), Some(res));
-    assert_eq!(runner.lookup_hermetic_for_isa("x86_64", "scalar", key), None);
-    assert_eq!(
-        runner.lookup_hermetic_for_isa("x86_64", "avx512", key),
-        Some(res)
-    );
+    assert!(runner.record_hermetic_result(&key, entry, 0).unwrap());
+    assert_eq!(runner.lookup_hermetic_memoize(&key).await.unwrap(), [entry]);
+    let scalar = sample_memoize_key("x86_64", "scalar");
+    assert_eq!(runner.lookup_hermetic_memoize(&scalar).await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -363,6 +367,7 @@ async fn chaos_04_seam_03_async_pipefs_cutthrough_guard() {
                 pty: false,
                 memoize_hermetic: false,
                 trace: None,
+                state: detached_process_state(),
             },
         )
         .await
@@ -446,12 +451,45 @@ fn chaos_05_seam_04_template_rootref_and_gc_grace() {
     ));
 }
 
+/// First receipt of one workload: principal `p1` provides `cpu_core_ms` to `p2` over one second.
+fn usage_receipt(provider: HostId, cpu_core_ms: u64) -> UsageReceipt {
+    let mut resource_vector = Vec::new();
+    if cpu_core_ms > 0 {
+        resource_vector.push(
+            ResourceUsage::weighted(ResourceUsage::CPU_CORE_MS, cpu_core_ms, TierPerfWeight::ONE)
+                .unwrap(),
+        );
+    }
+    UsageReceipt {
+        provider_host_id: provider,
+        workload_id: [0x60; 16],
+        receipt_seq: UsageReceipt::FIRST_SEQ,
+        prev_receipt_hash: UsageReceipt::CHAIN_START,
+        window_start_boot: BootTime::from_millis(11_000),
+        window_end_boot: BootTime::from_millis(12_000),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_VMM).unwrap(),
+        artifact_root: Digest32([0x66; 32]),
+        oci_manifest_digest: None,
+        fabric_kernel_digest: None,
+        provider_owner_principal: Some(PrincipalId("p1".into())),
+        consumer_charging_chain: vec![PrincipalId("p2".into())],
+        pool_scope: None,
+        trace_id: None,
+        resource_vector,
+    }
+}
+
+/// The triggers of this seam are in `trigger_firings.rs`.
 #[tokio::test]
-async fn chaos_06_seam_05_scale_to_zero_triggers_and_requeue_waive() {
-    let h1 = host_id(1);
-    let h2 = host_id(2);
-    let proxy = SessionProxyController::new(h1);
+async fn chaos_06_seam_05_scale_to_zero_and_requeue_waive() {
+    let (h1, sk1) = keypair(1);
+    let (h2, sk2) = keypair(2);
+    let proxy = SessionProxyController::default();
     let ledger = FabricLedger::default();
+    ledger.register_host_signer(h1, sk1).unwrap();
+    ledger.register_host_signer(h2, sk2).unwrap();
+    ledger.set_owner_principal(h1, "p1").unwrap();
+    ledger.set_owner_principal(h2, "p2").unwrap();
     let ent = EntityId([6; 32]);
 
     proxy.register_session(
@@ -465,26 +503,9 @@ async fn chaos_06_seam_05_scale_to_zero_triggers_and_requeue_waive() {
     proxy.tick_idle_dormant(ent, BootTime::from_millis(12_000));
 
     // Dormant receipt carries zero compute metrics -> zero debit.
-    ledger
-        .record_window_receipt(UsageReceipt {
-            receipt_id: [0x60; 16],
-            provider_host_id: h1,
-            consumer_host_id: h2,
-            owner_entity_id: ent,
-            clock_source: ClockSourceKind::QuorumSynchronizedFallback,
-            window_start_boot: BootTime::from_millis(11_000),
-            window_end_boot: BootTime::from_millis(12_000),
-            wall_clock_ms: 1000,
-            cpu_core_ms: 0,
-            mem_kib_ms: 0,
-            gpu_ms: 0,
-            storage_kib_ms: 0,
-            net_bytes: 0,
-            charging_chain: vec![h1, h2],
-            pmc_cycles: None,
-        })
-        .await
-        .unwrap();
+    let dormant = usage_receipt(h1, 0);
+    let envelope = ledger.counter_sign_receipt(&dormant, h2).await.unwrap();
+    ledger.record_window_receipt(envelope).await.unwrap();
     assert_eq!(ledger.query_balance(h1, h2).await.unwrap(), 0);
 
     // Preempted non-checkpointable job records requeue_waive = true with 0 debit.
@@ -492,11 +513,6 @@ async fn chaos_06_seam_05_scale_to_zero_triggers_and_requeue_waive() {
         .record_preempted_requeue_waiver(h1, h2, [0x61; 16], BootTime::from_millis(12_500))
         .unwrap();
     assert!(ledger.audit_log().unwrap().iter().any(|a| a.requeue_waive && a.units_delta == 0));
-
-    // Trigger HRW deduplication picks at most 1 owner and advances to Completed cleanly.
-    let trig = [0x62; 16];
-    let claim = proxy.try_claim_and_complete_trigger(trig, 7, &[h1]).unwrap();
-    assert!(claim.is_some());
 }
 
 #[test]
@@ -535,25 +551,23 @@ fn chaos_07_seam_06_untether_tether_and_past_ttl_offline_sync() {
     mgr.record_offline_edit(sess, "doc.txt", b"laptop-v1".to_vec()).unwrap();
     mgr.record_fleet_edit(sess, "doc.txt", b"fleet-v2".to_vec()).unwrap();
 
-    let (fl_host, fl_sk) = keypair(88);
-    let env = CoseSign1Envelope::sign_ed25519(
-        &fl_sk,
-        fl_host,
-        None,
-        f2.0.to_vec(),
-        FLEET_INVITE_AAD,
-    )
-    .unwrap();
+    let (_, fl_sk) = keypair(88);
+    let env = FleetPolicy::default().invite(f2).sign(&fl_sk).unwrap();
     let res = mgr
         .tether(
-            sess,
-            f2,
-            false,
-            &env,
-            &fl_sk.verifying_key(),
-            &sk_k,
-            &fl_k,
-            BootTime::from_millis(5000),
+            &TetherAdmission {
+                session_id: sess,
+                target_fabric_id: f2,
+                explicit_user_approval: false,
+                fleet_invite: &env,
+                fleet_verifying_key: &fl_sk.verifying_key(),
+                host: HostId([1; 32]),
+                owned_hosts: &BTreeSet::new(),
+                start: TetherStart::Live,
+                evidence: None,
+                now_boot: BootTime::from_millis(5000),
+            },
+            &TetherKeys { standalone_kek: &sk_k, fleet_kek: &fl_k },
         )
         .unwrap();
     assert!(res.secondary_binding.standalone_deprecated);
@@ -563,7 +577,7 @@ fn chaos_07_seam_06_untether_tether_and_past_ttl_offline_sync() {
 #[tokio::test]
 async fn chaos_08_seam_07_hybrid_fuse_io_uring_recall() {
     let tmp = tempfile::tempdir().unwrap();
-    let cas = LocalCasStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
+    let cas = LocalCasLeaseStore::open(tmp.path(), LeaseTimingPolicy::default()).unwrap();
     let cas_now = BootTime::now();
     let lease = LeaseRecord {
         lease_id: [8; 16],
@@ -595,6 +609,7 @@ async fn chaos_08_seam_07_hybrid_fuse_io_uring_recall() {
         BTreeMap::from([(h1, sk1.verifying_key())]),
     ));
     let oci = FabricOciRuntime::new(
+        quorum.clone(),
         quorum,
         h1,
         FabricId([8, 0, 0, 0, 1]),
@@ -622,13 +637,54 @@ async fn chaos_08_seam_07_hybrid_fuse_io_uring_recall() {
 
 #[tokio::test]
 async fn chaos_09_seam_08_guest_bprm_binfmt_misc_and_vfork() {
+    let hook = BprmInterceptor::default();
+    let exec = |program: &str, flags: InterceptFlags| BprmExecContext {
+        binary_name: program.into(),
+        intercept_armed: flags.intercept_armed,
+        skip_next_exec: flags.skip_next_exec,
+        in_stub: flags.in_stub,
+        ..BprmExecContext::default()
+    };
+    let local = |ctx: &BprmExecContext| match hook.evaluate_exec(ctx) {
+        InterceptDecision::RunLocal { reason, .. } => reason,
+        redirect => panic!("{} was redirected: {redirect:?}", ctx.binary_name),
+    };
+    let armed = InterceptFlags { intercept_armed: true, skip_next_exec: false, in_stub: false };
+
+    // The shell runs in the guest and passes the armed flag on to the commands that it starts.
+    let shell = exec("/bin/sh", armed);
+    assert_eq!(local(&shell), BypassReason::WrapperShellPenetration);
+    let in_shell = hook.evaluate_exec(&shell).flags_after();
+    assert_eq!(in_shell, armed);
+
+    // A shell starts a command with vfork(), so the child still shares the address space of its parent. Any other sharing keeps the command here.
+    let child = in_shell.after_copy_process();
+    let command = BprmExecContext { mm_users: 2, vfork_done: true, ..exec("/usr/bin/cc", child) };
+    assert_eq!(
+        local(&BprmExecContext { vfork_done: false, ..command.clone() }),
+        BypassReason::SharedMm
+    );
+    let redirect = hook.evaluate_exec(&command);
+    assert!(matches!(redirect, InterceptDecision::RedirectToStub { .. }), "{redirect:?}");
+
+    // The kernel remembers the redirect in the task. Whatever the stub starts itself runs here, also when the task was armed again, and is no longer the stub.
+    let stub = redirect.flags_after();
+    assert_eq!(stub, InterceptFlags { intercept_armed: false, skip_next_exec: false, in_stub: true });
+    for flags in [stub, InterceptFlags { intercept_armed: true, ..stub }] {
+        let original = exec("/usr/bin/cc", flags);
+        assert_eq!(local(&original), BypassReason::AlreadyInStub);
+        assert!(!hook.evaluate_exec(&original).flags_after().in_stub);
+    }
+    assert!(!stub.after_copy_process().in_stub);
+
+    // The command leaves the guest with the environment of its caller, where nothing marks the redirect.
     let runner = Level2RemoteRunner::new(host_id(9));
     let handle = runner
         .spawn(
             [9; 16],
             ExecSpec {
-                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
-                env: vec![("FABRIC_IN_STUB".into(), "1".into()), ("INTERCEPT_ARMED".into(), "0".into())],
+                argv: vec![command.binary_name, "-c".into(), "main.c".into()],
+                env: vec![("LANG".into(), "C".into())],
                 cwd: "/workspace".into(),
                 uid: 1000,
                 gid: 1000,
@@ -641,6 +697,7 @@ async fn chaos_09_seam_08_guest_bprm_binfmt_misc_and_vfork() {
                     tracestate: None,
                     baggage: Vec::new(),
                 }),
+                state: detached_process_state(),
             },
         )
         .await
@@ -708,29 +765,16 @@ async fn chaos_11_seam_10_ledger_peering_cvm_media_and_session_attach() {
     ledger.set_owner_principal(h1, "p1").unwrap();
     ledger.set_owner_principal(h2, "p2").unwrap();
 
-    let mut bad = UsageReceipt {
-        receipt_id: [0x11; 16],
-        provider_host_id: h1,
-        consumer_host_id: h2,
-        owner_entity_id: EntityId([11; 32]),
-        clock_source: ClockSourceKind::TeeSecureTsc,
-        window_start_boot: BootTime::from_millis(1000),
-        window_end_boot: BootTime::from_millis(2000),
-        wall_clock_ms: 1000,
-        cpu_core_ms: 20_000, // 200 units > 150 cap
-        mem_kib_ms: 0,
-        gpu_ms: 0,
-        storage_kib_ms: 0,
-        net_bytes: 0,
-        charging_chain: vec![h1, h2],
-        pmc_cycles: Some(1_000_000),
-    };
+    let over_cap = usage_receipt(h1, 200);
+    let envelope = ledger.counter_sign_receipt(&over_cap, h2).await.unwrap();
     assert!(matches!(
-        ledger.record_window_receipt(bad.clone()).await,
+        ledger.record_window_receipt(envelope).await,
         Err(FabricError::Denied(_))
     ));
-    bad.cpu_core_ms = 10_000;
-    assert_eq!(ledger.counter_sign_receipt(&bad).await.unwrap().signatures.len(), 2);
+    let within_cap = usage_receipt(h1, 100);
+    let envelope = ledger.counter_sign_receipt(&within_cap, h2).await.unwrap();
+    ledger.record_window_receipt(envelope).await.unwrap();
+    assert_eq!(ledger.query_balance(h1, h2).await.unwrap(), 100);
 
     // PeeringGrant blocks peering_hop != 0 and allows peering_hop == 0 cleanly
     let peering = PeeringGrantRegistry::default();
@@ -873,15 +917,11 @@ async fn chaos_13_seam_12_cvm_nonce_replay_and_swap_tampering() {
             .is_err()
     );
 
-    // CVM snapshot quiesce -> Stage-1/2 refuses HostVirtioRngAndClock + Swap AEAD detects 0xff forgery/rollback!
+    // A quiesced CVM does not take the clock and the random numbers of the host; `gate_i4_cvm_stage0` has the rest of its restore. Swap AEAD detects 0xff forgery/rollback!
     let mut gm = GuestLifecycleMachine::new(true);
     let snap = gm.prepare_snapshot().unwrap();
     assert!(snap.swapoff_completed && snap.keys_zeroized);
-    assert!(matches!(
-        gm.restore(RestoreEntropySource::HostVirtioRngAndClock, true),
-        Err(GuestInitError::UntrustedHostEntropyInCvm)
-    ));
-    assert!(gm.restore(RestoreEntropySource::HardwareSiliconRdseedAndCvmTsc, true).is_ok());
+    assert!(matches!(gm.restore(), Err(GuestInitError::UntrustedHostEntropyInCvm)));
 
     let mut swap = CvmSwapAntiRollbackTable::new([0x77; 32]);
     let (v1, ct1, tag1) = swap.write_encrypted_page(0, b"secret-swap-v1");
@@ -928,31 +968,44 @@ async fn chaos_14_seam_13_static_gang_hrw_and_pod_microvm() {
             supported_runtimes: vec![rt.clone()],
             arch: "x86_64".into(),
             cpu_abi_profile: "avx2".into(),
+            silicon: None,
             region: "us-east".into(),
             fault_domain: fd("clique-1", &format!("h{i}")),
             cpu_total_millis: 8_000,
             cpu_free_millis: 8_000,
             mem_total_bytes: 8 * 1024 * 1024,
             mem_free_bytes: 8 * 1024 * 1024,
-            storage_free_bytes: 1 << 30,
+            storage_pools: vec![StoragePoolHeadroom::standard(1 << 30)],
             tier_ceiling_pct: 100,
             net_credit_balance: 0,
             max_debit: 1000,
             peer_link_tiers: BTreeMap::new(),
         });
     }
-    let gang = sched
-        .place_gang_static_site(&GangPlacementSpec {
-            gang_id: [0x14; 16],
-            site_id: "clique-1".into(),
-            runtime_id: rt,
-            per_member_cpu: 1000,
-            per_member_mem: 1024 * 1024,
-            gang_size: 2,
-            residency_allow: vec![],
-        })
-        .unwrap();
-    assert_eq!(gang.len(), 2);
+    let site_hosts = [host_id(1), host_id(2)];
+    let claim = |arbiter_epoch| ArbiterClaim {
+        arbiter: gang_arbiter("clique-1", arbiter_epoch, site_hosts).unwrap(),
+        arbiter_epoch,
+        reservation_ttl_ms: 1_000,
+    };
+    let spec = GangPlacementSpec {
+        gang_id: [0x14; 16],
+        site_id: "clique-1".into(),
+        runtime_id: rt,
+        per_member_cpu: 1000,
+        per_member_mem: 1024 * 1024,
+        gang_size: 2,
+        residency_allow: vec![],
+    };
+    let (scope, now) = (PlacementScope::default(), BootTime::from_millis(1));
+    let deposed = sched.reserve_gang(&spec, &claim(1), &scope, now).unwrap();
+    let gang = sched.reserve_gang(&spec, &claim(2), &scope, now).unwrap();
+    let members = [EntityId([0x14; 32]), EntityId([0x15; 32])];
+    assert!(matches!(
+        sched.commit_gang(&deposed, "t1", &members, now),
+        Err(FabricError::StaleFence { .. })
+    ));
+    assert_eq!(sched.commit_gang(&gang, "t1", &members, now).unwrap().len(), 2);
 
     // 1 Pod = 1 microVM secrets swap & separate-sb `-EXDEV` emptyDir check
     let (h1, sk1) = keypair(1);
@@ -962,6 +1015,7 @@ async fn chaos_14_seam_13_static_gang_hrw_and_pod_microvm() {
         BTreeMap::from([(h1, sk1.verifying_key())]),
     ));
     let oci = FabricOciRuntime::new(
+        q.clone(),
         q,
         h1,
         FabricId([14, 0, 0, 0, 1]),
@@ -1046,17 +1100,19 @@ fn chaos_15_seam_14_active_idle_resize_consolidation_and_gangs() {
         node_bound: false,
         anti_affinity_sites: vec![],
     }];
-    assert!(
-        planner
-            .evaluate(BootTime::from_millis(10_000), &snaps, &workloads)
-            .is_empty()
-    );
-    assert_eq!(
-        planner
-            .evaluate(BootTime::from_millis(16_000), &snaps, &workloads)
-            .len(),
-        1
-    );
+    let sleep = SleepState::default();
+    let mut plan = |now_ms, t_quorum| {
+        let required = AwakeRequirements {
+            voters: [h1, h2].into(),
+            t_quorum,
+            ..AwakeRequirements::default()
+        };
+        let gate = SleepGate::new(&sleep, &required).unwrap();
+        planner.evaluate(BootTime::from_millis(now_ms), &snaps, &workloads, gate)
+    };
+    assert!(plan(10_000, 1).moves.is_empty());
+    assert!(plan(16_000, 2).moves.is_empty(), "a voter that the quorum needs was emptied");
+    assert_eq!(plan(16_000, 1).moves.len(), 1);
 
     let mut power = PowerSchedulePolicy::new(5_000);
     power.update(
@@ -1137,9 +1193,8 @@ fn chaos_16_seam_15_stack_release_dag_rollback_and_bisect() {
 
     let mut acyclic = cyclic;
     acyclic.edges.pop();
-    let rollout = q
-        .begin_stack_upgrade(&acyclic, &[h1], BootTime::from_millis(100), 1000, false)
-        .unwrap();
+    q.begin_stack_upgrade(&acyclic, &[h1], BootTime::from_millis(100), 1000).unwrap();
+    let rollout = q.abort_stack_upgrade(&acyclic).unwrap();
     assert_eq!(rollout.status, RolloutStatus::RolledBack);
 
     let forked = ControlQuorum::fork_stack_release(&acyclic, "cyc-fork");
@@ -1198,23 +1253,20 @@ async fn chaos_17_seam_16_zero_repo_change_3_tier_and_4mode_airgap() {
     };
     assert!(bad_bundle.verify_air_gap_pure().is_err());
 
-    // 3. N/N-1 rolling upgrade ABI negotiation + UPS drain --borrow + NodeBound hold evacuation.
+    // 3. N/N-1 rolling upgrade ABI negotiation + UPS drain --borrow.
     assert_eq!(RollingUpgradeNegotiator::negotiate(6, 5).unwrap(), 5);
     assert!(matches!(
         RollingUpgradeNegotiator::negotiate(6, 4),
         Err(FabricError::Unsupported(_))
     ));
 
+    // A drain borrows only from lenders that would earn credit, so each host needs a distinct owner on record.
     let ledger = FabricLedger::default();
+    for (seed, owner) in [(1, "draining-owner"), (2, "lender-owner-a"), (3, "lender-owner-b")] {
+        ledger.set_owner_principal(host_id(seed), owner).unwrap();
+    }
     let drain_plan = ledger
         .plan_borrow_drain(host_id(1), &[host_id(2), host_id(3)], 25_000)
         .unwrap();
     assert_eq!(drain_plan.total_borrowed, 25_000);
-
-    let nb = NodeBoundController::default();
-    let sid = [0x99; 16];
-    nb.vfio_hotplug(sid, "0000:41:00.0", true).await.unwrap();
-    assert!(nb.block_dormant_if_held(sid).await.unwrap());
-    nb.evacuate_to_host(sid, host_id(2)).await.unwrap();
-    assert!(!nb.block_dormant_if_held(sid).await.unwrap());
 }
