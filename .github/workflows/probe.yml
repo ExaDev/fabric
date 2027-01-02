@@ -1,0 +1,32 @@
+name: probe
+on:
+  push:
+    branches: [probe/fabric-peer-and-sandbox]
+permissions:
+  contents: read
+jobs:
+  regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Enable the process sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Swap lender eligibility
+        run: cargo test --locked -p fabric-node -p fabric-cli --lib --test local_command_isolation fleet_swap_ceiling_counts_only_eligible_lenders
+      - name: Fabric DNS precedence
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fabric-node -p fabric-cli --lib --test local_command_isolation fabric_dns_prefers_a_member_with_the_same_name
+      - name: Worker pool name collision
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fabric-node -p fabric-cli --lib --test local_command_isolation a_foreign_name_collision_keeps_both_workers_in_the_pool
+      - name: Sandbox launch failures
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fabric-node -p fabric-cli --lib --test local_command_isolation failed_sandbox_launch
+      - name: Command exit status
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fabric-node -p fabric-cli --lib --test local_command_isolation nonzero_commands_record_their_run_and_exec_checkpoints
