@@ -1092,11 +1092,8 @@ mod tests {
         assert!(!ports.contains(&53));
         assert!(!ports.contains(&0x1f90));
 
-        // Grab a free ephemeral port, release it, then bind strictly.
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let strict = bind_strict_loopback_listener(port).unwrap();
+        let strict = bind_strict_loopback_listener(0).unwrap();
+        let port = strict.local_addr().unwrap().port();
         let conflict = TcpListener::bind(("127.0.0.1", port));
         assert!(conflict.is_err());
         assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::AddrInUse);
