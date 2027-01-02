@@ -16,7 +16,7 @@ use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use zeroize::Zeroizing;
 
-use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp, hex_encode, write_state_file};
+use crate::daemon::{FabricDaemon, PeerFrameOp, hex_encode, write_state_file};
 
 type SessionId = [u8; 16];
 
@@ -67,12 +67,12 @@ fn decode<T: for<'b> Decode<'b, ()>>(bytes: &[u8]) -> FabricResult<T> {
 }
 
 impl FabricDaemon {
-    /// Make a vault for the session `session_id` and give every peer that answers a share. Returns its key.
+    /// Make a vault for the session `session_id` and give every peer of this fabric that answers a share. Returns its key. Hosts of another fabric get none, because they could make up the majority that opens it (Architecture Section 3, Layer 6: no vault spans two fabrics).
     ///
     /// Fails when a peer that answered at first does not take its share. The vault is then of no use, and a later one for the session replaces the shares that were given out.
     pub(crate) async fn create_session_vault(&self, session_id: SessionId) -> FabricResult<(VaultKey, SessionVault)> {
         let own_id = self.identity().host_id;
-        let known: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let known = self.member_entries().await;
         // A peer has one offered key for this host, so nothing else may ask for one until all shares are sent.
         let _sending = self.routes.sending.lock().await;
         let mut offers = Vec::new();
@@ -211,7 +211,7 @@ impl FabricDaemon {
 mod tests {
     use super::*;
 
-    use crate::daemon::tests::enrolled_pair;
+    use crate::daemon::tests::{enrolled_pair, pair_of_two_fabrics};
     use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
     use crate::roaming::SessionDekEnvelope;
 
@@ -319,6 +319,21 @@ mod tests {
         assert!(matches!(untether(a).await, DaemonControlResp::Untethered { .. }));
         assert_eq!(envelope(a).open(&a.derive_standalone_kek(), SESSION).unwrap(), dek);
         assert_eq!(shares(b), 0);
+    }
+
+    #[tokio::test]
+    async fn a_host_of_another_fabric_holds_no_share_of_the_key_of_a_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &pair_of_two_fabrics(tmp.path()).await;
+        untether(a).await;
+        let answer = tether(a, true).await;
+        assert!(matches!(answer, DaemonControlResp::Tethered { .. }), "{answer:?}");
+        assert_eq!(shares(b), 0);
+        assert_eq!(a.session_vaults.lock().await[&SESSION].sharing.threshold(), 1);
+        // It does not take the other fabric to open the session again.
+        a.peers.lock().await.clear();
+        let answer = untether(a).await;
+        assert!(matches!(answer, DaemonControlResp::Untethered { .. }), "{answer:?}");
     }
 
     #[tokio::test]
