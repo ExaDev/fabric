@@ -1,5 +1,6 @@
 //! What the node of a session does with it when it has no majority of its voters. The other two nodes, its shadow and its witness, are stopped and not ended, as hosts are that the network has cut off: they can decide anything, and the first node hears nothing of it.
 
+use std::path::Path;
 use std::time::Duration;
 
 use fabric_node::daemon::{DaemonControlReq, DaemonControlResp};
@@ -37,7 +38,7 @@ async fn stays_paused(vmm: &ChApiClient) -> bool {
     true
 }
 
-/// The shadow may go on without asking a node that it cannot reach. So that node stops the session by itself, and only then: one voter less does not stop it.
+/// The shadow may go on without asking a node that it cannot reach. So that node stops the session by itself, and only then: one voter less does not stop it. A host of another fabric, linked to both as the witness is, neither keeps the session from its shadow nor counts as a voter.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots microVMs: see the head of main.rs"]
 async fn a_session_stops_with_the_majority_of_its_voters_and_goes_on_with_it() {
@@ -45,6 +46,9 @@ async fn a_session_stops_with_the_majority_of_its_voters_and_goes_on_with_it() {
     let witness = Node::start("node-c", &[]).await;
     fleet.app.join(&witness).await;
     fleet.peer.join(&witness).await;
+    let foreign = Node::start("node-d", &[("FABRIC_ID", Path::new("5a5a5a5a5a"))]).await;
+    fleet.app.join(&foreign).await;
+    fleet.peer.join(&foreign).await;
     let session = start(&fleet).await;
     let vmm = vmm(&fleet.app, &session.id);
 
@@ -66,6 +70,7 @@ async fn a_session_stops_with_the_majority_of_its_voters_and_goes_on_with_it() {
     eventually("the epochs to go on without the witness", || async { epoch().await > before + 5 }).await;
 
     fleet.peer.signal("STOP");
+    // The host of the other fabric still answers.
     eventually("the session to stop without a majority", || stays_paused(&vmm)).await;
 
     witness.signal("CONT");
