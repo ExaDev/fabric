@@ -107,18 +107,12 @@ fn normalize_mac_key(mac: &str) -> String {
 }
 
 /// Thin wrapper binding `fabric_proxy::SessionProxyController` for live SSH proxy session tracking.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SshSessionProxy {
     inner: Arc<SessionProxyController>,
 }
 
 impl SshSessionProxy {
-    pub fn new(local_host_id: HostId) -> Self {
-        Self {
-            inner: Arc::new(SessionProxyController::new(local_host_id)),
-        }
-    }
-
     pub fn register_vm_endpoint(&self, vm_name: &str, wg_vip: std::net::Ipv6Addr, host: HostId) {
         let ent = EntityId(*blake3::hash(format!("fabric/ssh-proxy/{vm_name}").as_bytes()).as_bytes());
         self.inner.register_session(
@@ -169,7 +163,7 @@ mod tests {
 
     #[test]
     fn ssh_proxy_stream_resume_mac_roundtrip() {
-        let p = SshSessionProxy::new(HostId([1; 32]));
+        let p = SshSessionProxy::default();
         let sid = [7u8; 16];
         let key = [9u8; 32];
         p.record_stream_frame(sid, key, 1, b"hello");

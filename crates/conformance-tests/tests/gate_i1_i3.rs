@@ -319,7 +319,7 @@ async fn gate_i1_and_core_i3_five_node_quorum_sched_proxy_cas_failover_and_otel(
     // 3. SessionProxyController Active-Idle <-> Dormant, <10ms HRW wake, 1-RTT STREAM_RESUME, CoDel, tap.
     let fab_id = FabricId([0xfa, 0xb0, 0, 0, 1]);
     let vip: Ipv6Addr = derive_wg_vip(fab_id, &ent);
-    let proxy = SessionProxyController::new(voters[0]);
+    let proxy = SessionProxyController::default();
     proxy.register_session(
         ent,
         vip,

@@ -265,7 +265,7 @@ async fn chaos_18_seam_17_mixed_os_macos_linux_hardware_parity() {
     assert_eq!(rec.new_key_epoch, 2);
 
     // 3. Thunderbolt pull -> LAN failover with 1-RTT STREAM_RESUME.
-    let proxy = SessionProxyController::new(h_mac);
+    let proxy = SessionProxyController::default();
     let vip: Ipv6Addr = "fd00:17::1".parse().unwrap();
     let ent = EntityId([0x17; 32]);
     proxy.register_session(

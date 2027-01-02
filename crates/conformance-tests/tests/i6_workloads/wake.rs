@@ -22,7 +22,7 @@ const SLEEPS: usize = 8;
 
 /// A proxy of a session that sleeps.
 fn sleeping() -> SessionProxyController {
-    let proxy = SessionProxyController::new(HostId([1; 32]));
+    let proxy = SessionProxyController::default();
     let candidates = (1..=CANDIDATES).map(|host| HostId([host; 32])).collect();
     let vip = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
     let source = LivenessAndIdleSource::HostFlowAndProxy;

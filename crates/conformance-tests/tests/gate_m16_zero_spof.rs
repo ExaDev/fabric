@@ -155,7 +155,7 @@ fn gate_m16_vip_proxy_and_failover_invariants() {
     }));
 
     // 3. Layer 6 SSH proxy STREAM_RESUME & macOS dhcpd_leases parser.
-    let proxy = SshSessionProxy::new(HostId([1; 32]));
+    let proxy = SshSessionProxy::default();
     proxy.register_vm_endpoint("default", vip, HostId([1; 32]));
     proxy.record_stream_frame([1; 16], [2; 32], 1, b"ssh-banner");
     assert!(proxy.resume_stream([1; 16], &[2; 32], 0));
