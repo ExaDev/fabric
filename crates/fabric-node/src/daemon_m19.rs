@@ -448,7 +448,7 @@ impl FabricDaemon {
         let align = crate::sizing::VIRTIO_MEM_ALIGN_BYTES;
         let target_mem = ((target_memory_bytes / align) * align).max(512 * 1024 * 1024);
 
-        let (vid, before) = {
+        let vid = {
             let guard = self.vms.lock().await;
             let Some(v) = guard
                 .values()
@@ -461,17 +461,16 @@ impl FabricDaemon {
             };
             let before = demand(v.info.vcpus, v.info.memory_bytes);
             v.room.resize(larger(before, demand(target_vcpus, target_mem)))?;
-            (v.info.vm_id_hex.clone(), before)
+            v.info.vm_id_hex.clone()
         };
         let resized = self.resize_core_vmm(vm_name, target_vcpus, target_mem).await;
         if let Some(v) = self.vms.lock().await.get(&vid) {
-            let has = resized.as_ref().map_or(before, |info| demand(info.vcpus, info.memory_bytes));
-            v.room.resize(has)?;
+            v.room.resize(demand(v.info.vcpus, v.info.memory_bytes))?;
         }
         resized
     }
 
-    /// Give the microVM `vm_name`, which has the room for it, its new size.
+    /// Give the microVM `vm_name`, which has the room for it, its new size. When this fails, the record of the microVM has what changed before.
     async fn resize_core_vmm(
         &self,
         vm_name: &str,
@@ -520,6 +519,7 @@ impl FabricDaemon {
                 )));
             }
         }
+        self.record_size(&vid, |_, memory_bytes| *memory_bytes = target_mem).await?;
 
         #[cfg(unix)]
         if !unmodified {
@@ -553,21 +553,23 @@ impl FabricDaemon {
         #[cfg(not(unix))]
         let _ = (unmodified, shares_time);
 
+        self.record_size(&vid, |vcpus, _| *vcpus = target_vcpus).await
+    }
+
+    /// Have `change` set the vCPUs and the bytes of memory in the record of a microVM of this host, and in the one that it starts again from.
+    async fn record_size(&self, vm_id_hex: &str, change: impl Fn(&mut u32, &mut u64)) -> FabricResult<DaemonVmInfo> {
         let updated = {
             let mut guard = self.vms.lock().await;
             let v = guard
-                .get_mut(&vid)
-                .ok_or_else(|| FabricError::NotFound(format!("vm '{vm_name}' disappeared")))?;
-            v.info.vcpus = target_vcpus;
-            v.info.memory_bytes = target_mem;
+                .get_mut(vm_id_hex)
+                .ok_or_else(|| FabricError::NotFound(format!("vm {vm_id_hex} disappeared")))?;
+            change(&mut v.info.vcpus, &mut v.info.memory_bytes);
             v.info.clone()
         };
-
         let mut records = self.load_persistent_vm_records();
-        if let Some(rec) = records.iter_mut().find(|r| r.vm_name == vm_name) {
-            rec.vcpus = target_vcpus;
-            rec.memory_bytes = target_mem;
-            let _ = self.save_persistent_vm_records(&records);
+        if let Some(rec) = records.iter_mut().find(|r| Some(&r.vm_name) == updated.vm_name.as_ref()) {
+            change(&mut rec.vcpus, &mut rec.memory_bytes);
+            self.save_persistent_vm_records(&records)?;
         }
         Ok(updated)
     }
@@ -851,7 +853,7 @@ mod tests {
     use super::*;
     use crate::workspace::WorkspaceFileEntry;
     #[cfg(unix)]
-    use crate::daemon::{DaemonConfig, tests::enrolled_pair_on};
+    use crate::daemon::{DaemonConfig, guest_agent_limit, read_framed_bytes, tests::{enrolled_pair_on, track_fake_vm}};
     #[cfg(unix)]
     use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     #[cfg(unix)]
@@ -860,6 +862,8 @@ mod tests {
     use crate::workspace::LocalHostCapabilities;
     #[cfg(unix)]
     use fabric_schema::runtime::AttestationProfile;
+    #[cfg(unix)]
+    use fabric_vmm::core_vmm::requests::{receive_request, write_frame};
 
     #[test]
     fn set_cmdline_swap_mb_allows_128_gib() {
@@ -898,6 +902,70 @@ mod tests {
         let origin = origin_on(SILICON, VcpuElasticityMode::Fixed);
         let best = a.best_bigger_member(1, GIB, Some(&origin)).await;
         assert_eq!(best.map(|(peer, ..)| peer.meta.node_name).as_deref(), Some("member"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resize_that_the_guest_does_not_finish_leaves_what_changed_in_the_record() {
+        const GIB: u64 = 1 << 30;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let [daemon, _peer] = &enrolled_pair_on(tmp.path(), [(); 2].map(|()| LocalHostCapabilities::probe())).await;
+        // Nobody listens where the agent of the guest would.
+        let vm = track_fake_vm(daemon, [1; 16], Some("app"), tmp.path().join("agent.sock")).await;
+        let worker = tmp.path().join("worker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&worker).unwrap();
+        let served = std::thread::spawn(move || {
+            [(); 2].map(|()| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (asked, _) = receive_request(&mut stream).unwrap();
+                let answer = match asked {
+                    CoreVmmWorkerReq::HostProfile => {
+                        CoreVmmWorkerResp::HostProfile(Box::new(host_profile("linux", 4096, 1_000_000_000)))
+                    }
+                    _ => CoreVmmWorkerResp::Ack,
+                };
+                write_frame(&mut stream, &answer).unwrap();
+                asked
+            })
+        });
+        let before = {
+            let mut vms = daemon.vms.lock().await;
+            let running = vms.get_mut(&vm).unwrap();
+            running.live_core_vmm_sock = Some(worker);
+            // Tells the vCPUs of the record from those that the resize asks for.
+            running.info.vcpus = 2;
+            running.info.clone()
+        };
+
+        daemon.vm_resize_live("app", 1, GIB).await.unwrap_err();
+        let [_, resized] = served.join().unwrap();
+        assert!(matches!(resized, CoreVmmWorkerReq::ResizeMemory { target_memory_bytes: GIB }), "{resized:?}");
+        let after = daemon.vms.lock().await.get(&vm).unwrap().info.clone();
+        assert_eq!((after.vcpus, after.memory_bytes), (before.vcpus, GIB));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_running_guest_has_as_long_to_take_a_connection_as_to_boot_and_a_ping_does_not_wait_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vsock = tmp.path().join("guest.sock");
+        let listener = tokio::net::UnixListener::bind(&vsock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(guest_agent_limit() / 2).await;
+                let mut connect = [0; b"CONNECT 5000\n".len()];
+                stream.read_exact(&mut connect).await.unwrap();
+                // The other end of a ping is gone by now.
+                if stream.write_all(b"OK 1\n").await.is_ok() && read_framed_bytes(&mut stream).await.is_ok() {
+                    write_framed_bytes(&mut stream, &minicbor::to_vec(&GuestAgentResp::Ack).unwrap()).await.unwrap();
+                }
+            }
+        });
+        FabricDaemon::ask_agent_at(&vsock, &GuestAgentReq::Ping).await.unwrap_err();
+        let answer = FabricDaemon::ask_agent_at(&vsock, &GuestAgentReq::FsQuiesce).await.unwrap();
+        assert!(matches!(answer, GuestAgentResp::Ack), "{answer:?}");
     }
 
     #[cfg(unix)]
