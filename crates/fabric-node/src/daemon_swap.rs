@@ -162,6 +162,19 @@ impl FabricDaemon {
         self.swap_tier.resident_bytes() + self.swap_shards.bytes()
     }
 
+    pub(crate) async fn fleet_swap_ceiling(
+        &self,
+        local: &crate::sizing::HostHeadroomSample,
+        memory_bytes: u64,
+        committed_swap_bytes: u64,
+    ) -> u64 {
+        let peers = self.peers.lock().await;
+        let samples: Vec<_> = peers.values()
+            .map(|peer| crate::sizing::HostHeadroomSample::of_peer(&peer.meta))
+            .collect();
+        crate::sizing::compute_fleet_swap_ceiling_bytes(local, &samples, memory_bytes, committed_swap_bytes)
+    }
+
     /// Discard the swap of a VM that does not run here any more.
     pub(crate) async fn release_swap(&self, vm_id_hex: &str) -> FabricResult<()> {
         self.swap_tier.release(swap_device_of_vm(vm_id_hex)).await
@@ -541,6 +554,60 @@ mod tests {
             self.0.read_exact(&mut answer).await.unwrap();
             (status, answer)
         }
+    }
+
+    #[tokio::test]
+    async fn fleet_swap_ceiling_counts_only_eligible_lenders() {
+        use crate::daemon::tests::pair_of_two_fabrics;
+        use crate::peering::tests::grant;
+        use crate::sizing::{HostHeadroomSample, MAX_HEALTHY_PSI_MEM_BP};
+
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let [origin, foreign] = &pair_of_two_fabrics(dir.path()).await;
+        let foreign_id = foreign.identity.host_id;
+        let member_id = HostId([7; 32]);
+        let local = HostHeadroomSample {
+            node_name: "origin".into(),
+            arch: std::env::consts::ARCH.into(),
+            cpu_cores: 4,
+            mem_total_bytes: 16 * GIB,
+            mem_free_bytes: 16 * GIB,
+            psi_mem_bp: 0,
+            is_local: true,
+        };
+        {
+            let mut peers = origin.peers.lock().await;
+            let foreign = peers.get_mut(&foreign_id).unwrap();
+            foreign.meta.mem_free_bytes = Some(64 * GIB);
+            foreign.meta.psi_mem_some_avg10_bp = Some(0);
+            let mut member = foreign.clone();
+            member.meta.host_id = member_id;
+            member.meta.fabric_id = Some(origin.identity.fabric_id);
+            member.meta.mem_free_bytes = Some(16 * GIB);
+            peers.insert(member_id, member);
+        }
+        let ceiling = |committed| origin.fleet_swap_ceiling(&local, GIB, committed);
+        assert_eq!(ceiling(0).await, 16 * GIB);
+        assert_eq!(ceiling(20 * GIB).await, 20 * GIB);
+
+        grant(foreign, origin).await;
+        assert_eq!(ceiling(0).await, 48 * GIB);
+        let lenders = DaemonSwapPeers(origin.clone());
+        assert!(lenders.peers().await.contains(&foreign_id));
+        {
+            let mut peers = origin.peers.lock().await;
+            peers.get_mut(&foreign_id).unwrap().meta.psi_mem_some_avg10_bp = Some(MAX_HEALTHY_PSI_MEM_BP);
+        }
+        assert_eq!(ceiling(0).await, 16 * GIB);
+        {
+            let mut peers = origin.peers.lock().await;
+            let meta = &mut peers.get_mut(&foreign_id).unwrap().meta;
+            meta.psi_mem_some_avg10_bp = Some(0);
+            meta.capabilities.as_mut().unwrap().retain(|name| name != "peer_swap");
+        }
+        assert_eq!(ceiling(0).await, 16 * GIB);
+        assert_eq!(lenders.peers().await, [member_id]);
     }
 
     #[tokio::test]
