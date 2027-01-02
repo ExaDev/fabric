@@ -100,7 +100,7 @@ impl SwapPeers for DaemonSwapPeers {
     async fn peers(&self) -> Vec<HostId> {
         let peers = self.0.peers.lock().await;
         // The layout of an extent follows the number of peers, so one that cannot hold a shard does not count.
-        let holders = peers.iter().filter(|(_, peer)| peer.check_understands(PeerFrameOp::SwapShardPut).is_ok());
+        let holders = peers.iter().filter(|(_, peer)| self.0.is_swap_lender(peer));
         holders.map(|(host, _)| *host).collect()
     }
 
@@ -160,6 +160,27 @@ impl FabricDaemon {
     /// Bytes of memory of this host that hold swap, for its own VMs and for peers.
     pub(crate) fn committed_swap_bytes(&self) -> u64 {
         self.swap_tier.resident_bytes() + self.swap_shards.bytes()
+    }
+
+    fn is_swap_lender(&self, peer: &PeerEntry) -> bool {
+        let op = PeerFrameOp::SwapShardPut;
+        self.check_crosses(op, peer.meta.host_id).is_ok() && peer.check_understands(op).is_ok()
+    }
+
+    /// Boot swap capacity from the local host and connected lenders with healthy memory headroom, with a floor for already committed swap.
+    pub(crate) async fn fleet_swap_ceiling(
+        &self,
+        local: &crate::sizing::HostHeadroomSample,
+        memory_bytes: u64,
+        committed_swap_bytes: u64,
+    ) -> u64 {
+        let peers = self.peers.lock().await;
+        let samples: Vec<_> = peers
+            .values()
+            .filter(|peer| self.is_swap_lender(peer))
+            .map(|peer| crate::sizing::HostHeadroomSample::of_peer(&peer.meta))
+            .collect();
+        crate::sizing::compute_fleet_swap_ceiling_bytes(local, &samples, memory_bytes, committed_swap_bytes)
     }
 
     /// Discard the swap of a VM that does not run here any more.
@@ -541,6 +562,66 @@ mod tests {
             self.0.read_exact(&mut answer).await.unwrap();
             (status, answer)
         }
+    }
+
+    #[tokio::test]
+    async fn fleet_swap_ceiling_counts_only_eligible_lenders() {
+        use crate::daemon::tests::pair_of_two_fabrics;
+        use crate::peering::tests::grant;
+        use crate::sizing::{HostHeadroomSample, MAX_HEALTHY_PSI_MEM_BP};
+
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let [origin, foreign] = &pair_of_two_fabrics(dir.path()).await;
+        let foreign_id = foreign.identity.host_id;
+        let member_id = HostId([7; 32]);
+        let local = HostHeadroomSample {
+            node_name: "origin".into(),
+            arch: std::env::consts::ARCH.into(),
+            cpu_cores: 4,
+            mem_total_bytes: 16 * GIB,
+            mem_free_bytes: 16 * GIB,
+            psi_mem_bp: 0,
+            is_local: true,
+        };
+        {
+            let mut peers = origin.peers.lock().await;
+            let foreign = peers.get_mut(&foreign_id).unwrap();
+            foreign.meta.mem_free_bytes = Some(64 * GIB);
+            foreign.meta.psi_mem_some_avg10_bp = Some(0);
+            let mut member = foreign.clone();
+            member.meta.host_id = member_id;
+            member.meta.fabric_id = Some(origin.identity.fabric_id);
+            member.meta.mem_free_bytes = Some(16 * GIB);
+            peers.insert(member_id, member);
+        }
+        let ceiling = |committed| origin.fleet_swap_ceiling(&local, GIB, committed);
+        assert_eq!(ceiling(0).await, 16 * GIB);
+        assert_eq!(ceiling(20 * GIB).await, 20 * GIB);
+        let lenders = DaemonSwapPeers(origin.clone());
+        assert_eq!(lenders.peers().await, [member_id]);
+        assert!(matches!(
+            foreign.check_crosses(PeerFrameOp::SwapShardPut, origin.identity.host_id),
+            Err(FabricError::Denied(_))
+        ));
+
+        grant(foreign, origin).await;
+        assert_eq!(ceiling(0).await, 48 * GIB);
+        foreign.check_crosses(PeerFrameOp::SwapShardPut, origin.identity.host_id).unwrap();
+        assert!(lenders.peers().await.contains(&foreign_id));
+        {
+            let mut peers = origin.peers.lock().await;
+            peers.get_mut(&foreign_id).unwrap().meta.psi_mem_some_avg10_bp = Some(MAX_HEALTHY_PSI_MEM_BP);
+        }
+        assert_eq!(ceiling(0).await, 16 * GIB);
+        {
+            let mut peers = origin.peers.lock().await;
+            let meta = &mut peers.get_mut(&foreign_id).unwrap().meta;
+            meta.psi_mem_some_avg10_bp = Some(0);
+            meta.capabilities.as_mut().unwrap().retain(|name| name != "peer_swap");
+        }
+        assert_eq!(ceiling(0).await, 16 * GIB);
+        assert_eq!(lenders.peers().await, [member_id]);
     }
 
     #[tokio::test]
