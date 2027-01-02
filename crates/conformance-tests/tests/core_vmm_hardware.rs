@@ -295,8 +295,9 @@ async fn a_guest_goes_there_and_back_with_its_processors_and_its_clock() {
     let boot_id = source.sh(&vm, "cat /proc/sys/kernel/random/boot_id").await;
 
     for (from, to, name) in [(&source, &target, "target"), (&target, &source, "source")] {
-        let before = clocks(from, &vm).await;
+        // It begins before the guest is first asked for its clocks and ends after it is last asked, because each answer can take seconds.
         let began = Instant::now();
+        let before = clocks(from, &vm).await;
         let moved = from.ask(DaemonControlReq::VmMigrate { vm_id_hex: vm, target_peer: name.into() }).await;
         let DaemonControlResp::VmMigrated { new_vm_id_hex, pause_ms, restore_ms, live_precopy, .. } = moved else {
             panic!("{moved:?}")
@@ -309,8 +310,9 @@ async fn a_guest_goes_there_and_back_with_its_processors_and_its_clock() {
             now.iter().zip(&before).all(|(now, before)| now.len() > before.len() + 20).then_some(())
         })
         .await;
+        let after = clocks(to, &vm).await;
         let whole = u64::try_from(began.elapsed().as_millis() / 10).unwrap();
-        for (cpu, clock) in clocks(to, &vm).await.iter().enumerate() {
+        for (cpu, clock) in after.iter().enumerate() {
             assert!(clock.is_sorted(), "the clock of processor {cpu} went back");
             let of_this_move = &clock[before[cpu].len() - 1..];
             let gap = of_this_move.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
