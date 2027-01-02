@@ -741,7 +741,7 @@ pub(crate) mod tests {
     use crate::enrolment::tests::enrol_for;
     use crate::gpu_rpc::{GpuSessionReq, SessionName};
     use crate::membership::tests::restart;
-    use crate::peering::tests::grant;
+    use crate::peering::tests::{grant, grant_for};
 
     const T_MS: u64 = 2_000;
     const GRACE_MS: u64 = 1_500;
@@ -953,6 +953,31 @@ pub(crate) mod tests {
         for daemon in [provider, consumer] {
             assert!(daemon.ledger().query_balance(lender, borrower).await.unwrap() > 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_microvm_is_stopped_once_its_grant_has_ended_until_there_is_another() {
+        // The first window ends within the grant, and the second after it.
+        const VALID_MS: u64 = 2 * T_MS - T_MS / 4;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let [provider, consumer] = &hosts_of_two_fabrics(tmp.path()).await;
+        grant_for(provider, consumer, VALID_MS).await;
+        let asked = BootTime::now();
+        let (_, orders) = {
+            let booted = boot(tmp.path(), provider, consumer).await;
+            consumer.note_borrowed_vm(provider.identity.host_id, &booted.0, asked).await.unwrap();
+            booted
+        };
+        wait_for(2, "the throttle", || provider.usage.is_throttled(VM)).await;
+        assert_eq!(directions(&orders), [false]);
+        let recorded = || provider.ledger().wal_records().unwrap().len();
+        assert_eq!(recorded(), 1, "only what ran within the grant is admitted");
+
+        grant(provider, consumer).await;
+        wait_for(1, "the microVM runs again", || directions(&orders) == [false, true]).await;
+        wait_for(1, "its receipt is admitted", || recorded() >= 2).await;
+        assert!(!provider.usage.is_throttled(VM));
     }
 
     #[tokio::test]

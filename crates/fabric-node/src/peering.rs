@@ -433,7 +433,13 @@ pub(crate) mod tests {
 
     /// Has `to` accept a grant of `from`.
     pub(crate) async fn grant(from: &FabricDaemon, to: &FabricDaemon) {
-        let offered = offer(from, to).await;
+        grant_for(from, to, HOUR_MS).await;
+    }
+
+    /// The same as [`grant`], for `valid_ms` from now on.
+    pub(crate) async fn grant_for(from: &FabricDaemon, to: &FabricDaemon, valid_ms: u64) {
+        let peer = hex_encode(&to.identity().host_id.0);
+        let offered = from.offer_peering(&peer, VM.into(), valid_ms).await.unwrap();
         to.accept_peering(&offered.grant_id_hex).await.unwrap();
     }
 

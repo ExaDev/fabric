@@ -19,14 +19,18 @@ use conformance_tests::microvm_logs::microvm_logs;
 use conformance_tests::process_tree::ProcessTree;
 use conformance_tests::step::{STEP_LIMIT, ends_within};
 use conformance_tests::workspace_mounts::{detach_workspaces, workspace_mounts};
+use ed25519_dalek::SigningKey;
 use fabric_node::bundle::build_guest_initrd_cpio_with_extras;
 use fabric_node::daemon::{send_daemon_request, DaemonControlReq, DaemonControlResp, DaemonStatusReport};
+use fabric_node::enrolment::SignedOwnership;
+use fabric_node::records::RecordQuery;
 use fabric_node::routes::{Route, RouteSecret, Secret};
 use fabric_otel::OtelRingStore;
 use fabric_proxy::egress::{EgressRoute, Injection};
 use fabric_guest_init::agent::{read_frame, write_frame};
 use fabric_schema::guest_rpc::{ACTIVE_VCPUS_FLAG, GuestAgentReq, GuestAgentResp, SecretFile, TEMPLATE_READY_PATH};
-use fabric_schema::identity::{FabricId, HostId};
+use fabric_schema::identity::{FabricId, HostId, MachineOwnership, PrincipalId};
+use fabric_schema::ownership::{MachineEnrolmentProof, MachineOwnershipCertificate, PrincipalKeyset, statement_digest};
 use fabric_schema::route::LoopbackScope;
 use fabric_schema::runtime::RuntimeId;
 use overwire::derive_vm_vip;
@@ -204,6 +208,43 @@ impl Host {
         let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: None, signed: None, fabric };
         let answer = self.ask(request).await;
         assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{answer:?}");
+    }
+
+    /// Enrol `host`, which may be this one, as a machine of `owner`, whose device is `device`. Each stays in its fabric.
+    async fn enrol_owned(&self, host: &Host, owner: &str, device: &SigningKey) {
+        let owner = PrincipalId(owner.into());
+        let device_keys = vec![HostId(device.verifying_key().to_bytes())];
+        let registered = self.ask(DaemonControlReq::RegisterPrincipal { principal: owner.clone(), device_keys }).await;
+        assert!(matches!(registered, DaemonControlResp::Ack), "{registered:?}");
+        let host_id = host.id().await;
+        let issued = self.ask(DaemonControlReq::IssueEnrolmentChallenge { host_id }).await;
+        let DaemonControlResp::EnrolmentChallenge { challenge, .. } = issued else { panic!("{issued:?}") };
+        let proven = host.ask(DaemonControlReq::ProveEnrolment { owner: owner.clone(), challenge, fabric: None }).await;
+        let DaemonControlResp::EnrolmentProof(proof) = proven else { panic!("{proven:?}") };
+        let stated = MachineEnrolmentProof::verify(&proof).unwrap();
+        let certificate = MachineOwnershipCertificate {
+            host_id: stated.host_id,
+            owner_principal: stated.owner_principal,
+            ownership_epoch: MachineOwnership::DAY0_EPOCH,
+            follows: statement_digest(&proof.payload),
+            signer_keyset_epoch: PrincipalKeyset::FIRST_EPOCH,
+        };
+        let signed = SignedOwnership { certificate: certificate.sign(&[device]).unwrap(), proof };
+        let host_id_hex = host.status().await.host_id_hex;
+        let request = DaemonControlReq::EnrollPeer { host_id_hex, owner: Some(owner), signed: Some(signed), fabric: None };
+        let answer = self.ask(request).await;
+        assert!(matches!(answer, DaemonControlResp::EnrolledPeers(_)), "{answer:?}");
+    }
+
+    /// Whether the ledger of this host has an entry between it and `other`.
+    async fn has_receipt_with(&self, other: HostId) -> bool {
+        let request = DaemonControlReq::ReadRecords { host: self.name.into(), chain: Vec::new(), query: RecordQuery::Audit };
+        match self.ask(request).await {
+            DaemonControlResp::Records(records) => {
+                records.audit.iter().any(|entry| [entry.actor_a, entry.actor_b].contains(&other))
+            }
+            unexpected => panic!("{unexpected:?}"),
+        }
     }
 
     /// Address in the fabric of the microVM called `name`.
@@ -1097,6 +1138,75 @@ async fn microvms_of_two_fabrics_reach_each_other_under_accepted_peering_grants(
         tokio::time::sleep(PAUSE).await;
     }
     panic!("a microVM of a revoked peer is still answered, or still has the route");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots microVMs on two hosts: see the head of this file"]
+async fn a_host_of_another_fabric_boots_a_microvm_here_only_under_a_grant_and_both_record_its_use() {
+    let lender = Host::launch(tempfile::tempdir().unwrap(), "lender", None).await;
+    let borrower = Host::launch(tempfile::tempdir().unwrap(), "borrower", None).await;
+    let devices = [(&lender, "lending", SigningKey::from_bytes(&[1; 32])), (&borrower, "borrowing", SigningKey::from_bytes(&[2; 32]))];
+    for daemon in [&lender, &borrower] {
+        for (host, owner, device) in &devices {
+            daemon.enrol_owned(host, owner, device).await;
+        }
+    }
+    let joined = borrower.ask(DaemonControlReq::JoinPeer { addr: lender.status().await.listen_addr }).await;
+    assert!(matches!(joined, DaemonControlResp::Joined(_)), "{joined:?}");
+    assert_ne!(lender.status().await.fabric_id_hex, borrower.status().await.fabric_id_hex);
+
+    // It writes the initrd that the borrowed one boots from as well, and is none of the other host.
+    let own = lender.boot("own").await;
+    let initrd = lender.dir.path().join("initrd.cpio").display().to_string();
+    let borrow = || DaemonControlReq::VmBootFleet {
+        target_peer: Some("lender".into()),
+        required_arch: None,
+        required_gpu: false,
+        kernel_path: Some(path_from("FABRIC_TEST_KERNEL").display().to_string()),
+        initrd_path: Some(initrd.clone()),
+        cmdline: "panic=-1".into(),
+        vcpus: 1,
+        memory_bytes: MEMORY,
+        workspace_dir: None,
+        workspace_id: None,
+        enable_rosetta: false,
+        vm_name: Some("lent".into()),
+        rootfs_image: None,
+        persistent: None,
+        unmodified: None,
+        enable_gpu: None,
+        runtime_id: Some(RuntimeId::CORE_KVM.into()),
+    };
+    let refused = borrower.ask(borrow()).await;
+    assert!(matches!(&refused, DaemonControlResp::Error { message } if message.contains("no peering grant is in force")), "{refused:?}");
+
+    let offer = DaemonControlReq::OfferPeering { peer: "borrower".into(), vm_name: "own".into(), valid_ms: 3_600_000 };
+    let offered = lender.ask(offer).await;
+    let DaemonControlResp::PeeringGrants(offered) = &offered else { panic!("{offered:?}") };
+    let accepted = borrower.ask(DaemonControlReq::AcceptPeering { grant_id_hex: offered[0].grant_id_hex.clone() }).await;
+    assert!(matches!(&accepted, DaemonControlResp::PeeringGrants(grants) if grants[0].accepted), "{accepted:?}");
+
+    let booted = borrower.ask(borrow()).await;
+    let DaemonControlResp::VmInfo(lent) = booted else { panic!("{booted:?}") };
+    assert_eq!(lent.owner_node.as_deref(), Some("lender"));
+    assert_eq!(borrower.sh(&lent.vm_id_hex, "echo lent").await, "lent\n");
+    for request in [DaemonControlReq::VmPing { vm_id_hex: own.clone() }, DaemonControlReq::VmStop { vm_id_hex: own.clone() }] {
+        let answer = borrower.ask(request).await;
+        assert!(matches!(answer, DaemonControlResp::Error { .. }), "{answer:?}");
+    }
+    assert_eq!(lender.sh(&own, "echo runs").await, "runs\n");
+
+    // The last window ends with the microVM.
+    let stopped = borrower.ask(DaemonControlReq::VmStop { vm_id_hex: lent.vm_id_hex }).await;
+    assert!(matches!(stopped, DaemonControlResp::Ack), "{stopped:?}");
+    let ids = (lender.id().await, borrower.id().await);
+    for _ in 0..TRIES {
+        if lender.has_receipt_with(ids.1).await && borrower.has_receipt_with(ids.0).await {
+            return;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("the use of the microVM is not in both ledgers");
 }
 
 #[tokio::test(flavor = "multi_thread")]
