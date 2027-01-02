@@ -87,6 +87,7 @@ mod telemetry;
 pub mod telemetry_export;
 #[cfg(unix)]
 mod template;
+pub mod trigger;
 mod tunnel;
 mod usage_receipts;
 mod vips;
