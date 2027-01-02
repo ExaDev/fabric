@@ -151,7 +151,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes busybox-static musl-tools qemu-system-arm
           kernel="$RUNNER_TEMP/Image"
-          curl --fail --silent --show-error --location --output "$kernel" "https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_VERSION/Image-arm64"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output "$kernel" "https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_VERSION/Image-arm64"
           echo "$KERNEL_SHA256  $kernel" | sha256sum --check
           echo "FABRIC_TEST_KERNEL=$kernel" >> "$GITHUB_ENV"
           echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
@@ -305,17 +305,17 @@ jobs:
           releases=https://github.com/cloud-hypervisor
           dir="$RUNNER_TEMP/live"
           mkdir "$dir" && cd "$dir"
-          curl --fail --silent --show-error --location --output cloud-hypervisor "$releases/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
-          curl --fail --silent --show-error --location --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output cloud-hypervisor "$releases/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
           printf '%s  %s\n' "$CLOUD_HYPERVISOR_SHA256" cloud-hypervisor "$KERNEL_SHA256" kernel | sha256sum --check
           sudo install --mode 755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
-          curl --fail --silent --show-error --location --output cni-plugins.tgz "https://github.com/containernetworking/plugins/releases/download/$CNI_PLUGINS_VERSION/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output cni-plugins.tgz "https://github.com/containernetworking/plugins/releases/download/$CNI_PLUGINS_VERSION/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz"
           printf '%s  %s\n' "$CNI_PLUGINS_SHA256" cni-plugins.tgz | sha256sum --check
           mkdir cni-plugins && tar --extract --gzip --file cni-plugins.tgz --directory cni-plugins ./bridge ./host-local
           sudo apt-get update
           sudo apt-get install --yes bubblewrap busybox-static e2fsprogs grub-common grub-efi-amd64-bin mtools musl-tools ovmf qemu-system-x86 unzip
           # The one of the distribution can miss a request of a guest that goes on after a pause, which then waits for ever.
-          curl --fail --silent --show-error --location --output virtiofsd.zip "$VIRTIOFSD_URL"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output virtiofsd.zip "$VIRTIOFSD_URL"
           printf '%s  %s\n' "$VIRTIOFSD_SHA256" virtiofsd.zip | sha256sum --check
           unzip -j virtiofsd.zip
           sudo install --mode 755 virtiofsd /usr/libexec/virtiofsd
@@ -392,8 +392,8 @@ jobs:
           releases=https://github.com/cloud-hypervisor
           dir="$RUNNER_TEMP/passthrough"
           mkdir "$dir" && cd "$dir"
-          curl --fail --silent --show-error --location --output cloud-hypervisor "$releases/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
-          curl --fail --silent --show-error --location --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output cloud-hypervisor "$releases/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
           printf '%s  %s\n' "$CLOUD_HYPERVISOR_SHA256" cloud-hypervisor "$KERNEL_SHA256" kernel | sha256sum --check
           chmod 755 cloud-hypervisor
           sudo apt-get update
@@ -567,7 +567,7 @@ jobs:
           base="https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION"
           nfpm_arch=$([ "$(uname -m)" = aarch64 ] && echo arm64 || echo x86_64)
           file="nfpm_${NFPM_VERSION}_Linux_${nfpm_arch}.tar.gz"
-          curl -fsSL "$base/$file" -o "$RUNNER_TEMP/$file"
+          curl --retry 5 --retry-all-errors -fsSL "$base/$file" -o "$RUNNER_TEMP/$file"
           (cd "$RUNNER_TEMP" && curl -fsSL "$base/checksums.txt" | grep " $file\$" | sha256sum -c -)
           tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP" nfpm
           "$RUNNER_TEMP/nfpm" package --config "$META/nfpm.yaml" --packager deb \
@@ -844,7 +844,7 @@ jobs:
             macos-all)
               mkdir -p "$RUNNER_TEMP/standalone"
               for b in fabric fabricd fabric-vmm-worker; do
-                curl -fsSLo "$RUNNER_TEMP/standalone/$b" "$base/${b}-${VERSION}-macos-universal"
+                curl --retry 5 --retry-all-errors -fsSLo "$RUNNER_TEMP/standalone/$b" "$base/${b}-${VERSION}-macos-universal"
                 chmod 755 "$RUNNER_TEMP/standalone/$b"
                 need=0; [ "$b" != "fabric" ] && need=1
                 check_macos_bin "$RUNNER_TEMP/standalone/$b" "$need"
@@ -866,7 +866,7 @@ jobs:
               check_macos_bin "$prefix/bin/fabricd" 1
               check_macos_bin "$prefix/bin/fabric-vmm-worker" 1
               brew uninstall --cask ExaDev/fabric/fabric
-              curl -fsSLO "$base/fabric-${VERSION}-macos-universal.pkg"
+              curl --retry 5 --retry-all-errors -fsSLO "$base/fabric-${VERSION}-macos-universal.pkg"
               sudo installer -pkg "fabric-${VERSION}-macos-universal.pkg" -target /
               check_macos_bin /usr/local/bin/fabric 0
               check_macos_bin /usr/local/bin/fabricd 1
@@ -874,7 +874,7 @@ jobs:
             linux-standalone-x86_64|linux-standalone-aarch64)
               arch="${{ matrix.name }}"; arch="${arch##*-}"
               for b in fabric fabricd fabric-vmm-worker fabric-guest-init; do
-                curl -fsSLo "$b" "$base/${b}-${VERSION}-linux-${arch}"; chmod 755 "$b"
+                curl --retry 5 --retry-all-errors -fsSLo "$b" "$base/${b}-${VERSION}-linux-${arch}"; chmod 755 "$b"
                 expect "./$b" --version
               done
               out="$(ldd ./fabric-guest-init 2>&1 || true)"; echo "$out"
@@ -883,7 +883,7 @@ jobs:
               echo "$file_out" | grep -q "statically linked"
               ! readelf -l ./fabric-guest-init | grep -q INTERP ;;
             linux-deb)
-              curl -fsSLO "$base/fabric_${VERSION}_amd64.deb"
+              curl --retry 5 --retry-all-errors -fsSLO "$base/fabric_${VERSION}_amd64.deb"
               sudo apt-get install -y "./fabric_${VERSION}_amd64.deb"
               expect fabric --version
               expect fabricd --version
@@ -891,7 +891,7 @@ jobs:
               expect /usr/lib/fabric/fabric-guest-init --version
               test -s /usr/lib/fabric/overwire-ebpf ;;
             linux-rpm)
-              curl -fsSLO "$base/fabric-${VERSION}.x86_64.rpm"
+              curl --retry 5 --retry-all-errors -fsSLO "$base/fabric-${VERSION}.x86_64.rpm"
               docker run --rm -v "$PWD:/pkg" fedora:latest sh -c \
                 "dnf install -y /pkg/fabric-${VERSION}.x86_64.rpm >/dev/null && fabric --version && fabricd --version && fabric-vmm-worker --version && /usr/lib/fabric/fabric-guest-init --version && test -s /usr/lib/fabric/overwire-ebpf" | tee out.txt
               grep -q "$VERSION" out.txt ;;
@@ -915,10 +915,10 @@ jobs:
               expect fabric-vmm-worker --version ;;
             windows-standalone-x86_64|windows-standalone-aarch64)
               arch="${{ matrix.name }}"; arch="${arch##*-}"
-              curl -fsSLo fabric.exe "$base/fabric-${VERSION}-windows-${arch}.exe"
+              curl --retry 5 --retry-all-errors -fsSLo fabric.exe "$base/fabric-${VERSION}-windows-${arch}.exe"
               expect ./fabric.exe --version ;;
             windows-msi)
-              curl -fsSLO "$base/fabric-${VERSION}-x86_64-pc-windows-msvc.msi"
+              curl --retry 5 --retry-all-errors -fsSLO "$base/fabric-${VERSION}-x86_64-pc-windows-msvc.msi"
               msiexec //i "fabric-${VERSION}-x86_64-pc-windows-msvc.msi" //qn //norestart
               expect "/c/Program Files/fabric/fabric.exe" --version ;;
             windows-scoop)
