@@ -5,11 +5,17 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Every applet that the busybox of this host has, as links to it in `root/bin`.
+/// The names of the applets in the program `busybox`, in the order of `busybox --list`. They come from the table in the file, because a host with another system than the guest cannot run the program.
+fn applets(busybox: &[u8]) -> Vec<&str> {
+    // The table is sorted, each name ends with a zero byte, and an empty name ends it.
+    const FIRST_TWO: &[u8] = b"[\0[[\0";
+    let start = busybox.windows(FIRST_TWO.len()).position(|bytes| bytes == FIRST_TWO).expect("a busybox with its table of applets");
+    busybox[start..].split(|&byte| byte == 0).take_while(|name| !name.is_empty()).map(|name| std::str::from_utf8(name).unwrap()).collect()
+}
+
+/// Every applet of `busybox`, as links to it in `root/bin`.
 fn link_applets(busybox: &Path, root: &Path) {
-    let listing = Command::new(busybox).arg("--list").output().unwrap();
-    assert!(listing.status.success(), "{listing:?}");
-    for applet in String::from_utf8(listing.stdout).unwrap().lines().filter(|applet| *applet != "busybox") {
+    for applet in applets(&fs::read(busybox).unwrap()).into_iter().filter(|applet| *applet != "busybox") {
         symlink("busybox", root.join("bin").join(applet)).unwrap();
     }
 }
@@ -33,4 +39,15 @@ pub fn make_root_file_system(dir: &Path, busybox: &Path) -> PathBuf {
         .unwrap();
     assert!(made.success(), "mke2fs: {made}");
     image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::applets;
+
+    #[test]
+    fn the_applets_are_the_names_in_the_table_of_the_program() {
+        let program = b"\x7fELF\0[\0conf\0[\0[[\0ar\0busybox\0zcat\0\0not an applet\0";
+        assert_eq!(applets(program), ["[", "[[", "ar", "busybox", "zcat"]);
+    }
 }
