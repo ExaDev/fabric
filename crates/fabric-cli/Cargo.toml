@@ -35,6 +35,7 @@ getrandom.workspace = true
 minicbor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "signal", "io-std", "io-util", "net"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -42,4 +43,3 @@ rustix = { version = "1", features = ["termios", "stdio"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
-tempfile = "3"

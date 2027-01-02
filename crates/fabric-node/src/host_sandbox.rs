@@ -1,10 +1,91 @@
-//! Commands of the fleet that run on this host itself and not in a microVM. They run in the process sandbox that `devlease` builds, or not at all.
+//! Process sandboxes for commands that run on this host outside a microVM.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use fabric_schema::runtime::AttestationProfile;
+use fabric_traits::FabricResult;
 
 use crate::workspace::WorkspaceBundleManifest;
+
+#[cfg(unix)]
+const PROGRAM_DIRS: &str =
+    "/usr/local/sbin:/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The host process sandbox for a command in an existing local workspace.
+pub struct WorkspaceSandbox {
+    #[cfg(unix)]
+    sandbox: devlease::gpu_sandbox::ProbedSandbox,
+    #[cfg(not(unix))]
+    never: std::convert::Infallible,
+}
+
+impl WorkspaceSandbox {
+    /// Prove that this host can start a process sandbox. Returns `Unsupported` if it cannot.
+    pub fn probe(workspace: &Path) -> FabricResult<Self> {
+        #[cfg(unix)]
+        {
+            let sandbox = devlease::gpu_sandbox::ProbedSandbox::probe(workspace).map_err(|err| {
+                fabric_traits::FabricError::Unsupported(format!("no working process sandbox: {err}"))
+            })?;
+            Ok(Self { sandbox })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = workspace;
+            Err(fabric_traits::FabricError::Unsupported("no working process sandbox on this operating system".into()))
+        }
+    }
+
+    /// Build a command in `workspace` with an explicit environment and optional host networking. The caller chooses the standard streams.
+    ///
+    /// Returns an error if the launcher cannot be prepared.
+    pub fn command(
+        &self,
+        workspace: &Path,
+        argv: &[String],
+        env: BTreeMap<String, String>,
+        share_network: bool,
+    ) -> FabricResult<Command> {
+        #[cfg(unix)]
+        {
+            use devlease::gpu_sandbox::SandboxRequest;
+            use fabric_schema::gpu::{GpuDispatchPath, GpuSandbox};
+
+            let sandbox = self.sandbox.kind();
+            let home = match sandbox {
+                GpuSandbox::LinuxBubblewrap => "/tmp".into(),
+                GpuSandbox::MacosSeatbelt => workspace.canonicalize().map_err(|err| {
+                    fabric_traits::FabricError::Transport(format!("open the workspace: {err}"))
+                })?.display().to_string(),
+            };
+            let mut env = env;
+            env.extend([
+                ("PATH".into(), PROGRAM_DIRS.into()),
+                ("HOME".into(), home.clone()),
+                ("TMPDIR".into(), home),
+            ]);
+            // Only a fixed executable is passed to the sandbox launcher, so user arguments cannot become launcher options.
+            let argv = ["/bin/sh", "-c", "exec \"$@\"", "fabric"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(argv.iter().cloned())
+                .collect();
+            let request = SandboxRequest {
+                argv,
+                env,
+                workspace: workspace.into(),
+                working_dir: Default::default(),
+                share_network,
+            };
+            self.sandbox.command(GpuDispatchPath::TrustedPoolSandbox { sandbox }, &request)
+        }
+        #[cfg(not(unix))]
+        match self.never {}
+    }
+}
 
 #[cfg(unix)]
 pub(crate) use imp::HostSandbox;
@@ -90,16 +171,12 @@ mod imp {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::OnceCell;
 
-    use super::{GpuRequest, HostCommand, HostOutcome};
+    use super::{GpuRequest, HostCommand, HostOutcome, PROGRAM_DIRS};
     use crate::daemon::FabricDaemon;
     use crate::gpu_session::{gpu_workload, runtime_of_session};
     use crate::workspace::validate_safe_rel_path;
 
     type Probe = fn(&Path) -> FabricResult<ProbedSandbox>;
-
-    /// Search path of a command: the directories of programs that the sandboxes show.
-    const PROGRAM_DIRS: &str =
-        "/usr/local/sbin:/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
     /// Name in the workspace of a program that came with the command.
     const BINARY_NAME: &str = ".fabric-binfmt-exec";
