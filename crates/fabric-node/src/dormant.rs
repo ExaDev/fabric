@@ -846,7 +846,7 @@ mod tests {
                         };
                         return write_framed_bytes(&mut host, &minicbor::to_vec(&telemetry).unwrap()).await.unwrap();
                     }
-                    let mut guest = FabricDaemon::vsock_connect_stream(&agent, GUEST_AGENT_VSOCK_PORT).await.unwrap();
+                    let mut guest = FabricDaemon::vsock_connect_stream(&agent, GUEST_AGENT_VSOCK_PORT, guest_agent_limit()).await.unwrap();
                     write_framed_bytes(&mut guest, &asked).await.unwrap();
                     // Either side can end the connection.
                     let _ = tokio::io::copy_bidirectional(&mut host, &mut guest).await;

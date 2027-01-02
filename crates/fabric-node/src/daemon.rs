@@ -2255,12 +2255,16 @@ impl PeerEntry {
     }
 }
 
-/// How long the agent of a guest has to answer after its boot, with the mount of its root file system, unless [`set_guest_agent_limit`] says otherwise.
+/// How long the agent of a guest has to answer after its boot, with the mount of its root file system, and to take a connection later, unless [`set_guest_agent_limit`] says otherwise.
 pub const GUEST_AGENT_LIMIT: Duration = Duration::from_secs(40);
 
 static SET_GUEST_AGENT_LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 
-/// Give the agent of each guest of this process `limit` to answer after its boot, as a host needs whose processors are emulated. Only the first call counts.
+/// How long the agent of a guest has to take the connection of a ping. Who pings a guest that boots does so again, and what the guest got before it had its driver may be lost.
+#[cfg(unix)]
+const GUEST_PING_LIMIT: Duration = Duration::from_secs(3);
+
+/// Give the agent of each guest of this process `limit` to answer after its boot and to take a connection, as a host needs whose processors are emulated. Only the first call counts.
 pub fn set_guest_agent_limit(limit: Duration) {
     SET_GUEST_AGENT_LIMIT.get_or_init(|| limit);
 }
@@ -5387,16 +5391,18 @@ impl FabricDaemon {
         Ok(digest)
     }
 
+    /// Connect to `port` of the guest behind the vsock proxy at `vsock_sock`, which has `limit` to take the connection.
     #[cfg(unix)]
     pub(crate) async fn vsock_connect_stream(
         vsock_sock: &Path,
         port: u32,
+        limit: Duration,
     ) -> FabricResult<UnixStream> {
         let mut stream = UnixStream::connect(vsock_sock).await.map_err(|e| {
             FabricError::Transport(format!("connect vsock proxy {}: {e}", vsock_sock.display()))
         })?;
         let req = format!("CONNECT {port}\n");
-        let line = tokio::time::timeout(Duration::from_secs(3), async {
+        let line = tokio::time::timeout(limit, async {
             stream
                 .write_all(req.as_bytes())
                 .await
@@ -5439,7 +5445,7 @@ impl FabricDaemon {
     /// Connect to the agent of the local microVM `vm_id_hex` through `sock`, for someone outside of it. What the guest answers is held while its shadow does not have it.
     #[cfg(unix)]
     pub(crate) async fn connect_guest(&self, vm_id_hex: &str, sock: &Path) -> FabricResult<HeldStream> {
-        let stream = Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT).await?;
+        let stream = Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT, guest_agent_limit()).await?;
         Ok(HeldStream::new(stream, self.output_holds.of(vm_id_hex)))
     }
 
@@ -5470,7 +5476,8 @@ impl FabricDaemon {
     /// Ask the guest agent behind the vsock proxy at `sock`.
     #[cfg(unix)]
     pub(crate) async fn ask_agent_at(sock: &Path, req: &GuestAgentReq) -> FabricResult<GuestAgentResp> {
-        let mut stream = Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT).await?;
+        let limit = if matches!(req, GuestAgentReq::Ping) { GUEST_PING_LIMIT } else { guest_agent_limit() };
+        let mut stream = Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT, limit).await?;
         let encoded = minicbor::to_vec(req)
             .map_err(|e| FabricError::InvalidState(format!("encode guest rpc: {e}")))?;
         write_framed_bytes(&mut stream, &encoded).await?;
@@ -8626,11 +8633,8 @@ impl FabricDaemon {
         #[cfg(unix)]
         if graceful_guest_and_sync && vm.interactive {
             if let Some(ref sock) = vm.vsock_socket {
-                if let Ok(Ok(mut s)) = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT),
-                )
-                .await
+                if let Ok(mut s) =
+                    Self::vsock_connect_stream(sock, GUEST_AGENT_VSOCK_PORT, Duration::from_secs(1)).await
                 {
                     if let Ok(b) = minicbor::to_vec(&GuestAgentReq::Shutdown) {
                         let _ = write_framed_bytes(&mut s, &b).await;
