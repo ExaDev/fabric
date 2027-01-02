@@ -302,13 +302,25 @@ impl FabricDaemon {
         Ok(())
     }
 
+    /// Have the ledger trust what `host` signs, as a host of the fabric that it is of.
+    pub(crate) fn trust_in_ledger(&self, host: HostId) -> FabricResult<()> {
+        let fabric = self.authorized_peers.fabric_of(&host);
+        let foreign = (fabric != self.identity.fabric_id).then_some(fabric);
+        self.ledger().register_host_verifier(host, verifying_key(host)?, foreign)
+    }
+
     /// Do `boot` for `consumer`, and meter the microVM.
+    ///
+    /// # Errors
+    ///
+    /// Those of `boot` and of the metering, which stops the microVM again. `Denied`, and `boot` has not begun, when `consumer` is of another fabric and has no `PeeringGrant` with this host.
     pub(crate) async fn boot_metered(
         &self,
         consumer: HostId,
         artefact: BootArtefact,
         boot: impl Future<Output = FabricResult<DaemonVmInfo>>,
     ) -> FabricResult<DaemonVmInfo> {
+        self.check_peered(consumer)?;
         let consumption = self.prepare_metering(consumer, artefact).await?;
         let info = self.boot_for(consumer, boot).await?;
         if let Some(consumption) = consumption {
@@ -362,7 +374,7 @@ impl FabricDaemon {
             consumption;
         let provider = self.identity.host_id;
         for host in [provider, consumer] {
-            self.ledger().register_host_verifier(host, verifying_key(host)?, None)?;
+            self.trust_in_ledger(host)?;
         }
         let vm_id = self
             .vms
@@ -470,7 +482,7 @@ impl FabricDaemon {
                 // This host keeps what it owes too, or it could not tell later that a checkpoint states it. After a crash the receipt can be there already.
                 if self.ledger().newest_receipt(provider, receipt.workload_id)? != Some(head) {
                     let meter = WorkloadMeter { vcpus: vm.vcpus, attested_cycles: false };
-                    self.ledger().register_host_verifier(provider, verifying_key(provider)?, None)?;
+                    self.trust_in_ledger(provider)?;
                     self.ledger().meter_workload(provider, receipt.workload_id, meter)?;
                     self.ledger().record_receipt(envelope.clone())?;
                 }
@@ -725,9 +737,11 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::daemon::PersistentVmRecord;
-    use crate::daemon::tests::{enrolled_pair, track_fake_vm};
+    use crate::daemon::tests::{enrolled_pair, pair_of_two_fabrics, track_fake_vm};
     use crate::enrolment::tests::enrol_for;
     use crate::gpu_rpc::{GpuSessionReq, SessionName};
+    use crate::membership::tests::restart;
+    use crate::peering::tests::grant;
 
     const T_MS: u64 = 2_000;
     const GRACE_MS: u64 = 1_500;
@@ -743,18 +757,34 @@ pub(crate) mod tests {
 
     /// A provider and a consumer whose hosts have these owners, with short windows.
     pub(crate) async fn hosts(dir: &Path, owners: [&str; 2]) -> [FabricDaemon; 2] {
+        shorten_windows(dir);
+        let pair = enrolled_pair(dir).await;
+        own(&pair, owners).await;
+        pair
+    }
+
+    /// The same as [`hosts`] with the owners `lender` and `borrower`, but each host is a fabric of its own.
+    async fn hosts_of_two_fabrics(dir: &Path) -> [FabricDaemon; 2] {
+        shorten_windows(dir);
+        let pair = pair_of_two_fabrics(dir).await;
+        own(&pair, ["lender", "borrower"]).await;
+        pair
+    }
+
+    fn shorten_windows(dir: &Path) {
         for name in ["a", "b"] {
             fs::create_dir_all(dir.join(name)).unwrap();
             let raw = serde_json::to_vec(&policy()).unwrap();
             fs::write(dir.join(name).join(LEDGER_POLICY_FILE), raw).unwrap();
         }
-        let pair = enrolled_pair(dir).await;
-        for daemon in &pair {
+    }
+
+    async fn own(pair: &[FabricDaemon; 2], owners: [&str; 2]) {
+        for daemon in pair {
             for (host, owner) in pair.iter().zip(owners) {
                 enrol_for(daemon, host, owner).await;
             }
         }
-        pair
     }
 
     /// Orders to stop (`false`) or start (`true`) the processors that the worker of a microVM got, with their times.
@@ -784,6 +814,14 @@ pub(crate) mod tests {
 
     /// Have `consumer` boot a persistent microVM on `provider`.
     async fn boot(dir: &Path, provider: &FabricDaemon, consumer: &FabricDaemon) -> (DaemonVmInfo, Orders) {
+        try_boot(dir, provider, consumer).await.unwrap()
+    }
+
+    async fn try_boot(
+        dir: &Path,
+        provider: &FabricDaemon,
+        consumer: &FabricDaemon,
+    ) -> FabricResult<(DaemonVmInfo, Orders)> {
         let kernel = dir.join("kernel");
         fs::write(&kernel, b"kernel").unwrap();
         let kernel_path = kernel.display().to_string();
@@ -820,8 +858,8 @@ pub(crate) mod tests {
             })?;
             Ok(vm.info.clone())
         };
-        let info = provider.boot_metered(consumer.identity.host_id, artefact, boot).await.unwrap();
-        (info, orders)
+        let info = provider.boot_metered(consumer.identity.host_id, artefact, boot).await?;
+        Ok((info, orders))
     }
 
     /// Wait for `reached`, for as long as the last of `windows` windows and its grace can take, and as long again.
@@ -889,6 +927,63 @@ pub(crate) mod tests {
         .unwrap();
         let refused = provider.ledger().record_window_receipt(envelope).await.unwrap_err();
         assert!(refused.to_string().contains("slot cap"), "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_boot_for_a_host_of_another_fabric_takes_a_grant_and_is_metered_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [provider, consumer] = &hosts_of_two_fabrics(tmp.path()).await;
+        let refused = try_boot(tmp.path(), provider, consumer).await.map(drop);
+        let why = refused.expect_err("a boot without a grant").to_string();
+        assert!(why.contains("no peering grant is in force"), "{why}");
+        assert!(provider.vms.lock().await.is_empty(), "nothing began");
+
+        // It counts whichever host issued it.
+        grant(consumer, provider).await;
+        let lent = tmp.path().join("lent");
+        fs::create_dir(&lent).unwrap();
+        let asked = BootTime::now();
+        let (info, orders) = boot(&lent, provider, consumer).await;
+        consumer.note_borrowed_vm(provider.identity.host_id, &info, asked).await.unwrap();
+        let recorded = |daemon: &FabricDaemon| !daemon.ledger().wal_records().unwrap().is_empty();
+        wait_for(1, "a receipt in the ledger of the provider", || recorded(provider)).await;
+        assert!(recorded(consumer));
+        assert!(directions(&orders).is_empty());
+        let [lender, borrower] = [provider, consumer].map(|daemon| daemon.identity.host_id);
+        for daemon in [provider, consumer] {
+            assert!(daemon.ledger().query_balance(lender, borrower).await.unwrap() > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ledger_counts_a_grant_after_a_restart_and_until_it_is_revoked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [provider, consumer] = hosts_of_two_fabrics(tmp.path()).await;
+        let first = receipt(&provider, VM, None, 100);
+        let second = receipt(&provider, VM, Some(&first), 100);
+        let keys = [&provider, &consumer].map(|daemon| (daemon.identity.host_id, daemon.identity.signing_key()));
+        let signers = keys.each_ref().map(|(host, key)| (*host, key));
+        let [first, second] = [first, second].map(|receipt| {
+            let payload = minicbor::to_vec(&receipt).unwrap();
+            let content = Some(USAGE_RECEIPT_CONTENT_TYPE);
+            CoseSignEnvelope::sign_ed25519_multi(&signers, content, payload, USAGE_RECEIPT_AAD).unwrap()
+        });
+        let host = consumer.identity.host_id;
+        let admit = |provider: &FabricDaemon, receipt: &CoseSignEnvelope| {
+            provider.trust_in_ledger(host)?;
+            provider.ledger().record_receipt(receipt.clone())
+        };
+        let refused = |outcome: FabricResult<()>| {
+            let why = outcome.unwrap_err().to_string();
+            assert!(why.contains("no PeeringGrant is in force"), "{why}");
+        };
+
+        refused(admit(&provider, &first));
+        grant(&provider, &consumer).await;
+        let provider = restart(provider).await;
+        admit(&provider, &first).unwrap();
+        provider.revoke_peer(host).await.unwrap();
+        refused(admit(&provider, &second));
     }
 
     #[tokio::test(flavor = "multi_thread")]

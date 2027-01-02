@@ -537,10 +537,11 @@ impl FabricDaemon {
                 return Ok(None);
             }
             let peer = self.resolve_target_peer(target).await?;
+            self.check_peered(peer.meta.host_id)?;
             self.scheduler.check(&peer.meta, size, None)?;
             return Ok(Some(peer));
         }
-        let mut peers = self.peer_entries().await;
+        let mut peers = self.usable_entries().await;
         let wanted = Wanted { arch: required_arch, gpu: required_gpu, demand: size, moving: None };
         let chosen = self.scheduler.choose(&self.local_meta(), &peers, wanted)?;
         // This host is not among its peers.
@@ -689,7 +690,8 @@ impl FabricDaemon {
         let arch = Some(std::env::consts::ARCH);
         let moving = origin.map(|origin| MovingGuest { from: self.identity.host_id, origin });
         let wanted = Wanted { arch, gpu: false, demand: demand(info.vcpus, info.memory_bytes), moving: moving.as_ref() };
-        let peers = self.peer_entries().await;
+        // A microVM does not leave its fabric.
+        let peers = self.member_entries().await;
         let chosen = self.scheduler.choose(&self.local_meta(), &peers, wanted)?;
         let peer = peers.into_iter().find(|peer| peer.meta.host_id == chosen);
         let peer = peer.ok_or_else(|| FabricError::InvalidState("this host was opened again".into()))?;

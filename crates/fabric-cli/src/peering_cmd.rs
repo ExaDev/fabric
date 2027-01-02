@@ -1,4 +1,4 @@
-//! `fabric peering`: grants that let a microVM of one fabric send to a host of another.
+//! `fabric peering`: grants that let a microVM of one fabric send to a host of another, and the two hosts use each other.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ const HOUR_MS: u64 = 3_600_000;
 
 #[derive(Subcommand)]
 pub enum PeeringSubCmd {
-    /// Offer an enrolled host of another fabric that a microVM of this host may send to it. Its operator accepts the offer.
+    /// Offer an enrolled host of another fabric that a microVM of this host may send to it. Its operator accepts the offer. Each of the two hosts may then boot microVMs and run commands on the other too.
     Offer {
         /// Name or id of the host.
         peer: String,

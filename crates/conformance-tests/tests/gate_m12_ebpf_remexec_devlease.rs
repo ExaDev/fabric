@@ -398,6 +398,7 @@ async fn send_stub_handoff(
 async fn gate_m12_2_depth1_remexec_pipefs_cutthrough_mac_vm_to_linux_server() {
     let mac_state = tempfile::tempdir().unwrap();
     let linux_state = tempfile::tempdir().unwrap();
+    conformance_tests::found_one_fabric([&mac_state, &linux_state]);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let linux_srv = FabricDaemon::start(DaemonConfig {

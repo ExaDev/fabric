@@ -75,6 +75,8 @@ fabric peering accept <id>
 
 A grant is for the address of one microVM and for the two hosts that signed it, and it ends at its time or when either host revokes the other.
 
+Either of the two hosts may boot microVMs, run commands and use GPUs on the other only while there is such a grant, whichever of them offered it. A host of another fabric reaches no microVMs of this one but those that were booted for it, and commands that need the root filesystem of a microVM stay in its fabric. When the grant ends, the metered microVMs that still run for the other side are throttled until there is a new one.
+
 ---
 
 ## Documentation

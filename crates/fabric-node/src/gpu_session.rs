@@ -361,7 +361,7 @@ impl FabricDaemon {
             inflight: self.inflight_offloads.on(host_id),
         };
         let mut offers = Vec::new();
-        for peer in self.peer_entries().await {
+        for peer in self.usable_entries().await {
             if host_matches_gpu_backend(peer.meta.gpus.as_deref().unwrap_or_default(), backend) {
                 // A peer does not report whether its sandbox works. One without it refuses the command.
                 let sandbox = gpu_sandbox_of(&peer.meta.os);

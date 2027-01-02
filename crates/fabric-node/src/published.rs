@@ -21,7 +21,7 @@ use minicbor::{Decode, Encode};
 use overwire::route_table::HostRouteTable;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::daemon::{FabricDaemon, PeerEntry, PeerFrameOp};
+use crate::daemon::{FabricDaemon, PeerFrameOp};
 
 /// The session of the loopback that all hosts of the fabric share.
 const HOST_LOOPBACK: [u8; 16] = *b"fabric/loopback\0";
@@ -237,10 +237,10 @@ impl FabricDaemon {
         Ok(())
     }
 
-    /// Exchange `ports` with every peer. Returns the names of those that were not reached or do not know the request, which offer the ports as they were.
+    /// Exchange `ports` with every peer of this fabric. Returns the names of those that were not reached or do not know the request, which offer the ports as they were.
     async fn exchange(&self, ports: &SharedPorts) -> FabricResult<Vec<String>> {
         let known = encode(&ports.known().await?)?;
-        let peers: Vec<PeerEntry> = self.peers.lock().await.values().cloned().collect();
+        let peers = self.member_entries().await;
         let mut unreached = Vec::new();
         for peer in peers {
             let exchanged = async {

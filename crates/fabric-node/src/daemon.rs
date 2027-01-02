@@ -56,7 +56,7 @@ use crate::output_hold::HeldStream;
 use crate::output_hold::OutputHolds;
 use crate::peer_link::{PeerLinks, PeerStream, check_sender};
 use crate::peer_paths::{PeerPaths, ProbeOf, over_peer_frames};
-use crate::peering::PeeringGrants;
+use crate::peering::{GrantUsers, PeeringGrants};
 use crate::qos;
 #[cfg(unix)]
 use crate::daemon_m19::PoolOutcome;
@@ -2700,7 +2700,10 @@ impl FabricDaemon {
         );
         let vips = VipDirectory::new(identity.fabric_id, identity.host_id, controller.clone());
         let groups = crate::workload_groups::WorkloadGroups::open(&config.state_dir)?;
-        let peering_grants = PeeringGrants::open(&config.state_dir, identity.host_id, &vips)?;
+        let peering_grants = PeeringGrants::open(
+            &config.state_dir,
+            GrantUsers { local: (identity.host_id, identity.fabric_id), vips: &vips, ledger: &ledger },
+        )?;
         let links = Arc::new(PeerLinks::new(&identity)?);
         let probe = probe_of(&identity, &links);
         let (paths, monitor) = PeerPaths::new(&identity, controller, Arc::new(underlays), probe);
@@ -3360,7 +3363,7 @@ impl FabricDaemon {
             removed.map(|p| p.meta.node_name)
         };
         self.paths.forget(host_id);
-        self.peering_grants.forget(host_id, &self.vips)?;
+        self.peering_grants.forget(host_id, self.grant_users())?;
         if let Some(name) = removed_name {
             self.remote_vms
                 .lock()
@@ -3471,7 +3474,7 @@ impl FabricDaemon {
         let known = peers.insert(host, peer).map(|known| known.meta.fabric_id);
         if let Some(fabric) = fabric.filter(|id| *id != self.identity.fabric_id && known != Some(Some(*id))) {
             eprintln!(
-                "fabricd: {name} is of the fabric {} and this host of {}, so there is no tunnel between them without a peering grant",
+                "fabricd: {name} is of the fabric {} and this host of {}, so without a peering grant neither uses the other and there is no tunnel between them",
                 fabric.to_hex(),
                 self.identity.fabric_id.to_hex()
             );
@@ -3925,7 +3928,12 @@ impl FabricDaemon {
             | PeerFrameOp::ExecRunProcessInput) => {
                 let req: ExecRunPayload = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
-                let outcome = match self.refuse_work_if_closed() {
+                let of_member = match &req.source_vm_name {
+                    Some(vm) => self.check_member(env.sender_host_id, &format!("the root filesystem of '{vm}'")),
+                    None => Ok(()),
+                };
+                let allowed = of_member.map_err(|e| FabricError::Unsupported(e.to_string()));
+                let outcome = match allowed.and_then(|()| self.refuse_work_if_closed()) {
                     Err(refusal) => Err(refusal),
                     Ok(()) if req.gpu_native.is_some() => self.run_exec_on_host(&req).await,
                     Ok(()) => self.execute_in_rootfs_matched_warm_peer_vm(&req).await,
@@ -4081,7 +4089,7 @@ impl FabricDaemon {
                 Ok((PeerFrameOp::LedgerCheckpoint, bytes))
             }
             PeerFrameOp::VmListRemote => {
-                let list: Vec<DaemonVmInfo> = self
+                let running: Vec<DaemonVmInfo> = self
                     .vms
                     .lock()
                     .await
@@ -4092,6 +4100,12 @@ impl FabricDaemon {
                         info
                     })
                     .collect();
+                let mut list = Vec::new();
+                for info in running {
+                    if self.check_tenant(env.sender_host_id, &info.vm_id_hex).await.is_ok() {
+                        list.push(info);
+                    }
+                }
                 let bytes = minicbor::to_vec(&list)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmList: {e}")))?;
                 Ok((PeerFrameOp::VmListRemote, bytes))
@@ -4099,6 +4113,7 @@ impl FabricDaemon {
             PeerFrameOp::VmPingRemote => {
                 let vm_id_hex: String = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmPingRemote: {e}")))?;
+                self.check_tenant(env.sender_host_id, &vm_id_hex).await?;
                 let res = self.vm_ping_local(&vm_id_hex).await?;
                 let bytes = minicbor::to_vec(&res)
                     .map_err(|e| FabricError::InvalidState(format!("encode VmPing resp: {e}")))?;
@@ -4111,6 +4126,7 @@ impl FabricDaemon {
             | PeerFrameOp::VmExecJoinPidNamespaceRemote) => {
                 let req: RemoteVmExecReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode {op:?}: {e}")))?;
+                self.check_tenant(env.sender_host_id, &req.vm_id_hex).await?;
                 let command = VmCommand {
                     argv: req.argv,
                     cwd: req.cwd,
@@ -4129,6 +4145,7 @@ impl FabricDaemon {
             PeerFrameOp::VmSignalRemote => {
                 let req: RemoteVmSignalReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmSignalRemote: {e}")))?;
+                self.check_tenant(env.sender_host_id, &req.vm_id_hex).await?;
                 self.vm_signal_local(&req.vm_id_hex, req.exec_id, req.signal, req.all)
                     .await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
@@ -4136,7 +4153,7 @@ impl FabricDaemon {
             PeerFrameOp::StackMember => {
                 let req: StackMemberReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode StackMember: {e}")))?;
-                let answer = self.stack_member_local(&req).await?;
+                let answer = self.stack_member_for(env.sender_host_id, &req).await?;
                 let bytes = minicbor::to_vec(&answer)
                     .map_err(|e| FabricError::InvalidState(format!("encode StackMember: {e}")))?;
                 Ok((PeerFrameOp::Ack, bytes))
@@ -4144,6 +4161,7 @@ impl FabricDaemon {
             PeerFrameOp::VmDormantRemote => {
                 let vm_id_hex: String = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmDormantRemote: {e}")))?;
+                self.check_tenant(env.sender_host_id, &vm_id_hex).await?;
                 self.vm_dormant_local(&vm_id_hex).await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
@@ -4158,12 +4176,14 @@ impl FabricDaemon {
             PeerFrameOp::VmStopRemote => {
                 let vm_id_hex: String = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmStopRemote: {e}")))?;
+                self.check_tenant(env.sender_host_id, &vm_id_hex).await?;
                 self.vm_stop_local(&vm_id_hex).await?;
                 Ok((PeerFrameOp::Ack, Vec::new()))
             }
             PeerFrameOp::VmMigrateRemote => {
                 let req: RemoteVmMigrateReq = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode VmMigrateRemote: {e}")))?;
+                self.check_tenant(env.sender_host_id, &req.vm_id_hex).await?;
                 let vm_id_hex = self
                     .resolve_local_vm_id(&req.vm_id_hex)
                     .await
@@ -4181,6 +4201,7 @@ impl FabricDaemon {
                 let vm_id_hex: String = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode WorkspacePackRemote: {e}"))
                 })?;
+                self.check_tenant(env.sender_host_id, &vm_id_hex).await?;
                 let manifest = self.pack_workspace_to_boot(&vm_id_hex).await?;
                 let bytes = minicbor::to_vec(&manifest).map_err(|e| {
                     FabricError::InvalidState(format!("encode WorkspaceBundleManifest: {e}"))
@@ -4191,6 +4212,7 @@ impl FabricDaemon {
                 let req: WorkspaceHydrateReq = minicbor::decode(&env.payload).map_err(|e| {
                     FabricError::InvalidState(format!("decode WorkspaceHydrateRemote: {e}"))
                 })?;
+                self.check_tenant(env.sender_host_id, &req.vm_id_hex).await?;
                 let count = self
                     .hydrate_local_workspace(&req.vm_id_hex, &req.manifest)
                     .await?;
@@ -4799,7 +4821,7 @@ impl FabricDaemon {
                     None => Ok(()),
                 };
                 let proved = match joined {
-                    // Hosts of different fabrics enrol each other too, for all that needs no tunnel. `next_fabric_id_hex` in the status tells the operator that this host stays.
+                    // Hosts of different fabrics enrol each other too, for all that needs no peering grant and to agree on one. `next_fabric_id_hex` in the status tells the operator that this host stays.
                     Ok(()) | Err(FabricError::Denied(_)) => self.prove_enrolment(owner, challenge),
                     Err(e) => Err(e),
                 };
@@ -7583,8 +7605,7 @@ impl FabricDaemon {
                     if local_matches {
                         Ok(None)
                     } else {
-                        let peers: Vec<PeerEntry> =
-                            self.peers.lock().await.values().cloned().collect();
+                        let peers = self.usable_entries().await;
                         let found = peers.into_iter().find(|entry| match want_rt {
                             Some(rt) => entry
                                 .meta
@@ -8018,6 +8039,13 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
+        let allowed = match &req.vm_id {
+            Some(vm) => self.check_tenant(env.sender_host_id, vm).await,
+            None => self.check_member(env.sender_host_id, "a tunnel to what this host reaches"),
+        };
+        if let Err(e) = allowed {
+            return self.refuse_upgrade(&mut peer_stream, env.request_id, &e).await;
+        }
         if let Some(vid) = req.vm_id {
             let sock = self
                 .vms
@@ -8136,6 +8164,20 @@ impl FabricDaemon {
         Ok(())
     }
 
+    /// Tell a peer why it does not get the connection that its frame `request_id` asked for.
+    #[cfg(unix)]
+    pub(crate) async fn refuse_upgrade(
+        &self,
+        peer_stream: &mut PeerStream,
+        request_id: u64,
+        why: &FabricError,
+    ) -> FabricResult<()> {
+        let refusal = sign_peer_frame(&self.identity, request_id, PeerFrameOp::Error, why.to_string().into_bytes());
+        let refusal =
+            minicbor::to_vec(&refusal).map_err(|e| FabricError::InvalidState(format!("encode a refusal: {e}")))?;
+        write_framed_bytes(peer_stream, &refusal).await
+    }
+
     #[cfg(unix)]
     async fn serve_remote_vm_shell_upgrade(
         &self,
@@ -8169,6 +8211,9 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
+        if let Err(e) = self.check_tenant(env.sender_host_id, &req.vm_id_hex).await {
+            return self.refuse_upgrade(&mut peer_stream, env.request_id, &e).await;
+        }
         let sock = match self
             .vms
             .lock()
@@ -9097,7 +9142,6 @@ pub async fn send_daemon_request(
 pub(crate) mod tests {
     use super::*;
     use crate::enrolment::tests::signed_ownership;
-    #[cfg(unix)]
     use crate::membership::tests::found_one_fabric;
     #[cfg(unix)]
     use crate::peer_paths::tests::near_once_open;
@@ -9172,6 +9216,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state_a = tmp.path().join("node-a");
         let state_b = tmp.path().join("node-b");
+        found_one_fabric(tmp.path(), &["node-a", "node-b"]);
         let daemon_a = FabricDaemon::start(DaemonConfig {
             state_dir: state_a,
             node_name: "node-a".into(),
@@ -9778,6 +9823,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir_a = tmp.path().join("a");
         let dir_b = tmp.path().join("b");
+        found_one_fabric(tmp.path(), &["a", "b"]);
         let a = FabricDaemon::start(DaemonConfig {
             state_dir: dir_a.clone(),
             node_name: "alpha".into(),
@@ -10541,6 +10587,120 @@ pub(crate) mod tests {
             c.join_peer(&known.listen_addr().to_string()).await.unwrap();
         }
         c
+    }
+
+    #[cfg(unix)]
+    /// Every operation on the microVM `vm`, with a payload that names it.
+    #[cfg(unix)]
+    fn requests_about(vm: &str) -> Vec<(PeerFrameOp, Vec<u8>)> {
+        fn encoded<T: Encode<()>>(request: T) -> Vec<u8> {
+            minicbor::to_vec(request).unwrap()
+        }
+        let vm_id_hex = vm.to_string();
+        let exec = encoded(RemoteVmExecReq {
+            vm_id_hex: vm_id_hex.clone(),
+            argv: vec!["/bin/true".into()],
+            cwd: None,
+            env: Vec::new(),
+            stdin: Vec::new(),
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
+        });
+        let shell = encoded(RemoteVmShellReq {
+            vm_id_hex: vm_id_hex.clone(),
+            argv: vec!["/bin/sh".into()],
+            cwd: None,
+            tty: None,
+            rows: None,
+            cols: None,
+            env: None,
+            exec_id: None,
+            process: None,
+            root: None,
+            pid_namespace: None,
+            join_pid_namespace: None,
+        });
+        let hydrate = encoded(WorkspaceHydrateReq {
+            vm_id_hex: vm_id_hex.clone(),
+            manifest: WorkspaceBundleManifest {
+                workspace_id: None,
+                root_digest: Digest32([0; 32]),
+                files: Vec::new(),
+                dirs: None,
+                owner: None,
+            },
+        });
+        let signal = RemoteVmSignalReq { vm_id_hex: vm_id_hex.clone(), exec_id: GuestExecId([1; 16]), signal: 9, all: false };
+        let migrate = RemoteVmMigrateReq { vm_id_hex: vm_id_hex.clone(), target_peer: "c".into() };
+        let tunnel = PeerTcpTunnelReq { vm_id: Some(vm_id_hex.clone()), addr: "127.0.0.1:1".into() };
+        let proxy = crate::ssh_proxy::VmTcpProxyReq {
+            vm_name_or_id: vm_id_hex.clone(),
+            port: 80,
+            stream_id: [0; 16],
+            resume_key: None,
+            resume: None,
+            ack_seq: None,
+            resume_mac: None,
+        };
+        let bridge = crate::daemon_m21::CoreVmmNetBridgeReq { vm_name_or_id: vm_id_hex.clone() };
+        let mut requests = vec![
+            (PeerFrameOp::VmPingRemote, encoded(vm)),
+            (PeerFrameOp::VmStopRemote, encoded(vm)),
+            (PeerFrameOp::VmDormantRemote, encoded(vm)),
+            (PeerFrameOp::WorkspacePackRemote, encoded(vm)),
+            (PeerFrameOp::WorkspaceHydrateRemote, hydrate),
+            (PeerFrameOp::VmSignalRemote, encoded(signal)),
+            (PeerFrameOp::VmMigrateRemote, encoded(migrate)),
+            (PeerFrameOp::PeerTcpTunnel, encoded(tunnel)),
+            (PeerFrameOp::VmTcpProxy, encoded(proxy)),
+            (PeerFrameOp::CoreVmmNetBridge, encoded(bridge)),
+        ];
+        requests.extend(PEER_EXEC_OPS.map(|op| (op, exec.clone())));
+        requests.extend(PEER_SHELL_OPS.map(|op| (op, shell.clone())));
+        let steps: [fn(String) -> StackMemberReq; 5] = [
+            StackMemberReq::IsRunning,
+            StackMemberReq::DrainIngress,
+            StackMemberReq::OpenIngress,
+            StackMemberReq::SnapshotVolumes,
+            StackMemberReq::Stop,
+        ];
+        requests.extend(steps.map(|step| (PeerFrameOp::StackMember, encoded(step(vm_id_hex.clone())))));
+        requests
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_of_another_fabric_reaches_only_the_microvms_that_were_booted_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = &pair_of_two_fabrics(tmp.path()).await;
+        let own = track_fake_vm(b, [1; 16], Some("own"), tmp.path().join("own.sock")).await;
+        let lent = track_fake_vm(b, [2; 16], Some("lent"), tmp.path().join("lent.sock")).await;
+        let info = b.vms.lock().await[&lent].info.clone();
+        let tenant = a.identity().host_id;
+        b.boot_for(tenant, async { Ok(info) }).await.unwrap();
+
+        let peer = a.peers.lock().await[&b.identity().host_id].clone();
+        for vm in [own.as_str(), "own", "none"] {
+            for (op, payload) in requests_about(vm) {
+                let answer = a.call_peer_entry(&peer, op, payload).await.map(|reply| reply.op);
+                let is_refused = answer.as_ref().is_err_and(|e| e.to_string().contains("booted no microVM"));
+                assert!(is_refused, "{op:?} of {vm}: {answer:?}");
+            }
+        }
+        assert!(b.vms.lock().await.contains_key(&own));
+        // Without a microVM, the tunnel would lead to an address that `b` reaches, such as its loopback.
+        let tunnel = PeerTcpTunnelReq { vm_id: None, addr: b.listen_addr().to_string() };
+        let answer = a.call_peer_entry(&peer, PeerFrameOp::PeerTcpTunnel, minicbor::to_vec(tunnel).unwrap()).await;
+        assert!(answer.is_err_and(|e| e.to_string().contains("only for hosts of one fabric")));
+        for vm in [lent.as_str(), "lent"] {
+            b.check_tenant(tenant, vm).await.unwrap();
+        }
+        let reply = a.call_peer_entry(&peer, PeerFrameOp::VmListRemote, Vec::new()).await.unwrap();
+        let shown: Vec<DaemonVmInfo> = minicbor::decode(&reply.payload).unwrap();
+        assert_eq!(shown.iter().map(|vm| &vm.vm_id_hex).collect::<Vec<_>>(), [&lent]);
     }
 
     #[cfg(unix)]

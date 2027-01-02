@@ -180,6 +180,25 @@ impl FabricDaemon {
         Ok(info)
     }
 
+    /// Fails with `Denied` if `peer` is of another fabric and this host did not boot the microVM `vm`, an id or a name, for it.
+    pub(crate) async fn check_tenant(&self, peer: HostId, vm: &str) -> FabricResult<()> {
+        if !self.authorized_peers.is_foreign(&peer) {
+            return Ok(());
+        }
+        let is_tenant = match self.resolve_local_vm_id(vm).await {
+            Some(id) => self.session_tenants.of(peer).contains(&id),
+            // A persistent microVM that does not run now has no id, and its record says whose it is.
+            None => {
+                let records = self.load_persistent_vm_records();
+                records.iter().any(|record| record.vm_name == vm && record.consumer == Some(peer))
+            }
+        };
+        if !is_tenant {
+            return Err(FabricError::Denied(format!("this host booted no microVM '{vm}' for that host of another fabric")));
+        }
+        Ok(())
+    }
+
     fn note_tenant(&self, tenant: HostId, info: &DaemonVmInfo) -> FabricResult<()> {
         self.session_tenants.note(&self.config.state_dir, &info.vm_id_hex, tenant)?;
         if tenant != self.identity.host_id && info.persistent == Some(true) {

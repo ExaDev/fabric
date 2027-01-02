@@ -1290,6 +1290,9 @@ impl FabricDaemon {
                 return Ok(());
             }
         };
+        if let Err(e) = self.check_tenant(env.sender_host_id, &req.vm_name_or_id).await {
+            return self.refuse_upgrade(&mut peer_stream, env.request_id, &e).await;
+        }
         // Held until the connection ends.
         let entered = self.enter_session(&req.vm_name_or_id, req.port).await;
         let target = if let Err(e) = &entered {
