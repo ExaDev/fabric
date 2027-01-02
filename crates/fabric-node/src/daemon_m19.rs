@@ -803,7 +803,7 @@ impl FabricDaemon {
                 joined.map_err(|e| FabricError::InvalidState(format!("pool command: {e}")))?;
             match ran {
                 Ok(ran) => outcome.results.push(PoolExecNodeResult {
-                    node_name: ran.executed_on_node,
+                    node_name,
                     exit_code: ran.exit_code,
                     stdout: ran.stdout,
                     stderr: ran.stderr,

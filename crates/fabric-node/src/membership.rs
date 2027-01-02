@@ -90,6 +90,7 @@ const fn between(op: PeerFrameOp) -> Between {
         | PeerFrameOp::PipeCutThrough
         | PeerFrameOp::GpuDispatchRemote
         | PeerFrameOp::GpuSession
+        | PeerFrameOp::SwapShardPut
         | PeerFrameOp::DeviceAttach => Between::Peered,
 
         PeerFrameOp::VmListRemote
@@ -157,7 +158,7 @@ const fn between(op: PeerFrameOp) -> Between {
         | PeerFrameOp::DurableDiskGetShard
         | PeerFrameOp::WalStore
         | PeerFrameOp::WalStoreBackground
-        | PeerFrameOp::SwapShardPut
+        // A borrower can retrieve and discard existing shards after a grant expires.
         | PeerFrameOp::SwapShardGet
         | PeerFrameOp::SwapShardDiscard
         | PeerFrameOp::SwapEpoch

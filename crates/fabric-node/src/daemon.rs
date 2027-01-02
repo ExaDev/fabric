@@ -3099,29 +3099,22 @@ impl FabricDaemon {
         Ok(daemon)
     }
 
-    /// Re-join missing bootstrap peers and discover transitive peers via `PeerFrameOp::PeerList`.
-    /// Resolve `<node>.fabric.internal` against live local & peer daemon metadata.
+    /// Resolve an unqualified VIP first, then this host, a same-fabric peer or a unique granted peer. A fabric-qualified node name resolves only within that fabric.
     pub async fn resolve_fabric_dns(&self, name: &str) -> Vec<[u8; 4]> {
-        let Some(label) = crate::net::extract_fabric_node_label(name) else {
+        let Some((label, fabric)) = crate::net::fabric_dns_target(name) else {
             return Vec::new();
         };
-        if let Some(vip_rec) = self.vips.owner(label).await {
-            if let Ok(v4) = vip_rec.nat46_v4.parse::<std::net::Ipv4Addr>() {
-                return vec![v4.octets()];
-            }
+        let vip = if fabric.is_none() { self.vips.owner(label).await } else { None };
+        if let Some(v4) = vip.and_then(|record| record.nat46_v4.parse::<std::net::Ipv4Addr>().ok()) {
+            return vec![v4.octets()];
         }
-        let target_listen = {
-            let local = self.local_meta();
-            if local.node_name.eq_ignore_ascii_case(label) {
-                Some(local.listen_addr)
-            } else {
-                self.peers
-                    .lock()
-                    .await
-                    .values()
-                    .find(|p| p.meta.node_name.eq_ignore_ascii_case(label))
-                    .map(|p| p.meta.listen_addr.clone())
-            }
+        let local = self.local_meta();
+        let target_listen = if fabric.is_none_or(|id| id == self.identity.fabric_id)
+            && local.node_name.eq_ignore_ascii_case(label)
+        {
+            Some(local.listen_addr)
+        } else {
+            self.fabric_dns_peer(label, fabric).await
         };
         let Some(addr_str) = target_listen else {
             return Vec::new();
@@ -3149,6 +3142,25 @@ impl FabricDaemon {
         out
     }
 
+    async fn fabric_dns_peer(&self, label: &str, fabric: Option<FabricId>) -> Option<String> {
+        let peers = self.peers.lock().await;
+        let is_member = |peer: &&PeerEntry| !self.authorized_peers.is_foreign(&peer.meta.host_id);
+        let mut matching = peers.values().filter(|peer| {
+            peer.meta.node_name.eq_ignore_ascii_case(label)
+                && fabric.is_none_or(|id| id == self.authorized_peers.fabric_of(&peer.meta.host_id))
+                && self.check_peered(peer.meta.host_id).is_ok()
+        });
+        if fabric.is_none() {
+            let mut members = matching.clone().filter(is_member);
+            if let Some(member) = members.next() {
+                return members.next().is_none().then(|| member.meta.listen_addr.clone());
+            }
+        }
+        let peer = matching.next()?;
+        matching.next().is_none().then(|| peer.meta.listen_addr.clone())
+    }
+
+    /// Re-join missing bootstrap peers and discover transitive peers via `PeerFrameOp::PeerList`.
     pub async fn reconcile_peers_once(&self) {
         #[cfg(unix)]
         if let Err(e) = self.sync_ingress().await {
@@ -5628,20 +5640,9 @@ impl FabricDaemon {
                     psi_mem_bp: local_meta.psi_mem_some_avg10_bp.unwrap_or(0),
                     is_local: true,
                 };
-                let peer_samples: Vec<crate::sizing::HostHeadroomSample> = self
-                    .peers
-                    .lock()
-                    .await
-                    .values()
-                    .map(|p| crate::sizing::HostHeadroomSample::of_peer(&p.meta))
-                    .collect();
-                let committed_swap_bytes = self.committed_swap_bytes();
-                let swap_ceiling = crate::sizing::compute_fleet_swap_ceiling_bytes(
-                    &local_sample,
-                    &peer_samples,
-                    memory_bytes,
-                    committed_swap_bytes,
-                );
+                let swap_ceiling = self
+                    .fleet_swap_ceiling(&local_sample, memory_bytes, self.committed_swap_bytes())
+                    .await;
                 full_cmdline = crate::daemon_m19::set_cmdline_swap_mb(&full_cmdline, swap_ceiling);
             }
             if !full_cmdline.contains("lsm=") {
