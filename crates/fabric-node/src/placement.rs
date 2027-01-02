@@ -149,6 +149,50 @@ mod tests {
         assert_eq!(in_pool().await, 2);
     }
 
+    /// A connected foreign worker and a same-fabric peer with the same name and a higher host ID.
+    async fn name_collision(dir: &std::path::Path) -> (FabricDaemon, FabricDaemon, HostId) {
+        let [local, foreign] = pair_of_two_fabrics(dir).await;
+        let mut peers = local.peers.lock().await;
+        let foreign_entry = peers.get_mut(&foreign.identity.host_id).unwrap();
+        foreign_entry.meta.listen_addr = "192.0.2.10:1".into();
+        let member_id = HostId([255; 32]);
+        assert!(foreign.identity.host_id < member_id);
+        let mut member = foreign_entry.clone();
+        member.meta.host_id = member_id;
+        member.meta.fabric_id = Some(local.identity.fabric_id);
+        member.meta.listen_addr = "192.0.2.20:1".into();
+        peers.insert(member_id, member);
+        drop(peers);
+        grant(&foreign, &local).await;
+        (local, foreign, member_id)
+    }
+
+    #[tokio::test]
+    async fn fabric_dns_prefers_a_member_with_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, foreign, _) = name_collision(dir.path()).await;
+        let fabric = foreign.identity.fabric_id.to_hex();
+        assert_eq!(local.resolve_fabric_dns("B.Fabric.Internal.").await, [[192, 0, 2, 20]]);
+        assert_eq!(
+            local.resolve_fabric_dns(&format!("b.{fabric}.fabric.internal")).await,
+            [[192, 0, 2, 10]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_name_collision_keeps_both_workers_in_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, foreign, member_id) = name_collision(dir.path()).await;
+        let pool = local.worker_pool().await.unwrap();
+        assert_eq!(pool.select(&[]).unwrap().len(), 3);
+        assert_eq!(pool.select(&["b".into()]).unwrap()[0].host_id, member_id);
+
+        let qualified = format!("b.{}", foreign.identity.fabric_id.to_hex());
+        let selected = pool.select(&[qualified.clone()]).unwrap();
+        assert_eq!(selected[0].host_id, foreign.identity.host_id);
+        assert_eq!(selected[0].info.mesh_fqdn, format!("{qualified}.fabric.internal"));
+    }
+
     /// A daemon with peers that are like its real one but for what `change` makes of their number and report.
     async fn with_peers(dir: &std::path::Path, change: &[fn(&mut PeerMeta)]) -> FabricDaemon {
         let [daemon, _peer] = enrolled_pair(dir).await;
