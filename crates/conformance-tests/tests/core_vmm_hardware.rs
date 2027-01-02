@@ -390,11 +390,13 @@ done
         log.lines().filter(|line| line.contains("round ") && line.trim_end().ends_with(NOTE)).count()
     };
     let has_rounds = async |log: &str| {
-        let began = Instant::now();
-        while rounds(log) <= 2 {
-            let printed = || fs::read_to_string(at(log)).unwrap_or_default();
-            assert!(began.elapsed() < STEP_LIMIT, "the guest does not read the image, {log}: {}", printed());
-            tokio::time::sleep(PAUSE).await;
+        let waited = async {
+            while rounds(log) <= 2 {
+                tokio::time::sleep(PAUSE).await;
+            }
+        };
+        if tokio::time::timeout(STEP_LIMIT, waited).await.is_err() {
+            panic!("the guest does not read the image, {log}: {}", fs::read_to_string(at(log)).unwrap_or_default());
         }
     };
 
