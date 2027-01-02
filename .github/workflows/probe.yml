@@ -1,0 +1,95 @@
+name: probe-kernel-compiler
+on:
+  push:
+    branches: [probe/kernel-compiler]
+permissions:
+  contents: read
+  actions: read
+env:
+  KERNEL_COMMIT: d5e944466b7626f26129301803d78d45223493a0
+jobs:
+  cross:
+    # The release is built like this: on x86_64 with the cross compiler of Ubuntu 22.04.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - run: |
+          set -euo pipefail
+          sudo apt-get update > /dev/null
+          sudo apt-get install --yes flex bison libelf-dev bc libssl-dev dwarves gcc-aarch64-linux-gnu > /dev/null
+          aarch64-linux-gnu-gcc --version | head -n 1
+          git init --quiet linux && cd linux
+          git fetch --quiet --depth 1 https://github.com/cloud-hypervisor/linux "$KERNEL_COMMIT"
+          git checkout --quiet FETCH_HEAD
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          mkdir "$RUNNER_TEMP/k"
+          make ch_defconfig
+          for hz in 250 100; do
+            scripts/config --disable HZ_250 --disable HZ_100 --enable HZ_$hz
+            make olddefconfig
+            grep --line-regexp "CONFIG_HZ=$hz" .config
+            make -j"$(nproc)" Image > /dev/null
+            cp arch/arm64/boot/Image "$RUNNER_TEMP/k/cross-$hz"; cp .config "$RUNNER_TEMP/k/config-cross-$hz"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross
+          path: ${{ runner.temp }}/k
+  swap:
+    needs: cross
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 70
+    env:
+      KERNEL_VERSION: ch-release-v7.2.8-20261223
+      KERNEL_SHA256: deda10a095042b62036444d07548dc2ad39f580cb45f2f54caabc53698a7edc6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cross
+          path: ${{ runner.temp }}/k
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernels
+          path: ${{ runner.temp }}/native
+          run-id: 53308794388
+          github-token: ${{ github.token }}
+      - run: |
+          set -euo pipefail
+          lscpu | grep 'Model name'
+          # Only the slower processors show the difference.
+          if lscpu | grep -q Neoverse-V; then exit 0; fi
+          sudo apt-get update > /dev/null
+          sudo apt-get install --yes busybox-static musl-tools qemu-system-arm > /dev/null
+          k="$RUNNER_TEMP/k"; cp "$RUNNER_TEMP/native/Image-250" "$k/native-250"; cp "$RUNNER_TEMP/native/Image-100" "$k/native-100"
+          curl --fail --silent --show-error --location --output "$k/release-250" "https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_VERSION/Image-arm64"
+          echo "$KERNEL_SHA256  $k/release-250" | sha256sum --check
+          for i in "$k"/{cross,native,release}-*; do echo "$(basename "$i") $(strings "$i" | grep -m1 '^Linux version')"; done
+          target=aarch64-unknown-linux-musl
+          rustup target add "$target"
+          cargo build --release --locked -p fabric-guest-init --bins --target "$target"
+          cargo build --release --locked --bin fabricd --bin fabric-vmm-worker
+          cargo build --release --locked -p conformance-tests --example virtual_host
+          test=$(cargo test --release --locked --no-run --message-format=json -p conformance-tests --test core_vmm_hardware | jq --raw-output 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+          export FABRIC_TEST_GUEST_INIT="$PWD/target/$target/release/fabric-guest-init" FABRIC_TEST_BUSYBOX="$(command -v busybox)" FABRIC_TEST_FABRICD="$PWD/target/release/fabricd"
+          export EXTRA_FILES="$PWD/target/release/fabric-vmm-worker:/usr/sbin/mke2fs:/etc/mke2fs.conf"
+          for guest in cross-100 native-250 cross-250 native-100 release-250; do
+            export FABRIC_TEST_KERNEL="$k/$guest"
+            began=$SECONDS; steps=""
+            setsid target/release/examples/virtual_host "$k/release-250" "$test" --ignored --test-threads=1 --nocapture a_guest_swaps > "$guest.log" 2>&1 &
+            host=$!
+            seen=0
+            # Ends at the fourth part, which is before the test does anything but fill memory.
+            while [ $((SECONDS - began)) -lt 560 ] && kill -0 $host 2> /dev/null; do
+              now=$(grep -ac 'after part' "$guest.log" || true)
+              while [ "$seen" -lt "$now" ]; do seen=$((seen + 1)); steps="$steps $((SECONDS - began))"; done
+              [ "$seen" -ge 3 ] && break
+              sleep 1
+            done
+            kill -- -$host 2> /dev/null || true; wait $host 2> /dev/null || true
+            echo "RESULT copy=${{ matrix.copy }} $guest parts:$steps"
+          done
