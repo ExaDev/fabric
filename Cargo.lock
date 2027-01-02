@@ -657,6 +657,7 @@ dependencies = [
  "overwire",
  "rcgen",
  "remexec",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
