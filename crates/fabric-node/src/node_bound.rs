@@ -125,6 +125,7 @@ pub(crate) mod tests {
     use crate::daemon_m20::{LiveMigCutoverReq, LiveMigStaging, ShadowSessionState};
     use crate::daemon_m21::tests::{SILICON, host_profile, origin_on};
     use crate::daemon_m21::{CoreVmmMigCutoverReq, CoreVmmMigStaging};
+    use crate::membership::tests::{OTHER_FABRIC, peer_like};
     use crate::vm_slots::{SlotContent, SlotKind};
     use crate::peer_paths::tests::all_near;
     use crate::workspace::{LocalHostCapabilities, WorkspaceBundleManifest, WorkspaceFileEntry};
@@ -424,6 +425,56 @@ pub(crate) mod tests {
                 assert_eq!(a.shadow_sessions.lock().await.len(), usize::from(core_vmm), "only the shadow from before is left");
             }
         }
+    }
+
+    /// Give `daemon` a near host `stranger` of another fabric, which declares the storage domain `domain`.
+    async fn meet_stranger(daemon: &FabricDaemon, domain: &str) {
+        let like = daemon.resolve_target_peer("b").await.unwrap();
+        let mut stranger = peer_like(&like, "stranger", 7, OTHER_FABRIC);
+        stranger.meta.storage_domain = Some(domain.into());
+        daemon.add_peer(stranger).await;
+    }
+
+    #[tokio::test]
+    async fn a_host_of_another_fabric_neither_stops_a_standby_nor_makes_up_for_a_missing_host() {
+        for (domains, has_witness, writable, why) in [
+            (APART, true, true, None),
+            ([Some("x"), Some("y"), None], true, true, Some("storage domains")),
+            (APART, false, false, Some("witness domains")),
+        ] {
+            let tmp = short_dir();
+            let [a, _b] = &three_near_hosts(tmp.path(), domains).await;
+            if !has_witness {
+                a.peers.lock().await.remove(&HostId([9; 32]));
+            }
+            meet_stranger(a, "elsewhere").await;
+            let (vm, _) = app(a).await;
+            a.vms.lock().await.get_mut(&vm).unwrap().live_ch = true;
+            let refused = no_standby(a, &vm, writable).await;
+            match why {
+                Some(why) => assert!(refused.contains(why), "{refused}"),
+                // What is admitted fails later, because its VMM answers nothing of use.
+                None => assert!(!refused.contains("leave its fabric") && !refused.contains("domains"), "{refused}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standby_in_another_fabric_is_refused_before_the_last_one_ends() {
+        let tmp = short_dir();
+        let [a, _b] = &three_near_hosts(tmp.path(), APART).await;
+        meet_stranger(a, "elsewhere").await;
+        let (vm, _) = app(a).await;
+        a.vms.lock().await.get_mut(&vm).unwrap().live_ch = true;
+        let before = ShadowSessionState {
+            // No voter has to agree any more that it ends.
+            degraded_reason: Some("test".into()),
+            ..ShadowSessionState::new("app", "before", "active", ("a", a.identity().host_id), "b")
+        };
+        a.shadow_sessions.lock().await.insert("app".into(), before);
+        let refused = a.vm_shadow_enable(&vm, "stranger", 200, false, true).await.unwrap_err().to_string();
+        assert!(refused.contains("leave its fabric"), "{refused}");
+        assert!(a.shadow_sessions.lock().await.contains_key("app"));
     }
 
     #[tokio::test]
