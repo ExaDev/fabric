@@ -3626,10 +3626,13 @@ impl FabricDaemon {
                 && !self.peers.lock().await.values().any(|peer| peer.meta.node_name == target)
     }
 
-    /// The peer whose name is `target` or whose id starts with it, with the same preference as [`Self::is_this_node`]. The name of this node is no peer.
+    /// The peer whose name is `target` or whose id starts with it, with the same preference as [`Self::is_this_node`]. The name of this node is no peer. Of two peers with one name, a host of this fabric counts before one of another, because nothing keeps another fabric from using the name too.
     pub(crate) async fn resolve_target_peer(&self, target: &str) -> FabricResult<PeerEntry> {
         let peers = self.peers.lock().await;
-        let named = peers.values().find(|peer| peer.meta.node_name == target);
+        let named = peers
+            .values()
+            .filter(|peer| peer.meta.node_name == target)
+            .min_by_key(|peer| self.authorized_peers.is_foreign(&peer.meta.host_id));
         let with_id = || {
             peers.values().find(|peer| {
                 target != self.identity.node_name

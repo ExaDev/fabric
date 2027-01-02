@@ -283,7 +283,7 @@ impl FabricDaemon {
 pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
-    use crate::daemon::tests::{pair_of_two_fabrics, track_fake_vm};
+    use crate::daemon::tests::{enrolled_pair, pair_of_two_fabrics, track_fake_vm};
 
     /// The daemons `a` and `b` of [`pair_of_two_fabrics`], after `b` joined the fabric of `a`.
     #[cfg(target_os = "linux")]
@@ -333,6 +333,19 @@ pub(crate) mod tests {
         assert_eq!(choose(own, None, Some(configured)).unwrap(), configured);
         assert_eq!(choose(own, Some(recorded), Some(recorded)).unwrap(), recorded);
         assert!(choose(own, Some(recorded), Some(configured)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_means_the_host_of_this_fabric_before_one_of_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, _b] = &enrolled_pair(tmp.path()).await;
+        let peer = a.resolve_target_peer("b").await.unwrap();
+        // The ids put the stranger first.
+        a.add_peer(peer_like(&peer, "c", 1, OTHER_FABRIC)).await;
+        assert_eq!(a.resolve_target_peer("c").await.unwrap().meta.host_id, HostId([1; 32]));
+        a.add_peer(peer_like(&peer, "c", 2, a.identity().fabric_id)).await;
+        assert_eq!(a.resolve_target_peer("c").await.unwrap().meta.host_id, HostId([2; 32]));
     }
 
     #[cfg(unix)]
