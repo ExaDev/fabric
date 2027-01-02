@@ -295,6 +295,20 @@ pub(crate) mod tests {
         [a, b]
     }
 
+    /// A fabric that no daemon of a test is of.
+    #[cfg(unix)]
+    pub(crate) const OTHER_FABRIC: FabricId = FabricId([0x5a; 5]);
+
+    /// A host `name` of `fabric` whose id has `number` in each byte, and that is like `peer` in everything else. A daemon learns the fabric only by [`FabricDaemon::add_peer`].
+    #[cfg(unix)]
+    pub(crate) fn peer_like(peer: &PeerEntry, name: &str, number: u8, fabric: FabricId) -> PeerEntry {
+        let mut peer = peer.clone();
+        peer.meta.node_name = name.into();
+        peer.meta.host_id = HostId([number; 32]);
+        peer.meta.fabric_id = Some(fabric);
+        peer
+    }
+
     /// Make the daemons called `names`, which have not started yet and keep their state in `dir`, one fabric.
     pub(crate) fn found_one_fabric(dir: &Path, names: &[&str]) {
         for name in names {

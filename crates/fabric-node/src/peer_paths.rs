@@ -70,7 +70,7 @@ const MEASUREMENT_PAUSE: Duration = Duration::from_millis(100);
 pub(crate) struct ShadowLinks {
     /// To the host of the shadow.
     pub(crate) shadow: DirectPath,
-    /// Names of the other peers that are directly linked to this host.
+    /// Names of the other hosts of this fabric that are directly linked to this one.
     pub(crate) witnesses: Vec<String>,
     /// Longest round trip among all of these links.
     pub(crate) max_rtt_us: u64,
@@ -491,21 +491,15 @@ impl FabricDaemon {
         Ok(())
     }
 
-    /// Measures the links to `shadow` and to every other peer.
+    /// Measures the links to `shadow` and to every other peer of this fabric. One of another fabric is no witness and brings no storage domain, because no quorum spans two fabrics, whether they are peered or not.
     ///
     /// # Errors
     ///
-    /// `Denied` when there is no direct link to `shadow`.
+    /// `Denied` when `shadow` is of another fabric, or there is no direct link to it.
     pub(crate) async fn shadow_links(&self, shadow: &PeerEntry) -> FabricResult<ShadowLinks> {
+        self.check_one_fabric(self.identity.host_id, shadow.meta.host_id)?;
         let mut peers = vec![shadow.clone()];
-        peers.extend(
-            self.peers
-                .lock()
-                .await
-                .values()
-                .filter(|peer| peer.meta.host_id != shadow.meta.host_id)
-                .cloned(),
-        );
+        peers.extend(self.member_entries().await.into_iter().filter(|peer| peer.meta.host_id != shadow.meta.host_id));
         let mut found = peers.iter().zip(self.paths.measure(&peers).await?);
         let (_, link) = found.next().ok_or_else(|| FabricError::InvalidState("the shadow peer was not measured".into()))?;
         let link = link.map_err(|why| {
@@ -588,6 +582,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::daemon::tests::enrolled_pair;
+    use crate::membership::tests::{OTHER_FABRIC, peer_like};
+    use crate::shadow_lease::tests::RecordedPower;
+    use crate::shadow_votes::ShadowVoters;
 
     /// A host with these underlays.
     struct Cables(Vec<UnderlayPath>);
@@ -947,6 +944,38 @@ pub(crate) mod tests {
         let links = a.shadow_links(&shadow).await.unwrap();
         assert_eq!(links.witnesses, ["other-1", "other-2", "other-3"]);
         assert_eq!(links.max_rtt_us, micros(2 * OneThread::turn()));
+    }
+
+    #[tokio::test]
+    async fn a_near_host_of_another_fabric_is_no_witness_and_stops_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [mut a, _b] = enrolled_pair(tmp.path()).await;
+        all_near(&mut a);
+        let shadow = only_peer(&a, Vec::new()).await;
+        a.add_peer(peer_like(&shadow, "witness", 8, a.identity.fabric_id)).await;
+        let before = a.shadow_links(&shadow).await.unwrap();
+        assert_eq!(before.witnesses, ["witness"]);
+
+        let mut stranger = peer_like(&shadow, "stranger", 7, OTHER_FABRIC);
+        stranger.meta.storage_domain = Some("elsewhere".into());
+        a.add_peer(stranger.clone()).await;
+        let links = a.shadow_links(&shadow).await.unwrap();
+        assert_eq!(links.witnesses, ["witness"]);
+        assert_eq!(links.storage_domains, before.storage_domains);
+
+        let voters = ShadowVoters {
+            vm_name: "app".into(),
+            mig_id: "m".into(),
+            shadow: shadow.meta.node_name.clone(),
+            witnesses: links.witnesses,
+        };
+        let vm = Arc::new(RecordedPower::default());
+        let (_, voting) = a.new_shadow_lease(&voters, &shadow, false, "00", vm).await.unwrap();
+        let ids: Vec<HostId> = voting.iter().map(|peer| peer.meta.host_id).collect();
+        assert_eq!(ids, [shadow.meta.host_id, HostId([8; 32])]);
+
+        let refused = a.shadow_links(&stranger).await;
+        assert!(matches!(&refused, Err(FabricError::Denied(why)) if why.contains("leave its fabric")), "{refused:?}");
     }
 
     /// A peer at the end of a link that takes [`DIRECT_LINK_RTT`], until it has been measured `answers` times. It is silent from then on.
