@@ -3051,16 +3051,19 @@ impl FabricDaemon {
         #[cfg(unix)]
         daemon.spawn_telemetry_export();
 
-        let auto_shadow_daemon = daemon.clone();
+        let auto_shadow = std::env::var("FABRIC_AUTO_SHADOW_LIVE").ok();
+        let core_vmm_daemon = daemon.clone();
         tokio::spawn(async move {
             tokio::select! {
-                () = auto_shadow_daemon.shutdown_notify.notified() => return,
+                () = core_vmm_daemon.shutdown_notify.notified() => return,
                 () = tokio::time::sleep(Duration::from_secs(12)) => {}
             }
             loop {
-                auto_shadow_daemon.reconcile_auto_shadow_live_once().await;
+                core_vmm_daemon
+                    .maintain_core_vmm_once(auto_shadow.as_deref(), BootTime::now().as_millis())
+                    .await;
                 tokio::select! {
-                    () = auto_shadow_daemon.shutdown_notify.notified() => break,
+                    () = core_vmm_daemon.shutdown_notify.notified() => break,
                     () = tokio::time::sleep(Duration::from_secs(15)) => {}
                 }
             }

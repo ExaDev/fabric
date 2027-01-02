@@ -1345,13 +1345,11 @@ impl FabricDaemon {
 
     /// Opportunistically enable `shadow_live` for persistent local `core.vmm` VMs whenever
     /// a direct `< 2 ms` same-arch `core.vmm` peer and witness quorum are reachable.
-    pub(crate) async fn reconcile_auto_shadow_live_once(&self) {
-        if std::env::var("FABRIC_AUTO_SHADOW_LIVE")
-            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-        {
+    pub(crate) async fn maintain_core_vmm_once(&self, auto_shadow: Option<&str>, now_ms: u64) {
+        if auto_shadow.is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("false")) {
             return;
         }
-        self.reap_stale_core_vmm_staging().await;
+        self.reap_stale_core_vmm_staging_at(now_ms).await;
         struct Candidate {
             vm_name: String,
             standby_hint: Option<String>,
@@ -3244,19 +3242,90 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn reap_stale_staging_removes_orphan_dirs_and_preserves_active_shadow() {
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = FabricDaemon::start(crate::daemon::DaemonConfig {
-            state_dir: dir.path().to_path_buf(),
-            node_name: "reap-node".into(),
+    async fn start_maintenance_test_daemon(dir: &Path) -> FabricDaemon {
+        FabricDaemon::start(crate::daemon::DaemonConfig {
+            state_dir: dir.to_path_buf(),
+            node_name: "maintenance-node".into(),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
-            socket_path: dir.path().join("reap.sock"),
+            socket_path: dir.join("control.sock"),
             bootstrap_peers: Vec::new(),
         })
         .await
-        .unwrap();
+        .unwrap()
+    }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shadow_reconciliation_requires_an_affirmative_setting() {
+        use fabric_schema::runtime::RuntimeId;
+
+        let dir = crate::node_bound::tests::short_dir();
+        let daemon = start_maintenance_test_daemon(dir.path()).await;
+        let vm_id = track_fake_vm(&daemon, [7; 16], Some("app"), dir.path().join("guest.sock")).await;
+        {
+            let mut vms = daemon.vms.lock().await;
+            let vm = vms.get_mut(&vm_id).unwrap();
+            vm.info.runtime_id = RuntimeId::CORE_VMM.into();
+            vm.info.persistent = Some(true);
+            vm.live_core_vmm_sock = Some(dir.path().join("worker.sock"));
+        }
+
+        let cases = [
+            (None, false),
+            (Some("0"), false),
+            (Some("FALSE"), false),
+            (Some(""), false),
+            (Some("invalid"), false),
+            (Some("1"), true),
+            (Some("TrUe"), true),
+        ];
+        let now_ms = BootTime::now().as_millis();
+        let mut unexpected = Vec::new();
+        for (setting, enabled) in cases {
+            daemon.maintain_core_vmm_once(setting, now_ms).await;
+            let attempted = daemon.auto_shadow_last_attempt.lock().await.remove("app").is_some();
+            if attempted != enabled {
+                unexpected.push((setting, attempted));
+            }
+        }
+        daemon.shutdown();
+        assert!(unexpected.is_empty(), "unexpected automatic shadow attempts: {unexpected:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shadow_reconciliation_leaves_manual_enablement_available() {
+        use crate::daemon::{DaemonControlReq, DaemonControlResp, send_daemon_request};
+
+        let dir = crate::node_bound::tests::short_dir();
+        let daemon = start_maintenance_test_daemon(dir.path()).await;
+        let vm_id = track_fake_vm(&daemon, [7; 16], Some("app"), dir.path().join("guest.sock")).await;
+        daemon.vms.lock().await.get_mut(&vm_id).unwrap().live_core_vmm_sock =
+            Some(dir.path().join("worker.sock"));
+        daemon.maintain_core_vmm_once(None, BootTime::now().as_millis()).await;
+        let reply = send_daemon_request(
+            &dir.path().join("control.sock"),
+            &DaemonControlReq::VmShadowEnable {
+                vm_name: "app".into(),
+                shadow_peer: "missing-peer".into(),
+                epoch_ms: 250,
+                writable_layer2: false,
+                bmc_pdu_fence: false,
+            },
+        )
+        .await
+        .unwrap();
+        daemon.shutdown();
+        let DaemonControlResp::Error { message } = reply else {
+            panic!("expected the missing peer to be refused: {reply:?}");
+        };
+        assert!(message.contains("unknown peer target 'missing-peer'"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn shadow_reconciliation_reaps_stale_staging_while_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = start_maintenance_test_daemon(dir.path()).await;
         let now_ms = BootTime::now().as_millis();
         let room = async || daemon.admit_guest(None, 1, 64 << 20).await.unwrap();
         let orphan_shadow = staged_vm(dir.path(), "aaaa1111", true, now_ms, room().await);
@@ -3268,11 +3337,11 @@ pub(crate) mod tests {
             map.insert("mig-stale-nonshadow".into(), stale_mig);
             map.insert("mig-active-shadow".into(), active_shadow);
         }
-        let session = ShadowSessionState::new("default", "mig-active-shadow", "shadow", ("primary-a", HostId([1; 32])), "reap-node");
+        let session = ShadowSessionState::new("default", "mig-active-shadow", "shadow", ("primary-a", HostId([1; 32])), "maintenance-node");
         daemon.shadow_sessions.lock().await.insert("default".into(), session);
 
         // Evaluated at a later boot-clock instant so the result does not depend on host uptime.
-        daemon.reap_stale_core_vmm_staging_at(now_ms + CORE_VMM_STAGING_STALE_MS + 10_000).await;
+        daemon.maintain_core_vmm_once(Some("false"), now_ms + CORE_VMM_STAGING_STALE_MS).await;
         assert!(!dir.path().join("core-vmm/aaaa1111").exists());
         assert!(!dir.path().join("core-vmm/bbbb2222").exists());
         assert!(dir.path().join("core-vmm/cccc3333").exists());
