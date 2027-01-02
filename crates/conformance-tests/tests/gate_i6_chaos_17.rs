@@ -479,8 +479,9 @@ fn usage_receipt(provider: HostId, cpu_core_ms: u64) -> UsageReceipt {
     }
 }
 
+/// The triggers of this seam are in `trigger_firings.rs`.
 #[tokio::test]
-async fn chaos_06_seam_05_scale_to_zero_triggers_and_requeue_waive() {
+async fn chaos_06_seam_05_scale_to_zero_and_requeue_waive() {
     let (h1, sk1) = keypair(1);
     let (h2, sk2) = keypair(2);
     let proxy = SessionProxyController::new(h1);
@@ -512,11 +513,6 @@ async fn chaos_06_seam_05_scale_to_zero_triggers_and_requeue_waive() {
         .record_preempted_requeue_waiver(h1, h2, [0x61; 16], BootTime::from_millis(12_500))
         .unwrap();
     assert!(ledger.audit_log().unwrap().iter().any(|a| a.requeue_waive && a.units_delta == 0));
-
-    // Trigger HRW deduplication picks at most 1 owner and advances to Completed cleanly.
-    let trig = [0x62; 16];
-    let claim = proxy.try_claim_and_complete_trigger(trig, 7, &[h1]).unwrap();
-    assert!(claim.is_some());
 }
 
 #[test]
