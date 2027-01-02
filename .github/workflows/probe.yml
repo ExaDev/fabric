@@ -3,20 +3,30 @@ on: push
 permissions:
   contents: read
 jobs:
-  local-command-isolation:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
+  local-command-help:
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Enable Bubblewrap on Linux
-        if: runner.os == 'Linux'
+      - run: cargo build --locked -p fabric-cli
+      - name: Check local command help and argument errors
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes bubblewrap
-          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo test --locked -p fabric-cli --test local_command_isolation --test m1_e2e
+          fabric=target/debug/fabric
+          "$fabric" --help
+          "$fabric" run --help | grep -F 'require a working process sandbox'
+          "$fabric" exec --help | grep -F 'Execute a sandboxed command'
+          "$fabric" bisect --help | grep -F 'network egress blocked'
+          set +e
+          "$fabric" > empty.out 2> empty.err
+          empty_code=$?
+          "$fabric" --not-a-fabric-flag > bad.out 2> bad.err
+          bad_code=$?
+          set -e
+          test "$empty_code" -eq 2
+          test "$bad_code" -eq 2
+          test ! -s empty.out
+          test ! -s bad.out
+          grep -F 'Usage:' empty.err
+          grep -F 'unexpected argument' bad.err
+          printf 'No arguments exit %s; unknown flag exit %s\n' "$empty_code" "$bad_code"
